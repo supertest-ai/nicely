@@ -659,6 +659,125 @@ mod tests {
         (0..s.leases.len() as u64).map(|i| s.leases[&i].target).collect()
     }
 
+    /// Drives the controller with a constant raw ambient for `n` one-second samples.
+    fn drive(c: &mut Ctl, pool: &mut usize, ambient: f64, n: usize) -> Vec<(usize, usize)> {
+        let mut changes = vec![];
+        for i in 0..n {
+            if let Some(p) = c.step(ambient, *pool) {
+                changes.push((i, p));
+                *pool = p;
+            }
+        }
+        changes
+    }
+
+    #[test]
+    fn feedback_shrinks_after_dwell_stops_at_floor_and_grows_back() {
+        let mut c = Ctl::new(14, 4, 0.0);
+        let mut pool = 14;
+        // 10 ungoverned busy threads: nothing happens before the shrink dwell, then the pool shrinks
+        // to 14 - 10 = 4, and no further under 20 (the floor).
+        let ch = drive(&mut c, &mut pool, 10.0, 120);
+        assert!(ch[0].0 + 1 >= SHRINK_DWELL as usize, "{ch:?}");
+        assert_eq!(pool, 4);
+        assert!(drive(&mut c, &mut pool, 20.0, 60).is_empty());
+        // Ambient gone: back to the nominal size, growth slower than shrinking.
+        let ch = drive(&mut c, &mut pool, 0.0, 300);
+        assert_eq!(pool, 14);
+        assert!(ch[0].0 + 1 >= GROW_DWELL as usize, "{ch:?}");
+    }
+
+    #[test]
+    fn feedback_settles_under_noise() {
+        // Ambient 3 +- 1.5 per sample: the pool settles once (11 or 12) and then holds.
+        let mut c = Ctl::new(14, 4, 0.0);
+        let (mut pool, mut x) = (14, 1u32);
+        let mut changes = vec![];
+        for i in 0..2000 {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345);
+            let noise = ((x >> 16) % 31) as f64 / 10.0 - 1.5;
+            if let Some(p) = c.step(3.0 + noise, pool) {
+                changes.push((i, p));
+                pool = p;
+            }
+        }
+        assert!(changes.len() <= 2 && changes.iter().all(|&(i, _)| i < 120), "{changes:?}");
+        assert!((11..=12).contains(&pool), "{pool}");
+    }
+
+    #[test]
+    fn baseline_is_not_pressure() {
+        let mut c = Ctl::new(14, 4, 2.5);
+        let mut pool = 14;
+        assert!(drive(&mut c, &mut pool, 2.5, 120).is_empty());
+    }
+
+    #[test]
+    fn interactive_borrows_within_reserve_and_releases_repay_first() {
+        let dir = std::env::temp_dir().join(format!("lease-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+        let mut peers = vec![];
+        let mut add = |s: &mut Server, id: u64, rank: u8, weight: u32, want: usize| {
+            let (a, b) = UnixStream::pair().unwrap();
+            peers.push(b);
+            let mut l = lease(rank, weight, want, id);
+            l.stream = a;
+            s.leases.insert(id, l);
+        };
+        let total = |s: &Server| s.leases.values().map(|l| l.granted).sum::<usize>();
+        for reserve in [0, 1] {
+            let mut s = Server::new(4, reserve);
+            add(&mut s, 1, 2, 1, 4);
+            s.schedule();
+            assert_eq!((s.leases[&1].granted, s.free), (4, 0));
+            // Its workers hold every token: nothing sits free in the fifo.
+            let mut f = OpenOptions::new().read(true).write(true).open(&s.leases[&1].path).unwrap();
+            f.read_exact(&mut [0u8; 3]).unwrap();
+            add(&mut s, 2, 0, 4, 2);
+            add(&mut s, 3, 0, 4, 2);
+            s.schedule();
+            if reserve == 0 {
+                assert!(!s.leases[&2].active() && !s.leases[&3].active());
+                continue;
+            }
+            // One interactive lease starts at once on credit; the overcommit is capped at the reserve.
+            assert!(s.leases[&2].active() && !s.leases[&3].active());
+            assert_eq!((s.leases[&2].granted, s.free, total(&s)), (1, -1, 5));
+            // A token the background lease releases repays the debt; then the next one can borrow.
+            f.write_all(b"+").unwrap();
+            s.schedule();
+            assert_eq!(s.leases[&1].granted, 3);
+            assert!(s.leases[&3].active());
+            assert_eq!((s.free, total(&s)), (-1, 5));
+        }
+        drop(peers);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shrinking_takes_back_only_free_tokens_and_counts_the_rest_as_debt() {
+        let dir = std::env::temp_dir().join(format!("lease-test2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut s = Server::new(8, 0);
+        let mut l = lease(1, 2, 8, 1);
+        l.stream = a;
+        s.leases.insert(1, l);
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+        s.schedule();
+        let mut f = OpenOptions::new().read(true).write(true).open(&s.leases[&1].path).unwrap();
+        f.read_exact(&mut [0u8; 5]).unwrap(); // 6 busy (5 + implicit), 2 free in the fifo
+        s.resize(4);
+        s.schedule();
+        // The 2 free come back at once; the other 2 over the new size are debt until released.
+        assert_eq!((s.leases[&1].granted, s.free), (6, -2));
+        f.write_all(b"++").unwrap();
+        s.schedule();
+        assert_eq!((s.leases[&1].granted, s.free), (4, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn water_fill() {
         // Two equal gate leases split 14 evenly.
