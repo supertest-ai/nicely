@@ -1143,6 +1143,25 @@ mod tests {
     }
 
     #[test]
+    fn cpu_counts_a_lease_tree_including_reaped_children() {
+        // A shell (the lease's root) runs `yes` for ~1 s, reaps it, and stays alive: its tree used ~1 s.
+        let mut child = Command::new("sh")
+            .args(["-c", "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; sleep 2"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let root = child.id() as i32;
+        let a = cpu_sample(&[root]);
+        thread::sleep(Duration::from_millis(1600));
+        let b = cpu_sample(&[root]);
+        let ours = b.trees[&root] - a.trees.get(&root).copied().unwrap_or(0.0);
+        assert!((0.7..1.4).contains(&ours), "tree cpu {ours}");
+        assert!(b.busy - a.busy >= ours * 0.9, "busy {} < tree {ours}", b.busy - a.busy);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
     fn water_fill() {
         // Two equal gate leases split 14 evenly.
         assert_eq!(
