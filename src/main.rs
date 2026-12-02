@@ -1233,6 +1233,9 @@ fn workers(mb: usize, max: usize, key: Option<String>, enforce: bool, cmd: &[Str
             .into();
         pre.push(format!("MemoryMax={}M", n * mb * 3 / 2));
         pre.extend(["-p", "MemorySwapMax=0", "--"].map(String::from));
+        // Chromium moves itself into a scope of its own over the session bus, escaping the cap; without
+        // a bus it stays. (systemd-run itself needs the bus, so this goes on the command inside.)
+        pre.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
         argv.splice(0..0, pre);
     }
     let mut c = Command::new(&argv[0]);
