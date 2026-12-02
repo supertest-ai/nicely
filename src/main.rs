@@ -269,7 +269,11 @@ impl Server {
     /// Tokens a waiting lease of this rank may be admitted with: free ones, and for an interactive
     /// lease credit up to `reserve` beyond the pool. (Running leases grow from free tokens only.)
     fn available(&self, rank: u8) -> usize {
-        let limit = if rank == 0 { self.pool + self.reserve } else { self.pool };
+        let limit = if rank == 0 {
+            self.pool + self.reserve
+        } else {
+            self.pool
+        };
         limit.saturating_sub(self.granted())
     }
 
@@ -296,9 +300,10 @@ impl Server {
         let ambient = (runnable - 1.0 - in_use as f64).max(0.0);
         self.sample = (runnable, in_use, ambient, psi);
         if let Some(p) = self.ctl.step(ambient, self.pool)
-            && self.feedback {
-                self.resize(p);
-            }
+            && self.feedback
+        {
+            self.resize(p);
+        }
     }
 
     fn log(&mut self, line: String) {
@@ -393,17 +398,19 @@ impl Server {
             // A busy lease re-reads each released token at once, so a nonblocking read at a tick
             // almost never sees one. Queue a blocking reader alongside the lease's own processes.
             let l = self.leases.get_mut(id).unwrap();
-            if !l.taker && l.granted > l.target.max(1)
-                && let (Some(tx), Ok(mut f)) = (self.tx.clone(), File::open(&l.path)) {
-                    l.taker = true;
-                    let id = *id;
-                    thread::spawn(move || {
-                        let mut b = [0u8; 1];
-                        if f.read(&mut b).unwrap_or(0) == 1 {
-                            let _ = tx.send(Ev::Taken { id });
-                        }
-                    });
-                }
+            if !l.taker
+                && l.granted > l.target.max(1)
+                && let (Some(tx), Ok(mut f)) = (self.tx.clone(), File::open(&l.path))
+            {
+                l.taker = true;
+                let id = *id;
+                thread::spawn(move || {
+                    let mut b = [0u8; 1];
+                    if f.read(&mut b).unwrap_or(0) == 1 {
+                        let _ = tx.send(Ev::Taken { id });
+                    }
+                });
+            }
         }
 
         // Pass 1, in (priority, arrival) order: admit waiting leases whose share is >= 1 and top up
@@ -521,9 +528,10 @@ impl Server {
             let _ = std::fs::remove_file(&l.path);
         }
         if !l.done
-            && let Some(pg) = l.pgid {
-                unsafe { libc::killpg(pg, libc::SIGTERM) };
-            }
+            && let Some(pg) = l.pgid
+        {
+            unsafe { libc::killpg(pg, libc::SIGTERM) };
+        }
         let (g, done, pg) = (l.granted, l.done, l.pgid.unwrap_or(0));
         self.log(format!(
             "\"ev\":\"end\",\"id\":{id},\"reclaimed\":{g},\"clean\":{done},\"pgid\":{pg},\"free\":{}",
@@ -1035,7 +1043,11 @@ mod tests {
         let mut c = Ctl::new(14, 4, 0.0);
         let mut pool = 14;
         for i in 0..600 {
-            let a = if i % 6 == 0 || i % 12 == 1 { 100.0 } else { 1.0 };
+            let a = if i % 6 == 0 || i % 12 == 1 {
+                100.0
+            } else {
+                1.0
+            };
             assert_eq!(c.step(a, pool), None, "sample {i}");
         }
         assert_eq!(pool, 14);
@@ -1068,7 +1080,11 @@ mod tests {
             s.schedule();
             assert_eq!((s.leases[&1].granted, s.free), (4, 0));
             // Its workers hold every token: nothing sits free in the fifo.
-            let mut f = OpenOptions::new().read(true).write(true).open(&s.leases[&1].path).unwrap();
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&s.leases[&1].path)
+                .unwrap();
             f.read_exact(&mut [0u8; 3]).unwrap();
             add(&mut s, 2, 0, 4, 2);
             add(&mut s, 3, 0, 4, 2);
