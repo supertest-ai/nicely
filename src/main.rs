@@ -7,6 +7,17 @@
 //! share from free pool tokens and takes back only *free* tokens (never kills) from leases above it.
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
+//!
+//! Priority reserve (`--reserve R`): an implicit token can't be taken back, so an interactive lease
+//! arriving at a full pool would wait for a whole lease to end. Instead it is admitted at once with
+//! its implicit token on credit, as long as the pool is overcommitted by fewer than R tokens; the
+//! debt is repaid from the next tokens other leases release (they are over their share by then).
+//!
+//! Feedback (`--feedback`): every second the server counts runnable threads machine-wide and subtracts
+//! the tokens its leases have in use; what is left (minus `--baseline`) is ungoverned demand. Smoothed
+//! over ~10 s, it sets the pool's effective size, nominal - ambient, never below `--floor`, changed only
+//! when at least BAND away for a dwell (5 s to shrink, 15 s to grow). Shrinking takes back only free
+//! tokens; tokens over the new size are debt until released.
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -21,6 +32,105 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TICK: Duration = Duration::from_millis(20);
+const SHRINK_DWELL: u32 = 5;
+const GROW_DWELL: u32 = 15;
+const BAND: usize = 2;
+/// 1 - exp(-1/10): a 10 s time constant at one sample a second, like PSI's avg10.
+const EMA_ALPHA: f64 = 0.095;
+
+/// Pool-size controller fed one ambient-demand sample (runnable threads holding no token) a second.
+struct Ctl {
+    nominal: usize,
+    floor: usize,
+    baseline: f64,
+    ambient: f64,
+    dir: i8,
+    dwell: u32,
+}
+
+impl Ctl {
+    fn new(nominal: usize, floor: usize, baseline: f64) -> Self {
+        Ctl {
+            nominal,
+            floor: floor.clamp(1, nominal),
+            baseline,
+            ambient: 0.0,
+            dir: 0,
+            dwell: 0,
+        }
+    }
+
+    fn target(&self) -> usize {
+        (self.nominal as f64 - self.ambient)
+            .round()
+            .clamp(self.floor as f64, self.nominal as f64) as usize
+    }
+
+    /// Returns a new pool size once the smoothed target has stayed far enough from `pool` long enough.
+    fn step(&mut self, ambient: f64, pool: usize) -> Option<usize> {
+        self.ambient += EMA_ALPHA * ((ambient - self.baseline).max(0.0) - self.ambient);
+        let t = self.target();
+        let dir: i8 = if t < pool && (pool - t >= BAND || t == self.floor) {
+            -1
+        } else if t > pool && (t - pool >= BAND || t == self.nominal) {
+            1
+        } else {
+            0
+        };
+        if dir != self.dir {
+            self.dir = dir;
+            self.dwell = 0;
+        }
+        if dir == 0 {
+            return None;
+        }
+        self.dwell += 1;
+        if self.dwell < if dir < 0 { SHRINK_DWELL } else { GROW_DWELL } {
+            return None;
+        }
+        self.dwell = 0;
+        Some(t)
+    }
+}
+
+/// Runnable threads machine-wide (running or waiting for a CPU), counting the caller.
+#[cfg(target_os = "macos")]
+fn runnable() -> f64 {
+    let mut pids = vec![0i32; 8192];
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32) };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+    let mut sum = 0i64;
+    for &pid in &pids[..n.max(0) as usize] {
+        let mut ti: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        // Fails for other users' processes (root daemons): those go uncounted.
+        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut ti).cast(), size) }
+            == size
+        {
+            sum += ti.pti_numrunning as i64;
+        }
+    }
+    sum as f64
+}
+
+#[cfg(target_os = "linux")]
+fn runnable() -> f64 {
+    std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("procs_running ")?.trim().parse().ok())
+        })
+        .unwrap_or(0.0)
+}
+
+/// Linux PSI `cpu some avg10` (percent), logged next to the count. None elsewhere.
+fn psi_some10() -> Option<f64> {
+    let s = std::fs::read_to_string("/proc/pressure/cpu").ok()?;
+    s.lines()
+        .next()?
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("avg10=")?.parse().ok())
+}
 
 fn uid() -> u32 {
     unsafe { libc::getuid() }
@@ -48,19 +158,42 @@ fn class(c: &str) -> Option<(u8, u32)> {
 }
 
 fn now_ms() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
 }
 
 // ---------------------------------------------------------------- server
 
 enum Ev {
-    Req { id: u64, want: usize, class: String, stream: UnixStream },
-    Pgid { id: u64, pgid: i32 },
-    Done { id: u64 },
-    Gone { id: u64 },
-    Status { stream: UnixStream },
+    Req {
+        id: u64,
+        want: usize,
+        class: String,
+        stream: UnixStream,
+    },
+    Pgid {
+        id: u64,
+        pgid: i32,
+    },
+    Done {
+        id: u64,
+    },
+    Gone {
+        id: u64,
+    },
+    Status {
+        stream: UnixStream,
+    },
     /// A taker thread read a token released in a lease's fifo.
-    Taken { id: u64 },
+    Taken {
+        id: u64,
+    },
+    Sample {
+        runnable: f64,
+        psi: Option<f64>,
+    },
 }
 
 struct Lease {
@@ -98,8 +231,15 @@ impl Lease {
 }
 
 struct Server {
+    /// Effective size: the nominal size, or less while the feedback loop sees ungoverned demand.
     pool: usize,
-    free: usize,
+    /// pool - tokens granted. Negative: overcommitted (interactive credit, or a shrink), repaid first.
+    free: isize,
+    reserve: usize,
+    ctl: Ctl,
+    feedback: bool,
+    /// Last sample: runnable threads, tokens in use, raw ambient, PSI.
+    sample: (f64, usize, f64, Option<f64>),
     leases: HashMap<u64, Lease>,
     log: Option<File>,
     seq: u64,
@@ -107,6 +247,54 @@ struct Server {
 }
 
 impl Server {
+    fn new(pool: usize, reserve: usize) -> Self {
+        Server {
+            pool,
+            free: pool as isize,
+            reserve,
+            ctl: Ctl::new(pool, (pool / 4).max(1), 0.0),
+            feedback: false,
+            sample: (0.0, 0, 0.0, None),
+            leases: HashMap::new(),
+            log: None,
+            seq: 0,
+            tx: None,
+        }
+    }
+
+    fn granted(&self) -> usize {
+        self.leases.values().map(|l| l.granted).sum()
+    }
+
+    fn in_use(&self) -> usize {
+        self.leases
+            .values()
+            .filter(|l| l.active())
+            .map(|l| l.granted.saturating_sub(l.free_in_fifo()))
+            .sum()
+    }
+
+    fn resize(&mut self, pool: usize) {
+        self.free += pool as isize - self.pool as isize;
+        let (from, free) = (self.pool, self.free);
+        self.pool = pool;
+        self.log(format!(
+            "\"ev\":\"resize\",\"from\":{from},\"to\":{pool},\"free\":{free}"
+        ));
+    }
+
+    fn on_sample(&mut self, runnable: f64, psi: Option<f64>) {
+        let in_use = self.in_use();
+        // The sampling thread itself is one of the runnable threads.
+        let ambient = (runnable - 1.0 - in_use as f64).max(0.0);
+        self.sample = (runnable, in_use, ambient, psi);
+        if let Some(p) = self.ctl.step(ambient, self.pool) {
+            if self.feedback {
+                self.resize(p);
+            }
+        }
+    }
+
     fn log(&mut self, line: String) {
         if let Some(f) = &mut self.log {
             let _ = writeln!(f, "{{\"t\":{},{}}}", now_ms(), line);
@@ -169,7 +357,10 @@ impl Server {
         let mut ids: Vec<u64> = self.leases.keys().copied().collect();
         ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
         // A lease is needy while it holds less than its share, whether it waits or runs.
-        let needy = ids.iter().any(|id| self.leases[id].granted < self.leases[id].target);
+        let needy = self.free < 0
+            || ids
+                .iter()
+                .any(|id| self.leases[id].granted < self.leases[id].target);
 
         // Take back free tokens from leases above their share (never the implicit one), only for
         // a needy lease: otherwise a lease topped up beyond its share would churn every tick.
@@ -187,9 +378,11 @@ impl Server {
             let n = f.read(&mut buf).unwrap_or(0);
             if n > 0 {
                 l.granted -= n;
-                self.free += n;
+                self.free += n as isize;
                 let g = l.granted;
-                self.log(format!("\"ev\":\"reclaim\",\"id\":{id},\"n\":{n},\"granted\":{g}"));
+                self.log(format!(
+                    "\"ev\":\"reclaim\",\"id\":{id},\"n\":{n},\"granted\":{g}"
+                ));
             }
             // A busy lease re-reads each released token at once, so a nonblocking read at a tick
             // almost never sees one. Queue a blocking reader alongside the lease's own processes.
@@ -215,20 +408,24 @@ impl Server {
                 break;
             }
             for id in &ids {
-                if self.free == 0 {
-                    break;
-                }
                 if !self.leases[id].active() {
-                    let target = self.leases[id].target;
+                    let (target, rank) = (self.leases[id].target, self.leases[id].rank);
                     if beyond_share || target == 0 {
                         continue;
                     }
-                    let g = target.min(self.free);
+                    let g = if self.free > 0 {
+                        target.min(self.free as usize)
+                    } else if rank == 0 && self.granted() < self.pool + self.reserve {
+                        1 // interactive: its implicit token on credit
+                    } else {
+                        continue;
+                    };
                     match self.open_fifo(*id, g) {
                         Ok(()) => {
-                            self.free -= g;
+                            self.free -= g as isize;
                             let l = &self.leases[id];
-                            let (cls, want, waited) = (l.class.clone(), l.want, l.asked.elapsed().as_millis());
+                            let (cls, want, waited) =
+                                (l.class.clone(), l.want, l.asked.elapsed().as_millis());
                             self.log(format!(
                                 "\"ev\":\"admit\",\"id\":{id},\"class\":\"{cls}\",\"want\":{want},\"granted\":{g},\"waited_ms\":{waited}"
                             ));
@@ -241,18 +438,23 @@ impl Server {
                     }
                     continue;
                 }
+                if self.free <= 0 {
+                    continue;
+                }
                 let l = self.leases.get_mut(id).unwrap();
                 let Some(f) = &mut l.fifo else { continue };
                 let cap = if beyond_share { l.want } else { l.target };
-                let add = cap.saturating_sub(l.granted).min(self.free);
+                let add = cap.saturating_sub(l.granted).min(self.free as usize);
                 if add == 0 {
                     continue;
                 }
                 if f.write_all(&vec![b'+'; add]).is_ok() {
                     l.granted += add;
-                    self.free -= add;
+                    self.free -= add as isize;
                     let g = l.granted;
-                    self.log(format!("\"ev\":\"grow\",\"id\":{id},\"n\":{add},\"granted\":{g}"));
+                    self.log(format!(
+                        "\"ev\":\"grow\",\"id\":{id},\"n\":{add},\"granted\":{g}"
+                    ));
                 }
             }
         }
@@ -271,7 +473,10 @@ impl Server {
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&path)?;
-        let probe = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path)?;
+        let probe = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)?;
         fifo.write_all(&vec![b'+'; granted - 1])?;
         let l = self.leases.get_mut(&id).unwrap();
         writeln!(l.stream, "GRANT {granted} {}", path.display())?;
@@ -284,20 +489,26 @@ impl Server {
 
     /// A taker got a token: keep it for the pool if the lease is still over its share.
     fn taken(&mut self, id: u64) {
-        let Some(l) = self.leases.get_mut(&id) else { return };
+        let Some(l) = self.leases.get_mut(&id) else {
+            return;
+        };
         l.taker = false;
         if l.granted > l.target.max(1) {
             l.granted -= 1;
             self.free += 1;
             let g = l.granted;
-            self.log(format!("\"ev\":\"reclaim\",\"id\":{id},\"n\":1,\"granted\":{g},\"by\":\"taker\""));
+            self.log(format!(
+                "\"ev\":\"reclaim\",\"id\":{id},\"n\":1,\"granted\":{g},\"by\":\"taker\""
+            ));
         } else if let Some(f) = &mut l.fifo {
             let _ = f.write_all(b"+");
         }
     }
 
     fn end(&mut self, id: u64) {
-        let Some(mut l) = self.leases.remove(&id) else { return };
+        let Some(mut l) = self.leases.remove(&id) else {
+            return;
+        };
         if l.taker {
             // Wake the taker; the lease's tokens are all credited below.
             if let Some(f) = &mut l.fifo {
@@ -306,7 +517,7 @@ impl Server {
         }
         if l.active() {
             // Whatever was in flight comes back: the fifo dies with the lease.
-            self.free += l.granted;
+            self.free += l.granted as isize;
             let _ = std::fs::remove_file(&l.path);
         }
         if !l.done {
@@ -322,7 +533,10 @@ impl Server {
     }
 
     fn status(&self) -> String {
-        let mut s = format!("pool {} free {}\n", self.pool, self.free);
+        let mut s = format!(
+            "pool {} (nominal {}) free {} reserve {} ambient {:.1}\n",
+            self.pool, self.ctl.nominal, self.free, self.reserve, self.ctl.ambient
+        );
         let mut ids: Vec<&u64> = self.leases.keys().collect();
         ids.sort();
         for id in ids {
@@ -356,9 +570,13 @@ impl Server {
             })
             .collect();
         let waiting = self.leases.values().filter(|l| !l.active()).count();
+        let (runnable, in_use, ambient, psi) = self.sample;
+        let psi = psi.map_or("null".to_string(), |p| p.to_string());
         format!(
-            "\"ev\":\"state\",\"free\":{},\"waiting\":{waiting},\"leases\":[{}]",
+            "\"ev\":\"state\",\"pool\":{},\"free\":{},\"waiting\":{waiting},\"runnable\":{runnable},\"in_use\":{in_use},\"ambient\":{ambient},\"ambient_ema\":{:.2},\"psi_some10\":{psi},\"leases\":[{}]",
+            self.pool,
             self.free,
+            self.ctl.ambient,
             leases.join(",")
         )
     }
@@ -384,7 +602,9 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
             },
             ["PGID", p] => p.parse().ok().map(|pgid| Ev::Pgid { id, pgid }),
             ["DONE"] => Some(Ev::Done { id }),
-            ["STATUS"] => Some(Ev::Status { stream: stream.try_clone().unwrap() }),
+            ["STATUS"] => Some(Ev::Status {
+                stream: stream.try_clone().unwrap(),
+            }),
             _ => None,
         };
         if let Some(ev) = ev {
@@ -395,7 +615,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
     let _ = tx.send(Ev::Gone { id });
 }
 
-fn serve(pool: usize) -> io::Result<()> {
+fn serve(mut s: Server) -> io::Result<()> {
     let dir = runtime_dir();
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -405,7 +625,15 @@ fn serve(pool: usize) -> io::Result<()> {
     let log = std::env::var_os("LEASE_LOG")
         .map(|p| OpenOptions::new().create(true).append(true).open(p))
         .transpose()?;
-    eprintln!("lease: serving {pool} tokens on {}", sock.display());
+    eprintln!(
+        "lease: serving {} tokens on {} (reserve {}, feedback {}, floor {}, baseline {})",
+        s.pool,
+        sock.display(),
+        s.reserve,
+        s.feedback,
+        s.ctl.floor,
+        s.ctl.baseline
+    );
 
     let (tx, rx) = mpsc::channel();
     {
@@ -418,11 +646,34 @@ fn serve(pool: usize) -> io::Result<()> {
         });
     }
 
-    let mut s = Server { pool, free: pool, leases: HashMap::new(), log, seq: 0, tx: Some(tx.clone()) };
+    {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                if tx
+                    .send(Ev::Sample {
+                        runnable: runnable(),
+                        psi: psi_some10(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    s.log = log;
+    s.tx = Some(tx.clone());
     let mut last_state = Instant::now();
     loop {
         match rx.recv_timeout(TICK) {
-            Ok(Ev::Req { id, want, class: c, stream }) => {
+            Ok(Ev::Req {
+                id,
+                want,
+                class: c,
+                stream,
+            }) => {
                 let (rank, weight) = class(&c).unwrap();
                 s.seq += 1;
                 s.leases.insert(
@@ -445,7 +696,9 @@ fn serve(pool: usize) -> io::Result<()> {
                         taker: false,
                     },
                 );
-                s.log(format!("\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want}"));
+                s.log(format!(
+                    "\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want}"
+                ));
             }
             Ok(Ev::Pgid { id, pgid }) => {
                 if let Some(l) = s.leases.get_mut(&id) {
@@ -459,6 +712,7 @@ fn serve(pool: usize) -> io::Result<()> {
             }
             Ok(Ev::Gone { id }) => s.end(id),
             Ok(Ev::Taken { id }) => s.taken(id),
+            Ok(Ev::Sample { runnable, psi }) => s.on_sample(runnable, psi),
             Ok(Ev::Status { mut stream }) => {
                 let _ = stream.write_all(s.status().as_bytes());
                 let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -479,7 +733,10 @@ fn serve(pool: usize) -> io::Result<()> {
 
 fn connect() -> UnixStream {
     UnixStream::connect(sock_path()).unwrap_or_else(|e| {
-        eprintln!("lease: cannot reach server at {}: {e}", sock_path().display());
+        eprintln!(
+            "lease: cannot reach server at {}: {e}",
+            sock_path().display()
+        );
         exit(70)
     })
 }
@@ -489,7 +746,9 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     let mut s = connect();
     writeln!(s, "REQ {n} {class}").unwrap();
     let mut line = String::new();
-    BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+    BufReader::new(s.try_clone().unwrap())
+        .read_line(&mut line)
+        .unwrap();
     let parts: Vec<&str> = line.split_whitespace().collect();
     match parts.as_slice() {
         ["GRANT", g, path] => (s, g.parse().unwrap(), path.to_string()),
@@ -504,7 +763,10 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
     let t0 = Instant::now();
     let (mut s, granted, path) = request(n, class);
     if std::env::var_os("LEASE_VERBOSE").is_some() {
-        eprintln!("lease: granted {granted}/{n} ({class}) after {:?}: {path}", t0.elapsed());
+        eprintln!(
+            "lease: granted {granted}/{n} ({class}) after {:?}: {path}",
+            t0.elapsed()
+        );
     }
     let flags = format!("-j --jobserver-auth=fifo:{path}");
     let mut child = Command::new(&cmd[0])
@@ -578,7 +840,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lease serve [--pool N]\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
+        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B]\n       lease sample [SECS]\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
     );
     exit(64)
 }
@@ -588,12 +850,36 @@ fn main() {
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
     match args.first().map(String::as_str) {
         Some("serve") => {
-            let pool = match args.get(1).map(String::as_str) {
-                Some("--pool") => args.get(2).and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
-                None => nproc,
-                _ => usage(),
+            let num = |i: usize| -> f64 {
+                args.get(i)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| usage())
             };
-            if let Err(e) = serve(pool) {
+            let (mut pool, mut reserve, mut floor, mut baseline, mut feedback) =
+                (nproc, None, None, 0.0, false);
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pool" => pool = num(i + 1) as usize,
+                    "--reserve" => reserve = Some(num(i + 1) as usize),
+                    "--floor" => floor = Some(num(i + 1) as usize),
+                    "--baseline" => baseline = num(i + 1),
+                    "--feedback" => {
+                        feedback = true;
+                        i += 1;
+                        continue;
+                    }
+                    _ => usage(),
+                }
+                i += 2;
+            }
+            if pool == 0 {
+                usage()
+            }
+            let mut s = Server::new(pool, reserve.unwrap_or((pool / 8).max(1)));
+            s.ctl = Ctl::new(pool, floor.unwrap_or((pool / 4).max(1)), baseline);
+            s.feedback = feedback;
+            if let Err(e) = serve(s) {
                 eprintln!("lease: {e}");
                 exit(1)
             }
@@ -603,7 +889,12 @@ fn main() {
             let mut i = 1;
             while i < args.len() && args[i] != "--" {
                 match args[i].as_str() {
-                    "-n" => n = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+                    "-n" => {
+                        n = args
+                            .get(i + 1)
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or_else(|| usage())
+                    }
                     "--class" => cls = args.get(i + 1).cloned().unwrap_or_else(|| usage()),
                     _ => usage(),
                 }
@@ -620,6 +911,23 @@ fn main() {
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             print!("{out}");
+        }
+        Some("sample") => {
+            // Runnable threads once a second (minus this one): run it on an idle machine for --baseline.
+            let secs: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30);
+            let mut v = Vec::with_capacity(secs);
+            for _ in 0..secs {
+                let r = runnable() - 1.0;
+                println!("runnable {r} psi_some10 {:?}", psi_some10());
+                v.push(r);
+                thread::sleep(Duration::from_secs(1));
+            }
+            println!(
+                "median {} p90 {} max {}",
+                pct(&mut v, 0.5),
+                pct(&mut v, 0.9),
+                pct(&mut v, 1.0)
+            );
         }
         Some("bench") => bench(args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000)),
         _ => usage(),
@@ -651,12 +959,25 @@ mod tests {
     }
 
     fn targets(pool: usize, ls: Vec<Lease>) -> Vec<usize> {
-        let mut s = Server { pool, free: pool, leases: HashMap::new(), log: None, seq: 0, tx: None };
+        let mut s = Server::new(pool, 0);
         for (i, l) in ls.into_iter().enumerate() {
             s.leases.insert(i as u64, l);
         }
         s.compute_targets();
-        (0..s.leases.len() as u64).map(|i| s.leases[&i].target).collect()
+        (0..s.leases.len() as u64)
+            .map(|i| s.leases[&i].target)
+            .collect()
+    }
+
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A private runtime dir for fifos; holds the env lock while the test runs.
+    fn rt_dir(tag: &str) -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
+        let g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("lease-{tag}-{}", std::process::id()));
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+        std::fs::create_dir_all(runtime_dir()).unwrap();
+        (g, dir)
     }
 
     /// Drives the controller with a constant raw ambient for `n` one-second samples.
@@ -701,7 +1022,10 @@ mod tests {
                 pool = p;
             }
         }
-        assert!(changes.len() <= 2 && changes.iter().all(|&(i, _)| i < 120), "{changes:?}");
+        assert!(
+            changes.len() <= 2 && changes.iter().all(|&(i, _)| i < 120),
+            "{changes:?}"
+        );
         assert!((11..=12).contains(&pool), "{pool}");
     }
 
@@ -714,9 +1038,7 @@ mod tests {
 
     #[test]
     fn interactive_borrows_within_reserve_and_releases_repay_first() {
-        let dir = std::env::temp_dir().join(format!("lease-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+        let (_g, dir) = rt_dir("t1");
         let mut peers = vec![];
         let mut add = |s: &mut Server, id: u64, rank: u8, weight: u32, want: usize| {
             let (a, b) = UnixStream::pair().unwrap();
@@ -732,7 +1054,11 @@ mod tests {
             s.schedule();
             assert_eq!((s.leases[&1].granted, s.free), (4, 0));
             // Its workers hold every token: nothing sits free in the fifo.
-            let mut f = OpenOptions::new().read(true).write(true).open(&s.leases[&1].path).unwrap();
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&s.leases[&1].path)
+                .unwrap();
             f.read_exact(&mut [0u8; 3]).unwrap();
             add(&mut s, 2, 0, 4, 2);
             add(&mut s, 3, 0, 4, 2);
@@ -757,16 +1083,18 @@ mod tests {
 
     #[test]
     fn shrinking_takes_back_only_free_tokens_and_counts_the_rest_as_debt() {
-        let dir = std::env::temp_dir().join(format!("lease-test2-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (_g, dir) = rt_dir("t2");
         let (a, _b) = UnixStream::pair().unwrap();
         let mut s = Server::new(8, 0);
         let mut l = lease(1, 2, 8, 1);
         l.stream = a;
         s.leases.insert(1, l);
-        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
         s.schedule();
-        let mut f = OpenOptions::new().read(true).write(true).open(&s.leases[&1].path).unwrap();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&s.leases[&1].path)
+            .unwrap();
         f.read_exact(&mut [0u8; 5]).unwrap(); // 6 busy (5 + implicit), 2 free in the fifo
         s.resize(4);
         s.schedule();
@@ -781,13 +1109,25 @@ mod tests {
     #[test]
     fn water_fill() {
         // Two equal gate leases split 14 evenly.
-        assert_eq!(targets(14, vec![lease(1, 2, 14, 1), lease(1, 2, 14, 2)]), vec![7, 7]);
+        assert_eq!(
+            targets(14, vec![lease(1, 2, 14, 1), lease(1, 2, 14, 2)]),
+            vec![7, 7]
+        );
         // A small lease is capped at its want; the rest goes to the big one.
-        assert_eq!(targets(14, vec![lease(1, 2, 2, 1), lease(1, 2, 14, 2)]), vec![2, 12]);
+        assert_eq!(
+            targets(14, vec![lease(1, 2, 2, 1), lease(1, 2, 14, 2)]),
+            vec![2, 12]
+        );
         // Interactive (4) vs background (1): 4:1.
-        assert_eq!(targets(10, vec![lease(2, 1, 10, 1), lease(0, 4, 10, 2)]), vec![2, 8]);
+        assert_eq!(
+            targets(10, vec![lease(2, 1, 10, 1), lease(0, 4, 10, 2)]),
+            vec![2, 8]
+        );
         // Never more than the pool in total.
-        let t = targets(14, vec![lease(1, 2, 14, 1), lease(1, 2, 14, 2), lease(1, 2, 14, 3)]);
+        let t = targets(
+            14,
+            vec![lease(1, 2, 14, 1), lease(1, 2, 14, 2), lease(1, 2, 14, 3)],
+        );
         assert_eq!(t.iter().sum::<usize>(), 14);
     }
 }
