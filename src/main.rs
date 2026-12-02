@@ -13,8 +13,8 @@
 //! its implicit token on credit, as long as the pool is overcommitted by fewer than R tokens; the
 //! debt is repaid from the next tokens other leases release (they are over their share by then).
 //!
-//! Feedback (`--feedback`): every second the server counts runnable threads machine-wide and subtracts
-//! the tokens its leases have in use; what is left (minus `--baseline`) is ungoverned demand. Median of
+//! Feedback (`--feedback`): every second the server measures busy cores machine-wide and subtracts the
+//! cores its leases' process trees used; what is left (minus `--baseline`) is ungoverned demand. Median of
 //! the last 5 s, then smoothed over ~10 s, it sets the pool's effective size, nominal - ambient, never below `--floor`, changed only
 //! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
 //! tokens; tokens over the new size are debt until released.
@@ -38,7 +38,7 @@ const BAND: usize = 2;
 /// 1 - exp(-1/10): a 10 s time constant at one sample a second, like PSI's avg10.
 const EMA_ALPHA: f64 = 0.095;
 
-/// Pool-size controller fed one ambient-demand sample (runnable threads holding no token) a second.
+/// Pool-size controller fed one ambient-demand sample (busy cores not used by our leases) a second.
 struct Ctl {
     nominal: usize,
     floor: usize,
@@ -103,34 +103,127 @@ impl Ctl {
     }
 }
 
-/// Runnable threads machine-wide (running or waiting for a CPU), counting the caller.
-#[cfg(target_os = "macos")]
-fn runnable() -> f64 {
-    let mut pids = vec![0i32; 8192];
-    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32) };
-    let size = std::mem::size_of::<libc::proc_taskinfo>() as i32;
-    let mut sum = 0i64;
-    for &pid in &pids[..n.max(0) as usize] {
-        let mut ti: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-        // Fails for other users' processes (root daemons): those go uncounted.
-        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut ti).cast(), size) }
-            == size
-        {
-            sum += ti.pti_numrunning as i64;
-        }
-    }
-    sum as f64
+/// CPU seconds since boot: the whole machine's busy time, and per lease root the time of its live
+/// process tree (each process's own time plus that of the children it has reaped).
+struct CpuSample {
+    busy: f64,
+    trees: HashMap<i32, f64>,
 }
 
-#[cfg(target_os = "linux")]
-fn runnable() -> f64 {
-    std::fs::read_to_string("/proc/stat")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("procs_running ")?.trim().parse().ok())
+/// pid -> (ppid, own + reaped children CPU seconds), for this user's processes.
+#[allow(deprecated)] // libc's mach bindings point at the mach2 crate; not worth a dependency for 3 calls
+fn proc_table() -> HashMap<i32, (i32, f64)> {
+    let mut t = HashMap::new();
+    #[cfg(target_os = "macos")]
+    {
+        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+        unsafe { libc::mach_timebase_info(&mut tb) };
+        let tick = tb.numer as f64 / tb.denom as f64 / 1e9; // rusage times are mach ticks on arm64
+        let mut pids = vec![0i32; 8192];
+        let n =
+            unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32) };
+        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        for &pid in &pids[..n.max(0) as usize] {
+            let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+            // Both fail for other users' processes, which can't be in our trees anyway.
+            if unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), bsz)
+            } == bsz
+                && unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) }
+                    == 0
+            {
+                let ticks = ru.ri_user_time
+                    + ru.ri_system_time
+                    + ru.ri_child_user_time
+                    + ru.ri_child_system_time;
+                t.insert(pid, (bi.pbi_ppid as i32, ticks as f64 * tick));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // Fields after the parenthesised command: state ppid ... utime(12) stime cutime cstime.
+            let f: Vec<&str> = stat[stat.rfind(')').map_or(0, |i| i + 2)..]
+                .split(' ')
+                .collect();
+            if f.len() > 14 {
+                let n = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
+                t.insert(pid, (n(1) as i32, (n(11) + n(12) + n(13) + n(14)) / hz));
+            }
+        }
+    }
+    t
+}
+
+#[allow(deprecated)]
+fn machine_busy() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
+        let mut count =
+            (std::mem::size_of::<libc::host_cpu_load_info>() / 4) as libc::mach_msg_type_number_t;
+        unsafe {
+            libc::host_statistics(
+                libc::mach_host_self(),
+                libc::HOST_CPU_LOAD_INFO,
+                (&raw mut info).cast(),
+                &mut count,
+            )
+        };
+        let t = info.cpu_ticks; // user, system, idle, nice
+        (t[0] + t[1] + t[3]) as f64 / 100.0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        let s = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+        let f: Vec<f64> = s
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .skip(1)
+            .map(|v| v.parse().unwrap_or(0.0))
+            .collect();
+        // user nice system idle iowait irq softirq steal
+        [0, 1, 2, 5, 6, 7]
+            .iter()
+            .map(|&i| f.get(i).copied().unwrap_or(0.0))
+            .sum::<f64>()
+            / hz
+    }
+}
+
+fn cpu_sample(roots: &[i32]) -> CpuSample {
+    let table = proc_table();
+    let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (&pid, &(ppid, _)) in &table {
+        kids.entry(ppid).or_default().push(pid);
+    }
+    let trees = roots
+        .iter()
+        .map(|&root| {
+            let (mut sum, mut stack) = (0.0, vec![root]);
+            while let Some(p) = stack.pop() {
+                sum += table.get(&p).map_or(0.0, |e| e.1);
+                stack.extend(kids.get(&p).into_iter().flatten());
+            }
+            (root, sum)
         })
-        .unwrap_or(0.0)
+        .collect();
+    CpuSample {
+        busy: machine_busy(),
+        trees,
+    }
 }
 
 /// Linux PSI `cpu some avg10` (percent), logged next to the count. None elsewhere.
@@ -200,10 +293,8 @@ enum Ev {
     Taken {
         id: u64,
     },
-    Sample {
-        runnable: f64,
-        psi: Option<f64>,
-    },
+    /// Once a second: measure CPU and feed the pool-size controller.
+    Tick,
 }
 
 struct Lease {
@@ -248,8 +339,9 @@ struct Server {
     reserve: usize,
     ctl: Ctl,
     feedback: bool,
-    /// Last sample: runnable threads, tokens in use, raw ambient, PSI.
-    sample: (f64, usize, f64, Option<f64>),
+    last_cpu: Option<(Instant, CpuSample)>,
+    /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
+    sample: (f64, f64, usize, Option<f64>),
     leases: HashMap<u64, Lease>,
     log: Option<File>,
     seq: u64,
@@ -264,7 +356,8 @@ impl Server {
             reserve,
             ctl: Ctl::new(pool, (pool / 4).max(1), 0.0),
             feedback: false,
-            sample: (0.0, 0, 0.0, None),
+            last_cpu: None,
+            sample: (0.0, 0.0, 0, None),
             leases: HashMap::new(),
             log: None,
             seq: 0,
@@ -304,11 +397,27 @@ impl Server {
         ));
     }
 
-    fn on_sample(&mut self, runnable: f64, psi: Option<f64>) {
-        let in_use = self.in_use();
-        // The sampling thread itself is one of the runnable threads.
-        let ambient = (runnable - 1.0 - in_use as f64).max(0.0);
-        self.sample = (runnable, in_use, ambient, psi);
+    /// Ambient = busy cores machine-wide minus the cores our leases' process trees used, over the
+    /// last second. Under contention the kernel shares CPUs fairly, so this converges on what
+    /// ungoverned work wants; momentary queueing of other processes doesn't count.
+    fn on_tick(&mut self) {
+        let roots: Vec<i32> = self.leases.values().filter_map(|l| l.pgid).collect();
+        let now = (Instant::now(), cpu_sample(&roots));
+        let Some((t0, prev)) = self.last_cpu.replace(now) else {
+            return;
+        };
+        let (t1, cur) = self.last_cpu.as_ref().unwrap();
+        let dt = t1.duration_since(t0).as_secs_f64();
+        let busy = (cur.busy - prev.busy) / dt;
+        // Only trees seen at both ends: a lease that just started or ended has no interval.
+        let ours: f64 = cur
+            .trees
+            .iter()
+            .filter_map(|(r, c)| Some((c - prev.trees.get(r)?).max(0.0)))
+            .sum::<f64>()
+            / dt;
+        let ambient = (busy - ours).max(0.0);
+        self.sample = (busy, ours, self.in_use(), psi_some10());
         if let Some(p) = self.ctl.step(ambient, self.pool)
             && self.feedback
         {
@@ -587,10 +696,10 @@ impl Server {
             })
             .collect();
         let waiting = self.leases.values().filter(|l| !l.active()).count();
-        let (runnable, in_use, ambient, psi) = self.sample;
+        let (busy, ours, in_use, psi) = self.sample;
         let psi = psi.map_or("null".to_string(), |p| p.to_string());
         format!(
-            "\"ev\":\"state\",\"pool\":{},\"free\":{},\"waiting\":{waiting},\"runnable\":{runnable},\"in_use\":{in_use},\"ambient\":{ambient},\"ambient_ema\":{:.2},\"psi_some10\":{psi},\"leases\":[{}]",
+            "\"ev\":\"state\",\"pool\":{},\"free\":{},\"waiting\":{waiting},\"busy\":{busy:.2},\"ours\":{ours:.2},\"in_use\":{in_use},\"ambient_ema\":{:.2},\"psi_some10\":{psi},\"leases\":[{}]",
             self.pool,
             self.free,
             self.ctl.ambient,
@@ -668,13 +777,7 @@ fn serve(mut s: Server) -> io::Result<()> {
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_secs(1));
-                if tx
-                    .send(Ev::Sample {
-                        runnable: runnable(),
-                        psi: psi_some10(),
-                    })
-                    .is_err()
-                {
+                if tx.send(Ev::Tick).is_err() {
                     return;
                 }
             }
@@ -729,7 +832,7 @@ fn serve(mut s: Server) -> io::Result<()> {
             }
             Ok(Ev::Gone { id }) => s.end(id),
             Ok(Ev::Taken { id }) => s.taken(id),
-            Ok(Ev::Sample { runnable, psi }) => s.on_sample(runnable, psi),
+            Ok(Ev::Tick) => s.on_tick(),
             Ok(Ev::Status { mut stream }) => {
                 let _ = stream.write_all(s.status().as_bytes());
                 let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -930,14 +1033,15 @@ fn main() {
             print!("{out}");
         }
         Some("sample") => {
-            // Runnable threads once a second (minus this one): run it on an idle machine for --baseline.
+            // Busy cores machine-wide once a second: run it on an idle machine for --baseline.
             let secs: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30);
             let mut v = Vec::with_capacity(secs);
             for _ in 0..secs {
-                let r = runnable() - 1.0;
-                println!("runnable {r} psi_some10 {:?}", psi_some10());
-                v.push(r);
+                let b0 = machine_busy();
                 thread::sleep(Duration::from_secs(1));
+                let r = machine_busy() - b0;
+                println!("busy_cores {r:.2} psi_some10 {:?}", psi_some10());
+                v.push(r);
             }
             println!(
                 "median {} p90 {} max {}",
@@ -1048,7 +1152,7 @@ mod tests {
 
     #[test]
     fn short_bursts_are_not_pressure() {
-        // Bursts of 100 runnable threads lasting 1-2 samples, every 6 s, over an idle background
+        // Bursts of 100 busy cores lasting 1-2 samples, every 6 s, over an idle background
         // (seen on a busy laptop): the pool never moves.
         let mut c = Ctl::new(14, 4, 0.0);
         let pool = 14;
@@ -1146,7 +1250,10 @@ mod tests {
     fn cpu_counts_a_lease_tree_including_reaped_children() {
         // A shell (the lease's root) runs `yes` for ~1 s, reaps it, and stays alive: its tree used ~1 s.
         let mut child = Command::new("sh")
-            .args(["-c", "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; sleep 2"])
+            .args([
+                "-c",
+                "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; sleep 2",
+            ])
             .process_group(0)
             .spawn()
             .unwrap();
@@ -1156,7 +1263,11 @@ mod tests {
         let b = cpu_sample(&[root]);
         let ours = b.trees[&root] - a.trees.get(&root).copied().unwrap_or(0.0);
         assert!((0.7..1.4).contains(&ours), "tree cpu {ours}");
-        assert!(b.busy - a.busy >= ours * 0.9, "busy {} < tree {ours}", b.busy - a.busy);
+        assert!(
+            b.busy - a.busy >= ours * 0.9,
+            "busy {} < tree {ours}",
+            b.busy - a.busy
+        );
         child.kill().unwrap();
         child.wait().unwrap();
     }
