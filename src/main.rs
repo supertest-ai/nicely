@@ -288,11 +288,10 @@ impl Server {
         // The sampling thread itself is one of the runnable threads.
         let ambient = (runnable - 1.0 - in_use as f64).max(0.0);
         self.sample = (runnable, in_use, ambient, psi);
-        if let Some(p) = self.ctl.step(ambient, self.pool) {
-            if self.feedback {
+        if let Some(p) = self.ctl.step(ambient, self.pool)
+            && self.feedback {
                 self.resize(p);
             }
-        }
     }
 
     fn log(&mut self, line: String) {
@@ -387,8 +386,8 @@ impl Server {
             // A busy lease re-reads each released token at once, so a nonblocking read at a tick
             // almost never sees one. Queue a blocking reader alongside the lease's own processes.
             let l = self.leases.get_mut(id).unwrap();
-            if !l.taker && l.granted > l.target.max(1) {
-                if let (Some(tx), Ok(mut f)) = (self.tx.clone(), File::open(&l.path)) {
+            if !l.taker && l.granted > l.target.max(1)
+                && let (Some(tx), Ok(mut f)) = (self.tx.clone(), File::open(&l.path)) {
                     l.taker = true;
                     let id = *id;
                     thread::spawn(move || {
@@ -398,7 +397,6 @@ impl Server {
                         }
                     });
                 }
-            }
         }
 
         // Pass 1, in (priority, arrival) order: admit waiting leases whose share is >= 1 and top up
@@ -520,11 +518,10 @@ impl Server {
             self.free += l.granted as isize;
             let _ = std::fs::remove_file(&l.path);
         }
-        if !l.done {
-            if let Some(pg) = l.pgid {
+        if !l.done
+            && let Some(pg) = l.pgid {
                 unsafe { libc::killpg(pg, libc::SIGTERM) };
             }
-        }
         let (g, done, pg) = (l.granted, l.done, l.pgid.unwrap_or(0));
         self.log(format!(
             "\"ev\":\"end\",\"id\":{id},\"reclaimed\":{g},\"clean\":{done},\"pgid\":{pg},\"free\":{}",
