@@ -1045,17 +1045,13 @@ mod tests {
             s.leases.insert(id, l);
         };
         let total = |s: &Server| s.leases.values().map(|l| l.granted).sum::<usize>();
-        for reserve in [0, 1] {
+        for reserve in [0, 1, 2] {
             let mut s = Server::new(4, reserve);
             add(&mut s, 1, 2, 1, 4);
             s.schedule();
             assert_eq!((s.leases[&1].granted, s.free), (4, 0));
             // Its workers hold every token: nothing sits free in the fifo.
-            let mut f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&s.leases[&1].path)
-                .unwrap();
+            let mut f = OpenOptions::new().read(true).write(true).open(&s.leases[&1].path).unwrap();
             f.read_exact(&mut [0u8; 3]).unwrap();
             add(&mut s, 2, 0, 4, 2);
             add(&mut s, 3, 0, 4, 2);
@@ -1064,15 +1060,17 @@ mod tests {
                 assert!(!s.leases[&2].active() && !s.leases[&3].active());
                 continue;
             }
-            // One interactive lease starts at once on credit; the overcommit is capped at the reserve.
+            // The first interactive lease starts at once with up to `reserve` tokens on credit; the
+            // pool is never overcommitted by more than the reserve.
             assert!(s.leases[&2].active() && !s.leases[&3].active());
-            assert_eq!((s.leases[&2].granted, s.free, total(&s)), (1, -1, 5));
+            assert_eq!(s.leases[&2].granted, reserve);
+            assert_eq!((s.free, total(&s)), (-(reserve as isize), 4 + reserve));
             // A token the background lease releases repays the debt; then the next one can borrow.
             f.write_all(b"+").unwrap();
             s.schedule();
             assert_eq!(s.leases[&1].granted, 3);
             assert!(s.leases[&3].active());
-            assert_eq!((s.free, total(&s)), (-1, 5));
+            assert_eq!((s.free, total(&s)), (-(reserve as isize), 4 + reserve));
         }
         drop(peers);
         let _ = std::fs::remove_dir_all(&dir);
