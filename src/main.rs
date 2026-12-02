@@ -266,6 +266,13 @@ impl Server {
         self.leases.values().map(|l| l.granted).sum()
     }
 
+    /// Tokens a waiting lease of this rank may be admitted with: free ones, and for an interactive
+    /// lease credit up to `reserve` beyond the pool. (Running leases grow from free tokens only.)
+    fn available(&self, rank: u8) -> usize {
+        let limit = if rank == 0 { self.pool + self.reserve } else { self.pool };
+        limit.saturating_sub(self.granted())
+    }
+
     fn in_use(&self) -> usize {
         self.leases
             .values()
@@ -411,13 +418,10 @@ impl Server {
                     if beyond_share || target == 0 {
                         continue;
                     }
-                    let g = if self.free > 0 {
-                        target.min(self.free as usize)
-                    } else if rank == 0 && self.granted() < self.pool + self.reserve {
-                        1 // interactive: its implicit token on credit
-                    } else {
+                    let g = target.min(self.available(rank));
+                    if g == 0 {
                         continue;
-                    };
+                    }
                     match self.open_fifo(*id, g) {
                         Ok(()) => {
                             self.free -= g as isize;
@@ -436,13 +440,11 @@ impl Server {
                     }
                     continue;
                 }
-                if self.free <= 0 {
-                    continue;
-                }
+                let avail = self.free.max(0) as usize;
                 let l = self.leases.get_mut(id).unwrap();
                 let Some(f) = &mut l.fifo else { continue };
                 let cap = if beyond_share { l.want } else { l.target };
-                let add = cap.saturating_sub(l.granted).min(self.free as usize);
+                let add = cap.saturating_sub(l.granted).min(avail);
                 if add == 0 {
                     continue;
                 }
