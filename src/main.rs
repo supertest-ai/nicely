@@ -1,0 +1,674 @@
+//! lease: a per-user CPU lease server speaking the GNU make jobserver protocol.
+//!
+//! `lease serve` owns a pool of tokens (default: core count). `lease run -n N --class C -- cmd`
+//! asks for up to N tokens and runs `cmd` with `MAKEFLAGS=-j --jobserver-auth=fifo:PATH`, where PATH
+//! is a private fifo holding the lease's tokens minus the implicit one. The server rebalances
+//! leases every tick by weight (interactive 4, gate 2, background 1): it tops up leases below their
+//! share from free pool tokens and takes back only *free* tokens (never kills) from leases above it.
+//! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
+//! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{Command, exit};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const TICK: Duration = Duration::from_millis(20);
+
+fn uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+fn runtime_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .or_else(|| std::env::var_os("TMPDIR"))
+        .unwrap_or_else(|| "/tmp".into());
+    PathBuf::from(base).join(format!("lease-{}", uid()))
+}
+
+fn sock_path() -> PathBuf {
+    std::env::var_os("LEASE_SOCK").map_or_else(|| runtime_dir().join("lease.sock"), PathBuf::from)
+}
+
+/// (admission rank, weight) of a priority class.
+fn class(c: &str) -> Option<(u8, u32)> {
+    match c {
+        "interactive" => Some((0, 4)),
+        "gate" => Some((1, 2)),
+        "background" => Some((2, 1)),
+        _ => None,
+    }
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+}
+
+// ---------------------------------------------------------------- server
+
+enum Ev {
+    Req { id: u64, want: usize, class: String, stream: UnixStream },
+    Pgid { id: u64, pgid: i32 },
+    Done { id: u64 },
+    Gone { id: u64 },
+    Status { stream: UnixStream },
+    /// A taker thread read a token released in a lease's fifo.
+    Taken { id: u64 },
+}
+
+struct Lease {
+    rank: u8,
+    weight: u32,
+    class: String,
+    want: usize,
+    /// Tokens this lease has, counting its implicit one: 1 + bytes written - bytes taken back.
+    granted: usize,
+    target: usize,
+    /// Read+write, nonblocking: keeps the fifo's bytes alive and lets us take free tokens back.
+    fifo: Option<File>,
+    /// Read-only, nonblocking: FIONREAD on macOS answers for the write side on an O_RDWR fd.
+    probe: Option<File>,
+    path: PathBuf,
+    stream: UnixStream,
+    pgid: Option<i32>,
+    done: bool,
+    seq: u64,
+    asked: Instant,
+    /// A thread is blocked reading this fifo, queued for the next released token.
+    taker: bool,
+}
+
+impl Lease {
+    fn active(&self) -> bool {
+        self.fifo.is_some()
+    }
+    fn free_in_fifo(&self) -> usize {
+        let Some(p) = &self.probe else { return 0 };
+        let mut n: libc::c_int = 0;
+        unsafe { libc::ioctl(p.as_raw_fd(), libc::FIONREAD, &mut n) };
+        n.max(0) as usize
+    }
+}
+
+struct Server {
+    pool: usize,
+    free: usize,
+    leases: HashMap<u64, Lease>,
+    log: Option<File>,
+    seq: u64,
+    tx: Option<mpsc::Sender<Ev>>,
+}
+
+impl Server {
+    fn log(&mut self, line: String) {
+        if let Some(f) = &mut self.log {
+            let _ = writeln!(f, "{{\"t\":{},{}}}", now_ms(), line);
+        }
+    }
+
+    /// Weighted water-filling of the pool over active and waiting leases, capped at `want`.
+    fn compute_targets(&mut self) {
+        let mut ids: Vec<u64> = self.leases.keys().copied().collect();
+        ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
+        let mut remaining = self.pool;
+        let mut open: Vec<u64> = ids.clone();
+        for id in &ids {
+            self.leases.get_mut(id).unwrap().target = 0;
+        }
+        loop {
+            let wsum: u32 = open.iter().map(|id| self.leases[id].weight).sum();
+            if open.is_empty() || wsum == 0 {
+                break;
+            }
+            let capped: Vec<u64> = open
+                .iter()
+                .copied()
+                .filter(|id| {
+                    let l = &self.leases[id];
+                    (l.want as u64) * (wsum as u64) <= (remaining as u64) * (l.weight as u64)
+                })
+                .collect();
+            if capped.is_empty() {
+                // Floor shares, then hand out the remainder in admission order.
+                let mut left = remaining;
+                for id in &open {
+                    let l = self.leases.get_mut(id).unwrap();
+                    l.target = remaining * l.weight as usize / wsum as usize;
+                    left -= l.target;
+                }
+                for id in open.iter().cycle().take(open.len() * 2) {
+                    if left == 0 {
+                        break;
+                    }
+                    let l = self.leases.get_mut(id).unwrap();
+                    if l.target < l.want {
+                        l.target += 1;
+                        left -= 1;
+                    }
+                }
+                break;
+            }
+            for id in capped {
+                let l = self.leases.get_mut(&id).unwrap();
+                l.target = l.want;
+                remaining -= l.want;
+                open.retain(|x| *x != id);
+            }
+        }
+    }
+
+    fn schedule(&mut self) {
+        self.compute_targets();
+        let mut ids: Vec<u64> = self.leases.keys().copied().collect();
+        ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
+        // A lease is needy while it holds less than its share, whether it waits or runs.
+        let needy = ids.iter().any(|id| self.leases[id].granted < self.leases[id].target);
+
+        // Take back free tokens from leases above their share (never the implicit one), only for
+        // a needy lease: otherwise a lease topped up beyond its share would churn every tick.
+        for id in &ids {
+            if !needy {
+                break;
+            }
+            let l = self.leases.get_mut(id).unwrap();
+            let Some(f) = &mut l.fifo else { continue };
+            let over = l.granted.saturating_sub(l.target.max(1));
+            if over == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; over];
+            let n = f.read(&mut buf).unwrap_or(0);
+            if n > 0 {
+                l.granted -= n;
+                self.free += n;
+                let g = l.granted;
+                self.log(format!("\"ev\":\"reclaim\",\"id\":{id},\"n\":{n},\"granted\":{g}"));
+            }
+            // A busy lease re-reads each released token at once, so a nonblocking read at a tick
+            // almost never sees one. Queue a blocking reader alongside the lease's own processes.
+            let l = self.leases.get_mut(id).unwrap();
+            if !l.taker && l.granted > l.target.max(1) {
+                if let (Some(tx), Ok(mut f)) = (self.tx.clone(), File::open(&l.path)) {
+                    l.taker = true;
+                    let id = *id;
+                    thread::spawn(move || {
+                        let mut b = [0u8; 1];
+                        if f.read(&mut b).unwrap_or(0) == 1 {
+                            let _ = tx.send(Ev::Taken { id });
+                        }
+                    });
+                }
+            }
+        }
+
+        // Pass 1, in (priority, arrival) order: admit waiting leases whose share is >= 1 and top up
+        // active ones to their share. Pass 2, once every lease has its share: up to what they want.
+        for beyond_share in [false, true] {
+            if beyond_share && self.leases.values().any(|l| l.granted < l.target) {
+                break;
+            }
+            for id in &ids {
+                if self.free == 0 {
+                    break;
+                }
+                if !self.leases[id].active() {
+                    let target = self.leases[id].target;
+                    if beyond_share || target == 0 {
+                        continue;
+                    }
+                    let g = target.min(self.free);
+                    match self.open_fifo(*id, g) {
+                        Ok(()) => {
+                            self.free -= g;
+                            let l = &self.leases[id];
+                            let (cls, want, waited) = (l.class.clone(), l.want, l.asked.elapsed().as_millis());
+                            self.log(format!(
+                                "\"ev\":\"admit\",\"id\":{id},\"class\":\"{cls}\",\"want\":{want},\"granted\":{g},\"waited_ms\":{waited}"
+                            ));
+                        }
+                        Err(e) => {
+                            let l = self.leases.get_mut(id).unwrap();
+                            let _ = writeln!(l.stream, "ERR {e}");
+                            let _ = l.stream.shutdown(std::net::Shutdown::Both);
+                        }
+                    }
+                    continue;
+                }
+                let l = self.leases.get_mut(id).unwrap();
+                let Some(f) = &mut l.fifo else { continue };
+                let cap = if beyond_share { l.want } else { l.target };
+                let add = cap.saturating_sub(l.granted).min(self.free);
+                if add == 0 {
+                    continue;
+                }
+                if f.write_all(&vec![b'+'; add]).is_ok() {
+                    l.granted += add;
+                    self.free -= add;
+                    let g = l.granted;
+                    self.log(format!("\"ev\":\"grow\",\"id\":{id},\"n\":{add},\"granted\":{g}"));
+                }
+            }
+        }
+    }
+
+    fn open_fifo(&mut self, id: u64, granted: usize) -> io::Result<()> {
+        let dir = runtime_dir();
+        let path = dir.join(format!("l{id}.fifo"));
+        let _ = std::fs::remove_file(&path);
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut fifo = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)?;
+        let probe = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path)?;
+        fifo.write_all(&vec![b'+'; granted - 1])?;
+        let l = self.leases.get_mut(&id).unwrap();
+        writeln!(l.stream, "GRANT {granted} {}", path.display())?;
+        l.granted = granted;
+        l.fifo = Some(fifo);
+        l.probe = Some(probe);
+        l.path = path;
+        Ok(())
+    }
+
+    /// A taker got a token: keep it for the pool if the lease is still over its share.
+    fn taken(&mut self, id: u64) {
+        let Some(l) = self.leases.get_mut(&id) else { return };
+        l.taker = false;
+        if l.granted > l.target.max(1) {
+            l.granted -= 1;
+            self.free += 1;
+            let g = l.granted;
+            self.log(format!("\"ev\":\"reclaim\",\"id\":{id},\"n\":1,\"granted\":{g},\"by\":\"taker\""));
+        } else if let Some(f) = &mut l.fifo {
+            let _ = f.write_all(b"+");
+        }
+    }
+
+    fn end(&mut self, id: u64) {
+        let Some(mut l) = self.leases.remove(&id) else { return };
+        if l.taker {
+            // Wake the taker; the lease's tokens are all credited below.
+            if let Some(f) = &mut l.fifo {
+                let _ = f.write_all(b"+");
+            }
+        }
+        if l.active() {
+            // Whatever was in flight comes back: the fifo dies with the lease.
+            self.free += l.granted;
+            let _ = std::fs::remove_file(&l.path);
+        }
+        if !l.done {
+            if let Some(pg) = l.pgid {
+                unsafe { libc::killpg(pg, libc::SIGTERM) };
+            }
+        }
+        let (g, done, pg) = (l.granted, l.done, l.pgid.unwrap_or(0));
+        self.log(format!(
+            "\"ev\":\"end\",\"id\":{id},\"reclaimed\":{g},\"clean\":{done},\"pgid\":{pg},\"free\":{}",
+            self.free
+        ));
+    }
+
+    fn status(&self) -> String {
+        let mut s = format!("pool {} free {}\n", self.pool, self.free);
+        let mut ids: Vec<&u64> = self.leases.keys().collect();
+        ids.sort();
+        for id in ids {
+            let l = &self.leases[id];
+            let state = if l.active() { "active" } else { "waiting" };
+            let infifo = l.free_in_fifo();
+            s += &format!(
+                "lease {id} {state} class {} want {} granted {} target {} in_use {}\n",
+                l.class,
+                l.want,
+                l.granted,
+                l.target,
+                if l.active() { l.granted - infifo } else { 0 }
+            );
+        }
+        s
+    }
+
+    fn state_line(&self) -> String {
+        let leases: Vec<String> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| l.active())
+            .map(|(id, l)| {
+                format!(
+                    "{{\"id\":{id},\"class\":\"{}\",\"granted\":{},\"in_use\":{}}}",
+                    l.class,
+                    l.granted,
+                    l.granted - l.free_in_fifo()
+                )
+            })
+            .collect();
+        let waiting = self.leases.values().filter(|l| !l.active()).count();
+        format!(
+            "\"ev\":\"state\",\"free\":{},\"waiting\":{waiting},\"leases\":[{}]",
+            self.free,
+            leases.join(",")
+        )
+    }
+}
+
+fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let ev = match parts.as_slice() {
+            ["REQ", n, c] => match (n.parse::<usize>(), class(c)) {
+                (Ok(want), Some(_)) if want >= 1 => Some(Ev::Req {
+                    id,
+                    want,
+                    class: c.to_string(),
+                    stream: stream.try_clone().unwrap(),
+                }),
+                _ => {
+                    let _ = writeln!(&stream, "ERR bad request");
+                    None
+                }
+            },
+            ["PGID", p] => p.parse().ok().map(|pgid| Ev::Pgid { id, pgid }),
+            ["DONE"] => Some(Ev::Done { id }),
+            ["STATUS"] => Some(Ev::Status { stream: stream.try_clone().unwrap() }),
+            _ => None,
+        };
+        if let Some(ev) = ev {
+            let _ = tx.send(ev);
+        }
+        line.clear();
+    }
+    let _ = tx.send(Ev::Gone { id });
+}
+
+fn serve(pool: usize) -> io::Result<()> {
+    let dir = runtime_dir();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let sock = sock_path();
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock)?;
+    let log = std::env::var_os("LEASE_LOG")
+        .map(|p| OpenOptions::new().create(true).append(true).open(p))
+        .transpose()?;
+    eprintln!("lease: serving {pool} tokens on {}", sock.display());
+
+    let (tx, rx) = mpsc::channel();
+    {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            for (id, stream) in listener.incoming().flatten().enumerate() {
+                let tx = tx.clone();
+                thread::spawn(move || client_thread(id as u64 + 1, stream, tx));
+            }
+        });
+    }
+
+    let mut s = Server { pool, free: pool, leases: HashMap::new(), log, seq: 0, tx: Some(tx.clone()) };
+    let mut last_state = Instant::now();
+    loop {
+        match rx.recv_timeout(TICK) {
+            Ok(Ev::Req { id, want, class: c, stream }) => {
+                let (rank, weight) = class(&c).unwrap();
+                s.seq += 1;
+                s.leases.insert(
+                    id,
+                    Lease {
+                        rank,
+                        weight,
+                        class: c.clone(),
+                        want,
+                        granted: 0,
+                        target: 0,
+                        fifo: None,
+                        probe: None,
+                        path: PathBuf::new(),
+                        stream,
+                        pgid: None,
+                        done: false,
+                        seq: s.seq,
+                        asked: Instant::now(),
+                        taker: false,
+                    },
+                );
+                s.log(format!("\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want}"));
+            }
+            Ok(Ev::Pgid { id, pgid }) => {
+                if let Some(l) = s.leases.get_mut(&id) {
+                    l.pgid = Some(pgid);
+                }
+            }
+            Ok(Ev::Done { id }) => {
+                if let Some(l) = s.leases.get_mut(&id) {
+                    l.done = true;
+                }
+            }
+            Ok(Ev::Gone { id }) => s.end(id),
+            Ok(Ev::Taken { id }) => s.taken(id),
+            Ok(Ev::Status { mut stream }) => {
+                let _ = stream.write_all(s.status().as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        s.schedule();
+        if s.log.is_some() && last_state.elapsed() >= Duration::from_secs(1) {
+            last_state = Instant::now();
+            let line = s.state_line();
+            s.log(line);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- client
+
+fn connect() -> UnixStream {
+    UnixStream::connect(sock_path()).unwrap_or_else(|e| {
+        eprintln!("lease: cannot reach server at {}: {e}", sock_path().display());
+        exit(70)
+    })
+}
+
+/// Sends REQ and blocks until GRANT. Returns (granted, fifo path, reader).
+fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
+    let mut s = connect();
+    writeln!(s, "REQ {n} {class}").unwrap();
+    let mut line = String::new();
+    BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    match parts.as_slice() {
+        ["GRANT", g, path] => (s, g.parse().unwrap(), path.to_string()),
+        _ => {
+            eprintln!("lease: server refused: {}", line.trim());
+            exit(70)
+        }
+    }
+}
+
+fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
+    let t0 = Instant::now();
+    let (mut s, granted, path) = request(n, class);
+    if std::env::var_os("LEASE_VERBOSE").is_some() {
+        eprintln!("lease: granted {granted}/{n} ({class}) after {:?}: {path}", t0.elapsed());
+    }
+    let flags = format!("-j --jobserver-auth=fifo:{path}");
+    let mut child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .env("MAKEFLAGS", &flags)
+        .env("CARGO_MAKEFLAGS", &flags)
+        .env_remove("MFLAGS")
+        .env("LEASE_GRANTED", granted.to_string())
+        .process_group(0)
+        .spawn()
+        .unwrap_or_else(|e| {
+            eprintln!("lease: {}: {e}", cmd[0]);
+            exit(127)
+        });
+    let pgid = child.id() as i32;
+    writeln!(s, "PGID {pgid}").unwrap();
+
+    let mut signals =
+        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
+    thread::spawn(move || {
+        for sig in signals.forever() {
+            unsafe { libc::killpg(pgid, sig) };
+        }
+    });
+    let status = child.wait().unwrap();
+    let _ = writeln!(s, "DONE");
+    match (status.code(), status.signal()) {
+        (Some(c), _) => c,
+        (None, Some(sig)) => 128 + sig,
+        _ => 1,
+    }
+}
+
+fn pct(v: &mut [f64], p: f64) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[((v.len() as f64 - 1.0) * p).round() as usize]
+}
+
+/// Lease round-trip (connect, REQ, GRANT, close) and, inside a lease, token acquire+release latency.
+fn bench(iters: usize) {
+    let mut rt = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t = Instant::now();
+        let (s, _, _) = request(2, "background");
+        drop(s);
+        rt.push(t.elapsed().as_secs_f64() * 1e6);
+    }
+    println!(
+        "lease round-trip us: p50 {:.0} p99 {:.0} max {:.0}",
+        pct(&mut rt, 0.5),
+        pct(&mut rt, 0.99),
+        pct(&mut rt, 1.0)
+    );
+    let (_s, _, path) = request(2, "background");
+    unsafe { std::env::set_var("MAKEFLAGS", format!("-j --jobserver-auth=fifo:{path}")) };
+    let client = unsafe { jobserver::Client::from_env() }.expect("jobserver from env");
+    let mut acq = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t = Instant::now();
+        let tok = client.acquire().unwrap();
+        drop(tok);
+        acq.push(t.elapsed().as_secs_f64() * 1e6);
+    }
+    println!(
+        "token acquire+release us: p50 {:.1} p99 {:.1} max {:.1}",
+        pct(&mut acq, 0.5),
+        pct(&mut acq, 0.99),
+        pct(&mut acq, 1.0)
+    );
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage: lease serve [--pool N]\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
+    );
+    exit(64)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let nproc = thread::available_parallelism().map_or(1, |n| n.get());
+    match args.first().map(String::as_str) {
+        Some("serve") => {
+            let pool = match args.get(1).map(String::as_str) {
+                Some("--pool") => args.get(2).and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+                None => nproc,
+                _ => usage(),
+            };
+            if let Err(e) = serve(pool) {
+                eprintln!("lease: {e}");
+                exit(1)
+            }
+        }
+        Some("run") => {
+            let (mut n, mut cls) = (nproc, "gate".to_string());
+            let mut i = 1;
+            while i < args.len() && args[i] != "--" {
+                match args[i].as_str() {
+                    "-n" => n = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+                    "--class" => cls = args.get(i + 1).cloned().unwrap_or_else(|| usage()),
+                    _ => usage(),
+                }
+                i += 2;
+            }
+            if class(&cls).is_none() || n == 0 || i + 1 >= args.len() {
+                usage()
+            }
+            exit(run(n, &cls, &args[i + 1..]))
+        }
+        Some("status") => {
+            let mut s = connect();
+            writeln!(s, "STATUS").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            print!("{out}");
+        }
+        Some("bench") => bench(args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000)),
+        _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lease(rank: u8, weight: u32, want: usize, seq: u64) -> Lease {
+        Lease {
+            rank,
+            weight,
+            class: String::new(),
+            want,
+            granted: 0,
+            target: 0,
+            fifo: None,
+            probe: None,
+            path: PathBuf::new(),
+            stream: UnixStream::pair().unwrap().0,
+            pgid: None,
+            done: false,
+            seq,
+            asked: Instant::now(),
+            taker: false,
+        }
+    }
+
+    fn targets(pool: usize, ls: Vec<Lease>) -> Vec<usize> {
+        let mut s = Server { pool, free: pool, leases: HashMap::new(), log: None, seq: 0, tx: None };
+        for (i, l) in ls.into_iter().enumerate() {
+            s.leases.insert(i as u64, l);
+        }
+        s.compute_targets();
+        (0..s.leases.len() as u64).map(|i| s.leases[&i].target).collect()
+    }
+
+    #[test]
+    fn water_fill() {
+        // Two equal gate leases split 14 evenly.
+        assert_eq!(targets(14, vec![lease(1, 2, 14, 1), lease(1, 2, 14, 2)]), vec![7, 7]);
+        // A small lease is capped at its want; the rest goes to the big one.
+        assert_eq!(targets(14, vec![lease(1, 2, 2, 1), lease(1, 2, 14, 2)]), vec![2, 12]);
+        // Interactive (4) vs background (1): 4:1.
+        assert_eq!(targets(10, vec![lease(2, 1, 10, 1), lease(0, 4, 10, 2)]), vec![2, 8]);
+        // Never more than the pool in total.
+        let t = targets(14, vec![lease(1, 2, 14, 1), lease(1, 2, 14, 2), lease(1, 2, 14, 3)]);
+        assert_eq!(t.iter().sum::<usize>(), 14);
+    }
+}
