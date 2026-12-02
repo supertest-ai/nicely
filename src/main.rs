@@ -25,9 +25,11 @@
 //! waits until at least one worker fits, and always grants one when nothing else holds memory. M is
 //! declared, or learned: each run's peak tree memory per worker is recorded per command and used,
 //! with 25% headroom, next time. The grant is the plan; `--enforce` is the guarantee: a tool whose
-//! tree outgrows 1.5x its grant is stopped (Linux: a systemd user scope with MemoryHigh = grant and
-//! MemoryMax = 1.5x grant, so the kernel reclaims and then kills inside the tool alone; macOS: the
-//! server SIGTERMs the tool's process group), instead of the machine swapping for everyone.
+//! tree outgrows 1.5x its grant is stopped (Linux: a systemd user scope with MemoryMax = 1.5x grant
+//! and MemorySwapMax = 0, so the kernel OOM-kills inside the tool alone; macOS: the server SIGTERMs
+//! the tool's process group), instead of the machine swapping for everyone. (MemoryHigh is not used:
+//! past it the kernel throttles and swaps the tool for as long as it keeps allocating, which is the
+//! slow death the cap is there to prevent, just contained.)
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1225,16 +1227,12 @@ fn workers(mb: usize, max: usize, key: Option<String>, enforce: bool, cmd: &[Str
         .map(|a| a.replace("{n}", &n.to_string()))
         .collect();
     if enforce && cfg!(target_os = "linux") {
-        // The kernel reclaims this tool alone past its grant and kills inside it past 1.5x.
+        // Past 1.5x its grant the kernel OOM-kills inside this tool alone; no swapping first.
         let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "-p"]
             .map(String::from)
             .into();
-        pre.push(format!("MemoryHigh={}M", n * mb));
-        pre.extend([
-            "-p".to_string(),
-            format!("MemoryMax={}M", n * mb * 3 / 2),
-            "--".to_string(),
-        ]);
+        pre.push(format!("MemoryMax={}M", n * mb * 3 / 2));
+        pre.extend(["-p", "MemorySwapMax=0", "--"].map(String::from));
         argv.splice(0..0, pre);
     }
     let mut c = Command::new(&argv[0]);
