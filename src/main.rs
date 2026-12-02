@@ -1623,12 +1623,16 @@ mod tests {
 
     #[test]
     fn cpu_counts_a_lease_tree_including_reaped_children() {
-        // A shell (the lease's root) runs `yes` for ~1 s, reaps it, and stays alive: its tree used ~1 s.
+        // A shell (the lease's root) runs `yes` for ~1 s, reaps it, writes its children's CPU time as
+        // the shell itself counts it (`times`), and stays alive. Whatever the machine's load, the tree
+        // measured from outside must match that.
+        let out = std::env::temp_dir().join(format!("lease-times-{}", std::process::id()));
+        let script = format!(
+            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; times > {}; sleep 2",
+            out.display()
+        );
         let mut child = Command::new("sh")
-            .args([
-                "-c",
-                "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; sleep 2",
-            ])
+            .args(["-c", &script])
             .process_group(0)
             .spawn()
             .unwrap();
@@ -1637,7 +1641,22 @@ mod tests {
         thread::sleep(Duration::from_millis(1600));
         let b = cpu_sample(&[root]);
         let ours = b.trees[&root].0 - a.trees.get(&root).map_or(0.0, |t| t.0);
-        assert!((0.7..1.4).contains(&ours), "tree cpu {ours}");
+        // "0m0.512s 0m0.004s": children's user and system time.
+        let secs: f64 = std::fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .map(|t| {
+                let (m, s) = t.trim_end_matches('s').split_once('m').unwrap();
+                m.parse::<f64>().unwrap() * 60.0 + s.parse::<f64>().unwrap()
+            })
+            .sum();
+        assert!(
+            secs > 0.05 && (ours - secs).abs() < 0.05 + secs * 0.15,
+            "tree {ours} vs times {secs}"
+        );
         assert!(
             b.busy - a.busy >= ours * 0.9,
             "busy {} < tree {ours}",
@@ -1645,6 +1664,7 @@ mod tests {
         );
         child.kill().unwrap();
         child.wait().unwrap();
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
