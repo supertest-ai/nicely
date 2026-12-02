@@ -1273,6 +1273,29 @@ mod tests {
     }
 
     #[test]
+    fn memory_grants_fit_the_budget_and_never_starve() {
+        // budget, reserved, OS-available, MB per worker, max workers, others reserved -> workers
+        assert_eq!(mem_grant(4000, 0, 10_000, 500, 6, false), 6);
+        assert_eq!(mem_grant(4000, 3000, 10_000, 500, 6, true), 2);
+        assert_eq!(mem_grant(4000, 4000, 10_000, 500, 6, true), 0); // waits for a release
+        assert_eq!(mem_grant(4000, 0, 1200, 500, 6, false), 2); // what the OS has left counts too
+        // An estimate bigger than everything still runs one worker once nothing else holds memory.
+        assert_eq!(mem_grant(4000, 0, 10_000, 9000, 6, false), 1);
+        assert_eq!(mem_grant(4000, 100, 10_000, 9000, 6, true), 0);
+    }
+
+    #[test]
+    fn learned_estimate_is_the_last_peak_per_worker_with_headroom() {
+        let mut h = HashMap::new();
+        assert_eq!(mem_estimate(&h, "k", 0), DEFAULT_WORKER_MB);
+        assert_eq!(mem_estimate(&h, "k", 700), 700); // declared wins while nothing is learned
+        h.insert("k".to_string(), 3500);
+        assert_eq!(mem_estimate(&h, "k", 0), 4375);
+        assert_eq!(mem_estimate(&h, "k", 700), 4375); // learned beats a smaller declaration
+        assert_eq!(mem_estimate(&h, "k", 5000), 5000);
+    }
+
+    #[test]
     fn water_fill() {
         // Two equal gate leases split 14 evenly.
         assert_eq!(
