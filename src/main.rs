@@ -18,6 +18,16 @@
 //! the last 5 s, then smoothed over ~10 s, it sets the pool's effective size, nominal - ambient, never below `--floor`, changed only
 //! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
 //! tokens; tokens over the new size are debt until released.
+//!
+//! Memory (`lease workers --mb M --max N -- tool ... {n}`): memory is held by resident workers, not by
+//! running tests, so it is granted per tool at start, as a worker count. The server grants
+//! n = min(N, budget left / M, OS-available / M) and holds n*M MB until the connection closes; it
+//! waits until at least one worker fits, and always grants one when nothing else holds memory. M is
+//! declared, or learned: each run's peak tree memory per worker is recorded per command and used,
+//! with 25% headroom, next time. The grant is the plan; `--enforce` is the guarantee: a tool whose
+//! tree outgrows 1.5x its grant is stopped (Linux: a systemd user scope with MemoryHigh = grant and
+//! MemoryMax = 1.5x grant, so the kernel reclaims and then kills inside the tool alone; macOS: the
+//! server SIGTERMs the tool's process group), instead of the machine swapping for everyone.
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -37,6 +47,90 @@ const GROW_DWELL: u32 = 15;
 const BAND: usize = 2;
 /// 1 - exp(-1/10): a 10 s time constant at one sample a second, like PSI's avg10.
 const EMA_ALPHA: f64 = 0.095;
+
+const DEFAULT_WORKER_MB: usize = 1024;
+
+/// Workers of `mb` each that fit now (0: wait). One always fits when nothing else holds memory.
+fn mem_grant(
+    budget: usize,
+    reserved: usize,
+    os_avail: usize,
+    mb: usize,
+    max: usize,
+    others: bool,
+) -> usize {
+    let n = (budget.saturating_sub(reserved).min(os_avail) / mb.max(1)).min(max);
+    if n == 0 && !others { 1 } else { n }
+}
+
+/// MB per worker: the last observed peak with 25% headroom, or the declared size if larger.
+fn mem_estimate(history: &HashMap<String, usize>, key: &str, declared: usize) -> usize {
+    match history.get(key) {
+        Some(&peak) => (peak * 5 / 4).max(declared),
+        None if declared > 0 => declared,
+        None => DEFAULT_WORKER_MB,
+    }
+}
+
+/// (physical, available now) memory in MB.
+#[allow(deprecated)]
+fn mem_mb() -> (usize, usize) {
+    #[cfg(target_os = "macos")]
+    {
+        let mut phys: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut phys).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        unsafe {
+            libc::host_statistics64(
+                libc::mach_host_self(),
+                libc::HOST_VM_INFO64,
+                (&raw mut vm).cast(),
+                &mut count,
+            )
+        };
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        // Free plus what the kernel can drop without writing anything out.
+        let avail = (vm.free_count + vm.inactive_count + vm.purgeable_count + vm.speculative_count)
+            as u64
+            * page;
+        ((phys >> 20) as usize, (avail >> 20) as usize)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let kb = |k: &str| {
+            s.lines()
+                .find_map(|l| {
+                    l.strip_prefix(k)?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or(0)
+        };
+        (kb("MemTotal:") >> 10, kb("MemAvailable:") >> 10)
+    }
+}
+
+fn history_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
+        });
+    base.join("lease/workers.tsv")
+}
 
 /// Pool-size controller fed one ambient-demand sample (busy cores not used by our leases) a second.
 struct Ctl {
@@ -103,16 +197,16 @@ impl Ctl {
     }
 }
 
-/// CPU seconds since boot: the whole machine's busy time, and per lease root the time of its live
-/// process tree (each process's own time plus that of the children it has reaped).
+/// CPU seconds since boot: the whole machine's busy time, and per root its live process tree's CPU
+/// time (each process's own plus that of the children it has reaped) and resident memory (KB).
 struct CpuSample {
     busy: f64,
-    trees: HashMap<i32, f64>,
+    trees: HashMap<i32, (f64, u64)>,
 }
 
-/// pid -> (ppid, own + reaped children CPU seconds), for this user's processes.
+/// pid -> (ppid, own + reaped children CPU seconds, memory KB), for this user's processes.
 #[allow(deprecated)] // libc's mach bindings point at the mach2 crate; not worth a dependency for 3 calls
-fn proc_table() -> HashMap<i32, (i32, f64)> {
+fn proc_table() -> HashMap<i32, (i32, f64, u64)> {
     let mut t = HashMap::new();
     #[cfg(target_os = "macos")]
     {
@@ -137,13 +231,22 @@ fn proc_table() -> HashMap<i32, (i32, f64)> {
                     + ru.ri_system_time
                     + ru.ri_child_user_time
                     + ru.ri_child_system_time;
-                t.insert(pid, (bi.pbi_ppid as i32, ticks as f64 * tick));
+                // phys_footprint: what the process costs in RAM, without shared clean pages.
+                t.insert(
+                    pid,
+                    (
+                        bi.pbi_ppid as i32,
+                        ticks as f64 * tick,
+                        ru.ri_phys_footprint >> 10,
+                    ),
+                );
             }
         }
     }
     #[cfg(target_os = "linux")]
     {
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        let page_kb = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024;
         for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
                 continue;
@@ -157,7 +260,14 @@ fn proc_table() -> HashMap<i32, (i32, f64)> {
                 .collect();
             if f.len() > 14 {
                 let n = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
-                t.insert(pid, (n(1) as i32, (n(11) + n(12) + n(13) + n(14)) / hz));
+                t.insert(
+                    pid,
+                    (
+                        n(1) as i32,
+                        (n(11) + n(12) + n(13) + n(14)) / hz,
+                        n(21) as u64 * page_kb,
+                    ),
+                );
             }
         }
     }
@@ -206,18 +316,21 @@ fn machine_busy() -> f64 {
 fn cpu_sample(roots: &[i32]) -> CpuSample {
     let table = proc_table();
     let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
-    for (&pid, &(ppid, _)) in &table {
+    for (&pid, &(ppid, _, _)) in &table {
         kids.entry(ppid).or_default().push(pid);
     }
     let trees = roots
         .iter()
         .map(|&root| {
-            let (mut sum, mut stack) = (0.0, vec![root]);
+            let (mut cpu, mut kb, mut stack) = (0.0, 0, vec![root]);
             while let Some(p) = stack.pop() {
-                sum += table.get(&p).map_or(0.0, |e| e.1);
+                if let Some(e) = table.get(&p) {
+                    cpu += e.1;
+                    kb += e.2;
+                }
                 stack.extend(kids.get(&p).into_iter().flatten());
             }
-            (root, sum)
+            (root, (cpu, kb))
         })
         .collect();
     CpuSample {
@@ -295,6 +408,30 @@ enum Ev {
     },
     /// Once a second: measure CPU and feed the pool-size controller.
     Tick,
+    Workers {
+        id: u64,
+        mb: usize,
+        max: usize,
+        key: String,
+        enforce: bool,
+        stream: UnixStream,
+    },
+}
+
+/// A tool's memory: `n` workers of `mb` MB, held until its connection closes.
+struct Mem {
+    declared: usize,
+    max: usize,
+    key: String,
+    enforce: bool,
+    mb: usize,
+    n: usize,
+    stream: UnixStream,
+    pgid: Option<i32>,
+    peak_kb: u64,
+    stopped: bool,
+    seq: u64,
+    asked: Instant,
 }
 
 struct Lease {
@@ -340,6 +477,10 @@ struct Server {
     ctl: Ctl,
     feedback: bool,
     last_cpu: Option<(Instant, CpuSample)>,
+    mems: HashMap<u64, Mem>,
+    mem_budget: usize,
+    /// Command key -> last observed peak MB per worker.
+    history: HashMap<String, usize>,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
     leases: HashMap<u64, Lease>,
@@ -357,6 +498,9 @@ impl Server {
             ctl: Ctl::new(pool, (pool / 4).max(1), 0.0),
             feedback: false,
             last_cpu: None,
+            mems: HashMap::new(),
+            mem_budget: mem_mb().0 * 3 / 4,
+            history: HashMap::new(),
             sample: (0.0, 0.0, 0, None),
             leases: HashMap::new(),
             log: None,
@@ -400,8 +544,78 @@ impl Server {
     /// Ambient = busy cores machine-wide minus the cores our leases' process trees used, over the
     /// last second. Under contention the kernel shares CPUs fairly, so this converges on what
     /// ungoverned work wants; momentary queueing of other processes doesn't count.
+    fn reserved_mb(&self) -> usize {
+        self.mems.values().map(|m| m.n * m.mb).sum()
+    }
+
+    /// Grants waiting tools their workers, in arrival order.
+    fn schedule_mem(&mut self) {
+        let mut ids: Vec<u64> = self
+            .mems
+            .iter()
+            .filter(|(_, m)| m.n == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        ids.sort_by_key(|id| self.mems[id].seq);
+        let avail = mem_mb().1;
+        for id in ids {
+            let reserved = self.reserved_mb();
+            let m = &self.mems[&id];
+            let mb = mem_estimate(&self.history, &m.key, m.declared);
+            let n = mem_grant(self.mem_budget, reserved, avail, mb, m.max, reserved > 0);
+            if n == 0 {
+                break;
+            }
+            let m = self.mems.get_mut(&id).unwrap();
+            (m.n, m.mb) = (n, mb);
+            let _ = writeln!(m.stream, "WORKERS {n} {mb}");
+            let (key, waited) = (m.key.clone(), m.asked.elapsed().as_millis());
+            self.log(format!(
+                "\"ev\":\"workers\",\"id\":{id},\"key\":{key:?},\"n\":{n},\"mb\":{mb},\"reserved\":{},\"budget\":{},\"avail\":{avail},\"waited_ms\":{waited}",
+                reserved + n * mb,
+                self.mem_budget
+            ));
+        }
+    }
+
+    /// Frees a tool's memory and learns its peak per worker for next time.
+    fn end_mem(&mut self, id: u64) {
+        let Some(m) = self.mems.remove(&id) else {
+            return;
+        };
+        if m.n == 0 || m.peak_kb == 0 {
+            return;
+        }
+        let per = (m.peak_kb >> 10) as usize / m.n;
+        self.history.insert(m.key.clone(), per);
+        let path = history_path();
+        let body: String = self
+            .history
+            .iter()
+            .map(|(k, v)| format!("{k}\t{v}\n"))
+            .collect();
+        let _ = std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(&path, body));
+        self.log(format!(
+            "\"ev\":\"workers_end\",\"id\":{id},\"key\":{:?},\"n\":{},\"mb\":{},\"peak_mb\":{},\"peak_per_worker_mb\":{per},\"stopped\":{}",
+            m.key,
+            m.n,
+            m.mb,
+            m.peak_kb >> 10,
+            m.stopped
+        ));
+    }
+
     fn on_tick(&mut self) {
-        let roots: Vec<i32> = self.leases.values().filter_map(|l| l.pgid).collect();
+        let roots: Vec<i32> = self
+            .leases
+            .values()
+            .filter_map(|l| l.pgid)
+            .chain(self.mems.values().filter_map(|m| m.pgid))
+            .collect();
         let now = (Instant::now(), cpu_sample(&roots));
         let Some((t0, prev)) = self.last_cpu.replace(now) else {
             return;
@@ -413,9 +627,24 @@ impl Server {
         let ours: f64 = cur
             .trees
             .iter()
-            .filter_map(|(r, c)| Some((c - prev.trees.get(r)?).max(0.0)))
+            .filter_map(|(r, c)| Some((c.0 - prev.trees.get(r)?.0).max(0.0)))
             .sum::<f64>()
             / dt;
+        let mut over = vec![];
+        for (id, m) in self.mems.iter_mut() {
+            let Some(kb) = m.pgid.and_then(|p| cur.trees.get(&p)).map(|t| t.1) else {
+                continue;
+            };
+            m.peak_kb = m.peak_kb.max(kb);
+            if m.enforce && !m.stopped && m.n > 0 && (kb >> 10) as usize > m.n * m.mb * 3 / 2 {
+                m.stopped = true;
+                unsafe { libc::killpg(m.pgid.unwrap(), libc::SIGTERM) };
+                over.push((*id, kb >> 10, m.n * m.mb));
+            }
+        }
+        for (id, mb, grant) in over {
+            self.log(format!("\"ev\":\"workers_over\",\"id\":{id},\"mb\":{mb},\"grant_mb\":{grant},\"action\":\"SIGTERM\""));
+        }
         let ambient = (busy - ours).max(0.0);
         self.sample = (busy, ours, self.in_use(), psi_some10());
         if let Some(p) = self.ctl.step(ambient, self.pool)
@@ -699,10 +928,22 @@ impl Server {
         let (busy, ours, in_use, psi) = self.sample;
         let psi = psi.map_or("null".to_string(), |p| p.to_string());
         format!(
-            "\"ev\":\"state\",\"pool\":{},\"free\":{},\"waiting\":{waiting},\"busy\":{busy:.2},\"ours\":{ours:.2},\"in_use\":{in_use},\"ambient_ema\":{:.2},\"psi_some10\":{psi},\"leases\":[{}]",
+            "\"ev\":\"state\",\"pool\":{},\"free\":{},\"waiting\":{waiting},\"busy\":{busy:.2},\"ours\":{ours:.2},\"in_use\":{in_use},\"ambient_ema\":{:.2},\"psi_some10\":{psi},\"mem_reserved\":{},\"mem_avail\":{},\"mems\":[{}],\"leases\":[{}]",
             self.pool,
             self.free,
             self.ctl.ambient,
+            self.reserved_mb(),
+            mem_mb().1,
+            self.mems
+                .iter()
+                .map(|(id, m)| format!(
+                    "{{\"id\":{id},\"n\":{},\"mb\":{},\"rss_peak_mb\":{}}}",
+                    m.n,
+                    m.mb,
+                    m.peak_kb >> 10
+                ))
+                .collect::<Vec<_>>()
+                .join(","),
             leases.join(",")
         )
     }
@@ -727,6 +968,20 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                 }
             },
             ["PGID", p] => p.parse().ok().map(|pgid| Ev::Pgid { id, pgid }),
+            ["WORKERS", mb, max, key, enforce] => match (mb.parse(), max.parse()) {
+                (Ok(mb), Ok(max)) if max >= 1 => Some(Ev::Workers {
+                    id,
+                    mb,
+                    max,
+                    key: key.to_string(),
+                    enforce: *enforce == "1",
+                    stream: stream.try_clone().unwrap(),
+                }),
+                _ => {
+                    let _ = writeln!(&stream, "ERR bad request");
+                    None
+                }
+            },
             ["DONE"] => Some(Ev::Done { id }),
             ["STATUS"] => Some(Ev::Status {
                 stream: stream.try_clone().unwrap(),
@@ -785,6 +1040,14 @@ fn serve(mut s: Server) -> io::Result<()> {
     }
     s.log = log;
     s.tx = Some(tx.clone());
+    s.history = std::fs::read_to_string(history_path())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once('\t')?;
+            Some((k.to_string(), v.parse().ok()?))
+        })
+        .collect();
     let mut last_state = Instant::now();
     loop {
         match rx.recv_timeout(TICK) {
@@ -824,13 +1087,44 @@ fn serve(mut s: Server) -> io::Result<()> {
                 if let Some(l) = s.leases.get_mut(&id) {
                     l.pgid = Some(pgid);
                 }
+                if let Some(m) = s.mems.get_mut(&id) {
+                    m.pgid = Some(pgid);
+                }
+            }
+            Ok(Ev::Workers {
+                id,
+                mb,
+                max,
+                key,
+                enforce,
+                stream,
+            }) => {
+                s.seq += 1;
+                let m = Mem {
+                    declared: mb,
+                    max,
+                    key,
+                    enforce,
+                    mb: 0,
+                    n: 0,
+                    stream,
+                    pgid: None,
+                    peak_kb: 0,
+                    stopped: false,
+                    seq: s.seq,
+                    asked: Instant::now(),
+                };
+                s.mems.insert(id, m);
             }
             Ok(Ev::Done { id }) => {
                 if let Some(l) = s.leases.get_mut(&id) {
                     l.done = true;
                 }
             }
-            Ok(Ev::Gone { id }) => s.end(id),
+            Ok(Ev::Gone { id }) => {
+                s.end(id);
+                s.end_mem(id);
+            }
             Ok(Ev::Taken { id }) => s.taken(id),
             Ok(Ev::Tick) => s.on_tick(),
             Ok(Ev::Status { mut stream }) => {
@@ -841,6 +1135,7 @@ fn serve(mut s: Server) -> io::Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
         s.schedule();
+        s.schedule_mem();
         if s.log.is_some() && last_state.elapsed() >= Duration::from_secs(1) {
             last_state = Instant::now();
             let line = s.state_line();
@@ -881,7 +1176,7 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
 
 fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
     let t0 = Instant::now();
-    let (mut s, granted, path) = request(n, class);
+    let (s, granted, path) = request(n, class);
     if std::env::var_os("LEASE_VERBOSE").is_some() {
         eprintln!(
             "lease: granted {granted}/{n} ({class}) after {:?}: {path}",
@@ -889,18 +1184,72 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
         );
     }
     let flags = format!("-j --jobserver-auth=fifo:{path}");
-    let mut child = Command::new(&cmd[0])
-        .args(&cmd[1..])
+    let mut c = Command::new(&cmd[0]);
+    c.args(&cmd[1..])
         .env("MAKEFLAGS", &flags)
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS")
-        .env("LEASE_GRANTED", granted.to_string())
-        .process_group(0)
-        .spawn()
-        .unwrap_or_else(|e| {
-            eprintln!("lease: {}: {e}", cmd[0]);
-            exit(127)
-        });
+        .env("LEASE_GRANTED", granted.to_string());
+    supervise(s, c)
+}
+
+/// `lease workers`: asks for up to `max` workers of `mb` MB, runs `cmd` with `{n}` replaced by the
+/// grant (and LEASE_WORKERS=n), and holds the memory until it exits.
+fn workers(mb: usize, max: usize, key: Option<String>, enforce: bool, cmd: &[String]) -> i32 {
+    let key = key.unwrap_or_else(|| {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        format!("{}:{}", cwd.display(), cmd.join(" "))
+    });
+    let key: String = key
+        .chars()
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect();
+    let mut s = connect();
+    writeln!(s, "WORKERS {mb} {max} {key} {}", enforce as u8).unwrap();
+    let mut line = String::new();
+    BufReader::new(s.try_clone().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let (n, mb) = match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["WORKERS", n, mb] => (n.parse::<usize>().unwrap(), mb.parse::<usize>().unwrap()),
+        _ => {
+            eprintln!("lease: server refused: {}", line.trim());
+            exit(70)
+        }
+    };
+    if std::env::var_os("LEASE_VERBOSE").is_some() {
+        eprintln!("lease: {n} workers of {mb} MB for {key}");
+    }
+    let mut argv: Vec<String> = cmd
+        .iter()
+        .map(|a| a.replace("{n}", &n.to_string()))
+        .collect();
+    if enforce && cfg!(target_os = "linux") {
+        // The kernel reclaims this tool alone past its grant and kills inside it past 1.5x.
+        let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "-p"]
+            .map(String::from)
+            .into();
+        pre.push(format!("MemoryHigh={}M", n * mb));
+        pre.extend([
+            "-p".to_string(),
+            format!("MemoryMax={}M", n * mb * 3 / 2),
+            "--".to_string(),
+        ]);
+        argv.splice(0..0, pre);
+    }
+    let mut c = Command::new(&argv[0]);
+    c.args(&argv[1..])
+        .env("LEASE_WORKERS", n.to_string())
+        .env("LEASE_WORKER_MB", mb.to_string());
+    supervise(s, c)
+}
+
+/// Runs the command in its own process group, reports it, forwards signals, says DONE at exit.
+fn supervise(mut s: UnixStream, mut c: Command) -> i32 {
+    let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
+        eprintln!("lease: {:?}: {e}", c.get_program());
+        exit(127)
+    });
     let pgid = child.id() as i32;
     writeln!(s, "PGID {pgid}").unwrap();
 
@@ -960,7 +1309,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B]\n       lease sample [SECS]\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
+        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB]\n       lease workers [--mb M] [--max N] [--key K] [--enforce] -- CMD... ({{n}} = workers granted)\n       lease sample [SECS]\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
     );
     exit(64)
 }
@@ -977,6 +1326,7 @@ fn main() {
             };
             let (mut pool, mut reserve, mut floor, mut baseline, mut feedback) =
                 (nproc, None, None, 0.0, false);
+            let mut budget = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -984,6 +1334,7 @@ fn main() {
                     "--reserve" => reserve = Some(num(i + 1) as usize),
                     "--floor" => floor = Some(num(i + 1) as usize),
                     "--baseline" => baseline = num(i + 1),
+                    "--mem-budget" => budget = Some(num(i + 1) as usize),
                     "--feedback" => {
                         feedback = true;
                         i += 1;
@@ -999,6 +1350,9 @@ fn main() {
             let mut s = Server::new(pool, reserve.unwrap_or((pool / 8).max(1)));
             s.ctl = Ctl::new(pool, floor.unwrap_or((pool / 4).max(1)), baseline);
             s.feedback = feedback;
+            if let Some(b) = budget {
+                s.mem_budget = b;
+            }
             if let Err(e) = serve(s) {
                 eprintln!("lease: {e}");
                 exit(1)
@@ -1031,6 +1385,29 @@ fn main() {
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             print!("{out}");
+        }
+        Some("workers") => {
+            let (mut mb, mut max, mut key, mut enforce) = (0, nproc, None, false);
+            let mut i = 1;
+            while i < args.len() && args[i] != "--" {
+                let v = args.get(i + 1);
+                match args[i].as_str() {
+                    "--mb" => mb = v.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+                    "--max" => max = v.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
+                    "--key" => key = v.cloned(),
+                    "--enforce" => {
+                        enforce = true;
+                        i += 1;
+                        continue;
+                    }
+                    _ => usage(),
+                }
+                i += 2;
+            }
+            if max == 0 || i + 1 >= args.len() {
+                usage()
+            }
+            exit(workers(mb, max, key, enforce, &args[i + 1..]))
         }
         Some("sample") => {
             // Busy cores machine-wide once a second: run it on an idle machine for --baseline.
@@ -1261,7 +1638,7 @@ mod tests {
         let a = cpu_sample(&[root]);
         thread::sleep(Duration::from_millis(1600));
         let b = cpu_sample(&[root]);
-        let ours = b.trees[&root] - a.trees.get(&root).copied().unwrap_or(0.0);
+        let ours = b.trees[&root].0 - a.trees.get(&root).map_or(0.0, |t| t.0);
         assert!((0.7..1.4).contains(&ours), "tree cpu {ours}");
         assert!(
             b.busy - a.busy >= ours * 0.9,
