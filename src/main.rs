@@ -1310,7 +1310,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB]\n       lease workers [--mb M] [--max N] [--key K] [--enforce] -- CMD... ({{n}} = workers granted)\n       lease sample [SECS]\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
+        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB]\n       lease workers [--mb M] [--max N] [--key K] [--enforce] -- CMD... ({{n}} = workers granted)\n       lease sample [SECS]\n       lease cpu ROOT_PID...\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
     );
     exit(64)
 }
@@ -1409,6 +1409,29 @@ fn main() {
                 usage()
             }
             exit(workers(mb, max, key, enforce, &args[i + 1..]))
+        }
+        Some("cpu") => {
+            // Every 5 s until the roots are gone: busy cores machine-wide, cores of the roots' trees.
+            let roots: Vec<i32> = args[1..].iter().filter_map(|a| a.parse().ok()).collect();
+            let mut prev = (Instant::now(), cpu_sample(&roots));
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                let cur = (Instant::now(), cpu_sample(&roots));
+                if cur.1.trees.values().all(|t| t.0 == 0.0) {
+                    break;
+                }
+                let dt = cur.0.duration_since(prev.0).as_secs_f64();
+                let busy = (cur.1.busy - prev.1.busy) / dt;
+                let ours: f64 = cur
+                    .1
+                    .trees
+                    .iter()
+                    .map(|(r, c)| (c.0 - prev.1.trees.get(r).map_or(0.0, |p| p.0)).max(0.0))
+                    .sum::<f64>()
+                    / dt;
+                println!("{busy:.2} {ours:.2} {:.2}", (busy - ours).max(0.0));
+                prev = cur;
+            }
         }
         Some("sample") => {
             // Busy cores machine-wide once a second: run it on an idle machine for --baseline.
