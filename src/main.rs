@@ -14,9 +14,9 @@
 //! debt is repaid from the next tokens other leases release (they are over their share by then).
 //!
 //! Feedback (`--feedback`): every second the server counts runnable threads machine-wide and subtracts
-//! the tokens its leases have in use; what is left (minus `--baseline`) is ungoverned demand. Smoothed
-//! over ~10 s, it sets the pool's effective size, nominal - ambient, never below `--floor`, changed only
-//! when at least BAND away for a dwell (5 s to shrink, 15 s to grow). Shrinking takes back only free
+//! the tokens its leases have in use; what is left (minus `--baseline`) is ungoverned demand. Median of
+//! the last 5 s, then smoothed over ~10 s, it sets the pool's effective size, nominal - ambient, never below `--floor`, changed only
+//! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
 //! tokens; tokens over the new size are debt until released.
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -43,6 +43,8 @@ struct Ctl {
     nominal: usize,
     floor: usize,
     baseline: f64,
+    /// The last 5 raw samples: their median feeds the average, so 1-2 s bursts don't count.
+    recent: std::collections::VecDeque<f64>,
     ambient: f64,
     dir: i8,
     dwell: u32,
@@ -54,6 +56,7 @@ impl Ctl {
             nominal,
             floor: floor.clamp(1, nominal),
             baseline,
+            recent: [0.0; 5].into(), // start from idle
             ambient: 0.0,
             dir: 0,
             dwell: 0,
@@ -68,11 +71,18 @@ impl Ctl {
 
     /// Returns a new pool size once the smoothed target has stayed far enough from `pool` long enough.
     fn step(&mut self, ambient: f64, pool: usize) -> Option<usize> {
-        self.ambient += EMA_ALPHA * ((ambient - self.baseline).max(0.0) - self.ambient);
+        self.recent.push_back((ambient - self.baseline).max(0.0));
+        if self.recent.len() > 5 {
+            self.recent.pop_front();
+        }
+        let mut w: Vec<f64> = self.recent.iter().copied().collect();
+        w.sort_by(f64::total_cmp);
+        self.ambient += EMA_ALPHA * (w[w.len() / 2] - self.ambient);
         let t = self.target();
         let dir: i8 = if t < pool && (pool - t >= BAND || t == self.floor) {
             -1
-        } else if t > pool && (t - pool >= BAND || t == self.nominal) {
+        } else if t > pool && (t - pool > BAND || t == self.nominal) {
+            // One more token of margin to grow than to shrink: noise can't walk the pool back and forth.
             1
         } else {
             0
@@ -1017,7 +1027,7 @@ mod tests {
 
     #[test]
     fn feedback_settles_under_noise() {
-        // Ambient 3 +- 1.5 per sample: the pool settles once (11 or 12) and then holds.
+        // Ambient 3 +- 1.5 per sample for ~33 min: the pool steps down and then never reverses.
         let mut c = Ctl::new(14, 4, 0.0);
         let (mut pool, mut x) = (14, 1u32);
         let mut changes = vec![];
@@ -1030,10 +1040,10 @@ mod tests {
             }
         }
         assert!(
-            changes.len() <= 2 && changes.iter().all(|&(i, _)| i < 120),
+            changes.len() <= 3 && changes.windows(2).all(|w| w[1].1 < w[0].1),
             "{changes:?}"
         );
-        assert!((11..=12).contains(&pool), "{pool}");
+        assert!((10..=12).contains(&pool), "{pool}");
     }
 
     #[test]
@@ -1041,7 +1051,7 @@ mod tests {
         // Bursts of 100 runnable threads lasting 1-2 samples, every 6 s, over an idle background
         // (seen on a busy laptop): the pool never moves.
         let mut c = Ctl::new(14, 4, 0.0);
-        let mut pool = 14;
+        let pool = 14;
         for i in 0..600 {
             let a = if i % 6 == 0 || i % 12 == 1 {
                 100.0
@@ -1051,8 +1061,6 @@ mod tests {
             assert_eq!(c.step(a, pool), None, "sample {i}");
         }
         assert_eq!(pool, 14);
-        pool = 14;
-        let _ = &mut pool;
     }
 
     #[test]
