@@ -1029,6 +1029,21 @@ mod tests {
     }
 
     #[test]
+    fn short_bursts_are_not_pressure() {
+        // Bursts of 100 runnable threads lasting 1-2 samples, every 6 s, over an idle background
+        // (seen on a busy laptop): the pool never moves.
+        let mut c = Ctl::new(14, 4, 0.0);
+        let mut pool = 14;
+        for i in 0..600 {
+            let a = if i % 6 == 0 || i % 12 == 1 { 100.0 } else { 1.0 };
+            assert_eq!(c.step(a, pool), None, "sample {i}");
+        }
+        assert_eq!(pool, 14);
+        pool = 14;
+        let _ = &mut pool;
+    }
+
+    #[test]
     fn baseline_is_not_pressure() {
         let mut c = Ctl::new(14, 4, 2.5);
         let mut pool = 14;
