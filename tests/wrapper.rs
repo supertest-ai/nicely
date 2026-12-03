@@ -719,6 +719,39 @@ fn history_never_counts_a_mapped_files_pages_on_macos() {
     assert!(mb < 100, "recorded peak {mb} MB for reading a mapped file");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn history_in_a_scope_never_counts_file_pages_charged_elsewhere() {
+    // In a scope the peak is the scope's memory.peak: what was charged to it. A file already in the
+    // page cache (charged to this test's cgroup) costs the task nothing new when it maps and reads it,
+    // so its next request mustn't ask for 300 MB, though its resident size does count those pages.
+    let e = Env::new("mapped-scope", &["--pool", "2", "--mem-budget", "4000"]);
+    fs::write(e.dir.join("big"), vec![1u8; 300 << 20]).unwrap();
+    let _ = fs::read(e.dir.join("big")).unwrap();
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--key",
+            "mapped",
+            "--",
+            "python3",
+            "-c",
+            "import mmap\nf = open('big', 'rb'); m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\ns = sum(m[i] for i in range(0, len(m), 4096))",
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    assert!(finish(c, 30).success());
+    let mb = recorded_peak(&e, "mapped");
+    assert!(
+        mb < 100,
+        "recorded peak {mb} MB for reading a cached mapped file"
+    );
+}
+
 #[test]
 fn requests_carry_the_expected_duration_from_history() {
     let e = Env::new("dur", &["--pool", "2", "--mem-budget", "4000"]);
