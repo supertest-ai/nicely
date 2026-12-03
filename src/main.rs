@@ -26,6 +26,8 @@
 //! may start on credit within the reserve. Closing the socket returns the grant (and, unless the
 //! client said DONE, SIGTERMs the task's process group).
 mod pool;
+mod snapshot;
+mod top;
 mod wrapper;
 
 use std::collections::HashMap;
@@ -487,6 +489,20 @@ struct Task {
     started: Option<Instant>,
     /// The run this task belongs to (LEASE_GROUP; "" = a group of its own).
     group: String,
+    info: TaskInfo,
+    /// Waiting: why (cpu | mem | reservation | backstop | priority) and in words.
+    blocked: Option<(&'static str, String)>,
+}
+
+/// What a request says about itself, for people: labels, pid, enforcement, history.
+#[derive(Default, Clone, Debug)]
+struct TaskInfo {
+    task: String,
+    run: String,
+    thread: Option<String>,
+    pid: Option<i32>,
+    enforce: Option<String>,
+    hist_mb: Option<usize>,
 }
 
 struct Lease {
@@ -548,6 +564,8 @@ struct Server {
     log: Option<File>,
     seq: u64,
     tx: Option<mpsc::Sender<Ev>>,
+    /// WATCH clients: each has a writer thread behind a bounded queue.
+    watchers: Vec<mpsc::SyncSender<String>>,
 }
 
 impl Server {
@@ -570,6 +588,7 @@ impl Server {
             log: None,
             seq: 0,
             tx: None,
+            watchers: Vec::new(),
         }
     }
 
@@ -767,6 +786,14 @@ impl Server {
             }
             return;
         }
+    }
+
+    /// Adds a WATCH client: a snapshot now, then one a second and every event.
+    fn watch(&mut self, _stream: UnixStream) {}
+
+    /// The state a viewer shows, all computed here.
+    fn snapshot(&self) -> snapshot::Snapshot {
+        snapshot::Snapshot::default()
     }
 
     /// Records the arrival of a new task's group. A group keeps its place across gaps between its
@@ -1337,6 +1364,8 @@ fn serve(mut s: Server) -> io::Result<()> {
                     est_ms,
                     started: None,
                     group,
+                    info: TaskInfo::default(),
+                    blocked: None,
                 };
                 s.tasks.insert(id, t);
                 s.join_group(id);
@@ -1896,6 +1925,8 @@ mod tests {
                     est_ms: 0,
                     started: None,
                     group: String::new(),
+                    info: TaskInfo::default(),
+                    blocked: None,
                 },
             );
         };
@@ -1963,6 +1994,8 @@ mod tests {
                 est_ms: est * 1000,
                 started: ran.map(|r| now - Duration::from_secs(r)),
                 group: String::new(),
+                info: TaskInfo::default(),
+                blocked: None,
             },
         );
     }
@@ -2143,6 +2176,159 @@ mod tests {
         s.schedule_tasks();
         let ran: Vec<u64> = younger().filter(|id| running(&s, *id)).collect();
         assert_eq!(ran, vec![3, 4, 5, 6], "younger runs start in arrival order");
+    }
+
+    fn labelled(s: &mut Server, id: u64, run: &str, task: &str) {
+        let t = s.tasks.get_mut(&id).unwrap();
+        t.info.run = run.into();
+        t.info.task = task.into();
+    }
+
+    fn why(snap: &snapshot::Snapshot, id: u64) -> (String, String) {
+        let t = snap.queue.iter().find(|t| t.id == id).expect("queued");
+        (
+            t.blocked.clone().unwrap_or_default(),
+            t.why.clone().unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn the_snapshot_says_why_each_task_waits_and_when_the_head_is_reserved() {
+        let (mut s, mut p) = (easy(5, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0)); // running, ends in ~10 s
+        easy_task(&mut s, &mut p, 2, 1, 5, 0, 30, None); // head: all 5
+        easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, None); // backfills
+        easy_task(&mut s, &mut p, 4, 1, 1, 0, 20, None); // would end after the reservation
+        easy_task(&mut s, &mut p, 5, 1, 1, 0, 0, None); // unknown duration
+        for id in 1..6 {
+            labelled(&mut s, id, "feat-x", &format!("app:t{id}"));
+        }
+        s.schedule_tasks();
+        let snap = s.snapshot();
+        assert_eq!(snap.sched, "easy");
+        assert_eq!((snap.nominal, snap.pool, snap.used), (5, 5, 4));
+        let head = snap.head.clone().expect("a head");
+        assert_eq!(head.id, 2);
+        let r = head.reservation_in_s.expect("a reservation time");
+        assert!((9.0..=10.5).contains(&r), "reservation in {r}");
+        assert_eq!(
+            snap.queue.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![2, 4, 5]
+        );
+        assert_eq!(
+            snap.running.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert_eq!(snap.running[0].task, "app:t1");
+        assert_eq!(snap.running[0].run, "feat-x");
+        let (b, w) = why(&snap, 2);
+        assert_eq!(b, "cpu", "{w}");
+        let (b, w) = why(&snap, 4);
+        assert_eq!(b, "reservation");
+        assert!(w.contains("after"), "{w}");
+        let (b, w) = why(&snap, 5);
+        assert_eq!(b, "reservation");
+        assert!(w.contains("unknown"), "{w}");
+    }
+
+    #[test]
+    fn a_task_held_back_for_a_higher_class_head_waits_on_priority() {
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 2, 1, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 0, 4, 0, 30, None); // interactive head
+        easy_task(&mut s, &mut p, 3, 2, 1, 0, 60, None); // background: fits now, ends too late
+        s.schedule_tasks();
+        assert_eq!(why(&s.snapshot(), 3).0, "priority");
+    }
+
+    #[test]
+    fn waits_caused_by_the_backstops_say_so() {
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        s.resize(2); // the CPU feedback loop shrank the pool
+        easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, None); // fits the nominal 4, not the 2
+        s.schedule_tasks();
+        let snap = s.snapshot();
+        assert_eq!((snap.nominal, snap.pool), (4, 2));
+        assert_eq!(why(&snap, 1).0, "backstop");
+
+        let (mut s, mut p) = (easy(8, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 1, 500, 10, Some(0));
+        s.mem_pressured = true;
+        easy_task(&mut s, &mut p, 2, 1, 1, 500, 10, None);
+        s.schedule_tasks();
+        let snap = s.snapshot();
+        assert!(snap.mem_backstop);
+        let (b, w) = why(&snap, 2);
+        assert_eq!(b, "backstop");
+        assert!(w.contains("memory pressure"), "{w}");
+    }
+
+    #[test]
+    fn runs_are_listed_oldest_first_with_their_progress() {
+        let (mut s, mut p) = (grouped(4), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 1, 5, Some(0));
+        labelled(&mut s, 1, "first-branch", "a:one");
+        s.tasks.get_mut(&1).unwrap().done = true;
+        s.end_task(1);
+        group_task(&mut s, &mut p, 2, 1, "A", 2, 20, Some(0));
+        group_task(&mut s, &mut p, 3, 1, "B", 1, 5, Some(0));
+        labelled(&mut s, 3, "second-branch", "b:one");
+        group_task(&mut s, &mut p, 4, 1, "A", 4, 30, None);
+        s.schedule_tasks();
+        let snap = s.snapshot();
+        let runs: Vec<_> = snap
+            .runs
+            .iter()
+            .map(|r| (r.label.as_str(), r.done, r.running, r.queued))
+            .collect();
+        // A run's label is its first request's.
+        assert_eq!(
+            runs,
+            vec![("first-branch", 1, 1, 1), ("second-branch", 0, 1, 0)]
+        );
+        let eta = snap.runs[0].eta_s.expect("an estimate");
+        assert!(eta >= 29.0, "run A has a 30 s task still queued: {eta}");
+    }
+
+    #[test]
+    fn watchers_get_a_snapshot_then_events_including_backfills_and_reclaims() {
+        let (mut s, mut p) = (easy(5, 10_000), vec![]);
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut r = BufReader::new(b);
+        s.watch(a);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<snapshot::Line>(&line).unwrap(),
+            snapshot::Line::Snapshot(_)
+        ));
+        easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 5, 0, 30, None);
+        easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, None);
+        labelled(&mut s, 2, "feat-x", "app:e2e");
+        labelled(&mut s, 3, "feat-y", "lib:lint");
+        s.schedule_tasks();
+        s.end_task(3); // its wrapper vanished without DONE
+        let mut events = vec![];
+        for _ in 0..2 {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            match serde_json::from_str::<snapshot::Line>(&line).unwrap() {
+                snapshot::Line::Event(e) => events.push(e),
+                snapshot::Line::Snapshot(_) => {}
+            }
+        }
+        let grant = &events[0];
+        assert_eq!(grant["ev"], "grant");
+        assert_eq!(grant["id"], 3);
+        assert_eq!(grant["task"], "lib:lint");
+        assert_eq!(grant["backfill"], true);
+        assert_eq!(grant["ahead_of"], 2);
+        assert_eq!(grant["ahead_of_task"], "app:e2e");
+        let end = &events[1];
+        assert_eq!(end["ev"], "grant_end");
+        assert_eq!(end["reclaimed"], true);
     }
 
     #[test]

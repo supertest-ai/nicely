@@ -70,6 +70,21 @@ fn usage() -> i32 {
     64
 }
 
+/// Human-readable labels for `lease top` and leased's log.
+pub mod labels {
+    use std::path::Path;
+
+    /// The task: MOON_TARGET (`web:e2e`), else --key, else the command's basename.
+    pub fn task_label(_moon_target: Option<&str>, _key: Option<&str>, _cmd: &[String]) -> String {
+        String::new()
+    }
+
+    /// The run: LEASE_LABEL, else the git branch at `cwd`, else the worktree's (or cwd's) name.
+    pub fn run_label(_override: Option<&str>, _cwd: &Path) -> String {
+        String::new()
+    }
+}
+
 /// The pid of the nearest ancestor process named `moon`: the run this task is part of.
 fn moon_ancestor() -> Option<String> {
     let mut pid = std::os::unix::process::parent_id() as i32;
@@ -643,6 +658,63 @@ mod tests {
             history::parse("2 300 4500").map(|r| (r.dur_ms, r.killed)),
             Some((4500, false))
         );
+    }
+
+    #[test]
+    fn task_label_is_moon_target_else_key_else_the_commands_basename() {
+        use labels::task_label;
+        let cmd = ["/usr/local/bin/vitest".to_string(), "run".into()];
+        assert_eq!(
+            task_label(Some("web:e2e"), Some("k"), &cmd),
+            "web:e2e"
+        );
+        assert_eq!(task_label(None, Some("k"), &cmd), "k");
+        assert_eq!(task_label(Some(""), None, &cmd), "vitest");
+    }
+
+    #[test]
+    fn run_label_is_lease_label_else_branch_else_the_worktrees_name() {
+        use labels::run_label;
+        let d = std::env::temp_dir().join(format!("lease-labels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // A checkout on a branch, asked from a subdirectory.
+        let repo = d.join("myrepo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "ref: refs/heads/me/fix-login-redirect\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run_label(None, &repo.join("apps/web")),
+            "me/fix-login-redirect"
+        );
+        // A worktree: .git is a file pointing at its git dir.
+        let gd = repo.join(".git/worktrees/w2");
+        std::fs::create_dir_all(&gd).unwrap();
+        std::fs::write(gd.join("HEAD"), "ref: refs/heads/feat-x\n").unwrap();
+        let wt = d.join("wt/w2");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
+        assert_eq!(run_label(None, &wt), "feat-x");
+        // Detached HEAD: the worktree's name.
+        std::fs::write(
+            gd.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(run_label(None, &wt), "w2");
+        // Not in git: the directory's name. LEASE_LABEL beats everything.
+        let plain = d.join("scratch-dir");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(run_label(None, &plain), "scratch-dir");
+        assert_eq!(
+            run_label(Some("adhoc perf check"), &repo),
+            "adhoc perf check"
+        );
+        assert_eq!(run_label(Some(""), &plain), "scratch-dir");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

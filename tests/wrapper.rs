@@ -718,3 +718,148 @@ fn without_lease_group_the_group_is_the_nearest_moon_ancestor() {
     assert_eq!(e.read("got"), pid, "the task's LEASE_GROUP");
     assert_eq!(groups(&e), vec![pid]);
 }
+
+/// `lease status --json`, parsed.
+fn status_json(e: &Env) -> serde_json::Value {
+    let out = Command::new(LEASE)
+        .args(["status", "--json"])
+        .env("LEASE_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&out.stdout)))
+}
+
+#[test]
+fn status_json_shows_each_task_with_its_run_and_task_labels() {
+    let e = Env::new(
+        "sj",
+        &["--pool", "4", "--mem-budget", "4000", "--sched", "group"],
+    );
+    // A checkout on a branch.
+    let repo = e.dir.join("repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/top-demo\n").unwrap();
+    let a = e
+        .lease(&["--cpus", "2", "--mem", "100M", "--", "sleep", "5"])
+        .env("MOON_TARGET", "app:e2e")
+        .current_dir(&repo)
+        .spawn()
+        .unwrap();
+    let b = e
+        .lease(&["--cpus", "1", "--", "sleep", "5"])
+        .env("LEASE_LABEL", "adhoc perf check")
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    let snap = loop {
+        let s = status_json(&e);
+        if s["running"].as_array().is_some_and(|r| r.len() == 2) {
+            break s;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "never both running: {s}"
+        );
+        sleep(Duration::from_millis(100));
+    };
+    for k in [
+        "t",
+        "sched",
+        "nominal",
+        "pool",
+        "used",
+        "mem_budget",
+        "mem_reserved",
+        "mem_avail",
+        "load1",
+        "psi_cpu",
+        "pressure",
+        "mem_backstop",
+        "head",
+        "runs",
+        "running",
+        "queue",
+    ] {
+        assert!(snap.get(k).is_some(), "no {k:?} in {snap}");
+    }
+    assert_eq!(snap["sched"], "group");
+    assert_eq!(
+        (snap["nominal"].as_u64(), snap["used"].as_u64()),
+        (Some(4), Some(3))
+    );
+    let task = |label: &str| {
+        snap["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["task"] == label)
+            .unwrap_or_else(|| panic!("no task {label:?} in {snap}"))
+            .clone()
+    };
+    let e2e = task("app:e2e");
+    assert_eq!(e2e["run"], "feat/top-demo");
+    assert_eq!(
+        (e2e["cpus"].as_u64(), e2e["mem"].as_u64()),
+        (Some(2), Some(100))
+    );
+    assert_eq!(e2e["enforce"], "watchdog");
+    assert!(e2e["pid"].as_i64().is_some_and(|p| p > 1));
+    assert_eq!(task("sleep")["run"], "adhoc perf check");
+    let mut runs: Vec<String> = snap["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["label"].as_str().unwrap().to_string())
+        .collect();
+    runs.sort();
+    assert_eq!(runs, vec!["adhoc perf check", "feat/top-demo"]);
+    for c in [a, b] {
+        assert!(finish(c, 10).success());
+    }
+}
+
+#[test]
+fn the_watch_stream_reports_an_oom_kill_with_its_grant_and_peak() {
+    use std::io::{BufRead, BufReader, Write};
+    let e = Env::new("wo", &["--pool", "2", "--mem-budget", "4000"]);
+    let mut w = std::os::unix::net::UnixStream::connect(e.dir.join("s")).unwrap();
+    writeln!(w, "WATCH").unwrap();
+    w.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut r = BufReader::new(w);
+    let out = e
+        .lease(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--",
+            "python3",
+            "-c",
+            &hog(600, 10.0),
+        ])
+        .env("MOON_TARGET", "app:hog")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let mut line = String::new();
+    let t = Instant::now();
+    let oom = loop {
+        line.clear();
+        assert!(r.read_line(&mut line).unwrap() > 0, "stream closed");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if v["event"]["ev"] == "oom" {
+            break v["event"].clone();
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "no oom event");
+    };
+    assert_eq!(oom["task"], "app:hog");
+    assert_eq!(oom["grant_mb"], 100);
+    assert!(oom["peak_mb"].as_u64().is_some_and(|p| p >= 356), "{oom}");
+}
