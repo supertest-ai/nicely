@@ -526,7 +526,7 @@ fn class(c: &str) -> Option<(u8, u32)> {
     }
 }
 
-fn now_ms() -> u128 {
+pub(crate) fn now_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -548,6 +548,10 @@ enum Ev {
     },
     Done {
         id: u64,
+    },
+    /// A nested task's record, from the wrapper that scheduled it (or relayed from deeper down).
+    Nested {
+        record: serde_json::Value,
     },
     Gone {
         id: u64,
@@ -1814,6 +1818,13 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+        if let Some(json) = line.strip_prefix("NESTED ") {
+            if let Ok(record @ serde_json::Value::Object(_)) = serde_json::from_str(json) {
+                let _ = tx.send(Ev::Nested { record });
+            }
+            line.clear();
+            continue;
+        }
         let parts: Vec<&str> = line.split_whitespace().collect();
         let ev = match parts.as_slice() {
             ["REQ", n, c] => match (n.parse::<usize>(), class(c)) {
@@ -2144,6 +2155,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                 s.finish_runs(Instant::now());
                 s.maybe_sample(now_ms() as u64);
             }
+            Ok(Ev::Nested { record }) => s.record("task", record),
             Ok(Ev::Exit { id, rc, peak_mb }) => {
                 if let Some(t) = s.tasks.get_mut(&id) {
                     t.rec.exit = Some(rc);
