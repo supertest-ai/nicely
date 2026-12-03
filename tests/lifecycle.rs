@@ -346,3 +346,51 @@ fn unknown_lines_are_ignored_and_a_nested_record_is_appended_as_sent() {
             })
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lazily_started_server_outlives_its_callers_cgroup() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-scope-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // The caller runs in a unit of its own, as a gate's service or a terminal's session would; its
+    // wrapper starts the server.
+    let caller = format!("nicely-test-caller-{}", std::process::id());
+    let bus = format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() });
+    let out = Command::new("systemd-run")
+        .args(["--user", "--scope", "-q", "--unit", &caller, "--"])
+        .args([NICELY, "--cpus", "1", "--", "true"])
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+        .env("NICELY", "1")
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_SERVE_ARGS", "--pool 2")
+        .env_remove("NICELY_CGROUP")
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_GROUP")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("nicely/server.json")).unwrap()).unwrap();
+    let pid = id["pid"].as_i64().unwrap() as i32;
+    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    // Stopping the caller's unit (if it's still there) kills what's in its cgroup.
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", &format!("{caller}.scope")])
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+        .status();
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        !cgroup.contains(&caller),
+        "in the caller's cgroup: {cgroup}"
+    );
+    assert!(alive, "the server died with its caller's unit");
+}
