@@ -1,7 +1,7 @@
 //! The server's event record, end to end: what a real task leaves in events-YYYY-MM.jsonl.
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
             .env("NICELY_TEST_MACHINE", MACHINE)
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
             .spawn()
             .unwrap();
         let e = Env { dir, server };
@@ -95,7 +95,12 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = self.server.kill();
         let _ = self.server.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        if std::thread::panicking() {
+            let stderr = fs::read_to_string(self.dir.join("server.stderr")).unwrap_or_default();
+            eprintln!("test artifacts kept at {}\n{stderr}", self.dir.display());
+        } else {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
