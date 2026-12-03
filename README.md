@@ -36,7 +36,8 @@ the whole machine is doing.
   and stops the task's process group.
 - **The server** (`nicely serve`) owns a pool of CPUs (default: all cores) and a memory budget
   (default: 75% of RAM, never more than the OS reports available). The first wrapper that needs it
-  starts it, so there's no service to install.
+  starts it, so there's no service to install. On Linux it starts in a systemd user scope of its
+  own, so stopping the caller's unit (a gate's service, a terminal's session) doesn't take it down.
 - **Enforcement.**
   - Linux: each task runs in a systemd user scope with `CPUQuota` = its CPUs, and `MemoryMax` = 1.5×
     its memory (at least 256 MB over the grant) with swap off. Past the cap the kernel OOM-kills
@@ -161,7 +162,7 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 | `NICELY_LABEL` | The run's label (default: the git branch, else the directory's name). |
 | `NICELY_GROUP` | The run a task belongs to (default: the nearest `moon` ancestor's pid). Exported to CMD. |
 | `NICELY_SOCK` | The server's socket (default `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`; `$TMPDIR` without `XDG_RUNTIME_DIR`). |
-| `NICELY_CGROUP=0` | Linux: no systemd scope (the watchdog enforces memory instead). |
+| `NICELY_CGROUP=0` | Linux: no systemd scopes, for tasks (the watchdog enforces memory instead) or for a server a wrapper starts. |
 | `NICELY_CPU_LIMIT=none` | Linux: no `CPUQuota` ceiling, only the worker count. |
 | `NICELY_WAIT_EVERY` | Seconds between "waiting" lines (default 15). |
 | `NICELY_LOG` | The server also writes its live events to this file. |
