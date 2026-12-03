@@ -26,6 +26,7 @@ impl Env {
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
+            .env("NICELY_LOG", dir.join("server.jsonl"))
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -59,6 +60,16 @@ impl Env {
         let mut reply = String::new();
         BufReader::new(s).read_line(&mut reply).unwrap();
         reply.trim().to_string()
+    }
+
+    /// The server's clock (ms) in the last complete line of its log.
+    fn log_t(&self) -> Option<u128> {
+        let log = fs::read_to_string(self.dir.join("server.jsonl")).ok()?;
+        let last = log
+            .lines()
+            .rev()
+            .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())?;
+        last["t"].as_u64().map(u128::from)
     }
 
     fn exited(&mut self, secs: u64) -> std::process::ExitStatus {
@@ -128,6 +139,56 @@ fn an_idle_server_exits_by_itself() {
     let mut e = Env::new("idle", &["--idle-exit", "1"]);
     assert!(e.exited(60).success());
     e.cleaned_up();
+}
+
+#[test]
+fn a_connected_client_keeps_an_idle_server_up() {
+    // A wrapper between its connect and its request, or `nicely top` watching: the server must not
+    // idle-exit under it. Idle time counts only with no client connected.
+    let mut e = Env::new("conn", &["--pool", "2", "--idle-exit", "1"]);
+    // A task keeps the server busy while the client connects, so it can't idle out first.
+    let hold = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "touch running; while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "the task runs", || e.dir.join("running").exists());
+    let c = UnixStream::connect(e.dir.join("s")).unwrap();
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(hold.wait_with_output().unwrap().status.success());
+    let idle_from = now_ms();
+    // The server's own log shows its clock running past twice its idle time, the client connected.
+    let t = Instant::now();
+    while e.log_t().is_none_or(|t| t < idle_from + 2000) {
+        assert!(
+            e.server.try_wait().unwrap().is_none(),
+            "the server idle-exited with a client connected"
+        );
+        assert!(t.elapsed() < Duration::from_secs(30), "hang guard: no log");
+        sleep(Duration::from_millis(20));
+    }
+    // The client is still served.
+    writeln!(&c, "STATUS").unwrap();
+    let mut reply = String::new();
+    BufReader::new(&c).read_line(&mut reply).unwrap();
+    assert!(!reply.trim().is_empty(), "no status reply");
+    drop(c);
+    // With the client gone, the server idles out as usual.
+    assert!(e.exited(60).success());
+    e.cleaned_up();
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
 }
 
 #[test]
