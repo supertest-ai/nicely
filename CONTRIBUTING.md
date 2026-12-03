@@ -29,6 +29,18 @@ Everything else may change between versions: the server's flags, the wire protoc
 versioned, and a mismatch is a loud error), `nicely status --json` (which carries a `schema`), and
 the event record (whose fields are only ever added).
 
+## Versions on one machine
+
+The server's binary handles every request to it: a wrapper of another version hands off to it
+(see the README's "Versions"). So a protocol change needs no compatibility code on either side,
+only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs` and
+`tests/lifecycle.rs` check:
+
+- `server.json` keeps its fields (`pid`, `version`, `protocol`, `exe`, `sock`), so any version can
+  find the server's binary;
+- `SHUTDOWN_IF_IDLE` is honoured only with nothing granted or waiting;
+- a wrapper hands off with its arguments unchanged, and never runs ungoverned when it can't.
+
 ## Workflow
 
 - Tests first, then the code that makes them pass. Small conventional commits (`feat:`, `fix:`,
