@@ -486,6 +486,15 @@ fn runtime_dir() -> PathBuf {
     PathBuf::from(base).join(format!("nicely-{}", uid()))
 }
 
+/// A run named by a pid whose process is gone (its `moon` exited).
+fn pid_gone(group: &str) -> bool {
+    group.parse::<i32>().is_ok_and(|p| {
+        p > 0
+            && unsafe { libc::kill(p, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
+}
+
 /// $XDG_STATE_HOME/nicely (default ~/.local/state/nicely): history, the event record, serve.log.
 pub(crate) fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
@@ -564,6 +573,12 @@ enum Ev {
     Watch {
         stream: UnixStream,
     },
+    /// The wrapper's command exited: its exit code and measured peak (MB).
+    Exit {
+        id: u64,
+        rc: i32,
+        peak_mb: u64,
+    },
 }
 
 /// A leaf task's CPU + memory grant, held until its connection closes.
@@ -586,6 +601,8 @@ struct Task {
     info: TaskInfo,
     /// Waiting: why (cpu | mem | reservation | backstop | priority) and in words.
     blocked: Option<(&'static str, String)>,
+    /// For the event record: wait by reason, start, the wrapper's exit and peak.
+    rec: events::TaskRecord,
 }
 
 /// A run: its arrival order, when it last had a task, what its first request called it, and how
@@ -597,6 +614,10 @@ struct Group {
     class: String,
     thread: Option<String>,
     done: usize,
+    /// Epoch ms of its first request and of its last task's end, and whether its finish is recorded.
+    start_ms: u64,
+    last_ms: u64,
+    finished: bool,
 }
 
 /// What a request says about itself, for people: labels, pid, enforcement, history.
@@ -677,6 +698,9 @@ struct Server {
     watchers: Vec<mpsc::SyncSender<String>>,
     /// The last 20 events, replayed to a new watcher.
     recent: std::collections::VecDeque<String>,
+    /// Where the event record goes (None: not recorded), and when the machine was last sampled.
+    events: Option<PathBuf>,
+    last_sample_ms: Option<u64>,
 }
 
 impl Server {
@@ -702,6 +726,8 @@ impl Server {
             tx: None,
             watchers: Vec::new(),
             recent: std::collections::VecDeque::new(),
+            events: None,
+            last_sample_ms: None,
         }
     }
 
@@ -747,6 +773,7 @@ impl Server {
     /// Admits waiting tasks in (priority, arrival) order while each one's minimum fits; free CPUs
     /// are shared with the tasks still waiting behind. Interactive tasks may use the reserve.
     fn schedule_tasks(&mut self) {
+        self.charge_waits(Instant::now());
         self.head = None;
         if self.easy {
             return self.schedule_easy();
@@ -831,6 +858,8 @@ impl Server {
         let t = self.tasks.get_mut(&id).unwrap();
         t.grant = Some(g);
         t.started = Some(Instant::now());
+        t.rec.started_ms = now_ms() as u64;
+        t.rec.backfill = ahead_of.is_some();
         t.blocked = None;
         let _ = writeln!(t.stream, "GRANT {} {}", g.cpus, g.mem);
         self.free -= g.cpus as isize;
@@ -1246,13 +1275,116 @@ impl Server {
             class: t.class.clone(),
             thread: t.info.thread.clone(),
             done: 0,
+            start_ms: now_ms() as u64,
+            last_ms: now_ms() as u64,
+            finished: false,
         };
         let g = t.group.clone();
+        self.finish_runs(Instant::now());
         let live: std::collections::HashSet<&String> =
             self.tasks.values().map(|t| &t.group).collect();
         self.groups
             .retain(|k, v| live.contains(k) || v.last_seen.elapsed() < Duration::from_secs(600));
-        self.groups.entry(g).or_insert(new).last_seen = Instant::now();
+        if !self.groups.contains_key(&g) {
+            self.record(
+                "run_start",
+                serde_json::json!({
+                    "group": g, "run": new.label, "class": new.class, "thread": new.thread,
+                }),
+            );
+        }
+        let e = self.groups.entry(g).or_insert(new);
+        e.last_seen = Instant::now();
+        e.finished = false;
+    }
+
+    /// Records each run that is over: nothing of it is queued or running, and either its `moon` has
+    /// exited (the group is the pid of a process that is gone) or it has been idle 10 minutes.
+    fn finish_runs(&mut self, now: Instant) {
+        let live: std::collections::HashSet<&String> =
+            self.tasks.values().map(|t| &t.group).collect();
+        let over: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|(k, g)| !g.finished && !live.contains(k))
+            .filter(|(k, g)| {
+                pid_gone(k)
+                    || now.saturating_duration_since(g.last_seen) >= Duration::from_secs(600)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in over {
+            let g = self.groups.get_mut(&k).unwrap();
+            g.finished = true;
+            let v = serde_json::json!({
+                "group": k, "run": g.label, "class": g.class, "thread": g.thread, "tasks": g.done,
+                "start_ms": g.start_ms, "finish_ms": g.last_ms,
+                "duration_ms": g.last_ms.saturating_sub(g.start_ms),
+            });
+            self.record("run_finish", v);
+        }
+    }
+
+    /// Appends to the event record, if there is one.
+    fn record(&self, kind: &str, v: serde_json::Value) {
+        if let Some(d) = &self.events {
+            events::append(d, now_ms() as u64, kind, v);
+        }
+    }
+
+    /// The machine, into the event record every 10 s (at `now_ms`, epoch).
+    fn maybe_sample(&mut self, now_ms: u64) {
+        if self.events.is_none() || self.last_sample_ms.is_some_and(|l| now_ms < l + 10_000) {
+            return;
+        }
+        self.last_sample_ms = Some(now_ms);
+        let (busy, ours, _, psi) = self.sample;
+        let (load1, pressure) = load_and_pressure();
+        let running = self.tasks.values().filter(|t| t.grant.is_some()).count();
+        let v = serde_json::json!({
+            "cpus_nominal": self.ctl.nominal, "cpus_pool": self.pool,
+            "cpus_granted": (self.pool as isize - self.free).max(0),
+            "cores_busy": busy, "cores_ours": ours, "cores_outside": (busy - ours).max(0.0),
+            "mem_budget_mb": self.mem_budget, "mem_reserved_mb": self.reserved_mb(),
+            "mem_avail_mb": mem_mb().1, "load1": load1, "psi_cpu_pct": psi,
+            "pressure": pressure, "mem_backstop": self.mem_pressured,
+            "running": running, "queued": self.tasks.len() - running,
+        });
+        events::append(self.events.as_ref().unwrap(), now_ms, "sample", v);
+    }
+
+    /// Charges each waiting task's time since the last pass to what blocked it then.
+    fn charge_waits(&mut self, now: Instant) {
+        for t in self.tasks.values_mut().filter(|t| t.grant.is_none()) {
+            t.rec.wait.charge(t.blocked.as_ref().map(|b| b.0), now);
+        }
+    }
+
+    /// The task's line in the event record: who it was, what it asked for, the width and memory it
+    /// ran with, how long it waited and why, and how it ended.
+    fn record_task(&self, t: &Task) {
+        let mut wait = t.rec.wait.clone();
+        if t.grant.is_none() {
+            wait.charge(t.blocked.as_ref().map(|b| b.0), Instant::now());
+        }
+        let w = &t.want;
+        let v = serde_json::json!({
+            "run": t.info.run, "task": t.info.task, "thread": t.info.thread, "group": t.group,
+            "class": t.class,
+            "cpus_min": w.cpu_min, "cpus_max": w.cpu_max,
+            "mem_per_worker_mb": w.mem_per_worker, "mem_fixed_mb": w.mem_fixed,
+            "est_ms": t.est_ms, "est_mem_mb": t.info.hist_mb, "enforce": t.info.enforce,
+            "ran": t.grant.is_some(),
+            "width": t.grant.map(|g| g.cpus), "mem_mb": t.grant.map(|g| g.mem),
+            "backfill": t.rec.backfill,
+            "wait_ms": wait.total(), "wait_by": wait.by,
+            "start_ms": t.grant.map(|_| t.rec.started_ms),
+            "duration_ms": t.started.map(|s| s.elapsed().as_millis() as u64),
+            "peak_mb": t.rec.peak_mb.unwrap_or(t.peak_kb >> 10),
+            "exit": t.rec.exit, "oom": t.rec.oom, "clean": t.done,
+            "reclaimed": t.grant.is_some() && !t.done,
+        });
+        self.record("task", v);
     }
 
     /// Returns a task's grant; stops its process group if the client died without saying DONE.
@@ -1263,8 +1395,10 @@ impl Server {
         let ran = t.grant.is_some();
         if let Some(g) = self.groups.get_mut(&t.group) {
             g.last_seen = Instant::now();
+            g.last_ms = now_ms() as u64;
             g.done += ran as usize;
         }
+        self.record_task(&t);
         let Some(g) = t.grant else { return };
         self.free += g.cpus as isize;
         if !t.done
@@ -1697,6 +1831,10 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                 }
             }
             ["DONE"] => Some(Ev::Done { id }),
+            ["EXIT", rc, peak] => match (rc.parse(), peak.parse()) {
+                (Ok(rc), Ok(peak_mb)) => Some(Ev::Exit { id, rc, peak_mb }),
+                _ => None,
+            },
             ["OOM", g, cap, peak] => match (g.parse(), cap.parse(), peak.parse()) {
                 (Ok(grant_mb), Ok(cap_mb), Ok(peak_mb)) => Some(Ev::Oom {
                     id,
@@ -1777,6 +1915,7 @@ fn serve(mut s: Server) -> io::Result<()> {
         });
     }
     s.log = log;
+    s.events = Some(state_dir());
     s.tx = Some(tx.clone());
     let mut last_state = Instant::now();
     loop {
@@ -1860,6 +1999,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                     group,
                     info,
                     blocked: None,
+                    rec: Default::default(),
                 };
                 s.tasks.insert(id, t);
                 s.join_group(id);
@@ -1883,6 +2023,9 @@ fn serve(mut s: Server) -> io::Result<()> {
                 cap_mb,
                 peak_mb,
             }) => {
+                if let Some(t) = s.tasks.get_mut(&id) {
+                    t.rec.oom = true;
+                }
                 let (run, task) = s
                     .tasks
                     .get(&id)
@@ -1894,7 +2037,17 @@ fn serve(mut s: Server) -> io::Result<()> {
                 }));
             }
             Ok(Ev::Watch { stream }) => s.watch(stream),
-            Ok(Ev::Tick) => s.on_tick(),
+            Ok(Ev::Tick) => {
+                s.on_tick();
+                s.finish_runs(Instant::now());
+                s.maybe_sample(now_ms() as u64);
+            }
+            Ok(Ev::Exit { id, rc, peak_mb }) => {
+                if let Some(t) = s.tasks.get_mut(&id) {
+                    t.rec.exit = Some(rc);
+                    t.rec.peak_mb = Some(peak_mb);
+                }
+            }
             Ok(Ev::Status { mut stream }) => {
                 let _ = stream.write_all(s.status().as_bytes());
                 let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -2471,6 +2624,7 @@ mod tests {
                     group: String::new(),
                     info: TaskInfo::default(),
                     blocked: None,
+                    rec: Default::default(),
                 },
             );
         };
@@ -2540,6 +2694,7 @@ mod tests {
                 group: String::new(),
                 info: TaskInfo::default(),
                 blocked: None,
+                rec: Default::default(),
             },
         );
     }

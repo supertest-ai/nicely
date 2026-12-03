@@ -429,7 +429,7 @@ pub fn main(args: &[String]) -> i32 {
     };
     let started = std::time::Instant::now();
     // Kept open past DONE, to report a kill before the server sees the socket close.
-    let report = stream.as_ref().and_then(|s| s.try_clone().ok());
+    let mut report = stream.as_ref().and_then(|s| s.try_clone().ok());
     let mut rc = supervise(stream, c, watch);
     let dur_ms = started.elapsed().as_millis() as u64;
     let _ = std::fs::remove_file(&sub);
@@ -447,9 +447,16 @@ pub fn main(args: &[String]) -> i32 {
             grant.mem
         );
         rc = if rc == 0 { 137 } else { rc };
-        if let Some(mut r) = report {
+        if let Some(r) = report.as_mut() {
             let _ = writeln!(r, "OOM {} {cap} {}", grant.mem, peak.max(cap as u64));
         }
+    }
+    if let Some(r) = report.as_mut() {
+        let _ = writeln!(
+            r,
+            "EXIT {rc} {}",
+            if killed { peak.max(cap as u64) } else { peak }
+        );
     }
     // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
     // cap) so the next run fits, instead of creeping up 25% per kill.

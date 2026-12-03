@@ -2,20 +2,43 @@
 //! month (`events-YYYY-MM.jsonl`, UTC), written only by the server. Kinds: `task` (one per task, at
 //! its end), `run_start`, `run_finish`, and `sample` (the machine, every 10 s). See docs/analysis.md.
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// The month file for a time (epoch ms, UTC).
 pub fn month_path(dir: &Path, t_ms: u64) -> PathBuf {
-    let _ = (dir, t_ms);
-    unimplemented!()
+    // Days to a civil date (Hinnant's algorithm), to avoid a date crate for one file name.
+    let z = (t_ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    dir.join(format!("events-{y:04}-{m:02}.jsonl"))
 }
 
 /// Appends `{"t": t_ms, "kind": kind, ...fields}` to the month's file. Errors are dropped: the
 /// record must never stop scheduling.
 pub fn append(dir: &Path, t_ms: u64, kind: &str, fields: serde_json::Value) {
-    let _ = (dir, t_ms, kind, fields);
-    unimplemented!()
+    let mut m = serde_json::Map::new();
+    m.insert("t".into(), t_ms.into());
+    m.insert("kind".into(), kind.into());
+    if let serde_json::Value::Object(o) = fields {
+        m.extend(o);
+    }
+    // One write per line, so a reader never sees half a record.
+    let line = format!("{}\n", serde_json::Value::Object(m));
+    let _ = std::fs::create_dir_all(dir).and_then(|_| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(month_path(dir, t_ms))?
+            .write_all(line.as_bytes())
+    });
 }
 
 /// A task's time in the queue, split by what held it (cpu, mem, reservation, backstop, priority;
@@ -29,12 +52,14 @@ pub struct WaitSplit {
 impl WaitSplit {
     /// Charges the time since the last charge to `reason`, the reason that held the task meanwhile.
     pub fn charge(&mut self, reason: Option<&'static str>, now: Instant) {
-        let _ = (reason, now);
-        unimplemented!()
+        if let Some(since) = self.since.replace(now) {
+            let ms = now.saturating_duration_since(since).as_millis() as u64;
+            *self.by.entry(reason.unwrap_or("unknown")).or_default() += ms;
+        }
     }
 
     pub fn total(&self) -> u64 {
-        unimplemented!()
+        self.by.values().sum()
     }
 }
 
