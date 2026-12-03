@@ -2578,7 +2578,7 @@ fn main() {
             s.read_to_string(&mut out).unwrap();
             print!("{out}");
         }
-        Some(a) if a.starts_with("--") => exit(wrapper::main(&args)),
+        Some(a) if a.starts_with("--") => exit(wrapper::main(&args, nproc)),
         Some("cpu") => {
             // Every 5 s until the roots are gone: busy cores machine-wide, cores of the roots' trees.
             let roots: Vec<i32> = args[1..].iter().filter_map(|a| a.parse().ok()).collect();

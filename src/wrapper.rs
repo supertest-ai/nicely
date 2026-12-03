@@ -176,7 +176,7 @@ fn on_path(exe: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(exe).is_file()))
 }
 
-pub fn main(args: &[String]) -> i32 {
+pub fn main(args: &[String], nproc: usize) -> i32 {
     let mut want = Want {
         cpu_min: 1,
         cpu_max: 1,
@@ -212,7 +212,14 @@ pub fn main(args: &[String]) -> i32 {
     }
     let cmd = &args[i + 1..];
     if std::env::var("NICELY").as_deref() != Ok("1") {
-        return run_off(&want, cmd);
+        let nproc = match crate::machine::from_env() {
+            Ok(machine) => machine.map_or(nproc, |m| m.cpus),
+            Err(e) => {
+                eprintln!("nicely: {e}");
+                return 64;
+            }
+        };
+        return run_off(&want, nproc, cmd);
     }
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
@@ -651,10 +658,11 @@ fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
         .collect()
 }
 
-/// Off: exec CMD at its declared width (the ceiling), with no server, output or history.
-fn run_off(want: &Want, cmd: &[String]) -> i32 {
-    let n = want.cpu_max.to_string();
-    let mem = (want.mem_fixed + want.cpu_max * want.mem_per_worker).to_string();
+/// Off: exec CMD at the declared ceiling, capped by available CPUs.
+fn run_off(want: &Want, nproc: usize, cmd: &[String]) -> i32 {
+    let cpus = want.cpu_max.min(nproc);
+    let n = cpus.to_string();
+    let mem = (want.mem_fixed + cpus * want.mem_per_worker).to_string();
     let argv = substitute(cmd, &n, &mem);
     let e = Command::new(&argv[0])
         .args(&argv[1..])

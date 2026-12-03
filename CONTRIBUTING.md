@@ -12,13 +12,13 @@ and the placeholders `{cpus}`, `{workers}` and `{mem}` in CMD. It must keep work
 directions:
 
 - **Old task definitions, new binaries.** A repository's old branches keep their task
-  definitions (moon.yml and the like). A new `nicely` must run every line they contain exactly as
-  before. Flags, sizes (`450M`, `1.5G`, `1024K`, plain MB), ranges, classes and placeholders may be
+  definitions (moon.yml and the like). A new `nicely` must accept and run every line they contain. Flags, sizes (`450M`, `1.5G`, `1024K`, plain MB), ranges, classes and placeholders may be
   added, never changed or removed.
 - **Old binaries, new machines.** A repository pins a version, and that old binary may meet a
   machine where governing is off. With `NICELY` unset or not `1`, every version must replace itself
-  with the command: `{cpus}` and `{workers}` become the top of `--cpus`, `{mem}` becomes the declared
-  memory, and it uses the same pid (`execv`), so signals and the exit code are the command's own.
+  with the command. From v0.3.0, `{cpus}` and `{workers}` use the top of `--cpus` capped at the
+  process's available CPUs. `{mem}` is fixed memory plus per-worker memory at the resulting width.
+  It uses the same pid (`execv`), so signals and the exit code are the command's own.
   It must use no server, socket, output or history.
 
 `tests/compat.rs` holds a corpus of profile lines and what each one must run. Add lines for every
@@ -58,6 +58,7 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
 - A test's verdict depends only on the code, never on the machine it runs on. Unit tests fix the
   machine on `Server` (`os_avail_mb`, the budget, the pool). Every e2e server, including one a
   wrapper starts, runs on a fixed machine: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` (test-only,
-  read by `nicely serve`) gives it its cores and available memory, and no memory pressure.
+  read by `nicely serve`) gives it its cores and available memory, and no memory pressure. The off
+  path uses the same setting for the CPU count.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
   tag on `main`, which publishes binaries for mise's github backend.
