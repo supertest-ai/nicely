@@ -441,6 +441,7 @@ enum Ev {
         id: u64,
         want: pool::Want,
         class: String,
+        est_ms: u64,
         stream: UnixStream,
     },
 }
@@ -457,6 +458,9 @@ struct Task {
     peak_kb: u64,
     seq: u64,
     asked: Instant,
+    /// Expected run time from the task's history (0 = unknown), and when it started.
+    est_ms: u64,
+    started: Option<Instant>,
 }
 
 struct Lease {
@@ -505,6 +509,8 @@ struct Server {
     tasks: HashMap<u64, Task>,
     /// Memory pressure seen at the last tick: new grants get no memory meanwhile.
     mem_pressured: bool,
+    /// Rigid requests + EASY backfill instead of FIFO admission of ranges.
+    easy: bool,
     mem_budget: usize,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
@@ -525,6 +531,7 @@ impl Server {
             last_cpu: None,
             tasks: HashMap::new(),
             mem_pressured: false,
+            easy: false,
             mem_budget: mem_mb().0 * 3 / 4,
             sample: (0.0, 0.0, 0, None),
             leases: HashMap::new(),
@@ -577,45 +584,142 @@ impl Server {
     /// Admits waiting tasks in (priority, arrival) order while each one's minimum fits; free CPUs
     /// are shared with the tasks still waiting behind. Interactive tasks may use the reserve.
     fn schedule_tasks(&mut self) {
+        if self.easy {
+            return self.schedule_easy();
+        }
+        let ids = self.waiting_tasks();
+        let avail = mem_mb().1;
+        for (n, id) in ids.iter().enumerate() {
+            let free_cpu = self.free_cpu_for(*id);
+            let free_mem = self.free_mem(avail);
+            let Some(g) = pool::fit(&self.tasks[id].want, free_cpu, free_mem, ids.len() - n - 1)
+            else {
+                break;
+            };
+            self.admit(*id, g, false);
+        }
+    }
+
+    /// Waiting tasks in admission order: priority class, then arrival.
+    fn waiting_tasks(&self) -> Vec<u64> {
         let mut ids: Vec<u64> = self
             .tasks
             .iter()
             .filter(|(_, t)| t.grant.is_none())
             .map(|(id, _)| *id)
             .collect();
-        if ids.is_empty() {
-            return;
-        }
         ids.sort_by_key(|id| (self.tasks[id].rank, self.tasks[id].seq));
+        ids
+    }
+
+    /// Free CPUs for this task: interactive ones may use the reserve on credit.
+    fn free_cpu_for(&self, id: u64) -> usize {
+        let credit = if self.tasks[&id].rank == 0 {
+            self.reserve as isize
+        } else {
+            0
+        };
+        (self.free + credit).max(0) as usize
+    }
+
+    /// Free memory for a new grant: the budget left, never more than the OS has; none under memory
+    /// pressure unless nothing else holds any.
+    fn free_mem(&self, avail: usize) -> usize {
+        if self.mem_pressured && self.reserved_mb() > 0 {
+            0
+        } else {
+            self.mem_budget
+                .saturating_sub(self.reserved_mb())
+                .min(avail)
+        }
+    }
+
+    fn admit(&mut self, id: u64, g: pool::Grant, backfill: bool) {
+        let t = self.tasks.get_mut(&id).unwrap();
+        t.grant = Some(g);
+        t.started = Some(Instant::now());
+        let _ = writeln!(t.stream, "GRANT {} {}", g.cpus, g.mem);
+        self.free -= g.cpus as isize;
+        let (class, waited, est) = (t.class.clone(), t.asked.elapsed().as_millis(), t.est_ms);
+        self.log(format!(
+            "\"ev\":\"grant\",\"id\":{id},\"class\":\"{class}\",\"cpus\":{},\"mem\":{},\"waited_ms\":{waited},\"est_ms\":{est},\"backfill\":{backfill},\"free\":{}",
+            g.cpus, g.mem, self.free
+        ));
+    }
+
+    /// A rigid request: its full width (clamped to the pool, so an oversized one can run alone)
+    /// and memory (clamped to the budget).
+    fn rigid(&self, id: u64) -> pool::Grant {
+        let w = &self.tasks[&id].want;
+        let cpus = w.cpu_max.min(self.ctl.nominal).max(1);
+        pool::Grant {
+            cpus,
+            mem: (w.mem_fixed + cpus * w.mem_per_worker).min(self.mem_budget),
+        }
+    }
+
+    /// EASY backfilling (Lifka 1995): start waiting tasks in order while each one's whole request
+    /// fits. When the head doesn't, give it a reservation: the earliest expected end of running tasks
+    /// by which enough CPUs and memory come back (Slurm-style: a timeline of releases over both
+    /// resources). A later task may start now only if it fits now and either is expected to end by
+    /// then, or fits in what the head won't need at that time. Unknown durations never jump the head
+    /// on time; an overdue task is assumed to end now.
+    fn schedule_easy(&mut self) {
         let avail = mem_mb().1;
-        for (n, id) in ids.iter().enumerate() {
-            let t = &self.tasks[id];
-            let credit = if t.rank == 0 {
-                self.reserve as isize
-            } else {
-                0
+        let ids = self.waiting_tasks();
+        let mut rest = ids.as_slice();
+        while let Some((&head, tail)) = rest.split_first() {
+            let need = self.rigid(head);
+            if need.cpus <= self.free_cpu_for(head) && need.mem <= self.free_mem(avail) {
+                self.admit(head, need, false);
+                rest = tail;
+                continue;
+            }
+            let now = Instant::now();
+            let mut ends: Vec<(Option<Instant>, pool::Grant)> = self
+                .tasks
+                .values()
+                .filter_map(|t| {
+                    let end = t
+                        .started
+                        .filter(|_| t.est_ms > 0)
+                        .map(|st| (st + Duration::from_millis(t.est_ms)).max(now));
+                    t.grant.map(|g| (end, g))
+                })
+                .collect();
+            ends.sort_by_key(|(end, _)| (end.is_none(), *end));
+            let (mut cpus, mut mem) = (self.free_cpu_for(head), self.free_mem(avail));
+            let mut reservation = None;
+            for (end, g) in ends {
+                cpus += g.cpus;
+                mem += g.mem;
+                if cpus >= need.cpus && mem >= need.mem {
+                    reservation = Some((end, cpus - need.cpus, mem - need.mem));
+                    break;
+                }
+            }
+            // Not even when everything running ends (the pool shrank, memory pressure): wait.
+            let Some((shadow, mut spare_cpu, mut spare_mem)) = reservation else {
+                return;
             };
-            let free_cpu = (self.free + credit).max(0) as usize;
-            // Under memory pressure nothing new gets memory, unless nothing else holds any.
-            let free_mem = if self.mem_pressured && self.reserved_mb() > 0 {
-                0
-            } else {
-                self.mem_budget
-                    .saturating_sub(self.reserved_mb())
-                    .min(avail)
-            };
-            let Some(g) = pool::fit(&t.want, free_cpu, free_mem, ids.len() - n - 1) else {
-                break;
-            };
-            let t = self.tasks.get_mut(id).unwrap();
-            t.grant = Some(g);
-            let _ = writeln!(t.stream, "GRANT {} {}", g.cpus, g.mem);
-            self.free -= g.cpus as isize;
-            let (class, waited) = (t.class.clone(), t.asked.elapsed().as_millis());
-            self.log(format!(
-                "\"ev\":\"grant\",\"id\":{id},\"class\":\"{class}\",\"cpus\":{},\"mem\":{},\"waited_ms\":{waited},\"free\":{}",
-                g.cpus, g.mem, self.free
-            ));
+            for &id in tail {
+                let g = self.rigid(id);
+                if g.cpus > self.free_cpu_for(id) || g.mem > self.free_mem(avail) {
+                    continue;
+                }
+                let est = self.tasks[&id].est_ms;
+                let ends_in_time =
+                    est > 0 && shadow.is_some_and(|sh| now + Duration::from_millis(est) <= sh);
+                let in_spare = g.cpus <= spare_cpu && g.mem <= spare_mem;
+                if ends_in_time || in_spare {
+                    if !ends_in_time {
+                        spare_cpu -= g.cpus;
+                        spare_mem -= g.mem;
+                    }
+                    self.admit(id, g, true);
+                }
+            }
+            return;
         }
     }
 
@@ -1014,7 +1118,8 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                 }
             },
             ["PGID", p] => p.parse().ok().map(|pgid| Ev::Pgid { id, pgid }),
-            ["WANT", lo, hi, per, fixed, c] => {
+            ["WANT", lo, hi, per, fixed, c, rest @ ..] => {
+                let est_ms = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
                 match (lo.parse(), hi.parse(), per.parse(), fixed.parse(), class(c)) {
                     (Ok(cpu_min), Ok(cpu_max), Ok(mem_per_worker), Ok(mem_fixed), Some(_))
                         if cpu_min >= 1 && cpu_max >= cpu_min =>
@@ -1028,6 +1133,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                                 mem_fixed,
                             },
                             class: c.to_string(),
+                            est_ms,
                             stream: stream.try_clone().unwrap(),
                         })
                     }
@@ -1142,12 +1248,13 @@ fn serve(mut s: Server) -> io::Result<()> {
                 id,
                 want,
                 class: c,
+                est_ms,
                 stream,
             }) => {
                 s.seq += 1;
                 let rank = class(&c).unwrap().0;
                 s.log(format!(
-                    "\"ev\":\"want\",\"id\":{id},\"class\":\"{c}\",\"cpus\":\"{}..{}\",\"mem_per_worker\":{},\"mem\":{}",
+                    "\"ev\":\"want\",\"id\":{id},\"class\":\"{c}\",\"cpus\":\"{}..{}\",\"mem_per_worker\":{},\"mem\":{},\"est_ms\":{est_ms}",
                     want.cpu_min, want.cpu_max, want.mem_per_worker, want.mem_fixed
                 ));
                 let t = Task {
@@ -1161,6 +1268,8 @@ fn serve(mut s: Server) -> io::Result<()> {
                     peak_kb: 0,
                     seq: s.seq,
                     asked: Instant::now(),
+                    est_ms,
+                    started: None,
                 };
                 s.tasks.insert(id, t);
             }
@@ -1318,7 +1427,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB]\n       lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       lease sample [SECS]\n       lease cpu ROOT_PID...\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
+        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy]\n       lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       lease sample [SECS]\n       lease cpu ROOT_PID...\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
     );
     exit(64)
 }
@@ -1336,6 +1445,7 @@ fn main() {
             let (mut pool, mut reserve, mut floor, mut baseline, mut feedback) =
                 (nproc, None, None, 0.0, false);
             let mut budget = None;
+            let mut easy = false;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1344,6 +1454,11 @@ fn main() {
                     "--floor" => floor = Some(num(i + 1) as usize),
                     "--baseline" => baseline = num(i + 1),
                     "--mem-budget" => budget = Some(num(i + 1) as usize),
+                    "--sched" => match args.get(i + 1).map(String::as_str) {
+                        Some("easy") => easy = true,
+                        Some("fifo") => easy = false,
+                        _ => usage(),
+                    },
                     "--feedback" => {
                         feedback = true;
                         i += 1;
@@ -1359,6 +1474,7 @@ fn main() {
             let mut s = Server::new(pool, reserve.unwrap_or((pool / 8).max(1)));
             s.ctl = Ctl::new(pool, floor.unwrap_or((pool / 4).max(1)), baseline);
             s.feedback = feedback;
+            s.easy = easy;
             if let Some(b) = budget {
                 s.mem_budget = b;
             }
@@ -1707,6 +1823,8 @@ mod tests {
                     peak_kb: 0,
                     seq: s.seq,
                     asked: Instant::now(),
+                    est_ms: 0,
+                    started: None,
                 },
             );
         };
@@ -1756,7 +1874,12 @@ mod tests {
         s.tasks.insert(
             id,
             Task {
-                want: pool::Want { cpu_min: cpus, cpu_max: cpus, mem_per_worker: 0, mem_fixed: mem },
+                want: pool::Want {
+                    cpu_min: cpus,
+                    cpu_max: cpus,
+                    mem_per_worker: 0,
+                    mem_fixed: mem,
+                },
                 rank,
                 class: "gate".into(),
                 grant,
@@ -1818,7 +1941,10 @@ mod tests {
             easy_task(&mut s, &mut p, id, 1, 1, 0, 10, None); // each would outlast the reservation
         }
         s.schedule_tasks();
-        assert!((2..13).all(|id| !running(&s, id)), "small tasks jumped the whole-machine head");
+        assert!(
+            (2..13).all(|id| !running(&s, id)),
+            "small tasks jumped the whole-machine head"
+        );
         s.end_task(1);
         s.schedule_tasks();
         assert!(running(&s, 2) && (3..13).all(|id| !running(&s, id)));
