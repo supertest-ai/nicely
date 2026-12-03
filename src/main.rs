@@ -974,14 +974,15 @@ impl Server {
     }
 
     /// A rigid request: its full width, clamped to the pool as it is now (a task wider than the
-    /// governed share starts at the share's width rather than wait for outside load to go), and its
-    /// memory for that width (clamped to the budget).
+    /// governed share starts at the share's width rather than wait for outside load to go). Its
+    /// memory stays that of its declared width (clamped to the budget): a command that ignores
+    /// {cpus} still runs all its workers, and a narrowed memory grant would get it killed.
     fn rigid(&self, id: u64) -> pool::Grant {
         let w = &self.tasks[&id].want;
-        let cpus = w.cpu_max.min(self.pool).max(1);
+        let declared = w.cpu_max.min(self.ctl.nominal).max(1);
         pool::Grant {
-            cpus,
-            mem: (w.mem_fixed + cpus * w.mem_per_worker).min(self.mem_budget),
+            cpus: declared.min(self.pool),
+            mem: (w.mem_fixed + declared * w.mem_per_worker).min(self.mem_budget),
         }
     }
 
