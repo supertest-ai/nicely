@@ -353,12 +353,15 @@ fn nested_records_keep_the_servers_kind_and_timestamp() {
                     .collect::<Vec<_>>()
             })
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
-            .any(|v| {
-                v["kind"] == "task"
-                    && v["task"] == "inner"
-                    && v["t"].as_u64().is_some_and(|t| t > 0)
-                    && v["parent"] == "outer"
-                    && v["wait_by"]["parent"] == 5
+            .find(|v| v["task"] == "inner")
+            .is_some_and(|v| {
+                let mut keys = v.as_object().unwrap().keys().map(String::as_str);
+                assert_eq!((keys.next(), keys.next()), (Some("t"), Some("kind")), "{v}");
+                assert_eq!(v["kind"], "task", "{v}");
+                assert!(v["t"].as_u64().is_some_and(|t| t > 0), "{v}");
+                assert_eq!(v["parent"], "outer", "{v}");
+                assert_eq!(v["wait_by"]["parent"], 5, "{v}");
+                true
             })
     });
 }
