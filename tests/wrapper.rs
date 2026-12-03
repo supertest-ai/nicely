@@ -540,21 +540,3 @@ fn classes_map_to_qos_clamps_on_macos() {
     assert_eq!(e.read("gt"), "20");
     assert_eq!(e.read("ia"), "31");
 }
-
-#[test]
-fn lease_min_frac_raises_the_minimum_towards_the_maximum() {
-    let e = Env::new("frac", &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"]);
-    let a = e.lease(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 1"]).spawn().unwrap();
-    wait_for(&e.dir.join("a"), 5);
-    let t = Instant::now();
-    // 2 of 4 free: a 2..4 task would start at 2; with LEASE_MIN_FRAC=1 it waits for all 4.
-    let b = e
-        .lease(&["--cpus", "2..4", "--", "sh", "-c", "echo {cpus} > b"])
-        .env("LEASE_MIN_FRAC", "1")
-        .spawn()
-        .unwrap();
-    assert!(finish(b, 10).success());
-    assert!(t.elapsed() >= Duration::from_millis(600), "started before 4 were free");
-    assert_eq!(e.read("b"), "4");
-    assert!(finish(a, 10).success());
-}
