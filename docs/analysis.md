@@ -14,9 +14,13 @@ with `t` (epoch ms) and `kind`.
 
 ### `task`: one per task, when it ends
 
+Nested tasks (a `nicely` inside a governed task, such as a gate run's `moon run`) are recorded too.
+They're scheduled by the wrapper they run under, which sends their record up to the server.
+
 | Field | Meaning |
 |---|---|
 | `run`, `task`, `thread`, `group` | Labels: the run (`NICELY_LABEL`, else the git branch, else the directory), the task (`MOON_TARGET`, else `--key`, else the command's name), the T3 Code thread id if set, and the group the scheduler ordered it by (`NICELY_GROUP`, else the nearest `moon` ancestor's pid, else the wrapper's pid). |
+| `parent` | A nested task's parent: the task label of the wrapper whose grant it ran in. Absent for a top-level task. |
 | `class` | `interactive`, `gate` or `background`. |
 | `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb` | The request after history was applied: `--cpus A..B`, plus `--mem-per-worker` or `--mem`, replaced by the measured history when there is one. |
 | `est_ms`, `est_mem_mb` | The history's estimates when it asked: expected duration (0 = unknown), and memory (per worker if it asked per worker, else for the whole task; null = no history). |
@@ -24,7 +28,7 @@ with `t` (epoch ms) and `kind`.
 | `width`, `mem_mb` | **The width it actually ran at** (the `{cpus}` it got) and the memory granted. Width varies naturally with the load, so `width` against `duration_ms` is how speedup curves can be learned. |
 | `enforce` | `cgroup` (Linux systemd scope) or `watchdog` (polling; macOS, or nested tasks). |
 | `backfill` | It started ahead of the queue's head (EASY backfill). |
-| `wait_ms`, `wait_by` | Time queued, total and split by what held it: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback shrank the pool, or memory pressure), `priority` (a higher class held the head), `unknown` (before the first scheduling pass, a few ms). |
+| `wait_ms`, `wait_by` | Time queued, total and split by what held it: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback shrank the pool, or memory pressure), `priority` (a higher class held the head), `unknown` (before the first scheduling pass, a few ms), `parent` (a nested task, waiting for room in its parent's grant). |
 | `start_ms`, `duration_ms` | When it was granted (epoch ms) and how long it held the grant. |
 | `peak_mb` | Measured peak memory: the scope's `memory.peak` on Linux, else the process tree's footprint. |
 | `exit` | The command's exit code (128 + signal if a signal killed it); null if the wrapper died without saying. |

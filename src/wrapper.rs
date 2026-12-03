@@ -35,7 +35,8 @@
 //! exports it to CMD, so everything under one run shares it.
 use crate::pool::{self, Grant, Want};
 use crate::{
-    class, dec, enc, parent_and_name, runtime_dir, snapshot, sock_path, supervise, task_mem_kb,
+    class, dec, enc, now_ms, parent_and_name, runtime_dir, snapshot, sock_path, supervise,
+    task_mem_kb,
 };
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -338,13 +339,28 @@ pub fn main(args: &[String]) -> i32 {
         );
     }
 
-    // Nested wrappers subdivide this grant.
+    // Nested wrappers subdivide this grant; their records go up the way this grant came down.
     let dir = runtime_dir();
     let _ = std::fs::create_dir_all(&dir);
     let sub = dir.join(format!("n{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sub);
+    let nest = Arc::new((
+        Mutex::new(Nested {
+            free_cpu: grant.cpus,
+            free_mem: grant.mem,
+            queue: VecDeque::new(),
+            next: 0,
+            open: 0,
+        }),
+        Condvar::new(),
+    ));
     if let Ok(l) = UnixListener::bind(&sub) {
-        thread::spawn(move || serve_nested(l, grant));
+        let up = Up {
+            stream: Arc::new(Mutex::new(stream.as_ref().and_then(|s| s.try_clone().ok()))),
+            parent: task_label.clone(),
+        };
+        let nest = nest.clone();
+        thread::spawn(move || serve_nested(l, grant, nest, up));
     }
 
     let n = grant.cpus.to_string();
@@ -434,6 +450,13 @@ pub fn main(args: &[String]) -> i32 {
     let mut report = stream.as_ref().and_then(|s| s.try_clone().ok());
     let mut rc = supervise(stream, c, watch);
     let dur_ms = started.elapsed().as_millis() as u64;
+    // Nested wrappers have exited with the task: let their records go up before this one closes.
+    // (Bounded: a daemon the task left behind may keep a nested grant.)
+    let _ = nest
+        .1
+        .wait_timeout_while(nest.0.lock().unwrap(), Duration::from_secs(5), |n| {
+            n.open > 0
+        });
     let _ = std::fs::remove_file(&sub);
     // Linux without a scope: the sampler can miss a short peak on a busy machine; the kernel's
     // high-water mark for the reaped tree can't. It's the largest single process, a floor under the
@@ -707,26 +730,41 @@ struct Nested {
     free_mem: usize,
     queue: VecDeque<u64>,
     next: u64,
+    /// Nested connections not yet done (their records not yet sent up).
+    open: usize,
 }
 
-/// Grants nested wrappers parts of `total`, in arrival order, by the same rules as the server.
-fn serve_nested(listener: UnixListener, total: Grant) {
-    let st = Arc::new((
-        Mutex::new(Nested {
-            free_cpu: total.cpus,
-            free_mem: total.mem,
-            queue: VecDeque::new(),
-            next: 0,
-        }),
-        Condvar::new(),
-    ));
-    for conn in listener.incoming().flatten() {
-        let st = st.clone();
-        thread::spawn(move || nested(conn, &st, total));
+/// Where nested tasks' records go: the connection this wrapper's own grant came from (the server's,
+/// or its parent wrapper's), and this wrapper's task label, their parent.
+#[derive(Clone)]
+struct Up {
+    stream: Arc<Mutex<Option<UnixStream>>>,
+    parent: String,
+}
+
+impl Up {
+    fn send(&self, line: &str) {
+        if let Some(s) = self.stream.lock().unwrap().as_mut() {
+            let _ = s.write_all(format!("{}\n", line.trim_end()).as_bytes());
+        }
     }
 }
 
-fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant) {
+/// Grants nested wrappers parts of `total`, in arrival order, by the same rules as the server.
+fn serve_nested(listener: UnixListener, total: Grant, st: Arc<(Mutex<Nested>, Condvar)>, up: Up) {
+    for conn in listener.incoming().flatten() {
+        st.0.lock().unwrap().open += 1;
+        let (st, up) = (st.clone(), up.clone());
+        thread::spawn(move || {
+            nested(conn, &st, total, &up);
+            st.0.lock().unwrap().open -= 1;
+            st.1.notify_all();
+        });
+    }
+}
+
+fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up: &Up) {
+    let asked = Instant::now();
     let mut r = BufReader::new(conn.try_clone().unwrap());
     let mut line = String::new();
     let _ = r.read_line(&mut line);
@@ -783,17 +821,82 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant) {
         g = cv.wait(g).unwrap();
     };
     drop(g);
+    let started = Instant::now();
+    let start_ms = now_ms() as u64;
     let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
-    line.clear();
+    let want_line = std::mem::take(&mut line);
+    let (mut exit, mut oom, mut peak, mut clean) = (None, false, None, false);
     while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-        line.clear(); // PGID / DONE: the nested task is in our process tree anyway
+        // PGID / DONE: the nested task is in our process tree anyway.
+        if line.starts_with("NESTED ") {
+            up.send(&line);
+        }
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["EXIT", rc, p] => (exit, peak) = (rc.parse::<i32>().ok(), p.parse::<u64>().ok()),
+            ["OOM", _, _, p] => (oom, peak) = (true, p.parse::<u64>().ok()),
+            ["DONE"] => clean = true,
+            _ => {}
+        }
+        line.clear();
     }
+    let rec = Done {
+        grant,
+        wait_ms: started.duration_since(asked).as_millis() as u64,
+        start_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
+        exit,
+        oom,
+        peak,
+        clean,
+    };
+    up.send(&format!(
+        "NESTED {}",
+        nested_record(&want_line, &up.parent, &rec)
+    ));
     let mut g = lock.lock().unwrap();
     g.free_cpu += grant.cpus;
     if !unmetered {
         g.free_mem += grant.mem;
     }
     cv.notify_all();
+}
+
+/// How a nested task went, as the wrapper that scheduled it saw.
+struct Done {
+    grant: Grant,
+    wait_ms: u64,
+    start_ms: u64,
+    duration_ms: u64,
+    exit: Option<i32>,
+    oom: bool,
+    peak: Option<u64>,
+    clean: bool,
+}
+
+/// A nested task's line in the event record, the same fields as the server writes for its own
+/// tasks, plus its parent's task label; its wait is all for the parent's grant.
+fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
+    let f: Vec<&str> = want.split_whitespace().collect();
+    let num = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok());
+    let kv = |k: &str| {
+        f.iter()
+            .skip(8)
+            .find_map(|x| x.strip_prefix(k)?.strip_prefix('='))
+            .map(dec)
+    };
+    serde_json::json!({
+        "run": kv("run").unwrap_or_default(), "task": kv("task").unwrap_or_default(),
+        "thread": kv("thread"), "group": f.get(7), "class": f.get(5), "parent": parent,
+        "cpus_min": num(1), "cpus_max": num(2),
+        "mem_per_worker_mb": num(3), "mem_fixed_mb": num(4),
+        "est_ms": num(6), "est_mem_mb": kv("hist").and_then(|v| v.parse::<u64>().ok()),
+        "enforce": kv("enforce"),
+        "ran": true, "width": d.grant.cpus, "mem_mb": d.grant.mem, "backfill": false,
+        "wait_ms": d.wait_ms, "wait_by": {"parent": d.wait_ms},
+        "start_ms": d.start_ms, "duration_ms": d.duration_ms,
+        "peak_mb": d.peak.unwrap_or(0), "exit": d.exit, "oom": d.oom, "clean": d.clean,
+        "reclaimed": false,
+    })
 }
 
 /// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last
