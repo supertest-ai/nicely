@@ -10,21 +10,34 @@
 //! instead of asking the machine. So it never waits on the pool while its parent holds a grant (no
 //! hold-and-wait).
 //!
+//! Memory: each run records the task's measured peak (Linux: its cgroup's memory.peak; macOS: its
+//! process tree's phys_footprint) under the task's key (--key, else MOON_TARGET, else the command).
+//! The next grant asks for the highest of the last 10 runs plus 25%; a declared
+//! --mem-per-worker / --mem is only the cold-start default.
+//!
 //! Linux: CMD runs in a systemd user scope sized to the grant: CPUQuota = cpus, MemoryMax = 1.5 x mem,
 //! MemorySwapMax = 0. Past the cap the kernel OOM-kills inside the task, and the wrapper says so and
 //! exits non-zero. There is no MemoryHigh: past it the kernel throttles the task in D state
 //! indefinitely when there is nothing to reclaim. Measured on a 24-core Linux host: 11 minutes stuck at
 //! 110 MB with memory.high=100M, memory.max=150M and swap off, never reaching max. LEASE_CGROUP=0
-//! turns the scope off. macOS: the grant is advisory.
+//! turns the scope off.
+//!
+//! macOS: no unprivileged kernel memory limit exists. memorystatus_control and coalition_create
+//! return EPERM, and RLIMIT_AS/DATA/RSS can't be set. So a watchdog polls the task's tree plus
+//! process group every 200 ms and kills it all past 1.5 x mem, with the same message. The class
+//! becomes a QoS clamp (gate: utility, background: background); LEASE_QOS=0 turns it off.
 use crate::pool::{self, Grant, Want};
-use crate::{class, runtime_dir, sock_path, supervise};
+use crate::{class, runtime_dir, sock_path, supervise, task_mem_kb};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 /// "1.5G", "300M", "512K", or plain MB.
 fn size_mb(v: &str) -> Option<usize> {
@@ -48,7 +61,7 @@ fn cpu_range(v: &str) -> Option<(usize, usize)> {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -66,6 +79,7 @@ pub fn main(args: &[String]) -> i32 {
         mem_fixed: 0,
     };
     let mut cls = std::env::var("LEASE_CLASS").unwrap_or_else(|_| "background".into());
+    let mut key = None;
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
         let v = args.get(i + 1).map(String::as_str).unwrap_or("");
@@ -83,6 +97,7 @@ pub fn main(args: &[String]) -> i32 {
                 None => return usage(),
             },
             "--class" => cls = v.to_string(),
+            "--key" => key = Some(v.to_string()),
             _ => return usage(),
         }
         i += 2;
@@ -91,6 +106,20 @@ pub fn main(args: &[String]) -> i32 {
         return usage();
     }
     let cmd = &args[i + 1..];
+
+    // Memory: what this task measured on its recent runs beats what it declared.
+    let key = key
+        .or_else(|| std::env::var("MOON_TARGET").ok())
+        .unwrap_or_else(|| cmd.join(" "));
+    let hist = history::load(&key);
+    let per_worker = want.mem_per_worker > 0;
+    if let Some(mb) = history::estimate(&hist, per_worker) {
+        if per_worker {
+            want.mem_per_worker = mb;
+        } else {
+            want.mem_fixed = mb;
+        }
+    }
 
     // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("LEASE_PARENT").map_or_else(sock_path, PathBuf::from);
@@ -129,10 +158,8 @@ pub fn main(args: &[String]) -> i32 {
     };
     if std::env::var_os("LEASE_VERBOSE").is_some() {
         eprintln!(
-            "lease: granted {} CPUs, {} MB for {:?}",
-            grant.cpus,
-            grant.mem,
-            cmd.join(" ")
+            "lease: granted {} CPUs, {} MB for {key:?}",
+            grant.cpus, grant.mem
         );
     }
 
@@ -174,7 +201,7 @@ pub fn main(args: &[String]) -> i32 {
         pre.push(format!("CPUQuota={}%", grant.cpus * 100));
         if grant.mem > 0 {
             for p in [
-                format!("MemoryMax={}M", grant.mem * 3 / 2),
+                format!("MemoryMax={}M", cap_mb(grant.mem)),
                 "MemorySwapMax=0".into(),
             ] {
                 pre.extend(["-p".to_string(), p]);
@@ -192,6 +219,19 @@ pub fn main(args: &[String]) -> i32 {
         );
         argv.splice(0..0, pre);
     }
+    // macOS: the class becomes a QoS clamp on the whole task, so the laptop stays responsive:
+    // gate -> utility, background -> background (E-cores, throttled I/O). Interactive: none.
+    let qos = match cls.as_str() {
+        "gate" => Some("utility"),
+        "background" => Some("background"),
+        _ => None,
+    };
+    if cfg!(target_os = "macos")
+        && std::env::var("LEASE_QOS").as_deref() != Ok("0")
+        && let Some(q) = qos
+    {
+        argv.splice(0..0, ["taskpolicy", "-c", q].map(String::from));
+    }
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])
         .env("LEASE_CPUS", &n)
@@ -201,43 +241,85 @@ pub fn main(args: &[String]) -> i32 {
     if scoped {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
     }
-    // The scope's memory.peak is gone with the scope: sample it while the task runs.
-    let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    if scoped {
-        let (peak, uid) = (peak.clone(), unsafe { libc::getuid() });
-        let f = format!(
+
+    // Every 200 ms: the task's memory (Linux: its scope's memory.peak, which is gone with the scope;
+    // otherwise its process tree plus process group, phys_footprint on macOS). Without a cgroup this
+    // is also the enforcement: past the cap the whole task is killed.
+    let cap = if grant.mem > 0 { cap_mb(grant.mem) } else { 0 };
+    let peak = Arc::new(AtomicU64::new(0));
+    let over = Arc::new(AtomicBool::new(false));
+    let watch = {
+        let (peak, over) = (peak.clone(), over.clone());
+        let uid = unsafe { libc::getuid() };
+        let cg = format!(
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope/memory.peak"
         );
-        thread::spawn(move || {
-            loop {
-                if let Some(b) = std::fs::read_to_string(&f)
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                {
-                    peak.fetch_max(b >> 20, std::sync::atomic::Ordering::Relaxed);
+        move |pgid: i32| {
+            thread::spawn(move || {
+                loop {
+                    let mb = if scoped {
+                        std::fs::read_to_string(&cg)
+                            .ok()
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .map_or(0, |b| b >> 20)
+                    } else {
+                        let (kb, pids) = task_mem_kb(pgid);
+                        if cap > 0 && (kb >> 10) as usize > cap && !over.swap(true, Relaxed) {
+                            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                            for p in pids {
+                                unsafe { libc::kill(p, libc::SIGKILL) };
+                            }
+                        }
+                        kb >> 10
+                    };
+                    peak.fetch_max(mb, Relaxed);
+                    thread::sleep(Duration::from_millis(200));
                 }
-                thread::sleep(std::time::Duration::from_millis(200));
-            }
-        });
-    }
-    let mut rc = supervise(stream, c);
+            });
+        }
+    };
+    let mut rc = supervise(stream, c, watch);
     let _ = std::fs::remove_file(&sub);
-    if scoped && oom_killed(&unit) {
+    let peak = peak.load(Relaxed);
+    let killed = over.load(Relaxed) || (scoped && oom_killed(&unit));
+    if killed {
         // Otherwise it looks like a flaky test: say why it died.
-        let cap = grant.mem * 3 / 2;
-        let seen = peak.load(std::sync::atomic::Ordering::Relaxed);
-        let peak = if seen > 0 {
-            format!("{seen} MB")
+        let shown = if peak > 0 {
+            format!("{peak} MB")
         } else {
             format!(">= {cap} MB")
         };
         eprintln!(
-            "lease: killed, exceeded memory grant {} MB (cap {cap} MB, peak {peak})",
+            "lease: killed, exceeded memory grant {} MB (cap {cap} MB, peak {shown})",
             grant.mem
         );
         rc = if rc == 0 { 137 } else { rc };
     }
+    if peak > 0 || killed {
+        // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
+        // cap) so the next run fits, instead of creeping up 25% per kill.
+        let mb = if killed {
+            peak.max(cap as u64) * 2
+        } else {
+            peak
+        };
+        let workers = grant.cpus;
+        history::record(
+            &key,
+            history::Run {
+                workers,
+                mb,
+                killed,
+            },
+        );
+    }
     rc
+}
+
+/// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
+/// noise (an interpreter's start-up spike over a 25 MB grant) doesn't get it killed.
+fn cap_mb(mem: usize) -> usize {
+    (mem * 3 / 2).max(mem + 256)
 }
 
 /// After the task: did the kernel OOM-kill in its scope? (systemd keeps a failed scope with
@@ -367,9 +449,125 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant) {
     cv.notify_all();
 }
 
+/// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last
+/// 10 kept, under $XDG_STATE_HOME/lease/mem (default ~/.local/state).
+mod history {
+    use std::path::PathBuf;
+
+    const KEEP: usize = 10;
+
+    fn path(key: &str) -> PathBuf {
+        let base = std::env::var_os("XDG_STATE_HOME").map_or_else(
+            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"),
+            PathBuf::from,
+        );
+        let name: String = key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(80)
+            .collect();
+        let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x100000001b3)
+        });
+        base.join("lease/mem").join(format!("{name}-{hash:016x}"))
+    }
+
+    /// One recorded run: its workers, its peak MB, and whether it was killed at its cap (then the
+    /// peak is a guess: twice what was seen).
+    #[derive(Clone, Copy)]
+    pub struct Run {
+        pub workers: usize,
+        pub mb: u64,
+        pub killed: bool,
+    }
+
+    /// Recorded runs, oldest first. A line: "workers peak_mb [killed]".
+    pub fn load(key: &str) -> Vec<Run> {
+        std::fs::read_to_string(path(key))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                Some(Run {
+                    workers: f.first()?.parse().ok()?,
+                    mb: f.get(1)?.parse().ok()?,
+                    killed: f.get(2) == Some(&"killed"),
+                })
+            })
+            .collect()
+    }
+
+    /// MB to ask for: the highest recorded peak (per worker, or for the whole task) plus 25%, over the
+    /// runs that finished if there are any (a measured peak beats a killed run's guess); None without
+    /// history. The max, not a p90: over 10 runs a p90 is the 9th value, so one spike in ten would be
+    /// ignored and then OOM-killed the next time it happens.
+    pub fn estimate(h: &[Run], per_worker: bool) -> Option<usize> {
+        let clean = h.iter().any(|r| !r.killed);
+        h.iter()
+            .filter(|r| !clean || !r.killed)
+            .map(|r| {
+                if per_worker {
+                    r.mb as f64 / r.workers.max(1) as f64
+                } else {
+                    r.mb as f64
+                }
+            })
+            .max_by(f64::total_cmp)
+            .map(|m| (m * 1.25).ceil() as usize)
+    }
+
+    pub fn record(key: &str, run: Run) {
+        let mut h = load(key);
+        h.push(run);
+        let body: String = h[h.len().saturating_sub(KEEP)..]
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {}{}\n",
+                    r.workers,
+                    r.mb,
+                    if r.killed { " killed" } else { "" }
+                )
+            })
+            .collect();
+        let f = path(key);
+        let _ = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, body));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
+        let run = |workers, mb, killed| history::Run {
+            workers,
+            mb,
+            killed,
+        };
+        assert_eq!(history::estimate(&[], true), None);
+        assert_eq!(history::estimate(&[run(4, 800, false)], true), Some(250));
+        assert_eq!(history::estimate(&[run(1, 800, false)], false), Some(1000));
+        // One spike among ten runs still counts.
+        let h: Vec<_> = (0..9)
+            .map(|_| run(1, 100, false))
+            .chain([run(1, 400, false)])
+            .collect();
+        assert_eq!(history::estimate(&h, false), Some(500));
+        // A killed run's guess counts only until a run finishes.
+        assert_eq!(history::estimate(&[run(1, 300, true)], false), Some(375));
+        assert_eq!(
+            history::estimate(&[run(1, 300, true), run(1, 200, false)], false),
+            Some(250)
+        );
+    }
 
     #[test]
     fn parses_sizes_and_ranges() {

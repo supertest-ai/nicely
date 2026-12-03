@@ -171,9 +171,10 @@ struct CpuSample {
     trees: HashMap<i32, (f64, u64)>,
 }
 
-/// pid -> (ppid, own + reaped children CPU seconds, memory KB), for this user's processes.
+/// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group), for this user's
+/// processes.
 #[allow(deprecated)] // libc's mach bindings point at the mach2 crate; not worth a dependency for 3 calls
-fn proc_table() -> HashMap<i32, (i32, f64, u64)> {
+pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
     let mut t = HashMap::new();
     #[cfg(target_os = "macos")]
     {
@@ -205,6 +206,7 @@ fn proc_table() -> HashMap<i32, (i32, f64, u64)> {
                         bi.pbi_ppid as i32,
                         ticks as f64 * tick,
                         ru.ri_phys_footprint >> 10,
+                        bi.pbi_pgid as i32,
                     ),
                 );
             }
@@ -233,6 +235,7 @@ fn proc_table() -> HashMap<i32, (i32, f64, u64)> {
                         n(1) as i32,
                         (n(11) + n(12) + n(13) + n(14)) / hz,
                         n(21) as u64 * page_kb,
+                        n(2) as i32,
                     ),
                 );
             }
@@ -280,10 +283,67 @@ fn machine_busy() -> f64 {
     }
 }
 
+/// Memory (KB) of a task: the tree under `root` plus anything still in its process group
+/// (`root` leads one), so a descendant reparented away from the tree is still counted.
+pub(crate) fn task_mem_kb(root: i32) -> (u64, Vec<i32>) {
+    let table = proc_table();
+    let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (&pid, &(ppid, ..)) in &table {
+        kids.entry(ppid).or_default().push(pid);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<i32> = table
+        .iter()
+        .filter(|(_, e)| e.3 == root)
+        .map(|(&p, _)| p)
+        .collect();
+    stack.push(root);
+    while let Some(p) = stack.pop() {
+        if seen.insert(p) {
+            stack.extend(kids.get(&p).into_iter().flatten());
+        }
+    }
+    let kb = seen.iter().filter_map(|p| table.get(p)).map(|e| e.2).sum();
+    (kb, seen.into_iter().collect())
+}
+
+/// Is the machine short of memory? macOS: the kernel's pressure level is warn (2) or critical (4).
+/// Linux: PSI memory `some avg10` at 20% or more.
+#[allow(deprecated)]
+fn mem_pressure() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut level: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&raw mut level).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        rc == 0 && level >= 2
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .next()?
+                    .split_whitespace()
+                    .find_map(|kv| kv.strip_prefix("avg10=")?.parse::<f64>().ok())
+            })
+            .is_some_and(|v| v >= 20.0)
+    }
+}
+
 fn cpu_sample(roots: &[i32]) -> CpuSample {
     let table = proc_table();
     let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
-    for (&pid, &(ppid, _, _)) in &table {
+    for (&pid, &(ppid, ..)) in &table {
         kids.entry(ppid).or_default().push(pid);
     }
     let trees = roots
@@ -441,6 +501,8 @@ struct Server {
     feedback: bool,
     last_cpu: Option<(Instant, CpuSample)>,
     tasks: HashMap<u64, Task>,
+    /// Memory pressure seen at the last tick: new grants get no memory meanwhile.
+    mem_pressured: bool,
     mem_budget: usize,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
@@ -460,6 +522,7 @@ impl Server {
             feedback: false,
             last_cpu: None,
             tasks: HashMap::new(),
+            mem_pressured: false,
             mem_budget: mem_mb().0 * 3 / 4,
             sample: (0.0, 0.0, 0, None),
             leases: HashMap::new(),
@@ -531,10 +594,14 @@ impl Server {
                 0
             };
             let free_cpu = (self.free + credit).max(0) as usize;
-            let free_mem = self
-                .mem_budget
-                .saturating_sub(self.reserved_mb())
-                .min(avail);
+            // Under memory pressure nothing new gets memory, unless nothing else holds any.
+            let free_mem = if self.mem_pressured && self.reserved_mb() > 0 {
+                0
+            } else {
+                self.mem_budget
+                    .saturating_sub(self.reserved_mb())
+                    .min(avail)
+            };
             let Some(g) = pool::fit(&t.want, free_cpu, free_mem, ids.len() - n - 1) else {
                 break;
             };
@@ -602,6 +669,11 @@ impl Server {
         }
         let ambient = (busy - ours).max(0.0);
         self.sample = (busy, ours, self.in_use(), psi_some10());
+        let pressured = mem_pressure();
+        if pressured != self.mem_pressured {
+            self.mem_pressured = pressured;
+            self.log(format!("\"ev\":\"mem_pressure\",\"on\":{pressured}"));
+        }
         if let Some(p) = self.ctl.step(ambient, self.pool)
             && self.feedback
         {
@@ -1167,11 +1239,15 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS")
         .env("LEASE_GRANTED", granted.to_string());
-    supervise(Some(s), c)
+    supervise(Some(s), c, |_| {})
 }
 
 /// Runs the command in its own process group, reports it, forwards signals, says DONE at exit.
-pub(crate) fn supervise(mut s: Option<UnixStream>, mut c: Command) -> i32 {
+pub(crate) fn supervise(
+    mut s: Option<UnixStream>,
+    mut c: Command,
+    on_spawn: impl FnOnce(i32),
+) -> i32 {
     let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
         eprintln!("lease: {:?}: {e}", c.get_program());
         exit(127)
@@ -1180,6 +1256,7 @@ pub(crate) fn supervise(mut s: Option<UnixStream>, mut c: Command) -> i32 {
     if let Some(s) = &mut s {
         let _ = writeln!(s, "PGID {pgid}");
     }
+    on_spawn(pgid);
 
     let mut signals =
         signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
@@ -1608,7 +1685,12 @@ mod tests {
         let mut task = |s: &mut Server, id: u64, mem_fixed: usize| {
             let (a, b) = UnixStream::pair().unwrap();
             peers.push(b);
-            let want = pool::Want { cpu_min: 1, cpu_max: 1, mem_per_worker: 0, mem_fixed };
+            let want = pool::Want {
+                cpu_min: 1,
+                cpu_max: 1,
+                mem_per_worker: 0,
+                mem_fixed,
+            };
             s.seq += 1;
             s.tasks.insert(
                 id,

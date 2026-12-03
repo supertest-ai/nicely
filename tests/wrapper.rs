@@ -37,6 +37,7 @@ impl Env {
             .env("LEASE_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("LEASE_CGROUP", "0")
+            .env("XDG_STATE_HOME", &self.dir) // memory history per test, not the user's
             .env_remove("LEASE_PARENT")
             .env_remove("LEASE_CLASS")
             .current_dir(&self.dir);
@@ -394,26 +395,65 @@ fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
 
 /// A python one-liner that keeps MB megabytes resident (touched), then holds them for SECS.
 fn hog(mb: u32, secs: f32) -> String {
-    format!("import time; b = bytearray({mb} << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep({secs})")
+    format!(
+        "import time; b = bytearray({mb} << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep({secs})"
+    )
+}
+
+/// Runs `lease --cpus 1 --mem-per-worker DECLARED --key KEY -- sh -c 'echo {mem} >> m-KEY; <hog MB>'`
+/// RUNS times; returns each run's grant and whether it succeeded.
+fn history_runs(e: &Env, key: &str, declared: &str, mb: u32, runs: usize) -> Vec<(u64, bool)> {
+    let script = format!("echo {{mem}} >> m-{key}; python3 -c \"{}\"", hog(mb, 0.8));
+    let mut ok = vec![];
+    for _ in 0..runs {
+        let c = e
+            .lease(&[
+                "--cpus",
+                "1",
+                "--mem-per-worker",
+                declared,
+                "--key",
+                key,
+                "--",
+                "sh",
+                "-c",
+                &script,
+            ])
+            .env("XDG_STATE_HOME", &e.dir)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        ok.push(finish(c, 20).success());
+    }
+    let m: Vec<u64> = e
+        .read(&format!("m-{key}"))
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    m.into_iter().zip(ok).collect()
 }
 
 #[test]
 fn memory_history_replaces_the_declaration_within_a_few_runs() {
     let e = Env::new("hist", &["--pool", "4", "--mem-budget", "8000"]);
-    // Declared 50 MB per worker; really ~200 MB. Each run records its grant ({mem}) first.
-    let script = format!("echo {{mem}} >> m; python3 -c \"{}\"", hog(200, 0.8));
-    for _ in 0..4 {
-        let c = e
-            .lease(&["--cpus", "1", "--mem-per-worker", "50M", "--key", "conv", "--", "sh", "-c", &script])
-            .env("XDG_STATE_HOME", &e.dir)
-            .spawn()
-            .unwrap();
-        assert!(finish(c, 20).success());
-    }
-    let m: Vec<u64> = e.read("m").lines().map(|l| l.parse().unwrap()).collect();
-    assert_eq!(m[0], 50, "cold start uses the declaration: {m:?}");
-    assert!(m[1] >= 200 && m[1] <= 400, "second run uses the measured peak plus headroom: {m:?}");
-    assert!(m[3].abs_diff(m[2]) * 5 <= m[2], "converged: {m:?}");
+    // Over-declared (1 GB per worker, really ~200 MB): the grant comes down to the measured peak.
+    let r = history_runs(&e, "over", "1G", 200, 3);
+    assert!(r.iter().all(|x| x.1), "{r:?}");
+    assert_eq!(r[0].0, 1024, "cold start uses the declaration: {r:?}");
+    assert!(
+        (200..=400).contains(&r[1].0),
+        "then the measured peak plus headroom: {r:?}"
+    );
+    assert!(r[2].0.abs_diff(r[1].0) * 5 <= r[1].0, "converged: {r:?}");
+    // Under-declared (50 MB, really ~600 MB, over the 306 MB cap): killed once, then it fits and
+    // converges on the measured peak.
+    let r = history_runs(&e, "under", "50M", 600, 4);
+    assert_eq!((r[0].0, r[0].1), (50, false), "{r:?}");
+    assert!(r[1..].iter().all(|x| x.1), "fits after one kill: {r:?}");
+    assert!(
+        r[3].0.abs_diff(r[2].0) * 5 <= r[2].0 && (600..=1000).contains(&r[3].0),
+        "converged on the measured peak: {r:?}"
+    );
 }
 
 #[test]
@@ -422,27 +462,57 @@ fn the_watchdog_kills_a_task_over_its_memory_cap_and_says_so() {
     let e = Env::new("wd", &["--pool", "2", "--mem-budget", "4000"]);
     let t = Instant::now();
     let out = e
-        .lease(&["--cpus", "1", "--mem", "100M", "--key", "wd", "--", "python3", "-c", &hog(600, 10.0)])
+        .lease(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--key",
+            "wd",
+            "--",
+            "python3",
+            "-c",
+            &hog(600, 10.0),
+        ])
         .env("XDG_STATE_HOME", &e.dir)
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
-    assert!(err.contains("lease: killed, exceeded memory grant 100 MB"), "{err}");
-    assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+    assert!(
+        err.contains("lease: killed, exceeded memory grant 100 MB"),
+        "{err}"
+    );
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        t.elapsed()
+    );
 }
 
 #[test]
 fn the_watchdog_also_catches_a_reparented_descendant() {
     let e = Env::new("orphan", &["--pool", "2", "--mem-budget", "4000"]);
     // The hog is double-forked: its parent exits, so it leaves the tree, but not the process group.
-    let script = format!("(python3 -c \"{}\" & echo $! > pid) ; sleep 10", hog(600, 10.0));
-    let out = e.lease(&["--cpus", "1", "--mem", "100M", "--", "sh", "-c", &script]).output().unwrap();
+    let script = format!(
+        "(python3 -c \"{}\" & echo $! > pid) ; sleep 10",
+        hog(600, 10.0)
+    );
+    let out = e
+        .lease(&["--cpus", "1", "--mem", "100M", "--", "sh", "-c", &script])
+        .output()
+        .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("lease: killed, exceeded memory grant"), "{err}");
+    assert!(
+        err.contains("lease: killed, exceeded memory grant"),
+        "{err}"
+    );
     let pid: i32 = e.read("pid").parse().unwrap();
     sleep(Duration::from_millis(300));
-    assert!(unsafe { libc::kill(pid, 0) } != 0, "the reparented hog survived");
+    assert!(
+        unsafe { libc::kill(pid, 0) } != 0,
+        "the reparented hog survived"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -451,7 +521,16 @@ fn classes_map_to_qos_clamps_on_macos() {
     let e = Env::new("qos", &["--pool", "2", "--mem-budget", "4000"]);
     for (cls, f) in [("background", "bg"), ("gate", "gt"), ("interactive", "ia")] {
         let c = e
-            .lease(&["--cpus", "1", "--class", cls, "--", "sh", "-c", &format!("ps -o pri= -p $$ > {f}")])
+            .lease(&[
+                "--cpus",
+                "1",
+                "--class",
+                cls,
+                "--",
+                "sh",
+                "-c",
+                &format!("ps -o pri= -p $$ > {f}"),
+            ])
             .spawn()
             .unwrap();
         assert!(finish(c, 10).success());
