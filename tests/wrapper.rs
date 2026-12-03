@@ -614,3 +614,22 @@ fn easy_mode_waits_for_the_whole_request_and_still_reclaims_after_a_crash() {
     assert!(finish(b, 5).success());
     assert_eq!(e.read("b"), "4");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_nested_task_stays_in_its_parents_cgroup() {
+    // Otherwise its memory escapes the parent's measurement and its MemoryMax (seen: a nested
+    // `moon run` learned 37 MB while its children used 1.9 GB in scopes of their own).
+    let e = Env::new("cg", &["--pool", "4", "--mem-budget", "4000"]);
+    let path = format!("{}:{}", Path::new(LEASE).parent().unwrap().display(), std::env::var("PATH").unwrap());
+    let out = e
+        .lease(&["--cpus", "2", "--mem", "200M", "--", "sh", "-c",
+            "cat /proc/self/cgroup > outer; lease --cpus 1 --mem 50M -- sh -c 'cat /proc/self/cgroup > inner'"])
+        .env("LEASE_CGROUP", "1")
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(e.read("outer").contains("/lease-"), "outer not in a lease scope: {}", e.read("outer"));
+    assert_eq!(e.read("inner"), e.read("outer"));
+}
