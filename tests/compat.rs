@@ -107,6 +107,7 @@ fn every_profile_in_the_corpus_parses_to_the_same_command() {
             .arg("--")
             .args(*cmd)
             .env_remove("NICELY")
+            .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
             .output()
             .unwrap();
         assert!(
@@ -120,6 +121,39 @@ fn every_profile_in_the_corpus_parses_to_the_same_command() {
             "{flags:?} -- {cmd:?}"
         );
         assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{flags:?}");
+    }
+}
+
+#[test]
+fn off_caps_cpus_and_scales_per_worker_memory() {
+    for width in ["31", "16..31"] {
+        let out = Command::new(NICELY)
+            .args([
+                "--cpus",
+                width,
+                "--mem",
+                "500M",
+                "--mem-per-worker",
+                "300M",
+                "--",
+                "sh",
+                "-c",
+                r#"echo "$@" "$NICELY_CPUS" "$NICELY_WORKERS" "$NICELY_MEM_MB""#,
+                "test",
+                "{cpus}",
+                "{workers}",
+                "{mem}",
+            ])
+            .env_remove("NICELY")
+            .env("NICELY_TEST_MACHINE", "cpus=14,mem_avail=1024")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "14 14 4700 14 14 4700"
+        );
+        assert!(out.stderr.is_empty(), "{:?}", out);
     }
 }
 
