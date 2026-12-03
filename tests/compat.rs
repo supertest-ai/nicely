@@ -126,7 +126,10 @@ fn every_profile_in_the_corpus_parses_to_the_same_command() {
 
 #[test]
 fn off_caps_cpus_and_scales_per_worker_memory() {
-    for width in ["31", "16..31"] {
+    for (width, machine, expected) in [
+        ("31", "cpus=14,mem_avail=1024", "14 14 4700 14 14 4700"),
+        ("16..31", "cpus=7,mem_avail=1024", "7 7 2600 7 7 2600"),
+    ] {
         let out = Command::new(NICELY)
             .args([
                 "--cpus",
@@ -145,16 +148,30 @@ fn off_caps_cpus_and_scales_per_worker_memory() {
                 "{mem}",
             ])
             .env_remove("NICELY")
-            .env("NICELY_TEST_MACHINE", "cpus=14,mem_avail=1024")
+            .env("NICELY_TEST_MACHINE", machine)
             .output()
             .unwrap();
         assert!(out.status.success(), "{:?}", out);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
-            "14 14 4700 14 14 4700"
+            expected,
+            "{width} on {machine}"
         );
         assert!(out.stderr.is_empty(), "{:?}", out);
     }
+}
+
+#[test]
+fn off_ignores_an_invalid_test_fixture() {
+    let out = Command::new(NICELY)
+        .args(["--cpus", "1", "--", "echo", "{cpus}"])
+        .env("NICELY", "0")
+        .env("NICELY_TEST_MACHINE", "invalid")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"1\n");
+    assert!(out.stderr.is_empty(), "{out:?}");
 }
 
 #[test]
