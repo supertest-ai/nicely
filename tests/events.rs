@@ -158,6 +158,7 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
     until(30, "a measurable wait", || {
         queued.elapsed() > Duration::from_millis(300)
     });
+    let waited = queued.elapsed();
     fs::write(e.dir.join("go"), "").unwrap();
     assert!(hold.wait_with_output().unwrap().status.success());
     assert_eq!(waiter.wait_with_output().unwrap().status.code(), Some(3));
@@ -175,8 +176,10 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
     assert_eq!(v["exit"], 3);
     assert_eq!(v["oom"], false);
     assert_eq!(v["clean"], true);
-    assert!(v["wait_by"]["cpu"].as_u64().unwrap() >= 300, "{v}");
-    assert!(v["wait_ms"].as_u64().unwrap() >= 300, "{v}");
+    // The server's clock starts before the test sees the task queued, and stops after it releases.
+    let why = format!("{v}\nthe test saw it queued {waited:?} before releasing the CPUs");
+    assert!(v["wait_by"]["cpu"].as_u64() >= Some(300), "{why}");
+    assert!(v["wait_ms"].as_u64() >= Some(300), "{why}");
     assert!(v["start_ms"].as_u64().unwrap() > 0);
     assert!(v["duration_ms"].as_u64().is_some());
     assert!(v["peak_mb"].as_u64().is_some());
