@@ -1,5 +1,7 @@
 //! The server's event record, end to end: what a real task leaves in events-YYYY-MM.jsonl.
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread::sleep;
@@ -250,6 +252,96 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
     assert_eq!(i["mem_fixed_mb"], 10, "{i}");
     assert_eq!(i["exit"], 4, "{i}");
     assert_eq!(i["oom"], false, "{i}");
+}
+
+#[test]
+fn nested_records_and_wrapper_exit_keep_their_wire_frames() {
+    let e = Env::new("nested-frames", &["--pool", "3"]);
+    let upstream = e.dir.join("upstream");
+    let listener = UnixListener::bind(&upstream).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // Wait for the parent command to send large frames and exit before draining the socket,
+    // so the wrapper's lifecycle reports compete with the nested relay.
+    let nested = r#"
+import concurrent.futures, json, os, socket, time
+from pathlib import Path
+
+def report(i):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect(os.environ["NICELY_PARENT"])
+        conn.sendall(f"WANT 1 1 0 0 background 0 group task=peer{i} proto=1\n".encode())
+        with conn.makefile("rb") as replies:
+            assert replies.readline().startswith(b"GRANT 1 ")
+        record = json.dumps({"task": f"probe{i}", "payload": "x" * 524288})
+        conn.sendall(f"NESTED {record}\nDONE\nEXIT 0 1\n".encode())
+
+deadline = time.monotonic() + 10
+while not Path("go").exists():
+    if time.monotonic() > deadline:
+        raise TimeoutError("waiting for the upstream grant")
+    time.sleep(.01)
+with concurrent.futures.ThreadPoolExecutor(max_workers=3) as workers:
+    list(workers.map(report, range(3)))
+Path("returning").touch()
+raise SystemExit(7)
+"#;
+    let child = e
+        .nicely(&["--cpus", "3", "--", "python3", "-c", nested])
+        .env("NICELY_PARENT", &upstream)
+        .spawn()
+        .unwrap();
+    let mut stream = None;
+    until(10, "the wrapper connects to its upstream", || {
+        stream = listener.accept().ok().map(|(socket, _)| socket);
+        stream.is_some()
+    });
+    let stream = stream.unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("WANT "), "{line}");
+    writeln!(&stream, "GRANT 3 0").unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("PGID "), "{line}");
+    fs::write(e.dir.join("go"), "").unwrap();
+    until(10, "the task sends the large nested frames", || {
+        e.dir.join("returning").exists()
+    });
+
+    let mut frames = 0;
+    let mut relayed = 0;
+    let mut done = false;
+    let mut exit = None;
+    for line in reader.lines() {
+        let line = line.unwrap();
+        if let Some(json) = line.strip_prefix("NESTED ") {
+            let record: serde_json::Value = serde_json::from_str(json).unwrap();
+            frames += 1;
+            if record["task"].as_str().unwrap().starts_with("probe") {
+                assert_eq!(record["payload"].as_str().unwrap().len(), 524288);
+                relayed += 1;
+            }
+        } else if line == "DONE" {
+            done = true;
+        } else if let Some(code) = line.strip_prefix("EXIT ") {
+            exit = code
+                .split_whitespace()
+                .next()
+                .and_then(|code| code.parse::<i32>().ok());
+        } else {
+            panic!(
+                "unexpected upstream frame: {}",
+                line.chars().take(120).collect::<String>()
+            );
+        }
+    }
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(7));
+    assert_eq!((frames, relayed, done, exit), (6, 3, true, Some(7)));
 }
 
 #[test]
