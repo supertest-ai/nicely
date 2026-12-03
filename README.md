@@ -1,0 +1,228 @@
+# nicely
+
+A per-machine CPU and memory governor for parallel test and build tasks.
+
+Put `nicely` in front of a heavy command. It asks a per-machine server for CPUs and memory, waits
+its turn, fills the grant into the command line, enforces it, and gives it back when the command
+exits:
+
+```sh
+nicely --cpus 2..6 --mem-per-worker 450M -- playwright test --workers={cpus}
+```
+
+## The problem
+
+Several coding agents (or people) share one development machine. Each runs its checks through a
+task runner such as [moon](https://moonrepo.dev), and each heavy task fans out into workers:
+- Playwright takes half the cores;
+- Vitest takes all but one;
+- pytest-xdist takes all of them;
+- a bundler takes every core it sees.
+
+Every tool sizes itself as if it had the machine to itself. With three agents' checks at once the
+machine runs at a load several times its core count and runs out of memory. Tests then time out or
+are OOM-killed, and the failures look like flaky tests.
+
+Lowering every tool's worker count by hand wastes the machine when only one check runs. Running
+checks one at a time is safe but slow. nicely decides at the moment each task starts, from what
+the whole machine is doing.
+
+## How it works
+
+- **The wrapper** (`nicely [flags] -- CMD`) sends the task's request to the server over a Unix
+  socket and blocks until it's granted. It then runs CMD with `{cpus}`, `{workers}` and `{mem}`
+  replaced, and `NICELY_CPUS`, `NICELY_WORKERS` and `NICELY_MEM_MB` set. When CMD exits, it returns
+  the grant. If the wrapper is killed, the server notices the socket close, takes the grant back
+  and stops the task's process group.
+- **The server** (`nicely serve`) owns a pool of CPUs (default: all cores) and a memory budget
+  (default: 75% of RAM, never more than the OS reports available). The first wrapper that needs it
+  starts it, so there's no service to install.
+- **Enforcement.**
+  - Linux: each task runs in a systemd user scope with `CPUQuota` = its CPUs, and `MemoryMax` = 1.5×
+    its memory (at least 256 MB over the grant) with swap off. Past the cap the kernel OOM-kills
+    inside the task, and nicely says so: `nicely: killed, exceeded memory grant 400 MB (cap 656 MB,
+    peak 702 MB)`.
+  - macOS: there is no unprivileged kernel memory limit, so a watchdog polls the task's process
+    tree and process group every 200 ms and kills it past the same cap. The priority class becomes
+    a QoS clamp.
+- **History.** Each run records its peak memory and duration under the task's key (`MOON_TARGET`,
+  else `--key`, else the command). The next request asks for the highest peak of the last 10 runs
+  plus 25%. The declared memory is only the cold-start default, and memory estimates converge after
+  one run.
+- **Nesting.** A wrapper serves its own grant to wrappers started inside it (a `moon run` inside a
+  gated task, say). They subdivide the parent's grant instead of waiting on the machine, so nesting
+  can't deadlock.
+
+### Scheduling
+
+`nicely serve --sched group` is the recommended mode:
+
+- **Rigid requests.** A task asks for its full width (the top of `--cpus`), clamped to the pool, and
+  waits for it. Starting wide tasks narrow because the machine is busy at that moment leaves them
+  slow for their whole run: a worker count can't change mid-run.
+- **EASY backfilling** (Lifka 1995). Tasks start in order while each one's request fits. When the
+  head of the queue doesn't fit, it gets a reservation: the earliest time, from running tasks'
+  expected ends, by which enough CPUs and memory come back. A later task may start now only if it's
+  expected to end before that time, or fits in what the head won't need. A task with no duration
+  history never jumps the head on time, so the head can't be starved.
+- **Runs finish in arrival order.** Each `moon run` (or `NICELY_GROUP`) is a run. Runs are ordered
+  oldest first, and within a run the longest expected task goes first (Graham's LPT rule). So one
+  agent's check isn't stretched by another's small tasks filling every gap.
+- **Priority classes.** `interactive` > `gate` > `background`. An interactive task may start on
+  credit within a small reserve.
+- **Backstops.**
+  - `--feedback` shrinks the pool by the CPU that work outside nicely is using.
+  - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
+    some avg10 ≥ 20%).
+
+`--sched easy` is the same without run ordering. `--sched fifo` (the default) admits tasks at
+whatever width fits between their minimum and maximum.
+
+## Install
+
+With [mise](https://mise.jdx.dev):
+
+```sh
+mise use github:supertest-ai/nicely
+```
+
+Or download a binary from the [releases](https://github.com/supertest-ai/nicely/releases)
+(macOS arm64 and x86_64, Linux x86_64), or build it: `cargo install --git
+https://github.com/supertest-ai/nicely`.
+
+## Usage
+
+nicely is **off unless `NICELY=1`**. Off, `nicely [flags] -- CMD` replaces itself with CMD at its
+declared width (the top of `--cpus`), with the placeholders filled in. It contacts no server,
+prints nothing and records nothing. So a repository can put `nicely` in its task definitions, and
+each machine opts in:
+
+```toml
+# mise.local.toml (not committed)
+[env]
+NICELY = "1"
+NICELY_SERVE_ARGS = "--sched group --feedback"
+```
+
+### Declaring a task
+
+```
+nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+```
+
+| Flag | Meaning |
+|---|---|
+| `--cpus 2..6` | The width range. With `--sched easy` or `group` the task waits for the top of the range, so make that the task's knee: the worker count past which it stops getting faster. |
+| `--mem-per-worker 450M` | Memory per worker. The grant's workers are min(CPUs, memory ÷ per-worker). |
+| `--mem 2G` | Memory for the whole task (a single-threaded tool, or one with a fixed footprint). |
+| `--class gate` | `interactive`, `gate` or `background` (default, or `NICELY_CLASS`). |
+| `--key K` | The history key, when `MOON_TARGET` isn't set. |
+
+Placeholders in CMD: `{cpus}` and `{workers}` (the granted CPUs) and `{mem}` (granted MB). In a
+moon task:
+
+```yaml
+tasks:
+  e2e:
+    command: nicely --cpus 2..6 --mem-per-worker 450M -- playwright test --workers={cpus}
+  test:
+    command: nicely --cpus 2..8 --mem-per-worker 300M -- vitest run --maxWorkers={cpus}
+  typecheck:
+    command: nicely --cpus 1 --mem 800M -- tsc --noEmit
+```
+
+A wrapper that waits more than 15 s says where it is in line, so a waiting check doesn't look hung:
+
+```
+nicely: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-login › web:e2e, expected start ≥1m40s
+nicely: granted 6 cpu / 2.7G after 1m52s
+```
+
+### Watching
+
+- `nicely top`: a live view of runs, running tasks (peak against grant, elapsed against expected),
+  the queue with each task's blocking reason, and recent events.
+- `nicely status --brief`: one line per run and task, compact enough for an agent's context.
+- `nicely status --json`: one snapshot with stable field names (`schema` is versioned).
+
+### Environment
+
+| Variable | Meaning |
+|---|---|
+| `NICELY` | `1` turns governing on. Anything else: off (see above). |
+| `NICELY_SERVE_ARGS` | Arguments for the server a wrapper starts, e.g. `--sched group --feedback --mem-budget 12000`. |
+| `NICELY_CLASS` | Default priority class. |
+| `NICELY_LABEL` | The run's label (default: the git branch, else the directory's name). |
+| `NICELY_GROUP` | The run a task belongs to (default: the nearest `moon` ancestor's pid). Exported to CMD. |
+| `NICELY_SOCK` | The server's socket (default `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`; `$TMPDIR` without `XDG_RUNTIME_DIR`). |
+| `NICELY_CGROUP=0` | Linux: no systemd scope (the watchdog enforces memory instead). |
+| `NICELY_CPU_LIMIT=none` | Linux: no `CPUQuota` ceiling, only the worker count. |
+| `NICELY_QOS=0` | macOS: no QoS clamp. |
+| `NICELY_WAIT_EVERY` | Seconds between "waiting" lines (default 15). |
+| `NICELY_LOG` | The server also writes its live events to this file. |
+| `T3CODE_THREAD_ID` | If set, recorded with the task (the T3 Code thread that ran it). |
+
+### Files
+
+Under `$XDG_STATE_HOME/nicely` (default `~/.local/state/nicely`):
+
+- `mem/`: the history, one small file per task key;
+- `events-YYYY-MM.jsonl`: the event record (below);
+- `serve.log`: the started server's stderr.
+
+### The event record
+
+The server appends one JSON line per finished task, per run start and finish, and a machine sample
+every 10 s, one file per month. Each task line has the width it actually ran at, how long it waited
+and why (cpu, mem, reservation, backstop, priority), its duration, peak memory, the history's
+estimate, its exit code and whether it was OOM-killed. That's enough to learn each task's knee from
+natural variation, and to check memory estimates and where the waiting goes.
+[docs/analysis.md](docs/analysis.md) documents every field and has DuckDB queries for those.
+
+## Limits
+
+- **A grant is fixed when the task starts.** Tools can't change their worker count mid-run, so a
+  task started narrow stays narrow, and one started wide keeps its CPUs after the crowd arrives.
+- **`CPUQuota` is a ceiling, not a share.** It leaves idle CPU unused by design;
+  `NICELY_CPU_LIMIT=none` trades isolation for throughput.
+- **When everything fits, governing costs time.** If the machine has the memory for every check at
+  full width, running them all at once oversubscribes the CPU but usually finishes sooner. nicely
+  pays off when memory or contention would otherwise fail runs. In our tests that was three
+  concurrent full checks on a 24-core, 12 GB budget: ungoverned and simply-gated runs failed
+  almost every time with OOM kills, and governed runs failed none, but each one took longer.
+- **Knees are declared by hand** for now. The event record exists so they can be measured.
+- **A rigid request wider than a shrunk pool waits** for outside load to drop, while `--feedback`
+  holds the pool down.
+- **Backfilling needs duration history.** A task's first run never jumps the head on time.
+- **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
+  a core per task. The `background` QoS clamp runs tasks on efficiency cores, which can be 3–5×
+  slower; set `gate` or `interactive` where that matters.
+- **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.
+- **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
+- **History is keyed by task.** A new or changed task starts from its declaration, and an
+  under-declared one is OOM-killed once before its history catches up.
+- **One user.** The server and its socket are per user; several users on one machine each get
+  their own pool.
+
+## Reading
+
+- D. Lifka, "The ANL/IBM SP scheduling system", JSSPP 1995. EASY backfilling.
+- A. Mu'alem and D. Feitelson, "Utilization, predictability, workloads, and user runtime estimates
+  in scheduling the IBM SP2 with backfilling", IEEE TPDS 12(6), 2001. Why one reservation, and why
+  overestimated runtimes are fine.
+- W. Cirne and F. Berman, "Using moldability to improve the performance of supercomputer jobs",
+  JPDC 62(10), 2002. Choosing a job's width at start: the next step after declared knees.
+- A. Ghodsi et al., "Dominant Resource Fairness", NSDI 2011. Fair shares over CPU and memory
+  together.
+- M. Chowdhury, Y. Zhong and I. Stoica, "Efficient coflow scheduling with Varys", SIGCOMM 2014. A run
+  as a coflow: what matters is when its last task ends.
+- R. Graham, "Bounds on multiprocessing timing anomalies", SIAM J. Appl. Math. 17(2), 1969.
+  Longest-processing-time first.
+- Slurm's backfill scheduler: <https://slurm.schedmd.com/sched_config.html>.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in this work, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.
