@@ -1724,6 +1724,123 @@ mod tests {
         drop(peers);
     }
 
+    /// An EASY-mode server: rigid requests, head reservation, backfill.
+    fn easy(pool: usize, budget: usize) -> Server {
+        let mut s = Server::new(pool, 0);
+        s.mem_budget = budget;
+        s.easy = true;
+        s
+    }
+
+    /// A rigid task `cpus` wide with `mem` MB, expected to take `est` s (0 = unknown). `ran`: already
+    /// running for that many seconds (else waiting).
+    #[allow(clippy::too_many_arguments)]
+    fn easy_task(
+        s: &mut Server,
+        peers: &mut Vec<UnixStream>,
+        id: u64,
+        rank: u8,
+        cpus: usize,
+        mem: usize,
+        est: u64,
+        ran: Option<u64>,
+    ) {
+        let (a, b) = UnixStream::pair().unwrap();
+        peers.push(b);
+        s.seq += 1;
+        let now = Instant::now();
+        let grant = ran.map(|_| pool::Grant { cpus, mem });
+        if grant.is_some() {
+            s.free -= cpus as isize;
+        }
+        s.tasks.insert(
+            id,
+            Task {
+                want: pool::Want { cpu_min: cpus, cpu_max: cpus, mem_per_worker: 0, mem_fixed: mem },
+                rank,
+                class: "gate".into(),
+                grant,
+                stream: a,
+                pgid: None,
+                done: false,
+                peak_kb: 0,
+                seq: s.seq,
+                asked: now,
+                est_ms: est * 1000,
+                started: ran.map(|r| now - Duration::from_secs(r)),
+            },
+        );
+    }
+
+    fn running(s: &Server, id: u64) -> bool {
+        s.tasks[&id].grant.is_some()
+    }
+
+    #[test]
+    fn easy_backfills_only_tasks_that_end_before_the_head_reservation() {
+        let (mut s, mut p) = (easy(5, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0)); // running, ends in ~10 s
+        easy_task(&mut s, &mut p, 2, 1, 5, 0, 30, None); // head: needs all 5, reserved at ~10 s
+        easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, None); // ends at ~5 s: backfills
+        easy_task(&mut s, &mut p, 4, 1, 1, 0, 20, None); // would end at ~20 s: would delay the head
+        easy_task(&mut s, &mut p, 5, 1, 1, 0, 0, None); // unknown duration: may not jump the head
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && running(&s, 3) && !running(&s, 4) && !running(&s, 5));
+    }
+
+    #[test]
+    fn easy_lets_any_task_use_what_the_head_will_not_need() {
+        let (mut s, mut p) = (easy(6, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 3, 0, 30, None); // head: 3 of the 6 free at ~10 s; 3 spare
+        easy_task(&mut s, &mut p, 3, 1, 2, 0, 0, None); // unknown duration, but within the spare 3
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && running(&s, 3));
+    }
+
+    #[test]
+    fn easy_counts_memory_in_the_reservation() {
+        let (mut s, mut p) = (easy(8, 1000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 1, 800, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 1, 500, 30, None); // head: blocked on memory until ~10 s
+        easy_task(&mut s, &mut p, 3, 1, 1, 100, 0, None); // fits now and within the spare memory
+        easy_task(&mut s, &mut p, 4, 1, 1, 200, 60, None); // doesn't fit now (100 left)
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && running(&s, 3) && !running(&s, 4));
+    }
+
+    #[test]
+    fn easy_does_not_starve_a_whole_machine_task_under_a_stream_of_small_ones() {
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 1, 0, 3, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 4, 0, 30, None); // head: the whole machine
+        for id in 3..13 {
+            easy_task(&mut s, &mut p, id, 1, 1, 0, 10, None); // each would outlast the reservation
+        }
+        s.schedule_tasks();
+        assert!((2..13).all(|id| !running(&s, id)), "small tasks jumped the whole-machine head");
+        s.end_task(1);
+        s.schedule_tasks();
+        assert!(running(&s, 2) && (3..13).all(|id| !running(&s, id)));
+    }
+
+    #[test]
+    fn easy_respects_priority_classes() {
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 2, 4, 0, 30, None); // background, first in
+        easy_task(&mut s, &mut p, 2, 0, 2, 0, 30, None); // interactive, later: goes first
+        s.schedule_tasks();
+        assert!(running(&s, 2) && !running(&s, 1));
+    }
+
+    #[test]
+    fn easy_clamps_an_oversized_request_so_it_can_run_alone() {
+        let (mut s, mut p) = (easy(8, 1000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 64, 5000, 30, None);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 8, mem: 1000 }));
+    }
+
     #[test]
     fn water_fill() {
         // Two equal gate leases split 14 evenly.
