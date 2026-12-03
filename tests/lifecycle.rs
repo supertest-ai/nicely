@@ -315,17 +315,17 @@ fn the_wrapper_says_which_protocol_it_speaks() {
 }
 
 #[test]
-fn unknown_lines_are_ignored_and_a_nested_record_is_appended_as_sent() {
+fn nested_records_keep_the_servers_kind_and_timestamp() {
     // The wire stays additive (see CONTRIBUTING): a line this server doesn't know, as a newer
     // wrapper may send, is ignored and the connection keeps working; `NESTED <json>` appends a
-    // nested task's record as the wrapper that scheduled it built it.
+    // nested task's fields under the server's own timestamp and kind.
     let e = Env::new("lines", &["--pool", "1"]);
     let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
     writeln!(s, "FROM_A_NEWER_VERSION x=1").unwrap();
     writeln!(s, "NESTED not json").unwrap();
     writeln!(
         s,
-        r#"NESTED {{"task":"inner","parent":"outer","width":1,"wait_by":{{"parent":5}}}}"#
+        r#"NESTED {{"task":"inner","parent":"outer","width":1,"wait_by":{{"parent":5}},"t":0,"kind":"sample"}}"#
     )
     .unwrap();
     writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto=1").unwrap();
@@ -351,6 +351,7 @@ fn unknown_lines_are_ignored_and_a_nested_record_is_appended_as_sent() {
             .any(|v| {
                 v["kind"] == "task"
                     && v["task"] == "inner"
+                    && v["t"].as_u64().is_some_and(|t| t > 0)
                     && v["parent"] == "outer"
                     && v["wait_by"]["parent"] == 5
             })
