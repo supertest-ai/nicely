@@ -26,8 +26,12 @@
 //! return EPERM, and RLIMIT_AS/DATA/RSS can't be set. So a watchdog polls the task's tree plus
 //! process group every 200 ms and kills it all past 1.5 x mem, with the same message. The class
 //! becomes a QoS clamp (gate: utility, background: background); LEASE_QOS=0 turns it off.
+//!
+//! Group: the run a task belongs to, for `lease serve --sched group` (oldest run first). It is
+//! LEASE_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
+//! exports it to CMD, so everything under one run shares it.
 use crate::pool::{self, Grant, Want};
-use crate::{class, runtime_dir, sock_path, supervise, task_mem_kb};
+use crate::{class, parent_and_name, runtime_dir, sock_path, supervise, task_mem_kb};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -64,6 +68,19 @@ fn usage() -> i32 {
         "usage: lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
+}
+
+/// The pid of the nearest ancestor process named `moon`: the run this task is part of.
+fn moon_ancestor() -> Option<String> {
+    let mut pid = std::os::unix::process::parent_id() as i32;
+    while pid > 1 {
+        let (ppid, name) = parent_and_name(pid)?;
+        if name == "moon" {
+            return Some(pid.to_string());
+        }
+        pid = ppid;
+    }
+    None
 }
 
 fn on_path(exe: &str) -> bool {
@@ -121,6 +138,12 @@ pub fn main(args: &[String]) -> i32 {
         }
     }
 
+    let group = std::env::var("LEASE_GROUP")
+        .ok()
+        .filter(|g| !g.is_empty() && !g.contains(char::is_whitespace))
+        .or_else(moon_ancestor)
+        .unwrap_or_else(|| std::process::id().to_string());
+
     // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("LEASE_PARENT").map_or_else(sock_path, PathBuf::from);
     let (stream, grant) = match UnixStream::connect(&target) {
@@ -128,7 +151,7 @@ pub fn main(args: &[String]) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {}",
+                "WANT {} {} {} {} {cls} {} {group}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -241,7 +264,8 @@ pub fn main(args: &[String]) -> i32 {
         .env("LEASE_CPUS", &n)
         .env("LEASE_WORKERS", &n)
         .env("LEASE_MEM_MB", &mem)
-        .env("LEASE_PARENT", &sub);
+        .env("LEASE_PARENT", &sub)
+        .env("LEASE_GROUP", &group);
     if scoped {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
     }

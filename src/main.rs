@@ -244,6 +244,29 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
     t
 }
 
+/// A process's parent and short name (the executable's name as it was run).
+pub(crate) fn parent_and_name(pid: i32) -> Option<(i32, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), bsz) }
+            != bsz
+        {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(bi.pbi_comm.as_ptr()) };
+        Some((bi.pbi_ppid as i32, name.to_string_lossy().into_owned()))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+        let ppid = stat[close + 2..].split(' ').nth(1)?.parse().ok()?;
+        Some((ppid, stat[open + 1..close].to_string()))
+    }
+}
+
 #[allow(deprecated)]
 fn machine_busy() -> f64 {
     #[cfg(target_os = "macos")]
@@ -617,8 +640,22 @@ impl Server {
             .filter(|(_, t)| t.grant.is_none())
             .map(|(id, _)| *id)
             .collect();
-        ids.sort_by_key(|id| (self.tasks[id].rank, self.tasks[id].seq));
+        if self.grouped {
+            // Oldest run first; within a run, longest expected task first (unknown counts as long).
+            ids.sort_by_key(|id| {
+                let t = &self.tasks[id];
+                let est = if t.est_ms == 0 { u64::MAX } else { t.est_ms };
+                (t.rank, self.group_arrival(t), std::cmp::Reverse(est), t.seq)
+            });
+        } else {
+            ids.sort_by_key(|id| (self.tasks[id].rank, self.tasks[id].seq));
+        }
         ids
+    }
+
+    /// When a task's group first asked; a task without a group is a group of its own.
+    fn group_arrival(&self, t: &Task) -> u64 {
+        self.groups.get(&t.group).map_or(t.seq, |g| g.0)
     }
 
     /// Free CPUs for this task: interactive ones may use the reserve on credit.
@@ -732,14 +769,28 @@ impl Server {
         }
     }
 
-    /// Records the arrival of a new task's group.
-    fn join_group(&mut self, _id: u64) {}
+    /// Records the arrival of a new task's group. A group keeps its place across gaps between its
+    /// tasks (a run's dependency waits); one idle for 10 minutes with nothing queued is forgotten.
+    fn join_group(&mut self, id: u64) {
+        let (g, seq) = (self.tasks[&id].group.clone(), self.tasks[&id].seq);
+        if g.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<&String> =
+            self.tasks.values().map(|t| &t.group).collect();
+        self.groups
+            .retain(|k, v| live.contains(k) || v.1.elapsed() < Duration::from_secs(600));
+        self.groups.entry(g).or_insert((seq, Instant::now())).1 = Instant::now();
+    }
 
     /// Returns a task's grant; stops its process group if the client died without saying DONE.
     fn end_task(&mut self, id: u64) {
         let Some(t) = self.tasks.remove(&id) else {
             return;
         };
+        if let Some(g) = self.groups.get_mut(&t.group) {
+            g.1 = Instant::now();
+        }
         let Some(g) = t.grant else { return };
         self.free += g.cpus as isize;
         if !t.done
@@ -1444,7 +1495,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy]\n       lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       lease sample [SECS]\n       lease cpu ROOT_PID...\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
+        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group]\n       lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       lease sample [SECS]\n       lease cpu ROOT_PID...\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
     );
     exit(64)
 }
@@ -1462,7 +1513,7 @@ fn main() {
             let (mut pool, mut reserve, mut floor, mut baseline, mut feedback) =
                 (nproc, None, None, 0.0, false);
             let mut budget = None;
-            let mut easy = false;
+            let (mut easy, mut grouped) = (false, false);
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1473,6 +1524,7 @@ fn main() {
                     "--mem-budget" => budget = Some(num(i + 1) as usize),
                     "--sched" => match args.get(i + 1).map(String::as_str) {
                         Some("easy") => easy = true,
+                        Some("group") => (easy, grouped) = (true, true),
                         Some("fifo") => easy = false,
                         _ => usage(),
                     },
@@ -1492,6 +1544,7 @@ fn main() {
             s.ctl = Ctl::new(pool, floor.unwrap_or((pool / 4).max(1)), baseline);
             s.feedback = feedback;
             s.easy = easy;
+            s.grouped = grouped;
             if let Some(b) = budget {
                 s.mem_budget = b;
             }
@@ -2084,10 +2137,11 @@ mod tests {
         assert!((3..14).all(|id| !running(&s, id)));
         s.end_task(1);
         s.schedule_tasks();
-        assert!(running(&s, 8) && (3..14).all(|id| !running(&s, id)));
+        let younger = || (3..14).filter(|id| *id != 8);
+        assert!(running(&s, 8) && younger().all(|id| !running(&s, id)));
         s.end_task(8);
         s.schedule_tasks();
-        let ran: Vec<u64> = (3..14).filter(|id| running(&s, *id)).collect();
+        let ran: Vec<u64> = younger().filter(|id| running(&s, *id)).collect();
         assert_eq!(ran, vec![3, 4, 5, 6], "younger runs start in arrival order");
     }
 
