@@ -2191,7 +2191,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely status\n       nicely bench [ITERS]"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely bench [ITERS]"
     );
     exit(64)
 }
