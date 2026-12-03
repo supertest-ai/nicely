@@ -179,6 +179,14 @@ estimate, its exit code and whether it was OOM-killed. That's enough to learn ea
 natural variation, and to check memory estimates and where the waiting goes.
 [docs/analysis.md](docs/analysis.md) documents every field and has DuckDB queries for those.
 
+## Compatibility
+
+The task-side syntax (`--cpus`, `--mem-per-worker`, `--mem`, `--class`, `--key`, `--`, and
+`{cpus}`, `{workers}`, `{mem}`) is **additive-only, forever**. Task definitions on old branches
+keep working with new binaries. With governing off, every version of `nicely` becomes the command
+at its declared width, with the same pid, signals and exit code. A corpus test enforces both; see
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Limits
 
 - **A grant is fixed when the task starts.** Tools can't change their worker count mid-run, so a
