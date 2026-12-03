@@ -623,6 +623,38 @@ fn a_class_orders_admission_but_never_changes_process_priority() {
 }
 
 #[test]
+fn history_records_a_peak_too_short_for_the_sampler() {
+    // A task that touches 300 MB and exits at once: the 200 ms sampler rarely sees it, but the
+    // recorded peak must, or the next request under-asks and gets killed at its cap.
+    let e = Env::new("short", &["--pool", "2", "--mem-budget", "4000"]);
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--key",
+            "short",
+            "--",
+            "python3",
+            "-c",
+            "b = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096])",
+        ])
+        .spawn()
+        .unwrap();
+    assert!(finish(c, 30).success());
+    let f = fs::read_dir(e.dir.join("nicely/mem"))
+        .unwrap()
+        .next()
+        .expect("no history written")
+        .unwrap()
+        .path();
+    let line = fs::read_to_string(f).unwrap();
+    let mb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(mb >= 300, "recorded peak {mb} MB ({line:?})");
+}
+
+#[test]
 fn requests_carry_the_expected_duration_from_history() {
     let e = Env::new("dur", &["--pool", "2", "--mem-budget", "4000"]);
     for _ in 0..2 {
