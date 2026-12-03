@@ -3130,6 +3130,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_task_started_narrow_keeps_the_memory_of_its_declared_width() {
+        // A command may ignore {cpus} and run its declared 12 workers on the 7 CPUs it got: slower,
+        // but its memory is that of 12 workers, and a narrowed memory grant would get it killed.
+        let (mut s, mut p) = (grouped(14), vec![]);
+        (s.mem_budget, s.os_avail_mb) = (8_000, || 6_000);
+        outside_load(&mut s, 20.0, 120);
+        group_task(&mut s, &mut p, 1, 1, "A", 12, 60, None);
+        let w = &mut s.tasks.get_mut(&1).unwrap().want;
+        (w.cpu_min, w.mem_per_worker, w.mem_fixed) = (1, 450, 100);
+        s.schedule_tasks();
+        let declared = 100 + 12 * 450;
+        assert_eq!(
+            s.tasks[&1].grant,
+            Some(pool::Grant {
+                cpus: 7,
+                mem: declared
+            })
+        );
+    }
+
+    #[test]
     fn the_memory_budget_is_strict_whatever_the_cpu_share() {
         let (mut s, mut p) = (grouped(14), vec![]);
         outside_load(&mut s, 20.0, 120);
