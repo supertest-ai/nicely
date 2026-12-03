@@ -52,10 +52,14 @@ pub struct WaitSplit {
 impl WaitSplit {
     /// Charges the time since the last charge to `reason`, the reason that held the task meanwhile.
     pub fn charge(&mut self, reason: Option<&'static str>, now: Instant) {
-        if let Some(since) = self.since.replace(now) {
-            let ms = now.saturating_duration_since(since).as_millis() as u64;
-            *self.by.entry(reason.unwrap_or("unknown")).or_default() += ms;
-        }
+        let Some(since) = self.since else {
+            self.since = Some(now);
+            return;
+        };
+        let ms = now.saturating_duration_since(since).as_millis() as u64;
+        *self.by.entry(reason.unwrap_or("unknown")).or_default() += ms;
+        // Whole ms only: the remainder carries to the next charge, or passes every few ms lose time.
+        self.since = Some(since + std::time::Duration::from_millis(ms));
     }
 
     pub fn total(&self) -> u64 {
