@@ -212,13 +212,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     let cmd = &args[i + 1..];
     if std::env::var("NICELY").as_deref() != Ok("1") {
-        let nproc = match crate::machine::from_env() {
-            Ok(machine) => machine.map_or(nproc, |m| m.cpus),
-            Err(e) => {
-                eprintln!("nicely: {e}");
-                return 64;
-            }
-        };
+        // A stale test fixture must not stop an ungoverned command.
+        let nproc = crate::machine::from_env()
+            .ok()
+            .flatten()
+            .map_or(nproc, |machine| machine.cpus);
         return run_off(&want, nproc, cmd);
     }
     let moon_target = std::env::var("MOON_TARGET").ok();
