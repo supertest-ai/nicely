@@ -36,7 +36,7 @@ impl Env {
             .env("XDG_STATE_HOME", &dir)
             .env("NICELY_LOG", dir.join("server.jsonl"))
             .env("NICELY_TEST_MACHINE", machine)
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
             .spawn()
             .unwrap();
         let e = Env { dir, server };
@@ -109,7 +109,12 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = self.server.kill();
         let _ = self.server.wait();
-        let _ = fs::remove_dir_all(&self.dir);
+        if std::thread::panicking() {
+            let stderr = fs::read_to_string(self.dir.join("server.stderr")).unwrap_or_default();
+            eprintln!("test artifacts kept at {}\n{stderr}", self.dir.display());
+        } else {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
