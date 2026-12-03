@@ -79,6 +79,19 @@ pub struct TaskRecord {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_wait_charged_in_many_short_passes_loses_no_time() {
+        // The server charges waits on every pass, at least every 20 ms; truncating each pass to
+        // whole ms lost up to 1 ms a pass.
+        let t0 = Instant::now();
+        let mut w = WaitSplit::default();
+        w.charge(Some("cpu"), t0);
+        for i in 1..=300 {
+            w.charge(Some("cpu"), t0 + std::time::Duration::from_micros(999 * i));
+        }
+        assert_eq!(w.by["cpu"], 299, "{:?}", w.by);
+    }
     use super::*;
     use std::time::Duration;
 
