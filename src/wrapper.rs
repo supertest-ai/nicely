@@ -246,6 +246,15 @@ pub fn main(args: &[String]) -> i32 {
 
     // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
+    // The hand-off marker is for this wrapper alone, not for the command. (No threads yet.)
+    let handed = std::env::var_os("NICELY_HANDOFF").is_some();
+    unsafe { std::env::remove_var("NICELY_HANDOFF") };
+    if !nested
+        && !handed
+        && let Some(rc) = hand_off(&target)
+    {
+        return rc;
+    }
     let conn =
         UnixStream::connect(&target).or_else(|e| if nested { Err(e) } else { autostart(&target) });
     let (stream, grant) = match conn {
@@ -477,6 +486,58 @@ pub fn main(args: &[String]) -> i32 {
         },
     );
     rc
+}
+
+/// Another binary serves this machine (another version, or another copy of it): that binary's
+/// client speaks the server's protocol, so run this request through it, with the same arguments.
+/// A newer wrapper replaces an idle older server instead; a busy one is never restarted. Returns
+/// the exit code when the hand-off failed: never run ungoverned behind a server's back.
+fn hand_off(sock: &Path) -> Option<i32> {
+    let id = crate::identity::live(sock)?;
+    let me = std::env::current_exe()
+        .and_then(|e| e.canonicalize())
+        .ok()?;
+    if Path::new(&id.exe) == me {
+        return None;
+    }
+    if crate::identity::newer(env!("CARGO_PKG_VERSION"), &id.version) && retired(sock) {
+        return None;
+    }
+    let e = Command::new(&id.exe)
+        .args(std::env::args_os().skip(1))
+        .env("NICELY_HANDOFF", "1")
+        .exec();
+    eprintln!(
+        "nicely: this machine's server (pid {}, nicely {}) runs {}, which can't be run: {e}; \
+         stop that server (kill {}) or restore its binary",
+        id.pid, id.version, id.exe, id.pid
+    );
+    Some(70)
+}
+
+/// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it
+/// stays: busy, or a version that doesn't know the request.
+fn retired(sock: &Path) -> bool {
+    let Ok(mut s) = UnixStream::connect(sock) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = writeln!(s, "SHUTDOWN_IF_IDLE");
+    let mut reply = String::new();
+    let _ = BufReader::new(s).read_line(&mut reply);
+    if reply.trim() != "BYE" {
+        return false;
+    }
+    // Its lock is released when its process ends; then a new server can take it.
+    if let Ok(lock) = File::open(sock.with_extension("lock")) {
+        let t = Instant::now();
+        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
+            && t.elapsed() < Duration::from_secs(30)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    true
 }
 
 /// No server: start `nicely serve` (with NICELY_SERVE_ARGS) detached, and connect once it listens.
