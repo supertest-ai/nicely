@@ -204,7 +204,9 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **Servers exit when idle**, after 10 minutes with nothing granted or waiting and no client
   connected (`--idle-exit SECS`, 0 for never), so an upgrade happens by itself soon after the last
   old task. A server never leaves under a client that has connected or is connecting: a wrapper that
-  arrives as it leaves waits for it to be gone and starts the next one.
+  arrives as it leaves waits for it to be gone and starts the next one. A watcher (`nicely top`)
+  doesn't count; it reconnects to the next server. A server whose socket was removed leaves once
+  idle, so the next wrapper can start one.
 - **The protocol is versioned.** A request in a protocol the server doesn't speak is refused with an
   error naming both, rather than misread.
 
