@@ -2762,13 +2762,15 @@ pub(crate) mod tests {
     #[test]
     fn cpu_counts_a_lease_tree_including_reaped_children() {
         // A shell (the lease's root) runs `yes` for ~1 s, reaps it, writes its children's CPU time as
-        // the shell itself counts it (`times`), and stays alive until told to go. Whatever the
-        // machine's load, the tree measured from outside must match that.
+        // the shell itself counts it (`times`), and stays alive until told to go, or until this test
+        // process is gone (an assertion failed first). Whatever the machine's load, the tree
+        // measured from outside must match that.
         let out = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
         let script = format!(
-            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; times > {o}.tmp; mv {o}.tmp {o}; \
-             while [ ! -e {o}.go ]; do sleep 0.02; done",
-            o = out.display()
+            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y 2>/dev/null; times > {o}.tmp; mv {o}.tmp {o}; \
+             while [ ! -e {o}.go ] && kill -0 {me} 2>/dev/null; do sleep 0.02; done",
+            o = out.display(),
+            me = std::process::id()
         );
         let mut child = Command::new("sh")
             .args(["-c", &script])
