@@ -925,7 +925,12 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
         .unwrap_or_else(|| panic!("no wait line: {}", String::from_utf8_lossy(&a.stderr)));
     assert!(first.starts_with("lease: waiting for 2 cpu"), "{first}");
     assert!(first.contains("position 1, blocked by cpu"), "{first}");
-    assert!(first.contains("expected start ~"), "{first}");
+    // ~Ns until the holder's expected end, or "now" once it has overrun (likely under load).
+    assert!(
+        first.contains("expected start ~")
+            || first.contains("expected start now (running work overran)"),
+        "{first}"
+    );
     // About one a second over ~2.5 s of waiting, not one per server tick or more.
     assert!((1..=3).contains(&wa.len()), "{wa:?}");
     let ga = lines_with(&a, "lease: granted");
@@ -939,7 +944,7 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
         wb.iter()
             .any(|l| l.contains("position 2, blocked by reservation for ")
                 && l.contains("› app:a")
-                && l.contains("expected start ≥")),
+                && (l.contains("expected start ≥") || l.contains("expected start after the head"))),
         "{wb:?}"
     );
 }

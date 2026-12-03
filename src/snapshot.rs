@@ -1,27 +1,39 @@
 //! What leased tells watchers (`WATCH`, `lease status --json`, `lease top`): a state snapshot each
 //! second plus events as they happen, one JSON object per line: `{"snapshot":{..}}` or `{"event":{..}}`.
 //! Everything a viewer shows is computed here, by the server, so viewers compute nothing.
+//! The JSON names are a stable schema for agents (`lease status --json`): units are in the names,
+//! and `schema` changes only when a name or meaning does.
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    pub schema: u32,
     /// Unix ms when taken.
+    #[serde(rename = "t_ms")]
     pub t: u64,
     /// fifo | easy | group
     pub sched: String,
     /// CPUs: the nominal pool, the pool now (smaller while the feedback loop sees other load),
     /// and how many are granted.
+    #[serde(rename = "cpus_nominal")]
     pub nominal: usize,
+    #[serde(rename = "cpus_pool")]
     pub pool: usize,
+    #[serde(rename = "cpus_used")]
     pub used: usize,
     /// Memory in MB: budget, reserved by grants, what the OS reports available.
+    #[serde(rename = "mem_budget_mb")]
     pub mem_budget: usize,
+    #[serde(rename = "mem_reserved_mb")]
     pub mem_reserved: usize,
+    #[serde(rename = "mem_avail_mb")]
     pub mem_avail: usize,
     pub load1: f64,
     /// Linux PSI cpu some avg10 (%), when available.
+    #[serde(rename = "psi_cpu_pct")]
     pub psi_cpu: Option<f64>,
     /// macOS: normal | warn | critical; Linux: PSI memory some avg10 as "psi N%".
+    #[serde(rename = "mem_pressure")]
     pub pressure: String,
     /// The memory-pressure backstop is on: new grants get no memory.
     pub mem_backstop: bool,
@@ -52,36 +64,52 @@ pub struct RunView {
     pub queued: usize,
     /// Seconds from `t` until its last known task is expected to end, at the earliest (what it
     /// has asked for so far: moon asks for a task only once its dependencies are done).
+    #[serde(rename = "finish_in_s")]
     pub eta_s: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct TaskView {
     pub id: u64,
+    /// Its run's key in `runs`.
+    pub group: String,
     pub run: String,
     pub task: String,
     pub class: String,
     /// What it asked for: "lo..hi" CPUs and MB (fixed + per worker).
     pub want_cpus: String,
+    #[serde(rename = "want_mem_mb")]
     pub want_mem: usize,
+    #[serde(rename = "want_mem_per_worker_mb")]
     pub mem_per_worker: usize,
+    /// What it waits for (the rigid width in easy/group mode, the minimum in fifo), or its grant.
+    pub need_cpus: usize,
+    #[serde(rename = "need_mem_mb")]
+    pub need_mem: usize,
     /// Its grant (running tasks).
     pub cpus: usize,
+    #[serde(rename = "mem_mb")]
     pub mem: usize,
     /// Highest memory seen for its process tree, MB.
     pub peak_mb: u64,
     /// Running: seconds since it started. Waiting: seconds it has waited.
     pub elapsed_s: f64,
     /// Expected run time from its history.
+    #[serde(rename = "expected_s")]
     pub est_s: Option<f64>,
     /// Waiting: cpu | mem | reservation | backstop | priority, and why in words.
     pub blocked: Option<String>,
     pub why: Option<String>,
+    /// Waiting: seconds until it can start at the earliest. The head's is its reservation; for the
+    /// others (`start_at_least`) it's that reservation as a lower bound. None: no estimate.
+    pub start_in_s: Option<f64>,
+    pub start_at_least: bool,
     /// Wrapper pid, the task's process group, how its memory is enforced (cgroup | watchdog),
     /// its history's memory estimate, and the T3 thread it came from.
     pub pid: Option<i32>,
     pub pgid: Option<i32>,
     pub enforce: Option<String>,
+    #[serde(rename = "history_mb")]
     pub hist_mb: Option<usize>,
     pub thread: Option<String>,
 }
@@ -92,4 +120,104 @@ pub struct TaskView {
 pub enum Line {
     Snapshot(Box<Snapshot>),
     Event(serde_json::Value),
+}
+
+/// 42s, 3m05s, 1h02m.
+pub fn dur(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s / 60 % 60),
+    }
+}
+
+/// " / 300M", " / 2.7G", or nothing for no memory.
+pub fn mem(mb: usize) -> String {
+    match mb {
+        0 => String::new(),
+        1..1000 => format!(" / {mb}M"),
+        _ => format!(" / {:.1}G", mb as f64 / 1000.0),
+    }
+}
+
+/// When a waiting task can start: "~42s" (its reservation), "≥42s" (no sooner than the head's),
+/// "unknown" (a running task has no history). A reservation that has come and gone means running
+/// tasks are past their usual time: "now (running work overran)", or "after the head".
+pub fn start(t: &TaskView) -> String {
+    start_text(t.start_in_s, t.start_at_least)
+}
+
+pub fn start_text(start_in_s: Option<f64>, at_least: bool) -> String {
+    match start_in_s {
+        Some(s) if s < 0.5 && at_least => "after the head".into(),
+        Some(s) if s < 0.5 => "now (running work overran)".into(),
+        Some(s) if at_least => format!("≥{}", dur(s)),
+        Some(s) => format!("~{}", dur(s)),
+        None => "unknown".into(),
+    }
+}
+
+/// `lease status --brief`: a header, then one line per run and per task under it, compact enough to
+/// paste into an agent's context.
+pub fn brief(s: &Snapshot) -> String {
+    let pool = if s.pool < s.nominal {
+        format!(" (pool {} after feedback)", s.pool)
+    } else {
+        String::new()
+    };
+    let mut out = format!(
+        "lease: {} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB · load {:.1} · pressure {}{}\n",
+        s.sched,
+        s.used,
+        s.nominal,
+        s.mem_reserved as f64 / 1000.0,
+        s.mem_budget as f64 / 1000.0,
+        s.load1,
+        s.pressure,
+        if s.mem_backstop {
+            " (memory backstop on)"
+        } else {
+            ""
+        }
+    );
+    let task_lines = |group: &str, out: &mut String| {
+        let mine = |t: &&TaskView| t.group == group;
+        for t in s.running.iter().filter(mine) {
+            out.push_str(&format!(
+                "  running {} {} cpu{} {}/{}\n",
+                t.task,
+                t.cpus,
+                mem(t.mem),
+                dur(t.elapsed_s),
+                t.est_s.map_or("?".into(), dur)
+            ));
+        }
+        for (i, t) in s.queue.iter().enumerate().filter(|(_, t)| mine(t)) {
+            out.push_str(&format!(
+                "  queued #{} {} {} cpu{} waited {}, blocked by {}: {}; starts {}\n",
+                i + 1,
+                t.task,
+                t.need_cpus,
+                mem(t.need_mem),
+                dur(t.elapsed_s),
+                t.blocked.as_deref().unwrap_or("?"),
+                t.why.as_deref().unwrap_or(""),
+                start(t)
+            ));
+        }
+    };
+    for r in &s.runs {
+        out.push_str(&format!(
+            "run {} ({}): {} done, {} running, {} queued, finishes {}\n",
+            r.label,
+            r.class,
+            r.done,
+            r.running,
+            r.queued,
+            r.eta_s.map_or("unknown".into(), |e| format!("≥{}", dur(e)))
+        ));
+        task_lines(&r.group, &mut out);
+    }
+    out
 }

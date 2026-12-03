@@ -1,6 +1,6 @@
 //! `lease top`: a live view of leased (ratatui), fed by its WATCH stream. It shows what the server
 //! sends and computes nothing the server already knows.
-use crate::snapshot::{Line as Msg, Snapshot, TaskView};
+use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur};
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -97,16 +97,6 @@ fn event_text(e: &serde_json::Value) -> Option<String> {
         "mem_pressure" => "backstop off: memory pressure over".into(),
         _ => return None,
     })
-}
-
-/// 42s, 3m05s, 1h02m.
-fn dur(secs: f64) -> String {
-    let s = secs.max(0.0).round() as u64;
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
-        _ => format!("{}h{:02}m", s / 3600, s / 60 % 60),
-    }
 }
 
 /// Two sizes in MB as "610/800M" or "2.1/3.0G".
@@ -514,6 +504,7 @@ mod tests {
         let mut app = App {
             sock: "/run/user/1000/lease.sock".into(),
             snap: Some(Snapshot {
+                schema: 1,
                 t: 1_000_000,
                 sched: "group".into(),
                 nominal: 24,

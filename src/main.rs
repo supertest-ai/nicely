@@ -596,6 +596,8 @@ struct TaskInfo {
     pid: Option<i32>,
     enforce: Option<String>,
     hist_mb: Option<usize>,
+    /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
+    wait: bool,
 }
 
 struct Lease {
@@ -880,6 +882,16 @@ impl Server {
         }
     }
 
+    /// A task behind the head that doesn't fit now either waits for the head (only the head waits
+    /// for resources as such), unless a backstop is what keeps it out.
+    fn behind(&self, head: u64, id: u64, avail: usize, then: &str) -> (&'static str, String) {
+        match self.shortfall(id, self.rigid(id), avail) {
+            Some(b) if b.0 == "backstop" => b,
+            Some((_, why)) => self.held(head, id, format!("{why}; {then}")),
+            None => self.held(head, id, then.into()),
+        }
+    }
+
     fn set_blocked(&mut self, id: u64, b: (&'static str, String)) {
         self.tasks.get_mut(&id).unwrap().blocked = Some(b);
     }
@@ -940,15 +952,8 @@ impl Server {
             let Some((shadow, mut spare_cpu, mut spare_mem)) = reservation else {
                 self.head = Some((head, None));
                 for &id in tail {
-                    let b = self
-                        .shortfall(id, self.rigid(id), avail)
-                        .unwrap_or_else(|| {
-                            self.held(
-                                head,
-                                id,
-                                "the head can't fit even when everything running ends".into(),
-                            )
-                        });
+                    let then = "the head can't fit even when everything running ends";
+                    let b = self.behind(head, id, avail, then);
                     self.set_blocked(id, b);
                 }
                 return;
@@ -956,7 +961,8 @@ impl Server {
             self.head = Some((head, shadow));
             for &id in tail {
                 let g = self.rigid(id);
-                if let Some(b) = self.shortfall(id, g, avail) {
+                if self.shortfall(id, g, avail).is_some() {
+                    let b = self.behind(head, id, avail, "the head goes first");
                     self.set_blocked(id, b);
                     continue;
                 }
@@ -1018,11 +1024,42 @@ impl Server {
         self.watchers.retain(|w| w.try_send(line.clone()).is_ok());
     }
 
-    /// The snapshot, to every watcher.
+    /// Once a second: the snapshot to every watcher, and to each waiting wrapper that asked, where it
+    /// stands: `WAIT pos= cpus= mem= reason= why= head= start= at_least=` (values %XX-encoded).
     fn publish(&mut self) {
+        let waiters = self
+            .tasks
+            .values()
+            .any(|t| t.grant.is_none() && t.info.wait);
+        if self.watchers.is_empty() && !waiters {
+            return;
+        }
+        let snap = self.snapshot();
+        let head = snap
+            .head
+            .as_ref()
+            .and_then(|h| snap.queue.iter().find(|t| t.id == h.id))
+            .map_or(String::new(), |h| format!("{} › {}", h.run, h.task));
+        for (pos, v) in snap.queue.iter().enumerate() {
+            let Some(t) = self.tasks.get_mut(&v.id).filter(|t| t.info.wait) else {
+                continue;
+            };
+            let _ = writeln!(
+                t.stream,
+                "WAIT pos={} cpus={} mem={} reason={} why={} head={} start={} at_least={}",
+                pos + 1,
+                v.need_cpus,
+                v.need_mem,
+                enc(v.blocked.as_deref().unwrap_or("?")),
+                enc(v.why.as_deref().unwrap_or("")),
+                enc(&head),
+                v.start_in_s.map_or("-".into(), |s| format!("{s:.1}")),
+                v.start_at_least as u8
+            );
+        }
         if !self.watchers.is_empty() {
-            let snap = snapshot::Line::Snapshot(Box::new(self.snapshot()));
-            self.send(serde_json::to_string(&snap).unwrap());
+            let line = snapshot::Line::Snapshot(Box::new(snap));
+            self.send(serde_json::to_string(&line).unwrap());
         }
     }
 
@@ -1049,11 +1086,38 @@ impl Server {
     /// The state a viewer shows, all computed here.
     fn snapshot(&self) -> snapshot::Snapshot {
         let now = Instant::now();
+        let queue = self.waiting_tasks();
+        let head = self
+            .head
+            .filter(|(id, _)| queue.contains(id))
+            .map(|(id, at)| snapshot::Head {
+                id,
+                reservation_in_s: at.map(|a| a.saturating_duration_since(now).as_secs_f64()),
+            });
         let view = |id: u64| {
             let t = &self.tasks[&id];
             let (cpus, mem) = t.grant.map_or((0, 0), |g| (g.cpus, g.mem));
+            let need = match t.grant {
+                Some(g) => g,
+                None if self.easy => self.rigid(id),
+                None => pool::Grant {
+                    cpus: t.want.cpu_min,
+                    mem: t.want.mem_fixed + t.want.cpu_min * t.want.mem_per_worker,
+                },
+            };
+            // The head starts at its reservation; nothing behind it starts sooner than that unless
+            // it backfills, which it would already have done.
+            let (start_in_s, start_at_least) = match &head {
+                Some(h) if t.grant.is_none() => (h.reservation_in_s, h.id != id),
+                _ => (None, false),
+            };
             snapshot::TaskView {
                 id,
+                group: t.group.clone(),
+                need_cpus: need.cpus,
+                need_mem: need.mem,
+                start_in_s,
+                start_at_least,
                 run: t.info.run.clone(),
                 task: t.info.task.clone(),
                 class: t.class.clone(),
@@ -1081,14 +1145,6 @@ impl Server {
             .map(|(id, _)| *id)
             .collect();
         running.sort_by_key(|id| (self.tasks[id].started, *id));
-        let queue = self.waiting_tasks();
-        let head = self
-            .head
-            .filter(|(id, _)| queue.contains(id))
-            .map(|(id, at)| snapshot::Head {
-                id,
-                reservation_in_s: at.map(|a| a.saturating_duration_since(now).as_secs_f64()),
-            });
         // A run's earliest finish: its running tasks' remaining time, and its queued tasks' time
         // from now (the head's from its reservation). Unknown durations don't count.
         let eta = |g: &str| {
@@ -1135,6 +1191,8 @@ impl Server {
                 }
             })
             .collect();
+        let running: Vec<_> = running.into_iter().map(view).collect();
+        let queue: Vec<_> = queue.iter().copied().map(view).collect();
         let (load1, pressure) = load_and_pressure();
         let sched = match (self.grouped, self.easy) {
             (true, _) => "group",
@@ -1142,6 +1200,7 @@ impl Server {
             _ => "fifo",
         };
         snapshot::Snapshot {
+            schema: 1,
             t: now_ms() as u64,
             sched: sched.into(),
             nominal: self.ctl.nominal,
@@ -1156,8 +1215,8 @@ impl Server {
             mem_backstop: self.mem_pressured,
             head,
             runs,
-            running: running.into_iter().map(view).collect(),
-            queue: queue.into_iter().map(view).collect(),
+            running,
+            queue,
         }
     }
 
@@ -1596,6 +1655,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                         "pid" => info.pid = v.parse().ok(),
                         "enforce" => info.enforce = Some(dec(v)),
                         "hist" => info.hist_mb = v.parse().ok(),
+                        "wait" => info.wait = v == "1",
                         _ => {}
                     }
                 }
@@ -2043,6 +2103,19 @@ fn main() {
                 Ok(snapshot::Line::Snapshot(snap)) => {
                     println!("{}", serde_json::to_string_pretty(&snap).unwrap())
                 }
+                _ => {
+                    eprintln!("lease: unexpected reply: {}", line.trim());
+                    exit(70)
+                }
+            }
+        }
+        Some("status") if args.get(1).map(String::as_str) == Some("--brief") => {
+            let mut s = connect();
+            writeln!(s, "WATCH").unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            match serde_json::from_str(&line) {
+                Ok(snapshot::Line::Snapshot(snap)) => print!("{}", snapshot::brief(&snap)),
                 _ => {
                     eprintln!("lease: unexpected reply: {}", line.trim());
                     exit(70)

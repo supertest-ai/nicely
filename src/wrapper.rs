@@ -31,7 +31,9 @@
 //! LEASE_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
 //! exports it to CMD, so everything under one run shares it.
 use crate::pool::{self, Grant, Want};
-use crate::{class, enc, parent_and_name, runtime_dir, sock_path, supervise, task_mem_kb};
+use crate::{
+    class, dec, enc, parent_and_name, runtime_dir, snapshot, sock_path, supervise, task_mem_kb,
+};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -115,6 +117,38 @@ pub mod labels {
             |n| n.to_string_lossy().into_owned(),
         )
     }
+}
+
+/// `lease: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-login… ›
+/// web:e2e, expected start ~1m40s`, from a WAIT line's fields.
+fn wait_line(kv: &[&str]) -> String {
+    let m: std::collections::HashMap<&str, String> = kv
+        .iter()
+        .filter_map(|f| f.split_once('='))
+        .map(|(k, v)| (k, dec(v)))
+        .collect();
+    let g = |k: &str| m.get(k).cloned().unwrap_or_default();
+    let reason = g("reason");
+    let blocked = match reason.as_str() {
+        "reservation" | "priority" => {
+            let head = g("head");
+            let (run, task) = head.split_once(" › ").unwrap_or(("", &head));
+            let run = if run.chars().count() > 14 {
+                format!("{}…", run.chars().take(13).collect::<String>())
+            } else {
+                run.to_string()
+            };
+            format!("{reason} for {run} › {task}")
+        }
+        _ => format!("{reason} ({})", g("why")),
+    };
+    let start = snapshot::start_text(g("start").parse().ok(), g("at_least") == "1");
+    format!(
+        "lease: waiting for {} cpu{}: position {}, blocked by {blocked}, expected start {start}",
+        g("cpus"),
+        snapshot::mem(g("mem").parse().unwrap_or(0)),
+        g("pos")
+    )
 }
 
 /// The pid of the nearest ancestor process named `moon`: the run this task is part of.
@@ -211,7 +245,7 @@ pub fn main(args: &[String]) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -225,14 +259,40 @@ pub fn main(args: &[String]) -> i32 {
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
-            let mut line = String::new();
-            let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
-            match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-                ["GRANT", c, m] => match (c.parse(), m.parse()) {
-                    (Ok(cpus), Ok(mem)) => (Some(s), Grant { cpus, mem }),
+            // While it waits, leased says where it stands once a second; say so on stderr every
+            // LEASE_WAIT_EVERY seconds (15), so whoever reads the output knows it's queued, not hung.
+            let every = std::env::var("LEASE_WAIT_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map_or(Duration::from_secs(15), Duration::from_secs_f64);
+            let asked = std::time::Instant::now();
+            let mut said: Option<std::time::Instant> = None;
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    ["WAIT", kv @ ..] => {
+                        if said.unwrap_or(asked).elapsed() >= every {
+                            eprintln!("{}", wait_line(kv));
+                            said = Some(std::time::Instant::now());
+                        }
+                    }
+                    ["GRANT", c, m] => match (c.parse(), m.parse()) {
+                        (Ok(cpus), Ok(mem)) => {
+                            if said.is_some() {
+                                eprintln!(
+                                    "lease: granted {cpus} cpu{} after {}",
+                                    snapshot::mem(mem),
+                                    snapshot::dur(asked.elapsed().as_secs_f64())
+                                );
+                            }
+                            break (Some(s), Grant { cpus, mem });
+                        }
+                        _ => return refused(&line),
+                    },
                     _ => return refused(&line),
-                },
-                _ => return refused(&line),
+                }
             }
         }
         Err(e) => {
