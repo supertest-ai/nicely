@@ -303,3 +303,46 @@ fn the_wrapper_says_which_protocol_it_speaks() {
         "{line}"
     );
 }
+
+#[test]
+fn unknown_lines_are_ignored_and_a_nested_record_is_appended_as_sent() {
+    // The wire stays additive (see CONTRIBUTING): a line this server doesn't know, as a newer
+    // wrapper may send, is ignored and the connection keeps working; `NESTED <json>` appends a
+    // nested task's record as the wrapper that scheduled it built it.
+    let e = Env::new("lines", &["--pool", "1"]);
+    let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
+    writeln!(s, "FROM_A_NEWER_VERSION x=1").unwrap();
+    writeln!(s, "NESTED not json").unwrap();
+    writeln!(
+        s,
+        r#"NESTED {{"task":"inner","parent":"outer","width":1,"wait_by":{{"parent":5}}}}"#
+    )
+    .unwrap();
+    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto=1").unwrap();
+    let mut reply = String::new();
+    BufReader::new(s.try_clone().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    assert!(reply.starts_with("GRANT 1 "), "{reply}");
+    until(10, "the nested record", || {
+        fs::read_dir(e.dir.join("nicely"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with("events-"))
+            .flat_map(|f| {
+                fs::read_to_string(f.path())
+                    .unwrap_or_default()
+                    .lines()
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+            .any(|v| {
+                v["kind"] == "task"
+                    && v["task"] == "inner"
+                    && v["parent"] == "outer"
+                    && v["wait_by"]["parent"] == 5
+            })
+    });
+}
