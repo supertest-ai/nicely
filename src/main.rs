@@ -2630,12 +2630,13 @@ pub(crate) mod tests {
     #[test]
     fn cpu_counts_a_lease_tree_including_reaped_children() {
         // A shell (the lease's root) runs `yes` for ~1 s, reaps it, writes its children's CPU time as
-        // the shell itself counts it (`times`), and stays alive. Whatever the machine's load, the tree
-        // measured from outside must match that.
+        // the shell itself counts it (`times`), and stays alive until told to go. Whatever the
+        // machine's load, the tree measured from outside must match that.
         let out = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
         let script = format!(
-            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; times > {}; sleep 2",
-            out.display()
+            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; times > {o}.tmp; mv {o}.tmp {o}; \
+             while [ ! -e {o}.go ]; do sleep 0.02; done",
+            o = out.display()
         );
         let mut child = Command::new("sh")
             .args(["-c", &script])
@@ -2644,7 +2645,15 @@ pub(crate) mod tests {
             .unwrap();
         let root = child.id() as i32;
         let a = cpu_sample(&[root]);
-        thread::sleep(Duration::from_millis(1600));
+        // The shell has reaped `yes` and written its count: sample while it waits.
+        let t = Instant::now();
+        while !out.exists() {
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "hang guard: no times"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
         let b = cpu_sample(&[root]);
         let ours = b.trees[&root].0 - a.trees.get(&root).map_or(0.0, |t| t.0);
         // "0m0.512s 0m0.004s": children's user and system time.
@@ -2668,9 +2677,10 @@ pub(crate) mod tests {
             "busy {} < tree {ours}",
             b.busy - a.busy
         );
-        child.kill().unwrap();
+        std::fs::write(out.with_extension("go"), "").unwrap();
         child.wait().unwrap();
         let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(out.with_extension("go"));
     }
 
     #[test]
@@ -2875,6 +2885,46 @@ pub(crate) mod tests {
         easy_task(s, peers, id, rank, cpus, 0, est, ran);
         s.tasks.get_mut(&id).unwrap().group = group.into();
         s.join_group(id);
+    }
+
+    /// Backdates when `group` was last seen: the clock the forgetting rules read, without sleeping.
+    fn seen_ago(s: &mut Server, group: &str, secs: u64) {
+        s.groups.get_mut(group).unwrap().last_seen = Instant::now() - Duration::from_secs(secs);
+    }
+
+    #[test]
+    fn an_idle_run_keeps_its_place_for_ten_minutes_then_is_forgotten() {
+        let (mut s, mut p) = (grouped(4), vec![]);
+        for (id, g) in [(1, "A"), (2, "B"), (3, "C")] {
+            group_task(&mut s, &mut p, id, 1, g, 1, 5, Some(0));
+            s.tasks.get_mut(&id).unwrap().done = true;
+            s.end_task(id);
+        }
+        seen_ago(&mut s, "A", 601); // idle past ten minutes, nothing queued: forgotten
+        seen_ago(&mut s, "B", 599); // idle, but within ten minutes: keeps its place
+        group_task(&mut s, &mut p, 4, 1, "D", 1, 5, None);
+        assert!(!s.groups.contains_key("A"));
+        assert!(s.groups.contains_key("B") && s.groups.contains_key("C"));
+        // A comes back: it's new now, behind D; B kept its place ahead of D.
+        group_task(&mut s, &mut p, 5, 1, "A", 1, 5, None);
+        assert!(s.groups["A"].arrival > s.groups["D"].arrival);
+        assert!(s.groups["B"].arrival < s.groups["D"].arrival);
+    }
+
+    #[test]
+    fn the_runs_view_drops_a_run_idle_for_two_minutes_with_nothing_queued() {
+        let (mut s, mut p) = (grouped(4), vec![]);
+        for (id, g) in [(1, "A"), (2, "B")] {
+            group_task(&mut s, &mut p, id, 1, g, 1, 5, Some(0));
+            s.tasks.get_mut(&id).unwrap().done = true;
+            s.end_task(id);
+        }
+        group_task(&mut s, &mut p, 3, 1, "C", 1, 5, Some(0)); // running
+        seen_ago(&mut s, "A", 121);
+        seen_ago(&mut s, "B", 119);
+        seen_ago(&mut s, "C", 121); // long since it asked, but its task is still running
+        let runs: Vec<String> = s.snapshot().runs.into_iter().map(|r| r.group).collect();
+        assert_eq!(runs, vec!["B", "C"]);
     }
 
     #[test]
