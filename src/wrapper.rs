@@ -435,12 +435,14 @@ pub fn main(args: &[String]) -> i32 {
     let mut rc = supervise(stream, c, watch);
     let dur_ms = started.elapsed().as_millis() as u64;
     let _ = std::fs::remove_file(&sub);
-    // Linux: the sampler can miss a short peak on a busy machine; the kernel's high-water mark for
-    // the reaped tree can't. It's the largest single process, a floor under the tree's peak, and it
-    // survives exec, so it counts only if it rose during the task. macOS: its resident size counts
-    // clean file pages, which phys_footprint leaves out; there the sampler reads each process's own
-    // high-water mark instead (largest_peak_kb).
-    let reaped = if cfg!(target_os = "macos") {
+    // Linux without a scope: the sampler can miss a short peak on a busy machine; the kernel's
+    // high-water mark for the reaped tree can't. It's the largest single process, a floor under the
+    // tree's peak, and it survives exec, so it counts only if it rose during the task. In a scope,
+    // memory.peak is already the kernel's high-water mark, of what was charged to the task; resident
+    // size would add file pages charged elsewhere. macOS: resident size counts clean file pages,
+    // which phys_footprint leaves out; there the sampler reads each process's own high-water mark
+    // instead (largest_peak_kb).
+    let reaped = if cfg!(target_os = "macos") || scoped {
         0
     } else {
         Some(reaped_peak_mb())
