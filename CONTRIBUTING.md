@@ -1,0 +1,42 @@
+# Contributing
+
+## The compatibility rule
+
+The task-side syntax is **additive-only, forever**:
+
+```
+nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+```
+
+and the placeholders `{cpus}`, `{workers}` and `{mem}` in CMD. It must keep working in two
+directions:
+
+- **Old task definitions, new binaries.** A repository's old branches keep their task
+  definitions (moon.yml and the like). A new `nicely` must run every line they contain exactly as
+  before. Flags, sizes (`450M`, `1.5G`, `1024K`, plain MB), ranges, classes and placeholders may be
+  added, never changed or removed.
+- **Old binaries, new machines.** A repository pins a version, and that old binary may meet a
+  machine where governing is off. With `NICELY` unset or not `1`, every version must replace itself
+  with the command: `{cpus}` and `{workers}` become the top of `--cpus`, `{mem}` becomes the declared
+  memory, and it uses the same pid (`execv`), so signals and the exit code are the command's own.
+  It must use no server, socket, output or history.
+
+`tests/compat.rs` holds a corpus of profile lines and what each one must run. Add lines for every
+new piece of syntax. Never edit or delete a line: a failing corpus test means a change broke the
+rule.
+
+Everything else may change between versions: the server's flags, the wire protocol (which is
+versioned, and a mismatch is a loud error), `nicely status --json` (which carries a `schema`), and
+the event record (whose fields are only ever added).
+
+## Workflow
+
+- Tests first, then the code that makes them pass. Small conventional commits (`feat:`, `fix:`,
+  `test:`, `docs:`, `ci:`, `chore:`).
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass. CI
+  runs them on macOS arm64 and Linux x86_64.
+- Tests must not wait a fixed time to get an ordering. Wait for a condition (a file, the server's
+  status, a process exiting), and inject the clock for time logic. The suite must pass on a loaded
+  machine.
+- Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
+  tag on `main`, which publishes binaries for mise's github backend.
