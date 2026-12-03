@@ -3534,7 +3534,28 @@ pub(crate) mod tests {
             0
         );
         assert!(try_leave(&sock, &door).is_none());
+        // A child another test forks while a start lock is open here shares that lock until it
+        // execs: before each step that needs the lock free, wait until it is.
+        let lock_free = || {
+            let t = Instant::now();
+            while unsafe {
+                libc::flock(
+                    File::create(sock.with_extension("start"))
+                        .unwrap()
+                        .as_raw_fd(),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+            } != 0
+            {
+                assert!(
+                    t.elapsed() < Duration::from_secs(30),
+                    "the start lock stays held"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
         drop(starting);
+        lock_free();
         // A client got in: the socket stays where it was, and it still connects.
         let c = UnixStream::connect(&sock).unwrap();
         assert!(try_leave(&sock, &door).is_none());
@@ -3544,6 +3565,7 @@ pub(crate) mod tests {
         drop((c, a, b, la, lb));
         // Nobody: the socket goes, and the start lock stays held until this server is gone, so a
         // wrapper that finds no socket waits for it rather than failing to start its own.
+        lock_free();
         let held = try_leave(&sock, &door).expect("a quiet server leaves");
         assert!(!sock.exists(), "socket left behind");
         let other = File::create(sock.with_extension("start")).unwrap();
