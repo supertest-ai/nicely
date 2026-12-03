@@ -71,7 +71,10 @@ the whole machine is doing.
   credit within a small reserve. Classes act only in the queue: a task runs at the OS priority and
   `nice` its caller gave it, so governed work never ranks below ungoverned work.
 - **Backstops.**
-  - `--feedback` shrinks the pool by the CPU that work outside nicely is using.
+  - `--feedback` treats work outside nicely as one more tenant: the pool shrinks by the CPU it
+    uses, but never below half the machine, so governed work keeps an equal share under sustained
+    outside load. A rigid request wider than the current pool starts at the pool's width rather
+    than waiting for it to regrow; group order still decides who goes first. Memory stays strict.
   - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
     some avg10 ≥ 20%).
 
@@ -222,8 +225,6 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   concurrent full checks on a 24-core, 12 GB budget: ungoverned and simply-gated runs failed
   almost every time with OOM kills, and governed runs failed none, but each one took longer.
 - **Knees are declared by hand** for now. The event record exists so they can be measured.
-- **A rigid request wider than a shrunk pool waits** for outside load to drop, while `--feedback`
-  holds the pool down.
 - **Backfilling needs duration history.** A task's first run never jumps the head on time.
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.

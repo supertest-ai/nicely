@@ -142,4 +142,4 @@ GROUP BY hour ORDER BY hour;
 ```
 
 When `outside` is high and `avg_queued` is high, other work is crowding out governed tasks. That's
-the case the CPU-feedback backstop is for, and where its floor matters.
+the case the CPU-feedback backstop is for: it shrinks the pool to no less than half the machine.
