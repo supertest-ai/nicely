@@ -6,6 +6,7 @@ description = "A per-machine CPU and memory governor for parallel test and build
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/supertest-ai/nicely"
 publish = false
+
 [[bin]]
 name = "nicely"
 path = "src/main.rs"
