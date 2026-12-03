@@ -6,6 +6,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
+const MACHINE: &str = "cpus=8,mem_avail=16000";
 /// How long a test waits for a condition or a process before calling it hung. Only a hang guard:
 /// no test depends on anything happening within a given time, so a loaded machine is just slower.
 const GUARD: Duration = Duration::from_secs(30);
@@ -28,6 +30,7 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir) // the event record per test, not the user's
             .env("NICELY_LOG", dir.join("server.jsonl"))
+            .env("NICELY_TEST_MACHINE", MACHINE)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -72,6 +75,7 @@ impl Env {
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
+            .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
         c
     }
@@ -1013,6 +1017,7 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
         .env("XDG_RUNTIME_DIR", &e.dir)
         .env("NICELY_CGROUP", "0")
         .env("XDG_STATE_HOME", &e.dir)
+        .env("NICELY_TEST_MACHINE", MACHINE)
         .env_remove("NICELY_PARENT")
         .env_remove("NICELY_GROUP")
         .current_dir(&e.dir)

@@ -6,6 +6,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
+const MACHINE: &str = "cpus=8,mem_avail=16000";
 
 struct Env {
     dir: PathBuf,
@@ -23,6 +25,7 @@ impl Env {
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
+            .env("NICELY_TEST_MACHINE", MACHINE)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -44,6 +47,7 @@ impl Env {
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_GROUP")
             .env_remove("MOON_TARGET")
+            .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
         c
     }

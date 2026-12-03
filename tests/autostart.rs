@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
+const MACHINE: &str = "cpus=8,mem_avail=16000";
 
 /// A runtime and state dir with no server in it. Kills whatever server a test started there.
 struct Dir(PathBuf);
@@ -26,6 +28,7 @@ impl Dir {
             .env("XDG_STATE_HOME", &self.0)
             .env("NICELY_CGROUP", "0")
             .env("NICELY_SERVE_ARGS", "--pool 3")
+            .env("NICELY_TEST_MACHINE", MACHINE)
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_GROUP")
             .current_dir(&self.0);

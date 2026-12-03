@@ -58,6 +58,7 @@ impl Env {
             .env("NICELY_CGROUP", "0")
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_GROUP")
+            .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
         c
     }
@@ -374,6 +375,7 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_SERVE_ARGS", "--pool 2")
+        .env("NICELY_TEST_MACHINE", MACHINE)
         .env_remove("NICELY_CGROUP")
         .env_remove("NICELY_PARENT")
         .env_remove("NICELY_GROUP")
