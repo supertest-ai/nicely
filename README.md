@@ -160,6 +160,7 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 | `NICELY_QOS=0` | macOS: no QoS clamp. |
 | `NICELY_WAIT_EVERY` | Seconds between "waiting" lines (default 15). |
 | `NICELY_LOG` | The server also writes its live events to this file. |
+| `NICELY_HANDOFF` | Set by nicely on a wrapper it hands to the server's binary, so that one doesn't hand off again. Not passed on to CMD. |
 | `T3CODE_THREAD_ID` | If set, recorded with the task (the T3 Code thread that ran it). |
 
 ### Files
@@ -168,7 +169,8 @@ Under `$XDG_STATE_HOME/nicely` (default `~/.local/state/nicely`):
 
 - `mem/`: the history, one small file per task key;
 - `events-YYYY-MM.jsonl`: the event record (below);
-- `serve.log`: the started server's stderr.
+- `serve.log`: the started server's stderr;
+- `server.json`: the running server's identity (see [Versions](#versions)), removed when it exits.
 
 ### The event record
 
@@ -186,6 +188,24 @@ The task-side syntax (`--cpus`, `--mem-per-worker`, `--mem`, `--class`, `--key`,
 keep working with new binaries. With governing off, every version of `nicely` becomes the command
 at its declared width, with the same pid, signals and exit code. A corpus test enforces both; see
 [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Versions
+
+Branches pin different versions of nicely, so several can meet on one machine. One server governs
+it, and `$XDG_STATE_HOME/nicely/server.json` says which: its pid, version, protocol and executable.
+A wrapper (with `NICELY=1`) reads it before asking for a grant:
+
+- **The server's own binary does the asking.** If the server runs a different executable, the
+  wrapper replaces itself with that one (`execv`, the same arguments), so client and server always
+  speak the same protocol. If that binary is gone or can't run, the wrapper fails loudly and runs
+  nothing: it never runs ungoverned behind the server's back.
+- **A newer wrapper upgrades an idle server.** If the server is an older version and has nothing
+  granted or waiting, the wrapper asks it to exit, then starts a server from its own binary. A busy
+  server is never restarted; the wrapper hands off to it instead.
+- **Servers exit when idle**, after 10 minutes with nothing granted or waiting (`--idle-exit SECS`,
+  0 for never), so an upgrade happens by itself soon after the last old task.
+- **The protocol is versioned.** A request in a protocol the server doesn't speak is refused with an
+  error naming both, rather than misread.
 
 ## Limits
 
