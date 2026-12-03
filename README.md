@@ -100,9 +100,10 @@ https://github.com/supertest-ai/nicely`.
 ## Usage
 
 nicely is **off unless `NICELY=1`**. Off, `nicely [flags] -- CMD` replaces itself with CMD at its
-declared width (the top of `--cpus`), with the placeholders filled in. It contacts no server,
-prints nothing and records nothing. So a repository can put `nicely` in its task definitions, and
-each machine opts in:
+declared width (the top of `--cpus`), capped at the CPUs available to the process. It fills in
+`{cpus}` and `{workers}` with that width and `{mem}` with the fixed memory plus per-worker memory
+for those workers. It contacts no server, prints nothing and records nothing. A repository can
+put `nicely` in its task definitions, and each machine opts in:
 
 ```toml
 # mise.local.toml (not committed)
@@ -191,8 +192,8 @@ natural variation, and to check memory estimates and where the waiting goes.
 
 The task-side syntax (`--cpus`, `--mem-per-worker`, `--mem`, `--class`, `--key`, `--`, and
 `{cpus}`, `{workers}`, `{mem}`) is **additive-only, forever**. Task definitions on old branches
-keep working with new binaries. With governing off, every version of `nicely` becomes the command
-at its declared width, with the same pid, signals and exit code. A corpus test enforces both; see
+keep working with new binaries. With governing off, `nicely` becomes the command at the capped
+width described above, with the same pid, signals and exit code. The corpus tests cover this in
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Versions

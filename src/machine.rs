@@ -1,6 +1,6 @@
-//! Test-only: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` gives `nicely serve` a fixed machine, so
+//! Test-only: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` fixes the machine seen by tests, so
 //! a test's verdict depends on the code, never on the host it runs on. Not a user setting, and not
-//! in the README: it makes the server ignore the real machine's cores, memory and memory pressure.
+//! in the README: it overrides host CPUs in the off path, and CPUs, memory and pressure in the server.
 
 use std::sync::OnceLock;
 
