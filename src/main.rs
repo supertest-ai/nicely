@@ -307,8 +307,10 @@ pub(crate) fn task_mem_kb(root: i32) -> (u64, Vec<i32>) {
     (kb, seen.into_iter().collect())
 }
 
-/// Is the machine short of memory? macOS: the kernel's pressure level is warn (2) or critical (4).
-/// Linux: PSI memory `some avg10` at 20% or more.
+/// Is the machine short of memory? macOS: the kernel's pressure level is critical (4). Warn (2) is
+/// routine on a laptop that compresses memory: a busy laptop sat in warn through a whole toy run with 5 GB
+/// available, and throttling on it queued tasks for up to 4 minutes. Linux: PSI memory `some avg10`
+/// at 20% or more (time actually stalled on memory).
 #[allow(deprecated)]
 fn mem_pressure() -> bool {
     #[cfg(target_os = "macos")]
@@ -324,7 +326,7 @@ fn mem_pressure() -> bool {
                 0,
             )
         };
-        rc == 0 && level >= 2
+        rc == 0 && level >= 4
     }
     #[cfg(target_os = "linux")]
     {
