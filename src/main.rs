@@ -26,6 +26,7 @@
 //! admitted in priority order (interactive > gate > background), then arrival; an interactive task
 //! may start on credit within the reserve. Closing the socket returns the grant (and, unless the
 //! client said DONE, SIGTERMs the task's process group).
+mod events;
 mod pool;
 mod snapshot;
 mod top;
@@ -2935,5 +2936,166 @@ mod tests {
             vec![lease(1, 2, 14, 1), lease(1, 2, 14, 2), lease(1, 2, 14, 3)],
         );
         assert_eq!(t.iter().sum::<usize>(), 14);
+    }
+
+    /// A fresh directory for a test's event record, and its records of one kind.
+    fn record_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nicely-rec-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn records(dir: &std::path::Path, kind: &str) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            for l in std::fs::read_to_string(f.path()).unwrap().lines() {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                if v["kind"] == kind {
+                    out.push(v);
+                }
+            }
+        }
+        out.sort_by_key(|v| v["t"].as_u64());
+        out
+    }
+
+    #[test]
+    fn the_machine_is_sampled_into_the_record_every_ten_seconds() {
+        let dir = record_dir("samples");
+        let mut s = easy(4, 1000);
+        s.events = Some(dir.clone());
+        for t in [0, 5_000, 9_999, 10_000, 19_000, 20_500] {
+            s.maybe_sample(t);
+        }
+        let got = records(&dir, "sample");
+        let ts: Vec<u64> = got.iter().map(|v| v["t"].as_u64().unwrap()).collect();
+        assert_eq!(ts, [0, 10_000, 20_500]);
+        let v = &got[0];
+        assert_eq!(v["cpus_pool"], 4);
+        assert_eq!(v["mem_budget_mb"], 1000);
+        for k in [
+            "cpus_nominal",
+            "cpus_granted",
+            "cores_busy",
+            "cores_ours",
+            "cores_outside",
+            "mem_reserved_mb",
+            "mem_avail_mb",
+            "load1",
+            "psi_cpu_pct",
+            "pressure",
+            "mem_backstop",
+            "running",
+            "queued",
+        ] {
+            assert!(v.get(k).is_some(), "sample lacks {k}: {v}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_tasks_time_is_charged_to_what_blocked_it() {
+        let mut s = easy(4, 1000);
+        let mut peers = Vec::new();
+        easy_task(&mut s, &mut peers, 1, 2, 4, 100, 10, Some(1));
+        easy_task(&mut s, &mut peers, 2, 2, 4, 100, 10, None);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&2].blocked.as_ref().unwrap().0, "cpu");
+        s.charge_waits(Instant::now() + Duration::from_secs(5));
+        assert!(s.tasks[&2].rec.wait.by["cpu"] >= 5_000);
+        assert!(
+            s.tasks[&1].rec.wait.by.is_empty(),
+            "a running task doesn't wait"
+        );
+    }
+
+    #[test]
+    fn a_finished_task_is_recorded_with_its_labels_request_grant_width_wait_and_outcome() {
+        let dir = record_dir("task");
+        let mut s = easy(8, 4000);
+        s.events = Some(dir.clone());
+        let mut peers = Vec::new();
+        easy_task(&mut s, &mut peers, 7, 1, 3, 600, 20, Some(4));
+        labelled(&mut s, 7, "fix-login", "web:e2e");
+        {
+            let t = s.tasks.get_mut(&7).unwrap();
+            t.group = "4242".into();
+            t.done = true;
+            t.info.thread = Some("th-1".into());
+            t.info.enforce = Some("watchdog".into());
+            t.info.hist_mb = Some(500);
+            t.rec.wait.by.insert("reservation", 1_500);
+            t.rec.started_ms = 1_000;
+            t.rec.exit = Some(3);
+            t.rec.peak_mb = Some(420);
+        }
+        s.end_task(7);
+        let got = records(&dir, "task");
+        assert_eq!(got.len(), 1);
+        let v = &got[0];
+        assert_eq!(v["run"], "fix-login");
+        assert_eq!(v["task"], "web:e2e");
+        assert_eq!(v["thread"], "th-1");
+        assert_eq!(v["group"], "4242");
+        assert_eq!(v["class"], "gate");
+        assert_eq!(v["cpus_min"], 3);
+        assert_eq!(v["cpus_max"], 3);
+        assert_eq!(v["mem_fixed_mb"], 600);
+        assert_eq!(v["width"], 3, "the width it actually ran at");
+        assert_eq!(v["mem_mb"], 600);
+        assert_eq!(v["enforce"], "watchdog");
+        assert_eq!(v["wait_ms"], 1_500);
+        assert_eq!(v["wait_by"], serde_json::json!({"reservation": 1_500}));
+        assert_eq!(v["start_ms"], 1_000);
+        assert!(v["duration_ms"].as_u64().unwrap() >= 4_000);
+        assert_eq!(v["est_ms"], 20_000);
+        assert_eq!(v["est_mem_mb"], 500);
+        assert_eq!(v["peak_mb"], 420);
+        assert_eq!(v["exit"], 3);
+        assert_eq!(v["oom"], false);
+        assert_eq!(v["clean"], true);
+        assert_eq!(v["ran"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runs_are_recorded_when_they_start_and_when_they_finish() {
+        let dir = record_dir("runs");
+        let mut s = easy(8, 4000);
+        s.events = Some(dir.clone());
+        let mut peers = Vec::new();
+        // A run whose `moon` has exited, and one named by NICELY_GROUP that just goes idle.
+        let mut gone = Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let dead = gone.id().to_string();
+        for (id, g) in [(1, dead.as_str()), (2, "named")] {
+            easy_task(&mut s, &mut peers, id, 1, 1, 10, 1, Some(0));
+            s.tasks.get_mut(&id).unwrap().group = g.into();
+            labelled(&mut s, id, &format!("run-{g}"), "t");
+            s.join_group(id);
+        }
+        let starts = records(&dir, "run_start");
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0]["group"], dead.as_str());
+        assert_eq!(starts[0]["run"], format!("run-{dead}"));
+        // Still running: nothing finishes.
+        s.finish_runs(Instant::now());
+        assert!(records(&dir, "run_finish").is_empty());
+        s.end_task(1);
+        s.end_task(2);
+        // The exited moon's run is over; the named one is only idle.
+        s.finish_runs(Instant::now());
+        let fin = records(&dir, "run_finish");
+        assert_eq!(fin.len(), 1);
+        assert_eq!(fin[0]["group"], dead.as_str());
+        assert_eq!(fin[0]["tasks"], 1);
+        assert!(fin[0]["duration_ms"].as_u64().is_some());
+        // Ten idle minutes end the other; each run finishes once.
+        s.finish_runs(Instant::now() + Duration::from_secs(601));
+        s.finish_runs(Instant::now() + Duration::from_secs(700));
+        let fin = records(&dir, "run_finish");
+        assert_eq!(fin.len(), 2);
+        assert_eq!(fin[1]["group"], "named");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

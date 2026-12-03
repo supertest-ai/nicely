@@ -1,0 +1,121 @@
+//! The operational event record: append-only JSON lines in `$XDG_STATE_HOME/nicely`, one file per
+//! month (`events-YYYY-MM.jsonl`, UTC), written only by the server. Kinds: `task` (one per task, at
+//! its end), `run_start`, `run_finish`, and `sample` (the machine, every 10 s). See docs/analysis.md.
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// The month file for a time (epoch ms, UTC).
+pub fn month_path(dir: &Path, t_ms: u64) -> PathBuf {
+    let _ = (dir, t_ms);
+    unimplemented!()
+}
+
+/// Appends `{"t": t_ms, "kind": kind, ...fields}` to the month's file. Errors are dropped: the
+/// record must never stop scheduling.
+pub fn append(dir: &Path, t_ms: u64, kind: &str, fields: serde_json::Value) {
+    let _ = (dir, t_ms, kind, fields);
+    unimplemented!()
+}
+
+/// A task's time in the queue, split by what held it (cpu, mem, reservation, backstop, priority;
+/// `unknown` before the first scheduling pass).
+#[derive(Default, Debug, Clone)]
+pub struct WaitSplit {
+    pub by: BTreeMap<&'static str, u64>,
+    since: Option<Instant>,
+}
+
+impl WaitSplit {
+    /// Charges the time since the last charge to `reason`, the reason that held the task meanwhile.
+    pub fn charge(&mut self, reason: Option<&'static str>, now: Instant) {
+        let _ = (reason, now);
+        unimplemented!()
+    }
+
+    pub fn total(&self) -> u64 {
+        unimplemented!()
+    }
+}
+
+/// What the server learns about a task for its record, beyond what scheduling needs.
+#[derive(Default, Debug, Clone)]
+pub struct TaskRecord {
+    pub wait: WaitSplit,
+    /// Epoch ms the task was granted.
+    pub started_ms: u64,
+    /// Started ahead of the head's reservation.
+    pub backfill: bool,
+    /// From the wrapper: the command's exit code and its measured peak (MB).
+    pub exit: Option<i32>,
+    pub peak_mb: Option<u64>,
+    pub oom: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn one_file_per_utc_month() {
+        let d = Path::new("/s");
+        assert_eq!(month_path(d, 0), d.join("events-1970-01.jsonl"));
+        // 2025-12-31T23:59:59.999Z, then the next millisecond.
+        assert_eq!(
+            month_path(d, 1_767_225_599_999),
+            d.join("events-2025-12.jsonl")
+        );
+        assert_eq!(
+            month_path(d, 1_767_225_600_000),
+            d.join("events-2026-01.jsonl")
+        );
+        // 2024-02-29T12:00Z (a leap day), 2024-03-01T00:00Z.
+        assert_eq!(
+            month_path(d, 1_709_208_000_000),
+            d.join("events-2024-02.jsonl")
+        );
+        assert_eq!(
+            month_path(d, 1_709_251_200_000),
+            d.join("events-2024-03.jsonl")
+        );
+    }
+
+    #[test]
+    fn records_are_appended_one_json_object_per_line() {
+        let d = std::env::temp_dir().join(format!("nicely-ev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        append(&d, 0, "sample", serde_json::json!({"cpus_pool": 4}));
+        append(&d, 1, "task", serde_json::json!({"task": "a:b"}));
+        let body = std::fs::read_to_string(d.join("events-1970-01.jsonl")).unwrap();
+        let lines: Vec<serde_json::Value> = body
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                serde_json::json!({"t": 0, "kind": "sample", "cpus_pool": 4}),
+                serde_json::json!({"t": 1, "kind": "task", "task": "a:b"}),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn waiting_time_is_charged_to_the_reason_that_held_the_task() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_millis(s);
+        let mut w = WaitSplit::default();
+        w.charge(None, at(0)); // arrives: nothing to charge yet
+        w.charge(None, at(20)); // before the first pass: unknown
+        w.charge(Some("cpu"), at(2_020));
+        w.charge(Some("reservation"), at(5_020));
+        w.charge(Some("cpu"), at(6_020));
+        assert_eq!(
+            w.by,
+            BTreeMap::from([("cpu", 3_000), ("reservation", 3_000), ("unknown", 20)])
+        );
+        assert_eq!(w.total(), 6_020);
+    }
+}

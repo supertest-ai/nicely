@@ -23,6 +23,7 @@ impl Env {
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir) // the event record per test, not the user's
             .env("NICELY_LOG", dir.join("server.jsonl"))
             .stderr(Stdio::null())
             .spawn()

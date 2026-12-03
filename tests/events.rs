@@ -1,0 +1,212 @@
+//! The server's event record, end to end: what a real task leaves in events-YYYY-MM.jsonl.
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+
+struct Env {
+    dir: PathBuf,
+    server: Child,
+}
+
+impl Env {
+    fn new(tag: &str, serve_args: &[&str]) -> Env {
+        let dir = PathBuf::from("/tmp").join(format!("ne-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let server = Command::new(NICELY)
+            .arg("serve")
+            .args(serve_args)
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let e = Env { dir, server };
+        until(10, "the server listens", || e.dir.join("s").exists());
+        e
+    }
+
+    fn nicely(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(NICELY);
+        c.args(args)
+            .env("NICELY", "1")
+            .env("NICELY_SOCK", self.dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &self.dir)
+            .env("XDG_STATE_HOME", &self.dir)
+            .env("NICELY_CGROUP", "0")
+            .env("NICELY_LABEL", "adhoc")
+            .env("T3CODE_THREAD_ID", "thread-9")
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_GROUP")
+            .env_remove("MOON_TARGET")
+            .current_dir(&self.dir);
+        c
+    }
+
+    /// Every record of a kind, from all month files.
+    fn records(&self, kind: &str) -> Vec<serde_json::Value> {
+        let dir = self.dir.join("nicely");
+        let mut out = Vec::new();
+        for f in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("events-") && name.ends_with(".jsonl")) {
+                continue;
+            }
+            for l in fs::read_to_string(f.path()).unwrap().lines() {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                if v["kind"] == kind {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    fn task(&self, key: &str) -> serde_json::Value {
+        until(30, &format!("a task record for {key}"), || {
+            self.records("task").iter().any(|v| v["task"] == key)
+        });
+        self.records("task")
+            .into_iter()
+            .find(|v| v["task"] == key)
+            .unwrap()
+    }
+
+    fn status(&self) -> serde_json::Value {
+        let out = Command::new(NICELY)
+            .args(["status", "--json"])
+            .env("NICELY_SOCK", self.dir.join("s"))
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Waits for a condition (never for a fixed time), failing after `secs`.
+fn until(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(secs), "timed out: {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
+    let e = Env::new(
+        "task",
+        &["--pool", "2", "--mem-budget", "4000", "--sched", "easy"],
+    );
+    // `hold` keeps both CPUs until the file `go` exists.
+    let hold = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--key",
+            "hold",
+            "--",
+            "sh",
+            "-c",
+            "while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "hold runs", || {
+        e.status()["running"]
+            .as_array()
+            .is_some_and(|r| r.len() == 1)
+    });
+    let waiter = e
+        .nicely(&[
+            "--cpus",
+            "1..2",
+            "--mem",
+            "50M",
+            "--key",
+            "waiter",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} > width; exit 3",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "waiter is queued behind hold", || {
+        e.status()["queue"]
+            .as_array()
+            .is_some_and(|q| q.iter().any(|t| t["task"] == "waiter"))
+    });
+    // Let it wait on the CPUs for a while before releasing them.
+    let queued = Instant::now();
+    until(30, "a measurable wait", || {
+        queued.elapsed() > Duration::from_millis(300)
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(hold.wait_with_output().unwrap().status.success());
+    assert_eq!(waiter.wait_with_output().unwrap().status.code(), Some(3));
+
+    let v = e.task("waiter");
+    let width = fs::read_to_string(e.dir.join("width")).unwrap();
+    assert_eq!(v["width"].to_string(), width.trim(), "{v}");
+    assert_eq!(v["run"], "adhoc");
+    assert_eq!(v["thread"], "thread-9");
+    assert_eq!(v["class"], "background");
+    assert_eq!(v["cpus_min"], 1);
+    assert_eq!(v["cpus_max"], 2);
+    assert_eq!(v["mem_fixed_mb"], 50);
+    assert_eq!(v["enforce"], "watchdog");
+    assert_eq!(v["exit"], 3);
+    assert_eq!(v["oom"], false);
+    assert_eq!(v["clean"], true);
+    assert!(v["wait_by"]["cpu"].as_u64().unwrap() >= 300, "{v}");
+    assert!(v["wait_ms"].as_u64().unwrap() >= 300, "{v}");
+    assert!(v["start_ms"].as_u64().unwrap() > 0);
+    assert!(v["duration_ms"].as_u64().is_some());
+    assert!(v["peak_mb"].as_u64().is_some());
+
+    let h = e.task("hold");
+    assert_eq!(h["width"], 2);
+    assert_eq!(h["exit"], 0);
+    // Each wrapper started a run of its own (no moon, no NICELY_GROUP); both were recorded.
+    let runs: Vec<_> = e.records("run_start");
+    assert!(runs.len() >= 2, "{runs:?}");
+}
+
+#[test]
+fn a_task_killed_over_its_memory_cap_is_recorded_as_an_oom() {
+    let e = Env::new("oom", &["--pool", "2", "--mem-budget", "4000"]);
+    let hog =
+        "import time; b = bytearray(600 << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep(5)";
+    let out = e
+        .nicely(&[
+            "--cpus", "1", "--mem", "50M", "--key", "hog", "--", "python3", "-c", hog,
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let v = e.task("hog");
+    assert_eq!(v["oom"], true, "{v}");
+    assert!(v["peak_mb"].as_u64().unwrap() > 306, "{v}");
+}
+
+#[test]
+fn the_machine_is_sampled_when_the_server_starts() {
+    let e = Env::new("sample", &["--pool", "3"]);
+    until(30, "a sample", || !e.records("sample").is_empty());
+    let s = &e.records("sample")[0];
+    assert_eq!(s["cpus_pool"], 3);
+    assert!(s["load1"].as_f64().is_some());
+}
