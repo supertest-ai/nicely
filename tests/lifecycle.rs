@@ -142,9 +142,32 @@ fn an_idle_server_exits_by_itself() {
 }
 
 #[test]
+fn a_watcher_doesnt_keep_an_idle_server_up() {
+    // `nicely top` reconnects when its server goes, so watching mustn't block idle exit (or the
+    // upgrade that waits for it).
+    let mut e = Env::new("watch", &["--pool", "2", "--idle-exit", "1"]);
+    let w = UnixStream::connect(e.dir.join("s")).unwrap();
+    writeln!(&w, "WATCH").unwrap();
+    let mut snapshot = String::new();
+    BufReader::new(&w).read_line(&mut snapshot).unwrap();
+    assert!(snapshot.contains("\"schema\""), "{snapshot}");
+    assert!(e.exited(30).success());
+    drop(w);
+}
+
+#[test]
+fn an_idle_server_whose_socket_was_removed_still_leaves() {
+    // A tmp cleaner, or logout removing the runtime dir: nobody new can connect, so once idle it
+    // goes, and the next wrapper can start a server of its own.
+    let mut e = Env::new("gone", &["--pool", "2", "--idle-exit", "1"]);
+    fs::remove_file(e.dir.join("s")).unwrap();
+    assert!(e.exited(30).success());
+}
+
+#[test]
 fn a_connected_client_keeps_an_idle_server_up() {
-    // A wrapper between its connect and its request, or `nicely top` watching: the server must not
-    // idle-exit under it. Idle time counts only with no client connected.
+    // A wrapper between its connect and its request: the server must not idle-exit under it. Idle
+    // time counts only with no such client connected.
     let mut e = Env::new("conn", &["--pool", "2", "--idle-exit", "1"]);
     // A task keeps the server busy while the client connects, so it can't idle out first.
     let hold = e
