@@ -380,6 +380,8 @@ fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
             "b = bytearray(400 << 20); b[::4096] = b'x' * len(b[::4096])",
         ])
         .env("LEASE_CGROUP", "1")
+        // A caller that hid the session bus (to keep Chromium in its cgroup) must still get a scope.
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);

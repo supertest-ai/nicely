@@ -198,6 +198,10 @@ pub fn main(args: &[String]) -> i32 {
         .env("LEASE_WORKERS", &n)
         .env("LEASE_MEM_MB", &mem)
         .env("LEASE_PARENT", &sub);
+    if scoped {
+        // systemd-run itself needs the session bus; only CMD (inside `env`) goes without it.
+        c.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    }
     // The scope's memory.peak is gone with the scope: sample it while the task runs.
     let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
     if scoped {
