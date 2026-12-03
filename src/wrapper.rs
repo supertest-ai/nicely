@@ -187,18 +187,14 @@ pub fn main(args: &[String]) -> i32 {
         && std::env::var("LEASE_CGROUP").as_deref() != Ok("0")
         && on_path("systemd-run");
     if scoped {
-        let mut pre: Vec<String> = [
-            "systemd-run",
-            "--user",
-            "--scope",
-            "-q",
-            "--unit",
-            &unit,
-            "-p",
-        ]
-        .map(String::from)
-        .into();
-        pre.push(format!("CPUQuota={}%", grant.cpus * 100));
+        let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
+            .map(String::from)
+            .into();
+        // A hard CPU ceiling at the grant (cpu.max). LEASE_CPU_LIMIT=none leaves CPU to the worker
+        // count alone, so a task may use cores that sit idle (measured: see the report).
+        if std::env::var("LEASE_CPU_LIMIT").as_deref() != Ok("none") {
+            pre.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
+        }
         if grant.mem > 0 {
             for p in [
                 format!("MemoryMax={}M", cap_mb(grant.mem)),
