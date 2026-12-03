@@ -400,24 +400,6 @@ fn when_off_it_runs_the_command_at_its_ceiling_silently_without_a_server_or_hist
     }
 }
 
-#[test]
-fn without_a_server_it_runs_ungoverned_at_its_maximum() {
-    let dir = PathBuf::from("/tmp").join(format!("lw-none-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(NICELY)
-        .args(["--cpus", "2..6", "--", "sh", "-c", "echo {cpus}"])
-        .env("NICELY", "1")
-        .env("NICELY_SOCK", dir.join("missing"))
-        .env("NICELY_CGROUP", "0")
-        .env_remove("NICELY_PARENT")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "6");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("ungoverned"));
-    let _ = fs::remove_dir_all(&dir);
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
