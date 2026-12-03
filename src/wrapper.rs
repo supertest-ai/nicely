@@ -900,21 +900,22 @@ mod tests {
 
     #[test]
     fn the_reaped_peak_covers_a_child_too_quick_for_the_sampler() {
-        // A child that touches 300 MB and exits at once: a 200 ms sampler may or may not see it,
-        // the kernel's high-water mark for reaped children always does.
+        // A child that touches 600 MB and exits at once: a 200 ms sampler may or may not see it,
+        // the kernel's high-water mark for reaped children always does. (The mark is this whole
+        // test process's: 600 MB is more than any other test here has a child use.)
         let before = reaped_peak_mb();
-        assert!(before < 300, "a child already peaked at {before} MB");
+        assert!(before < 600, "a child already peaked at {before} MB");
         let ok = Command::new("python3")
             .args([
                 "-c",
-                "b = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096])",
+                "b = bytearray(600 << 20); b[::4096] = b'x' * len(b[::4096])",
             ])
             .status()
             .unwrap()
             .success();
         assert!(ok);
         let after = reaped_peak_mb();
-        assert!(after >= 300, "{after} MB");
+        assert!(after >= 600, "{after} MB");
     }
 
     #[cfg(target_os = "macos")]
