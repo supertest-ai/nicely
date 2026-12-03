@@ -547,6 +547,7 @@ mod tests {
             workers,
             mb,
             killed,
+            dur_ms: 0,
         };
         assert_eq!(history::estimate(&[], true), None);
         assert_eq!(history::estimate(&[run(4, 800, false)], true), Some(250));
@@ -563,6 +564,23 @@ mod tests {
             history::estimate(&[run(1, 300, true), run(1, 200, false)], false),
             Some(250)
         );
+    }
+
+    #[test]
+    fn expected_duration_is_the_longest_recent_clean_run() {
+        let run = |dur_ms, killed| history::Run {
+            workers: 1,
+            mb: 1,
+            killed,
+            dur_ms,
+        };
+        assert_eq!(history::duration(&[]), 0); // unknown
+        assert_eq!(history::duration(&[run(0, false)]), 0); // recorded before durations were
+        assert_eq!(history::duration(&[run(5000, false), run(9000, false), run(7000, false)]), 9000);
+        assert_eq!(history::duration(&[run(2000, true), run(4000, false)]), 4000); // a killed run's time says little
+        // Older lines ("workers mb [killed]") still load.
+        assert_eq!(history::parse("2 300 killed").map(|r| (r.workers, r.mb, r.killed, r.dur_ms)), Some((2, 300, true, 0)));
+        assert_eq!(history::parse("2 300 4500").map(|r| (r.dur_ms, r.killed)), Some((4500, false)));
     }
 
     #[test]

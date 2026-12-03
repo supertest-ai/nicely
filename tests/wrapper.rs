@@ -23,6 +23,7 @@ impl Env {
             .args(serve_args)
             .env("LEASE_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
+            .env("LEASE_LOG", dir.join("server.jsonl"))
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -539,4 +540,36 @@ fn classes_map_to_qos_clamps_on_macos() {
     assert_eq!(e.read("bg"), "4");
     assert_eq!(e.read("gt"), "20");
     assert_eq!(e.read("ia"), "31");
+}
+
+#[test]
+fn requests_carry_the_expected_duration_from_history() {
+    let e = Env::new("dur", &["--pool", "2", "--mem-budget", "4000"]);
+    for _ in 0..2 {
+        let c = e.lease(&["--cpus", "1", "--key", "d", "--", "sleep", "0.5"]).spawn().unwrap();
+        assert!(finish(c, 10).success());
+    }
+    let est: Vec<u64> = e
+        .read("server.jsonl")
+        .lines()
+        .filter(|l| l.contains("\"ev\":\"want\""))
+        .map(|l| l.split("\"est_ms\":").nth(1).unwrap().trim_end_matches('}').parse().unwrap())
+        .collect();
+    assert_eq!(est[0], 0, "unknown on the first run: {est:?}");
+    assert!((450..3000).contains(&est[1]), "the first run's time on the second: {est:?}");
+}
+
+#[test]
+fn easy_mode_waits_for_the_whole_request_and_still_reclaims_after_a_crash() {
+    let e = Env::new("easy", &["--pool", "4", "--mem-budget", "4000", "--reserve", "0", "--sched", "easy"]);
+    let mut a = e.lease(&["--cpus", "3", "--", "sh", "-c", "echo $$ > pid; exec sleep 30"]).spawn().unwrap();
+    wait_for(&e.dir.join("pid"), 5);
+    // A range is taken whole in EASY mode: 2..4 waits for 4, not starting with the 1 free.
+    let b = e.lease(&["--cpus", "2..4", "--", "sh", "-c", "echo {cpus} > b"]).spawn().unwrap();
+    sleep(Duration::from_millis(400));
+    assert!(!e.dir.join("b").exists(), "started without its whole request");
+    a.kill().unwrap();
+    a.wait().unwrap();
+    assert!(finish(b, 5).success());
+    assert_eq!(e.read("b"), "4");
 }
