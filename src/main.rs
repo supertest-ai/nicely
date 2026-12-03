@@ -27,6 +27,7 @@
 //! may start on credit within the reserve. Closing the socket returns the grant (and, unless the
 //! client said DONE, SIGTERMs the task's process group).
 mod events;
+mod identity;
 mod pool;
 mod snapshot;
 mod top;
@@ -2355,7 +2356,7 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn lease(rank: u8, weight: u32, want: usize, seq: u64) -> Lease {
@@ -2389,7 +2390,7 @@ mod tests {
             .collect()
     }
 
-    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A private runtime dir for fifos; holds the env lock while the test runs.
     fn rt_dir(tag: &str) -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
@@ -3252,5 +3253,27 @@ mod tests {
         assert_eq!(fin.len(), 2);
         assert_eq!(fin[1]["group"], "named");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_idle_server_expires_after_its_idle_time_and_any_task_resets_it() {
+        let mut s = easy(4, 1000);
+        s.idle_exit = Some(Duration::from_secs(600));
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert!(!s.idle_expired(at(0)));
+        assert!(!s.idle_expired(at(599)));
+        assert!(s.idle_expired(at(600)));
+        // A task (waiting or running) is activity: the clock starts again once it's gone.
+        let mut peers = Vec::new();
+        easy_task(&mut s, &mut peers, 1, 2, 1, 10, 0, None);
+        assert!(!s.idle_expired(at(700)));
+        s.end_task(1);
+        assert!(!s.idle_expired(at(800)));
+        assert!(!s.idle_expired(at(1399)));
+        assert!(s.idle_expired(at(1400)));
+        // Never, when idle exit is off.
+        s.idle_exit = None;
+        assert!(!s.idle_expired(at(100_000)));
     }
 }
