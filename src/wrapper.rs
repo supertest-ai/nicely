@@ -497,6 +497,7 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
     let mut c = Command::new(std::env::current_exe()?);
     c.arg("serve")
         .args(args.split_whitespace())
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(OpenOptions::new().create(true).append(true).open(&log)?);
