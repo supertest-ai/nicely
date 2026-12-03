@@ -56,9 +56,12 @@ the whole machine is doing.
 
 `nicely serve --sched group` is the recommended mode:
 
-- **Rigid requests.** A task asks for its full width (the top of `--cpus`), clamped to the pool, and
-  waits for it. Starting wide tasks narrow because the machine is busy at that moment leaves them
-  slow for their whole run: a worker count can't change mid-run.
+- **Rigid requests.** A task asks for its full width (the top of `--cpus`) and waits for it, rather
+  than start narrow because governed work is busy at that moment: a worker count can't change
+  mid-run. The one exception is a task wider than the governed share while outside load has shrunk
+  the pool (`--feedback`): it starts at the share's width instead of waiting for the outside load to
+  go. Its memory grant stays that of its full width, so a command that ignores `{cpus}` runs slower,
+  not killed.
 - **EASY backfilling** (Lifka 1995). Tasks start in order while each one's request fits. When the
   head of the queue doesn't fit, it gets a reservation: the earliest time, from running tasks'
   expected ends, by which enough CPUs and memory come back. A later task may start now only if it's
@@ -216,7 +219,9 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 ## Limits
 
 - **A grant is fixed when the task starts.** Tools can't change their worker count mid-run, so a
-  task started narrow stays narrow, and one started wide keeps its CPUs after the crowd arrives.
+  task started narrow stays narrow, and one started wide keeps its CPUs after the crowd arrives. That
+  includes a wide task narrowed to the governed share under outside load: it stays narrow after the
+  load leaves.
 - **`CPUQuota` is a ceiling, not a share.** It leaves idle CPU unused by design;
   `NICELY_CPU_LIMIT=none` trades isolation for throughput.
 - **When everything fits, governing costs time.** If the machine has the memory for every check at
