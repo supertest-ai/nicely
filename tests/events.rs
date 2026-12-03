@@ -186,6 +186,55 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
 }
 
 #[test]
+fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
+    let e = Env::new("nested", &["--pool", "4", "--mem-budget", "4000"]);
+    // outer (2 CPUs) runs mid (1..2), which runs inner (1 CPU, exits 4).
+    let inner = format!(
+        "{NICELY} --cpus 1 --mem 10M --key inner -- sh -c 'echo \\$NICELY_CPUS > inner-width; exit 4'"
+    );
+    let mid = format!("{NICELY} --cpus 1..2 --key mid -- sh -c \"{inner}; true\"");
+    let out = e
+        .nicely(&["--cpus", "2", "--key", "outer", "--", "sh", "-c", &mid])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let o = e.task("outer");
+    let m = e.task("mid");
+    let i = e.task("inner");
+    assert_eq!(o["parent"], serde_json::Value::Null, "{o}");
+    assert_eq!(m["parent"], "outer", "{m}");
+    assert_eq!(i["parent"], "mid", "{i}");
+    for v in [&m, &i] {
+        assert_eq!(v["group"], o["group"], "{v}");
+        assert_eq!(v["run"], "adhoc");
+        assert_eq!(v["thread"], "thread-9");
+        assert_eq!(v["ran"], true, "{v}");
+        assert_eq!(v["clean"], true, "{v}");
+        assert_eq!(v["enforce"], "watchdog", "{v}");
+        assert!(v["wait_by"]["parent"].as_u64().is_some(), "{v}");
+        assert!(v["start_ms"].as_u64().unwrap() > 0, "{v}");
+        assert!(v["duration_ms"].as_u64().is_some(), "{v}");
+        assert!(v["peak_mb"].as_u64().is_some(), "{v}");
+    }
+    assert_eq!(m["width"], 2, "{m}");
+    assert_eq!(
+        (m["cpus_min"].clone(), m["cpus_max"].clone()),
+        (1.into(), 2.into())
+    );
+    assert_eq!(m["exit"], 0, "{m}");
+    let width = fs::read_to_string(e.dir.join("inner-width")).unwrap();
+    assert_eq!(i["width"].to_string(), width.trim(), "{i}");
+    assert_eq!(i["mem_fixed_mb"], 10, "{i}");
+    assert_eq!(i["exit"], 4, "{i}");
+    assert_eq!(i["oom"], false, "{i}");
+}
+
+#[test]
 fn a_task_killed_over_its_memory_cap_is_recorded_as_an_oom() {
     let e = Env::new("oom", &["--pool", "2", "--mem-budget", "4000"]);
     let hog =
