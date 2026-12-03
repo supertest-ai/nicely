@@ -297,6 +297,9 @@ pub(crate) fn dec(s: &str) -> String {
 fn load_and_pressure() -> (f64, String) {
     let mut l = [0f64; 3];
     unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
+    if machine::fixed().is_some() {
+        return (l[0], "normal".into());
+    }
     #[cfg(target_os = "macos")]
     let p = {
         let (mut v, mut n) = (0i32, std::mem::size_of::<i32>());

@@ -392,10 +392,12 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
     let pid = id["pid"].as_i64().unwrap() as i32;
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
     // Stopping the caller's unit (if it's still there) kills what's in its cgroup.
-    let _ = Command::new("systemctl")
+    let stopped = Command::new("systemctl")
         .args(["--user", "stop", &format!("{caller}.scope")])
         .env("DBUS_SESSION_BUS_ADDRESS", &bus)
-        .status();
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
     let alive = unsafe { libc::kill(pid, 0) } == 0;
     unsafe { libc::kill(pid, libc::SIGTERM) };
     let _ = fs::remove_dir_all(&dir);
@@ -404,6 +406,11 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         "in the caller's cgroup: {cgroup}"
     );
     assert!(alive, "the server died with its caller's unit");
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(
+        stopped.status.success() || stderr.contains(&format!("Unit {caller}.scope not loaded.")),
+        "{stderr}"
+    );
 }
 
 #[test]
