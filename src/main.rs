@@ -3387,6 +3387,63 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn door_dir(tag: &str) -> std::path::PathBuf {
+        let d = PathBuf::from("/tmp").join(format!("nd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_door_sees_a_client_whether_accepted_or_still_in_the_backlog() {
+        let d = door_dir("sees");
+        let door = Door::bind(&d.join("s")).unwrap();
+        assert!(door.quiet());
+        // Connected, not yet accepted: the kernel holds it in the listener's backlog.
+        let c = UnixStream::connect(d.join("s")).unwrap();
+        assert!(!door.quiet(), "a client in the backlog");
+        let (stream, live) = door.accept().unwrap();
+        assert!(!door.quiet(), "an accepted client");
+        drop(live);
+        assert!(door.quiet(), "its connection handled and closed");
+        drop((c, stream));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn leaving_keeps_the_socket_for_a_late_client_and_otherwise_holds_off_new_servers() {
+        let d = door_dir("leave");
+        let sock = d.join("s");
+        let door = Door::bind(&sock).unwrap();
+        // A wrapper is starting a server (it holds the start lock): not now.
+        let starting = File::create(sock.with_extension("start")).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(starting.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        assert!(try_leave(&sock, &door).is_none());
+        drop(starting);
+        // A client got in: the socket stays where it was, and it still connects.
+        let c = UnixStream::connect(&sock).unwrap();
+        assert!(try_leave(&sock, &door).is_none());
+        assert!(UnixStream::connect(&sock).is_ok(), "the socket is back");
+        let (a, la) = door.accept().unwrap();
+        let (b, lb) = door.accept().unwrap();
+        drop((c, a, b, la, lb));
+        // Nobody: the socket goes, and the start lock stays held until this server is gone, so a
+        // wrapper that finds no socket waits for it rather than failing to start its own.
+        let held = try_leave(&sock, &door).expect("a quiet server leaves");
+        assert!(!sock.exists(), "socket left behind");
+        let other = File::create(sock.with_extension("start")).unwrap();
+        assert_ne!(
+            unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "the start lock is free while the server is still leaving"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn an_idle_server_expires_after_its_idle_time_and_any_task_resets_it() {
         let mut s = easy(4, 1000);
