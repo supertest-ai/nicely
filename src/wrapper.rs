@@ -1,11 +1,11 @@
-//! `lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... {cpus}`
+//! `nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... {cpus}`
 //!
 //! Asks the lease server for CPUs and memory and blocks until at least the minimum fits. It runs CMD
-//! with the grant substituted (`{cpus}`, `{workers}`, `{mem}` in MB; also LEASE_CPUS, LEASE_WORKERS,
-//! LEASE_MEM_MB) and returns the grant when CMD exits. If the wrapper dies, the server reclaims the
+//! with the grant substituted (`{cpus}`, `{workers}`, `{mem}` in MB; also NICELY_CPUS, NICELY_WORKERS,
+//! NICELY_MEM_MB) and returns the grant when CMD exits. If the wrapper dies, the server reclaims the
 //! grant when its socket closes.
 //!
-//! Nesting: the wrapper serves the same request on a socket of its own (LEASE_PARENT), carved out of
+//! Nesting: the wrapper serves the same request on a socket of its own (NICELY_PARENT), carved out of
 //! its grant. A nested wrapper (a gate run that calls `moon run`) subdivides the parent's grant
 //! instead of asking the machine. So it never waits on the pool while its parent holds a grant (no
 //! hold-and-wait).
@@ -19,16 +19,16 @@
 //! MemorySwapMax = 0. Past the cap the kernel OOM-kills inside the task, and the wrapper says so and
 //! exits non-zero. There is no MemoryHigh: past it the kernel throttles the task in D state
 //! indefinitely when there is nothing to reclaim. Measured on a 24-core Linux host: 11 minutes stuck at
-//! 110 MB with memory.high=100M, memory.max=150M and swap off, never reaching max. LEASE_CGROUP=0
+//! 110 MB with memory.high=100M, memory.max=150M and swap off, never reaching max. NICELY_CGROUP=0
 //! turns the scope off.
 //!
 //! macOS: no unprivileged kernel memory limit exists. memorystatus_control and coalition_create
 //! return EPERM, and RLIMIT_AS/DATA/RSS can't be set. So a watchdog polls the task's tree plus
 //! process group every 200 ms and kills it all past 1.5 x mem, with the same message. The class
-//! becomes a QoS clamp (gate: utility, background: background); LEASE_QOS=0 turns it off.
+//! becomes a QoS clamp (gate: utility, background: background); NICELY_QOS=0 turns it off.
 //!
-//! Group: the run a task belongs to, for `lease serve --sched group` (oldest run first). It is
-//! LEASE_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
+//! Group: the run a task belongs to, for `nicely serve --sched group` (oldest run first). It is
+//! NICELY_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
 //! exports it to CMD, so everything under one run shares it.
 use crate::pool::{self, Grant, Want};
 use crate::{
@@ -67,12 +67,12 @@ fn cpu_range(v: &str) -> Option<(usize, usize)> {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
 
-/// Human-readable labels for `lease top` and leased's log.
+/// Human-readable labels for `nicely top` and the server's log.
 pub mod labels {
     use std::path::Path;
 
@@ -84,7 +84,7 @@ pub mod labels {
         }
     }
 
-    /// The run: LEASE_LABEL, else the git branch at `cwd`, else the worktree's (or cwd's) name.
+    /// The run: NICELY_LABEL, else the git branch at `cwd`, else the worktree's (or cwd's) name.
     /// Reads .git directly: no git process per task.
     pub fn run_label(over: Option<&str>, cwd: &Path) -> String {
         if let Some(l) = over.filter(|l| !l.is_empty()) {
@@ -119,7 +119,7 @@ pub mod labels {
     }
 }
 
-/// `lease: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-login… ›
+/// `nicely: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-login… ›
 /// web:e2e, expected start ~1m40s`, from a WAIT line's fields.
 fn wait_line(kv: &[&str]) -> String {
     let m: std::collections::HashMap<&str, String> = kv
@@ -144,7 +144,7 @@ fn wait_line(kv: &[&str]) -> String {
     };
     let start = snapshot::start_text(g("start").parse().ok(), g("at_least") == "1");
     format!(
-        "lease: waiting for {} cpu{}: position {}, blocked by {blocked}, expected start {start}",
+        "nicely: waiting for {} cpu{}: position {}, blocked by {blocked}, expected start {start}",
         g("cpus"),
         snapshot::mem(g("mem").parse().unwrap_or(0)),
         g("pos")
@@ -176,7 +176,7 @@ pub fn main(args: &[String]) -> i32 {
         mem_per_worker: 0,
         mem_fixed: 0,
     };
-    let mut cls = std::env::var("LEASE_CLASS").unwrap_or_else(|_| "background".into());
+    let mut cls = std::env::var("NICELY_CLASS").unwrap_or_else(|_| "background".into());
     let mut key = None;
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
@@ -207,7 +207,7 @@ pub fn main(args: &[String]) -> i32 {
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
     let run_label = labels::run_label(
-        std::env::var("LEASE_LABEL").ok().as_deref(),
+        std::env::var("NICELY_LABEL").ok().as_deref(),
         &std::env::current_dir().unwrap_or_default(),
     );
 
@@ -224,7 +224,7 @@ pub fn main(args: &[String]) -> i32 {
         }
     }
 
-    let group = std::env::var("LEASE_GROUP")
+    let group = std::env::var("NICELY_GROUP")
         .ok()
         .filter(|g| !g.is_empty() && !g.contains(char::is_whitespace))
         .or_else(moon_ancestor)
@@ -232,14 +232,14 @@ pub fn main(args: &[String]) -> i32 {
 
     // A nested task stays in its parent's scope: a scope of its own would be a sibling, and its
     // memory would escape the parent's measurement and MemoryMax. Its own cap is then the watchdog's.
-    let nested = std::env::var_os("LEASE_PARENT").is_some();
+    let nested = std::env::var_os("NICELY_PARENT").is_some();
     let scoped = cfg!(target_os = "linux")
         && !nested
-        && std::env::var("LEASE_CGROUP").as_deref() != Ok("0")
+        && std::env::var("NICELY_CGROUP").as_deref() != Ok("0")
         && on_path("systemd-run");
 
     // Nested: ask the wrapper we run under; otherwise the server.
-    let target = std::env::var_os("LEASE_PARENT").map_or_else(sock_path, PathBuf::from);
+    let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
     let (stream, grant) = match UnixStream::connect(&target) {
         Ok(mut s) => {
             let w = &want;
@@ -259,9 +259,9 @@ pub fn main(args: &[String]) -> i32 {
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
-            // While it waits, leased says where it stands once a second; say so on stderr every
-            // LEASE_WAIT_EVERY seconds (15), so whoever reads the output knows it's queued, not hung.
-            let every = std::env::var("LEASE_WAIT_EVERY")
+            // While it waits, the server says where it stands once a second; say so on stderr every
+            // NICELY_WAIT_EVERY seconds (15), so whoever reads the output knows it's queued, not hung.
+            let every = std::env::var("NICELY_WAIT_EVERY")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .map_or(Duration::from_secs(15), Duration::from_secs_f64);
@@ -282,7 +282,7 @@ pub fn main(args: &[String]) -> i32 {
                         (Ok(cpus), Ok(mem)) => {
                             if said.is_some() {
                                 eprintln!(
-                                    "lease: granted {cpus} cpu{} after {}",
+                                    "nicely: granted {cpus} cpu{} after {}",
                                     snapshot::mem(mem),
                                     snapshot::dur(asked.elapsed().as_secs_f64())
                                 );
@@ -297,7 +297,7 @@ pub fn main(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!(
-                "lease: no lease server at {} ({e}): running ungoverned with {} CPUs",
+                "nicely: no nicely server at {} ({e}): running ungoverned with {} CPUs",
                 target.display(),
                 want.cpu_max
             );
@@ -310,9 +310,9 @@ pub fn main(args: &[String]) -> i32 {
             )
         }
     };
-    if std::env::var_os("LEASE_VERBOSE").is_some() {
+    if std::env::var_os("NICELY_VERBOSE").is_some() {
         eprintln!(
-            "lease: granted {} CPUs, {} MB for {key:?}",
+            "nicely: granted {} CPUs, {} MB for {key:?}",
             grant.cpus, grant.mem
         );
     }
@@ -336,14 +336,14 @@ pub fn main(args: &[String]) -> i32 {
                 .replace("{mem}", &mem)
         })
         .collect();
-    let unit = format!("lease-{}", std::process::id());
+    let unit = format!("nicely-{}", std::process::id());
     if scoped {
         let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
             .map(String::from)
             .into();
-        // A hard CPU ceiling at the grant (cpu.max). LEASE_CPU_LIMIT=none leaves CPU to the worker
+        // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
         // count alone, so a task may use cores that sit idle (measured: see the report).
-        if std::env::var("LEASE_CPU_LIMIT").as_deref() != Ok("none") {
+        if std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none") {
             pre.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
         }
         if grant.mem > 0 {
@@ -374,18 +374,18 @@ pub fn main(args: &[String]) -> i32 {
         _ => None,
     };
     if cfg!(target_os = "macos")
-        && std::env::var("LEASE_QOS").as_deref() != Ok("0")
+        && std::env::var("NICELY_QOS").as_deref() != Ok("0")
         && let Some(q) = qos
     {
         argv.splice(0..0, ["taskpolicy", "-c", q].map(String::from));
     }
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])
-        .env("LEASE_CPUS", &n)
-        .env("LEASE_WORKERS", &n)
-        .env("LEASE_MEM_MB", &mem)
-        .env("LEASE_PARENT", &sub)
-        .env("LEASE_GROUP", &group);
+        .env("NICELY_CPUS", &n)
+        .env("NICELY_WORKERS", &n)
+        .env("NICELY_MEM_MB", &mem)
+        .env("NICELY_PARENT", &sub)
+        .env("NICELY_GROUP", &group);
     if scoped {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
     }
@@ -442,7 +442,7 @@ pub fn main(args: &[String]) -> i32 {
             format!(">= {cap} MB")
         };
         eprintln!(
-            "lease: killed, exceeded memory grant {} MB (cap {cap} MB, peak {shown})",
+            "nicely: killed, exceeded memory grant {} MB (cap {cap} MB, peak {shown})",
             grant.mem
         );
         rc = if rc == 0 { 137 } else { rc };
@@ -505,7 +505,7 @@ fn systemctl() -> Command {
 }
 
 fn refused(line: &str) -> i32 {
-    eprintln!("lease: refused: {}", line.trim());
+    eprintln!("nicely: refused: {}", line.trim());
     70
 }
 
@@ -559,7 +559,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant) {
     let unmetered = total.mem == 0; // the parent declared no memory: don't count it here either
     if !unmetered && pool::fit(&w, total.cpus, total.mem, 0).is_none() {
         eprintln!(
-            "lease: nested request needs more memory than its parent's {} MB; not metered",
+            "nicely: nested request needs more memory than its parent's {} MB; not metered",
             total.mem
         );
         w.mem_per_worker = 0;
@@ -604,7 +604,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant) {
 }
 
 /// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last
-/// 10 kept, under $XDG_STATE_HOME/lease/mem (default ~/.local/state).
+/// 10 kept, under $XDG_STATE_HOME/nicely/mem (default ~/.local/state).
 mod history {
     use std::path::PathBuf;
 
@@ -629,7 +629,7 @@ mod history {
         let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| {
             (h ^ b as u64).wrapping_mul(0x100000001b3)
         });
-        base.join("lease/mem").join(format!("{name}-{hash:016x}"))
+        base.join("nicely/mem").join(format!("{name}-{hash:016x}"))
     }
 
     /// One recorded run: its workers, its peak MB (0: not measured), how long it ran, and whether it
@@ -774,18 +774,15 @@ mod tests {
     fn task_label_is_moon_target_else_key_else_the_commands_basename() {
         use labels::task_label;
         let cmd = ["/usr/local/bin/vitest".to_string(), "run".into()];
-        assert_eq!(
-            task_label(Some("web:e2e"), Some("k"), &cmd),
-            "web:e2e"
-        );
+        assert_eq!(task_label(Some("web:e2e"), Some("k"), &cmd), "web:e2e");
         assert_eq!(task_label(None, Some("k"), &cmd), "k");
         assert_eq!(task_label(Some(""), None, &cmd), "vitest");
     }
 
     #[test]
-    fn run_label_is_lease_label_else_branch_else_the_worktrees_name() {
+    fn run_label_is_nicely_label_else_branch_else_the_worktrees_name() {
         use labels::run_label;
-        let d = std::env::temp_dir().join(format!("lease-labels-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("nicely-labels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         // A checkout on a branch, asked from a subdirectory.
         let repo = d.join("myrepo");
@@ -815,7 +812,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run_label(None, &wt), "w2");
-        // Not in git: the directory's name. LEASE_LABEL beats everything.
+        // Not in git: the directory's name. NICELY_LABEL beats everything.
         let plain = d.join("scratch-dir");
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(run_label(None, &plain), "scratch-dir");

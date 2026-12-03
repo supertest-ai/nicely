@@ -1,11 +1,11 @@
 [package]
-name = "leased"
+name = "nicely"
 version = "0.0.1"
 edition = "2024"
 publish = false
 
 [[bin]]
-name = "lease"
+name = "nicely"
 path = "src/main.rs"
 
 [dependencies]

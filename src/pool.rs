@@ -1,4 +1,4 @@
-//! CPU + memory grants for `lease --cpus A..B --mem-per-worker M [--mem F] -- cmd`.
+//! CPU + memory grants for `nicely --cpus A..B --mem-per-worker M [--mem F] -- cmd`.
 //! Shared by the server (the machine's pool) and the wrapper (a parent grant subdivided for nested
 //! wrappers), so nesting follows the same rules as the top level.
 

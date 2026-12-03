@@ -1,4 +1,4 @@
-//! `lease top`: a live view of leased (ratatui), fed by its WATCH stream. It shows what the server
+//! `nicely top`: a live view of the server (ratatui), fed by its WATCH stream. It shows what the server
 //! sends and computes nothing the server already knows.
 use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur};
 use ratatui::Frame;
@@ -119,7 +119,7 @@ pub fn render(f: &mut Frame, app: &App) {
     let Some(snap) = app.snap.as_ref().filter(|_| app.down.is_none()) else {
         let why = app.down.as_deref().unwrap_or("connecting");
         let msg = vec![
-            Line::from(format!("no lease server at {}", app.sock)).bold(),
+            Line::from(format!("no nicely server at {}", app.sock)).bold(),
             Line::from(format!("{why}; retrying every 1 s · q quits")),
         ];
         let [_, mid, _] = Layout::vertical([
@@ -172,7 +172,7 @@ pub fn render(f: &mut Frame, app: &App) {
             ))
             .bold(),
             Line::from(format!(
-                "lease top · load {:.1}{psi} · pressure {}{backstop} · ↑↓ enter q",
+                "nicely top · load {:.1}{psi} · pressure {}{backstop} · ↑↓ enter q",
                 snap.load1, snap.pressure
             )),
         ]),
@@ -502,7 +502,7 @@ mod tests {
             ..Default::default()
         };
         let mut app = App {
-            sock: "/run/user/1000/lease.sock".into(),
+            sock: "/run/user/1000/nicely.sock".into(),
             snap: Some(Snapshot {
                 schema: 1,
                 t: 1_000_000,
@@ -547,14 +547,14 @@ mod tests {
     fn renders_every_panel_in_80x24() {
         let s = text(&fixture());
         for want in [
-            "19/24",            // CPUs used of nominal
-            "pool 22",          // shrunk by the feedback loop
-            "6.1/9.0 GB",       // memory reserved / budget
-            "load 12.3",        //
-            "fix-login", // a run
-            "4/1/1",            // done / running / queued
-            "2/1/1",            // the second run, also visible
-            "3m05s",            // its expected finish
+            "19/24",      // CPUs used of nominal
+            "pool 22",    // shrunk by the feedback loop
+            "6.1/9.0 GB", // memory reserved / budget
+            "load 12.3",  //
+            "fix-login",  // a run
+            "4/1/1",      // done / running / queued
+            "2/1/1",      // the second run, also visible
+            "3m05s",      // its expected finish
             "web:e2e",
             "2.1/3.0G", // peak vs grant
             "1m35s/4m00s",
@@ -604,12 +604,12 @@ mod tests {
     #[test]
     fn without_a_server_it_says_so_and_retries() {
         let app = App {
-            sock: "/tmp/x/lease.sock".into(),
+            sock: "/tmp/x/nicely.sock".into(),
             down: Some("connection refused".into()),
             ..Default::default()
         };
         let s = text(&app);
-        assert!(s.contains("no lease server at /tmp/x/lease.sock"), "{s}");
+        assert!(s.contains("no nicely server at /tmp/x/nicely.sock"), "{s}");
         assert!(s.contains("retrying"), "{s}");
     }
 }

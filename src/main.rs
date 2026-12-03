@@ -1,6 +1,7 @@
-//! lease: a per-user CPU lease server speaking the GNU make jobserver protocol.
+//! nicely: a per-user CPU and memory governor for parallel tasks. `nicely run` is the older
+//! jobserver mode:
 //!
-//! `lease serve` owns a pool of tokens (default: core count). `lease run -n N --class C -- cmd`
+//! `nicely serve` owns a pool of tokens (default: core count). `nicely run -n N --class C -- cmd`
 //! asks for up to N tokens and runs `cmd` with `MAKEFLAGS=-j --jobserver-auth=fifo:PATH`, where PATH
 //! is a private fifo holding the lease's tokens minus the implicit one. The server rebalances
 //! leases every tick by weight (interactive 4, gate 2, background 1): it tops up leases below their
@@ -19,7 +20,7 @@
 //! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
 //! tokens; tokens over the new size are debt until released.
 //!
-//! Task grants (`lease --cpus A..B [--mem-per-worker M] [--mem F] -- cmd {cpus}`, see wrapper.rs): a
+//! Task grants (`nicely --cpus A..B [--mem-per-worker M] [--mem F] -- cmd {cpus}`, see wrapper.rs): a
 //! leaf task asks for CPUs and memory and blocks until at least its minimum fits; the grant comes out
 //! of the same pool as the jobserver leases (`free`), memory out of `--mem-budget`. Waiting tasks are
 //! admitted in priority order (interactive > gate > background), then arrival; an interactive task
@@ -481,11 +482,11 @@ fn runtime_dir() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .or_else(|| std::env::var_os("TMPDIR"))
         .unwrap_or_else(|| "/tmp".into());
-    PathBuf::from(base).join(format!("lease-{}", uid()))
+    PathBuf::from(base).join(format!("nicely-{}", uid()))
 }
 
 pub(crate) fn sock_path() -> PathBuf {
-    std::env::var_os("LEASE_SOCK").map_or_else(|| runtime_dir().join("lease.sock"), PathBuf::from)
+    std::env::var_os("NICELY_SOCK").map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
 }
 
 /// (admission rank, weight) of a priority class.
@@ -569,7 +570,7 @@ struct Task {
     /// Expected run time from the task's history (0 = unknown), and when it started.
     est_ms: u64,
     started: Option<Instant>,
-    /// The run this task belongs to (LEASE_GROUP; "" = a group of its own).
+    /// The run this task belongs to (NICELY_GROUP; "" = a group of its own).
     group: String,
     info: TaskInfo,
     /// Waiting: why (cpu | mem | reservation | backstop | priority) and in words.
@@ -1379,7 +1380,7 @@ impl Server {
                 .any(|id| self.leases[id].granted < self.leases[id].target);
 
         // Take back free tokens from leases above their share (never the implicit one), only for
-        // a needy lease: otherwise a lease topped up beyond its share would churn every tick.
+        // a needy nicely: otherwise a lease topped up beyond its share would churn every tick.
         for id in &ids {
             if !needy {
                 break;
@@ -1717,11 +1718,11 @@ fn serve(mut s: Server) -> io::Result<()> {
     let sock = sock_path();
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
-    let log = std::env::var_os("LEASE_LOG")
+    let log = std::env::var_os("NICELY_LOG")
         .map(|p| OpenOptions::new().create(true).append(true).open(p))
         .transpose()?;
     eprintln!(
-        "lease: serving {} tokens on {} (reserve {}, feedback {}, floor {}, baseline {})",
+        "nicely: serving {} tokens on {} (reserve {}, feedback {}, floor {}, baseline {})",
         s.pool,
         sock.display(),
         s.reserve,
@@ -1896,7 +1897,7 @@ fn serve(mut s: Server) -> io::Result<()> {
 fn connect() -> UnixStream {
     UnixStream::connect(sock_path()).unwrap_or_else(|e| {
         eprintln!(
-            "lease: cannot reach server at {}: {e}",
+            "nicely: cannot reach server at {}: {e}",
             sock_path().display()
         );
         exit(70)
@@ -1915,7 +1916,7 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     match parts.as_slice() {
         ["GRANT", g, path] => (s, g.parse().unwrap(), path.to_string()),
         _ => {
-            eprintln!("lease: server refused: {}", line.trim());
+            eprintln!("nicely: server refused: {}", line.trim());
             exit(70)
         }
     }
@@ -1924,9 +1925,9 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
 fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
     let t0 = Instant::now();
     let (s, granted, path) = request(n, class);
-    if std::env::var_os("LEASE_VERBOSE").is_some() {
+    if std::env::var_os("NICELY_VERBOSE").is_some() {
         eprintln!(
-            "lease: granted {granted}/{n} ({class}) after {:?}: {path}",
+            "nicely: granted {granted}/{n} ({class}) after {:?}: {path}",
             t0.elapsed()
         );
     }
@@ -1936,7 +1937,7 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
         .env("MAKEFLAGS", &flags)
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS")
-        .env("LEASE_GRANTED", granted.to_string());
+        .env("NICELY_GRANTED", granted.to_string());
     supervise(Some(s), c, |_| {})
 }
 
@@ -1947,7 +1948,7 @@ pub(crate) fn supervise(
     on_spawn: impl FnOnce(i32),
 ) -> i32 {
     let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
-        eprintln!("lease: {:?}: {e}", c.get_program());
+        eprintln!("nicely: {:?}: {e}", c.get_program());
         exit(127)
     });
     let pgid = child.id() as i32;
@@ -2014,7 +2015,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group]\n       lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       lease sample [SECS]\n       lease cpu ROOT_PID...\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely status\n       nicely bench [ITERS]"
     );
     exit(64)
 }
@@ -2068,7 +2069,7 @@ fn main() {
                 s.mem_budget = b;
             }
             if let Err(e) = serve(s) {
-                eprintln!("lease: {e}");
+                eprintln!("nicely: {e}");
                 exit(1)
             }
         }
@@ -2104,7 +2105,7 @@ fn main() {
                     println!("{}", serde_json::to_string_pretty(&snap).unwrap())
                 }
                 _ => {
-                    eprintln!("lease: unexpected reply: {}", line.trim());
+                    eprintln!("nicely: unexpected reply: {}", line.trim());
                     exit(70)
                 }
             }
@@ -2117,7 +2118,7 @@ fn main() {
             match serde_json::from_str(&line) {
                 Ok(snapshot::Line::Snapshot(snap)) => print!("{}", snapshot::brief(&snap)),
                 _ => {
-                    eprintln!("lease: unexpected reply: {}", line.trim());
+                    eprintln!("nicely: unexpected reply: {}", line.trim());
                     exit(70)
                 }
             }
@@ -2217,7 +2218,7 @@ mod tests {
     /// A private runtime dir for fifos; holds the env lock while the test runs.
     fn rt_dir(tag: &str) -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
         let g = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("lease-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("nicely-{tag}-{}", std::process::id()));
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
         std::fs::create_dir_all(runtime_dir()).unwrap();
         (g, dir)
@@ -2373,7 +2374,7 @@ mod tests {
         // A shell (the lease's root) runs `yes` for ~1 s, reaps it, writes its children's CPU time as
         // the shell itself counts it (`times`), and stays alive. Whatever the machine's load, the tree
         // measured from outside must match that.
-        let out = std::env::temp_dir().join(format!("lease-times-{}", std::process::id()));
+        let out = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
         let script = format!(
             "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y; times > {}; sleep 2",
             out.display()

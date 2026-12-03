@@ -1,7 +1,7 @@
-//! What leased tells watchers (`WATCH`, `lease status --json`, `lease top`): a state snapshot each
+//! What the server tells watchers (`WATCH`, `nicely status --json`, `nicely top`): a state snapshot each
 //! second plus events as they happen, one JSON object per line: `{"snapshot":{..}}` or `{"event":{..}}`.
 //! Everything a viewer shows is computed here, by the server, so viewers compute nothing.
-//! The JSON names are a stable schema for agents (`lease status --json`): units are in the names,
+//! The JSON names are a stable schema for agents (`nicely status --json`): units are in the names,
 //! and `schema` changes only when a name or meaning does.
 use serde::{Deserialize, Serialize};
 
@@ -158,7 +158,7 @@ pub fn start_text(start_in_s: Option<f64>, at_least: bool) -> String {
     }
 }
 
-/// `lease status --brief`: a header, then one line per run and per task under it, compact enough to
+/// `nicely status --brief`: a header, then one line per run and per task under it, compact enough to
 /// paste into an agent's context.
 pub fn brief(s: &Snapshot) -> String {
     let pool = if s.pool < s.nominal {
@@ -167,7 +167,7 @@ pub fn brief(s: &Snapshot) -> String {
         String::new()
     };
     let mut out = format!(
-        "lease: {} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB · load {:.1} · pressure {}{}\n",
+        "nicely: {} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB · load {:.1} · pressure {}{}\n",
         s.sched,
         s.used,
         s.nominal,

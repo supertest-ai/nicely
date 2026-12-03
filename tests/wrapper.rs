@@ -1,11 +1,11 @@
-//! End-to-end tests of `lease --cpus ... -- cmd` against a real `lease serve`.
+//! End-to-end tests of `nicely --cpus ... -- cmd` against a real `nicely serve`.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-const LEASE: &str = env!("CARGO_BIN_EXE_lease");
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
 struct Env {
     dir: PathBuf,
@@ -18,12 +18,12 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("lw-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(LEASE)
+        let server = Command::new(NICELY)
             .arg("serve")
             .args(serve_args)
-            .env("LEASE_SOCK", dir.join("s"))
+            .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
-            .env("LEASE_LOG", dir.join("server.jsonl"))
+            .env("NICELY_LOG", dir.join("server.jsonl"))
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -32,16 +32,16 @@ impl Env {
         e
     }
 
-    fn lease(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(LEASE);
+    fn nicely(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(NICELY);
         c.args(args)
-            .env("LEASE_SOCK", self.dir.join("s"))
+            .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
-            .env("LEASE_CGROUP", "0")
+            .env("NICELY_CGROUP", "0")
             .env("XDG_STATE_HOME", &self.dir) // memory history per test, not the user's
-            .env_remove("LEASE_PARENT")
-            .env_remove("LEASE_CLASS")
-            .env_remove("LEASE_GROUP")
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_CLASS")
+            .env_remove("NICELY_GROUP")
             .current_dir(&self.dir);
         c
     }
@@ -95,14 +95,14 @@ fn blocks_until_its_minimum_fits_and_substitutes_the_grant() {
         &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
     );
     let a = e
-        .lease(&["--cpus", "3", "--", "sh", "-c", "echo {cpus} > a; sleep 1"])
+        .nicely(&["--cpus", "3", "--", "sh", "-c", "echo {cpus} > a; sleep 1"])
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("a"), 5);
     let t = Instant::now();
     // Only 1 CPU is free: a task needing 2..4 waits for `a`, then gets all 4.
     let b = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "2..4",
             "--",
@@ -126,7 +126,7 @@ fn blocks_until_its_minimum_fits_and_substitutes_the_grant() {
 fn memory_bounds_workers() {
     let e = Env::new("mem", &["--pool", "8", "--mem-budget", "1000"]);
     let c = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "1..8",
             "--mem-per-worker",
@@ -149,7 +149,7 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
         &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
     );
     let mut a = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "4",
             "--",
@@ -160,7 +160,7 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("pid"), 5);
-    let b = e.lease(&["--cpus", "1", "--", "true"]).spawn().unwrap();
+    let b = e.nicely(&["--cpus", "1", "--", "true"]).spawn().unwrap();
     sleep(Duration::from_millis(300));
     a.kill().unwrap(); // SIGKILL: no DONE, no cleanup in the wrapper
     a.wait().unwrap();
@@ -189,44 +189,44 @@ fn nested_wrappers_subdivide_the_parent_grant_without_deadlock() {
     fs::write(
         e.dir.join("t.sh"),
         "now() { python3 -c 'import time;print(time.time_ns())'; }\n\
-         echo \"S $(now) $LEASE_CPUS $OUTER\" >> log; sleep 0.3; echo \"E $(now) $LEASE_CPUS $OUTER\" >> log\n",
+         echo \"S $(now) $NICELY_CPUS $OUTER\" >> log; sleep 0.3; echo \"E $(now) $NICELY_CPUS $OUTER\" >> log\n",
     )
     .unwrap();
     // Outer 1 (2 CPUs) runs three nested tasks wanting 2 each at once; outer 2 (2 CPUs) runs one
     // wanting 1..2 and one wanting 3, more than its parent has (clamped, not a deadlock).
     let o1 = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "2",
             "--",
             "sh",
             "-c",
-            "export OUTER=1; for i in 1 2 3; do lease --cpus 2 -- sh t.sh & done; wait",
+            "export OUTER=1; for i in 1 2 3; do nicely --cpus 2 -- sh t.sh & done; wait",
         ])
         .env(
             "PATH",
             format!(
                 "{}:{}",
-                Path::new(LEASE).parent().unwrap().display(),
+                Path::new(NICELY).parent().unwrap().display(),
                 std::env::var("PATH").unwrap()
             ),
         )
         .spawn()
         .unwrap();
     let o2 = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "2",
             "--",
             "sh",
             "-c",
-            "export OUTER=2; lease --cpus 1..2 -- sh t.sh; lease --cpus 3 -- sh t.sh",
+            "export OUTER=2; nicely --cpus 1..2 -- sh t.sh; nicely --cpus 3 -- sh t.sh",
         ])
         .env(
             "PATH",
             format!(
                 "{}:{}",
-                Path::new(LEASE).parent().unwrap().display(),
+                Path::new(NICELY).parent().unwrap().display(),
                 std::env::var("PATH").unwrap()
             ),
         )
@@ -274,12 +274,12 @@ fn interactive_goes_ahead_of_earlier_background_waiters() {
         &["--pool", "2", "--mem-budget", "4000", "--reserve", "0"],
     );
     let a = e
-        .lease(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 0.6"])
+        .nicely(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 0.6"])
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("a"), 5);
     let bg = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "2",
             "--class",
@@ -293,7 +293,7 @@ fn interactive_goes_ahead_of_earlier_background_waiters() {
         .unwrap();
     sleep(Duration::from_millis(150));
     let ia = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "2",
             "--class",
@@ -322,13 +322,13 @@ fn interactive_starts_at_once_on_credit_within_the_reserve() {
         &["--pool", "2", "--mem-budget", "4000", "--reserve", "1"],
     );
     let a = e
-        .lease(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 2"])
+        .nicely(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 2"])
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("a"), 5);
     let t = Instant::now();
     let ia = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "1..2",
             "--class",
@@ -353,11 +353,11 @@ fn interactive_starts_at_once_on_credit_within_the_reserve() {
 fn without_a_server_it_runs_ungoverned_at_its_maximum() {
     let dir = PathBuf::from("/tmp").join(format!("lw-none-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(LEASE)
+    let out = Command::new(NICELY)
         .args(["--cpus", "2..6", "--", "sh", "-c", "echo {cpus}"])
-        .env("LEASE_SOCK", dir.join("missing"))
-        .env("LEASE_CGROUP", "0")
-        .env_remove("LEASE_PARENT")
+        .env("NICELY_SOCK", dir.join("missing"))
+        .env("NICELY_CGROUP", "0")
+        .env_remove("NICELY_PARENT")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -372,7 +372,7 @@ fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
     let e = Env::new("oom", &["--pool", "2", "--mem-budget", "1000"]);
     // Granted 100 MB (cap 150 MB, no swap); allocates 400 MB.
     let out = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "1",
             "--mem",
@@ -382,7 +382,7 @@ fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
             "-c",
             "b = bytearray(400 << 20); b[::4096] = b'x' * len(b[::4096])",
         ])
-        .env("LEASE_CGROUP", "1")
+        .env("NICELY_CGROUP", "1")
         // A caller that hid the session bus (to keep Chromium in its cgroup) must still get a scope.
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
         .output()
@@ -390,7 +390,7 @@ fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
     assert!(
-        err.contains("lease: killed, exceeded memory grant 100 MB"),
+        err.contains("nicely: killed, exceeded memory grant 100 MB"),
         "{err}"
     );
 }
@@ -402,14 +402,14 @@ fn hog(mb: u32, secs: f32) -> String {
     )
 }
 
-/// Runs `lease --cpus 1 --mem-per-worker DECLARED --key KEY -- sh -c 'echo {mem} >> m-KEY; <hog MB>'`
+/// Runs `nicely --cpus 1 --mem-per-worker DECLARED --key KEY -- sh -c 'echo {mem} >> m-KEY; <hog MB>'`
 /// RUNS times; returns each run's grant and whether it succeeded.
 fn history_runs(e: &Env, key: &str, declared: &str, mb: u32, runs: usize) -> Vec<(u64, bool)> {
     let script = format!("echo {{mem}} >> m-{key}; python3 -c \"{}\"", hog(mb, 0.8));
     let mut ok = vec![];
     for _ in 0..runs {
         let c = e
-            .lease(&[
+            .nicely(&[
                 "--cpus",
                 "1",
                 "--mem-per-worker",
@@ -460,11 +460,11 @@ fn memory_history_replaces_the_declaration_within_a_few_runs() {
 
 #[test]
 fn the_watchdog_kills_a_task_over_its_memory_cap_and_says_so() {
-    // No cgroup (macOS, or LEASE_CGROUP=0): the wrapper polls the task's tree.
+    // No cgroup (macOS, or NICELY_CGROUP=0): the wrapper polls the task's tree.
     let e = Env::new("wd", &["--pool", "2", "--mem-budget", "4000"]);
     let t = Instant::now();
     let out = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "1",
             "--mem",
@@ -482,7 +482,7 @@ fn the_watchdog_kills_a_task_over_its_memory_cap_and_says_so() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{err}");
     assert!(
-        err.contains("lease: killed, exceeded memory grant 100 MB"),
+        err.contains("nicely: killed, exceeded memory grant 100 MB"),
         "{err}"
     );
     assert!(
@@ -501,12 +501,12 @@ fn the_watchdog_also_catches_a_reparented_descendant() {
         hog(600, 10.0)
     );
     let out = e
-        .lease(&["--cpus", "1", "--mem", "100M", "--", "sh", "-c", &script])
+        .nicely(&["--cpus", "1", "--mem", "100M", "--", "sh", "-c", &script])
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("lease: killed, exceeded memory grant"),
+        err.contains("nicely: killed, exceeded memory grant"),
         "{err}"
     );
     let pid: i32 = e.read("pid").parse().unwrap();
@@ -523,7 +523,7 @@ fn classes_map_to_qos_clamps_on_macos() {
     let e = Env::new("qos", &["--pool", "2", "--mem-budget", "4000"]);
     for (cls, f) in [("background", "bg"), ("gate", "gt"), ("interactive", "ia")] {
         let c = e
-            .lease(&[
+            .nicely(&[
                 "--cpus",
                 "1",
                 "--class",
@@ -548,7 +548,7 @@ fn requests_carry_the_expected_duration_from_history() {
     let e = Env::new("dur", &["--pool", "2", "--mem-budget", "4000"]);
     for _ in 0..2 {
         let c = e
-            .lease(&["--cpus", "1", "--key", "d", "--", "sleep", "0.5"])
+            .nicely(&["--cpus", "1", "--key", "d", "--", "sleep", "0.5"])
             .spawn()
             .unwrap();
         assert!(finish(c, 10).success());
@@ -589,7 +589,7 @@ fn easy_mode_waits_for_the_whole_request_and_still_reclaims_after_a_crash() {
         ],
     );
     let mut a = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "3",
             "--",
@@ -602,7 +602,7 @@ fn easy_mode_waits_for_the_whole_request_and_still_reclaims_after_a_crash() {
     wait_for(&e.dir.join("pid"), 5);
     // A range is taken whole in EASY mode: 2..4 waits for 4, not starting with the 1 free.
     let b = e
-        .lease(&["--cpus", "2..4", "--", "sh", "-c", "echo {cpus} > b"])
+        .nicely(&["--cpus", "2..4", "--", "sh", "-c", "echo {cpus} > b"])
         .spawn()
         .unwrap();
     sleep(Duration::from_millis(400));
@@ -624,13 +624,13 @@ fn a_nested_task_stays_in_its_parents_cgroup() {
     let e = Env::new("cg", &["--pool", "4", "--mem-budget", "4000"]);
     let path = format!(
         "{}:{}",
-        Path::new(LEASE).parent().unwrap().display(),
+        Path::new(NICELY).parent().unwrap().display(),
         std::env::var("PATH").unwrap()
     );
     let out = e
-        .lease(&["--cpus", "2", "--mem", "200M", "--", "sh", "-c",
-            "cat /proc/self/cgroup > outer; lease --cpus 1 --mem 50M -- sh -c 'cat /proc/self/cgroup > inner'"])
-        .env("LEASE_CGROUP", "1")
+        .nicely(&["--cpus", "2", "--mem", "200M", "--", "sh", "-c",
+            "cat /proc/self/cgroup > outer; nicely --cpus 1 --mem 50M -- sh -c 'cat /proc/self/cgroup > inner'"])
+        .env("NICELY_CGROUP", "1")
         .env("PATH", path)
         .output()
         .unwrap();
@@ -640,7 +640,7 @@ fn a_nested_task_stays_in_its_parents_cgroup() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        e.read("outer").contains("/lease-"),
+        e.read("outer").contains("/nicely-"),
         "outer not in a lease scope: {}",
         e.read("outer")
     );
@@ -663,19 +663,19 @@ fn groups(e: &Env) -> Vec<String> {
 }
 
 #[test]
-fn lease_group_is_inherited_through_nested_wrappers() {
+fn nicely_group_is_inherited_through_nested_wrappers() {
     let e = Env::new("grp", &["--pool", "4", "--mem-budget", "4000"]);
-    let inner = format!("{LEASE} --cpus 1 -- sh -c 'echo $LEASE_GROUP > inner'");
+    let inner = format!("{NICELY} --cpus 1 -- sh -c 'echo $NICELY_GROUP > inner'");
     let c = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "2",
             "--",
             "sh",
             "-c",
-            &format!("echo $LEASE_GROUP > outer; {inner}"),
+            &format!("echo $NICELY_GROUP > outer; {inner}"),
         ])
-        .env("LEASE_GROUP", "run-7")
+        .env("NICELY_GROUP", "run-7")
         .spawn()
         .unwrap();
     assert!(finish(c, 10).success());
@@ -687,13 +687,13 @@ fn lease_group_is_inherited_through_nested_wrappers() {
 }
 
 #[test]
-fn without_lease_group_the_group_is_the_nearest_moon_ancestor() {
+fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
     let e = Env::new("moon", &["--pool", "4", "--mem-budget", "4000"]);
     // A process named `moon`: our own binary under that name (macOS reports a symlink by its
-    // target's name and kills a copied system binary), running the task through `lease run`.
+    // target's name and kills a copied system binary), running the task through `nicely run`.
     let moon = e.dir.join("moon");
-    fs::copy(LEASE, &moon).unwrap();
-    let inner = format!("{LEASE} --cpus 1 -- sh -c 'echo $LEASE_GROUP > got'");
+    fs::copy(NICELY, &moon).unwrap();
+    let inner = format!("{NICELY} --cpus 1 -- sh -c 'echo $NICELY_GROUP > got'");
     let c = Command::new(&moon)
         .args([
             "run",
@@ -704,26 +704,26 @@ fn without_lease_group_the_group_is_the_nearest_moon_ancestor() {
             "-c",
             &format!("{inner}; true"),
         ])
-        .env("LEASE_SOCK", e.dir.join("s"))
+        .env("NICELY_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
-        .env("LEASE_CGROUP", "0")
+        .env("NICELY_CGROUP", "0")
         .env("XDG_STATE_HOME", &e.dir)
-        .env_remove("LEASE_PARENT")
-        .env_remove("LEASE_GROUP")
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_GROUP")
         .current_dir(&e.dir)
         .spawn()
         .unwrap();
     let pid = c.id().to_string();
     assert!(finish(c, 10).success());
-    assert_eq!(e.read("got"), pid, "the task's LEASE_GROUP");
+    assert_eq!(e.read("got"), pid, "the task's NICELY_GROUP");
     assert_eq!(groups(&e), vec![pid]);
 }
 
-/// `lease status --json`, parsed.
+/// `nicely status --json`, parsed.
 fn status_json(e: &Env) -> serde_json::Value {
-    let out = Command::new(LEASE)
+    let out = Command::new(NICELY)
         .args(["status", "--json"])
-        .env("LEASE_SOCK", e.dir.join("s"))
+        .env("NICELY_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
         .output()
         .unwrap();
@@ -747,14 +747,14 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
     fs::create_dir_all(repo.join(".git")).unwrap();
     fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/top-demo\n").unwrap();
     let a = e
-        .lease(&["--cpus", "2", "--mem", "100M", "--", "sleep", "5"])
+        .nicely(&["--cpus", "2", "--mem", "100M", "--", "sleep", "5"])
         .env("MOON_TARGET", "app:e2e")
         .current_dir(&repo)
         .spawn()
         .unwrap();
     let b = e
-        .lease(&["--cpus", "1", "--", "sleep", "5"])
-        .env("LEASE_LABEL", "adhoc perf check")
+        .nicely(&["--cpus", "1", "--", "sleep", "5"])
+        .env("NICELY_LABEL", "adhoc perf check")
         .spawn()
         .unwrap();
     let t = Instant::now();
@@ -848,7 +848,7 @@ fn the_watch_stream_reports_an_oom_kill_with_its_grant_and_peak() {
     w.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut r = BufReader::new(w);
     let out = e
-        .lease(&[
+        .nicely(&[
             "--cpus",
             "1",
             "--mem",
@@ -895,19 +895,19 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
     );
     // A 2 s history for the holder, so the head gets a reservation time.
     let c = e
-        .lease(&["--cpus", "2", "--key", "h", "--", "sleep", "2"])
+        .nicely(&["--cpus", "2", "--key", "h", "--", "sleep", "2"])
         .spawn()
         .unwrap();
     assert!(finish(c, 10).success());
     let holder = e
-        .lease(&["--cpus", "2", "--key", "h", "--", "sleep", "3"])
+        .nicely(&["--cpus", "2", "--key", "h", "--", "sleep", "3"])
         .spawn()
         .unwrap();
     sleep(Duration::from_millis(300));
     let waiter = |target: &str| {
-        e.lease(&["--cpus", "2", "--", "sleep", "0.2"])
+        e.nicely(&["--cpus", "2", "--", "sleep", "0.2"])
             .env("MOON_TARGET", target)
-            .env("LEASE_WAIT_EVERY", "1") // seconds between lines; 15 by default
+            .env("NICELY_WAIT_EVERY", "1") // seconds between lines; 15 by default
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
@@ -919,11 +919,11 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
     assert!(finish(holder, 10).success());
     assert!(a.status.success() && b.status.success());
 
-    let wa = lines_with(&a, "lease: waiting");
+    let wa = lines_with(&a, "nicely: waiting");
     let first = wa
         .first()
         .unwrap_or_else(|| panic!("no wait line: {}", String::from_utf8_lossy(&a.stderr)));
-    assert!(first.starts_with("lease: waiting for 2 cpu"), "{first}");
+    assert!(first.starts_with("nicely: waiting for 2 cpu"), "{first}");
     assert!(first.contains("position 1, blocked by cpu"), "{first}");
     // ~Ns until the holder's expected end, or "now" once it has overrun (likely under load).
     assert!(
@@ -933,13 +933,13 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
     );
     // About one a second over ~2.5 s of waiting, not one per server tick or more.
     assert!((1..=3).contains(&wa.len()), "{wa:?}");
-    let ga = lines_with(&a, "lease: granted");
+    let ga = lines_with(&a, "nicely: granted");
     assert!(
-        ga.len() == 1 && ga[0].starts_with("lease: granted 2 cpu") && ga[0].contains(" after "),
+        ga.len() == 1 && ga[0].starts_with("nicely: granted 2 cpu") && ga[0].contains(" after "),
         "{ga:?}"
     );
 
-    let wb = lines_with(&b, "lease: waiting");
+    let wb = lines_with(&b, "nicely: waiting");
     assert!(
         wb.iter()
             .any(|l| l.contains("position 2, blocked by reservation for ")
@@ -953,8 +953,8 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
 fn a_task_granted_at_once_prints_nothing() {
     let e = Env::new("quiet", &["--pool", "2", "--mem-budget", "4000"]);
     let out = e
-        .lease(&["--cpus", "1", "--", "true"])
-        .env("LEASE_WAIT_EVERY", "1")
+        .nicely(&["--cpus", "1", "--", "true"])
+        .env("NICELY_WAIT_EVERY", "1")
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -968,16 +968,16 @@ fn status_brief_is_one_line_per_run_and_task() {
         &["--pool", "2", "--mem-budget", "4000", "--sched", "easy"],
     );
     let x = e
-        .lease(&["--cpus", "2", "--", "sleep", "3"])
+        .nicely(&["--cpus", "2", "--", "sleep", "3"])
         .env("MOON_TARGET", "app:x")
-        .env("LEASE_LABEL", "r1")
+        .env("NICELY_LABEL", "r1")
         .spawn()
         .unwrap();
     sleep(Duration::from_millis(300));
     let y = e
-        .lease(&["--cpus", "2", "--mem", "300M", "--", "true"])
+        .nicely(&["--cpus", "2", "--mem", "300M", "--", "true"])
         .env("MOON_TARGET", "app:y")
-        .env("LEASE_LABEL", "r2")
+        .env("NICELY_LABEL", "r2")
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
@@ -999,16 +999,16 @@ fn status_brief_is_one_line_per_run_and_task() {
         "{q}"
     );
 
-    let out = Command::new(LEASE)
+    let out = Command::new(NICELY)
         .args(["status", "--brief"])
-        .env("LEASE_SOCK", e.dir.join("s"))
+        .env("NICELY_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 5, "{text}");
-    assert!(lines[0].starts_with("lease: easy · CPU 2/2"), "{text}");
+    assert!(lines[0].starts_with("nicely: easy · CPU 2/2"), "{text}");
     assert!(
         lines[1].starts_with("run r1 (") && lines[1].contains("1 running"),
         "{text}"
