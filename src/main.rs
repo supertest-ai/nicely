@@ -484,7 +484,7 @@ fn runtime_dir() -> PathBuf {
     PathBuf::from(base).join(format!("lease-{}", uid()))
 }
 
-fn sock_path() -> PathBuf {
+pub(crate) fn sock_path() -> PathBuf {
     std::env::var_os("LEASE_SOCK").map_or_else(|| runtime_dir().join("lease.sock"), PathBuf::from)
 }
 

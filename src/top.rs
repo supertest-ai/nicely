@@ -1,7 +1,19 @@
-//! `lease top`: a live view of leased (ratatui), fed by its WATCH stream.
-use crate::snapshot::Snapshot;
+//! `lease top`: a live view of leased (ratatui), fed by its WATCH stream. It shows what the server
+//! sends and computes nothing the server already knows.
+use crate::snapshot::{Line as Msg, Snapshot, TaskView};
 use ratatui::Frame;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Paragraph, Row, Table, TableState};
 use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const EVENTS: usize = 20;
 
 #[derive(Default)]
 pub struct App {
@@ -17,13 +29,415 @@ pub struct App {
 }
 
 impl App {
-    pub fn push_event(&mut self, _e: &serde_json::Value) {}
+    pub fn push_event(&mut self, e: &serde_json::Value) {
+        if let Some(text) = event_text(e) {
+            self.events.push_back((e["t"].as_u64().unwrap_or(0), text));
+            while self.events.len() > EVENTS {
+                self.events.pop_front();
+            }
+        }
+    }
+
+    /// Running tasks, then queued ones: what ↑/↓ moves over.
+    fn ids(&self) -> Vec<u64> {
+        self.snap.as_ref().map_or_else(Vec::new, |s| {
+            s.running.iter().chain(&s.queue).map(|t| t.id).collect()
+        })
+    }
+
+    fn step(&mut self, by: isize) {
+        let ids = self.ids();
+        if ids.is_empty() {
+            return;
+        }
+        let at = self.selected.and_then(|s| ids.iter().position(|i| *i == s));
+        let next = at.map_or(0, |i| {
+            (i as isize + by).clamp(0, ids.len() as isize - 1) as usize
+        });
+        self.selected = Some(ids[next]);
+    }
+
+    fn task(&self, id: u64) -> Option<&TaskView> {
+        let s = self.snap.as_ref()?;
+        s.running.iter().chain(&s.queue).find(|t| t.id == id)
+    }
 }
 
-pub fn render(_f: &mut Frame, _app: &App) {}
+fn event_text(e: &serde_json::Value) -> Option<String> {
+    let s = |k: &str| e[k].as_str().unwrap_or("?").to_string();
+    let n = |k: &str| e[k].as_u64().unwrap_or(0);
+    let who = format!("{} › {}", s("run"), s("task"));
+    Some(match e["ev"].as_str()? {
+        "want" => format!("queued {who} ({} CPUs)", s("cpus")),
+        "grant" if e["backfill"] == true => format!(
+            "backfill {who} ({} CPU, {} MB) ahead of {}",
+            n("cpus"),
+            n("mem"),
+            s("ahead_of_task")
+        ),
+        "grant" => format!(
+            "grant {who} ({} CPU, {} MB) after {}",
+            n("cpus"),
+            n("mem"),
+            dur(n("waited_ms") as f64 / 1000.0)
+        ),
+        "grant_end" if e["reclaimed"] == true => {
+            format!("reclaim {who}: wrapper gone, grant taken back")
+        }
+        "grant_end" => format!("release {who} (peak {} MB)", n("peak_mb")),
+        "oom" => format!(
+            "OOM kill {who}: grant {} MB, peak {} MB",
+            n("grant_mb"),
+            n("peak_mb")
+        ),
+        "resize" => format!("backstop: CPU feedback, pool {} → {}", n("from"), n("to")),
+        "mem_pressure" if e["on"] == true => {
+            "backstop: memory pressure, no new memory grants".into()
+        }
+        "mem_pressure" => "backstop off: memory pressure over".into(),
+        _ => return None,
+    })
+}
 
+/// 42s, 3m05s, 1h02m.
+fn dur(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s / 60 % 60),
+    }
+}
+
+/// Two sizes in MB as "610/800M" or "2.1/3.0G".
+fn sizes(a: u64, b: u64) -> String {
+    if a.max(b) < 1000 {
+        format!("{a}/{b}M")
+    } else {
+        format!("{:.1}/{:.1}G", a as f64 / 1000.0, b as f64 / 1000.0)
+    }
+}
+
+fn clock(ms: u64) -> String {
+    let t = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+pub fn render(f: &mut Frame, app: &App) {
+    let Some(snap) = app.snap.as_ref().filter(|_| app.down.is_none()) else {
+        let why = app.down.as_deref().unwrap_or("connecting");
+        let msg = vec![
+            Line::from(format!("no lease server at {}", app.sock)).bold(),
+            Line::from(format!("{why}; retrying every 1 s · q quits")),
+        ];
+        let [_, mid, _] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(2),
+            Constraint::Fill(1),
+        ])
+        .areas(f.area());
+        f.render_widget(Paragraph::new(msg).centered(), mid);
+        return;
+    };
+    let runs_h = snap.runs.len().clamp(1, 4) as u16 + 3; // borders and the column header
+    let [hdr, runs, running, queue, events] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(runs_h),
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+        Constraint::Length(5),
+    ])
+    .areas(f.area());
+
+    // Header: CPUs, memory, load and pressure.
+    let pool = if snap.pool < snap.nominal {
+        format!(
+            " (pool {}: −{} feedback)",
+            snap.pool,
+            snap.nominal - snap.pool
+        )
+    } else {
+        String::new()
+    };
+    let psi = snap
+        .psi_cpu
+        .map_or_else(String::new, |p| format!(" · psi cpu {p:.0}%"));
+    let backstop = if snap.mem_backstop {
+        " · MEMORY BACKSTOP"
+    } else {
+        ""
+    };
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!(
+                "{} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB · {:.1} GB free",
+                snap.sched,
+                snap.used,
+                snap.nominal,
+                snap.mem_reserved as f64 / 1000.0,
+                snap.mem_budget as f64 / 1000.0,
+                snap.mem_avail as f64 / 1000.0
+            ))
+            .bold(),
+            Line::from(format!(
+                "lease top · load {:.1}{psi} · pressure {}{backstop} · ↑↓ enter q",
+                snap.load1, snap.pressure
+            )),
+        ]),
+        hdr,
+    );
+
+    let selected = |id: u64| app.selected == Some(id);
+    let hl = Style::new().add_modifier(Modifier::REVERSED);
+    let state = |rows: &[TaskView]| {
+        TableState::default().with_selected(rows.iter().position(|t| selected(t.id)))
+    };
+
+    let rows = snap.runs.iter().map(|r| {
+        Row::new([
+            r.label.clone(),
+            r.class.clone(),
+            format!("{}/{}/{}", r.done, r.running, r.queued),
+            r.eta_s.map_or("?".into(), dur),
+        ])
+    });
+    f.render_widget(
+        Table::new(
+            rows,
+            [
+                Constraint::Fill(1),
+                Constraint::Length(11),
+                Constraint::Length(9),
+                Constraint::Length(8),
+            ],
+        )
+        .header(Row::new(["run", "class", "done/r/q", "ends ≥"]).dim())
+        .block(Block::bordered().title(" Runs, oldest first ")),
+        runs,
+    );
+
+    let rows = snap.running.iter().map(|t| {
+        Row::new([
+            format!("{} › {}", t.run, t.task),
+            t.cpus.to_string(),
+            sizes(t.peak_mb, t.mem as u64),
+            format!("{}/{}", dur(t.elapsed_s), t.est_s.map_or("?".into(), dur)),
+        ])
+    });
+    f.render_stateful_widget(
+        Table::new(
+            rows,
+            [
+                Constraint::Fill(1),
+                Constraint::Length(4),
+                Constraint::Length(10),
+                Constraint::Length(13),
+            ],
+        )
+        .header(Row::new(["run › task", "cpus", "peak/mem", "ran/expected"]).dim())
+        .row_highlight_style(hl)
+        .block(Block::bordered().title(format!(" Running ({}) ", snap.running.len()))),
+        running,
+        &mut state(&snap.running),
+    );
+
+    let head = snap.head.as_ref();
+    let rows = snap.queue.iter().enumerate().map(|(i, t)| {
+        let mark = if head.is_some_and(|h| h.id == t.id) {
+            "▶".to_string()
+        } else {
+            (i + 1).to_string()
+        };
+        let mem = if t.want_mem >= 1000 {
+            format!("{:.1}G", t.want_mem as f64 / 1000.0)
+        } else {
+            format!("{}M", t.want_mem)
+        };
+        Row::new([
+            mark,
+            format!("{} › {}", t.run, t.task),
+            format!("{}c {mem}", t.want_cpus.split("..").last().unwrap_or("?")),
+            t.blocked.clone().unwrap_or_default(),
+            dur(t.elapsed_s),
+        ])
+    });
+    let title = match head {
+        Some(h) => match h.reservation_in_s {
+            Some(r) => format!(
+                " Queue ({}): head reserved in {} ",
+                snap.queue.len(),
+                dur(r)
+            ),
+            None => format!(
+                " Queue ({}): head has no reservation time yet ",
+                snap.queue.len()
+            ),
+        },
+        None => format!(" Queue ({}) ", snap.queue.len()),
+    };
+    f.render_stateful_widget(
+        Table::new(
+            rows,
+            [
+                Constraint::Length(3),
+                Constraint::Fill(1),
+                Constraint::Length(10),
+                Constraint::Length(11),
+                Constraint::Length(6),
+            ],
+        )
+        .header(Row::new(["#", "run › task", "request", "blocked by", "waited"]).dim())
+        .row_highlight_style(hl)
+        .block(Block::bordered().title(title)),
+        queue,
+        &mut state(&snap.queue),
+    );
+
+    let shown = events.height.saturating_sub(2) as usize;
+    let lines: Vec<Line> = app
+        .events
+        .iter()
+        .skip(app.events.len().saturating_sub(shown))
+        .map(|(t, text)| Line::from(format!("{} {text}", clock(*t))))
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(" Events ")),
+        events,
+    );
+
+    if app.detail
+        && let Some(t) = app.selected.and_then(|id| app.task(id))
+    {
+        detail(f, t);
+    }
+}
+
+fn detail(f: &mut Frame, t: &TaskView) {
+    let area = f.area();
+    let w = area.width.min(76);
+    let r = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + 4,
+        w,
+        10.min(area.height),
+    );
+    let per = if t.mem_per_worker > 0 { "/worker" } else { "" };
+    let mut lines = vec![
+        Line::from(format!("{} › {} ({})", t.run, t.task, t.class)).bold(),
+        Line::from(format!(
+            "pid {} · pgid {} · memory by {} · history {}",
+            t.pid.map_or("?".into(), |p| p.to_string()),
+            t.pgid.map_or("?".into(), |p| p.to_string()),
+            t.enforce.as_deref().unwrap_or("?"),
+            t.hist_mb
+                .map_or("none yet".into(), |m| format!("{m} MB{per}")),
+        )),
+        Line::from(format!(
+            "asked {} CPUs, {} MB · granted {} CPUs, {} MB · peak {} MB",
+            t.want_cpus, t.want_mem, t.cpus, t.mem, t.peak_mb
+        )),
+    ];
+    if t.cpus > 0 {
+        lines.push(Line::from(format!(
+            "running {} of {} expected",
+            dur(t.elapsed_s),
+            t.est_s.map_or("unknown".into(), dur)
+        )));
+    } else {
+        lines.push(Line::from(format!(
+            "waiting {} · blocked by {}",
+            dur(t.elapsed_s),
+            t.blocked.as_deref().unwrap_or("?")
+        )));
+        if let Some(why) = &t.why {
+            lines.push(Line::from(why.clone()));
+        }
+    }
+    if let Some(th) = &t.thread {
+        lines.push(Line::from(format!("T3 thread {th}")));
+    }
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .block(Block::bordered().title(format!(" task {} · enter/esc closes ", t.id))),
+        r,
+    );
+}
+
+/// Reads the WATCH stream on a thread, reconnecting every second; draws every 250 ms or on a key.
 pub fn main() -> i32 {
-    0
+    let sock = crate::sock_path();
+    let (tx, rx) = mpsc::channel::<Result<Msg, String>>();
+    {
+        let sock = sock.clone();
+        std::thread::spawn(move || {
+            loop {
+                let why = match UnixStream::connect(&sock) {
+                    Ok(mut s) => {
+                        let _ = writeln!(s, "WATCH");
+                        for line in BufReader::new(s).lines() {
+                            let Ok(line) = line else { break };
+                            if let Ok(m) = serde_json::from_str(&line)
+                                && tx.send(Ok(m)).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        "the server closed the connection".to_string()
+                    }
+                    Err(e) => e.to_string(),
+                };
+                if tx.send(Err(why)).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+    let mut app = App {
+        sock: sock.display().to_string(),
+        down: Some("connecting".into()),
+        ..Default::default()
+    };
+    let mut term = ratatui::init();
+    let rc = loop {
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                Ok(Msg::Snapshot(s)) => {
+                    app.snap = Some(*s);
+                    app.down = None;
+                }
+                Ok(Msg::Event(e)) => app.push_event(&e),
+                Err(why) => app.down = Some(why),
+            }
+        }
+        if term.draw(|f| render(f, &app)).is_err() {
+            break 1;
+        }
+        let Ok(true) = event::poll(Duration::from_millis(250)) else {
+            continue;
+        };
+        let Ok(Event::Key(k)) = event::read() else {
+            continue;
+        };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        match k.code {
+            KeyCode::Char('q') => break 0,
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break 0,
+            KeyCode::Esc => app.detail = false,
+            KeyCode::Up | KeyCode::Char('k') => app.step(-1),
+            KeyCode::Down | KeyCode::Char('j') => app.step(1),
+            KeyCode::Enter => app.detail = !app.detail && app.selected.is_some(),
+            _ => {}
+        }
+    };
+    ratatui::restore();
+    rc
 }
 
 #[cfg(test)]
@@ -146,6 +560,7 @@ mod tests {
             "load 12.3",        //
             "fix-login", // a run
             "4/1/1",            // done / running / queued
+            "2/1/1",            // the second run, also visible
             "3m05s",            // its expected finish
             "web:e2e",
             "2.1/3.0G", // peak vs grant
@@ -163,6 +578,10 @@ mod tests {
             assert!(s.contains(want), "{want:?} missing from\n{s}");
         }
         assert!(s.lines().count() <= 24);
+        assert!(
+            !s.lines().next().unwrap().ends_with('f'),
+            "header cut off:\n{s}"
+        );
     }
 
     #[test]
