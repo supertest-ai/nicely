@@ -63,6 +63,10 @@ const EMA_ALPHA: f64 = 0.095;
 /// (physical, available now) memory in MB.
 #[allow(deprecated)]
 fn mem_mb() -> (usize, usize) {
+    // A test's fixed machine: its RAM is what's available.
+    if let Some(m) = machine::fixed() {
+        return (m.mem_avail, m.mem_avail);
+    }
     #[cfg(target_os = "macos")]
     {
         let mut phys: u64 = 0;
@@ -419,6 +423,10 @@ pub(crate) fn task_mem_kb(root: i32) -> (u64, Vec<i32>) {
 /// at 20% or more (time actually stalled on memory).
 #[allow(deprecated)]
 fn mem_pressure() -> bool {
+    // A test's fixed machine is never short of memory: the host's pressure isn't the machine's.
+    if machine::fixed().is_some() {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     {
         let mut level: libc::c_int = 0;
@@ -2438,6 +2446,13 @@ fn main() {
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
     match args.first().map(String::as_str) {
         Some("serve") => {
+            let nproc = match machine::from_env() {
+                Ok(m) => m.map_or(nproc, |m| m.cpus),
+                Err(e) => {
+                    eprintln!("nicely serve: {e}");
+                    exit(64)
+                }
+            };
             let num = |i: usize| -> f64 {
                 args.get(i)
                     .and_then(|v| v.parse().ok())

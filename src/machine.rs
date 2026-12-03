@@ -2,6 +2,8 @@
 //! a test's verdict depends on the code, never on the host it runs on. Not a user setting, and not
 //! in the README: it makes the server ignore the real machine's cores, memory and memory pressure.
 
+use std::sync::OnceLock;
+
 /// The machine a test fixes: its cores and the memory the OS reports available, MB.
 #[derive(Debug, PartialEq)]
 pub struct Fixed {
@@ -9,9 +11,54 @@ pub struct Fixed {
     pub mem_avail: usize,
 }
 
+const VAR: &str = "NICELY_TEST_MACHINE";
+static FIXED: OnceLock<Fixed> = OnceLock::new();
+
+/// The fixed machine, if `nicely serve` was given one.
+pub fn fixed() -> Option<&'static Fixed> {
+    FIXED.get()
+}
+
+/// Reads the variable and fixes the machine; None when unset. A malformed value is an error naming
+/// it, never ignored: a test that set it would otherwise run on the host after all.
+pub fn from_env() -> Result<Option<&'static Fixed>, String> {
+    let Some(v) = std::env::var_os(VAR) else {
+        return Ok(None);
+    };
+    let v = v.to_string_lossy();
+    let m = parse(&v).map_err(|e| format!("{VAR}={v:?}: {e}"))?;
+    Ok(Some(FIXED.get_or_init(|| m)))
+}
+
 /// Parses `cpus=N,mem_avail=MB`: both keys, once each, positive integers, nothing else.
-pub fn parse(_v: &str) -> Result<Fixed, String> {
-    Err("not implemented".into())
+pub fn parse(v: &str) -> Result<Fixed, String> {
+    let (mut cpus, mut mem_avail) = (None, None);
+    for kv in v.split(',') {
+        let (k, n) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("{kv:?} is not key=value"))?;
+        let slot = match k {
+            "cpus" => &mut cpus,
+            "mem_avail" => &mut mem_avail,
+            _ => {
+                return Err(format!(
+                    "unknown key {k:?}; the keys are cpus and mem_avail"
+                ));
+            }
+        };
+        let n = n
+            .parse()
+            .ok()
+            .filter(|&n: &usize| n > 0)
+            .ok_or_else(|| format!("{k} must be a positive integer (mem_avail in MB)"))?;
+        if slot.replace(n).is_some() {
+            return Err(format!("{k} is given twice"));
+        }
+    }
+    match (cpus, mem_avail) {
+        (Some(cpus), Some(mem_avail)) => Ok(Fixed { cpus, mem_avail }),
+        _ => Err("both cpus=N and mem_avail=MB are needed".into()),
+    }
 }
 
 #[cfg(test)]
