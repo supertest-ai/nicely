@@ -19,18 +19,14 @@
 //! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
 //! tokens; tokens over the new size are debt until released.
 //!
-//! Memory (`lease workers --mb M --max N -- tool ... {n}`): memory is held by resident workers, not by
-//! running tests, so it is granted per tool at start, as a worker count. The server grants
-//! n = min(N, budget left / M, OS-available / M) and holds n*M MB until the connection closes; it
-//! waits until at least one worker fits, and always grants one when nothing else holds memory. M is
-//! declared, or learned: each run's peak tree memory per worker is recorded per command and used,
-//! with 25% headroom, next time. The grant is the plan; `--enforce` is the guarantee: a tool whose
-//! tree outgrows 1.5x its grant is stopped (Linux: a systemd user scope with MemoryMax = 1.5x grant
-//! and MemorySwapMax = 0, so the kernel OOM-kills inside the tool alone; macOS: the server SIGTERMs
-//! the tool's process group), instead of the machine swapping for everyone. (MemoryHigh is not used:
-//! past it the kernel throttles and swaps the tool for as long as it keeps allocating, which is the
-//! slow death the cap is there to prevent, just contained.)
+//! Task grants (`lease --cpus A..B [--mem-per-worker M] [--mem F] -- cmd {cpus}`, see wrapper.rs): a
+//! leaf task asks for CPUs and memory and blocks until at least its minimum fits; the grant comes out
+//! of the same pool as the jobserver leases (`free`), memory out of `--mem-budget`. Waiting tasks are
+//! admitted in priority order (interactive > gate > background), then arrival; an interactive task
+//! may start on credit within the reserve. Closing the socket returns the grant (and, unless the
+//! client said DONE, SIGTERMs the task's process group).
 mod pool;
+mod wrapper;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -51,30 +47,6 @@ const GROW_DWELL: u32 = 15;
 const BAND: usize = 2;
 /// 1 - exp(-1/10): a 10 s time constant at one sample a second, like PSI's avg10.
 const EMA_ALPHA: f64 = 0.095;
-
-const DEFAULT_WORKER_MB: usize = 1024;
-
-/// Workers of `mb` each that fit now (0: wait). One always fits when nothing else holds memory.
-fn mem_grant(
-    budget: usize,
-    reserved: usize,
-    os_avail: usize,
-    mb: usize,
-    max: usize,
-    others: bool,
-) -> usize {
-    let n = (budget.saturating_sub(reserved).min(os_avail) / mb.max(1)).min(max);
-    if n == 0 && !others { 1 } else { n }
-}
-
-/// MB per worker: the last observed peak with 25% headroom, or the declared size if larger.
-fn mem_estimate(history: &HashMap<String, usize>, key: &str, declared: usize) -> usize {
-    match history.get(key) {
-        Some(&peak) => (peak * 5 / 4).max(declared),
-        None if declared > 0 => declared,
-        None => DEFAULT_WORKER_MB,
-    }
-}
 
 /// (physical, available now) memory in MB.
 #[allow(deprecated)]
@@ -125,15 +97,6 @@ fn mem_mb() -> (usize, usize) {
         };
         (kb("MemTotal:") >> 10, kb("MemAvailable:") >> 10)
     }
-}
-
-fn history_path() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state")
-        });
-    base.join("lease/workers.tsv")
 }
 
 /// Pool-size controller fed one ambient-demand sample (busy cores not used by our leases) a second.
@@ -412,28 +375,24 @@ enum Ev {
     },
     /// Once a second: measure CPU and feed the pool-size controller.
     Tick,
-    Workers {
+    Want {
         id: u64,
-        mb: usize,
-        max: usize,
-        key: String,
-        enforce: bool,
+        want: pool::Want,
+        class: String,
         stream: UnixStream,
     },
 }
 
-/// A tool's memory: `n` workers of `mb` MB, held until its connection closes.
-struct Mem {
-    declared: usize,
-    max: usize,
-    key: String,
-    enforce: bool,
-    mb: usize,
-    n: usize,
+/// A leaf task's CPU + memory grant, held until its connection closes.
+struct Task {
+    want: pool::Want,
+    rank: u8,
+    class: String,
+    grant: Option<pool::Grant>,
     stream: UnixStream,
     pgid: Option<i32>,
+    done: bool,
     peak_kb: u64,
-    stopped: bool,
     seq: u64,
     asked: Instant,
 }
@@ -481,10 +440,8 @@ struct Server {
     ctl: Ctl,
     feedback: bool,
     last_cpu: Option<(Instant, CpuSample)>,
-    mems: HashMap<u64, Mem>,
+    tasks: HashMap<u64, Task>,
     mem_budget: usize,
-    /// Command key -> last observed peak MB per worker.
-    history: HashMap<String, usize>,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
     leases: HashMap<u64, Lease>,
@@ -502,9 +459,8 @@ impl Server {
             ctl: Ctl::new(pool, (pool / 4).max(1), 0.0),
             feedback: false,
             last_cpu: None,
-            mems: HashMap::new(),
+            tasks: HashMap::new(),
             mem_budget: mem_mb().0 * 3 / 4,
-            history: HashMap::new(),
             sample: (0.0, 0.0, 0, None),
             leases: HashMap::new(),
             log: None,
@@ -545,80 +501,85 @@ impl Server {
         ));
     }
 
-    /// Ambient = busy cores machine-wide minus the cores our leases' process trees used, over the
-    /// last second. Under contention the kernel shares CPUs fairly, so this converges on what
-    /// ungoverned work wants; momentary queueing of other processes doesn't count.
     fn reserved_mb(&self) -> usize {
-        self.mems.values().map(|m| m.n * m.mb).sum()
+        self.tasks
+            .values()
+            .filter_map(|t| t.grant)
+            .map(|g| g.mem)
+            .sum()
     }
 
-    /// Grants waiting tools their workers, in arrival order.
-    fn schedule_mem(&mut self) {
+    /// Admits waiting tasks in (priority, arrival) order while each one's minimum fits; free CPUs
+    /// are shared with the tasks still waiting behind. Interactive tasks may use the reserve.
+    fn schedule_tasks(&mut self) {
         let mut ids: Vec<u64> = self
-            .mems
+            .tasks
             .iter()
-            .filter(|(_, m)| m.n == 0)
+            .filter(|(_, t)| t.grant.is_none())
             .map(|(id, _)| *id)
             .collect();
         if ids.is_empty() {
             return;
         }
-        ids.sort_by_key(|id| self.mems[id].seq);
+        ids.sort_by_key(|id| (self.tasks[id].rank, self.tasks[id].seq));
         let avail = mem_mb().1;
-        for id in ids {
-            let reserved = self.reserved_mb();
-            let m = &self.mems[&id];
-            let mb = mem_estimate(&self.history, &m.key, m.declared);
-            let n = mem_grant(self.mem_budget, reserved, avail, mb, m.max, reserved > 0);
-            if n == 0 {
+        for (n, id) in ids.iter().enumerate() {
+            let t = &self.tasks[id];
+            let credit = if t.rank == 0 {
+                self.reserve as isize
+            } else {
+                0
+            };
+            let free_cpu = (self.free + credit).max(0) as usize;
+            let free_mem = self
+                .mem_budget
+                .saturating_sub(self.reserved_mb())
+                .min(avail);
+            let Some(g) = pool::fit(&t.want, free_cpu, free_mem, ids.len() - n - 1) else {
                 break;
-            }
-            let m = self.mems.get_mut(&id).unwrap();
-            (m.n, m.mb) = (n, mb);
-            let _ = writeln!(m.stream, "WORKERS {n} {mb}");
-            let (key, waited) = (m.key.clone(), m.asked.elapsed().as_millis());
+            };
+            let t = self.tasks.get_mut(id).unwrap();
+            t.grant = Some(g);
+            let _ = writeln!(t.stream, "GRANT {} {}", g.cpus, g.mem);
+            self.free -= g.cpus as isize;
+            let (class, waited) = (t.class.clone(), t.asked.elapsed().as_millis());
             self.log(format!(
-                "\"ev\":\"workers\",\"id\":{id},\"key\":{key:?},\"n\":{n},\"mb\":{mb},\"reserved\":{},\"budget\":{},\"avail\":{avail},\"waited_ms\":{waited}",
-                reserved + n * mb,
-                self.mem_budget
+                "\"ev\":\"grant\",\"id\":{id},\"class\":\"{class}\",\"cpus\":{},\"mem\":{},\"waited_ms\":{waited},\"free\":{}",
+                g.cpus, g.mem, self.free
             ));
         }
     }
 
-    /// Frees a tool's memory and learns its peak per worker for next time.
-    fn end_mem(&mut self, id: u64) {
-        let Some(m) = self.mems.remove(&id) else {
+    /// Returns a task's grant; stops its process group if the client died without saying DONE.
+    fn end_task(&mut self, id: u64) {
+        let Some(t) = self.tasks.remove(&id) else {
             return;
         };
-        if m.n == 0 || m.peak_kb == 0 {
-            return;
+        let Some(g) = t.grant else { return };
+        self.free += g.cpus as isize;
+        if !t.done
+            && let Some(pg) = t.pgid
+        {
+            unsafe { libc::killpg(pg, libc::SIGTERM) };
         }
-        let per = (m.peak_kb >> 10) as usize / m.n;
-        self.history.insert(m.key.clone(), per);
-        let path = history_path();
-        let body: String = self
-            .history
-            .iter()
-            .map(|(k, v)| format!("{k}\t{v}\n"))
-            .collect();
-        let _ = std::fs::create_dir_all(path.parent().unwrap())
-            .and_then(|_| std::fs::write(&path, body));
         self.log(format!(
-            "\"ev\":\"workers_end\",\"id\":{id},\"key\":{:?},\"n\":{},\"mb\":{},\"peak_mb\":{},\"peak_per_worker_mb\":{per},\"stopped\":{}",
-            m.key,
-            m.n,
-            m.mb,
-            m.peak_kb >> 10,
-            m.stopped
+            "\"ev\":\"grant_end\",\"id\":{id},\"cpus\":{},\"mem\":{},\"peak_mb\":{},\"clean\":{}",
+            g.cpus,
+            g.mem,
+            t.peak_kb >> 10,
+            t.done
         ));
     }
 
+    /// Ambient = busy cores machine-wide minus the cores our leases' process trees used, over the
+    /// last second. Under contention the kernel shares CPUs fairly, so this converges on what
+    /// ungoverned work wants; momentary queueing of other processes doesn't count.
     fn on_tick(&mut self) {
         let roots: Vec<i32> = self
             .leases
             .values()
             .filter_map(|l| l.pgid)
-            .chain(self.mems.values().filter_map(|m| m.pgid))
+            .chain(self.tasks.values().filter_map(|t| t.pgid))
             .collect();
         let now = (Instant::now(), cpu_sample(&roots));
         let Some((t0, prev)) = self.last_cpu.replace(now) else {
@@ -634,20 +595,10 @@ impl Server {
             .filter_map(|(r, c)| Some((c.0 - prev.trees.get(r)?.0).max(0.0)))
             .sum::<f64>()
             / dt;
-        let mut over = vec![];
-        for (id, m) in self.mems.iter_mut() {
-            let Some(kb) = m.pgid.and_then(|p| cur.trees.get(&p)).map(|t| t.1) else {
-                continue;
-            };
-            m.peak_kb = m.peak_kb.max(kb);
-            if m.enforce && !m.stopped && m.n > 0 && (kb >> 10) as usize > m.n * m.mb * 3 / 2 {
-                m.stopped = true;
-                unsafe { libc::killpg(m.pgid.unwrap(), libc::SIGTERM) };
-                over.push((*id, kb >> 10, m.n * m.mb));
+        for t in self.tasks.values_mut() {
+            if let Some(kb) = t.pgid.and_then(|p| cur.trees.get(&p)).map(|t| t.1) {
+                t.peak_kb = t.peak_kb.max(kb);
             }
-        }
-        for (id, mb, grant) in over {
-            self.log(format!("\"ev\":\"workers_over\",\"id\":{id},\"mb\":{mb},\"grant_mb\":{grant},\"action\":\"SIGTERM\""));
         }
         let ambient = (busy - ours).max(0.0);
         self.sample = (busy, ours, self.in_use(), psi_some10());
@@ -896,6 +847,21 @@ impl Server {
             "pool {} (nominal {}) free {} reserve {} ambient {:.1}\n",
             self.pool, self.ctl.nominal, self.free, self.reserve, self.ctl.ambient
         );
+        let mut tids: Vec<&u64> = self.tasks.keys().collect();
+        tids.sort();
+        for id in tids {
+            let t = &self.tasks[id];
+            let (cpus, mem) = t.grant.map_or((0, 0), |g| (g.cpus, g.mem));
+            let state = if t.grant.is_some() {
+                "running"
+            } else {
+                "waiting"
+            };
+            s += &format!(
+                "task {id} {state} class {} cpus {}..{} mem/worker {} fixed {} -> cpus {cpus} mem {mem}\n",
+                t.class, t.want.cpu_min, t.want.cpu_max, t.want.mem_per_worker, t.want.mem_fixed
+            );
+        }
         let mut ids: Vec<&u64> = self.leases.keys().collect();
         ids.sort();
         for id in ids {
@@ -928,24 +894,26 @@ impl Server {
                 )
             })
             .collect();
-        let waiting = self.leases.values().filter(|l| !l.active()).count();
+        let waiting = self.leases.values().filter(|l| !l.active()).count()
+            + self.tasks.values().filter(|t| t.grant.is_none()).count();
         let (busy, ours, in_use, psi) = self.sample;
         let psi = psi.map_or("null".to_string(), |p| p.to_string());
         format!(
-            "\"ev\":\"state\",\"pool\":{},\"free\":{},\"waiting\":{waiting},\"busy\":{busy:.2},\"ours\":{ours:.2},\"in_use\":{in_use},\"ambient_ema\":{:.2},\"psi_some10\":{psi},\"mem_reserved\":{},\"mem_avail\":{},\"mems\":[{}],\"leases\":[{}]",
+            "\"ev\":\"state\",\"pool\":{},\"free\":{},\"waiting\":{waiting},\"busy\":{busy:.2},\"ours\":{ours:.2},\"in_use\":{in_use},\"ambient_ema\":{:.2},\"psi_some10\":{psi},\"mem_reserved\":{},\"mem_avail\":{},\"tasks\":[{}],\"leases\":[{}]",
             self.pool,
             self.free,
             self.ctl.ambient,
             self.reserved_mb(),
             mem_mb().1,
-            self.mems
+            self.tasks
                 .iter()
-                .map(|(id, m)| format!(
-                    "{{\"id\":{id},\"n\":{},\"mb\":{},\"rss_peak_mb\":{}}}",
-                    m.n,
-                    m.mb,
-                    m.peak_kb >> 10
-                ))
+                .filter_map(|(id, t)| t.grant.map(|g| format!(
+                    "{{\"id\":{id},\"class\":\"{}\",\"cpus\":{},\"mem\":{},\"rss_peak_mb\":{}}}",
+                    t.class,
+                    g.cpus,
+                    g.mem,
+                    t.peak_kb >> 10
+                )))
                 .collect::<Vec<_>>()
                 .join(","),
             leases.join(",")
@@ -972,20 +940,29 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                 }
             },
             ["PGID", p] => p.parse().ok().map(|pgid| Ev::Pgid { id, pgid }),
-            ["WORKERS", mb, max, key, enforce] => match (mb.parse(), max.parse()) {
-                (Ok(mb), Ok(max)) if max >= 1 => Some(Ev::Workers {
-                    id,
-                    mb,
-                    max,
-                    key: key.to_string(),
-                    enforce: *enforce == "1",
-                    stream: stream.try_clone().unwrap(),
-                }),
-                _ => {
-                    let _ = writeln!(&stream, "ERR bad request");
-                    None
+            ["WANT", lo, hi, per, fixed, c] => {
+                match (lo.parse(), hi.parse(), per.parse(), fixed.parse(), class(c)) {
+                    (Ok(cpu_min), Ok(cpu_max), Ok(mem_per_worker), Ok(mem_fixed), Some(_))
+                        if cpu_min >= 1 && cpu_max >= cpu_min =>
+                    {
+                        Some(Ev::Want {
+                            id,
+                            want: pool::Want {
+                                cpu_min,
+                                cpu_max,
+                                mem_per_worker,
+                                mem_fixed,
+                            },
+                            class: c.to_string(),
+                            stream: stream.try_clone().unwrap(),
+                        })
+                    }
+                    _ => {
+                        let _ = writeln!(&stream, "ERR bad request");
+                        None
+                    }
                 }
-            },
+            }
             ["DONE"] => Some(Ev::Done { id }),
             ["STATUS"] => Some(Ev::Status {
                 stream: stream.try_clone().unwrap(),
@@ -1044,14 +1021,6 @@ fn serve(mut s: Server) -> io::Result<()> {
     }
     s.log = log;
     s.tx = Some(tx.clone());
-    s.history = std::fs::read_to_string(history_path())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let (k, v) = l.split_once('\t')?;
-            Some((k.to_string(), v.parse().ok()?))
-        })
-        .collect();
     let mut last_state = Instant::now();
     loop {
         match rx.recv_timeout(TICK) {
@@ -1091,43 +1060,47 @@ fn serve(mut s: Server) -> io::Result<()> {
                 if let Some(l) = s.leases.get_mut(&id) {
                     l.pgid = Some(pgid);
                 }
-                if let Some(m) = s.mems.get_mut(&id) {
-                    m.pgid = Some(pgid);
+                if let Some(t) = s.tasks.get_mut(&id) {
+                    t.pgid = Some(pgid);
                 }
             }
-            Ok(Ev::Workers {
+            Ok(Ev::Want {
                 id,
-                mb,
-                max,
-                key,
-                enforce,
+                want,
+                class: c,
                 stream,
             }) => {
                 s.seq += 1;
-                let m = Mem {
-                    declared: mb,
-                    max,
-                    key,
-                    enforce,
-                    mb: 0,
-                    n: 0,
+                let rank = class(&c).unwrap().0;
+                s.log(format!(
+                    "\"ev\":\"want\",\"id\":{id},\"class\":\"{c}\",\"cpus\":\"{}..{}\",\"mem_per_worker\":{},\"mem\":{}",
+                    want.cpu_min, want.cpu_max, want.mem_per_worker, want.mem_fixed
+                ));
+                let t = Task {
+                    want,
+                    rank,
+                    class: c,
+                    grant: None,
                     stream,
                     pgid: None,
+                    done: false,
                     peak_kb: 0,
-                    stopped: false,
                     seq: s.seq,
                     asked: Instant::now(),
                 };
-                s.mems.insert(id, m);
+                s.tasks.insert(id, t);
             }
             Ok(Ev::Done { id }) => {
                 if let Some(l) = s.leases.get_mut(&id) {
                     l.done = true;
                 }
+                if let Some(t) = s.tasks.get_mut(&id) {
+                    t.done = true;
+                }
             }
             Ok(Ev::Gone { id }) => {
                 s.end(id);
-                s.end_mem(id);
+                s.end_task(id);
             }
             Ok(Ev::Taken { id }) => s.taken(id),
             Ok(Ev::Tick) => s.on_tick(),
@@ -1139,7 +1112,7 @@ fn serve(mut s: Server) -> io::Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
         s.schedule();
-        s.schedule_mem();
+        s.schedule_tasks();
         if s.log.is_some() && last_state.elapsed() >= Duration::from_secs(1) {
             last_state = Instant::now();
             let line = s.state_line();
@@ -1194,67 +1167,19 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS")
         .env("LEASE_GRANTED", granted.to_string());
-    supervise(s, c)
-}
-
-/// `lease workers`: asks for up to `max` workers of `mb` MB, runs `cmd` with `{n}` replaced by the
-/// grant (and LEASE_WORKERS=n), and holds the memory until it exits.
-fn workers(mb: usize, max: usize, key: Option<String>, enforce: bool, cmd: &[String]) -> i32 {
-    let key = key.unwrap_or_else(|| {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        format!("{}:{}", cwd.display(), cmd.join(" "))
-    });
-    let key: String = key
-        .chars()
-        .map(|c| if c.is_whitespace() { '_' } else { c })
-        .collect();
-    let mut s = connect();
-    writeln!(s, "WORKERS {mb} {max} {key} {}", enforce as u8).unwrap();
-    let mut line = String::new();
-    BufReader::new(s.try_clone().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let (n, mb) = match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["WORKERS", n, mb] => (n.parse::<usize>().unwrap(), mb.parse::<usize>().unwrap()),
-        _ => {
-            eprintln!("lease: server refused: {}", line.trim());
-            exit(70)
-        }
-    };
-    if std::env::var_os("LEASE_VERBOSE").is_some() {
-        eprintln!("lease: {n} workers of {mb} MB for {key}");
-    }
-    let mut argv: Vec<String> = cmd
-        .iter()
-        .map(|a| a.replace("{n}", &n.to_string()))
-        .collect();
-    if enforce && cfg!(target_os = "linux") {
-        // Past 1.5x its grant the kernel OOM-kills inside this tool alone; no swapping first.
-        let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "-p"]
-            .map(String::from)
-            .into();
-        pre.push(format!("MemoryMax={}M", n * mb * 3 / 2));
-        pre.extend(["-p", "MemorySwapMax=0", "--"].map(String::from));
-        // Chromium moves itself into a scope of its own over the session bus, escaping the cap; without
-        // a bus it stays. (systemd-run itself needs the bus, so this goes on the command inside.)
-        pre.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
-        argv.splice(0..0, pre);
-    }
-    let mut c = Command::new(&argv[0]);
-    c.args(&argv[1..])
-        .env("LEASE_WORKERS", n.to_string())
-        .env("LEASE_WORKER_MB", mb.to_string());
-    supervise(s, c)
+    supervise(Some(s), c)
 }
 
 /// Runs the command in its own process group, reports it, forwards signals, says DONE at exit.
-fn supervise(mut s: UnixStream, mut c: Command) -> i32 {
+pub(crate) fn supervise(mut s: Option<UnixStream>, mut c: Command) -> i32 {
     let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
         eprintln!("lease: {:?}: {e}", c.get_program());
         exit(127)
     });
     let pgid = child.id() as i32;
-    writeln!(s, "PGID {pgid}").unwrap();
+    if let Some(s) = &mut s {
+        let _ = writeln!(s, "PGID {pgid}");
+    }
 
     let mut signals =
         signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
@@ -1264,7 +1189,9 @@ fn supervise(mut s: UnixStream, mut c: Command) -> i32 {
         }
     });
     let status = child.wait().unwrap();
-    let _ = writeln!(s, "DONE");
+    if let Some(s) = &mut s {
+        let _ = writeln!(s, "DONE");
+    }
     match (status.code(), status.signal()) {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
@@ -1312,7 +1239,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB]\n       lease workers [--mb M] [--max N] [--key K] [--enforce] -- CMD... ({{n}} = workers granted)\n       lease sample [SECS]\n       lease cpu ROOT_PID...\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
+        "usage: lease serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB]\n       lease [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       lease sample [SECS]\n       lease cpu ROOT_PID...\n       lease run [-n N] [--class interactive|gate|background] -- CMD...\n       lease status\n       lease bench [ITERS]"
     );
     exit(64)
 }
@@ -1389,29 +1316,7 @@ fn main() {
             s.read_to_string(&mut out).unwrap();
             print!("{out}");
         }
-        Some("workers") => {
-            let (mut mb, mut max, mut key, mut enforce) = (0, nproc, None, false);
-            let mut i = 1;
-            while i < args.len() && args[i] != "--" {
-                let v = args.get(i + 1);
-                match args[i].as_str() {
-                    "--mb" => mb = v.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
-                    "--max" => max = v.and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
-                    "--key" => key = v.cloned(),
-                    "--enforce" => {
-                        enforce = true;
-                        i += 1;
-                        continue;
-                    }
-                    _ => usage(),
-                }
-                i += 2;
-            }
-            if max == 0 || i + 1 >= args.len() {
-                usage()
-            }
-            exit(workers(mb, max, key, enforce, &args[i + 1..]))
-        }
+        Some(a) if a.starts_with("--") => exit(wrapper::main(&args)),
         Some("cpu") => {
             // Every 5 s until the roots are gone: busy cores machine-wide, cores of the roots' trees.
             let roots: Vec<i32> = args[1..].iter().filter_map(|a| a.parse().ok()).collect();
@@ -1693,29 +1598,6 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         let _ = std::fs::remove_file(&out);
-    }
-
-    #[test]
-    fn memory_grants_fit_the_budget_and_never_starve() {
-        // budget, reserved, OS-available, MB per worker, max workers, others reserved -> workers
-        assert_eq!(mem_grant(4000, 0, 10_000, 500, 6, false), 6);
-        assert_eq!(mem_grant(4000, 3000, 10_000, 500, 6, true), 2);
-        assert_eq!(mem_grant(4000, 4000, 10_000, 500, 6, true), 0); // waits for a release
-        assert_eq!(mem_grant(4000, 0, 1200, 500, 6, false), 2); // what the OS has left counts too
-        // An estimate bigger than everything still runs one worker once nothing else holds memory.
-        assert_eq!(mem_grant(4000, 0, 10_000, 9000, 6, false), 1);
-        assert_eq!(mem_grant(4000, 100, 10_000, 9000, 6, true), 0);
-    }
-
-    #[test]
-    fn learned_estimate_is_the_last_peak_per_worker_with_headroom() {
-        let mut h = HashMap::new();
-        assert_eq!(mem_estimate(&h, "k", 0), DEFAULT_WORKER_MB);
-        assert_eq!(mem_estimate(&h, "k", 700), 700); // declared wins while nothing is learned
-        h.insert("k".to_string(), 3500);
-        assert_eq!(mem_estimate(&h, "k", 0), 4375);
-        assert_eq!(mem_estimate(&h, "k", 700), 4375); // learned beats a smaller declaration
-        assert_eq!(mem_estimate(&h, "k", 5000), 5000);
     }
 
     #[test]

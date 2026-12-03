@@ -44,7 +44,10 @@ impl Env {
     }
 
     fn read(&self, f: &str) -> String {
-        fs::read_to_string(self.dir.join(f)).unwrap_or_default().trim().to_string()
+        fs::read_to_string(self.dir.join(f))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     }
 }
 
@@ -59,7 +62,11 @@ impl Drop for Env {
 fn wait_for(p: &Path, secs: u64) {
     let t = Instant::now();
     while !p.exists() {
-        assert!(t.elapsed() < Duration::from_secs(secs), "timed out waiting for {}", p.display());
+        assert!(
+            t.elapsed() < Duration::from_secs(secs),
+            "timed out waiting for {}",
+            p.display()
+        );
         sleep(Duration::from_millis(20));
     }
 }
@@ -80,14 +87,33 @@ fn finish(mut c: Child, secs: u64) -> std::process::ExitStatus {
 
 #[test]
 fn blocks_until_its_minimum_fits_and_substitutes_the_grant() {
-    let e = Env::new("min", &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"]);
-    let a = e.lease(&["--cpus", "3", "--", "sh", "-c", "echo {cpus} > a; sleep 1"]).spawn().unwrap();
+    let e = Env::new(
+        "min",
+        &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let a = e
+        .lease(&["--cpus", "3", "--", "sh", "-c", "echo {cpus} > a; sleep 1"])
+        .spawn()
+        .unwrap();
     wait_for(&e.dir.join("a"), 5);
     let t = Instant::now();
     // Only 1 CPU is free: a task needing 2..4 waits for `a`, then gets all 4.
-    let b = e.lease(&["--cpus", "2..4", "--", "sh", "-c", "echo {cpus} {workers} > b"]).spawn().unwrap();
+    let b = e
+        .lease(&[
+            "--cpus",
+            "2..4",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} {workers} > b",
+        ])
+        .spawn()
+        .unwrap();
     assert!(finish(b, 10).success());
-    assert!(t.elapsed() >= Duration::from_millis(700), "b ran before a released");
+    assert!(
+        t.elapsed() >= Duration::from_millis(700),
+        "b ran before a released"
+    );
     assert!(finish(a, 10).success());
     assert_eq!(e.read("a"), "3");
     assert_eq!(e.read("b"), "4 4");
@@ -97,7 +123,16 @@ fn blocks_until_its_minimum_fits_and_substitutes_the_grant() {
 fn memory_bounds_workers() {
     let e = Env::new("mem", &["--pool", "8", "--mem-budget", "1000"]);
     let c = e
-        .lease(&["--cpus", "1..8", "--mem-per-worker", "300M", "--", "sh", "-c", "echo {cpus} {workers} {mem} > m"])
+        .lease(&[
+            "--cpus",
+            "1..8",
+            "--mem-per-worker",
+            "300M",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} {workers} {mem} > m",
+        ])
         .spawn()
         .unwrap();
     assert!(finish(c, 10).success());
@@ -106,8 +141,21 @@ fn memory_bounds_workers() {
 
 #[test]
 fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
-    let e = Env::new("crash", &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"]);
-    let mut a = e.lease(&["--cpus", "4", "--", "sh", "-c", "echo $$ > pid; exec sleep 30"]).spawn().unwrap();
+    let e = Env::new(
+        "crash",
+        &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let mut a = e
+        .lease(&[
+            "--cpus",
+            "4",
+            "--",
+            "sh",
+            "-c",
+            "echo $$ > pid; exec sleep 30",
+        ])
+        .spawn()
+        .unwrap();
     wait_for(&e.dir.join("pid"), 5);
     let b = e.lease(&["--cpus", "1", "--", "true"]).spawn().unwrap();
     sleep(Duration::from_millis(300));
@@ -115,12 +163,18 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     a.wait().unwrap();
     let t = Instant::now();
     assert!(finish(b, 5).success());
-    assert!(t.elapsed() < Duration::from_secs(2), "grant not reclaimed promptly");
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "grant not reclaimed promptly"
+    );
     // The orphaned command was stopped too.
     let pid: i32 = e.read("pid").parse().unwrap();
     let t = Instant::now();
     while unsafe { libc::kill(pid, 0) } == 0 {
-        assert!(t.elapsed() < Duration::from_secs(3), "orphaned command still running");
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "orphaned command still running"
+        );
         sleep(Duration::from_millis(50));
     }
 }
@@ -138,26 +192,67 @@ fn nested_wrappers_subdivide_the_parent_grant_without_deadlock() {
     // Outer 1 (2 CPUs) runs three nested tasks wanting 2 each at once; outer 2 (2 CPUs) runs one
     // wanting 1..2 and one wanting 3, more than its parent has (clamped, not a deadlock).
     let o1 = e
-        .lease(&["--cpus", "2", "--", "sh", "-c", "export OUTER=1; for i in 1 2 3; do lease --cpus 2 -- sh t.sh & done; wait"])
-        .env("PATH", format!("{}:{}", Path::new(LEASE).parent().unwrap().display(), std::env::var("PATH").unwrap()))
+        .lease(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "export OUTER=1; for i in 1 2 3; do lease --cpus 2 -- sh t.sh & done; wait",
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                Path::new(LEASE).parent().unwrap().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
         .spawn()
         .unwrap();
     let o2 = e
-        .lease(&["--cpus", "2", "--", "sh", "-c", "export OUTER=2; lease --cpus 1..2 -- sh t.sh; lease --cpus 3 -- sh t.sh"])
-        .env("PATH", format!("{}:{}", Path::new(LEASE).parent().unwrap().display(), std::env::var("PATH").unwrap()))
+        .lease(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "export OUTER=2; lease --cpus 1..2 -- sh t.sh; lease --cpus 3 -- sh t.sh",
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                Path::new(LEASE).parent().unwrap().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
         .spawn()
         .unwrap();
     assert!(finish(o1, 20).success());
     assert!(finish(o2, 20).success());
     let log = e.read("log");
-    assert_eq!(log.lines().filter(|l| l.starts_with('S')).count(), 5, "{log}");
+    assert_eq!(
+        log.lines().filter(|l| l.starts_with('S')).count(),
+        5,
+        "{log}"
+    );
     for outer in ["1", "2"] {
         // CPUs held at once by one outer's nested tasks never exceed its own grant of 2.
         let mut ev: Vec<(u128, i64)> = log
             .lines()
             .map(|l| l.split_whitespace().collect::<Vec<_>>())
             .filter(|f| f[3] == outer)
-            .map(|f| (f[1].parse().unwrap(), if f[0] == "S" { f[2].parse().unwrap() } else { -f[2].parse::<i64>().unwrap() }))
+            .map(|f| {
+                (
+                    f[1].parse().unwrap(),
+                    if f[0] == "S" {
+                        f[2].parse().unwrap()
+                    } else {
+                        -f[2].parse::<i64>().unwrap()
+                    },
+                )
+            })
             .collect();
         ev.sort();
         let (mut cur, mut max) = (0, 0);
@@ -171,32 +266,82 @@ fn nested_wrappers_subdivide_the_parent_grant_without_deadlock() {
 
 #[test]
 fn interactive_goes_ahead_of_earlier_background_waiters() {
-    let e = Env::new("prio", &["--pool", "2", "--mem-budget", "4000", "--reserve", "0"]);
-    let a = e.lease(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 0.6"]).spawn().unwrap();
+    let e = Env::new(
+        "prio",
+        &["--pool", "2", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let a = e
+        .lease(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 0.6"])
+        .spawn()
+        .unwrap();
     wait_for(&e.dir.join("a"), 5);
     let bg = e
-        .lease(&["--cpus", "2", "--class", "background", "--", "sh", "-c", "date +%s%N >> order; echo bg >> order"])
+        .lease(&[
+            "--cpus",
+            "2",
+            "--class",
+            "background",
+            "--",
+            "sh",
+            "-c",
+            "date +%s%N >> order; echo bg >> order",
+        ])
         .spawn()
         .unwrap();
     sleep(Duration::from_millis(150));
     let ia = e
-        .lease(&["--cpus", "2", "--class", "interactive", "--", "sh", "-c", "echo ia >> order; sleep 0.2"])
+        .lease(&[
+            "--cpus",
+            "2",
+            "--class",
+            "interactive",
+            "--",
+            "sh",
+            "-c",
+            "echo ia >> order; sleep 0.2",
+        ])
         .spawn()
         .unwrap();
     assert!(finish(a, 10).success() && finish(ia, 10).success() && finish(bg, 10).success());
-    let order: Vec<String> = e.read("order").lines().filter(|l| !l.chars().all(|c| c.is_ascii_digit())).map(String::from).collect();
+    let order: Vec<String> = e
+        .read("order")
+        .lines()
+        .filter(|l| !l.chars().all(|c| c.is_ascii_digit()))
+        .map(String::from)
+        .collect();
     assert_eq!(order, ["ia", "bg"]);
 }
 
 #[test]
 fn interactive_starts_at_once_on_credit_within_the_reserve() {
-    let e = Env::new("credit", &["--pool", "2", "--mem-budget", "4000", "--reserve", "1"]);
-    let a = e.lease(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 2"]).spawn().unwrap();
+    let e = Env::new(
+        "credit",
+        &["--pool", "2", "--mem-budget", "4000", "--reserve", "1"],
+    );
+    let a = e
+        .lease(&["--cpus", "2", "--", "sh", "-c", "touch a; sleep 2"])
+        .spawn()
+        .unwrap();
     wait_for(&e.dir.join("a"), 5);
     let t = Instant::now();
-    let ia = e.lease(&["--cpus", "1..2", "--class", "interactive", "--", "sh", "-c", "echo {cpus} > ia"]).spawn().unwrap();
+    let ia = e
+        .lease(&[
+            "--cpus",
+            "1..2",
+            "--class",
+            "interactive",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} > ia",
+        ])
+        .spawn()
+        .unwrap();
     assert!(finish(ia, 5).success());
-    assert!(t.elapsed() < Duration::from_millis(1000), "interactive waited for the background grant");
+    assert!(
+        t.elapsed() < Duration::from_millis(1000),
+        "interactive waited for the background grant"
+    );
     assert_eq!(e.read("ia"), "1");
     assert!(finish(a, 10).success());
 }

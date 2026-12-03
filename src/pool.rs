@@ -21,7 +21,23 @@ pub struct Grant {
 /// The grant `w` can have now from `free_cpu` / `free_mem`, sharing free CPUs evenly with the
 /// `behind` requests still waiting after it; None while its minimum doesn't fit.
 pub fn fit(w: &Want, free_cpu: usize, free_mem: usize, behind: usize) -> Option<Grant> {
-    todo!()
+    if free_cpu < w.cpu_min {
+        return None;
+    }
+    let mut cpus = (free_cpu / (behind + 1)).max(w.cpu_min).min(w.cpu_max);
+    if w.mem_per_worker > 0 || w.mem_fixed > 0 {
+        let room = free_mem.checked_sub(w.mem_fixed)?;
+        if let Some(workers) = room.checked_div(w.mem_per_worker) {
+            cpus = cpus.min(workers); // a CPU without a worker's memory is idle
+        }
+        if cpus < w.cpu_min {
+            return None;
+        }
+    }
+    Some(Grant {
+        cpus,
+        mem: w.mem_fixed + cpus * w.mem_per_worker,
+    })
 }
 
 #[cfg(test)]
@@ -29,13 +45,24 @@ mod tests {
     use super::*;
 
     fn want(cpu_min: usize, cpu_max: usize, mem_per_worker: usize, mem_fixed: usize) -> Want {
-        Want { cpu_min, cpu_max, mem_per_worker, mem_fixed }
+        Want {
+            cpu_min,
+            cpu_max,
+            mem_per_worker,
+            mem_fixed,
+        }
     }
 
     #[test]
     fn range_takes_what_is_free_up_to_its_max() {
-        assert_eq!(fit(&want(2, 8, 0, 0), 24, 0, 0), Some(Grant { cpus: 8, mem: 0 }));
-        assert_eq!(fit(&want(2, 8, 0, 0), 5, 0, 0), Some(Grant { cpus: 5, mem: 0 }));
+        assert_eq!(
+            fit(&want(2, 8, 0, 0), 24, 0, 0),
+            Some(Grant { cpus: 8, mem: 0 })
+        );
+        assert_eq!(
+            fit(&want(2, 8, 0, 0), 5, 0, 0),
+            Some(Grant { cpus: 5, mem: 0 })
+        );
         assert_eq!(fit(&want(2, 8, 0, 0), 1, 0, 0), None); // below its minimum: wait
     }
 
@@ -50,14 +77,20 @@ mod tests {
     #[test]
     fn memory_bounds_the_workers() {
         // 8 CPUs free but memory for only 3 workers of 300 MB (after 100 fixed): 3 workers, 3 CPUs.
-        assert_eq!(fit(&want(1, 8, 300, 100), 8, 1000, 0), Some(Grant { cpus: 3, mem: 1000 }));
+        assert_eq!(
+            fit(&want(1, 8, 300, 100), 8, 1000, 0),
+            Some(Grant { cpus: 3, mem: 1000 })
+        );
         // Not even the minimum's memory: wait.
         assert_eq!(fit(&want(2, 8, 300, 100), 8, 600, 0), None);
     }
 
     #[test]
     fn fixed_task_needs_its_cpu_and_memory() {
-        assert_eq!(fit(&want(1, 1, 0, 500), 4, 2000, 0), Some(Grant { cpus: 1, mem: 500 }));
+        assert_eq!(
+            fit(&want(1, 1, 0, 500), 4, 2000, 0),
+            Some(Grant { cpus: 1, mem: 500 })
+        );
         assert_eq!(fit(&want(1, 1, 0, 500), 4, 400, 0), None);
         assert_eq!(fit(&want(1, 1, 0, 500), 0, 2000, 0), None);
     }
