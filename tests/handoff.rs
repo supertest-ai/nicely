@@ -21,7 +21,16 @@ impl Env {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("other")).unwrap();
         let other = dir.join("other/nicely");
-        fs::copy(NICELY, &other).unwrap();
+        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests' children
+        // forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
+        assert!(
+            Command::new("cp")
+                .arg(NICELY)
+                .arg(&other)
+                .status()
+                .unwrap()
+                .success()
+        );
         Env {
             dir,
             other,

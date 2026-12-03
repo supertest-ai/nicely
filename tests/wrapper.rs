@@ -987,33 +987,37 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
     // A process named `moon`: our own binary under that name (macOS reports a symlink by its
     // target's name and kills a copied system binary), running the task through `nicely run`.
     let moon = e.dir.join("moon");
-    fs::copy(NICELY, &moon).unwrap();
+    // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests' children
+    // forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
+    assert!(
+        Command::new("cp")
+            .arg(NICELY)
+            .arg(&moon)
+            .status()
+            .unwrap()
+            .success()
+    );
     let inner = format!("{NICELY} --cpus 1 -- sh -c 'echo $NICELY_GROUP > got'");
-    let mut c = Command::new(&moon);
-    c.args([
-        "run",
-        "-n",
-        "1",
-        "--",
-        "sh",
-        "-c",
-        &format!("{inner}; true"),
-    ])
-    .env("NICELY", "1")
-    .env("NICELY_SOCK", e.dir.join("s"))
-    .env("XDG_RUNTIME_DIR", &e.dir)
-    .env("NICELY_CGROUP", "0")
-    .env("XDG_STATE_HOME", &e.dir)
-    .env_remove("NICELY_PARENT")
-    .env_remove("NICELY_GROUP")
-    .current_dir(&e.dir);
-    // Until other tests' children (forked while fs::copy had the file open for writing) exec,
-    // they hold that write descriptor and exec of the copy fails with ETXTBSY (Linux).
-    let c = until("exec of the moon copy", || match c.spawn() {
-        Ok(c) => Some(c),
-        Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) => None,
-        Err(err) => panic!("{err}"),
-    });
+    let c = Command::new(&moon)
+        .args([
+            "run",
+            "-n",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            &format!("{inner}; true"),
+        ])
+        .env("NICELY", "1")
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("NICELY_CGROUP", "0")
+        .env("XDG_STATE_HOME", &e.dir)
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_GROUP")
+        .current_dir(&e.dir)
+        .spawn()
+        .unwrap();
     let pid = c.id().to_string();
     assert!(finish(c).success());
     assert_eq!(e.read("got"), pid, "the task's NICELY_GROUP");
