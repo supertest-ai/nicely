@@ -106,6 +106,15 @@ pub fn main(args: &[String]) -> i32 {
         return usage();
     }
     let cmd = &args[i + 1..];
+    // LEASE_MIN_FRAC=f: wait for at least f of the maximum width instead of starting narrow (a
+    // grant can't grow later). 1 = rigid: the full width or nothing.
+    if let Some(f) = std::env::var("LEASE_MIN_FRAC")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        let lo = (want.cpu_max as f64 * f.clamp(0.0, 1.0)).ceil() as usize;
+        want.cpu_min = want.cpu_min.max(lo).min(want.cpu_max);
+    }
 
     // Memory: what this task measured on its recent runs beats what it declared.
     let key = key
