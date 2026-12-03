@@ -128,8 +128,12 @@ pub fn main(args: &[String]) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls}",
-                w.cpu_min, w.cpu_max, w.mem_per_worker, w.mem_fixed
+                "WANT {} {} {} {} {cls} {}",
+                w.cpu_min,
+                w.cpu_max,
+                w.mem_per_worker,
+                w.mem_fixed,
+                history::duration(&hist)
             );
             let mut line = String::new();
             let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
@@ -274,7 +278,9 @@ pub fn main(args: &[String]) -> i32 {
             });
         }
     };
+    let started = std::time::Instant::now();
     let mut rc = supervise(stream, c, watch);
+    let dur_ms = started.elapsed().as_millis() as u64;
     let _ = std::fs::remove_file(&sub);
     let peak = peak.load(Relaxed);
     let killed = over.load(Relaxed) || (scoped && oom_killed(&unit));
@@ -291,24 +297,23 @@ pub fn main(args: &[String]) -> i32 {
         );
         rc = if rc == 0 { 137 } else { rc };
     }
-    if peak > 0 || killed {
-        // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
-        // cap) so the next run fits, instead of creeping up 25% per kill.
-        let mb = if killed {
-            peak.max(cap as u64) * 2
-        } else {
-            peak
-        };
-        let workers = grant.cpus;
-        history::record(
-            &key,
-            history::Run {
-                workers,
-                mb,
-                killed,
-            },
-        );
-    }
+    // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
+    // cap) so the next run fits, instead of creeping up 25% per kill.
+    let mb = if killed {
+        peak.max(cap as u64) * 2
+    } else {
+        peak
+    };
+    let workers = grant.cpus;
+    history::record(
+        &key,
+        history::Run {
+            workers,
+            mb,
+            killed,
+            dur_ms,
+        },
+    );
     rc
 }
 
@@ -474,29 +479,44 @@ mod history {
         base.join("lease/mem").join(format!("{name}-{hash:016x}"))
     }
 
-    /// One recorded run: its workers, its peak MB, and whether it was killed at its cap (then the
-    /// peak is a guess: twice what was seen).
+    /// One recorded run: its workers, its peak MB (0: not measured), how long it ran, and whether it
+    /// was killed at its cap (then the peak is a guess: twice what was seen).
     #[derive(Clone, Copy)]
     pub struct Run {
         pub workers: usize,
         pub mb: u64,
         pub killed: bool,
+        pub dur_ms: u64,
     }
 
-    /// Recorded runs, oldest first. A line: "workers peak_mb [killed]".
+    /// A line: "workers peak_mb [dur_ms] [killed]" (older lines have no duration).
+    pub fn parse(l: &str) -> Option<Run> {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        Some(Run {
+            workers: f.first()?.parse().ok()?,
+            mb: f.get(1)?.parse().ok()?,
+            killed: f.contains(&"killed"),
+            dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
+        })
+    }
+
+    /// Recorded runs, oldest first.
     pub fn load(key: &str) -> Vec<Run> {
         std::fs::read_to_string(path(key))
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| {
-                let f: Vec<&str> = l.split_whitespace().collect();
-                Some(Run {
-                    workers: f.first()?.parse().ok()?,
-                    mb: f.get(1)?.parse().ok()?,
-                    killed: f.get(2) == Some(&"killed"),
-                })
-            })
+            .filter_map(parse)
             .collect()
+    }
+
+    /// Expected run time (ms) for a scheduler's reservations: the longest recent run that finished
+    /// (a killed run says little about how long it would have taken); 0 = unknown.
+    pub fn duration(h: &[Run]) -> u64 {
+        h.iter()
+            .filter(|r| !r.killed)
+            .map(|r| r.dur_ms)
+            .max()
+            .unwrap_or(0)
     }
 
     /// MB to ask for: the highest recorded peak (per worker, or for the whole task) plus 25%, over the
@@ -504,6 +524,7 @@ mod history {
     /// history. The max, not a p90: over 10 runs a p90 is the 9th value, so one spike in ten would be
     /// ignored and then OOM-killed the next time it happens.
     pub fn estimate(h: &[Run], per_worker: bool) -> Option<usize> {
+        let h: Vec<&Run> = h.iter().filter(|r| r.mb > 0).collect(); // measured runs only
         let clean = h.iter().any(|r| !r.killed);
         h.iter()
             .filter(|r| !clean || !r.killed)
@@ -525,9 +546,10 @@ mod history {
             .iter()
             .map(|r| {
                 format!(
-                    "{} {}{}\n",
+                    "{} {} {}{}\n",
                     r.workers,
                     r.mb,
+                    r.dur_ms,
                     if r.killed { " killed" } else { "" }
                 )
             })
@@ -576,11 +598,23 @@ mod tests {
         };
         assert_eq!(history::duration(&[]), 0); // unknown
         assert_eq!(history::duration(&[run(0, false)]), 0); // recorded before durations were
-        assert_eq!(history::duration(&[run(5000, false), run(9000, false), run(7000, false)]), 9000);
-        assert_eq!(history::duration(&[run(2000, true), run(4000, false)]), 4000); // a killed run's time says little
+        assert_eq!(
+            history::duration(&[run(5000, false), run(9000, false), run(7000, false)]),
+            9000
+        );
+        assert_eq!(
+            history::duration(&[run(2000, true), run(4000, false)]),
+            4000
+        ); // a killed run's time says little
         // Older lines ("workers mb [killed]") still load.
-        assert_eq!(history::parse("2 300 killed").map(|r| (r.workers, r.mb, r.killed, r.dur_ms)), Some((2, 300, true, 0)));
-        assert_eq!(history::parse("2 300 4500").map(|r| (r.dur_ms, r.killed)), Some((4500, false)));
+        assert_eq!(
+            history::parse("2 300 killed").map(|r| (r.workers, r.mb, r.killed, r.dur_ms)),
+            Some((2, 300, true, 0))
+        );
+        assert_eq!(
+            history::parse("2 300 4500").map(|r| (r.dur_ms, r.killed)),
+            Some((4500, false))
+        );
     }
 
     #[test]
