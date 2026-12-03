@@ -3556,7 +3556,7 @@ pub(crate) mod tests {
         );
         assert!(try_leave(&sock, &door).is_none());
         // A child another test forks while a start lock is open here shares that lock until it
-        // execs: before each step that needs the lock free, wait until it is.
+        // execs: before the next step, wait until it's free.
         let lock_free = || {
             let t = Instant::now();
             while unsafe {
@@ -3586,8 +3586,19 @@ pub(crate) mod tests {
         drop((c, a, b, la, lb));
         // Nobody: the socket goes, and the start lock stays held until this server is gone, so a
         // wrapper that finds no socket waits for it rather than failing to start its own.
-        lock_free();
-        let held = try_leave(&sock, &door).expect("a quiet server leaves");
+        // Quiet now, so only the start lock can keep it: retry while a sibling's fork shares it
+        // (testing it free first would open a lock of our own for a fork to share).
+        let t = Instant::now();
+        let held = loop {
+            if let Some(held) = try_leave(&sock, &door) {
+                break held;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "a quiet server never leaves"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(!sock.exists(), "socket left behind");
         let other = File::create(sock.with_extension("start")).unwrap();
         assert_ne!(
