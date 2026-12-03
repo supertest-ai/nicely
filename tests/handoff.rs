@@ -261,3 +261,60 @@ fn a_stale_identity_is_ignored() {
     assert_ne!(id["pid"], gone.id());
     assert_eq!(id["exe"], canonical(Path::new(NICELY)));
 }
+
+/// Writes an executable script at `path`, from a child process: a write descriptor held here would
+/// be inherited by other tests' forks, and exec of the script would fail with ETXTBSY (Linux).
+fn script(path: &Path, body: &str) {
+    let mut c = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut c.stdin.take().unwrap(), body.as_bytes()).unwrap();
+    assert!(c.wait().unwrap().success());
+}
+
+#[test]
+fn status_and_top_are_answered_by_the_servers_own_binary() {
+    let mut e = Env::new("status");
+    let other = e.other.clone();
+    e.serve(&other);
+    // The server's binary, as another version would be: it says it ran, with what.
+    let fake = e.dir.join("other/fake");
+    script(
+        &fake,
+        "#!/bin/sh\nprintf 'server binary:'; printf ' %s' \"$@\" \"${NICELY_HANDOFF-unset}\"; echo\n",
+    );
+    e.pretend("exe", &fake.display().to_string());
+    for args in [
+        &["status"][..],
+        &["status", "--json"],
+        &["status", "--brief"],
+        &["top"],
+    ] {
+        let out = ok(&e.nicely(Path::new(NICELY), args).output().unwrap());
+        assert_eq!(out, format!("server binary: {} 1", args.join(" ")));
+    }
+}
+
+#[test]
+fn status_handed_off_answers_itself_and_a_missing_server_binary_is_named() {
+    let mut e = Env::new("status-missing");
+    let other = e.other.clone();
+    e.serve(&other);
+    e.pretend("exe", "/nonexistent/nicely");
+    let out = ok(&e
+        .nicely(Path::new(NICELY), &["status", "--json"])
+        .env("NICELY_HANDOFF", "1")
+        .output()
+        .unwrap());
+    assert!(out.contains("\"schema\""), "{out}");
+    let out = e.nicely(Path::new(NICELY), &["status"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("/nonexistent/nicely") && err.contains(&e.server_pid().to_string()),
+        "names the binary and the server: {err}"
+    );
+}
