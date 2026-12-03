@@ -2774,6 +2774,39 @@ mod tests {
     }
 
     #[test]
+    fn a_late_watcher_gets_the_recent_events_after_its_first_snapshot() {
+        let (mut s, mut p) = (easy(5, 10_000), vec![]);
+        for id in 1..=25 {
+            easy_task(&mut s, &mut p, id, 1, 1, 0, 1, None);
+            s.schedule_tasks();
+            s.end_task(id);
+        }
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.watch(a);
+        let lines: Vec<String> = BufReader::new(b)
+            .lines()
+            .take(21)
+            .map(|l| l.unwrap())
+            .collect();
+        assert!(lines[0].starts_with("{\"snapshot\""));
+        let events: Vec<serde_json::Value> = lines[1..]
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["event"].clone())
+            .collect();
+        // The last 20 of 50 events (a grant and a release per task), oldest first.
+        assert_eq!(events.len(), 20);
+        assert_eq!(
+            (events[0]["ev"].as_str(), events[0]["id"].as_u64()),
+            (Some("grant"), Some(16))
+        );
+        assert_eq!(
+            (events[19]["ev"].as_str(), events[19]["id"].as_u64()),
+            (Some("grant_end"), Some(25))
+        );
+    }
+
+    #[test]
     fn water_fill() {
         // Two equal gate leases split 14 evenly.
         assert_eq!(

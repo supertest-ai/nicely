@@ -585,6 +585,20 @@ mod tests {
     }
 
     #[test]
+    fn an_overdue_reservation_says_due_now() {
+        let mut app = fixture();
+        app.snap
+            .as_mut()
+            .unwrap()
+            .head
+            .as_mut()
+            .unwrap()
+            .reservation_in_s = Some(0.0);
+        let s = text(&app);
+        assert!(s.contains("head due now"), "{s}");
+    }
+
+    #[test]
     fn enter_shows_the_selected_tasks_detail() {
         let mut app = fixture();
         (app.selected, app.detail) = (Some(11), true);
