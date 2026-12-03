@@ -214,6 +214,8 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
     let m = e.task("mid");
     let i = e.task("inner");
     assert_eq!(o["parent"], serde_json::Value::Null, "{o}");
+    assert_eq!(o["exit"], 0, "{o}");
+    assert_eq!(o["clean"], true, "{o}");
     assert_eq!(m["parent"], "outer", "{m}");
     assert_eq!(i["parent"], "mid", "{i}");
     for v in [&m, &i] {
@@ -239,6 +241,42 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
     assert_eq!(i["mem_fixed_mb"], 10, "{i}");
     assert_eq!(i["exit"], 4, "{i}");
     assert_eq!(i["oom"], false, "{i}");
+}
+
+#[test]
+fn nested_peak_is_null_when_the_wrapper_has_no_measurement() {
+    let e = Env::new("nested-peak", &["--pool", "2"]);
+    // Exercise the nested wire path with a peer that disconnects, one that reports no
+    // whole-MB peak, and one that reports a measurement.
+    let nested = r#"
+import os, socket
+
+for task, reported in (("missing", b""), ("zero", b"EXIT 0 0\n"), ("measured", b"EXIT 0 45\n")):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect(os.environ["NICELY_PARENT"])
+        conn.sendall(f"WANT 1 1 0 0 background 0 group task={task} proto=1\n".encode())
+        with conn.makefile("rb") as replies:
+            assert replies.readline().startswith(b"GRANT 1 ")
+        conn.sendall(reported)
+"#;
+    let out = e
+        .nicely(&[
+            "--cpus", "1", "--key", "outer", "--", "python3", "-c", nested,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    for task in ["missing", "zero"] {
+        let record = e.task(task);
+        assert_eq!(
+            record.get("peak_mb"),
+            Some(&serde_json::Value::Null),
+            "{record}"
+        );
+    }
+    let record = e.task("measured");
+    assert_eq!(record["peak_mb"], 45, "{record}");
 }
 
 #[test]
