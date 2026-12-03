@@ -160,3 +160,54 @@ fn shutdown_if_idle_is_honoured_only_when_nothing_is_granted_or_waiting() {
     assert!(e.exited(30).success());
     e.cleaned_up();
 }
+
+#[test]
+fn a_request_in_another_protocol_is_refused_loudly() {
+    let e = Env::new("proto", &["--pool", "2"]);
+    let reply = e.ask("WANT 1 1 0 0 background 0 g task=t proto=99");
+    assert!(reply.starts_with("ERR protocol"), "{reply}");
+    assert!(
+        reply.contains("99") && reply.contains(env!("CARGO_PKG_VERSION")),
+        "{reply}"
+    );
+    // Our own protocol, and an old client that doesn't say (protocol 1), are served.
+    assert_eq!(
+        e.ask("WANT 1 1 0 0 background 0 g task=t proto=1"),
+        "GRANT 1 0"
+    );
+    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t"), "GRANT 1 0");
+}
+
+#[test]
+fn the_wrapper_says_which_protocol_it_speaks() {
+    let e = Env::new("proto-w", &["--pool", "2"]);
+    // A stand-in server on a socket of its own, to see the request as sent.
+    let fake = e.dir.join("f");
+    let l = std::os::unix::net::UnixListener::bind(&fake).unwrap();
+    let seen = std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(c.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        writeln!(c, "GRANT 1 0").unwrap();
+        // Hold the connection until the wrapper is done with it.
+        let _ = std::io::Read::read_to_end(&mut c, &mut Vec::new());
+        line
+    });
+    let out = e
+        .nicely(&["--cpus", "1", "--", "true"])
+        .env("NICELY_SOCK", &fake)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = seen.join().unwrap();
+    assert!(
+        line.starts_with("WANT ") && line.contains(" proto=1"),
+        "{line}"
+    );
+}
