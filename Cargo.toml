@@ -2,8 +2,10 @@
 name = "nicely"
 version = "0.0.1"
 edition = "2024"
+description = "A per-machine CPU and memory governor for parallel test and build tasks"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/supertest-ai/nicely"
 publish = false
-
 [[bin]]
 name = "nicely"
 path = "src/main.rs"
