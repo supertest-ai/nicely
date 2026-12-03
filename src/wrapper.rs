@@ -35,15 +35,18 @@ use crate::{
     class, dec, enc, parent_and_name, runtime_dir, snapshot, sock_path, supervise, task_mem_kb,
 };
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// "1.5G", "300M", "512K", or plain MB.
 fn size_mb(v: &str) -> Option<usize> {
@@ -243,7 +246,9 @@ pub fn main(args: &[String]) -> i32 {
 
     // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
-    let (stream, grant) = match UnixStream::connect(&target) {
+    let conn =
+        UnixStream::connect(&target).or_else(|e| if nested { Err(e) } else { autostart(&target) });
+    let (stream, grant) = match conn {
         Ok(mut s) => {
             let w = &want;
             let _ = writeln!(
@@ -300,7 +305,7 @@ pub fn main(args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!(
-                "nicely: no nicely server at {} ({e}): running ungoverned with {} CPUs",
+                "nicely: no server at {} ({e}): running ungoverned with {} CPUs",
                 target.display(),
                 want.cpu_max
             );
@@ -466,6 +471,54 @@ pub fn main(args: &[String]) -> i32 {
     rc
 }
 
+/// No server: start `nicely serve` (with NICELY_SERVE_ARGS) detached, and connect once it listens.
+/// A lock beside the socket serialises racing wrappers, so the ones after the first find it up; the
+/// server's own lock makes sure only one ever serves a socket. Fails at once if the server exits.
+fn autostart(sock: &Path) -> io::Result<UnixStream> {
+    let _ = std::fs::create_dir_all(runtime_dir());
+    let lock = File::create(sock.with_extension("start"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Ok(s) = UnixStream::connect(sock) {
+        return Ok(s);
+    }
+    let state = crate::state_dir();
+    std::fs::create_dir_all(&state)?;
+    let log = state.join("serve.log");
+    let args = std::env::var("NICELY_SERVE_ARGS").unwrap_or_default();
+    let mut c = Command::new(std::env::current_exe()?);
+    c.arg("serve")
+        .args(args.split_whitespace())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(OpenOptions::new().create(true).append(true).open(&log)?);
+    // Its own session: the terminal's ^C and hangup are for the task, not the machine's server.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    };
+    let mut server = c.spawn()?;
+    let t = Instant::now();
+    loop {
+        if let Ok(s) = UnixStream::connect(sock) {
+            return Ok(s);
+        }
+        if let Some(st) = server.try_wait()? {
+            let e = format!("the server it started exited ({st}); see {}", log.display());
+            return Err(io::Error::other(e));
+        }
+        if t.elapsed() > Duration::from_secs(30) {
+            return Err(io::Error::other(
+                "the server it started isn't listening after 30 s",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// CMD with `{cpus}` and `{workers}` replaced by the CPUs, `{mem}` by the MB.
 fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
     cmd.iter()
@@ -479,7 +532,6 @@ fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
 
 /// Off: exec CMD at its declared width (the ceiling), with no server, output or history.
 fn run_off(want: &Want, cmd: &[String]) -> i32 {
-    use std::os::unix::process::CommandExt;
     let n = want.cpu_max.to_string();
     let mem = (want.mem_fixed + want.cpu_max * want.mem_per_worker).to_string();
     let argv = substitute(cmd, &n, &mem);
@@ -634,10 +686,6 @@ mod history {
     const KEEP: usize = 10;
 
     fn path(key: &str) -> PathBuf {
-        let base = std::env::var_os("XDG_STATE_HOME").map_or_else(
-            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"),
-            PathBuf::from,
-        );
         let name: String = key
             .chars()
             .map(|c| {
@@ -652,7 +700,9 @@ mod history {
         let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, b| {
             (h ^ b as u64).wrapping_mul(0x100000001b3)
         });
-        base.join("nicely/mem").join(format!("{name}-{hash:016x}"))
+        crate::state_dir()
+            .join("mem")
+            .join(format!("{name}-{hash:016x}"))
     }
 
     /// One recorded run: its workers, its peak MB (0: not measured), how long it ran, and whether it

@@ -485,6 +485,16 @@ fn runtime_dir() -> PathBuf {
     PathBuf::from(base).join(format!("nicely-{}", uid()))
 }
 
+/// $XDG_STATE_HOME/nicely (default ~/.local/state/nicely): history, the event record, serve.log.
+pub(crate) fn state_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map_or_else(
+            || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"),
+            PathBuf::from,
+        )
+        .join("nicely")
+}
+
 pub(crate) fn sock_path() -> PathBuf {
     std::env::var_os("NICELY_SOCK").map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
 }
@@ -1716,6 +1726,18 @@ fn serve(mut s: Server) -> io::Result<()> {
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let sock = sock_path();
+    // One server per socket: a lock beside it, held for life, holding the server's pid.
+    let mut lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(sock.with_extension("lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = format!("a server is already running on {}", sock.display());
+        return Err(io::Error::other(e));
+    }
+    lock.set_len(0)?;
+    write!(lock, "{}", std::process::id())?;
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
     let log = std::env::var_os("NICELY_LOG")
