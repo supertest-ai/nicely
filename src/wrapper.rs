@@ -433,7 +433,10 @@ pub fn main(args: &[String]) -> i32 {
     let mut rc = supervise(stream, c, watch);
     let dur_ms = started.elapsed().as_millis() as u64;
     let _ = std::fs::remove_file(&sub);
-    let peak = peak.load(Relaxed);
+    // The sampler can miss a short peak on a busy machine; the kernel's high-water mark for the
+    // reaped tree can't. It's the largest single process, a lower bound on the tree's peak, so
+    // the max of the two is still never more than the task really used.
+    let peak = peak.load(Relaxed).max(reaped_peak_mb());
     let killed = over.load(Relaxed) || (scoped && oom_killed(&unit));
     if killed {
         // Otherwise it looks like a flaky test: say why it died.
@@ -603,6 +606,19 @@ fn run_off(want: &Want, cmd: &[String]) -> i32 {
         .exec();
     eprintln!("nicely: {}: {e}", argv[0]);
     127
+}
+
+/// The largest resident size, MB, of any descendant this process has reaped (directly, or through
+/// children that reaped theirs): getrusage(RUSAGE_CHILDREN).ru_maxrss.
+fn reaped_peak_mb() -> u64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) };
+    let maxrss = ru.ru_maxrss.max(0) as u64;
+    if cfg!(target_os = "macos") {
+        maxrss >> 20 // bytes
+    } else {
+        maxrss >> 10 // KB
+    }
 }
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
@@ -848,6 +864,25 @@ mod history {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reaped_peak_covers_a_child_too_quick_for_the_sampler() {
+        // A child that touches 300 MB and exits at once: a 200 ms sampler may or may not see it,
+        // the kernel's high-water mark for reaped children always does.
+        let before = reaped_peak_mb();
+        assert!(before < 300, "a child already peaked at {before} MB");
+        let ok = Command::new("python3")
+            .args([
+                "-c",
+                "b = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096])",
+            ])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let after = reaped_peak_mb();
+        assert!(after >= 300, "{after} MB");
+    }
 
     #[test]
     fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
