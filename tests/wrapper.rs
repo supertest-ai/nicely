@@ -689,13 +689,21 @@ fn lease_group_is_inherited_through_nested_wrappers() {
 #[test]
 fn without_lease_group_the_group_is_the_nearest_moon_ancestor() {
     let e = Env::new("moon", &["--pool", "4", "--mem-budget", "4000"]);
-    // A process named `moon` (bash under that name; macOS kills a copied system binary).
+    // A process named `moon`: our own binary under that name (macOS reports a symlink by its
+    // target's name and kills a copied system binary), running the task through `lease run`.
     let moon = e.dir.join("moon");
-    std::os::unix::fs::symlink("/bin/bash", &moon).unwrap();
-    let script =
-        format!("echo $$ > moonpid; {LEASE} --cpus 1 -- sh -c 'echo $LEASE_GROUP > got'; true");
+    fs::copy(LEASE, &moon).unwrap();
+    let inner = format!("{LEASE} --cpus 1 -- sh -c 'echo $LEASE_GROUP > got'");
     let c = Command::new(&moon)
-        .args(["-c", &script])
+        .args([
+            "run",
+            "-n",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            &format!("{inner}; true"),
+        ])
         .env("LEASE_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
         .env("LEASE_CGROUP", "0")
@@ -705,9 +713,8 @@ fn without_lease_group_the_group_is_the_nearest_moon_ancestor() {
         .current_dir(&e.dir)
         .spawn()
         .unwrap();
+    let pid = c.id().to_string();
     assert!(finish(c, 10).success());
-    let pid = e.read("moonpid");
-    assert!(!pid.is_empty());
     assert_eq!(e.read("got"), pid, "the task's LEASE_GROUP");
     assert_eq!(groups(&e), vec![pid]);
 }
