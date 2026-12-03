@@ -537,10 +537,15 @@ fn classes_map_to_qos_clamps_on_macos() {
             .unwrap();
         assert!(finish(c, 10).success());
     }
-    // ps priority: background clamp (darwinbg) 4, utility clamp 20, unclamped 31.
+    // ps priority: background clamp (darwinbg) 4, utility clamp 20. Interactive is unclamped, so it
+    // runs as the caller does: 31 in a login session, 20 under a CI runner that is itself utility.
+    let caller = Command::new("sh")
+        .args(["-c", "ps -o pri= -p $$"])
+        .output()
+        .unwrap();
     assert_eq!(e.read("bg"), "4");
     assert_eq!(e.read("gt"), "20");
-    assert_eq!(e.read("ia"), "31");
+    assert_eq!(e.read("ia"), String::from_utf8_lossy(&caller.stdout).trim());
 }
 
 #[test]
