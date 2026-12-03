@@ -1831,6 +1831,26 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                         _ => {}
                     }
                 }
+                // A client of another protocol (an old server meeting a new client, or the
+                // reverse) must not be half-understood. Without proto= it is protocol 1.
+                let proto = rest
+                    .iter()
+                    .find_map(|f| f.strip_prefix("proto="))
+                    .map_or(Some(1), |v| v.parse::<u32>().ok());
+                if proto != Some(identity::PROTOCOL) {
+                    let _ = writeln!(
+                        &stream,
+                        "ERR protocol {} not supported: this server is nicely {} (protocol {}); stop it (kill {}) or use its binary",
+                        rest.iter()
+                            .find_map(|f| f.strip_prefix("proto="))
+                            .unwrap_or("?"),
+                        env!("CARGO_PKG_VERSION"),
+                        identity::PROTOCOL,
+                        std::process::id()
+                    );
+                    line.clear();
+                    continue;
+                }
                 match (lo.parse(), hi.parse(), per.parse(), fixed.parse(), class(c)) {
                     (Ok(cpu_min), Ok(cpu_max), Ok(mem_per_worker), Ok(mem_fixed), Some(_))
                         if cpu_min >= 1 && cpu_max >= cpu_min =>

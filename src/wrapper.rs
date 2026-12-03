@@ -253,7 +253,7 @@ pub fn main(args: &[String]) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -263,6 +263,7 @@ pub fn main(args: &[String]) -> i32 {
                 enc(&run_label),
                 std::process::id(),
                 if scoped { "cgroup" } else { "watchdog" },
+                crate::identity::PROTOCOL,
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
