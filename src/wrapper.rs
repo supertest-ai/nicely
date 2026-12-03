@@ -31,7 +31,7 @@
 //! LEASE_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
 //! exports it to CMD, so everything under one run shares it.
 use crate::pool::{self, Grant, Want};
-use crate::{class, parent_and_name, runtime_dir, sock_path, supervise, task_mem_kb};
+use crate::{class, enc, parent_and_name, runtime_dir, sock_path, supervise, task_mem_kb};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -75,13 +75,45 @@ pub mod labels {
     use std::path::Path;
 
     /// The task: MOON_TARGET (`web:e2e`), else --key, else the command's basename.
-    pub fn task_label(_moon_target: Option<&str>, _key: Option<&str>, _cmd: &[String]) -> String {
-        String::new()
+    pub fn task_label(moon_target: Option<&str>, key: Option<&str>, cmd: &[String]) -> String {
+        match moon_target.filter(|t| !t.is_empty()).or(key) {
+            Some(l) => l.to_string(),
+            None => cmd.first().map_or_else(String::new, |c| name(Path::new(c))),
+        }
     }
 
     /// The run: LEASE_LABEL, else the git branch at `cwd`, else the worktree's (or cwd's) name.
-    pub fn run_label(_override: Option<&str>, _cwd: &Path) -> String {
-        String::new()
+    /// Reads .git directly: no git process per task.
+    pub fn run_label(over: Option<&str>, cwd: &Path) -> String {
+        if let Some(l) = over.filter(|l| !l.is_empty()) {
+            return l.to_string();
+        }
+        for dir in cwd.ancestors() {
+            let dot = dir.join(".git");
+            let git_dir = if dot.is_dir() {
+                dot
+            } else if let Some(p) = std::fs::read_to_string(&dot)
+                .ok()
+                .and_then(|f| Some(f.trim().strip_prefix("gitdir:")?.trim().to_string()))
+            {
+                dir.join(p) // a worktree; an absolute path replaces `dir`
+            } else {
+                continue;
+            };
+            let head = std::fs::read_to_string(git_dir.join("HEAD")).unwrap_or_default();
+            return match head.trim().strip_prefix("ref: refs/heads/") {
+                Some(branch) => branch.to_string(),
+                None => name(dir), // detached
+            };
+        }
+        name(cwd)
+    }
+
+    fn name(p: &Path) -> String {
+        p.file_name().map_or_else(
+            || p.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
     }
 }
 
@@ -138,14 +170,19 @@ pub fn main(args: &[String]) -> i32 {
         return usage();
     }
     let cmd = &args[i + 1..];
+    let moon_target = std::env::var("MOON_TARGET").ok();
+    let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
+    let run_label = labels::run_label(
+        std::env::var("LEASE_LABEL").ok().as_deref(),
+        &std::env::current_dir().unwrap_or_default(),
+    );
 
     // Memory: what this task measured on its recent runs beats what it declared.
-    let key = key
-        .or_else(|| std::env::var("MOON_TARGET").ok())
-        .unwrap_or_else(|| cmd.join(" "));
+    let key = key.or(moon_target).unwrap_or_else(|| cmd.join(" "));
     let hist = history::load(&key);
     let per_worker = want.mem_per_worker > 0;
-    if let Some(mb) = history::estimate(&hist, per_worker) {
+    let hist_mb = history::estimate(&hist, per_worker);
+    if let Some(mb) = hist_mb {
         if per_worker {
             want.mem_per_worker = mb;
         } else {
@@ -159,6 +196,14 @@ pub fn main(args: &[String]) -> i32 {
         .or_else(moon_ancestor)
         .unwrap_or_else(|| std::process::id().to_string());
 
+    // A nested task stays in its parent's scope: a scope of its own would be a sibling, and its
+    // memory would escape the parent's measurement and MemoryMax. Its own cap is then the watchdog's.
+    let nested = std::env::var_os("LEASE_PARENT").is_some();
+    let scoped = cfg!(target_os = "linux")
+        && !nested
+        && std::env::var("LEASE_CGROUP").as_deref() != Ok("0")
+        && on_path("systemd-run");
+
     // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("LEASE_PARENT").map_or_else(sock_path, PathBuf::from);
     let (stream, grant) = match UnixStream::connect(&target) {
@@ -166,12 +211,19 @@ pub fn main(args: &[String]) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
                 w.mem_fixed,
-                history::duration(&hist)
+                history::duration(&hist),
+                enc(&task_label),
+                enc(&run_label),
+                std::process::id(),
+                if scoped { "cgroup" } else { "watchdog" },
+                hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
+                std::env::var("T3CODE_THREAD_ID")
+                    .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
             let mut line = String::new();
             let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
@@ -225,13 +277,6 @@ pub fn main(args: &[String]) -> i32 {
         })
         .collect();
     let unit = format!("lease-{}", std::process::id());
-    // A nested task stays in its parent's scope: a scope of its own would be a sibling, and its
-    // memory would escape the parent's measurement and MemoryMax. Its own cap is then the watchdog's.
-    let nested = std::env::var_os("LEASE_PARENT").is_some();
-    let scoped = cfg!(target_os = "linux")
-        && !nested
-        && std::env::var("LEASE_CGROUP").as_deref() != Ok("0")
-        && on_path("systemd-run");
     if scoped {
         let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
             .map(String::from)
@@ -322,6 +367,8 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
     let started = std::time::Instant::now();
+    // Kept open past DONE, to report a kill before the server sees the socket close.
+    let report = stream.as_ref().and_then(|s| s.try_clone().ok());
     let mut rc = supervise(stream, c, watch);
     let dur_ms = started.elapsed().as_millis() as u64;
     let _ = std::fs::remove_file(&sub);
@@ -339,6 +386,9 @@ pub fn main(args: &[String]) -> i32 {
             grant.mem
         );
         rc = if rc == 0 { 137 } else { rc };
+        if let Some(mut r) = report {
+            let _ = writeln!(r, "OOM {} {cap} {}", grant.mem, peak.max(cap as u64));
+        }
     }
     // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
     // cap) so the next run fits, instead of creeping up 25% per kill.

@@ -246,6 +246,77 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
     t
 }
 
+/// Request fields are space-separated: whitespace, `%` and control bytes in a label are %XX.
+pub(crate) fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'%' | 0..=b' ' | 0x7f.. => format!("%{b:02X}"),
+            _ => (b as char).to_string(),
+        })
+        .collect()
+}
+
+pub(crate) fn dec(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (
+            b[i],
+            s.get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok()),
+        ) {
+            (b'%', Some(v)) => {
+                out.push(v);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// load1, and the machine's memory pressure in words (macOS: the kernel's level; Linux: PSI).
+fn load_and_pressure() -> (f64, String) {
+    let mut l = [0f64; 3];
+    unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
+    #[cfg(target_os = "macos")]
+    let p = {
+        let (mut v, mut n) = (0i32, std::mem::size_of::<i32>());
+        let name = c"kern.memorystatus_vm_pressure_level";
+        unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&raw mut v).cast(),
+                &mut n,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        match v {
+            1 => "normal",
+            2 => "warn",
+            4 => "critical",
+            _ => "unknown",
+        }
+        .to_string()
+    };
+    #[cfg(target_os = "linux")]
+    let p = std::fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .and_then(|s| {
+            let v = s
+                .split_whitespace()
+                .find_map(|f| f.strip_prefix("avg10="))?;
+            Some(format!("psi {v}%"))
+        })
+        .unwrap_or_else(|| "unknown".into());
+    (l[0], p)
+}
+
 /// A process's parent and short name (the executable's name as it was run).
 pub(crate) fn parent_and_name(pid: i32) -> Option<(i32, String)> {
     #[cfg(target_os = "macos")]
@@ -468,6 +539,17 @@ enum Ev {
         class: String,
         est_ms: u64,
         group: String,
+        info: TaskInfo,
+        stream: UnixStream,
+    },
+    /// The wrapper killed its task past the memory cap.
+    Oom {
+        id: u64,
+        grant_mb: usize,
+        cap_mb: usize,
+        peak_mb: u64,
+    },
+    Watch {
         stream: UnixStream,
     },
 }
@@ -492,6 +574,17 @@ struct Task {
     info: TaskInfo,
     /// Waiting: why (cpu | mem | reservation | backstop | priority) and in words.
     blocked: Option<(&'static str, String)>,
+}
+
+/// A run: its arrival order, when it last had a task, what its first request called it, and how
+/// many of its tasks have finished.
+struct Group {
+    arrival: u64,
+    last_seen: Instant,
+    label: String,
+    class: String,
+    thread: Option<String>,
+    done: usize,
 }
 
 /// What a request says about itself, for people: labels, pid, enforcement, history.
@@ -555,8 +648,10 @@ struct Server {
     easy: bool,
     /// EASY, ordered by group (oldest run first), then longest expected task first.
     grouped: bool,
-    /// Each group's arrival order and when it last had a task.
-    groups: HashMap<String, (u64, Instant)>,
+    /// Each group (run) seen recently.
+    groups: HashMap<String, Group>,
+    /// The task at the head of the queue and its reservation, from the last scheduling pass.
+    head: Option<(u64, Option<Instant>)>,
     mem_budget: usize,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
@@ -582,6 +677,7 @@ impl Server {
             easy: false,
             grouped: false,
             groups: HashMap::new(),
+            head: None,
             mem_budget: mem_mb().0 * 3 / 4,
             sample: (0.0, 0.0, 0, None),
             leases: HashMap::new(),
@@ -619,9 +715,8 @@ impl Server {
         self.free += pool as isize - self.pool as isize;
         let (from, free) = (self.pool, self.free);
         self.pool = pool;
-        self.log(format!(
-            "\"ev\":\"resize\",\"from\":{from},\"to\":{pool},\"free\":{free}"
-        ));
+        // The CPU backstop: other load on the machine shrank (or regrew) the pool.
+        self.event(serde_json::json!({"ev": "resize", "from": from, "to": pool, "free": free}));
     }
 
     fn reserved_mb(&self) -> usize {
@@ -635,6 +730,7 @@ impl Server {
     /// Admits waiting tasks in (priority, arrival) order while each one's minimum fits; free CPUs
     /// are shared with the tasks still waiting behind. Interactive tasks may use the reserve.
     fn schedule_tasks(&mut self) {
+        self.head = None;
         if self.easy {
             return self.schedule_easy();
         }
@@ -643,11 +739,24 @@ impl Server {
         for (n, id) in ids.iter().enumerate() {
             let free_cpu = self.free_cpu_for(*id);
             let free_mem = self.free_mem(avail);
-            let Some(g) = pool::fit(&self.tasks[id].want, free_cpu, free_mem, ids.len() - n - 1)
-            else {
+            let w = self.tasks[id].want;
+            let Some(g) = pool::fit(&w, free_cpu, free_mem, ids.len() - n - 1) else {
+                let need = pool::Grant {
+                    cpus: w.cpu_min,
+                    mem: w.mem_fixed + w.cpu_min * w.mem_per_worker,
+                };
+                let b = self
+                    .shortfall(*id, need, avail)
+                    .unwrap_or(("cpu", "its minimum doesn't fit".into()));
+                self.set_blocked(*id, b);
+                self.head = Some((*id, None));
+                for &later in &ids[n + 1..] {
+                    let b = self.held(*id, later, "waits behind the head (FIFO)".into());
+                    self.set_blocked(later, b);
+                }
                 break;
             };
-            self.admit(*id, g, false);
+            self.admit(*id, g, None);
         }
     }
 
@@ -674,7 +783,7 @@ impl Server {
 
     /// When a task's group first asked; a task without a group is a group of its own.
     fn group_arrival(&self, t: &Task) -> u64 {
-        self.groups.get(&t.group).map_or(t.seq, |g| g.0)
+        self.groups.get(&t.group).map_or(t.seq, |g| g.arrival)
     }
 
     /// Free CPUs for this task: interactive ones may use the reserve on credit.
@@ -699,17 +808,77 @@ impl Server {
         }
     }
 
-    fn admit(&mut self, id: u64, g: pool::Grant, backfill: bool) {
+    /// Starts a task; `ahead_of`: the head whose reservation it backfilled ahead of.
+    fn admit(&mut self, id: u64, g: pool::Grant, ahead_of: Option<u64>) {
+        let ahead_task = ahead_of.map(|h| self.tasks[&h].info.task.clone());
         let t = self.tasks.get_mut(&id).unwrap();
         t.grant = Some(g);
         t.started = Some(Instant::now());
+        t.blocked = None;
         let _ = writeln!(t.stream, "GRANT {} {}", g.cpus, g.mem);
         self.free -= g.cpus as isize;
-        let (class, waited, est) = (t.class.clone(), t.asked.elapsed().as_millis(), t.est_ms);
-        self.log(format!(
-            "\"ev\":\"grant\",\"id\":{id},\"class\":\"{class}\",\"cpus\":{},\"mem\":{},\"waited_ms\":{waited},\"est_ms\":{est},\"backfill\":{backfill},\"free\":{}",
-            g.cpus, g.mem, self.free
-        ));
+        let mut e = serde_json::json!({
+            "ev": "grant", "id": id, "run": t.info.run, "task": t.info.task, "class": t.class,
+            "cpus": g.cpus, "mem": g.mem, "waited_ms": t.asked.elapsed().as_millis() as u64,
+            "est_ms": t.est_ms, "backfill": ahead_of.is_some(), "free": self.free,
+        });
+        if let Some(h) = ahead_of {
+            e["ahead_of"] = h.into();
+            e["ahead_of_task"] = ahead_task.into();
+        }
+        self.event(e);
+    }
+
+    /// Why `id` can't start now with `need`: the short resource, or the backstop behind it.
+    fn shortfall(
+        &self,
+        id: u64,
+        need: pool::Grant,
+        avail: usize,
+    ) -> Option<(&'static str, String)> {
+        let free_cpu = self.free_cpu_for(id);
+        if need.cpus > free_cpu {
+            let shrunk = self.ctl.nominal.saturating_sub(self.pool);
+            return Some(if shrunk > 0 && need.cpus <= free_cpu + shrunk {
+                (
+                    "backstop",
+                    format!(
+                        "needs {} CPUs, {free_cpu} free: CPU feedback shrank the pool {} -> {}",
+                        need.cpus, self.ctl.nominal, self.pool
+                    ),
+                )
+            } else {
+                ("cpu", format!("needs {} CPUs, {free_cpu} free", need.cpus))
+            });
+        }
+        let free_mem = self.free_mem(avail);
+        if need.mem > free_mem {
+            return Some(if self.mem_pressured && self.reserved_mb() > 0 {
+                (
+                    "backstop",
+                    format!(
+                        "needs {} MB: memory pressure, no new memory grants",
+                        need.mem
+                    ),
+                )
+            } else {
+                ("mem", format!("needs {} MB, {free_mem} free", need.mem))
+            });
+        }
+        None
+    }
+
+    /// A task that could start but is held for the head: by priority if the head is a higher class.
+    fn held(&self, head: u64, id: u64, why: String) -> (&'static str, String) {
+        if self.tasks[&head].rank < self.tasks[&id].rank {
+            ("priority", format!("a higher class holds the head; {why}"))
+        } else {
+            ("reservation", why)
+        }
+    }
+
+    fn set_blocked(&mut self, id: u64, b: (&'static str, String)) {
+        self.tasks.get_mut(&id).unwrap().blocked = Some(b);
     }
 
     /// A rigid request: its full width (clamped to the pool, so an oversized one can run alone)
@@ -735,11 +904,12 @@ impl Server {
         let mut rest = ids.as_slice();
         while let Some((&head, tail)) = rest.split_first() {
             let need = self.rigid(head);
-            if need.cpus <= self.free_cpu_for(head) && need.mem <= self.free_mem(avail) {
-                self.admit(head, need, false);
+            let Some(short) = self.shortfall(head, need, avail) else {
+                self.admit(head, need, None);
                 rest = tail;
                 continue;
-            }
+            };
+            self.set_blocked(head, short);
             let now = Instant::now();
             let mut ends: Vec<(Option<Instant>, pool::Grant)> = self
                 .tasks
@@ -765,49 +935,243 @@ impl Server {
             }
             // Not even when everything running ends (the pool shrank, memory pressure): wait.
             let Some((shadow, mut spare_cpu, mut spare_mem)) = reservation else {
+                self.head = Some((head, None));
+                for &id in tail {
+                    let b = self
+                        .shortfall(id, self.rigid(id), avail)
+                        .unwrap_or_else(|| {
+                            self.held(
+                                head,
+                                id,
+                                "the head can't fit even when everything running ends".into(),
+                            )
+                        });
+                    self.set_blocked(id, b);
+                }
                 return;
             };
+            self.head = Some((head, shadow));
             for &id in tail {
                 let g = self.rigid(id);
-                if g.cpus > self.free_cpu_for(id) || g.mem > self.free_mem(avail) {
+                if let Some(b) = self.shortfall(id, g, avail) {
+                    self.set_blocked(id, b);
                     continue;
                 }
                 let est = self.tasks[&id].est_ms;
-                let ends_in_time =
-                    est > 0 && shadow.is_some_and(|sh| now + Duration::from_millis(est) <= sh);
+                let end = now + Duration::from_millis(est);
+                let ends_in_time = est > 0 && shadow.is_some_and(|sh| end <= sh);
                 let in_spare = g.cpus <= spare_cpu && g.mem <= spare_mem;
                 if ends_in_time || in_spare {
                     if !ends_in_time {
                         spare_cpu -= g.cpus;
                         spare_mem -= g.mem;
                     }
-                    self.admit(id, g, true);
+                    self.admit(id, g, Some(head));
+                    continue;
                 }
+                let spare = format!(
+                    "and needs more than the {spare_cpu} CPUs / {spare_mem} MB the head leaves"
+                );
+                let why = match shadow {
+                    _ if est == 0 => {
+                        format!("unknown duration, so it can't backfill on time, {spare}")
+                    }
+                    Some(sh) => format!(
+                        "would end {:.0} s after the head's reservation, {spare}",
+                        end.duration_since(sh).as_secs_f64()
+                    ),
+                    None => format!("the head's reservation time is unknown, {spare}"),
+                };
+                let b = self.held(head, id, why);
+                self.set_blocked(id, b);
             }
             return;
         }
     }
 
-    /// Adds a WATCH client: a snapshot now, then one a second and every event.
-    fn watch(&mut self, _stream: UnixStream) {}
+    /// Logs an event and sends it to every watcher.
+    fn event(&mut self, e: serde_json::Value) {
+        let mut m = serde_json::Map::new();
+        m.insert("t".into(), (now_ms() as u64).into());
+        if let serde_json::Value::Object(o) = e {
+            m.extend(o);
+        }
+        let e = serde_json::Value::Object(m);
+        if let Some(f) = &mut self.log {
+            let _ = writeln!(f, "{e}");
+        }
+        if !self.watchers.is_empty() {
+            let line = serde_json::to_string(&snapshot::Line::Event(e)).unwrap();
+            self.send(line);
+        }
+    }
+
+    /// To every watcher; one that can't keep up (64 lines behind) or has gone is dropped.
+    fn send(&mut self, line: String) {
+        self.watchers.retain(|w| w.try_send(line.clone()).is_ok());
+    }
+
+    /// The snapshot, to every watcher.
+    fn publish(&mut self) {
+        if !self.watchers.is_empty() {
+            let snap = snapshot::Line::Snapshot(Box::new(self.snapshot()));
+            self.send(serde_json::to_string(&snap).unwrap());
+        }
+    }
+
+    /// Adds a WATCH client: a snapshot now, then one a second and every event. Each watcher has a
+    /// writer thread, so a slow one never blocks scheduling.
+    fn watch(&mut self, mut stream: UnixStream) {
+        let (tx, rx) = mpsc::sync_channel::<String>(64);
+        thread::spawn(move || {
+            for line in rx {
+                if writeln!(stream, "{line}").is_err() {
+                    return;
+                }
+            }
+        });
+        let snap = snapshot::Line::Snapshot(Box::new(self.snapshot()));
+        if tx.try_send(serde_json::to_string(&snap).unwrap()).is_ok() {
+            self.watchers.push(tx);
+        }
+    }
 
     /// The state a viewer shows, all computed here.
     fn snapshot(&self) -> snapshot::Snapshot {
-        snapshot::Snapshot::default()
+        let now = Instant::now();
+        let view = |id: u64| {
+            let t = &self.tasks[&id];
+            let (cpus, mem) = t.grant.map_or((0, 0), |g| (g.cpus, g.mem));
+            snapshot::TaskView {
+                id,
+                run: t.info.run.clone(),
+                task: t.info.task.clone(),
+                class: t.class.clone(),
+                want_cpus: format!("{}..{}", t.want.cpu_min, t.want.cpu_max),
+                want_mem: t.want.mem_fixed + t.want.cpu_min * t.want.mem_per_worker,
+                mem_per_worker: t.want.mem_per_worker,
+                cpus,
+                mem,
+                peak_mb: t.peak_kb >> 10,
+                elapsed_s: t.started.unwrap_or(t.asked).elapsed().as_secs_f64(),
+                est_s: (t.est_ms > 0).then(|| t.est_ms as f64 / 1000.0),
+                blocked: t.blocked.as_ref().map(|b| b.0.to_string()),
+                why: t.blocked.as_ref().map(|b| b.1.clone()),
+                pid: t.info.pid,
+                pgid: t.pgid,
+                enforce: t.info.enforce.clone(),
+                hist_mb: t.info.hist_mb,
+                thread: t.info.thread.clone(),
+            }
+        };
+        let mut running: Vec<u64> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.grant.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        running.sort_by_key(|id| (self.tasks[id].started, *id));
+        let queue = self.waiting_tasks();
+        let head = self
+            .head
+            .filter(|(id, _)| queue.contains(id))
+            .map(|(id, at)| snapshot::Head {
+                id,
+                reservation_in_s: at.map(|a| a.saturating_duration_since(now).as_secs_f64()),
+            });
+        // A run's earliest finish: its running tasks' remaining time, and its queued tasks' time
+        // from now (the head's from its reservation). Unknown durations don't count.
+        let eta = |g: &str| {
+            self.tasks
+                .iter()
+                .filter(|(_, t)| t.group == g && t.est_ms > 0)
+                .map(|(id, t)| {
+                    let est = t.est_ms as f64 / 1000.0;
+                    match t.started {
+                        Some(st) => (est - st.elapsed().as_secs_f64()).max(0.0),
+                        None => {
+                            head.as_ref()
+                                .filter(|h| h.id == *id)
+                                .and_then(|h| h.reservation_in_s)
+                                .unwrap_or(0.0)
+                                + est
+                        }
+                    }
+                })
+                .reduce(f64::max)
+        };
+        let mut runs: Vec<(&String, &Group)> = self
+            .groups
+            .iter()
+            .filter(|(k, g)| {
+                g.last_seen.elapsed() < Duration::from_secs(120)
+                    || self.tasks.values().any(|t| &t.group == *k)
+            })
+            .collect();
+        runs.sort_by_key(|(_, g)| g.arrival);
+        let runs = runs
+            .into_iter()
+            .map(|(k, g)| {
+                let mine = || self.tasks.values().filter(|t| &t.group == k);
+                snapshot::RunView {
+                    group: k.clone(),
+                    label: g.label.clone(),
+                    class: g.class.clone(),
+                    thread: g.thread.clone(),
+                    done: g.done,
+                    running: mine().filter(|t| t.grant.is_some()).count(),
+                    queued: mine().filter(|t| t.grant.is_none()).count(),
+                    eta_s: eta(k),
+                }
+            })
+            .collect();
+        let (load1, pressure) = load_and_pressure();
+        let sched = match (self.grouped, self.easy) {
+            (true, _) => "group",
+            (_, true) => "easy",
+            _ => "fifo",
+        };
+        snapshot::Snapshot {
+            t: now_ms() as u64,
+            sched: sched.into(),
+            nominal: self.ctl.nominal,
+            pool: self.pool,
+            used: (self.pool as isize - self.free).max(0) as usize,
+            mem_budget: self.mem_budget,
+            mem_reserved: self.reserved_mb(),
+            mem_avail: mem_mb().1,
+            load1,
+            psi_cpu: self.sample.3,
+            pressure,
+            mem_backstop: self.mem_pressured,
+            head,
+            runs,
+            running: running.into_iter().map(view).collect(),
+            queue: queue.into_iter().map(view).collect(),
+        }
     }
 
     /// Records the arrival of a new task's group. A group keeps its place across gaps between its
     /// tasks (a run's dependency waits); one idle for 10 minutes with nothing queued is forgotten.
     fn join_group(&mut self, id: u64) {
-        let (g, seq) = (self.tasks[&id].group.clone(), self.tasks[&id].seq);
-        if g.is_empty() {
+        let t = &self.tasks[&id];
+        if t.group.is_empty() {
             return;
         }
+        let new = Group {
+            arrival: t.seq,
+            last_seen: Instant::now(),
+            label: t.info.run.clone(),
+            class: t.class.clone(),
+            thread: t.info.thread.clone(),
+            done: 0,
+        };
+        let g = t.group.clone();
         let live: std::collections::HashSet<&String> =
             self.tasks.values().map(|t| &t.group).collect();
         self.groups
-            .retain(|k, v| live.contains(k) || v.1.elapsed() < Duration::from_secs(600));
-        self.groups.entry(g).or_insert((seq, Instant::now())).1 = Instant::now();
+            .retain(|k, v| live.contains(k) || v.last_seen.elapsed() < Duration::from_secs(600));
+        self.groups.entry(g).or_insert(new).last_seen = Instant::now();
     }
 
     /// Returns a task's grant; stops its process group if the client died without saying DONE.
@@ -815,8 +1179,10 @@ impl Server {
         let Some(t) = self.tasks.remove(&id) else {
             return;
         };
+        let ran = t.grant.is_some();
         if let Some(g) = self.groups.get_mut(&t.group) {
-            g.1 = Instant::now();
+            g.last_seen = Instant::now();
+            g.done += ran as usize;
         }
         let Some(g) = t.grant else { return };
         self.free += g.cpus as isize;
@@ -825,13 +1191,12 @@ impl Server {
         {
             unsafe { libc::killpg(pg, libc::SIGTERM) };
         }
-        self.log(format!(
-            "\"ev\":\"grant_end\",\"id\":{id},\"cpus\":{},\"mem\":{},\"peak_mb\":{},\"clean\":{}",
-            g.cpus,
-            g.mem,
-            t.peak_kb >> 10,
-            t.done
-        ));
+        self.event(serde_json::json!({
+            "ev": "grant_end", "id": id, "run": t.info.run, "task": t.info.task,
+            "cpus": g.cpus, "mem": g.mem, "peak_mb": t.peak_kb >> 10, "clean": t.done,
+            // The wrapper vanished without DONE: the grant was taken back and its group stopped.
+            "reclaimed": !t.done,
+        }));
     }
 
     /// Ambient = busy cores machine-wide minus the cores our leases' process trees used, over the
@@ -868,7 +1233,7 @@ impl Server {
         let pressured = mem_pressure();
         if pressured != self.mem_pressured {
             self.mem_pressured = pressured;
-            self.log(format!("\"ev\":\"mem_pressure\",\"on\":{pressured}"));
+            self.event(serde_json::json!({"ev": "mem_pressure", "on": pressured}));
         }
         if let Some(p) = self.ctl.step(ambient, self.pool)
             && self.feedback
@@ -1211,6 +1576,19 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
             ["WANT", lo, hi, per, fixed, c, rest @ ..] => {
                 let est_ms = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let group = rest.get(1).map_or_else(String::new, |g| g.to_string());
+                // Then optional key=value fields, %XX-encoded.
+                let mut info = TaskInfo::default();
+                for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
+                    match k {
+                        "task" => info.task = dec(v),
+                        "run" => info.run = dec(v),
+                        "thread" => info.thread = Some(dec(v)),
+                        "pid" => info.pid = v.parse().ok(),
+                        "enforce" => info.enforce = Some(dec(v)),
+                        "hist" => info.hist_mb = v.parse().ok(),
+                        _ => {}
+                    }
+                }
                 match (lo.parse(), hi.parse(), per.parse(), fixed.parse(), class(c)) {
                     (Ok(cpu_min), Ok(cpu_max), Ok(mem_per_worker), Ok(mem_fixed), Some(_))
                         if cpu_min >= 1 && cpu_max >= cpu_min =>
@@ -1226,6 +1604,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                             class: c.to_string(),
                             est_ms,
                             group,
+                            info,
                             stream: stream.try_clone().unwrap(),
                         })
                     }
@@ -1236,6 +1615,18 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                 }
             }
             ["DONE"] => Some(Ev::Done { id }),
+            ["OOM", g, cap, peak] => match (g.parse(), cap.parse(), peak.parse()) {
+                (Ok(grant_mb), Ok(cap_mb), Ok(peak_mb)) => Some(Ev::Oom {
+                    id,
+                    grant_mb,
+                    cap_mb,
+                    peak_mb,
+                }),
+                _ => None,
+            },
+            ["WATCH"] => Some(Ev::Watch {
+                stream: stream.try_clone().unwrap(),
+            }),
             ["STATUS"] => Some(Ev::Status {
                 stream: stream.try_clone().unwrap(),
             }),
@@ -1342,14 +1733,23 @@ fn serve(mut s: Server) -> io::Result<()> {
                 class: c,
                 est_ms,
                 group,
+                info,
                 stream,
             }) => {
                 s.seq += 1;
                 let rank = class(&c).unwrap().0;
-                s.log(format!(
-                    "\"ev\":\"want\",\"id\":{id},\"class\":\"{c}\",\"cpus\":\"{}..{}\",\"mem_per_worker\":{},\"mem\":{},\"group\":\"{group}\",\"est_ms\":{est_ms}",
-                    want.cpu_min, want.cpu_max, want.mem_per_worker, want.mem_fixed
-                ));
+                // A request without a group is a run of its own.
+                let group = if group.is_empty() {
+                    format!("#{id}")
+                } else {
+                    group
+                };
+                s.event(serde_json::json!({
+                    "ev": "want", "id": id, "class": c,
+                    "cpus": format!("{}..{}", want.cpu_min, want.cpu_max),
+                    "mem_per_worker": want.mem_per_worker, "mem": want.mem_fixed, "group": group,
+                    "run": info.run, "task": info.task, "est_ms": est_ms,
+                }));
                 let t = Task {
                     want,
                     rank,
@@ -1364,7 +1764,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                     est_ms,
                     started: None,
                     group,
-                    info: TaskInfo::default(),
+                    info,
                     blocked: None,
                 };
                 s.tasks.insert(id, t);
@@ -1383,6 +1783,23 @@ fn serve(mut s: Server) -> io::Result<()> {
                 s.end_task(id);
             }
             Ok(Ev::Taken { id }) => s.taken(id),
+            Ok(Ev::Oom {
+                id,
+                grant_mb,
+                cap_mb,
+                peak_mb,
+            }) => {
+                let (run, task) = s
+                    .tasks
+                    .get(&id)
+                    .map(|t| (t.info.run.clone(), t.info.task.clone()))
+                    .unwrap_or_default();
+                s.event(serde_json::json!({
+                    "ev": "oom", "id": id, "run": run, "task": task,
+                    "grant_mb": grant_mb, "cap_mb": cap_mb, "peak_mb": peak_mb,
+                }));
+            }
+            Ok(Ev::Watch { stream }) => s.watch(stream),
             Ok(Ev::Tick) => s.on_tick(),
             Ok(Ev::Status { mut stream }) => {
                 let _ = stream.write_all(s.status().as_bytes());
@@ -1393,10 +1810,13 @@ fn serve(mut s: Server) -> io::Result<()> {
         }
         s.schedule();
         s.schedule_tasks();
-        if s.log.is_some() && last_state.elapsed() >= Duration::from_secs(1) {
+        if last_state.elapsed() >= Duration::from_secs(1) {
             last_state = Instant::now();
-            let line = s.state_line();
-            s.log(line);
+            if s.log.is_some() {
+                let line = s.state_line();
+                s.log(line);
+            }
+            s.publish();
         }
     }
 }
@@ -1603,6 +2023,23 @@ fn main() {
             }
             exit(run(n, &cls, &args[i + 1..]))
         }
+        Some("status") if args.get(1).map(String::as_str) == Some("--json") => {
+            // The first line of a WATCH stream is a snapshot.
+            let mut s = connect();
+            writeln!(s, "WATCH").unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            match serde_json::from_str(&line) {
+                Ok(snapshot::Line::Snapshot(snap)) => {
+                    println!("{}", serde_json::to_string_pretty(&snap).unwrap())
+                }
+                _ => {
+                    eprintln!("lease: unexpected reply: {}", line.trim());
+                    exit(70)
+                }
+            }
+        }
+        Some("top") => exit(top::main()),
         Some("status") => {
             let mut s = connect();
             writeln!(s, "STATUS").unwrap();
@@ -2266,13 +2703,18 @@ mod tests {
     #[test]
     fn runs_are_listed_oldest_first_with_their_progress() {
         let (mut s, mut p) = (grouped(4), vec![]);
-        group_task(&mut s, &mut p, 1, 1, "A", 1, 5, Some(0));
+        // Labels arrive with the request, before the task joins its group.
+        easy_task(&mut s, &mut p, 1, 1, 1, 0, 5, Some(0));
+        s.tasks.get_mut(&1).unwrap().group = "A".into();
         labelled(&mut s, 1, "first-branch", "a:one");
+        s.join_group(1);
         s.tasks.get_mut(&1).unwrap().done = true;
         s.end_task(1);
         group_task(&mut s, &mut p, 2, 1, "A", 2, 20, Some(0));
-        group_task(&mut s, &mut p, 3, 1, "B", 1, 5, Some(0));
+        easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, Some(0));
+        s.tasks.get_mut(&3).unwrap().group = "B".into();
         labelled(&mut s, 3, "second-branch", "b:one");
+        s.join_group(3);
         group_task(&mut s, &mut p, 4, 1, "A", 4, 30, None);
         s.schedule_tasks();
         let snap = s.snapshot();

@@ -22,6 +22,10 @@ impl App {
 
 pub fn render(_f: &mut Frame, _app: &App) {}
 
+pub fn main() -> i32 {
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,7 +3,7 @@
 //! wrappers), so nesting follows the same rules as the top level.
 
 /// What a task asks for. Memory in MB.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Want {
     pub cpu_min: usize,
     pub cpu_max: usize,
