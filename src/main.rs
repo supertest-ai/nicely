@@ -699,6 +699,9 @@ struct Server {
     /// The task at the head of the queue and its reservation, from the last scheduling pass.
     head: Option<(u64, Option<Instant>)>,
     mem_budget: usize,
+    /// The memory the OS reports available, MB: the machine, read when scheduling. Tests fix it, so
+    /// their verdicts never depend on the host they run on.
+    os_avail_mb: fn() -> usize,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
     leases: HashMap<u64, Lease>,
@@ -733,6 +736,7 @@ impl Server {
             groups: HashMap::new(),
             head: None,
             mem_budget: mem_mb().0 * 3 / 4,
+            os_avail_mb: || mem_mb().1,
             sample: (0.0, 0.0, 0, None),
             leases: HashMap::new(),
             log: None,
@@ -811,7 +815,7 @@ impl Server {
             return self.schedule_easy();
         }
         let ids = self.waiting_tasks();
-        let avail = mem_mb().1;
+        let avail = (self.os_avail_mb)();
         for (n, id) in ids.iter().enumerate() {
             let free_cpu = self.free_cpu_for(*id);
             let free_mem = self.free_mem(avail);
@@ -988,7 +992,7 @@ impl Server {
     /// then, or fits in what the head won't need at that time. Unknown durations never jump the head
     /// on time; an overdue task is assumed to end now.
     fn schedule_easy(&mut self) {
-        let avail = mem_mb().1;
+        let avail = (self.os_avail_mb)();
         let ids = self.waiting_tasks();
         let mut rest = ids.as_slice();
         while let Some((&head, tail)) = rest.split_first() {
@@ -1284,7 +1288,7 @@ impl Server {
             used: (self.pool as isize - self.free).max(0) as usize,
             mem_budget: self.mem_budget,
             mem_reserved: self.reserved_mb(),
-            mem_avail: mem_mb().1,
+            mem_avail: (self.os_avail_mb)(),
             load1,
             psi_cpu: self.sample.3,
             pressure,
@@ -1381,7 +1385,7 @@ impl Server {
             "cpus_granted": (self.pool as isize - self.free).max(0),
             "cores_busy": busy, "cores_ours": ours, "cores_outside": (busy - ours).max(0.0),
             "mem_budget_mb": self.mem_budget, "mem_reserved_mb": self.reserved_mb(),
-            "mem_avail_mb": mem_mb().1, "load1": load1, "psi_cpu_pct": psi,
+            "mem_avail_mb": (self.os_avail_mb)(), "load1": load1, "psi_cpu_pct": psi,
             "pressure": pressure, "mem_backstop": self.mem_pressured,
             "running": running, "queued": self.tasks.len() - running,
         });
@@ -1787,7 +1791,7 @@ impl Server {
             self.free,
             self.ctl.ambient,
             self.reserved_mb(),
-            mem_mb().1,
+            (self.os_avail_mb)(),
             self.tasks
                 .iter()
                 .filter_map(|(id, t)| t.grant.map(|g| format!(
@@ -2586,6 +2590,15 @@ fn main() {
 pub(crate) mod tests {
     use super::*;
 
+    /// A server on a fixed machine: 64 GB available, a 16 GB budget. A test that needs other
+    /// numbers sets them; none depends on the host's memory.
+    fn server(pool: usize, reserve: usize) -> Server {
+        let mut s = Server::new(pool, reserve);
+        s.os_avail_mb = || 64_000;
+        s.mem_budget = 16_000;
+        s
+    }
+
     fn lease(rank: u8, weight: u32, want: usize, seq: u64) -> Lease {
         Lease {
             rank,
@@ -2607,7 +2620,7 @@ pub(crate) mod tests {
     }
 
     fn targets(pool: usize, ls: Vec<Lease>) -> Vec<usize> {
-        let mut s = Server::new(pool, 0);
+        let mut s = server(pool, 0);
         for (i, l) in ls.into_iter().enumerate() {
             s.leases.insert(i as u64, l);
         }
@@ -2726,7 +2739,7 @@ pub(crate) mod tests {
         };
         let total = |s: &Server| s.leases.values().map(|l| l.granted).sum::<usize>();
         for reserve in [0, 1, 2] {
-            let mut s = Server::new(4, reserve);
+            let mut s = server(4, reserve);
             add(&mut s, 1, 2, 1, 4);
             s.schedule();
             assert_eq!((s.leases[&1].granted, s.free), (4, 0));
@@ -2764,7 +2777,7 @@ pub(crate) mod tests {
     fn shrinking_takes_back_only_free_tokens_and_counts_the_rest_as_debt() {
         let (_g, dir) = rt_dir("t2");
         let (a, _b) = UnixStream::pair().unwrap();
-        let mut s = Server::new(8, 0);
+        let mut s = server(8, 0);
         let mut l = lease(1, 2, 8, 1);
         l.stream = a;
         s.leases.insert(1, l);
@@ -2845,7 +2858,7 @@ pub(crate) mod tests {
 
     #[test]
     fn under_memory_pressure_new_grants_get_no_memory() {
-        let mut s = Server::new(8, 0);
+        let mut s = server(8, 0);
         s.mem_budget = 4000;
         let mut peers = vec![];
         let mut task = |s: &mut Server, id: u64, mem_fixed: usize| {
@@ -2896,7 +2909,7 @@ pub(crate) mod tests {
 
     /// An EASY-mode server: rigid requests, head reservation, backfill.
     fn easy(pool: usize, budget: usize) -> Server {
-        let mut s = Server::new(pool, 0);
+        let mut s = server(pool, 0);
         s.mem_budget = budget;
         s.easy = true;
         s
