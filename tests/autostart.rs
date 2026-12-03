@@ -91,7 +91,7 @@ fn a_wrapper_starts_the_server_when_none_is_running_and_it_outlives_the_wrapper(
     let st = d.cmd(&["status", "--json"]).output().unwrap();
     ok(&st);
     let snap: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
-    assert_eq!(snap["pool"], 3);
+    assert_eq!(snap["cpus_pool"], 3);
 }
 
 #[test]
