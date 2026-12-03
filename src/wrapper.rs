@@ -187,7 +187,11 @@ pub fn main(args: &[String]) -> i32 {
         })
         .collect();
     let unit = format!("lease-{}", std::process::id());
+    // A nested task stays in its parent's scope: a scope of its own would be a sibling, and its
+    // memory would escape the parent's measurement and MemoryMax. Its own cap is then the watchdog's.
+    let nested = std::env::var_os("LEASE_PARENT").is_some();
     let scoped = cfg!(target_os = "linux")
+        && !nested
         && std::env::var("LEASE_CGROUP").as_deref() != Ok("0")
         && on_path("systemd-run");
     if scoped {

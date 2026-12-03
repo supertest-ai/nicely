@@ -621,7 +621,11 @@ fn a_nested_task_stays_in_its_parents_cgroup() {
     // Otherwise its memory escapes the parent's measurement and its MemoryMax (seen: a nested
     // `moon run` learned 37 MB while its children used 1.9 GB in scopes of their own).
     let e = Env::new("cg", &["--pool", "4", "--mem-budget", "4000"]);
-    let path = format!("{}:{}", Path::new(LEASE).parent().unwrap().display(), std::env::var("PATH").unwrap());
+    let path = format!(
+        "{}:{}",
+        Path::new(LEASE).parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
     let out = e
         .lease(&["--cpus", "2", "--mem", "200M", "--", "sh", "-c",
             "cat /proc/self/cgroup > outer; lease --cpus 1 --mem 50M -- sh -c 'cat /proc/self/cgroup > inner'"])
@@ -629,7 +633,15 @@ fn a_nested_task_stays_in_its_parents_cgroup() {
         .env("PATH", path)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(e.read("outer").contains("/lease-"), "outer not in a lease scope: {}", e.read("outer"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        e.read("outer").contains("/lease-"),
+        "outer not in a lease scope: {}",
+        e.read("outer")
+    );
     assert_eq!(e.read("inner"), e.read("outer"));
 }
