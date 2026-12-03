@@ -24,8 +24,11 @@
 //!
 //! macOS: no unprivileged kernel memory limit exists. memorystatus_control and coalition_create
 //! return EPERM, and RLIMIT_AS/DATA/RSS can't be set. So a watchdog polls the task's tree plus
-//! process group every 200 ms and kills it all past 1.5 x mem, with the same message. The class
-//! becomes a QoS clamp (gate: utility, background: background); NICELY_QOS=0 turns it off.
+//! process group every 200 ms and kills it all past 1.5 x mem, with the same message.
+//!
+//! The class acts only in the server's queue (admission order and the interactive reserve). It never
+//! changes the task's OS priority: a clamp ranks governed work below ungoverned work, and on a
+//! saturated Mac a background-QoS task starves outright. `nice` stays as the caller set it.
 //!
 //! Group: the run a task belongs to, for `nicely serve --sched group` (oldest run first). It is
 //! NICELY_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
@@ -376,19 +379,6 @@ pub fn main(args: &[String]) -> i32 {
             .map(String::from),
         );
         argv.splice(0..0, pre);
-    }
-    // macOS: the class becomes a QoS clamp on the whole task, so the laptop stays responsive:
-    // gate -> utility, background -> background (E-cores, throttled I/O). Interactive: none.
-    let qos = match cls.as_str() {
-        "gate" => Some("utility"),
-        "background" => Some("background"),
-        _ => None,
-    };
-    if cfg!(target_os = "macos")
-        && std::env::var("NICELY_QOS").as_deref() != Ok("0")
-        && let Some(q) = qos
-    {
-        argv.splice(0..0, ["taskpolicy", "-c", q].map(String::from));
     }
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])

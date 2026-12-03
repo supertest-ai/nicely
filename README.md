@@ -43,8 +43,7 @@ the whole machine is doing.
     inside the task, and nicely says so: `nicely: killed, exceeded memory grant 400 MB (cap 656 MB,
     peak 702 MB)`.
   - macOS: there is no unprivileged kernel memory limit, so a watchdog polls the task's process
-    tree and process group every 200 ms and kills it past the same cap. The priority class becomes
-    a QoS clamp.
+    tree and process group every 200 ms and kills it past the same cap.
 - **History.** Each run records its peak memory and duration under the task's key (`MOON_TARGET`,
   else `--key`, else the command). The next request asks for the highest peak of the last 10 runs
   plus 25%. The declared memory is only the cold-start default, and memory estimates converge after
@@ -69,7 +68,8 @@ the whole machine is doing.
   oldest first, and within a run the longest expected task goes first (Graham's LPT rule). So one
   agent's check isn't stretched by another's small tasks filling every gap.
 - **Priority classes.** `interactive` > `gate` > `background`. An interactive task may start on
-  credit within a small reserve.
+  credit within a small reserve. Classes act only in the queue: a task runs at the OS priority and
+  `nice` its caller gave it, so governed work never ranks below ungoverned work.
 - **Backstops.**
   - `--feedback` shrinks the pool by the CPU that work outside nicely is using.
   - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
@@ -157,7 +157,6 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 | `NICELY_SOCK` | The server's socket (default `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`; `$TMPDIR` without `XDG_RUNTIME_DIR`). |
 | `NICELY_CGROUP=0` | Linux: no systemd scope (the watchdog enforces memory instead). |
 | `NICELY_CPU_LIMIT=none` | Linux: no `CPUQuota` ceiling, only the worker count. |
-| `NICELY_QOS=0` | macOS: no QoS clamp. |
 | `NICELY_WAIT_EVERY` | Seconds between "waiting" lines (default 15). |
 | `NICELY_LOG` | The server also writes its live events to this file. |
 | `NICELY_HANDOFF` | Set by nicely on a wrapper it hands to the server's binary, so that one doesn't hand off again. Not passed on to CMD. |
@@ -223,8 +222,7 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   holds the pool down.
 - **Backfilling needs duration history.** A task's first run never jumps the head on time.
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
-  a core per task. The `background` QoS clamp runs tasks on efficiency cores, which can be 3–5×
-  slower; set `gate` or `interactive` where that matters.
+  a core per task.
 - **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
