@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
@@ -159,7 +158,6 @@ fn a_second_server_on_the_same_socket_refuses_to_start() {
 fn a_server_that_cannot_start_leaves_the_task_ungoverned_at_its_maximum() {
     let d = Dir::new("fail");
     // The socket's directory doesn't exist, so neither a lock nor a server can be made there.
-    let t = Instant::now();
     let out = d
         .cmd(&["--cpus", "2..6", "--", "sh", "-c", "echo {cpus}"])
         .env("NICELY_SOCK", d.0.join("missing/s"))
@@ -167,17 +165,16 @@ fn a_server_that_cannot_start_leaves_the_task_ungoverned_at_its_maximum() {
         .unwrap();
     ok(&out);
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "6");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("ungoverned"));
-    assert!(
-        t.elapsed() < Duration::from_secs(20),
-        "it waited for nothing"
-    );
+    // It gave up because nothing could be started, not after waiting for a server (no wall clock:
+    // the suite runs on loaded machines).
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("ungoverned"), "{err}");
+    assert!(err.contains("No such file or directory"), "{err}");
 }
 
 #[test]
 fn a_server_that_exits_at_once_is_not_waited_for() {
     let d = Dir::new("bad");
-    let t = Instant::now();
     // Bad server arguments: the started server exits with usage at once.
     let out = d
         .cmd(&["--cpus", "1..4", "--", "sh", "-c", "echo {cpus}"])
@@ -186,11 +183,10 @@ fn a_server_that_exits_at_once_is_not_waited_for() {
         .unwrap();
     ok(&out);
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("ungoverned"));
-    assert!(
-        t.elapsed() < Duration::from_secs(20),
-        "it waited for nothing"
-    );
+    // It gave up because the server exited, not after the 30 s start timeout.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("ungoverned"), "{err}");
+    assert!(err.contains("the server it started exited"), "{err}");
     assert_eq!(d.server_pid(), None, "no server holds the socket");
     let log = fs::read_to_string(d.0.join("nicely/serve.log")).unwrap_or_default();
     assert!(
