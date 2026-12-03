@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
+/// The fixed machine every server here runs on, so no verdict depends on the host.
+const MACHINE: &str = "cpus=8,mem_avail=16000";
+
 struct Env {
     dir: PathBuf,
     server: Child,
@@ -17,6 +20,11 @@ struct Env {
 
 impl Env {
     fn new(tag: &str, serve_args: &[&str]) -> Env {
+        Env::on_machine(tag, serve_args, MACHINE)
+    }
+
+    /// A server on the fixed machine `machine` (NICELY_TEST_MACHINE).
+    fn on_machine(tag: &str, serve_args: &[&str], machine: &str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -27,6 +35,7 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
             .env("NICELY_LOG", dir.join("server.jsonl"))
+            .env("NICELY_TEST_MACHINE", machine)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -393,4 +402,101 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         "in the caller's cgroup: {cgroup}"
     );
     assert!(alive, "the server died with its caller's unit");
+}
+
+#[test]
+fn admission_follows_the_test_machine_not_the_host() {
+    // A fixed machine of 3 CPUs and 400 MB available, under a generous budget: the pool is 3, and
+    // beside a running task one needing 500 MB waits on memory, however much the host has free.
+    // (Alone, an oversized task would be clamped to run by itself.)
+    let e = Env::on_machine("machine", &["--mem-budget", "2000"], "cpus=3,mem_avail=400");
+    let status = || {
+        let out = Command::new(NICELY)
+            .args(["status", "--json"])
+            .env("NICELY_SOCK", e.dir.join("s"))
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap_or_default()
+    };
+    let snap = status();
+    let machine = |k: &str| snap[k].as_u64();
+    assert_eq!(
+        (
+            machine("cpus_nominal"),
+            machine("cpus_pool"),
+            machine("mem_avail_mb")
+        ),
+        (Some(3), Some(3), Some(400)),
+        "{snap}"
+    );
+    assert_eq!(
+        snap["mem_pressure"], "normal",
+        "the host's pressure is not the machine's: {snap}"
+    );
+    // Runs until `go`, or until the test's directory is gone.
+    let hold = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "50M",
+            "--",
+            "sh",
+            "-c",
+            "touch running; until [ -e go ] || [ ! -e running ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "the holder runs", || e.dir.join("running").exists());
+    let mut big = e
+        .nicely(&["--cpus", "1", "--mem", "500M", "--key", "big", "--", "true"])
+        .spawn()
+        .unwrap();
+    let mut queued = serde_json::Value::Null;
+    until(30, "big is queued", || {
+        queued = status()["queue"]
+            .as_array()
+            .and_then(|q| q.iter().find(|t| t["task"] == "big").cloned())
+            .unwrap_or_default();
+        !queued.is_null()
+    });
+    let _ = big.kill();
+    let _ = big.wait();
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(hold.wait_with_output().unwrap().status.success());
+    assert_eq!(
+        (queued["blocked"].as_str(), queued["why"].as_str()),
+        (Some("mem"), Some("needs 500 MB, 400 free")),
+        "{queued}"
+    );
+}
+
+#[test]
+fn a_malformed_test_machine_stops_the_server_with_why() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-badmachine-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut server = Command::new(NICELY)
+        .args(["serve", "--pool", "2"])
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=6G")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A hang guard only: a server that ignores the value serves until it's killed.
+    let t = Instant::now();
+    while server.try_wait().unwrap().is_none() && t.elapsed() < Duration::from_secs(30) {
+        sleep(Duration::from_millis(20));
+    }
+    let _ = server.kill();
+    let out = server.wait_with_output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "it served: {err}");
+    assert!(
+        err.contains("NICELY_TEST_MACHINE") && err.contains("mem_avail=6G"),
+        "{err}"
+    );
 }

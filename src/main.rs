@@ -31,6 +31,7 @@
 //! client said DONE, SIGTERMs the task's process group).
 mod events;
 mod identity;
+mod machine;
 mod pool;
 mod snapshot;
 mod top;
