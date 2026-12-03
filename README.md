@@ -203,7 +203,8 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **The server's own binary does the asking.** If the server runs a different executable, the
   wrapper replaces itself with that one (`execv`, the same arguments), so client and server always
   speak the same protocol. If that binary is gone or can't run, the wrapper fails loudly and runs
-  nothing: it never runs ungoverned behind the server's back.
+  nothing: it never runs ungoverned behind the server's back. `nicely status` and `nicely top`
+  hand off the same way, so they always read the server's state in its own format.
 - **A newer wrapper upgrades an idle server.** If the server is an older version and has nothing
   granted or waiting, the wrapper asks it to exit, then starts a server from its own binary. A busy
   server is never restarted; the wrapper hands off to it instead.

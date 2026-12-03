@@ -499,16 +499,25 @@ pub fn main(args: &[String]) -> i32 {
 /// A newer wrapper replaces an idle older server instead; a busy one is never restarted. Returns
 /// the exit code when the hand-off failed: never run ungoverned behind a server's back.
 fn hand_off(sock: &Path) -> Option<i32> {
+    let id = other_server(sock)?;
+    if crate::identity::newer(env!("CARGO_PKG_VERSION"), &id.version) && retired(sock) {
+        return None;
+    }
+    Some(exec_server_binary(&id))
+}
+
+/// The live server on `sock`, if it runs another executable than this one.
+pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     let id = crate::identity::live(sock)?;
     let me = std::env::current_exe()
         .and_then(|e| e.canonicalize())
         .ok()?;
-    if Path::new(&id.exe) == me {
-        return None;
-    }
-    if crate::identity::newer(env!("CARGO_PKG_VERSION"), &id.version) && retired(sock) {
-        return None;
-    }
+    (Path::new(&id.exe) != me).then_some(id)
+}
+
+/// Replaces this process with the server's binary, same arguments, marked as handed off. Returns
+/// only if that fails: then says so, and gives the exit code.
+pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
     let e = Command::new(&id.exe)
         .args(std::env::args_os().skip(1))
         .env("NICELY_HANDOFF", "1")
@@ -518,7 +527,7 @@ fn hand_off(sock: &Path) -> Option<i32> {
          stop that server (kill {}) or restore its binary",
         id.pid, id.version, id.exe, id.pid
     );
-    Some(70)
+    70
 }
 
 /// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it

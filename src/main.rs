@@ -2503,6 +2503,13 @@ fn main() {
             }
             exit(run(n, &cls, &args[i + 1..]))
         }
+        // The server's own binary reads its state: it speaks that server's protocol.
+        Some("status" | "top")
+            if std::env::var_os("NICELY_HANDOFF").is_none()
+                && let Some(id) = wrapper::other_server(&sock_path()) =>
+        {
+            exit(wrapper::exec_server_binary(&id))
+        }
         Some("status") if args.get(1).map(String::as_str) == Some("--json") => {
             // The first line of a WATCH stream is a snapshot.
             let mut s = connect();
