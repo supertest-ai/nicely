@@ -204,6 +204,9 @@ pub fn main(args: &[String]) -> i32 {
         return usage();
     }
     let cmd = &args[i + 1..];
+    if std::env::var("NICELY").as_deref() != Ok("1") {
+        return run_off(&want, cmd);
+    }
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
     let run_label = labels::run_label(
@@ -328,14 +331,7 @@ pub fn main(args: &[String]) -> i32 {
 
     let n = grant.cpus.to_string();
     let mem = grant.mem.to_string();
-    let mut argv: Vec<String> = cmd
-        .iter()
-        .map(|a| {
-            a.replace("{cpus}", &n)
-                .replace("{workers}", &n)
-                .replace("{mem}", &mem)
-        })
-        .collect();
+    let mut argv = substitute(cmd, &n, &mem);
     let unit = format!("nicely-{}", std::process::id());
     if scoped {
         let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
@@ -468,6 +464,33 @@ pub fn main(args: &[String]) -> i32 {
         },
     );
     rc
+}
+
+/// CMD with `{cpus}` and `{workers}` replaced by the CPUs, `{mem}` by the MB.
+fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
+    cmd.iter()
+        .map(|a| {
+            a.replace("{cpus}", cpus)
+                .replace("{workers}", cpus)
+                .replace("{mem}", mem)
+        })
+        .collect()
+}
+
+/// Off: exec CMD at its declared width (the ceiling), with no server, output or history.
+fn run_off(want: &Want, cmd: &[String]) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let n = want.cpu_max.to_string();
+    let mem = (want.mem_fixed + want.cpu_max * want.mem_per_worker).to_string();
+    let argv = substitute(cmd, &n, &mem);
+    let e = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("NICELY_CPUS", &n)
+        .env("NICELY_WORKERS", &n)
+        .env("NICELY_MEM_MB", &mem)
+        .exec();
+    eprintln!("nicely: {}: {e}", argv[0]);
+    127
 }
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
