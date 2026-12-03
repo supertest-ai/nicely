@@ -35,6 +35,7 @@ impl Env {
     fn nicely(&self, args: &[&str]) -> Command {
         let mut c = Command::new(NICELY);
         c.args(args)
+            .env("NICELY", "1")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")
@@ -349,12 +350,63 @@ fn interactive_starts_at_once_on_credit_within_the_reserve() {
     assert!(finish(a, 10).success());
 }
 
+/// Off (NICELY unset or not 1): the command runs at its declared width, silently, touching nothing.
+#[test]
+fn when_off_it_runs_the_command_at_its_ceiling_silently_without_a_server_or_history() {
+    for setting in [None, Some("0"), Some("")] {
+        let e = Env::new("off", &["--pool", "4", "--mem-budget", "4000"]);
+        let mut c = e.nicely(&[
+            "--cpus",
+            "2..6",
+            "--mem-per-worker",
+            "100M",
+            "--key",
+            "k",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} {workers} {mem} $NICELY_CPUS; exit 3",
+        ]);
+        match setting {
+            Some(v) => c.env("NICELY", v),
+            None => c.env_remove("NICELY"),
+        };
+        let out = c.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{setting:?}: the command's exit code"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "6 6 600 6",
+            "{setting:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "{setting:?}: no output"
+        );
+        // The server never heard of it, and no memory history was written.
+        let log = e.read("server.jsonl");
+        assert!(
+            !log.contains("\"want\""),
+            "{setting:?}: the server saw a request: {log}"
+        );
+        assert!(
+            !e.dir.join("nicely").exists(),
+            "{setting:?}: history written"
+        );
+    }
+}
+
 #[test]
 fn without_a_server_it_runs_ungoverned_at_its_maximum() {
     let dir = PathBuf::from("/tmp").join(format!("lw-none-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let out = Command::new(NICELY)
         .args(["--cpus", "2..6", "--", "sh", "-c", "echo {cpus}"])
+        .env("NICELY", "1")
         .env("NICELY_SOCK", dir.join("missing"))
         .env("NICELY_CGROUP", "0")
         .env_remove("NICELY_PARENT")
@@ -709,6 +761,7 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
             "-c",
             &format!("{inner}; true"),
         ])
+        .env("NICELY", "1")
         .env("NICELY_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
         .env("NICELY_CGROUP", "0")
