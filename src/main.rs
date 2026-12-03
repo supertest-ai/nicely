@@ -1074,7 +1074,8 @@ impl Server {
         }
         let e = serde_json::Value::Object(m);
         if let Some(f) = &mut self.log {
-            let _ = writeln!(f, "{e}");
+            // One write per line, so a reader never sees half of one.
+            let _ = f.write_all(format!("{e}\n").as_bytes());
         }
         let line = serde_json::to_string(&snapshot::Line::Event(e)).unwrap();
         if self.recent.len() == 20 {
@@ -1485,7 +1486,7 @@ impl Server {
 
     fn log(&mut self, line: String) {
         if let Some(f) = &mut self.log {
-            let _ = writeln!(f, "{{\"t\":{},{}}}", now_ms(), line);
+            let _ = f.write_all(format!("{{\"t\":{},{}}}\n", now_ms(), line).as_bytes());
         }
     }
 
