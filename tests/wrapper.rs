@@ -689,9 +689,9 @@ fn lease_group_is_inherited_through_nested_wrappers() {
 #[test]
 fn without_lease_group_the_group_is_the_nearest_moon_ancestor() {
     let e = Env::new("moon", &["--pool", "4", "--mem-budget", "4000"]);
-    // A process named `moon` (a copy of bash) that runs a leased task.
+    // A process named `moon` (bash under that name; macOS kills a copied system binary).
     let moon = e.dir.join("moon");
-    fs::copy("/bin/bash", &moon).unwrap();
+    std::os::unix::fs::symlink("/bin/bash", &moon).unwrap();
     let script =
         format!("echo $$ > moonpid; {LEASE} --cpus 1 -- sh -c 'echo $LEASE_GROUP > got'; true");
     let c = Command::new(&moon)
