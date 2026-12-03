@@ -769,18 +769,20 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
         );
         sleep(Duration::from_millis(100));
     };
+    // The schema agents read: stable names, units in the name.
     for k in [
-        "t",
+        "schema",
+        "t_ms",
         "sched",
-        "nominal",
-        "pool",
-        "used",
-        "mem_budget",
-        "mem_reserved",
-        "mem_avail",
+        "cpus_nominal",
+        "cpus_pool",
+        "cpus_used",
+        "mem_budget_mb",
+        "mem_reserved_mb",
+        "mem_avail_mb",
         "load1",
-        "psi_cpu",
-        "pressure",
+        "psi_cpu_pct",
+        "mem_pressure",
         "mem_backstop",
         "head",
         "runs",
@@ -789,11 +791,23 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
     ] {
         assert!(snap.get(k).is_some(), "no {k:?} in {snap}");
     }
+    assert_eq!(snap["schema"], 1);
     assert_eq!(snap["sched"], "group");
     assert_eq!(
-        (snap["nominal"].as_u64(), snap["used"].as_u64()),
+        (snap["cpus_nominal"].as_u64(), snap["cpus_used"].as_u64()),
         (Some(4), Some(3))
     );
+    for k in [
+        "group",
+        "label",
+        "class",
+        "done",
+        "running",
+        "queued",
+        "finish_in_s",
+    ] {
+        assert!(snap["runs"][0].get(k).is_some(), "no run {k:?} in {snap}");
+    }
     let task = |label: &str| {
         snap["running"]
             .as_array()
@@ -806,7 +820,7 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
     let e2e = task("app:e2e");
     assert_eq!(e2e["run"], "feat/top-demo");
     assert_eq!(
-        (e2e["cpus"].as_u64(), e2e["mem"].as_u64()),
+        (e2e["cpus"].as_u64(), e2e["mem_mb"].as_u64()),
         (Some(2), Some(100))
     );
     assert_eq!(e2e["enforce"], "watchdog");
@@ -862,4 +876,149 @@ fn the_watch_stream_reports_an_oom_kill_with_its_grant_and_peak() {
     assert_eq!(oom["task"], "app:hog");
     assert_eq!(oom["grant_mb"], 100);
     assert!(oom["peak_mb"].as_u64().is_some_and(|p| p >= 356), "{oom}");
+}
+
+/// Stderr lines starting with `prefix`.
+fn lines_with(out: &std::process::Output, prefix: &str) -> Vec<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| l.starts_with(prefix))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
+    let e = Env::new(
+        "wait",
+        &["--pool", "2", "--mem-budget", "4000", "--sched", "easy"],
+    );
+    // A 2 s history for the holder, so the head gets a reservation time.
+    let c = e
+        .lease(&["--cpus", "2", "--key", "h", "--", "sleep", "2"])
+        .spawn()
+        .unwrap();
+    assert!(finish(c, 10).success());
+    let holder = e
+        .lease(&["--cpus", "2", "--key", "h", "--", "sleep", "3"])
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_millis(300));
+    let waiter = |target: &str| {
+        e.lease(&["--cpus", "2", "--", "sleep", "0.2"])
+            .env("MOON_TARGET", target)
+            .env("LEASE_WAIT_EVERY", "1") // seconds between lines; 15 by default
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let a = waiter("app:a");
+    sleep(Duration::from_millis(200));
+    let b = waiter("app:b");
+    let (a, b) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
+    assert!(finish(holder, 10).success());
+    assert!(a.status.success() && b.status.success());
+
+    let wa = lines_with(&a, "lease: waiting");
+    let first = wa
+        .first()
+        .unwrap_or_else(|| panic!("no wait line: {}", String::from_utf8_lossy(&a.stderr)));
+    assert!(first.starts_with("lease: waiting for 2 cpu"), "{first}");
+    assert!(first.contains("position 1, blocked by cpu"), "{first}");
+    assert!(first.contains("expected start ~"), "{first}");
+    // About one a second over ~2.5 s of waiting, not one per server tick or more.
+    assert!((1..=3).contains(&wa.len()), "{wa:?}");
+    let ga = lines_with(&a, "lease: granted");
+    assert!(
+        ga.len() == 1 && ga[0].starts_with("lease: granted 2 cpu") && ga[0].contains(" after "),
+        "{ga:?}"
+    );
+
+    let wb = lines_with(&b, "lease: waiting");
+    assert!(
+        wb.iter()
+            .any(|l| l.contains("position 2, blocked by reservation for ")
+                && l.contains("› app:a")
+                && l.contains("expected start ≥")),
+        "{wb:?}"
+    );
+}
+
+#[test]
+fn a_task_granted_at_once_prints_nothing() {
+    let e = Env::new("quiet", &["--pool", "2", "--mem-budget", "4000"]);
+    let out = e
+        .lease(&["--cpus", "1", "--", "true"])
+        .env("LEASE_WAIT_EVERY", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
+fn status_brief_is_one_line_per_run_and_task() {
+    let e = Env::new(
+        "brief",
+        &["--pool", "2", "--mem-budget", "4000", "--sched", "easy"],
+    );
+    let x = e
+        .lease(&["--cpus", "2", "--", "sleep", "3"])
+        .env("MOON_TARGET", "app:x")
+        .env("LEASE_LABEL", "r1")
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_millis(300));
+    let y = e
+        .lease(&["--cpus", "2", "--mem", "300M", "--", "true"])
+        .env("MOON_TARGET", "app:y")
+        .env("LEASE_LABEL", "r2")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while status_json(&e)["queue"]
+        .as_array()
+        .is_none_or(|q| q.is_empty())
+    {
+        assert!(t.elapsed() < Duration::from_secs(3), "y never queued");
+        sleep(Duration::from_millis(50));
+    }
+    let q = &status_json(&e)["queue"][0];
+    assert_eq!(
+        (q["blocked"].as_str(), q["need_cpus"].as_u64()),
+        (Some("cpu"), Some(2))
+    );
+    assert!(
+        q.get("why").is_some() && q.get("start_in_s").is_some(),
+        "{q}"
+    );
+
+    let out = Command::new(LEASE)
+        .args(["status", "--brief"])
+        .env("LEASE_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "{text}");
+    assert!(lines[0].starts_with("lease: easy · CPU 2/2"), "{text}");
+    assert!(
+        lines[1].starts_with("run r1 (") && lines[1].contains("1 running"),
+        "{text}"
+    );
+    assert!(lines[2].starts_with("  running app:x 2 cpu"), "{text}");
+    assert!(
+        lines[3].starts_with("run r2 (") && lines[3].contains("1 queued"),
+        "{text}"
+    );
+    assert!(
+        lines[4].starts_with("  queued #1 app:y 2 cpu / 300M")
+            && lines[4].contains("blocked by cpu"),
+        "{text}"
+    );
+    for c in [x, y] {
+        assert!(finish(c, 10).success());
+    }
 }
