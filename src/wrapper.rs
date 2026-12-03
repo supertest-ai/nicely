@@ -10,10 +10,12 @@
 //! instead of asking the machine. So it never waits on the pool while its parent holds a grant (no
 //! hold-and-wait).
 //!
-//! Linux: CMD runs in a systemd user scope sized to the grant: CPUQuota = cpus, MemoryHigh = mem,
-//! MemoryMax = 1.5 x mem, MemorySwapMax = 0. Past the cap the kernel kills inside the task; without
-//! swap off, MemoryHigh alone only throttles and swaps the task for minutes. LEASE_CGROUP=0 turns
-//! the scope off. macOS: the grant is advisory.
+//! Linux: CMD runs in a systemd user scope sized to the grant: CPUQuota = cpus, MemoryMax = 1.5 x mem,
+//! MemorySwapMax = 0. Past the cap the kernel OOM-kills inside the task, and the wrapper says so and
+//! exits non-zero. There is no MemoryHigh: past it the kernel throttles the task in D state
+//! indefinitely when there is nothing to reclaim. Measured on a 24-core Linux host: 11 minutes stuck at
+//! 110 MB with memory.high=100M, memory.max=150M and swap off, never reaching max. LEASE_CGROUP=0
+//! turns the scope off. macOS: the grant is advisory.
 use crate::pool::{self, Grant, Want};
 use crate::{class, runtime_dir, sock_path, supervise};
 use std::collections::VecDeque;
@@ -153,17 +155,25 @@ pub fn main(args: &[String]) -> i32 {
                 .replace("{mem}", &mem)
         })
         .collect();
-    if cfg!(target_os = "linux")
+    let unit = format!("lease-{}", std::process::id());
+    let scoped = cfg!(target_os = "linux")
         && std::env::var("LEASE_CGROUP").as_deref() != Ok("0")
-        && on_path("systemd-run")
-    {
-        let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "-p"]
-            .map(String::from)
-            .into();
+        && on_path("systemd-run");
+    if scoped {
+        let mut pre: Vec<String> = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "-q",
+            "--unit",
+            &unit,
+            "-p",
+        ]
+        .map(String::from)
+        .into();
         pre.push(format!("CPUQuota={}%", grant.cpus * 100));
         if grant.mem > 0 {
             for p in [
-                format!("MemoryHigh={}M", grant.mem),
                 format!("MemoryMax={}M", grant.mem * 3 / 2),
                 "MemorySwapMax=0".into(),
             ] {
@@ -188,9 +198,61 @@ pub fn main(args: &[String]) -> i32 {
         .env("LEASE_WORKERS", &n)
         .env("LEASE_MEM_MB", &mem)
         .env("LEASE_PARENT", &sub);
-    let rc = supervise(stream, c);
+    // The scope's memory.peak is gone with the scope: sample it while the task runs.
+    let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if scoped {
+        let (peak, uid) = (peak.clone(), unsafe { libc::getuid() });
+        let f = format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope/memory.peak"
+        );
+        thread::spawn(move || {
+            loop {
+                if let Some(b) = std::fs::read_to_string(&f)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                {
+                    peak.fetch_max(b >> 20, std::sync::atomic::Ordering::Relaxed);
+                }
+                thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+    }
+    let mut rc = supervise(stream, c);
     let _ = std::fs::remove_file(&sub);
+    if scoped && oom_killed(&unit) {
+        // Otherwise it looks like a flaky test: say why it died.
+        let cap = grant.mem * 3 / 2;
+        let seen = peak.load(std::sync::atomic::Ordering::Relaxed);
+        let peak = if seen > 0 {
+            format!("{seen} MB")
+        } else {
+            format!(">= {cap} MB")
+        };
+        eprintln!(
+            "lease: killed, exceeded memory grant {} MB (cap {cap} MB, peak {peak})",
+            grant.mem
+        );
+        rc = if rc == 0 { 137 } else { rc };
+    }
     rc
+}
+
+/// After the task: did the kernel OOM-kill in its scope? (systemd keeps a failed scope with
+/// Result=oom-kill until reset; reset it.)
+fn oom_killed(unit: &str) -> bool {
+    let scope = format!("{unit}.scope");
+    let out = Command::new("systemctl")
+        .args(["--user", "show", "-p", "Result", &scope])
+        .output();
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", &scope])
+        .stderr(std::process::Stdio::null())
+        .status();
+    out.is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l == "Result=oom-kill")
+    })
 }
 
 fn refused(line: &str) -> i32 {

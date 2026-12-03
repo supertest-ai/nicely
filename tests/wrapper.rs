@@ -362,3 +362,30 @@ fn without_a_server_it_runs_ungoverned_at_its_maximum() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("ungoverned"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
+    let e = Env::new("oom", &["--pool", "2", "--mem-budget", "1000"]);
+    // Granted 100 MB (cap 150 MB, no swap); allocates 400 MB.
+    let out = e
+        .lease(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--",
+            "python3",
+            "-c",
+            "b = bytearray(400 << 20); b[::4096] = b'x' * len(b[::4096])",
+        ])
+        .env("LEASE_CGROUP", "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("lease: killed, exceeded memory grant 100 MB"),
+        "{err}"
+    );
+}
