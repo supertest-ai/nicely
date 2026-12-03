@@ -413,13 +413,14 @@ pub fn main(args: &[String]) -> i32 {
                             .map_or(0, |b| b >> 20)
                     } else {
                         let (kb, pids) = task_mem_kb(pgid);
+                        let own_peak = largest_peak_kb(&pids);
                         if cap > 0 && (kb >> 10) as usize > cap && !over.swap(true, Relaxed) {
                             unsafe { libc::killpg(pgid, libc::SIGKILL) };
                             for p in pids {
                                 unsafe { libc::kill(p, libc::SIGKILL) };
                             }
                         }
-                        kb >> 10
+                        kb.max(own_peak) >> 10
                     };
                     peak.fetch_max(mb, Relaxed);
                     thread::sleep(Duration::from_millis(200));
@@ -427,16 +428,26 @@ pub fn main(args: &[String]) -> i32 {
             });
         }
     };
+    let reaped_before = reaped_peak_mb();
     let started = std::time::Instant::now();
     // Kept open past DONE, to report a kill before the server sees the socket close.
     let mut report = stream.as_ref().and_then(|s| s.try_clone().ok());
     let mut rc = supervise(stream, c, watch);
     let dur_ms = started.elapsed().as_millis() as u64;
     let _ = std::fs::remove_file(&sub);
-    // The sampler can miss a short peak on a busy machine; the kernel's high-water mark for the
-    // reaped tree can't. It's the largest single process, a lower bound on the tree's peak, so
-    // the max of the two is still never more than the task really used.
-    let peak = peak.load(Relaxed).max(reaped_peak_mb());
+    // Linux: the sampler can miss a short peak on a busy machine; the kernel's high-water mark for
+    // the reaped tree can't. It's the largest single process, a floor under the tree's peak, and it
+    // survives exec, so it counts only if it rose during the task. macOS: its resident size counts
+    // clean file pages, which phys_footprint leaves out; there the sampler reads each process's own
+    // high-water mark instead (largest_peak_kb).
+    let reaped = if cfg!(target_os = "macos") {
+        0
+    } else {
+        Some(reaped_peak_mb())
+            .filter(|&r| r > reaped_before)
+            .unwrap_or(0)
+    };
+    let peak = peak.load(Relaxed).max(reaped);
     let killed = over.load(Relaxed) || (scoped && oom_killed(&unit));
     if killed {
         // Otherwise it looks like a flaky test: say why it died.
@@ -606,6 +617,26 @@ fn run_off(want: &Want, cmd: &[String]) -> i32 {
         .exec();
     eprintln!("nicely: {}: {e}", argv[0]);
     127
+}
+
+/// macOS: the largest phys_footprint high-water mark (KB) of any of `pids`, so a peak between two
+/// samples still counts. One process's peak is a floor under the tree's, so it never over-reports.
+/// (A process that lives less than a sample interval is still missed.)
+#[cfg(target_os = "macos")]
+fn largest_peak_kb(pids: &[i32]) -> u64 {
+    pids.iter()
+        .filter_map(|&p| {
+            let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+            (unsafe { libc::proc_pid_rusage(p, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) } == 0)
+                .then_some(ru.ri_lifetime_max_phys_footprint >> 10)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn largest_peak_kb(_: &[i32]) -> u64 {
+    0
 }
 
 /// The largest resident size, MB, of any descendant this process has reaped (directly, or through
@@ -882,6 +913,38 @@ mod tests {
         assert!(ok);
         let after = reaped_peak_mb();
         assert!(after >= 300, "{after} MB");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_processs_own_peak_outlasts_the_memory_it_freed() {
+        // A child touches 300 MB, frees it, says so and waits: its footprint now is small, but its
+        // own high-water mark, which the sampler reads, still has the 300 MB.
+        let d = std::env::temp_dir().join(format!("nicely-own-peak-{}", std::process::id()));
+        let _ = std::fs::remove_file(&d);
+        let mut child = Command::new("python3")
+            .args([
+                "-c",
+                "import mmap, os, sys, time\nm = mmap.mmap(-1, 300 << 20); m[::4096] = b'x' * len(m[::4096]); m.close()\nopen(sys.argv[1], 'w').close()\nwhile os.path.exists(sys.argv[1]): time.sleep(0.02)",
+                &d.display().to_string(),
+            ])
+            .spawn()
+            .unwrap();
+        let t = std::time::Instant::now();
+        while !d.exists() {
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "hang guard: never freed"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pid = child.id() as i32;
+        let (now_kb, _) = task_mem_kb(pid);
+        let own = largest_peak_kb(&[pid]);
+        let _ = std::fs::remove_file(&d);
+        child.wait().unwrap();
+        assert!(now_kb >> 10 < 100, "footprint now {} MB", now_kb >> 10);
+        assert!(own >> 10 >= 300, "own peak {} MB", own >> 10);
     }
 
     #[test]
