@@ -391,3 +391,73 @@ fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
         "{err}"
     );
 }
+
+/// A python one-liner that keeps MB megabytes resident (touched), then holds them for SECS.
+fn hog(mb: u32, secs: f32) -> String {
+    format!("import time; b = bytearray({mb} << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep({secs})")
+}
+
+#[test]
+fn memory_history_replaces_the_declaration_within_a_few_runs() {
+    let e = Env::new("hist", &["--pool", "4", "--mem-budget", "8000"]);
+    // Declared 50 MB per worker; really ~200 MB. Each run records its grant ({mem}) first.
+    let script = format!("echo {{mem}} >> m; python3 -c \"{}\"", hog(200, 0.8));
+    for _ in 0..4 {
+        let c = e
+            .lease(&["--cpus", "1", "--mem-per-worker", "50M", "--key", "conv", "--", "sh", "-c", &script])
+            .env("XDG_STATE_HOME", &e.dir)
+            .spawn()
+            .unwrap();
+        assert!(finish(c, 20).success());
+    }
+    let m: Vec<u64> = e.read("m").lines().map(|l| l.parse().unwrap()).collect();
+    assert_eq!(m[0], 50, "cold start uses the declaration: {m:?}");
+    assert!(m[1] >= 200 && m[1] <= 400, "second run uses the measured peak plus headroom: {m:?}");
+    assert!(m[3].abs_diff(m[2]) * 5 <= m[2], "converged: {m:?}");
+}
+
+#[test]
+fn the_watchdog_kills_a_task_over_its_memory_cap_and_says_so() {
+    // No cgroup (macOS, or LEASE_CGROUP=0): the wrapper polls the task's tree.
+    let e = Env::new("wd", &["--pool", "2", "--mem-budget", "4000"]);
+    let t = Instant::now();
+    let out = e
+        .lease(&["--cpus", "1", "--mem", "100M", "--key", "wd", "--", "python3", "-c", &hog(600, 10.0)])
+        .env("XDG_STATE_HOME", &e.dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("lease: killed, exceeded memory grant 100 MB"), "{err}");
+    assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+}
+
+#[test]
+fn the_watchdog_also_catches_a_reparented_descendant() {
+    let e = Env::new("orphan", &["--pool", "2", "--mem-budget", "4000"]);
+    // The hog is double-forked: its parent exits, so it leaves the tree, but not the process group.
+    let script = format!("(python3 -c \"{}\" & echo $! > pid) ; sleep 10", hog(600, 10.0));
+    let out = e.lease(&["--cpus", "1", "--mem", "100M", "--", "sh", "-c", &script]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("lease: killed, exceeded memory grant"), "{err}");
+    let pid: i32 = e.read("pid").parse().unwrap();
+    sleep(Duration::from_millis(300));
+    assert!(unsafe { libc::kill(pid, 0) } != 0, "the reparented hog survived");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn classes_map_to_qos_clamps_on_macos() {
+    let e = Env::new("qos", &["--pool", "2", "--mem-budget", "4000"]);
+    for (cls, f) in [("background", "bg"), ("gate", "gt"), ("interactive", "ia")] {
+        let c = e
+            .lease(&["--cpus", "1", "--class", cls, "--", "sh", "-c", &format!("ps -o pri= -p $$ > {f}")])
+            .spawn()
+            .unwrap();
+        assert!(finish(c, 10).success());
+    }
+    // ps priority: background clamp (darwinbg) 4, utility clamp 20, unclamped 31.
+    assert_eq!(e.read("bg"), "4");
+    assert_eq!(e.read("gt"), "20");
+    assert_eq!(e.read("ia"), "31");
+}

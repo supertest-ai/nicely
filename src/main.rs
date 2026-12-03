@@ -1601,6 +1601,46 @@ mod tests {
     }
 
     #[test]
+    fn under_memory_pressure_new_grants_get_no_memory() {
+        let mut s = Server::new(8, 0);
+        s.mem_budget = 4000;
+        let mut peers = vec![];
+        let mut task = |s: &mut Server, id: u64, mem_fixed: usize| {
+            let (a, b) = UnixStream::pair().unwrap();
+            peers.push(b);
+            let want = pool::Want { cpu_min: 1, cpu_max: 1, mem_per_worker: 0, mem_fixed };
+            s.seq += 1;
+            s.tasks.insert(
+                id,
+                Task {
+                    want,
+                    rank: 1,
+                    class: "gate".into(),
+                    grant: None,
+                    stream: a,
+                    pgid: None,
+                    done: false,
+                    peak_kb: 0,
+                    seq: s.seq,
+                    asked: Instant::now(),
+                },
+            );
+        };
+        task(&mut s, 1, 500);
+        s.schedule_tasks();
+        assert!(s.tasks[&1].grant.is_some());
+        s.mem_pressured = true;
+        task(&mut s, 2, 500); // wants memory: waits while the machine is under pressure
+        task(&mut s, 3, 0); // wants none: still runs
+        s.schedule_tasks();
+        assert!(s.tasks[&2].grant.is_none());
+        s.tasks.remove(&2);
+        s.schedule_tasks();
+        assert!(s.tasks[&3].grant.is_some());
+        drop(peers);
+    }
+
+    #[test]
     fn water_fill() {
         // Two equal gate leases split 14 evenly.
         assert_eq!(
