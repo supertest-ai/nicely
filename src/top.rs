@@ -1,6 +1,6 @@
 //! `nicely top`: a live view of the server (ratatui), fed by its WATCH stream. It shows what the server
 //! sends and computes nothing the server already knows.
-use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur};
+use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur, share};
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -142,15 +142,7 @@ pub fn render(f: &mut Frame, app: &App) {
     .areas(f.area());
 
     // Header: CPUs, memory, load and pressure.
-    let pool = if snap.pool < snap.nominal {
-        format!(
-            " (pool {}: −{} feedback)",
-            snap.pool,
-            snap.nominal - snap.pool
-        )
-    } else {
-        String::new()
-    };
+    let share = share(snap);
     let psi = snap
         .psi_cpu
         .map_or_else(String::new, |p| format!(" · psi cpu {p:.0}%"));
@@ -162,18 +154,19 @@ pub fn render(f: &mut Frame, app: &App) {
     f.render_widget(
         Paragraph::new(vec![
             Line::from(format!(
-                "{} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB · {:.1} GB free",
+                "{} · CPU {}/{}{share} · mem {:.1}/{:.1} GB",
                 snap.sched,
                 snap.used,
                 snap.nominal,
                 snap.mem_reserved as f64 / 1000.0,
                 snap.mem_budget as f64 / 1000.0,
-                snap.mem_avail as f64 / 1000.0
             ))
             .bold(),
             Line::from(format!(
-                "nicely top · load {:.1}{psi} · pressure {}{backstop} · ↑↓ enter q",
-                snap.load1, snap.pressure
+                "load {:.1}{psi} · pressure {}{backstop} · {:.1} GB free · ↑↓ enter q",
+                snap.load1,
+                snap.pressure,
+                snap.mem_avail as f64 / 1000.0
             )),
         ]),
         hdr,

@@ -16,9 +16,12 @@
 //!
 //! Feedback (`--feedback`): every second the server measures busy cores machine-wide and subtracts the
 //! cores its leases' process trees used; what is left (minus `--baseline`) is ungoverned demand. Median of
-//! the last 5 s, then smoothed over ~10 s, it sets the pool's effective size, nominal - ambient, never below `--floor`, changed only
+//! the last 5 s, then smoothed over ~10 s, it sets the pool's effective size, nominal - ambient, changed only
 //! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
-//! tokens; tokens over the new size are debt until released.
+//! tokens; tokens over the new size are debt until released. Outside load is one more tenant: the pool never
+//! shrinks below an equal share of the machine (nominal / TENANTS), so governed work keeps progressing however
+//! much the outside wants, and gets everything it can use when the outside is quiet. Only CPU is shared this
+//! way: the memory budget never bends (memory is what fails; CPU contention only slows).
 //!
 //! Task grants (`nicely --cpus A..B [--mem-per-worker M] [--mem F] -- cmd {cpus}`, see wrapper.rs): a
 //! leaf task asks for CPUs and memory and blocks until at least its minimum fits; the grant comes out
@@ -48,6 +51,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TICK: Duration = Duration::from_millis(20);
 const SHRINK_DWELL: u32 = 5;
+/// Tenants sharing the CPUs under outside load: the governed work (ordered among itself by the
+/// queue) and everything else on the machine.
+const TENANTS: usize = 2;
 const GROW_DWELL: u32 = 15;
 const BAND: usize = 2;
 /// 1 - exp(-1/10): a 10 s time constant at one sample a second, like PSI's avg10.
@@ -117,10 +123,10 @@ struct Ctl {
 }
 
 impl Ctl {
-    fn new(nominal: usize, floor: usize, baseline: f64) -> Self {
+    fn new(nominal: usize, baseline: f64) -> Self {
         Ctl {
             nominal,
-            floor: floor.clamp(1, nominal),
+            floor: (nominal / TENANTS).max(1),
             baseline,
             recent: [0.0; 5].into(), // start from idle
             ambient: 0.0,
@@ -717,7 +723,7 @@ impl Server {
             pool,
             free: pool as isize,
             reserve,
-            ctl: Ctl::new(pool, (pool / 4).max(1), 0.0),
+            ctl: Ctl::new(pool, 0.0),
             feedback: false,
             last_cpu: None,
             tasks: HashMap::new(),
@@ -963,11 +969,12 @@ impl Server {
         self.tasks.get_mut(&id).unwrap().blocked = Some(b);
     }
 
-    /// A rigid request: its full width (clamped to the pool, so an oversized one can run alone)
-    /// and memory (clamped to the budget).
+    /// A rigid request: its full width, clamped to the pool as it is now (a task wider than the
+    /// governed share starts at the share's width rather than wait for outside load to go), and its
+    /// memory for that width (clamped to the budget).
     fn rigid(&self, id: u64) -> pool::Grant {
         let w = &self.tasks[&id].want;
-        let cpus = w.cpu_max.min(self.ctl.nominal).max(1);
+        let cpus = w.cpu_max.min(self.pool).max(1);
         pool::Grant {
             cpus,
             mem: (w.mem_fixed + cpus * w.mem_per_worker).min(self.mem_budget),
@@ -1273,6 +1280,7 @@ impl Server {
             sched: sched.into(),
             nominal: self.ctl.nominal,
             pool: self.pool,
+            outside: self.ctl.ambient,
             used: (self.pool as isize - self.free).max(0) as usize,
             mem_budget: self.mem_budget,
             mem_reserved: self.reserved_mb(),
@@ -1942,7 +1950,7 @@ fn serve(mut s: Server) -> io::Result<()> {
         .map(|p| OpenOptions::new().create(true).append(true).open(p))
         .transpose()?;
     eprintln!(
-        "nicely: serving {} tokens on {} (reserve {}, feedback {}, floor {}, baseline {})",
+        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {})",
         s.pool,
         sock.display(),
         s.reserve,
@@ -2402,7 +2410,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--idle-exit SECS]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely bench [ITERS]"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--idle-exit SECS]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely bench [ITERS]"
     );
     exit(64)
 }
@@ -2417,8 +2425,7 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| usage())
             };
-            let (mut pool, mut reserve, mut floor, mut baseline, mut feedback) =
-                (nproc, None, None, 0.0, false);
+            let (mut pool, mut reserve, mut baseline, mut feedback) = (nproc, None, 0.0, false);
             let mut budget = None;
             let mut idle_exit = 600.0;
             let (mut easy, mut grouped) = (false, false);
@@ -2427,10 +2434,17 @@ fn main() {
                 match args[i].as_str() {
                     "--pool" => pool = num(i + 1) as usize,
                     "--reserve" => reserve = Some(num(i + 1) as usize),
-                    "--floor" => floor = Some(num(i + 1) as usize),
                     "--baseline" => baseline = num(i + 1),
                     "--mem-budget" => budget = Some(num(i + 1) as usize),
                     "--idle-exit" => idle_exit = num(i + 1),
+                    // Retired: the governed share's floor is half the machine (see Ctl). Accepted so
+                    // a machine's NICELY_SERVE_ARGS from an older version still starts a server.
+                    "--floor" => {
+                        let _ = num(i + 1);
+                        eprintln!(
+                            "nicely serve: --floor is ignored; the governed share is at least half the machine"
+                        );
+                    }
                     "--sched" => match args.get(i + 1).map(String::as_str) {
                         Some("easy") => easy = true,
                         Some("group") => (easy, grouped) = (true, true),
@@ -2450,7 +2464,7 @@ fn main() {
                 usage()
             }
             let mut s = Server::new(pool, reserve.unwrap_or((pool / 8).max(1)));
-            s.ctl = Ctl::new(pool, floor.unwrap_or((pool / 4).max(1)), baseline);
+            s.ctl = Ctl::new(pool, baseline);
             s.feedback = feedback;
             s.easy = easy;
             s.grouped = grouped;
@@ -3109,8 +3123,8 @@ pub(crate) mod tests {
         group_task(&mut s, &mut p, 1, 1, "A", 1, 60, Some(0));
         s.tasks.get_mut(&1).unwrap().grant = Some(pool::Grant { cpus: 1, mem: 3000 });
         s.mem_budget = 4000;
-        // Wider than the pool and needing more memory than is left: CPUs are free, memory isn't.
-        easy_task(&mut s, &mut p, 2, 1, 12, 2000, 60, None);
+        // 6 of the share's 7 CPUs are free, 1000 MB of memory: it waits for memory, not CPUs.
+        easy_task(&mut s, &mut p, 2, 1, 6, 2000, 60, None);
         s.tasks.get_mut(&2).unwrap().group = "A".into();
         s.join_group(2);
         s.schedule_tasks();
@@ -3118,17 +3132,18 @@ pub(crate) mod tests {
         assert_eq!(why(&s.snapshot(), 2).0, "mem");
         s.end_task(1);
         s.schedule_tasks();
-        assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 7, mem: 2000 }));
+        assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 6, mem: 2000 }));
     }
 
     #[test]
     fn the_snapshot_reports_outside_load_and_the_governed_share() {
-        let mut s = grouped(24);
+        let mut s = grouped(14);
         outside_load(&mut s, 11.0, 120);
         let snap = s.snapshot();
-        assert_eq!(snap.pool, 13);
+        assert_eq!(snap.pool, 7);
         assert!((snap.outside - 11.0).abs() < 0.5, "{}", snap.outside);
-        assert!(snapshot::brief(&snap).contains("outside load 11 cores, governed share 13"));
+        let b = snapshot::brief(&snap);
+        assert!(b.contains("outside load 11 cores, governed share 7"), "{b}");
     }
 
     #[test]

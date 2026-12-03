@@ -13,12 +13,16 @@ pub struct Snapshot {
     pub t: u64,
     /// fifo | easy | group
     pub sched: String,
-    /// CPUs: the nominal pool, the pool now (smaller while the feedback loop sees other load),
-    /// and how many are granted.
+    /// CPUs: the nominal pool, the pool now (the governed share: smaller while the feedback loop
+    /// sees outside load), and how many are granted.
     #[serde(rename = "cpus_nominal")]
     pub nominal: usize,
     #[serde(rename = "cpus_pool")]
     pub pool: usize,
+    /// Busy cores outside governed work (smoothed). Under outside load the pool is the governed
+    /// share: nominal - outside, never below half the machine.
+    #[serde(rename = "cpus_outside", default)]
+    pub outside: f64,
     #[serde(rename = "cpus_used")]
     pub used: usize,
     /// Memory in MB: budget, reserved by grants, what the OS reports available.
@@ -158,14 +162,22 @@ pub fn start_text(start_in_s: Option<f64>, at_least: bool) -> String {
     }
 }
 
+/// " · outside load 11 cores, governed share 13" while the feedback loop has shrunk the pool.
+pub fn share(s: &Snapshot) -> String {
+    if s.pool < s.nominal {
+        format!(
+            " · outside load {:.0} cores, governed share {}",
+            s.outside, s.pool
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// `nicely status --brief`: a header, then one line per run and per task under it, compact enough to
 /// paste into an agent's context.
 pub fn brief(s: &Snapshot) -> String {
-    let pool = if s.pool < s.nominal {
-        format!(" (pool {} after feedback)", s.pool)
-    } else {
-        String::new()
-    };
+    let pool = share(s);
     let mut out = format!(
         "nicely: {} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB · load {:.1} · pressure {}{}\n",
         s.sched,
