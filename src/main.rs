@@ -1892,9 +1892,13 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                 }),
                 _ => None,
             },
-            ["WATCH"] => Some(Ev::Watch {
-                stream: stream.try_clone().unwrap(),
-            }),
+            ["WATCH"] => {
+                // A watcher (`nicely top`) reconnects when the server goes: it doesn't keep it up.
+                live.take();
+                Some(Ev::Watch {
+                    stream: stream.try_clone().unwrap(),
+                })
+            }
             ["SHUTDOWN_IF_IDLE"] => {
                 // The one asking doesn't keep the server up.
                 live.take();
@@ -2241,22 +2245,37 @@ impl Door {
     }
 }
 
-/// Leaves the socket only if nobody is on it or about to be, and returns the wrappers' start lock,
-/// to hold until this server is gone: a wrapper that finds no socket then waits for that, instead of
-/// starting a server that can't take the socket yet. The socket is moved aside rather than removed
-/// first, so it can be put back if a client got in meanwhile.
-fn try_leave(sock: &std::path::Path, door: &Door) -> Option<File> {
-    let start = File::create(sock.with_extension("start")).ok()?;
-    if unsafe { libc::flock(start.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+/// Leaves the socket only if nobody is on it or about to be, and returns the wrappers' start lock
+/// (if its directory is still there), to hold until this server is gone: a wrapper that finds no
+/// socket then waits for that, instead of starting a server that can't take the socket yet. The
+/// socket is moved aside rather than removed first, so it can be put back if a client got in
+/// meanwhile.
+fn try_leave(sock: &std::path::Path, door: &Door) -> Option<Option<File>> {
+    // Without its directory (removed at logout, say) there's no start lock to hold: nobody can
+    // start a server there either.
+    let start = File::create(sock.with_extension("start")).ok();
+    if let Some(f) = &start
+        && unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+    {
         return None; // a wrapper is starting or connecting
     }
     let aside = sock.with_extension("leaving");
-    std::fs::rename(sock, &aside).ok()?;
-    if !door.quiet() {
-        let _ = std::fs::rename(&aside, sock);
-        return None;
+    match std::fs::rename(sock, &aside) {
+        Ok(()) if !door.quiet() => {
+            let _ = std::fs::rename(&aside, sock);
+            return None;
+        }
+        Ok(()) => {
+            let _ = std::fs::remove_file(&aside);
+        }
+        // The socket is gone (a tmp cleaner, say): nobody new can connect, so leave once quiet.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !door.quiet() {
+                return None;
+            }
+        }
+        Err(_) => return None,
     }
-    let _ = std::fs::remove_file(&aside);
     Some(start)
 }
 
