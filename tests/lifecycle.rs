@@ -127,6 +127,14 @@ fn the_server_records_its_identity() {
 }
 
 #[test]
+fn a_server_started_with_the_retired_floor_flag_still_starts() {
+    // `--floor` was a tuned pool floor; the governed share's floor is now half the machine. A
+    // machine's NICELY_SERVE_ARGS may still carry it, so it's accepted and ignored.
+    let e = Env::new("floor", &["--pool", "4", "--floor", "2"]);
+    assert!(e.identity().is_some());
+}
+
+#[test]
 fn sigterm_is_a_clean_exit() {
     let mut e = Env::new("term", &[]);
     unsafe { libc::kill(e.server.id() as i32, libc::SIGTERM) };

@@ -508,7 +508,8 @@ mod tests {
                 t: 1_000_000,
                 sched: "group".into(),
                 nominal: 24,
-                pool: 22,
+                pool: 13,
+                outside: 11.2,
                 used: 19,
                 mem_budget: 9000,
                 mem_reserved: 6100,
@@ -539,7 +540,7 @@ mod tests {
             &serde_json::json!({"t": 999_500, "ev": "oom", "id": 9, "run": "fix-auth",
             "task": "web:build", "grant_mb": 300, "peak_mb": 712}),
         );
-        app.push_event(&serde_json::json!({"t": 999_800, "ev": "resize", "from": 24, "to": 22}));
+        app.push_event(&serde_json::json!({"t": 999_800, "ev": "resize", "from": 24, "to": 13}));
         app
     }
 
@@ -547,14 +548,14 @@ mod tests {
     fn renders_every_panel_in_80x24() {
         let s = text(&fixture());
         for want in [
-            "19/24",      // CPUs used of nominal
-            "pool 22",    // shrunk by the feedback loop
-            "6.1/9.0 GB", // memory reserved / budget
-            "load 12.3",  //
-            "fix-login",  // a run
-            "4/1/1",      // done / running / queued
-            "2/1/1",      // the second run, also visible
-            "3m05s",      // its expected finish
+            "19/24",                                    // CPUs used of nominal
+            "outside load 11 cores, governed share 13", // the feedback loop's fair share
+            "6.1/9.0 GB",                               // memory reserved / budget
+            "load 12.3",                                //
+            "fix-login",                                // a run
+            "4/1/1",                                    // done / running / queued
+            "2/1/1",                                    // the second run, also visible
+            "3m05s",                                    // its expected finish
             "web:e2e",
             "2.1/3.0G", // peak vs grant
             "1m35s/4m00s",

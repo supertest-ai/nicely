@@ -2627,15 +2627,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn feedback_shrinks_after_dwell_stops_at_floor_and_grows_back() {
-        let mut c = Ctl::new(14, 4, 0.0);
+    fn outside_load_shrinks_the_pool_to_an_equal_share_and_no_further_then_it_grows_back() {
+        let mut c = Ctl::new(14, 0.0);
         let mut pool = 14;
-        // 10 ungoverned busy threads: nothing happens before the shrink dwell, then the pool shrinks
-        // to 14 - 10 = 4, and no further under 20 (the floor).
-        let ch = drive(&mut c, &mut pool, 10.0, 120);
+        // 5 ungoverned busy threads: nothing happens before the shrink dwell, then 14 - 5 = 9.
+        let ch = drive(&mut c, &mut pool, 5.0, 120);
         assert!(ch[0].0 + 1 >= SHRINK_DWELL as usize, "{ch:?}");
-        assert_eq!(pool, 4);
+        assert_eq!(pool, 9);
+        // Outside load is one more tenant: two tenants, so governed work keeps half the cores
+        // however much the outside wants (10 or 20 busy threads).
+        drive(&mut c, &mut pool, 10.0, 120);
+        assert_eq!(pool, 7);
         assert!(drive(&mut c, &mut pool, 20.0, 60).is_empty());
+        assert_eq!(pool, 7);
         // Ambient gone: back to the nominal size, growth slower than shrinking.
         let ch = drive(&mut c, &mut pool, 0.0, 300);
         assert_eq!(pool, 14);
@@ -2643,9 +2647,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn without_outside_load_the_pool_is_the_whole_machine() {
+        let mut c = Ctl::new(24, 0.0);
+        let mut pool = 24;
+        assert!(drive(&mut c, &mut pool, 0.0, 300).is_empty());
+        assert_eq!((pool, c.target()), (24, 24));
+    }
+
+    #[test]
     fn feedback_settles_under_noise() {
         // Ambient 3 +- 1.5 per sample for ~33 min: the pool steps down and then never reverses.
-        let mut c = Ctl::new(14, 4, 0.0);
+        let mut c = Ctl::new(14, 0.0);
         let (mut pool, mut x) = (14, 1u32);
         let mut changes = vec![];
         for i in 0..2000 {
@@ -2667,7 +2679,7 @@ pub(crate) mod tests {
     fn short_bursts_are_not_pressure() {
         // Bursts of 100 busy cores lasting 1-2 samples, every 6 s, over an idle background
         // (seen on a busy laptop): the pool never moves.
-        let mut c = Ctl::new(14, 4, 0.0);
+        let mut c = Ctl::new(14, 0.0);
         let pool = 14;
         for i in 0..600 {
             let a = if i % 6 == 0 || i % 12 == 1 {
@@ -2682,7 +2694,7 @@ pub(crate) mod tests {
 
     #[test]
     fn baseline_is_not_pressure() {
-        let mut c = Ctl::new(14, 4, 2.5);
+        let mut c = Ctl::new(14, 2.5);
         let mut pool = 14;
         assert!(drive(&mut c, &mut pool, 2.5, 120).is_empty());
     }
@@ -3061,6 +3073,64 @@ pub(crate) mod tests {
         assert_eq!(runs, vec!["B", "C"]);
     }
 
+    /// One second of the feedback loop seeing `outside` busy cores that aren't ours.
+    fn outside_load(s: &mut Server, outside: f64, secs: usize) {
+        for _ in 0..secs {
+            if let Some(p) = s.ctl.step(outside, s.pool) {
+                s.resize(p);
+            }
+        }
+    }
+
+    #[test]
+    fn under_sustained_outside_load_the_oldest_runs_big_task_starts_at_half_the_cores() {
+        let (mut s, mut p) = (grouped(14), vec![]);
+        outside_load(&mut s, 20.0, 120); // more than the whole machine, for two minutes
+        assert_eq!(s.pool, 7, "the governed share of two tenants");
+        group_task(&mut s, &mut p, 1, 1, "A", 12, 60, None); // the oldest run's big task
+        for id in 2..5 {
+            group_task(&mut s, &mut p, id, 1, "B", 2, 30, None); // a younger run's small ones
+        }
+        s.schedule_tasks();
+        // A task wider than the pool starts at the pool's width (moldable), not never.
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(7));
+        assert!((2..5).all(|id| !running(&s, id)));
+        // The outside load goes: the pool is the whole machine again, and B's tasks start.
+        outside_load(&mut s, 0.0, 300);
+        assert_eq!(s.pool, 14);
+        s.schedule_tasks();
+        assert!((2..5).all(|id| running(&s, id)));
+    }
+
+    #[test]
+    fn the_memory_budget_is_strict_whatever_the_cpu_share() {
+        let (mut s, mut p) = (grouped(14), vec![]);
+        outside_load(&mut s, 20.0, 120);
+        group_task(&mut s, &mut p, 1, 1, "A", 1, 60, Some(0));
+        s.tasks.get_mut(&1).unwrap().grant = Some(pool::Grant { cpus: 1, mem: 3000 });
+        s.mem_budget = 4000;
+        // Wider than the pool and needing more memory than is left: CPUs are free, memory isn't.
+        easy_task(&mut s, &mut p, 2, 1, 12, 2000, 60, None);
+        s.tasks.get_mut(&2).unwrap().group = "A".into();
+        s.join_group(2);
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+        assert_eq!(why(&s.snapshot(), 2).0, "mem");
+        s.end_task(1);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 7, mem: 2000 }));
+    }
+
+    #[test]
+    fn the_snapshot_reports_outside_load_and_the_governed_share() {
+        let mut s = grouped(24);
+        outside_load(&mut s, 11.0, 120);
+        let snap = s.snapshot();
+        assert_eq!(snap.pool, 13);
+        assert!((snap.outside - 11.0).abs() < 0.5, "{}", snap.outside);
+        assert!(snapshot::brief(&snap).contains("outside load 11 cores, governed share 13"));
+    }
+
     #[test]
     fn the_oldest_groups_big_task_goes_before_younger_groups_small_ones_that_would_delay_it() {
         let (mut s, mut p) = (grouped(8), vec![]);
@@ -3209,12 +3279,13 @@ pub(crate) mod tests {
     #[test]
     fn waits_caused_by_the_backstops_say_so() {
         let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 1, 0, 10, Some(0));
         s.resize(2); // the CPU feedback loop shrank the pool
-        easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, None); // fits the nominal 4, not the 2
+        easy_task(&mut s, &mut p, 2, 1, 2, 0, 10, None); // fits the nominal 4's 3 free, not the 1
         s.schedule_tasks();
         let snap = s.snapshot();
         assert_eq!((snap.nominal, snap.pool), (4, 2));
-        assert_eq!(why(&snap, 1).0, "backstop");
+        assert_eq!(why(&snap, 2).0, "backstop");
 
         let (mut s, mut p) = (easy(8, 10_000), vec![]);
         easy_task(&mut s, &mut p, 1, 1, 1, 500, 10, Some(0));
