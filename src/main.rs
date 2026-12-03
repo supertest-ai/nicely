@@ -30,6 +30,8 @@
 //! the tool's process group), instead of the machine swapping for everyone. (MemoryHigh is not used:
 //! past it the kernel throttles and swaps the tool for as long as it keeps allocating, which is the
 //! slow death the cap is there to prevent, just contained.)
+mod pool;
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
