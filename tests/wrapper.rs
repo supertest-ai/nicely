@@ -661,7 +661,7 @@ fn history_records_a_peak_between_two_samples() {
             "--",
             "python3",
             "-c",
-            "import time\nb = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096]); del b\ntime.sleep(0.6)",
+            "import mmap, time\nm = mmap.mmap(-1, 300 << 20); m[::4096] = b'x' * len(m[::4096]); m.close()\ntime.sleep(0.6)",
         ])
         .spawn()
         .unwrap();
