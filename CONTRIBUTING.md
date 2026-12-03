@@ -55,5 +55,9 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
 - Tests must not wait a fixed time to get an ordering. Wait for a condition (a file, the server's
   status, a process exiting), and inject the clock for time logic. The suite must pass on a loaded
   machine.
+- A test's verdict depends only on the code, never on the machine it runs on. Unit tests fix the
+  machine on `Server` (`os_avail_mb`, the budget, the pool). Every e2e server, including one a
+  wrapper starts, runs on a fixed machine: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` (test-only,
+  read by `nicely serve`) gives it its cores and available memory, and no memory pressure.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
   tag on `main`, which publishes binaries for mise's github backend.
