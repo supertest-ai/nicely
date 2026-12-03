@@ -38,7 +38,8 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
 
 - `server.json` keeps its fields (`pid`, `version`, `protocol`, `exe`, `sock`), so any version can
   find the server's binary;
-- `SHUTDOWN_IF_IDLE` is honoured only with nothing granted or waiting;
+- `SHUTDOWN_IF_IDLE` is honoured only with nothing granted or waiting and no other client
+  connected or connecting;
 - a wrapper hands off with its arguments unchanged, and never runs ungoverned when it can't.
 
 ## Workflow
