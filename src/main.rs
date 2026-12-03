@@ -1796,7 +1796,8 @@ impl Server {
     }
 }
 
-fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
+fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) {
+    let mut live = Some(live);
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
@@ -1894,9 +1895,13 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
             ["WATCH"] => Some(Ev::Watch {
                 stream: stream.try_clone().unwrap(),
             }),
-            ["SHUTDOWN_IF_IDLE"] => Some(Ev::ShutdownIfIdle {
-                stream: stream.try_clone().unwrap(),
-            }),
+            ["SHUTDOWN_IF_IDLE"] => {
+                // The one asking doesn't keep the server up.
+                live.take();
+                Some(Ev::ShutdownIfIdle {
+                    stream: stream.try_clone().unwrap(),
+                })
+            }
             ["STATUS"] => Some(Ev::Status {
                 stream: stream.try_clone().unwrap(),
             }),
@@ -1928,7 +1933,7 @@ fn serve(mut s: Server) -> io::Result<()> {
     lock.set_len(0)?;
     write!(lock, "{}", std::process::id())?;
     let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock)?;
+    let door = Door::bind(&sock)?;
     let log = std::env::var_os("NICELY_LOG")
         .map(|p| OpenOptions::new().create(true).append(true).open(p))
         .transpose()?;
@@ -1945,10 +1950,21 @@ fn serve(mut s: Server) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     {
         let tx = tx.clone();
+        let door = door.clone();
         thread::spawn(move || {
-            for (id, stream) in listener.incoming().flatten().enumerate() {
-                let tx = tx.clone();
-                thread::spawn(move || client_thread(id as u64 + 1, stream, tx));
+            let mut id = 0u64;
+            loop {
+                match door.accept() {
+                    Ok((stream, live)) => {
+                        id += 1;
+                        let tx = tx.clone();
+                        thread::spawn(move || client_thread(id, stream, tx, live));
+                    }
+                    Err(e) => {
+                        eprintln!("nicely: accept: {e}");
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
             }
         });
     }
@@ -1975,11 +1991,18 @@ fn serve(mut s: Server) -> io::Result<()> {
     }
     let mut last_state = Instant::now();
     loop {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) || s.idle_expired(Instant::now()) {
-            {
-                leave(&sock);
-                return Ok(());
-            }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            leave(&sock);
+            return Ok(());
+        }
+        // A connected client (a wrapper about to ask, `nicely top`) is activity too.
+        if !door.quiet() {
+            s.idle_since = None;
+        } else if s.idle_expired(Instant::now())
+            && let Some(_held) = try_leave(&sock, &door)
+        {
+            left();
+            return Ok(());
         }
         match rx.recv_timeout(TICK) {
             Ok(Ev::Req {
@@ -2117,12 +2140,12 @@ fn serve(mut s: Server) -> io::Result<()> {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Ev::ShutdownIfIdle { mut stream }) => {
                 // Only with nothing granted or waiting: never pull the rug from under a task.
-                if s.idle() {
+                if s.idle()
+                    && let Some(_held) = try_leave(&sock, &door)
+                {
                     let _ = writeln!(stream, "BYE");
-                    {
-                        leave(&sock);
-                        return Ok(());
-                    }
+                    left();
+                    return Ok(());
                 }
                 let _ = writeln!(stream, "BUSY");
             }
@@ -2144,8 +2167,97 @@ fn serve(mut s: Server) -> io::Result<()> {
 /// A clean exit: the socket and the identity file go, so the next client starts a new server.
 fn leave(sock: &std::path::Path) {
     let _ = std::fs::remove_file(sock);
+    left();
+}
+
+fn left() {
     identity::remove_if_mine();
     eprintln!("nicely: server exiting");
+}
+
+/// The server's socket and who is on it. Connections are accepted only under `gate`, so a check
+/// under it sees every client: accepted and not yet closed (`live`), or still in the backlog.
+struct Door {
+    listener: UnixListener,
+    gate: std::sync::Mutex<()>,
+    live: std::sync::atomic::AtomicUsize,
+}
+
+/// An accepted connection, counted until it's dropped.
+struct Live(std::sync::Arc<Door>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0
+            .live
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Door {
+    fn bind(sock: &std::path::Path) -> io::Result<std::sync::Arc<Door>> {
+        let listener = UnixListener::bind(sock)?;
+        // Accepting polls first, so it never blocks while holding the gate.
+        listener.set_nonblocking(true)?;
+        Ok(std::sync::Arc::new(Door {
+            listener,
+            gate: std::sync::Mutex::new(()),
+            live: std::sync::atomic::AtomicUsize::new(0),
+        }))
+    }
+
+    /// Whether a connection is waiting in the backlog, within `ms` (-1: until one is).
+    fn waiting(&self, ms: i32) -> bool {
+        let mut p = libc::pollfd {
+            fd: self.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut p, 1, ms) > 0 && p.revents & libc::POLLIN != 0 }
+    }
+
+    /// Waits for a client and accepts it.
+    fn accept(self: &std::sync::Arc<Self>) -> io::Result<(UnixStream, Live)> {
+        loop {
+            self.waiting(-1);
+            let _g = self.gate.lock().unwrap();
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    // macOS hands the listener's O_NONBLOCK on to the connection.
+                    stream.set_nonblocking(false)?;
+                    self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return Ok((stream, Live(self.clone())));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// No client connected, and none waiting to be.
+    fn quiet(&self) -> bool {
+        let _g = self.gate.lock().unwrap();
+        self.live.load(std::sync::atomic::Ordering::SeqCst) == 0 && !self.waiting(0)
+    }
+}
+
+/// Leaves the socket only if nobody is on it or about to be, and returns the wrappers' start lock,
+/// to hold until this server is gone: a wrapper that finds no socket then waits for that, instead of
+/// starting a server that can't take the socket yet. The socket is moved aside rather than removed
+/// first, so it can be put back if a client got in meanwhile.
+fn try_leave(sock: &std::path::Path, door: &Door) -> Option<File> {
+    let start = File::create(sock.with_extension("start")).ok()?;
+    if unsafe { libc::flock(start.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return None; // a wrapper is starting or connecting
+    }
+    let aside = sock.with_extension("leaving");
+    std::fs::rename(sock, &aside).ok()?;
+    if !door.quiet() {
+        let _ = std::fs::rename(&aside, sock);
+        return None;
+    }
+    let _ = std::fs::remove_file(&aside);
+    Some(start)
 }
 
 // ---------------------------------------------------------------- client
