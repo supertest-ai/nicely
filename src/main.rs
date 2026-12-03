@@ -442,6 +442,7 @@ enum Ev {
         want: pool::Want,
         class: String,
         est_ms: u64,
+        group: String,
         stream: UnixStream,
     },
 }
@@ -461,6 +462,8 @@ struct Task {
     /// Expected run time from the task's history (0 = unknown), and when it started.
     est_ms: u64,
     started: Option<Instant>,
+    /// The run this task belongs to (LEASE_GROUP; "" = a group of its own).
+    group: String,
 }
 
 struct Lease {
@@ -511,6 +514,10 @@ struct Server {
     mem_pressured: bool,
     /// Rigid requests + EASY backfill instead of FIFO admission of ranges.
     easy: bool,
+    /// EASY, ordered by group (oldest run first), then longest expected task first.
+    grouped: bool,
+    /// Each group's arrival order and when it last had a task.
+    groups: HashMap<String, (u64, Instant)>,
     mem_budget: usize,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
@@ -532,6 +539,8 @@ impl Server {
             tasks: HashMap::new(),
             mem_pressured: false,
             easy: false,
+            grouped: false,
+            groups: HashMap::new(),
             mem_budget: mem_mb().0 * 3 / 4,
             sample: (0.0, 0.0, 0, None),
             leases: HashMap::new(),
@@ -722,6 +731,9 @@ impl Server {
             return;
         }
     }
+
+    /// Records the arrival of a new task's group.
+    fn join_group(&mut self, _id: u64) {}
 
     /// Returns a task's grant; stops its process group if the client died without saying DONE.
     fn end_task(&mut self, id: u64) {
@@ -1120,6 +1132,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
             ["PGID", p] => p.parse().ok().map(|pgid| Ev::Pgid { id, pgid }),
             ["WANT", lo, hi, per, fixed, c, rest @ ..] => {
                 let est_ms = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let group = rest.get(1).map_or_else(String::new, |g| g.to_string());
                 match (lo.parse(), hi.parse(), per.parse(), fixed.parse(), class(c)) {
                     (Ok(cpu_min), Ok(cpu_max), Ok(mem_per_worker), Ok(mem_fixed), Some(_))
                         if cpu_min >= 1 && cpu_max >= cpu_min =>
@@ -1134,6 +1147,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
                             },
                             class: c.to_string(),
                             est_ms,
+                            group,
                             stream: stream.try_clone().unwrap(),
                         })
                     }
@@ -1249,12 +1263,13 @@ fn serve(mut s: Server) -> io::Result<()> {
                 want,
                 class: c,
                 est_ms,
+                group,
                 stream,
             }) => {
                 s.seq += 1;
                 let rank = class(&c).unwrap().0;
                 s.log(format!(
-                    "\"ev\":\"want\",\"id\":{id},\"class\":\"{c}\",\"cpus\":\"{}..{}\",\"mem_per_worker\":{},\"mem\":{},\"est_ms\":{est_ms}",
+                    "\"ev\":\"want\",\"id\":{id},\"class\":\"{c}\",\"cpus\":\"{}..{}\",\"mem_per_worker\":{},\"mem\":{},\"group\":\"{group}\",\"est_ms\":{est_ms}",
                     want.cpu_min, want.cpu_max, want.mem_per_worker, want.mem_fixed
                 ));
                 let t = Task {
@@ -1270,8 +1285,10 @@ fn serve(mut s: Server) -> io::Result<()> {
                     asked: Instant::now(),
                     est_ms,
                     started: None,
+                    group,
                 };
                 s.tasks.insert(id, t);
+                s.join_group(id);
             }
             Ok(Ev::Done { id }) => {
                 if let Some(l) = s.leases.get_mut(&id) {
@@ -1825,6 +1842,7 @@ mod tests {
                     asked: Instant::now(),
                     est_ms: 0,
                     started: None,
+                    group: String::new(),
                 },
             );
         };
@@ -1891,6 +1909,7 @@ mod tests {
                 asked: now,
                 est_ms: est * 1000,
                 started: ran.map(|r| now - Duration::from_secs(r)),
+                group: String::new(),
             },
         );
     }
@@ -1965,6 +1984,111 @@ mod tests {
         easy_task(&mut s, &mut p, 1, 1, 64, 5000, 30, None);
         s.schedule_tasks();
         assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 8, mem: 1000 }));
+    }
+
+    /// A group-ordered EASY server.
+    fn grouped(pool: usize) -> Server {
+        let mut s = easy(pool, 10_000);
+        s.grouped = true;
+        s
+    }
+
+    /// A task of `group`, `cpus` wide, expected to take `est` s (0 = unknown); `ran` as `easy_task`.
+    #[allow(clippy::too_many_arguments)]
+    fn group_task(
+        s: &mut Server,
+        peers: &mut Vec<UnixStream>,
+        id: u64,
+        rank: u8,
+        group: &str,
+        cpus: usize,
+        est: u64,
+        ran: Option<u64>,
+    ) {
+        easy_task(s, peers, id, rank, cpus, 0, est, ran);
+        s.tasks.get_mut(&id).unwrap().group = group.into();
+        s.join_group(id);
+    }
+
+    #[test]
+    fn the_oldest_groups_big_task_goes_before_younger_groups_small_ones_that_would_delay_it() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 4, 10, Some(0)); // run A, ends in ~10 s
+        for id in 2..6 {
+            group_task(&mut s, &mut p, id, 1, "B", 1, 30, None); // run B: small, but outlast 10 s
+        }
+        group_task(&mut s, &mut p, 6, 1, "A", 8, 60, None); // A's next: the whole machine
+        s.schedule_tasks();
+        assert!(
+            (2..7).all(|id| !running(&s, id)),
+            "a younger run's tasks delayed the oldest run's next one"
+        );
+        s.end_task(1);
+        s.schedule_tasks();
+        assert!(running(&s, 6) && (2..6).all(|id| !running(&s, id)));
+    }
+
+    #[test]
+    fn within_a_group_the_longest_expected_task_goes_first_and_unknown_counts_as_long() {
+        let (mut s, mut p) = (grouped(4), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 4, 10, None);
+        group_task(&mut s, &mut p, 2, 1, "A", 4, 0, None); // unknown
+        group_task(&mut s, &mut p, 3, 1, "A", 4, 60, None);
+        let mut order = vec![];
+        for _ in 0..3 {
+            s.schedule_tasks();
+            let id = *s.tasks.keys().find(|id| running(&s, **id)).unwrap();
+            order.push(id);
+            s.end_task(id);
+        }
+        assert_eq!(order, vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn younger_groups_backfill_the_holes_under_the_easy_rules() {
+        let (mut s, mut p) = (grouped(5), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 3, 10, Some(0)); // A, ends in ~10 s
+        group_task(&mut s, &mut p, 3, 1, "B", 1, 5, None); // ends by ~10 s: fills the hole
+        group_task(&mut s, &mut p, 4, 1, "B", 1, 20, None); // would delay A's next
+        group_task(&mut s, &mut p, 5, 1, "C", 1, 0, None); // unknown: may not jump it
+        group_task(&mut s, &mut p, 2, 1, "A", 5, 30, None); // A's next: holds the reservation
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && running(&s, 3) && !running(&s, 4) && !running(&s, 5));
+    }
+
+    #[test]
+    fn priority_class_dominates_group_order() {
+        let (mut s, mut p) = (grouped(4), vec![]);
+        group_task(&mut s, &mut p, 1, 2, "A", 4, 30, None); // background, the older run
+        group_task(&mut s, &mut p, 2, 0, "B", 2, 30, None); // interactive, a younger run
+        s.schedule_tasks();
+        assert!(running(&s, 2) && !running(&s, 1));
+    }
+
+    #[test]
+    fn an_older_group_is_never_overtaken_by_a_stream_of_younger_ones() {
+        let (mut s, mut p) = (grouped(4), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 1, 3, Some(0)); // A, ends in ~3 s
+        group_task(&mut s, &mut p, 2, 1, "B", 1, 1, Some(0));
+        s.end_task(2); // run B is between tasks: it keeps its place
+        for id in 3..8 {
+            group_task(&mut s, &mut p, id, 1, &format!("C{id}"), 1, 10, None); // short, younger
+        }
+        group_task(&mut s, &mut p, 8, 1, "B", 4, 60, None); // B's next: the whole machine
+        s.schedule_tasks();
+        assert!((3..9).all(|id| !running(&s, id)), "younger runs overtook B");
+        for id in 9..14 {
+            group_task(&mut s, &mut p, id, 1, &format!("C{id}"), 1, 10, None);
+        }
+        s.schedule_tasks();
+        assert!((3..14).all(|id| !running(&s, id)));
+        s.end_task(1);
+        s.schedule_tasks();
+        assert!(running(&s, 8) && (3..14).all(|id| !running(&s, id)));
+        s.end_task(8);
+        s.schedule_tasks();
+        let ran: Vec<u64> = (3..14).filter(|id| running(&s, *id)).collect();
+        assert_eq!(ran, vec![3, 4, 5, 6], "younger runs start in arrival order");
     }
 
     #[test]

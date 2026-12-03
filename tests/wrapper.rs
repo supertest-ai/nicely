@@ -41,6 +41,7 @@ impl Env {
             .env("XDG_STATE_HOME", &self.dir) // memory history per test, not the user's
             .env_remove("LEASE_PARENT")
             .env_remove("LEASE_CLASS")
+            .env_remove("LEASE_GROUP")
             .current_dir(&self.dir);
         c
     }
@@ -644,4 +645,69 @@ fn a_nested_task_stays_in_its_parents_cgroup() {
         e.read("outer")
     );
     assert_eq!(e.read("inner"), e.read("outer"));
+}
+
+/// The group of each request the server saw, in order.
+fn groups(e: &Env) -> Vec<String> {
+    e.read("server.jsonl")
+        .lines()
+        .filter(|l| l.contains("\"ev\":\"want\""))
+        .map(|l| {
+            l.split("\"group\":\"")
+                .nth(1)
+                .and_then(|r| r.split('"').next())
+                .unwrap_or("<none>")
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn lease_group_is_inherited_through_nested_wrappers() {
+    let e = Env::new("grp", &["--pool", "4", "--mem-budget", "4000"]);
+    let inner = format!("{LEASE} --cpus 1 -- sh -c 'echo $LEASE_GROUP > inner'");
+    let c = e
+        .lease(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            &format!("echo $LEASE_GROUP > outer; {inner}"),
+        ])
+        .env("LEASE_GROUP", "run-7")
+        .spawn()
+        .unwrap();
+    assert!(finish(c, 10).success());
+    assert_eq!(
+        (e.read("outer"), e.read("inner")),
+        ("run-7".into(), "run-7".into())
+    );
+    assert_eq!(groups(&e), vec!["run-7"]);
+}
+
+#[test]
+fn without_lease_group_the_group_is_the_nearest_moon_ancestor() {
+    let e = Env::new("moon", &["--pool", "4", "--mem-budget", "4000"]);
+    // A process named `moon` (a copy of bash) that runs a leased task.
+    let moon = e.dir.join("moon");
+    fs::copy("/bin/bash", &moon).unwrap();
+    let script =
+        format!("echo $$ > moonpid; {LEASE} --cpus 1 -- sh -c 'echo $LEASE_GROUP > got'; true");
+    let c = Command::new(&moon)
+        .args(["-c", &script])
+        .env("LEASE_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("LEASE_CGROUP", "0")
+        .env("XDG_STATE_HOME", &e.dir)
+        .env_remove("LEASE_PARENT")
+        .env_remove("LEASE_GROUP")
+        .current_dir(&e.dir)
+        .spawn()
+        .unwrap();
+    assert!(finish(c, 10).success());
+    let pid = e.read("moonpid");
+    assert!(!pid.is_empty());
+    assert_eq!(e.read("got"), pid, "the task's LEASE_GROUP");
+    assert_eq!(groups(&e), vec![pid]);
 }
