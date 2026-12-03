@@ -1,0 +1,162 @@
+//! The forever-stable contract (see CONTRIBUTING.md): the task-side syntax only ever grows, and with
+//! NICELY unset the wrapper becomes the command. Old branches' task definitions must keep working
+//! with new binaries, so every line in this corpus must keep parsing to the same result. Add lines;
+//! never change or remove one.
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+
+/// (flags before `--`, the command after it, what the command prints when off).
+const CORPUS: &[(&[&str], &[&str], &str)] = &[
+    (&[], &["echo", "{cpus}", "{workers}", "{mem}"], "1 1 0"),
+    (
+        &["--cpus", "4"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "4 4 0",
+    ),
+    (
+        &["--cpus", "2..8"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "8 8 0",
+    ),
+    (
+        &["--cpus", "2..6", "--mem-per-worker", "450M"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "6 6 2700",
+    ),
+    (
+        &["--cpus", "1", "--mem", "800M"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "1 1 800",
+    ),
+    (
+        &[
+            "--cpus",
+            "2..8",
+            "--mem-per-worker",
+            "300M",
+            "--class",
+            "gate",
+        ],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "8 8 2400",
+    ),
+    (
+        &[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1.5G",
+            "--class",
+            "interactive",
+            "--key",
+            "app:build",
+        ],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "4 4 1536",
+    ),
+    (
+        &["--class", "background", "--cpus", "2"],
+        &["echo", "{cpus}"],
+        "2",
+    ),
+    (&["--mem", "2g"], &["echo", "{mem}"], "2048"),
+    (&["--mem", "700"], &["echo", "{mem}"], "700"),
+    (
+        &["--mem-per-worker", "1024K", "--cpus", "3"],
+        &["echo", "{mem}"],
+        "3",
+    ),
+    (
+        &[
+            "--key",
+            "web:e2e",
+            "--cpus",
+            "2..6",
+            "--mem-per-worker",
+            "450M",
+        ],
+        &["echo", "playwright", "test", "--workers={cpus}"],
+        "playwright test --workers=6",
+    ),
+    (
+        &["--cpus", "2..8"],
+        &[
+            "echo",
+            "vitest",
+            "run",
+            "--maxWorkers={workers}",
+            "--pool-mem={mem}",
+        ],
+        "vitest run --maxWorkers=8 --pool-mem=0",
+    ),
+    // Everything after the first `--` is the command, including another `--`.
+    (
+        &["--cpus", "2"],
+        &["sh", "-c", "echo \"$@\"", "x", "--", "{cpus}"],
+        "-- 2",
+    ),
+];
+
+#[test]
+fn every_profile_in_the_corpus_parses_to_the_same_command() {
+    for (flags, cmd, want) in CORPUS {
+        let out = Command::new(NICELY)
+            .args(*flags)
+            .arg("--")
+            .args(*cmd)
+            .env_remove("NICELY")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            *want,
+            "{flags:?} -- {cmd:?}"
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{flags:?}");
+    }
+}
+
+#[test]
+fn off_the_wrapper_becomes_the_command_same_pid() {
+    let child = Command::new(NICELY)
+        .args(["--cpus", "2", "--", "sh", "-c", "echo $$"])
+        .env_remove("NICELY")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), pid.to_string());
+}
+
+#[test]
+fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
+    let mut child = Command::new(NICELY)
+        .args([
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "trap 'exit 42' TERM; echo ready; while :; do sleep 0.05; done",
+        ])
+        .env_remove("NICELY")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Wait for the trap to be set (a condition, not a sleep), then signal the pid we spawned.
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "ready");
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(child.wait().unwrap().code(), Some(42));
+}
