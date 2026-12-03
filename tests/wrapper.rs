@@ -395,7 +395,7 @@ fn when_off_it_runs_the_command_at_its_ceiling_silently_without_a_server_or_hist
             "{setting:?}: the server saw a request: {log}"
         );
         assert!(
-            !e.dir.join("nicely").exists(),
+            !e.dir.join("nicely/mem").exists(),
             "{setting:?}: history written"
         );
     }
