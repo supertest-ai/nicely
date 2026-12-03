@@ -199,8 +199,7 @@ pub fn main(args: &[String]) -> i32 {
         .env("LEASE_MEM_MB", &mem)
         .env("LEASE_PARENT", &sub);
     if scoped {
-        // systemd-run itself needs the session bus; only CMD (inside `env`) goes without it.
-        c.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
     }
     // The scope's memory.peak is gone with the scope: sample it while the task runs.
     let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -245,11 +244,9 @@ pub fn main(args: &[String]) -> i32 {
 /// Result=oom-kill until reset; reset it.)
 fn oom_killed(unit: &str) -> bool {
     let scope = format!("{unit}.scope");
-    let out = Command::new("systemctl")
-        .args(["--user", "show", "-p", "Result", &scope])
-        .output();
-    let _ = Command::new("systemctl")
-        .args(["--user", "reset-failed", &scope])
+    let out = systemctl().args(["show", "-p", "Result", &scope]).output();
+    let _ = systemctl()
+        .args(["reset-failed", &scope])
         .stderr(std::process::Stdio::null())
         .status();
     out.is_ok_and(|o| {
@@ -257,6 +254,18 @@ fn oom_killed(unit: &str) -> bool {
             .lines()
             .any(|l| l == "Result=oom-kill")
     })
+}
+
+/// systemd-run / systemctl need the user bus at its standard place, whatever the caller's
+/// environment says (a caller may hide the bus from its tools, or point XDG_RUNTIME_DIR elsewhere).
+fn user_bus() -> String {
+    format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() })
+}
+
+fn systemctl() -> Command {
+    let mut c = Command::new("systemctl");
+    c.arg("--user").env("DBUS_SESSION_BUS_ADDRESS", user_bus());
+    c
 }
 
 fn refused(line: &str) -> i32 {
