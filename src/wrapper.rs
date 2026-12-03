@@ -594,7 +594,20 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
     std::fs::create_dir_all(&state)?;
     let log = state.join("serve.log");
     let args = std::env::var("NICELY_SERVE_ARGS").unwrap_or_default();
-    let mut c = Command::new(std::env::current_exe()?);
+    let exe = std::env::current_exe()?;
+    // Linux: a scope of its own, or it lives in the caller's cgroup and dies when that unit (a
+    // gate's service, a terminal's session) is stopped. systemd-run --scope execs it: same pid.
+    let mut c = if server_scope() {
+        let mut c = Command::new("systemd-run");
+        c.args(["--user", "--scope", "-q", "--collect", "--unit"])
+            .arg(format!("nicely-serve-{}", std::process::id()))
+            .arg("--")
+            .arg(&exe)
+            .env("DBUS_SESSION_BUS_ADDRESS", user_bus());
+        c
+    } else {
+        Command::new(&exe)
+    };
     c.arg("serve")
         .args(args.split_whitespace())
         .current_dir("/")
@@ -706,6 +719,15 @@ fn oom_killed(unit: &str) -> bool {
             .lines()
             .any(|l| l == "Result=oom-kill")
     })
+}
+
+/// Start the server in a systemd user scope: Linux with a user manager (its bus is there), unless
+/// NICELY_CGROUP=0 turns systemd off.
+fn server_scope() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var("NICELY_CGROUP").as_deref() != Ok("0")
+        && on_path("systemd-run")
+        && Path::new(user_bus().trim_start_matches("unix:path=")).exists()
 }
 
 /// systemd-run / systemctl need the user bus at its standard place, whatever the caller's
