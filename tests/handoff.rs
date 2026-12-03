@@ -1,0 +1,254 @@
+//! Several versions on one machine: a wrapper hands its request to the running server's own binary,
+//! a newer wrapper replaces an idle older server, and a busy one is never restarted.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+
+struct Env {
+    dir: PathBuf,
+    /// Another copy of nicely: a different executable, as another version would be.
+    other: PathBuf,
+    server: Option<Child>,
+}
+
+impl Env {
+    fn new(tag: &str) -> Env {
+        let dir = PathBuf::from("/tmp").join(format!("nh-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("other")).unwrap();
+        let other = dir.join("other/nicely");
+        fs::copy(NICELY, &other).unwrap();
+        Env {
+            dir,
+            other,
+            server: None,
+        }
+    }
+
+    /// Starts the server from `exe`, and waits for its identity.
+    fn serve(&mut self, exe: &Path) {
+        let mut c = Command::new(exe);
+        c.args(["serve", "--pool", "2"]).stderr(Stdio::null());
+        self.env(&mut c);
+        self.server = Some(c.spawn().unwrap());
+        until("the server's identity", || self.identity().is_some());
+    }
+
+    fn env(&self, c: &mut Command) {
+        c.env("NICELY", "1")
+            .env("NICELY_SOCK", self.dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &self.dir)
+            .env("XDG_STATE_HOME", &self.dir)
+            .env("NICELY_CGROUP", "0")
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_GROUP")
+            .env_remove("NICELY_HANDOFF")
+            .env_remove("NICELY_SERVE_ARGS")
+            .current_dir(&self.dir);
+    }
+
+    fn nicely(&self, exe: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(exe);
+        c.args(args);
+        self.env(&mut c);
+        c
+    }
+
+    fn identity(&self) -> Option<serde_json::Value> {
+        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+    }
+
+    /// Rewrites one field of the running server's identity, as another version's would read.
+    fn pretend(&self, field: &str, value: &str) {
+        let mut id = self.identity().unwrap();
+        id[field] = value.into();
+        fs::write(self.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    }
+
+    fn server_pid(&self) -> i32 {
+        self.server.as_ref().unwrap().id() as i32
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.server.take() {
+            let _ = s.kill();
+            let _ = s.wait();
+        }
+        // A server a wrapper started is detached: stop it by its identity.
+        if let Some(pid) = self.identity().and_then(|id| id["pid"].as_i64()) {
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(60), "timed out: {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn canonical(p: &Path) -> String {
+    p.canonicalize().unwrap().display().to_string()
+}
+
+fn alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn ok(out: &Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A command that prints its arguments and its parent's (the wrapper's) command line.
+const SHOW: &[&str] = &[
+    "sh",
+    "-c",
+    "printf '%s|' \"$@\" \"${NICELY_HANDOFF-unset}\"; echo; ps -o args= -p $PPID",
+    "x",
+    "a b",
+    "",
+    "{cpus}",
+];
+
+fn show(e: &Env, exe: &Path) -> Command {
+    let mut args = vec!["--cpus", "1..2", "--"];
+    args.extend(SHOW);
+    e.nicely(exe, &args)
+}
+
+#[test]
+fn a_wrapper_hands_its_request_to_the_servers_own_binary() {
+    let mut e = Env::new("to");
+    let other = e.other.clone();
+    e.serve(&other);
+    let out = ok(&show(&e, Path::new(NICELY)).output().unwrap());
+    let (args, parent) = out.split_once('\n').unwrap();
+    // The same arguments, spaces and empty ones included; the marker isn't left for the command.
+    assert_eq!(args, "a b||2|unset|", "{out}");
+    assert!(
+        parent.contains(&*other.display().to_string()) && parent.contains("a b"),
+        "the server's binary ran the wrapper with our arguments: {out}"
+    );
+}
+
+#[test]
+fn a_wrapper_already_handed_off_never_hands_off_again() {
+    let mut e = Env::new("loop");
+    let other = e.other.clone();
+    e.serve(&other);
+    e.pretend("exe", "/nonexistent/nicely");
+    let out = show(&e, Path::new(NICELY))
+        .env("NICELY_HANDOFF", "1")
+        .output()
+        .unwrap();
+    assert!(ok(&out).starts_with("a b||2|unset|"));
+}
+
+#[test]
+fn a_missing_server_binary_is_a_loud_error_not_an_ungoverned_run() {
+    let mut e = Env::new("missing");
+    let other = e.other.clone();
+    e.serve(&other);
+    e.pretend("exe", "/nonexistent/nicely");
+    let out = e
+        .nicely(Path::new(NICELY), &["--", "touch", "ran"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(!e.dir.join("ran").exists(), "the command must not run");
+    assert!(
+        err.contains("/nonexistent/nicely") && err.contains(&e.server_pid().to_string()),
+        "names the binary and the server: {err}"
+    );
+}
+
+#[test]
+fn a_newer_wrapper_replaces_an_idle_older_server() {
+    let mut e = Env::new("idle");
+    let other = e.other.clone();
+    e.serve(&other);
+    e.pretend("version", "0.0.1");
+    let old = e.server.take().unwrap();
+    let old_pid = old.id() as i32;
+    // Reap it when it exits, as init would for a detached server.
+    std::thread::spawn(move || {
+        let mut old = old;
+        old.wait()
+    });
+    let out = show(&e, Path::new(NICELY)).output().unwrap();
+    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+    until("the old server is gone", || !alive(old_pid));
+    let id = e.identity().expect("a new server");
+    assert_ne!(id["pid"], old_pid);
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+    assert_eq!(id["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn a_busy_older_server_is_handed_off_to_not_restarted() {
+    let mut e = Env::new("busy");
+    let other = e.other.clone();
+    e.serve(&other);
+    let hold = e
+        .nicely(
+            &other,
+            &[
+                "--cpus",
+                "1",
+                "--",
+                "sh",
+                "-c",
+                // It ends when `running` goes, so also when a failed test removes its directory.
+                "touch running; while [ -e running ]; do sleep 0.02; done",
+            ],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the holder runs", || e.dir.join("running").exists());
+    e.pretend("version", "0.0.1");
+    let pid = e.server_pid();
+
+    let out = ok(&show(&e, Path::new(NICELY)).output().unwrap());
+    assert!(out.starts_with("a b||1|unset|"), "{out}");
+    assert!(out.contains(&*other.display().to_string()), "{out}");
+    assert!(
+        e.server.as_mut().unwrap().try_wait().unwrap().is_none(),
+        "a busy server stays"
+    );
+    assert_eq!(e.identity().unwrap()["pid"], pid);
+
+    fs::remove_file(e.dir.join("running")).unwrap();
+    assert!(hold.wait_with_output().unwrap().status.success());
+}
+
+#[test]
+fn a_stale_identity_is_ignored() {
+    let e = Env::new("stale");
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    fs::create_dir_all(e.dir.join("nicely")).unwrap();
+    let stale = serde_json::json!({
+        "pid": gone.id(), "version": "0.0.1", "protocol": 1,
+        "exe": "/nonexistent/nicely", "sock": e.dir.join("s").display().to_string(),
+    });
+    fs::write(e.dir.join("nicely/server.json"), stale.to_string()).unwrap();
+    let out = show(&e, Path::new(NICELY)).output().unwrap();
+    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+    let id = e.identity().expect("a server it started");
+    assert_ne!(id["pid"], gone.id());
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+}
