@@ -574,6 +574,10 @@ enum Ev {
     Watch {
         stream: UnixStream,
     },
+    /// Exit now if nothing is granted or waiting (a newer client replacing this server).
+    ShutdownIfIdle {
+        stream: UnixStream,
+    },
     /// The wrapper's command exited: its exit code and measured peak (MB).
     Exit {
         id: u64,
@@ -702,6 +706,9 @@ struct Server {
     /// Where the event record goes (None: not recorded), and when the machine was last sampled.
     events: Option<PathBuf>,
     last_sample_ms: Option<u64>,
+    /// Exit after this long with nothing granted or waiting (None: never), idle since when.
+    idle_exit: Option<Duration>,
+    idle_since: Option<Instant>,
 }
 
 impl Server {
@@ -729,7 +736,25 @@ impl Server {
             recent: std::collections::VecDeque::new(),
             events: None,
             last_sample_ms: None,
+            idle_exit: None,
+            idle_since: None,
         }
+    }
+
+    /// Nothing granted or waiting: no tasks and no jobserver leases.
+    fn idle(&self) -> bool {
+        self.tasks.is_empty() && self.leases.is_empty()
+    }
+
+    /// Whether the server has been idle for its idle time by `now`.
+    fn idle_expired(&mut self, now: Instant) -> bool {
+        if !self.idle() {
+            self.idle_since = None;
+            return false;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        self.idle_exit
+            .is_some_and(|d| now.saturating_duration_since(since) >= d)
     }
 
     fn granted(&self) -> usize {
@@ -1848,6 +1873,9 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>) {
             ["WATCH"] => Some(Ev::Watch {
                 stream: stream.try_clone().unwrap(),
             }),
+            ["SHUTDOWN_IF_IDLE"] => Some(Ev::ShutdownIfIdle {
+                stream: stream.try_clone().unwrap(),
+            }),
             ["STATUS"] => Some(Ev::Status {
                 stream: stream.try_clone().unwrap(),
             }),
@@ -1918,8 +1946,20 @@ fn serve(mut s: Server) -> io::Result<()> {
     s.log = log;
     s.events = Some(state_dir());
     s.tx = Some(tx.clone());
+    identity::write(&identity::mine(&sock)?)?;
+    // SIGTERM / SIGINT / SIGHUP: a clean exit, like going idle.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        signal_hook::flag::register(sig, stop.clone())?;
+    }
     let mut last_state = Instant::now();
     loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) || s.idle_expired(Instant::now()) {
+            {
+                leave(&sock);
+                return Ok(());
+            }
+        }
         match rx.recv_timeout(TICK) {
             Ok(Ev::Req {
                 id,
@@ -2054,6 +2094,17 @@ fn serve(mut s: Server) -> io::Result<()> {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Ev::ShutdownIfIdle { mut stream }) => {
+                // Only with nothing granted or waiting: never pull the rug from under a task.
+                if s.idle() {
+                    let _ = writeln!(stream, "BYE");
+                    {
+                        leave(&sock);
+                        return Ok(());
+                    }
+                }
+                let _ = writeln!(stream, "BUSY");
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
         s.schedule();
@@ -2067,6 +2118,13 @@ fn serve(mut s: Server) -> io::Result<()> {
             s.publish();
         }
     }
+}
+
+/// A clean exit: the socket and the identity file go, so the next client starts a new server.
+fn leave(sock: &std::path::Path) {
+    let _ = std::fs::remove_file(sock);
+    identity::remove_if_mine();
+    eprintln!("nicely: server exiting");
 }
 
 // ---------------------------------------------------------------- client
@@ -2192,7 +2250,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely bench [ITERS]"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--floor F] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--idle-exit SECS]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely bench [ITERS]"
     );
     exit(64)
 }
@@ -2210,6 +2268,7 @@ fn main() {
             let (mut pool, mut reserve, mut floor, mut baseline, mut feedback) =
                 (nproc, None, None, 0.0, false);
             let mut budget = None;
+            let mut idle_exit = 600.0;
             let (mut easy, mut grouped) = (false, false);
             let mut i = 1;
             while i < args.len() {
@@ -2219,6 +2278,7 @@ fn main() {
                     "--floor" => floor = Some(num(i + 1) as usize),
                     "--baseline" => baseline = num(i + 1),
                     "--mem-budget" => budget = Some(num(i + 1) as usize),
+                    "--idle-exit" => idle_exit = num(i + 1),
                     "--sched" => match args.get(i + 1).map(String::as_str) {
                         Some("easy") => easy = true,
                         Some("group") => (easy, grouped) = (true, true),
@@ -2242,6 +2302,7 @@ fn main() {
             s.feedback = feedback;
             s.easy = easy;
             s.grouped = grouped;
+            s.idle_exit = (idle_exit > 0.0).then(|| Duration::from_secs_f64(idle_exit));
             if let Some(b) = budget {
                 s.mem_budget = b;
             }

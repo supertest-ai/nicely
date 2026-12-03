@@ -25,32 +25,63 @@ pub fn path() -> PathBuf {
 
 /// This process's identity as the server on `sock`.
 pub fn mine(sock: &Path) -> std::io::Result<Identity> {
-    let _ = sock;
-    unimplemented!()
+    Ok(Identity {
+        pid: std::process::id() as i32,
+        version: env!("CARGO_PKG_VERSION").into(),
+        protocol: PROTOCOL,
+        exe: std::env::current_exe()?
+            .canonicalize()?
+            .display()
+            .to_string(),
+        sock: sock.display().to_string(),
+    })
 }
 
 /// Writes it atomically (a temporary file renamed over the old one).
 pub fn write(id: &Identity) -> std::io::Result<()> {
-    let _ = id;
-    unimplemented!()
+    let p = path();
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    let tmp = p.with_extension(format!("json.{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(id)?)?;
+    std::fs::rename(tmp, p)
 }
 
 /// Removes the file if it is this process's.
 pub fn remove_if_mine() {
-    unimplemented!()
+    let p = path();
+    let ours = std::fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
+        .is_some_and(|id| id.pid == std::process::id() as i32);
+    if ours {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
+#[allow(dead_code)] // used by the client hand-off, the next change
 /// The live server on `sock`: None when there is no file, it can't be read, its pid is gone, or it
 /// is another socket's server.
 pub fn live(sock: &Path) -> Option<Identity> {
-    let _ = sock;
-    unimplemented!()
+    let id: Identity = serde_json::from_slice(&std::fs::read(path()).ok()?).ok()?;
+    let alive = id.pid > 0
+        && (unsafe { libc::kill(id.pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+    (alive && Path::new(&id.sock) == sock).then_some(id)
 }
 
+#[allow(dead_code)] // used by the client hand-off, the next change
 /// `a` is a newer semver than `b` (pre-release and build suffixes are ignored).
 pub fn newer(a: &str, b: &str) -> bool {
-    let _ = (a, b);
-    unimplemented!()
+    fn parse(v: &str) -> Option<(u64, u64, u64)> {
+        let core = v.split(['-', '+']).next()?;
+        let mut it = core.split('.').map(|n| n.parse::<u64>().ok());
+        Some((it.next()??, it.next()??, it.next()??))
+    }
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => a > b,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
