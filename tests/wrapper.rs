@@ -6,6 +6,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+/// A hang guard only: tests wait for conditions, never for a fixed time.
+const GUARD: Duration = Duration::from_secs(30);
 
 struct Env {
     dir: PathBuf,
@@ -552,35 +554,72 @@ fn the_watchdog_also_catches_a_reparented_descendant() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn classes_map_to_qos_clamps_on_macos() {
-    let e = Env::new("qos", &["--pool", "2", "--mem-budget", "4000"]);
-    for (cls, f) in [("background", "bg"), ("gate", "gt"), ("interactive", "ia")] {
+fn a_class_orders_admission_but_never_changes_process_priority() {
+    // Classes act in the server's queue only (interactive_goes_ahead_of_earlier_background_waiters),
+    // never as OS priority or QoS: a clamp ranks governed work below ungoverned work, and macOS's
+    // background clamp starves a task outright on a saturated machine. Each class's task is read
+    // from outside (ps) and compared with a plain child of the test, so the caller's own priority
+    // (31 in a login session, 20 under a CI runner) doesn't matter.
+    let e = Env::new("qos", &["--pool", "4", "--mem-budget", "4000"]);
+    // Holds until NAME.go exists; exits if the test's directory is gone.
+    let hold = |name: &str| {
+        format!(
+            "echo $$ > {name}.pid; while [ ! -e {name}.go ]; do [ -e {name}.pid ] || exit 1; sleep 0.02; done"
+        )
+    };
+    let pid = |name: &str| -> i32 {
+        let t = Instant::now();
+        loop {
+            if let Ok(p) = e.read(&format!("{name}.pid")).parse() {
+                return p;
+            }
+            assert!(t.elapsed() < GUARD, "hang guard: {name} never started");
+            sleep(Duration::from_millis(20));
+        }
+    };
+    let pri = |pid: i32| -> String {
+        let out = Command::new("ps")
+            .args(["-o", "pri=,ni=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut plain = Command::new("sh")
+        .args(["-c", &hold("plain")])
+        .current_dir(&e.dir)
+        .spawn()
+        .unwrap();
+    let plain_pid = pid("plain");
+    for cls in ["background", "gate", "interactive"] {
         let c = e
-            .nicely(&[
-                "--cpus",
-                "1",
-                "--class",
-                cls,
-                "--",
-                "sh",
-                "-c",
-                &format!("ps -o pri= -p $$ > {f}"),
-            ])
+            .nicely(&["--cpus", "1", "--class", cls, "--", "sh", "-c", &hold(cls)])
             .spawn()
             .unwrap();
-        assert!(finish(c, 10).success());
+        let task = pid(cls);
+        // macOS lowers a busy timeshare thread's priority for a moment under load, so wait for a
+        // reading where both agree; a clamp (background 4, utility 20) never gets there.
+        let t = Instant::now();
+        let (mut got, mut want);
+        loop {
+            (got, want) = (pri(task), pri(plain_pid));
+            if (got == want && !got.is_empty()) || t.elapsed() > GUARD {
+                break;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            got, want,
+            "{cls}: priority and nice of the task vs a plain child"
+        );
+        fs::write(e.dir.join(format!("{cls}.go")), "").unwrap();
+        assert!(finish(c, 30).success());
     }
-    // ps priority: background clamp (darwinbg) 4, utility clamp 20. Interactive is unclamped, so it
-    // runs as the caller does: 31 in a login session, 20 under a CI runner that is itself utility.
-    let caller = Command::new("sh")
-        .args(["-c", "ps -o pri= -p $$"])
-        .output()
-        .unwrap();
-    assert_eq!(e.read("bg"), "4");
-    assert_eq!(e.read("gt"), "20");
-    assert_eq!(e.read("ia"), String::from_utf8_lossy(&caller.stdout).trim());
+    fs::write(e.dir.join("plain.go"), "").unwrap();
+    let _ = plain.wait();
 }
 
 #[test]
