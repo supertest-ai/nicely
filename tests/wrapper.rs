@@ -622,10 +622,33 @@ fn a_class_orders_admission_but_never_changes_process_priority() {
     let _ = plain.wait();
 }
 
+/// The peak MB history recorded for `key` (the last run).
+fn recorded_peak(e: &Env, key: &str) -> u64 {
+    let f = fs::read_dir(e.dir.join("nicely/mem"))
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{key}-"))
+        })
+        .unwrap_or_else(|| panic!("no history for {key}"));
+    let line = fs::read_to_string(f).unwrap();
+    line.lines()
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 #[test]
-fn history_records_a_peak_too_short_for_the_sampler() {
-    // A task that touches 300 MB and exits at once: the 200 ms sampler rarely sees it, but the
-    // recorded peak must, or the next request under-asks and gets killed at its cap.
+fn history_records_a_peak_between_two_samples() {
+    // The task touches 300 MB, frees it at once and lingers: the 200 ms sampler sees almost none of
+    // it, but the recorded peak must, or the next request under-asks and gets killed at its cap.
     let e = Env::new("short", &["--pool", "2", "--mem-budget", "4000"]);
     let c = e
         .nicely(&[
@@ -638,20 +661,62 @@ fn history_records_a_peak_too_short_for_the_sampler() {
             "--",
             "python3",
             "-c",
-            "b = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096])",
+            "import time\nb = bytearray(300 << 20); b[::4096] = b'x' * len(b[::4096]); del b\ntime.sleep(0.6)",
         ])
         .spawn()
         .unwrap();
     assert!(finish(c, 30).success());
-    let f = fs::read_dir(e.dir.join("nicely/mem"))
-        .unwrap()
-        .next()
-        .expect("no history written")
-        .unwrap()
-        .path();
-    let line = fs::read_to_string(f).unwrap();
-    let mb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-    assert!(mb >= 300, "recorded peak {mb} MB ({line:?})");
+    let mb = recorded_peak(&e, "short");
+    assert!(mb >= 300, "recorded peak {mb} MB");
+}
+
+#[test]
+fn history_never_counts_what_ran_before_the_wrapper() {
+    // A caller that ran something big, then exec'd nicely (a shim, `sh -c '...; exec nicely ...'`):
+    // the kernel's record of reaped children survives exec on Linux, but it isn't this task's.
+    let e = Env::new("before", &["--pool", "2", "--mem-budget", "4000"]);
+    let script = format!(
+        "python3 -c \"b = bytearray(600 << 20); b[::4096] = b'x' * len(b[::4096])\"; \
+         exec {NICELY} --cpus 1 --mem 100M --key before -- true"
+    );
+    // The same environment the suite's wrappers get, on a shell that then execs one.
+    let env = e.nicely(&[]);
+    let c = Command::new("sh")
+        .args(["-c", &script])
+        .envs(env.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .current_dir(&e.dir)
+        .spawn()
+        .unwrap();
+    assert!(finish(c, 30).success());
+    let mb = recorded_peak(&e, "before");
+    assert!(mb < 300, "recorded peak {mb} MB for `true`");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn history_never_counts_a_mapped_files_pages_on_macos() {
+    // macOS measures phys_footprint, which leaves out clean file pages: a task that maps and reads a
+    // 300 MB file costs little RAM, and its next request mustn't ask for 300 MB.
+    let e = Env::new("mapped", &["--pool", "2", "--mem-budget", "4000"]);
+    fs::write(e.dir.join("big"), vec![1u8; 300 << 20]).unwrap();
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--key",
+            "mapped",
+            "--",
+            "python3",
+            "-c",
+            "import mmap, time\nf = open('big', 'rb'); m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)\ns = sum(m[i] for i in range(0, len(m), 4096))\ntime.sleep(0.6)",
+        ])
+        .spawn()
+        .unwrap();
+    assert!(finish(c, 30).success());
+    let mb = recorded_peak(&e, "mapped");
+    assert!(mb < 100, "recorded peak {mb} MB for reading a mapped file");
 }
 
 #[test]
