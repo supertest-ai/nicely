@@ -359,12 +359,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         }),
         Condvar::new(),
     ));
+    let up = Up {
+        stream: Arc::new(Mutex::new(stream)),
+        parent: task_label,
+    };
     if let Ok(l) = UnixListener::bind(&sub) {
-        let up = Up {
-            stream: Arc::new(Mutex::new(stream.as_ref().and_then(|s| s.try_clone().ok()))),
-            parent: task_label.clone(),
-        };
-        let nest = nest.clone();
+        let (nest, up) = (nest.clone(), up.clone());
         thread::spawn(move || serve_nested(l, grant, nest, up));
     }
 
@@ -451,9 +451,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let reaped_before = reaped_peak_mb();
     let started = std::time::Instant::now();
-    // Kept open past DONE, to report a kill before the server sees the socket close.
-    let mut report = stream.as_ref().and_then(|s| s.try_clone().ok());
-    let mut rc = supervise(stream, c, watch);
+    // This wrapper and its descendants write complete lines to the same connection.
+    let mut rc = supervise(c, watch, |line| up.send(line));
     let dur_ms = started.elapsed().as_millis() as u64;
     // Nested wrappers have exited with the task: let their records go up before this one closes.
     // (Bounded: a daemon the task left behind may keep a nested grant.)
@@ -491,17 +490,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             grant.mem
         );
         rc = if rc == 0 { 137 } else { rc };
-        if let Some(r) = report.as_mut() {
-            let _ = writeln!(r, "OOM {} {cap} {}", grant.mem, peak.max(cap as u64));
-        }
+        up.send(&format!("OOM {} {cap} {}", grant.mem, peak.max(cap as u64)));
     }
-    if let Some(r) = report.as_mut() {
-        let _ = writeln!(
-            r,
-            "EXIT {rc} {}",
-            if killed { peak.max(cap as u64) } else { peak }
-        );
-    }
+    let reported_peak = if killed { peak.max(cap as u64) } else { peak };
+    up.send(&format!("EXIT {rc} {reported_peak}"));
     // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
     // cap) so the next run fits, instead of creeping up 25% per kill.
     let mb = if killed {
@@ -922,7 +914,7 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
         "ran": true, "width": d.grant.cpus, "mem_mb": d.grant.mem, "backfill": false,
         "wait_ms": d.wait_ms, "wait_by": {"parent": d.wait_ms},
         "start_ms": d.start_ms, "duration_ms": d.duration_ms,
-        "peak_mb": d.peak.unwrap_or(0), "exit": d.exit, "oom": d.oom, "clean": d.clean,
+        "peak_mb": d.peak.filter(|&mb| mb > 0), "exit": d.exit, "oom": d.oom, "clean": d.clean,
         "reclaimed": false,
     })
 }
