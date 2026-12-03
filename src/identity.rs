@@ -58,7 +58,6 @@ pub fn remove_if_mine() {
     }
 }
 
-#[allow(dead_code)] // used by the client hand-off, the next change
 /// The live server on `sock`: None when there is no file, it can't be read, its pid is gone, or it
 /// is another socket's server.
 pub fn live(sock: &Path) -> Option<Identity> {
@@ -69,7 +68,6 @@ pub fn live(sock: &Path) -> Option<Identity> {
     (alive && Path::new(&id.sock) == sock).then_some(id)
 }
 
-#[allow(dead_code)] // used by the client hand-off, the next change
 /// `a` is a newer semver than `b` (pre-release and build suffixes are ignored).
 pub fn newer(a: &str, b: &str) -> bool {
     fn parse(v: &str) -> Option<(u64, u64, u64)> {
