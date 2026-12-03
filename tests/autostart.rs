@@ -115,6 +115,33 @@ fn wrappers_racing_to_start_the_server_start_exactly_one() {
     assert!(d.server_pid().is_some_and(alive));
 }
 
+/// A process's working directory.
+fn cwd_of(pid: i32) -> String {
+    if cfg!(target_os = "linux") {
+        return fs::read_link(format!("/proc/{pid}/cwd"))
+            .unwrap()
+            .display()
+            .to_string();
+    }
+    let out = Command::new("lsof")
+        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    out.lines()
+        .find_map(|l| l.strip_prefix('n'))
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn the_started_server_does_not_hold_the_wrappers_working_directory() {
+    // Otherwise it pins the first task's worktree for as long as it runs.
+    let d = Dir::new("cwd");
+    ok(&d.cmd(&["--cpus", "1", "--", "true"]).output().unwrap());
+    assert_eq!(cwd_of(d.server_pid().unwrap()), "/");
+}
+
 #[test]
 fn a_second_server_on_the_same_socket_refuses_to_start() {
     let d = Dir::new("two");
