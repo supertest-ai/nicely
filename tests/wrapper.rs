@@ -465,8 +465,16 @@ fn hog(mb: u32, secs: f32) -> String {
 
 /// Runs `nicely --cpus 1 --mem-per-worker DECLARED --key KEY -- sh -c 'echo {mem} >> m-KEY; <hog MB>'`
 /// RUNS times; returns each run's grant and whether it succeeded. The hog holds its memory until
-/// the file go-KEY exists (or it's killed), then exits.
-fn history_runs(e: &Env, key: &str, declared: &str, mb: u32, runs: usize) -> Vec<(u64, bool)> {
+/// the file go-KEY exists (or it's killed). With `release`, each run is let go once the server
+/// shows its peak; without, it holds until the watchdog kills it.
+fn history_runs(
+    e: &Env,
+    key: &str,
+    declared: &str,
+    mb: u32,
+    runs: usize,
+    release: bool,
+) -> Vec<(u64, bool)> {
     let script = format!(
         "echo {{mem}} >> m-{key}; python3 -c \"import os, time; b = bytearray({mb} << 20); b[::4096] = b'x' * len(b[::4096])\nwhile not os.path.exists('go-{key}') and os.path.exists('hold'): time.sleep(0.02)\""
     );
@@ -489,7 +497,17 @@ fn history_runs(e: &Env, key: &str, declared: &str, mb: u32, runs: usize) -> Vec
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        if release {
+            // A process that exits between two samples isn't measured on macOS (the footprint
+            // peak is read from live processes), so wait until the server shows the peak.
+            until(&format!("{key}'s peak in status"), || {
+                let t = until_listed(e, "running", key);
+                (t["peak_mb"].as_u64()? >= u64::from(mb) * 9 / 10).then_some(())
+            });
+            e.go(&format!("go-{key}"));
+        }
         ok.push(finish(c).success());
+        let _ = fs::remove_file(e.dir.join(format!("go-{key}")));
     }
     let m: Vec<u64> = e
         .read(&format!("m-{key}"))
@@ -503,9 +521,7 @@ fn history_runs(e: &Env, key: &str, declared: &str, mb: u32, runs: usize) -> Vec
 fn memory_history_replaces_the_declaration_within_a_few_runs() {
     let e = Env::new("hist", &["--pool", "4", "--mem-budget", "8000"]);
     // Over-declared (1 GB per worker, really ~200 MB): the grant comes down to the measured peak.
-    // The hogs exit as soon as they've touched their memory: the peak must be measured anyway.
-    e.go("go-over");
-    let r = history_runs(&e, "over", "1G", 200, 3);
+    let r = history_runs(&e, "over", "1G", 200, 3, true);
     assert!(r.iter().all(|x| x.1), "{r:?}");
     assert_eq!(r[0].0, 1024, "cold start uses the declaration: {r:?}");
     assert!(
@@ -515,9 +531,8 @@ fn memory_history_replaces_the_declaration_within_a_few_runs() {
     assert!(r[2].0.abs_diff(r[1].0) * 5 <= r[1].0, "converged: {r:?}");
     // Under-declared (50 MB, really ~600 MB, over the 306 MB cap): killed once (it holds its
     // memory until the watchdog sees it), then it fits and converges on the measured peak.
-    let mut r = history_runs(&e, "under", "50M", 600, 1);
-    e.go("go-under");
-    r.extend(history_runs(&e, "under", "50M", 600, 3));
+    let mut r = history_runs(&e, "under", "50M", 600, 1, false);
+    r.extend(history_runs(&e, "under", "50M", 600, 3, true));
     assert_eq!((r[0].0, r[0].1), (50, false), "{r:?}");
     assert!(r[1..].iter().all(|x| x.1), "fits after one kill: {r:?}");
     assert!(
