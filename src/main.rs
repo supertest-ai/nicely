@@ -661,6 +661,8 @@ struct Server {
     tx: Option<mpsc::Sender<Ev>>,
     /// WATCH clients: each has a writer thread behind a bounded queue.
     watchers: Vec<mpsc::SyncSender<String>>,
+    /// The last 20 events, replayed to a new watcher.
+    recent: std::collections::VecDeque<String>,
 }
 
 impl Server {
@@ -685,6 +687,7 @@ impl Server {
             seq: 0,
             tx: None,
             watchers: Vec::new(),
+            recent: std::collections::VecDeque::new(),
         }
     }
 
@@ -1000,8 +1003,12 @@ impl Server {
         if let Some(f) = &mut self.log {
             let _ = writeln!(f, "{e}");
         }
+        let line = serde_json::to_string(&snapshot::Line::Event(e)).unwrap();
+        if self.recent.len() == 20 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(line.clone());
         if !self.watchers.is_empty() {
-            let line = serde_json::to_string(&snapshot::Line::Event(e)).unwrap();
             self.send(line);
         }
     }
@@ -1019,8 +1026,8 @@ impl Server {
         }
     }
 
-    /// Adds a WATCH client: a snapshot now, then one a second and every event. Each watcher has a
-    /// writer thread, so a slow one never blocks scheduling.
+    /// Adds a WATCH client: a snapshot and the last 20 events now, then a snapshot a second and
+    /// every event. Each watcher has a writer thread, so a slow one never blocks scheduling.
     fn watch(&mut self, mut stream: UnixStream) {
         let (tx, rx) = mpsc::sync_channel::<String>(64);
         thread::spawn(move || {
@@ -1031,7 +1038,10 @@ impl Server {
             }
         });
         let snap = snapshot::Line::Snapshot(Box::new(self.snapshot()));
-        if tx.try_send(serde_json::to_string(&snap).unwrap()).is_ok() {
+        let sent = std::iter::once(serde_json::to_string(&snap).unwrap())
+            .chain(self.recent.iter().cloned())
+            .all(|l| tx.try_send(l).is_ok());
+        if sent {
             self.watchers.push(tx);
         }
     }

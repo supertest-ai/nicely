@@ -265,6 +265,8 @@ pub fn render(f: &mut Frame, app: &App) {
     });
     let title = match head {
         Some(h) => match h.reservation_in_s {
+            // Overdue: the running tasks it waits for have outrun their history.
+            Some(r) if r < 0.5 => format!(" Queue ({}): head due now ", snap.queue.len()),
             Some(r) => format!(
                 " Queue ({}): head reserved in {} ",
                 snap.queue.len(),
