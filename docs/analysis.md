@@ -30,7 +30,7 @@ They're scheduled by the wrapper they run under, which sends their record up to 
 | `backfill` | It started ahead of the queue's head (EASY backfill). |
 | `wait_ms`, `wait_by` | Time queued, total and split by what held it: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback shrank the pool, or memory pressure), `priority` (a higher class held the head), `unknown` (before the first scheduling pass, a few ms), `parent` (a nested task, waiting for room in its parent's grant). |
 | `start_ms`, `duration_ms` | When it was granted (epoch ms) and how long it held the grant. |
-| `peak_mb` | Measured peak memory: the scope's `memory.peak` on Linux, else the process tree's footprint. |
+| `peak_mb` | Measured peak memory: the scope's `memory.peak` on Linux, else the process tree's footprint. A nested task without a reported positive whole-MB peak records `null`. |
 | `exit` | The command's exit code (128 + signal if a signal killed it); null if the wrapper died without saying. |
 | `oom` | Killed for exceeding its memory cap. |
 | `clean`, `reclaimed` | The wrapper said DONE; or it vanished, and the server took the grant back and stopped the task's process group. |

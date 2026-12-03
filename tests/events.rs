@@ -228,7 +228,11 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
         assert!(v["wait_by"]["parent"].as_u64().is_some(), "{v}");
         assert!(v["start_ms"].as_u64().unwrap() > 0, "{v}");
         assert!(v["duration_ms"].as_u64().is_some(), "{v}");
-        assert!(v["peak_mb"].as_u64().is_some(), "{v}");
+        let peak = v.get("peak_mb").unwrap();
+        assert!(
+            peak.is_null() || peak.as_u64().is_some_and(|mb| mb > 0),
+            "{v}"
+        );
     }
     assert_eq!(m["width"], 2, "{m}");
     assert_eq!(

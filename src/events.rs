@@ -25,11 +25,11 @@ pub fn month_path(dir: &Path, t_ms: u64) -> PathBuf {
 /// record must never stop scheduling.
 pub fn append(dir: &Path, t_ms: u64, kind: &str, fields: serde_json::Value) {
     let mut m = serde_json::Map::new();
-    m.insert("t".into(), t_ms.into());
-    m.insert("kind".into(), kind.into());
     if let serde_json::Value::Object(o) = fields {
         m.extend(o);
     }
+    m.insert("t".into(), t_ms.into());
+    m.insert("kind".into(), kind.into());
     // One write per line, so a reader never sees half a record.
     let line = format!("{}\n", serde_json::Value::Object(m));
     let _ = std::fs::create_dir_all(dir).and_then(|_| {

@@ -2362,23 +2362,27 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS")
         .env("NICELY_GRANTED", granted.to_string());
-    supervise(Some(s), c, |_| {})
+    supervise(
+        c,
+        |_| {},
+        |line| {
+            let _ = writeln!(&s, "{line}");
+        },
+    )
 }
 
 /// Runs the command in its own process group, reports it, forwards signals, says DONE at exit.
 pub(crate) fn supervise(
-    mut s: Option<UnixStream>,
     mut c: Command,
     on_spawn: impl FnOnce(i32),
+    mut report: impl FnMut(&str),
 ) -> i32 {
     let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
         eprintln!("nicely: {:?}: {e}", c.get_program());
         exit(127)
     });
     let pgid = child.id() as i32;
-    if let Some(s) = &mut s {
-        let _ = writeln!(s, "PGID {pgid}");
-    }
+    report(&format!("PGID {pgid}"));
     on_spawn(pgid);
 
     let mut signals =
@@ -2389,9 +2393,7 @@ pub(crate) fn supervise(
         }
     });
     let status = child.wait().unwrap();
-    if let Some(s) = &mut s {
-        let _ = writeln!(s, "DONE");
-    }
+    report("DONE");
     match (status.code(), status.signal()) {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
