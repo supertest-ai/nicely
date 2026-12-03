@@ -268,6 +268,7 @@ from pathlib import Path
 
 def report(i):
     with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(10)
         conn.connect(os.environ["NICELY_PARENT"])
         conn.sendall(f"WANT 1 1 0 0 background 0 group task=peer{i} proto=1\n".encode())
         with conn.makefile("rb") as replies:
