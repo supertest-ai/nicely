@@ -2669,42 +2669,76 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
 enum Tokens {
     /// A lease from the server: its connection (PGID and DONE go up it), tokens and fifo.
     Lease(UnixStream, usize, String),
+    /// Inside a governed task: a fifo of its own (the handle keeping it alive), tokens and path.
+    Private(File, usize, PathBuf),
 }
 
-/// Gets `nicely run`'s tokens: `ask` requests a lease from the server.
+/// Gets `nicely run`'s tokens. Inside a governed task (`parent`) they're its own: up to `n`, never
+/// more than the enclosing task's grant, with no lease. The task's grant and history already cover
+/// its process tree, and queueing at the server while that task holds CPUs is hold-and-wait.
+/// Otherwise `ask` requests a lease from the server.
 fn tokens(
     n: usize,
     class: &str,
+    parent: bool,
+    enclosing: Option<usize>,
     ask: impl FnOnce(usize, &str) -> (UnixStream, usize, String),
 ) -> Tokens {
-    let (s, granted, path) = ask(n, class);
-    Tokens::Lease(s, granted, path)
+    if !parent {
+        let (s, granted, path) = ask(n, class);
+        return Tokens::Lease(s, granted, path);
+    }
+    let n = enclosing.map_or(n, |c| n.min(c.max(1)));
+    let dir = runtime_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("r{}.fifo", std::process::id()));
+    match token_fifo(&path, n) {
+        Ok(f) => Tokens::Private(f, n, path),
+        Err(e) => {
+            eprintln!("nicely: cannot make a jobserver at {}: {e}", path.display());
+            exit(70)
+        }
+    }
 }
 
 fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
     let t0 = Instant::now();
-    let Tokens::Lease(s, granted, path) = tokens(n, class, request);
+    let parent = std::env::var_os("NICELY_PARENT").is_some();
+    let enclosing = std::env::var("NICELY_CPUS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let (lease, private, granted, path) = match tokens(n, class, parent, enclosing, request) {
+        Tokens::Lease(s, granted, path) => (Some(s), None, granted, PathBuf::from(path)),
+        Tokens::Private(f, granted, path) => (None, Some(f), granted, path),
+    };
     if std::env::var_os("NICELY_VERBOSE").is_some() {
         eprintln!(
-            "nicely: granted {granted}/{n} ({class}) after {:?}: {path}",
-            t0.elapsed()
+            "nicely: granted {granted}/{n} ({class}) after {:?}: {}",
+            t0.elapsed(),
+            path.display()
         );
     }
-    let flags = format!("-j --jobserver-auth=fifo:{path}");
+    let flags = format!("-j --jobserver-auth=fifo:{}", path.display());
     let mut c = Command::new(&cmd[0]);
     c.args(&cmd[1..])
         .env("MAKEFLAGS", &flags)
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS")
         .env("NICELY_GRANTED", granted.to_string());
-    supervise(
+    let rc = supervise(
         c,
         |_| {},
         |line| {
-            let _ = writeln!(&s, "{line}");
+            if let Some(s) = &lease {
+                let _ = writeln!(&*s, "{line}");
+            }
         },
     )
-    .0
+    .0;
+    if private.is_some() {
+        let _ = std::fs::remove_file(&path);
+    }
+    rc
 }
 
 /// Runs the command in its own process group, reports it, forwards signals, says DONE at exit.
@@ -3017,6 +3051,7 @@ pub(crate) mod tests {
 
     #[test]
     fn nicely_run_sends_no_lease_request_under_a_governed_task() {
+        let (_g, dir) = rt_dir("run");
         let asked = |_: usize, _: &str| -> (UnixStream, usize, String) {
             panic!("asked the server for a lease")
         };
@@ -3030,8 +3065,7 @@ pub(crate) mod tests {
             // The command has the implicit token; the fifo holds the rest.
             let mut buf = [0u8; 16];
             assert_eq!(fifo.read(&mut buf).unwrap(), want - 1);
-            drop(fifo);
-            let _ = std::fs::remove_file(path);
+            assert!(path.starts_with(&dir), "{}", path.display());
         }
         // Outside a governed task it asks the server, for its whole -n.
         let mut conn = Some(UnixStream::pair().unwrap().0);
@@ -3040,6 +3074,7 @@ pub(crate) mod tests {
             (conn.take().unwrap(), 8, "l1.fifo".into())
         });
         assert!(matches!(t, Tokens::Lease(_, 8, _)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     pub(crate) static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
