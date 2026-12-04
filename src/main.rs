@@ -758,6 +758,14 @@ struct Server {
     clock: Option<Instant>,
 }
 
+/// One placement of the head's start, for judging a task behind it: when the head starts there,
+/// and the CPUs and MB left then by its minimum (`spare`) and by its widest (`unused`).
+struct Guard {
+    shadow: Option<Instant>,
+    spare: (usize, usize),
+    unused: (usize, usize),
+}
+
 impl Server {
     fn new(pool: usize, reserve: usize) -> Self {
         Server {
@@ -1221,9 +1229,10 @@ impl Server {
                 let at = pick.map(|(k, _)| points[k].0);
                 (points, pick, at)
             };
-            // That ground was judged against the pool, memory and ends of then: once the head
-            // would start at a known moment sooner by counting such a task's release when it's
-            // due (the pool shrank, memory fell), it counts.
+            // That ground was judged against the pool, memory and ends of then (the pool may have
+            // shrunk, memory fallen since), and a release that's due may come back any moment
+            // or late: the head's start is shown by whichever placement starts it sooner at a
+            // known moment, and a task behind it may start only if it delays neither.
             let (honoured, real) = (timeline(true), timeline(false));
             let sooner = match (honoured.2, real.2) {
                 (None, Some(_)) => true,
@@ -1231,8 +1240,14 @@ impl Server {
                 (Some(Some(h)), Some(Some(r))) => r < h,
                 _ => false,
             };
-            let (points, pick, _) = if sooner { real } else { honoured };
-            let Some((k, need)) = pick else {
+            let (shown, other) = if sooner {
+                (real, honoured)
+            } else {
+                (honoured, real)
+            };
+            // (Both hold the same releases, so where one fits the other does: now in both, or
+            // never in either.)
+            let (Some((k, need)), Some(_)) = (shown.1, other.1) else {
                 // Not even when everything running ends (the pool shrank, memory pressure): wait.
                 let need = self.grant_at(head, self.widths(head).0);
                 let short = self.shortfall(head, need, avail);
@@ -1259,49 +1274,76 @@ impl Server {
                 head,
                 short.unwrap_or(("cpu", "its minimum doesn't fit".into())),
             );
-            let (shadow, cpus, mem) = points[k];
-            // What its minimum leaves then: a task that runs on past it (no duration yet, or a long
-            // one) narrows the head, but never delays it. Only a task of the head's class and run,
-            // or ahead of them, may take it: a narrowed head runs longer, and holds back what waits
-            // behind it. Any other takes only what the head can't use even at its widest. As in
-            // EASY, only the head holds a reservation: a task behind it may still wait for what a
-            // backfill holds.
-            // (It fits there, so `cpus` covers its minimum, and its widest.)
-            let (mut spare_cpu, mut spare_mem) = (cpus as usize - min.cpus, mem - min.mem);
-            let (mut unused_cpu, mut unused_mem) = (cpus as usize - need.cpus, mem - need.mem);
+            self.head = Some((head, shown.0[k].0, Some(need)));
+            // For each placement, what its minimum leaves then: a task that runs on past it (no
+            // duration yet, or a long one) narrows the head, but never delays it. Only a task of
+            // the head's class and run, or ahead of them, may take it: a narrowed head runs
+            // longer, and holds back what waits behind it. Any other takes only what the head
+            // can't use even at its widest. As in EASY, only the head holds a reservation: a task
+            // behind it may still wait for what a backfill holds.
+            // (It fits there, so the point covers its minimum, and its widest.)
+            let mut guards: Vec<Guard> = [shown, other]
+                .into_iter()
+                .map(|(points, pick, _)| {
+                    let (k, need) = pick.unwrap();
+                    let (shadow, cpus, mem) = points[k];
+                    let cpus = cpus as usize;
+                    Guard {
+                        shadow,
+                        spare: (cpus - min.cpus, mem - min.mem),
+                        unused: (cpus - need.cpus, mem - need.mem),
+                    }
+                })
+                .collect();
             let run = self.class_and_run(&self.tasks[&head]);
-            self.head = Some((head, shadow, Some(need)));
             for &id in tail {
                 let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
-                let Some(g) = self.widest(id, free_cpu, free_mem) else {
+                let Some(widest) = self.widest(id, free_cpu, free_mem) else {
                     let b = self.behind(head, id, avail, "the head goes first");
                     self.set_blocked(id, b);
                     continue;
                 };
-                let end = self.expected(id, g.cpus).map(|t| now + t);
-                if let (Some(end), Some(sh)) = (end, shadow)
-                    && end <= sh
-                {
-                    self.admit(id, g, Some(head));
-                    continue;
-                }
                 let older = self.class_and_run(&self.tasks[&id]) <= run;
-                let (cpu, mem) = if older {
-                    (spare_cpu, spare_mem)
-                } else {
-                    (unused_cpu, unused_mem)
+                let end = |g: pool::Grant| self.expected(id, g.cpus).map(|t| now + t);
+                // Ends by that placement's start, or fits in what it leaves.
+                let on_time = |gd: &Guard, g: pool::Grant| matches!((end(g), gd.shadow), (Some(e), Some(sh)) if e <= sh);
+                let cap = |gd: &Guard| if older { gd.spare } else { gd.unused };
+                let fits = |gd: &Guard, g: pool::Grant| {
+                    on_time(gd, g) || (g.cpus <= cap(gd).0 && g.mem <= cap(gd).1)
                 };
-                if let Some(g) = self.widest(id, free_cpu.min(cpu), free_mem.min(mem)) {
-                    spare_cpu -= g.cpus;
-                    spare_mem -= g.mem;
-                    (unused_cpu, unused_mem) = (
-                        unused_cpu.saturating_sub(g.cpus),
-                        unused_mem.saturating_sub(g.mem),
-                    );
+                // Its widest, or else the widest within what each placement it runs past leaves.
+                let (c, m) = guards
+                    .iter()
+                    .filter(|gd| !on_time(gd, widest))
+                    .fold((free_cpu, free_mem), |(c, m), gd| {
+                        (c.min(cap(gd).0), m.min(cap(gd).1))
+                    });
+                let pick = [Some(widest), self.widest(id, c, m)]
+                    .into_iter()
+                    .flatten()
+                    .find(|&g| guards.iter().all(|gd| fits(gd, g)));
+                if let Some(g) = pick {
+                    let mut past = false;
+                    for gd in guards.iter_mut().filter(|gd| !on_time(gd, g)) {
+                        gd.spare = (gd.spare.0 - g.cpus, gd.spare.1 - g.mem);
+                        gd.unused = (
+                            gd.unused.0.saturating_sub(g.cpus),
+                            gd.unused.1.saturating_sub(g.mem),
+                        );
+                        past = true;
+                    }
                     self.admit(id, g, Some(head));
-                    self.tasks.get_mut(&id).unwrap().rec.past_head = Some(head);
+                    if past {
+                        self.tasks.get_mut(&id).unwrap().rec.past_head = Some(head);
+                    }
                     continue;
                 }
+                // Held by the first placement it would delay.
+                let gd = guards
+                    .iter()
+                    .find(|gd| !fits(gd, widest))
+                    .unwrap_or(&guards[0]);
+                let (cpu, mem) = cap(gd);
                 let spare = if older {
                     format!("and needs more than the {cpu} CPUs / {mem} MB the head leaves")
                 } else {
@@ -1309,7 +1351,7 @@ impl Server {
                         "and needs more than the {cpu} CPUs / {mem} MB the head can't use (it goes first by class or run)"
                     )
                 };
-                let why = match (end, shadow) {
+                let why = match (end(widest), gd.shadow) {
                     (None, _) => format!("unknown duration, so it can't backfill on time, {spare}"),
                     (Some(end), Some(sh)) => format!(
                         "would end {:.0} s after the head's reservation, {spare}",
