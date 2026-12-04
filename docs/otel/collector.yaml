@@ -31,6 +31,8 @@ extensions:
 processors:
   resource_detection:
     detectors: [system]
+    # The OS's name, hashed below; the default also looks the plain name up in DNS.
+    system: {hostname_sources: [os]}
   # Fails closed: with NICELY_SALT unset or empty, this action has no value and the Collector
   # refuses to start. It updates a key no resource has, so it never writes the salt anywhere.
   resource/salt_check:
