@@ -45,10 +45,11 @@ the whole machine is doing.
     peak 702 MB)`.
   - macOS: there is no unprivileged kernel memory limit, so a watchdog polls the task's process
     tree and process group every 200 ms and kills it past the same cap.
-- **History.** Each run records its peak memory and duration under the task's key (`MOON_TARGET`,
-  else `--key`, else the command). The next request asks for the highest peak of the last 10 runs
-  plus 25%. The declared memory is only the cold-start default, and memory estimates converge after
-  one run.
+- **History.** Each run records its peak memory, duration and CPU time under the task's key
+  (`MOON_TARGET`, else `--key`, else the command). The next request asks for the highest peak of
+  the last 10 runs plus 25%. The declared memory is only the cold-start default, and memory
+  estimates converge after one run. The CPU time over the duration is the cores a run used on
+  average; `nicely top` and `nicely status` show it against the grant.
 - **Nesting.** A wrapper serves its own grant to wrappers started inside it (a `moon run` inside a
   gated task, say). They subdivide the parent's grant instead of waiting on the machine, so nesting
   can't deadlock.

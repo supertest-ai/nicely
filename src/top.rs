@@ -204,7 +204,8 @@ pub fn render(f: &mut Frame, app: &App) {
     let rows = snap.running.iter().map(|t| {
         Row::new([
             format!("{} › {}", t.run, t.task),
-            t.cpus.to_string(),
+            t.cores
+                .map_or(t.cpus.to_string(), |c| format!("{c:.1}/{}", t.cpus)),
             sizes(t.peak_mb, t.mem as u64),
             format!("{}/{}", dur(t.elapsed_s), t.est_s.map_or("?".into(), dur)),
         ])
@@ -214,12 +215,12 @@ pub fn render(f: &mut Frame, app: &App) {
             rows,
             [
                 Constraint::Fill(1),
-                Constraint::Length(4),
+                Constraint::Length(8),
                 Constraint::Length(10),
                 Constraint::Length(13),
             ],
         )
-        .header(Row::new(["run › task", "cpus", "peak/mem", "ran/expected"]).dim())
+        .header(Row::new(["run › task", "used/cpu", "peak/mem", "ran/expected"]).dim())
         .row_highlight_style(hl)
         .block(Block::bordered().title(format!(" Running ({}) ", snap.running.len()))),
         running,
@@ -324,12 +325,19 @@ fn detail(f: &mut Frame, t: &TaskView) {
             t.want_cpus, t.want_mem, t.cpus, t.mem, t.peak_mb
         )),
     ];
+    let hist = t
+        .hist_cores
+        .map_or("no history".into(), |c| format!("history {c:.1} cores"));
     if t.cpus > 0 {
         lines.push(Line::from(format!(
             "running {} of {} expected",
             dur(t.elapsed_s),
             t.est_s.map_or("unknown".into(), dur)
         )));
+        lines.push(Line::from(match t.cores {
+            Some(c) => format!("using {c:.1} cores on average of {} · {hist}", t.cpus),
+            None => format!("CPU use not measured yet · {hist}"),
+        }));
     } else {
         lines.push(Line::from(format!(
             "waiting {} · blocked by {}",

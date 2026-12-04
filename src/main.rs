@@ -3811,6 +3811,8 @@ pub(crate) mod tests {
         easy_task(&mut s, &mut p, 1, 1, 4, 0, 0, Some(10)); // running for 10 s
         easy_task(&mut s, &mut p, 2, 1, 4, 0, 0, None);
         s.tasks.get_mut(&1).unwrap().cpu_ms = Some(25_000);
+        s.tasks.get_mut(&1).unwrap().group = "A".into();
+        s.join_group(1);
         s.tasks.get_mut(&2).unwrap().info.hist_cores = Some(2.5);
         let snap = s.snapshot();
         let r = &snap.running[0];

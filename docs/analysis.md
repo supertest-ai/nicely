@@ -31,6 +31,7 @@ They're scheduled by the wrapper they run under, which sends their record up to 
 | `wait_ms`, `wait_by` | Time queued, total and split by what held it: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback shrank the pool, or memory pressure), `priority` (a higher class held the head), `unknown` (before the first scheduling pass, a few ms), `parent` (a nested task, waiting for room in its parent's grant). |
 | `start_ms`, `duration_ms` | When it was granted (epoch ms) and how long it held the grant. |
 | `peak_mb` | Measured peak memory: the scope's `memory.peak` on Linux, else the process tree's footprint. A nested task without a reported positive whole-MB peak records `null`. |
+| `cpu_ms` | The task tree's user + system CPU time: the scope's `cpu.stat` on Linux, else the process tree (own time plus reaped children's), never less than the kernel's count for the reaped command and the descendants it waited for. `cpu_ms / duration_ms` is the cores it used on average. Null in records written before it was measured, or for a nested task whose wrapper didn't report it. |
 | `exit` | The command's exit code (128 + signal if a signal killed it); null if the wrapper died without saying. |
 | `oom` | Killed for exceeding its memory cap. |
 | `clean`, `reclaimed` | The wrapper said DONE; or it vanished, and the server took the grant back and stopped the task's process group. |
@@ -109,7 +110,23 @@ A low `used_of_grant` means memory sits reserved and unused, so fewer tasks are 
 `oom_kills`, or a `worst` near the cap (1.5× the grant, at least 256 MB over it), means the
 history's 25% margin is too thin for that task.
 
-### 3. Where the waiting went
+### 3. CPU: cores used against cores granted
+
+```sql
+SELECT task, count(*) AS runs,
+       round(median(width), 1) AS granted,
+       round(median(cpu_ms::DOUBLE / duration_ms), 2) AS used,
+       round(median(cpu_ms::DOUBLE / duration_ms / width), 2) AS used_of_grant
+FROM ev
+WHERE kind = 'task' AND ran AND cpu_ms IS NOT NULL AND duration_ms > 0
+GROUP BY task
+ORDER BY used_of_grant;
+```
+
+A low `used_of_grant` means CPUs sit granted and idle: the task's real parallelism is below its
+declared width, through serial phases or fewer workers than `{cpus}`.
+
+### 4. Where the waiting went
 
 ```sql
 WITH w AS (
@@ -130,7 +147,7 @@ How to read it:
 - `backstop`: outside load or memory pressure.
 - `priority`: higher classes kept lower ones waiting.
 
-### 4. The machine by hour: our cores against everyone else's
+### 5. The machine by hour: our cores against everyone else's
 
 ```sql
 SELECT date_trunc('hour', make_timestamp(t * 1000)) AS hour,
