@@ -279,6 +279,25 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
     t
 }
 
+/// The first of `pid` and its ancestors (by `procs`, a `proc_table`) that `is` picks.
+fn ancestor(
+    procs: &HashMap<i32, (i32, f64, u64, i32)>,
+    pid: i32,
+    is: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    let mut p = pid;
+    for _ in 0..64 {
+        if is(p) {
+            return Some(p);
+        }
+        p = procs.get(&p)?.0;
+        if p <= 1 {
+            return None;
+        }
+    }
+    None
+}
+
 /// The pid of the process at the other end of a Unix socket: the one that connected.
 fn peer_pid(s: &UnixStream) -> Option<i32> {
     let fd = s.as_raw_fd();
@@ -2077,22 +2096,14 @@ impl Server {
 
     /// The running task whose wrapper `pid` descends from, if any.
     fn enclosing_task(&self, pid: i32) -> Option<u64> {
-        let procs = proc_table();
-        let mut p = pid;
-        for _ in 0..64 {
-            let found = self
-                .tasks
+        let wrapper = |p: i32| {
+            self.tasks
                 .iter()
-                .find(|(_, t)| t.grant.is_some() && t.client == Some(p));
-            if let Some((&id, _)) = found {
-                return Some(id);
-            }
-            p = procs.get(&p)?.0;
-            if p <= 1 {
-                return None;
-            }
-        }
-        None
+                .find(|(_, t)| t.grant.is_some() && t.client == Some(p))
+                .map(|(&id, _)| id)
+        };
+        let p = ancestor(&proc_table(), pid, |p| wrapper(p).is_some())?;
+        wrapper(p)
     }
 
     /// Leases in (priority, arrival) order.
