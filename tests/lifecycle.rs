@@ -203,6 +203,13 @@ fn a_watcher_doesnt_keep_an_idle_server_up() {
 #[test]
 fn a_server_with_idle_exit_disabled_leaves_after_its_socket_is_removed() {
     let mut e = Env::new("gone", &["--pool", "2", "--idle-exit", "0"]);
+    // A wrapper can hold the start lock while it waits for this server to relinquish its socket.
+    let starting = fs::File::create(e.dir.join("s.start")).unwrap();
+    use std::os::fd::AsRawFd as _;
+    assert_eq!(
+        unsafe { libc::flock(starting.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
     fs::remove_file(e.dir.join("s")).unwrap();
     assert!(e.exited(5).success());
     e.cleaned_up();
