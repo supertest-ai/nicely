@@ -1779,6 +1779,7 @@ fn nicely_run_in_a_task_leaves_signals_to_the_kernel() {
     let outer = e
         .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
         .env("COUNT", COUNT_TERMS)
+        .stderr(Stdio::null()) // the shell reports its killed job
         .spawn()
         .unwrap();
     let cmd = e.pid("cmd");
