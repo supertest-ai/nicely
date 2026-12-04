@@ -1274,6 +1274,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_paused_peer_cant_hold_up_the_reap() {
+        let (a, b) = UnixStream::pair().unwrap();
+        // The peer reads nothing: fill what the socket buffers.
+        a.set_nonblocking(true).unwrap();
+        while (&a).write(&[b'x'; 4096]).is_ok() {}
+        a.set_nonblocking(false).unwrap();
+        let up = Up::new(Some(a), String::new());
+        let t = std::time::Instant::now();
+        up.send("DONE");
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the write waited on the peer"
+        );
+        // Given up on: the connection is closed, which the peer takes as the end.
+        assert!(up.stream.lock().unwrap().is_none());
+        drop(b);
+    }
+
+    #[test]
     fn the_sweep_removes_every_fifo_named_after_this_tasks_socket_and_nothing_else() {
         let dir = std::env::temp_dir().join(format!("nicely-sweep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

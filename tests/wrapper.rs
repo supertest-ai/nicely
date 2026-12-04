@@ -86,6 +86,9 @@ impl Env {
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
+            .env_remove("NICELY_VERBOSE") // nothing but what a test expects on stderr
+            .env_remove("NICELY_WAIT_EVERY")
+            .env_remove("NICELY_LOG")
             .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
         c
@@ -181,6 +184,24 @@ fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         }
         assert!(t.elapsed() < GUARD, "hang guard: never {what}");
         sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether `pid` is running. A zombie (exited, not yet reaped by whoever adopted it) isn't, so no
+/// verdict depends on how promptly the host's init reaps.
+fn running(pid: i32) -> bool {
+    if cfg!(target_os = "linux") {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+            s.rsplit_once(") ")
+                .is_some_and(|(_, r)| !r.starts_with('Z'))
+        })
+    } else {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let st = String::from_utf8_lossy(&out.stdout);
+        !st.trim().is_empty() && !st.trim().starts_with('Z')
     }
 }
 
@@ -317,9 +338,7 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     assert!(finish(b).success());
     // The orphaned command was stopped too.
     let pid = e.pid("pid");
-    until("orphaned command stopped", || {
-        (unsafe { libc::kill(pid, 0) } != 0).then_some(())
-    });
+    until("orphaned command stopped", || (!running(pid)).then_some(()));
 }
 
 #[test]
@@ -713,7 +732,7 @@ fn the_watchdog_also_catches_a_reparented_descendant() {
     let pid = e.pid("pid");
     // It holds its memory for 10 s, past the guard's reach only if nothing killed it.
     until("the reparented hog killed", || {
-        (unsafe { libc::kill(pid, 0) } != 0).then_some(())
+        (!running(pid)).then_some(())
     });
 }
 
@@ -1587,9 +1606,10 @@ fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
     // `orphan PARENT CMD...` runs CMD once its parent is no longer PARENT, whoever adopted it.
     fs::write(
         e.dir.join("orphan"),
-        "#!/bin/sh\nP=$1; shift; i=0\n\
-         while [ \"$(ps -o ppid= -p $$ | tr -d ' ')\" = \"$P\" ]; do\n\
-         i=$((i + 1)); [ $i -lt 1500 ] || exit 1; sleep 0.02\ndone\nexec \"$@\"\n",
+        "#!/usr/bin/env python3\nimport os, sys, time\nt = time.time()\n\
+         while os.getppid() == int(sys.argv[1]):\n    \
+         if time.time() - t > 30: sys.exit(1)\n    time.sleep(0.02)\n\
+         os.execvp(sys.argv[2], sys.argv[2:])\n",
     )
     .unwrap();
     fs::set_permissions(e.dir.join("orphan"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -1656,17 +1676,11 @@ fn a_killed_nicely_runs_command_stays_in_its_task_and_goes_when_the_task_is_recl
                 libc::getpgid(task)
             });
         }
-        assert_eq!(
-            unsafe { libc::kill(cmd, 0) },
-            0,
-            "{tag}: stopped with nicely run"
-        );
+        assert!(running(cmd), "{tag}: stopped with nicely run");
         // The task's wrapper vanishes: the server stops the task's process group.
         outer.kill().unwrap();
         outer.wait().unwrap();
-        until("the command stopped", || {
-            (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
-        });
+        until("the command stopped", || (!running(cmd)).then_some(()));
         only_job_report(&e.read("err"), "Killed");
     }
 }
@@ -1811,9 +1825,7 @@ fn a_task_whose_process_is_killed_by_a_signal_has_its_group_stopped() {
     let cmd = e.pid("cmd");
     unsafe { libc::kill(e.pid("run"), libc::SIGKILL) };
     assert!(!finish(outer).success());
-    until("the command stopped", || {
-        (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
-    });
+    until("the command stopped", || (!running(cmd)).then_some(()));
 }
 
 /// A command that counts each SIGTERM it's delivered (`got`: one `t` each, through a wakeup fd, so
@@ -1852,10 +1864,8 @@ fn nicely_run_in_a_task_leaves_signals_to_the_kernel() {
     // At `nicely run` alone: it ends, passing nothing on, and its command carries on in the task.
     let run = e.pid("run");
     unsafe { libc::kill(run, libc::SIGTERM) };
-    until("nicely run ended", || {
-        (unsafe { libc::kill(run, 0) } != 0).then_some(())
-    });
-    assert_eq!(unsafe { libc::kill(cmd, 0) }, 0);
+    until("nicely run ended", || (!running(run)).then_some(()));
+    assert!(running(cmd));
     assert_eq!(e.read("got"), "");
     // At the task's group (the wrapper passes its own on): the kernel delivers it to the command,
     // once.
@@ -1902,15 +1912,9 @@ fn a_task_that_dies_of_sigpipe_was_not_cancelled_so_what_it_left_running_stays()
         .unwrap();
     assert!(!finish(outer).success());
     let helper = e.pid("helper");
-    assert_eq!(
-        unsafe { libc::kill(helper, 0) },
-        0,
-        "the helper was stopped"
-    );
+    assert!(running(helper), "the helper was stopped");
     e.go("release");
-    until("the helper ended", || {
-        (unsafe { libc::kill(helper, 0) } != 0).then_some(())
-    });
+    until("the helper ended", || (!running(helper)).then_some(()));
 }
 
 #[test]
@@ -1929,9 +1933,7 @@ fn a_task_killed_by_sigkill_was_cancelled_so_what_it_left_running_is_stopped() {
         .unwrap();
     assert_eq!(finish(outer).code(), Some(128 + libc::SIGKILL));
     let helper = e.pid("helper");
-    until("the helper stopped", || {
-        (unsafe { libc::kill(helper, 0) } != 0).then_some(())
-    });
+    until("the helper stopped", || (!running(helper)).then_some(()));
 }
 
 #[test]

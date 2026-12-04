@@ -4403,6 +4403,100 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_leader_killed_outright_after_a_forwarded_signal_has_its_group_stopped() {
+        let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("nicely-outright-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // SIGINT, passed on to the group, is ignored by all of it but makes the leader SIGKILL
+        // itself: what ended it is the SIGKILL, which nobody passed on, so the group is stopped.
+        let member = "exec 2>/dev/null; trap 'touch \"$1/term\"; exit' TERM; touch \"$1/ready\"; \
+                      while :; do sleep 0.02; done";
+        let leader = "exec 2>/dev/null; trap '' INT; sh -c \"$M\" sh \"$1\" & \
+                      trap 'kill -KILL $$' INT; while :; do sleep 0.02; done";
+        let mut c = Command::new("sh");
+        c.args(["-c", leader, "sh"]).arg(&d).env("M", member);
+        let ready = d.join("ready");
+        let (rc, stopped) = supervise(
+            c,
+            true,
+            |_| {},
+            |line| {
+                if line.starts_with("PGID ") {
+                    let t = Instant::now();
+                    while !ready.exists() && t.elapsed() < Duration::from_secs(30) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    unsafe { libc::raise(libc::SIGINT) };
+                }
+            },
+        );
+        assert_eq!((rc, stopped), (128 + libc::SIGKILL, true));
+        let t = Instant::now();
+        while !d.join("term").exists() && t.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let term = d.join("term").exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(term, "the group wasn't stopped");
+    }
+
+    #[test]
+    fn done_is_said_only_once_the_command_has_really_exited() {
+        let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("nicely-waiterr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let exited = d.join("exited");
+        let cmd = || {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 0.3; touch \"$1\"; exit 3", "sh"])
+                .arg(&exited);
+            c
+        };
+        // Waiting without reaping fails outright: it falls back to reaping, after the exit.
+        let mut at_done = None;
+        let fail =
+            |_: i32, _: &mut libc::siginfo_t| Err(io::Error::from_raw_os_error(libc::EINVAL));
+        let (rc, _) = supervise_with(
+            cmd(),
+            true,
+            |_| {},
+            |l| {
+                if l == "DONE" {
+                    at_done = Some(exited.exists());
+                }
+            },
+            fail,
+        );
+        assert_eq!((rc, at_done), (3, Some(true)));
+        // Interrupted, it waits again.
+        let _ = std::fs::remove_file(&exited);
+        let mut calls = 0;
+        let interrupted = |pid: i32, info: &mut libc::siginfo_t| {
+            calls += 1;
+            if calls == 1 {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            wait_unreaped(pid, info)
+        };
+        let mut at_done = None;
+        let (rc, _) = supervise_with(
+            cmd(),
+            true,
+            |_| {},
+            |l| {
+                if l == "DONE" {
+                    at_done = Some(exited.exists());
+                }
+            },
+            interrupted,
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!((rc, at_done), (3, Some(true)));
+    }
+
+    #[test]
     fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
         let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("nicely-cancel-{}", std::process::id()));
