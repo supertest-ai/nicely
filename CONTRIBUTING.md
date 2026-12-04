@@ -69,6 +69,7 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
   run with `cargo test sim_ -- --ignored --nocapture`.
 - The macOS background-QoS probe (`a_background_qos_process_counts_as_yielding`) checks what the
   host's scheduler and counters report, so a loaded machine can fail it: it's ignored by default,
-  and the macOS CI job runs it alone with `--ignored`. Scheduling verdicts are on injected counters.
+  and the macOS CI job runs it alone with `--ignored`. A runner too busy to give it 0.2 s of CPU
+  in 10 s makes it inconclusive: a warning annotation, not a failure. A wrong ratio fails. Scheduling verdicts are on injected counters.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
   tag on `main`, which publishes binaries for mise's github backend.

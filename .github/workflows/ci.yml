@@ -36,10 +36,11 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       # A check of the host, not of nicely, so outside the default suite: the runner is a
-      # controlled host.
+      # controlled host. An overloaded runner makes it inconclusive: a warning annotation, not a
+      # failure (--nocapture lets the annotation through).
       - name: Background QoS probe
         if: runner.os == 'macOS'
-        run: cargo test --bin nicely -- --ignored --exact tests::a_background_qos_process_counts_as_yielding
+        run: cargo test --bin nicely -- --ignored --exact tests::a_background_qos_process_counts_as_yielding --nocapture
 
   otel-recipe:
     name: otel recipe
