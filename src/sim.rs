@@ -567,3 +567,47 @@ fn sim_a_streak_of_no_op_runs_never_holds_a_full_run_narrow() {
         .collect();
     assert_eq!(widths_over_runs(&runs)[10..], [2, 8]);
 }
+
+#[test]
+fn sim_tasks_with_threads_of_their_own_never_oversubscribe_the_machine() {
+    // Eight `--cpus 1` tasks on 8 CPUs, each keeping 2 cores busy (a test runner with its own
+    // threads), as their last run showed: 4 run at once, 8 cores busy, not 8 tasks on 16.
+    let spec = Spec {
+        name: "threads",
+        model: Model::Single(10., 1.),
+        lo: 1,
+        hi: 1,
+        per: 0,
+        fixed: 0,
+        dep: None,
+    };
+    let mut hist = Histories::new();
+    hist.insert(
+        "threads",
+        vec![history::Run {
+            failed: false,
+            workers: 1,
+            mb: 1,
+            killed: false,
+            dur_ms: 10_000,
+            cpu_ms: Some(20_000),
+            peak_mc: Some(2000),
+        }],
+    );
+    let mut s = Server::new(8, 0);
+    (s.easy, s.grouped, s.mem_budget) = (true, true, 9000);
+    s.os_avail_mb = || 64_000;
+    let mut peers = vec![];
+    for id in 1..=8 {
+        want(&mut s, &mut peers, id, 0, &spec, &hist);
+    }
+    s.schedule_tasks();
+    let running: Vec<_> = s.tasks.values().filter(|t| t.grant.is_some()).collect();
+    assert_eq!(running.len(), 4);
+    assert!(
+        running
+            .iter()
+            .all(|t| t.grant.unwrap().cpus == 1 && t.held == 2)
+    );
+    assert_eq!(s.free, 0);
+}

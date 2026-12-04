@@ -3317,7 +3317,7 @@ pub(crate) mod tests {
                 rank,
                 class: "gate".into(),
                 grant,
-                held: grant.map_or(0, |g| g.cpus),
+                held: grant.map_or(0, |g| g.cpus), // no history yet: no cores beyond its width
                 stream: a,
                 pgid: None,
                 done: false,
@@ -4097,10 +4097,11 @@ pub(crate) mod tests {
 
     /// Starts `id` now at `cpus`, as the scheduler would have.
     fn started(s: &mut Server, id: u64, cpus: usize, at: Instant) {
+        let held = cpus + s.extra(id);
         let t = s.tasks.get_mut(&id).unwrap();
         let mem = t.want.mem_fixed + cpus * t.want.mem_per_worker;
-        (t.grant, t.started, t.held) = (Some(pool::Grant { cpus, mem }), Some(at), cpus);
-        s.free -= cpus as isize;
+        (t.grant, t.started, t.held) = (Some(pool::Grant { cpus, mem }), Some(at), held);
+        s.free -= held as isize;
     }
 
     #[test]
