@@ -44,15 +44,23 @@ width at which the task makes progress, which is rarely more than 1. The top is 
 width past which it stops getting faster (the cores of the machine if you don't know yet).
 
 How a range is granted depends on the server's `--sched` mode (set through `NICELY_SERVE_ARGS`;
-the README recommends `--sched group`):
+the README recommends `--sched group`). In every mode the width is also bounded by memory: a task
+with `--mem-per-worker` gets no more workers than the free memory (less its `--mem`) funds, so it
+can start narrower than the free CPUs allow.
 
-- **`--sched group` or `easy`.** A range (`--cpus 1..8`) starts as soon as its minimum fits, at
-  the widest width that's free then, up to its top: with `1..N` it starts on one free CPU rather
-  than wait. History also caps it: each run records the most cores it kept busy at once (over 1 s
-  windows), and later grants are capped at that peak plus 25%, never below the minimum. So a suite
-  declared `1..16` that never keeps more than 2 cores busy isn't handed 16. A run that kept every
-  worker busy says nothing about how many more it could use, so it lifts the cap, unless a wider
-  run kept as many busy and still stopped short of its width; then the cap stays.
+- **`--sched group` or `easy`.** The task at the head of the queue starts as soon as its minimum
+  fits, at the widest width that's free then, up to its top: with `1..N` it starts on one free
+  CPU rather than wait. A task behind the head starts only by backfilling: when it's expected to
+  end before the head's reservation, or fits in what the head's minimum leaves (for a task of a
+  younger run than the head's, only what the head can't use even at its widest). So a `1..8` can
+  stay queued with a CPU free, behind a head holding a reservation for 8.
+- **History caps a range there.** Each run records the most cores it kept busy at once (over 1 s
+  windows). A run *stopped short* when that peak plus 25% is below its worker count; a run whose
+  peak plus 25% reaches it was *busy* (a 2-worker run peaking at 1.6 cores counts as busy). The
+  cap is the highest stopped-short peak plus 25%, rounded up to whole CPUs and never below the
+  minimum, so a suite declared `1..16` that peaks at 2 cores is handed at most 3. A busy run says
+  nothing about how many more it could use, so it removes the cap, unless a wider run that stopped
+  short peaked at least as high.
 - **`--sched fifo` (the default).** Tasks start in class and arrival order, each at whatever fits
   between its minimum and top, sharing the free CPUs evenly with the tasks still waiting behind
   it. The first task whose minimum doesn't fit holds every task behind it. There is no learned
@@ -96,18 +104,22 @@ tasks:
 
 `go build -p` limits how many compiles and links run at once (it defaults to GOMAXPROCS).
 
-make and cargo can also share a jobserver: the older `nicely run -n N --class C -- CMD` mode
-leases up to N tokens and runs CMD with `MAKEFLAGS` and `CARGO_MAKEFLAGS` set to a private
-jobserver, whose tokens the server rebalances while it runs. Two limits:
+make, cargo and ninja can also take a jobserver from `nicely run [-n N] [--class C] -- CMD`:
 
-- The jobserver is a named FIFO (`--jobserver-auth=fifo:PATH`), which only GNU Make 4.4+ (or
-  another Make that supports the fifo jobserver) and cargo read. An older make, such as the 3.81
-  macOS ships, ignores it and runs as many jobs as its own `-j` says.
-- It always needs a server: with `NICELY` unset and no server running it fails ("cannot reach
-  server", exit 70) instead of running the command.
+- **On its own** it asks the server for a lease of up to N tokens (default: the CPUs available),
+  which the server rebalances while CMD runs. It always needs a server: with `NICELY` unset and no
+  server running it fails ("cannot reach server", exit 70) instead of running CMD.
+- **Inside a governed task** (`nicely --cpus 1..16 -- nicely run -- make`) it asks nobody: CMD
+  gets a private jobserver of N tokens, never more than the task's grant. With governing off the
+  outer `nicely` becomes the command, so the inner `nicely run` is on its own again and needs a
+  server.
+- `MAKEFLAGS` names the jobserver twice: as inherited descriptors (`--jobserver-fds=R,W`, which
+  GNU Make 3.81 and later read), then as a fifo (`--jobserver-auth=fifo:PATH`, which GNU Make
+  4.4+, cargo and ninja take). A fifo path with spaces is named by descriptor only.
 
-It also takes no `--cpus`, `--mem` or placeholders and records no history. Prefer a
-`nicely --cpus` line unless you need tokens to move mid-run.
+It takes no `--mem` or placeholders and records no history of its own. `make -j{cpus}` in a
+`nicely --cpus` line works with governing off too; use `nicely run` when you need tokens shared
+across a build's sub-makes.
 
 ### Tools with their own thread pools
 
@@ -123,9 +135,10 @@ tasks:
 ```
 
 Without it the tool starts a thread per core whatever it was granted. `GOMAXPROCS` limits the
-threads running Go code at once, not every thread the process has. From Go 1.25, on Linux, its
-default already follows the cgroup's CPU limit, so inside a nicely scope it matches the grant;
-setting it explicitly still covers older Go and the cases below without a quota.
+threads running Go code at once, not every thread the process has. From Go 1.25, for a main module
+whose `go.mod` says `go 1.25` or later, the Linux default follows the cgroup's CPU limit, but
+rounded up and at least 2 on a machine with 2 or more CPUs, so a 1-CPU grant still gets 2. Older
+binaries ignore the limit. Keep `GOMAXPROCS={cpus}` explicit.
 
 How hard the CPU grant is depends on where the task runs:
 
@@ -152,23 +165,28 @@ SELECT * FROM read_json('~/.local/state/nicely/events-*.jsonl', format = 'newlin
              duration_ms: 'BIGINT', cpu_ms: 'BIGINT'})
 WHERE kind = 'task';
 
-SELECT task, width, count(*) AS runs,
-       min(cpus_min) || '..' || max(cpus_max) AS declared,
+SELECT task, cpus_min, cpus_max, width, count(*) AS runs,
        round(median(duration_ms) / 1000, 1) AS median_s,
        round(median(cpu_ms / duration_ms), 2) AS cores_used,
        round(median(cpu_ms / (width * duration_ms)), 2) AS used_of_granted
 FROM tasks
 WHERE ran AND exit = 0 AND oom IS NOT TRUE AND cpu_ms IS NOT NULL AND duration_ms > 0
-GROUP BY task, width
-ORDER BY task, width;
+GROUP BY ALL
+ORDER BY task, cpus_min, cpus_max, width;
 ```
 
-`declared` is the `--cpus` range as written; the learned cap shows only in `width`.
+`cpus_min` and `cpus_max` are the `--cpus` range as written, so a re-declared task gets separate
+rows for each declaration; the learned cap shows only in `width`.
 
 `task` is a label, not the history's key. The label is `MOON_TARGET`, else `--key`, else the
 command's basename. The history is keyed by `--key`, else `MOON_TARGET`, else the whole command
-line. So two unkeyed commands outside moon with the same program (`pytest a/`, `pytest b/`) share
-one label here but have separate histories. Give them a `--key` before reading their rows.
+line. The record has no key field, so runs with separate histories can share one label:
+
+- two unkeyed commands outside moon with the same program (`pytest a/`, `pytest b/`);
+- several `nicely --key …` lines inside one moon task, which all carry its `MOON_TARGET`.
+
+Tell them apart by their declared range, or by `run` and time, before reading their rows; or give
+each its own moon task, or outside moon its own `--key`.
 
 How to read it:
 
@@ -176,10 +194,14 @@ How to read it:
   comparable inputs (a quiet machine, the same change), several runs each. A tool that waits on
   I/O, or works in bursts, can average well under one core and still finish much faster when
   wider. Query 1 in docs/analysis.md finds the knee: the narrowest width within 10% of the best.
-- **No faster when wider, and under one core: declare 1.** Parallel-capable tools on small inputs
-  often stay serial. For instance a per-package type-checker declared `4..32` might use a median
-  0.29 cores, at most about 0.07 of even its narrowest grant, and take as long at 4 as at 16:
-  `--cpus 1`. Its minimum of 4 only made it wait for 4 free CPUs and hold at least 3 idle.
+- **Narrow the top to the knee you measured.** The minimum is a separate question: lower it to 1
+  only after comparable runs at width 1 show that's fast enough. A job with 4 CPU-seconds of
+  parallel work and 9 s of I/O takes 10 s at 4 and at 16, but 13 s at 1. A range `1..N` gets runs
+  at narrow widths by itself when the machine is busy.
+- **For instance**, a per-package type-checker declared `4..32` might use a median 0.29 cores (at
+  most about 0.07 of even its narrowest grant) and take as long at 4 as at 16. Its knee is 4 at
+  most, so declare `1..4`: its minimum of 4 only made it wait for 4 free CPUs and hold at least 3
+  idle. If its runs at 1 then take as long as at 4, declare `--cpus 1`.
 - **Faster when wider: keep a range, narrowed to the widths that pay.** For instance a unit suite
   declared `4..16` that ran about 1.8× faster at 2.5 to 3 times the width earns a range, from 1
   to its knee.
