@@ -3637,6 +3637,72 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_task_without_history_backfills_into_what_the_heads_minimum_leaves() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 10, Some(0)); // 2 free; 6 back in 10 s
+        elastic(&mut s, &mut p, 2, "A", (4, 8), 20, Some(8.0)); // head: its 4 fit at 10 s
+        group_task(&mut s, &mut p, 3, 1, "B", 1, 0, None); // a first run: no duration
+        s.schedule_tasks();
+        assert!(
+            running(&s, 3),
+            "if it runs on, the head still starts at 10 s, at 7"
+        );
+        assert!(matches!(s.head, Some((2, Some(_), _))));
+    }
+
+    #[test]
+    fn nor_does_a_task_without_history_wait_on_one_whose_end_is_unknown() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 0, Some(0)); // a first run too: no end known
+        elastic(&mut s, &mut p, 2, "A", (4, 8), 20, Some(8.0));
+        group_task(&mut s, &mut p, 3, 1, "B", 1, 0, None);
+        s.schedule_tasks();
+        assert!(running(&s, 3));
+    }
+
+    /// Seen on a 14-CPU machine: feedback shrank the pool to 7. 4..32 checks waited for all 7
+    /// ("needs 7 CPUs, 6 free"), and 1-CPU first runs behind them for a reservation they couldn't
+    /// backfill into ("needs more than the 0 CPUs the head leaves"), CPUs idle.
+    fn shrunk_to_7_of_14(running: usize) -> (Server, Vec<UnixStream>) {
+        let (mut s, mut p) = (grouped(14), vec![]);
+        s.resize(7);
+        group_task(&mut s, &mut p, 1, 1, "A", running, 0, Some(0)); // no end known
+        elastic(&mut s, &mut p, 2, "A", (4, 32), 0, None);
+        for id in [3, 4, 5, 6] {
+            group_task(&mut s, &mut p, id, 1, "B", 1, 0, None);
+        }
+        s.schedule_tasks();
+        (s, p)
+    }
+
+    #[test]
+    fn under_outside_load_a_range_starts_at_what_is_free() {
+        let (s, _p) = shrunk_to_7_of_14(1);
+        assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(6));
+    }
+
+    #[test]
+    fn under_outside_load_first_runs_fill_what_the_heads_minimum_leaves() {
+        let (s, _p) = shrunk_to_7_of_14(4); // 3 free: not the head's 4
+        assert!(!running(&s, 2));
+        assert_eq!(
+            [3, 4, 5, 6].iter().filter(|&&id| running(&s, id)).count(),
+            3
+        );
+        assert_eq!(s.free, 0);
+    }
+
+    #[test]
+    fn a_rigid_head_is_still_never_delayed_by_a_task_without_history() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 10, Some(0));
+        group_task(&mut s, &mut p, 2, 1, "A", 8, 20, None); // 8..8: needs every CPU at 10 s
+        group_task(&mut s, &mut p, 3, 1, "B", 1, 0, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 3));
+    }
+
+    #[test]
     fn a_rigid_request_still_waits_for_its_whole_width() {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 6, 60, Some(0));
