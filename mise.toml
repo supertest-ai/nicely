@@ -1,6 +1,6 @@
 [env]
 # supertest-ai/review-workflow revision run by the review and gate-evidence tasks (via uvx).
-REVIEW_WORKFLOW_REF = "53febb8bd66eed849e94c2c01e5d06800409b08c"
+REVIEW_WORKFLOW_REF = "619c6aecee49b54d100e3d74e118fa328e25a42d"
 
 [tasks.review]
 description = "Local code review of the staged tree vs the PR base (default origin/main)"
