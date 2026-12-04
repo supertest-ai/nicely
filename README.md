@@ -73,8 +73,10 @@ the whole machine is doing.
   run narrow. A task's expected duration at a width is its history's serial time plus its
   parallel work over that width (Amdahl), both split out of each run's wall and CPU time so that
   a narrower width is never expected faster than it can be, and never spread wider than its runs
-  were seen to. Only runs that finished count: one that failed or was stopped is recorded as such,
-  and says nothing about how long it takes, what it can use, or that its memory fits.
+  were seen to; each run is judged on its own, and the longest wins. Only runs that finished
+  count: one that exited nonzero, died of a signal or was told to stop is recorded as failed, and
+  says nothing about how long it takes, what it can use, or that its memory fits (its peak still
+  counts as a floor, beside a finished run's or a kill's).
 - **EASY backfilling** (Lifka 1995). Tasks start in order while each one's minimum fits. When the
   head of the queue's doesn't, it gets a reservation: the earliest time, from running tasks'
   expected ends, by which enough CPUs and memory come back. A later task may start now, at the
@@ -280,7 +282,9 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
   kept: an OOM kill that ten wider runs never settled ages out, and the next narrow run may be
-  killed once more.
+  killed once more. A task that fails ten runs in a row (a red test suite) has nothing to learn
+  from, so it gets its declared range and no expected duration until one finishes. An older
+  nicely that rewrites a history file drops what it doesn't know, the peak and `failed` included.
 - **One user.** The server and its socket are per user; several users on one machine each get
   their own pool.
 

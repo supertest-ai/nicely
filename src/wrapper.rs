@@ -271,7 +271,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -285,9 +285,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
                 history::cores(&hist).map_or_else(String::new, |c| format!(" cores={c}")),
                 history::cap(&hist).map_or_else(String::new, |c| format!(" cap={c}")),
-                history::model(&hist)
-                    .map_or_else(String::new, |(s, p)| format!(" serial={s} work={p}")),
-                history::spread(&hist).map_or_else(String::new, |w| format!(" spread={w:.1}")),
+                model_key(&history::model(&hist)),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -474,7 +472,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let reaped_cpu_before = reaped_cpu_ms();
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
-    let mut rc = supervise(c, watch, |line| up.send(line));
+    let (mut rc, stopped) = supervise(c, watch, |line| up.send(line));
     let dur_ms = started.elapsed().as_millis() as u64;
     // Before this wrapper reaps any child of its own (systemctl, below).
     let reaped_cpu = reaped_cpu_ms().saturating_sub(reaped_cpu_before);
@@ -536,7 +534,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     history::record(
         &key,
         history::Run {
-            failed: !killed && rc != 0,
+            failed: !killed && (rc != 0 || stopped),
             workers,
             mb,
             killed,
@@ -546,6 +544,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         },
     );
     rc
+}
+
+/// The WANT line's model key: " model=serial:work:spread,..." per run, or nothing.
+fn model_key(m: &[(u64, u64, f64)]) -> String {
+    let runs: Vec<String> = m.iter().map(|(s, p, w)| format!("{s}:{p}:{w}")).collect();
+    if runs.is_empty() {
+        String::new()
+    } else {
+        format!(" model={}", runs.join(","))
+    }
 }
 
 /// The most cores a task keeps busy at once over a `PEAK_WINDOW`, from its cumulative CPU time.
@@ -1084,6 +1092,9 @@ pub(crate) mod history {
     /// ignored and then OOM-killed the next time it happens.
     pub fn estimate(h: &[Run], per_worker: bool) -> Option<usize> {
         let h: Vec<&Run> = h.iter().filter(|r| r.mb > 0).collect(); // measured runs only
+        if h.iter().all(|r| r.failed) {
+            return None; // what failed runs used says nothing about what it needs: its declaration
+        }
         // Settled by a run that finished after it at no more workers (any number, when memory
         // isn't per worker): a finished run at 8 says nothing about each worker's share at 2.
         let settled = |i: usize| {
@@ -1111,7 +1122,7 @@ pub(crate) mod history {
     pub fn cores(h: &[Run]) -> Option<f64> {
         let h: Vec<&Run> = h
             .iter()
-            .filter(|r| r.cpu_ms.is_some() && r.dur_ms > 0)
+            .filter(|r| r.cpu_ms.is_some() && r.dur_ms > 0 && !r.failed)
             .collect();
         let clean = h.iter().any(|r| !r.killed);
         h.iter()
@@ -1121,38 +1132,36 @@ pub(crate) mod history {
             .map(|c| (c * HEADROOM * 10.0).round() / 10.0)
     }
 
-    /// How long it takes as (serial ms, parallel CPU-ms), so the server can expect `serial + work /
-    /// width` at the width it grants (Amdahl). From each finished run's wall time T and CPU time C
-    /// at the cores it kept busy at once (w, its workers or its peak if lower): its CPU time is at
-    /// most all parallel work, p = C, and the rest of the wall time serial, s = T - C/w. A serial
-    /// phase may wait rather than compute, so no other split is safe: at fewer workers than it had
-    /// this is the longest it can take, and the server judges backfills by it. A run on one core,
-    /// without CPU time, or busier on average than its workers (its own threads, whatever its
-    /// width), is all serial. The most of each over its runs, as for the duration;
-    /// None without a finished run.
-    pub fn model(h: &[Run]) -> Option<(u64, u64)> {
+    /// How long each finished run says it takes, as (serial ms, parallel CPU-ms, the cores that
+    /// work was spread over), so the server can expect the longest of `serial + work / width` at the
+    /// width it grants (Amdahl), never spread wider than that run was. From a run's wall time T and
+    /// CPU time C at the cores it kept busy at once (w, its workers or its peak if lower): its CPU
+    /// time is at most all parallel work, p = C, and the rest of the wall time serial, s = T - C/w.
+    /// A serial phase may wait rather than compute, so no other split is safe: at fewer workers
+    /// than it had this is the longest it can take, and at its own width it gives back T. A run on
+    /// one core, without CPU time, or busier on average than its workers past the quarter (its own
+    /// threads, whatever its width), is all serial. Each run on its own: one run's serial time
+    /// with another's spread would say faster than either. Empty without a finished run with a
+    /// duration.
+    pub fn model(h: &[Run]) -> Vec<(u64, u64, f64)> {
         finished(h)
             .filter(|r| r.dur_ms > 0) // a line from before durations were recorded
             .map(|r| {
                 let (t, workers) = (r.dur_ms as f64, r.workers as f64);
                 let Some(c) = r.cpu_ms.map(|c| c as f64) else {
-                    return (r.dur_ms, 0);
+                    return (r.dur_ms, 0, 1.0);
                 };
-                let w = spread_of(r).unwrap_or(workers);
-                if w <= 1.0 || c > t * workers {
-                    return (r.dur_ms, 0); // one core, or its own threads whatever its width
+                let w = r
+                    .peak_mc
+                    .map_or(workers, |m| m as f64 / 1000.0)
+                    .min(workers);
+                if w <= 1.0 || c > t * workers * HEADROOM {
+                    return (r.dur_ms, 0, 1.0);
                 }
                 // A peak read as its average (a short run, missed workers) rounds a hair low.
-                ((t - c / w).max(0.0).round() as u64, c as u64)
+                ((t - c / w).max(0.0).round() as u64, c as u64, w)
             })
-            .reduce(|(s, p), (s2, p2)| (s.max(s2), p.max(p2)))
-    }
-
-    /// The cores a run's work was spread over at once: its workers, or its peak if fewer.
-    fn spread_of(r: &Run) -> Option<f64> {
-        r.cpu_ms?;
-        let peak = r.peak_mc.map_or(r.workers as f64, |m| m as f64 / 1000.0);
-        Some((r.workers as f64).min(peak))
+            .collect()
     }
 
     /// The most cores worth granting it: the most it kept busy at once in a run that had more
@@ -1163,16 +1172,6 @@ pub(crate) mod history {
     /// known, until such a run shows one. So a suite with serial phases started narrow isn't
     /// held there, and a no-op build that never got past one core doesn't cap a full one. Killed
     /// runs only without a finished one.
-    /// The most cores its finished runs' work was seen spread over at once, so the server never
-    /// expects it to go faster than its history showed: past that width, the model's serial time
-    /// may be work that just didn't spread wider. None without a measured run.
-    pub fn spread(h: &[Run]) -> Option<f64> {
-        finished(h)
-            .filter(|r| r.dur_ms > 0)
-            .filter_map(spread_of)
-            .max_by(f64::total_cmp)
-    }
-
     pub fn cap(h: &[Run]) -> Option<f64> {
         let h: Vec<(usize, f64)> = clean(h)
             .filter_map(|r| Some((r.workers, r.peak_mc? as f64 / 1000.0)))
@@ -1337,6 +1336,10 @@ mod tests {
         // A run that finished at 8 afterwards doesn't: 8 says nothing per worker about 2.
         let h = [run(2, 2814, true), run(8, 3000, false)];
         assert_eq!(history::estimate(&h, true), Some(1759));
+        // Failed runs alone say nothing about what it needs: its declaration stands.
+        let mut early = run(1, 46, false);
+        early.failed = true;
+        assert_eq!(history::estimate(&[early], false), None);
         // Nor does one that failed or was stopped at 2: it never showed the task fits.
         let mut stopped = run(2, 98, false);
         stopped.failed = true;
@@ -1482,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn history_splits_runs_into_serial_time_and_parallel_work() {
+    fn history_splits_each_run_into_serial_time_parallel_work_and_spread() {
         let run = |workers, dur_ms, cpu_ms, peak_mc| history::Run {
             failed: false,
             workers,
@@ -1492,80 +1495,44 @@ mod tests {
             cpu_ms: Some(cpu_ms),
             peak_mc: Some(peak_mc),
         };
-        assert_eq!(history::model(&[]), None);
-        // Its peak only as high as its average (a short run, or workers the sampler missed): its
-        // work spread over its 8 the whole time, none of it serial.
-        assert_eq!(
-            history::model(&[run(8, 10_007, 80_000, 7994)]),
-            Some((0, 80_000))
-        );
-        // A run with no duration (a line from before durations were recorded) says nothing.
-        assert_eq!(history::model(&[history::parse("1 500").unwrap()]), None);
-        // Nor does one that failed: how long a whole run takes is unknown from it.
-        let mut failed = run(8, 1000, 8000, 8000);
-        failed.failed = true;
-        assert_eq!(history::model(&[failed]), None);
-        assert_eq!(history::duration(&[failed]), 0);
+        let m = |h: &[history::Run]| history::model(h);
+        assert_eq!(m(&[]), vec![]);
         // 18 CPU-s in 11 s at 8: at most 18 CPU-s of it spreads over workers, and the rest of the
         // wall time doesn't. At fewer workers that takes longer than any other split would say.
         assert_eq!(
-            history::model(&[run(8, 11_000, 18_000, 8000)]),
-            Some((8750, 18_000))
+            m(&[run(8, 11_000, 18_000, 8000)]),
+            vec![(8750, 18_000, 8.0)]
         );
-        // At 8 workers it kept 4 busy: its work spread over 4.
-        assert_eq!(
-            history::model(&[run(8, 4000, 10_000, 4000)]),
-            Some((1500, 10_000))
-        );
+        // At 8 workers it kept 4 busy: its work spread over 4, and never wider.
+        assert_eq!(m(&[run(8, 4000, 10_000, 4000)]), vec![(1500, 10_000, 4.0)]);
         // 8 s waiting, then 8 CPU-s on 4 cores: at 2 it takes 8 + 4 = 12 s, not the 10 it took.
-        assert_eq!(
-            history::model(&[run(8, 10_000, 8000, 4000)]),
-            Some((8000, 8000))
-        );
-        // More cores busy than its workers (it runs its own threads, whatever its width): its time
-        // doesn't follow its width, so it's all serial.
-        assert_eq!(
-            history::model(&[run(2, 10_000, 60_000, 8000)]),
-            Some((10_000, 0))
-        );
-        // Mostly waiting, or one worker: all of it serial.
-        assert_eq!(history::model(&[run(2, 5000, 100, 50)]), Some((5000, 0)));
-        assert_eq!(history::model(&[run(1, 5000, 4000, 1000)]), Some((5000, 0)));
-        // Over several runs, the most of each.
-        let h = [run(8, 11_000, 18_000, 8000), run(8, 4000, 10_000, 4000)];
-        assert_eq!(history::model(&h), Some((8750, 18_000)));
-        // A killed run says nothing about how long it takes; a run without CPU time is serial.
+        assert_eq!(m(&[run(8, 10_000, 8000, 4000)]), vec![(8000, 8000, 4.0)]);
+        // Its peak only as high as its average (a short run, or workers the sampler missed), or its
+        // wall time rounded down: its work spread over its 8 the whole time, none of it serial.
+        assert_eq!(m(&[run(8, 10_007, 80_000, 7994)]), vec![(0, 80_000, 7.994)]);
+        assert_eq!(m(&[run(8, 1000, 8001, 8000)]), vec![(0, 8001, 8.0)]);
+        // Busier than its workers, past the quarter (its own threads, whatever its width), on
+        // one core, or mostly waiting: all of it serial.
+        assert_eq!(m(&[run(2, 10_000, 60_000, 8000)]), vec![(10_000, 0, 1.0)]);
+        assert_eq!(m(&[run(2, 5000, 100, 50)]), vec![(5000, 0, 1.0)]);
+        assert_eq!(m(&[run(1, 5000, 4000, 1000)]), vec![(5000, 0, 1.0)]);
+        // Each run on its own: the server takes the longest of them at the width it grants.
+        let h = [run(4, 10_000, 20_000, 2000), run(4, 5000, 20_000, 4000)];
+        assert_eq!(m(&h), vec![(0, 20_000, 2.0), (0, 20_000, 4.0)]);
+        // A killed or failed run says nothing about how long it takes, nor does one with no
+        // duration (a line from before durations were recorded); one without CPU time is serial.
         let mut killed = run(8, 60_000, 90_000, 8000);
         killed.killed = true;
-        assert_eq!(history::model(&[killed]), None);
+        let mut failed = run(8, 1000, 8000, 8000);
+        failed.failed = true;
         assert_eq!(
-            history::model(&[killed, run(8, 4000, 10_000, 4000)]),
-            Some((1500, 10_000))
+            m(&[killed, failed, history::parse("1 500").unwrap()]),
+            vec![]
         );
+        assert_eq!(history::duration(&[failed]), 0);
         let mut legacy = run(8, 30_000, 0, 0);
         (legacy.cpu_ms, legacy.peak_mc) = (None, None);
-        assert_eq!(
-            history::model(&[legacy, run(8, 11_000, 18_000, 8000)]),
-            Some((30_000, 18_000))
-        );
-    }
-
-    #[test]
-    fn history_says_how_many_cores_its_work_was_seen_spread_over() {
-        let run = |workers, peak_mc| history::Run {
-            failed: false,
-            workers,
-            mb: 100,
-            killed: false,
-            dur_ms: 10_000,
-            cpu_ms: Some(20_000),
-            peak_mc: Some(peak_mc),
-        };
-        assert_eq!(history::spread(&[]), None);
-        // At 8 it kept 7 busy: the server never expects its work spread wider than that.
-        assert_eq!(history::spread(&[run(8, 7000)]), Some(7.0));
-        assert_eq!(history::spread(&[run(2, 2000), run(8, 7000)]), Some(7.0));
-        assert_eq!(history::spread(&[run(2, 2000)]), Some(2.0));
+        assert_eq!(m(&[legacy]), vec![(30_000, 0, 1.0)]);
     }
 
     #[test]
