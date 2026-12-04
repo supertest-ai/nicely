@@ -3876,10 +3876,14 @@ pub(crate) mod tests {
     #[test]
     fn the_snapshot_reports_outside_load_and_the_governed_share() {
         let mut s = grouped(14);
-        outside_load(&mut s, 11.0, 120);
+        s.feedback = true;
+        // 14 busy outside, 3 of them at background QoS: the share is what the competing 11 leave.
+        for _ in 0..120 {
+            s.feed(14.0, 0.0, 3.0);
+        }
         let snap = s.snapshot();
         assert_eq!(snap.pool, 7);
-        assert!((snap.outside - 11.0).abs() < 0.5, "{}", snap.outside);
+        assert!((snap.outside - 14.0).abs() < 0.5, "{}", snap.outside);
         assert!((snap.competing - 11.0).abs() < 0.5, "{}", snap.competing);
         let b = snapshot::brief(&snap);
         assert!(
