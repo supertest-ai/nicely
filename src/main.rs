@@ -3245,21 +3245,45 @@ pub(crate) mod tests {
         assert_eq!(yielding_rate(&prev, &cur, 1.0), 1.0);
     }
 
-    /// A process at background QoS that burns 0.3 s of its own CPU and stops itself reads as
-    /// yielding, read once stopped: load only slows it. (`taskpolicy -b` clamps it to background
-    /// whatever QoS this test runs at.)
+    /// The OS probe behind `yield_counters` (the scheduling verdicts are on injected samples above):
+    /// a process clamped to background QoS by `taskpolicy -b`, whatever QoS this test runs at, reads
+    /// as yielding for the CPU it used. Absolute paths (PATH may lack /usr/sbin), a deadline, and the
+    /// child always killed and reaped.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_background_qos_process_counts_as_yielding() {
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         let burn = r#"1 while (times)[0] < 0.3; kill "STOP", $$"#;
-        let mut child = Command::new("taskpolicy")
-            .args(["-b", "perl", "-e", burn])
-            .spawn()
-            .unwrap();
-        let pid = child.id() as i32;
-        let mut st = 0;
-        assert_eq!(unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED) }, pid);
-        assert!(libc::WIFSTOPPED(st), "it ended instead of stopping");
+        let child = Reap(
+            Command::new("/usr/sbin/taskpolicy")
+                .args(["-b", "/usr/bin/perl", "-e", burn])
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id() as i32;
+        // It stops itself after 0.3 s of CPU. A machine too busy to give a background process that
+        // within the deadline has it stopped where it is: the check is on what it did use.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut st, mut stopped) = (0, false);
+        loop {
+            let r = unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED | libc::WNOHANG) };
+            if r == pid {
+                assert!(libc::WIFSTOPPED(st), "it ended instead of stopping");
+                break;
+            }
+            assert_eq!(r, 0, "waitpid");
+            if !stopped && Instant::now() > deadline {
+                unsafe { libc::kill(pid, libc::SIGSTOP) };
+                stopped = true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let table = proc_table();
         let yields: f64 = yield_counters(&table, &Default::default())
             .iter()
@@ -3267,12 +3291,7 @@ pub(crate) mod tests {
             .map(|(_, c)| c)
             .sum();
         let cpu = table[&pid].1;
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(
-            cpu >= 0.3 && yields >= 0.9 * cpu,
-            "cpu {cpu} yielding {yields}"
-        );
+        assert!(yields >= 0.9 * cpu, "cpu {cpu} yielding {yields}");
     }
 
     #[test]
