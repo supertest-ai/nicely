@@ -157,6 +157,43 @@ fn a_wrapper_hands_its_request_to_the_servers_own_binary() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn killing_the_handoff_supervisor_stops_the_granted_command() {
+    let mut e = Env::new("handoff-crash");
+    e.serve(&e.other.clone());
+    let mut wrapper = e
+        .nicely(
+            Path::new(NICELY),
+            &[
+                "--cpus",
+                "1",
+                "--",
+                "sh",
+                "-c",
+                "echo $$ > active; while [ ! -e release ]; do sleep 0.02; done",
+            ],
+        )
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let active = e.dir.join("active");
+    until("the handed-off command starts", || active.exists());
+    let pid: i32 = fs::read_to_string(&active).unwrap().trim().parse().unwrap();
+    wrapper.kill().unwrap();
+    wrapper.wait().unwrap();
+    let start = Instant::now();
+    while alive(pid) && start.elapsed() < Duration::from_secs(5) {
+        sleep(Duration::from_millis(20));
+    }
+    let running = alive(pid);
+    fs::write(e.dir.join("release"), "").unwrap();
+    assert!(
+        !running,
+        "the handed-off command survived its original wrapper"
+    );
+}
+
 #[test]
 fn a_wrapper_governing_by_its_config_file_hands_off_with_nicely_1() {
     // An older server binary doesn't read the config file: NICELY=1 is what it understands.
