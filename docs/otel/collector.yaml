@@ -43,13 +43,38 @@ processors:
     error_mode: propagate
     log_statements:
       - statements:
+          - keep_keys(resource.attributes, ["host.name", "os.type"])
           - set(resource.attributes["host.name"], SHA256(Concat(["${env:NICELY_SALT}", resource.attributes["host.name"]], ""))) where resource.attributes["host.name"] != nil
+      # An allowlist, the fields docs/analysis.md lists for each kind: a new field isn't sent until
+      # it's added here. Flattening first turns a map or list into dotted keys, which aren't on it.
       - statements:
+          - flatten(log.attributes)
+          - >-
+            keep_keys(log.attributes, ["t", "kind", "task", "run", "group", "class",
+            "cpus_min", "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms", "est_mem_mb",
+            "ran", "width", "mem_mb", "enforce", "backfill", "wait_ms",
+            "wait_by.cpu", "wait_by.mem", "wait_by.reservation", "wait_by.backstop",
+            "wait_by.priority", "wait_by.unknown", "wait_by.parent",
+            "start_ms", "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed"])
+            where log.attributes["kind"] == "task"
+          - keep_keys(log.attributes, ["t", "kind", "group", "run", "class"]) where log.attributes["kind"] == "run_start"
+          - >-
+            keep_keys(log.attributes, ["t", "kind", "group", "run", "class", "tasks",
+            "start_ms", "finish_ms", "duration_ms"])
+            where log.attributes["kind"] == "run_finish"
+          - >-
+            keep_keys(log.attributes, ["t", "kind", "cpus_nominal", "cpus_pool", "cpus_granted",
+            "cores_busy", "cores_ours", "cores_outside", "mem_budget_mb", "mem_reserved_mb",
+            "mem_avail_mb", "load1", "psi_cpu_pct", "pressure", "mem_backstop", "running", "queued"])
+            where log.attributes["kind"] == "sample"
+          # Any other kind, server_start included, is sent as just t and kind.
+          - >-
+            keep_keys(log.attributes, ["t", "kind"])
+            where log.attributes["kind"] != "task" and log.attributes["kind"] != "run_start"
+            and log.attributes["kind"] != "run_finish" and log.attributes["kind"] != "sample"
           - set(log.attributes["task"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["task"]], ""))) where log.attributes["task"] != nil
           - set(log.attributes["run"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["run"]], ""))) where log.attributes["run"] != nil
           - set(log.attributes["group"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["group"]], ""))) where log.attributes["group"] != nil
-          - delete_key(log.attributes, "thread")
-          - delete_key(log.attributes, "parent")
 
 exporters:
   otlp_http:
