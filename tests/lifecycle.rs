@@ -25,10 +25,20 @@ impl Env {
 
     /// A server on the fixed machine `machine` (NICELY_TEST_MACHINE).
     fn on_machine(tag: &str, serve_args: &[&str], machine: &str) -> Env {
+        Self::start(tag, serve_args, machine, false)
+    }
+
+    fn start(tag: &str, serve_args: &[&str], machine: &str, trace: bool) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(NICELY)
+        let mut command = Command::new(NICELY);
+        if trace {
+            command.env("NICELY_OTEL_TRACES_FILE", dir.join("spans.jsonl"));
+        } else {
+            command.env_remove("NICELY_OTEL_TRACES_FILE");
+        }
+        let server = command
             .arg("serve")
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
@@ -668,4 +678,22 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
         .read_line(&mut reply)
         .expect("healthy client gets its status reply");
     assert!(reply.starts_with("pool="), "{reply:?}");
+}
+
+#[test]
+fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
+    let e = Env::start("trace-file", &[], MACHINE, true);
+    assert!(e.ask("STATUS").starts_with("pool="));
+    until(5, "step and effect spans in the local file", || {
+        let Ok(trace) = fs::read_to_string(e.dir.join("spans.jsonl")) else {
+            return false;
+        };
+        let spans: Vec<_> = trace
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .map(|value| value["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"].clone())
+            .collect();
+        spans.iter().any(|name| name == "engine.step")
+            && spans.iter().any(|name| name == "runtime.effect")
+    });
 }

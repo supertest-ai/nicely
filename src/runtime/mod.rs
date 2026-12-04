@@ -6,6 +6,7 @@
 pub mod fifo;
 pub mod replay;
 pub mod sampler;
+mod trace_file;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -34,8 +35,9 @@ use crate::engine::{self, EngineState};
 use crate::{events, identity, snapshot};
 
 use self::fifo::FifoManager;
-use self::replay::{InputLogWriter, OtlpFileSubscriber};
+use self::replay::InputLogWriter;
 use self::sampler::Sampler;
+use self::trace_file::OtlpFileSubscriber;
 
 const MAX_BATCH: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
