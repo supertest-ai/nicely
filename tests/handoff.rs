@@ -48,7 +48,12 @@ impl Env {
         c.args(["serve", "--pool", "2"]).stderr(Stdio::null());
         self.env(&mut c);
         self.server = Some(c.spawn().unwrap());
-        until("the server's identity", || self.identity().is_some());
+        until("the server", || self.up());
+    }
+
+    /// A server has written its identity and listens (in that order).
+    fn up(&self) -> bool {
+        self.identity().is_some() && UnixStream::connect(self.dir.join("s")).is_ok()
     }
 
     fn env(&self, c: &mut Command) {
@@ -349,7 +354,7 @@ fn an_older_client_runs_against_a_running_newer_server_of_its_protocol() {
     e.env(&mut c);
     as_version(&e, &mut c, "99.0.0");
     e.server = Some(c.spawn().unwrap());
-    until("the server's identity", || e.identity().is_some());
+    until("the server", || e.up());
     let out = show(&e, Path::new(NICELY)).output().unwrap();
     let (args, parent) = ok(&out)
         .split_once('\n')
@@ -636,9 +641,7 @@ fn a_client_waiting_to_start_a_server_hands_off_to_one_started_meanwhile() {
     e.env(&mut c);
     as_version(&e, &mut c, "99.0.0");
     e.server = Some(c.spawn().unwrap());
-    until("the server listens", || {
-        UnixStream::connect(e.dir.join("s")).is_ok()
-    });
+    until("the server", || e.up());
     drop(lock);
     let out = client.wait_with_output().unwrap();
     let (args, parent) = ok(&out)
@@ -681,4 +684,97 @@ fn a_nested_socket_path_too_long_fails_closed() {
         "{err}"
     );
     assert!(err.contains(&*long.display().to_string()), "{err}");
+}
+
+#[test]
+fn a_default_that_forks_its_server_is_used_without_waiting() {
+    let e = Env::new("forks");
+    // A wrapper script around the copy that runs `serve` as a child of its own, not by exec.
+    let fake = e.dir.join("other/forks");
+    let other = canonical(&e.other);
+    script(
+        &fake,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'nicely 99.0.0' ;;\nserve) {other} \"$@\" ;;\n\
+             *) exec {other} \"$@\" ;;\nesac\n"
+        ),
+    );
+    let t = Instant::now();
+    let id = e.started(&mut e.with_mise(&e.mise(&format!("echo {}", canonical(&fake)))));
+    assert_eq!(id["exe"], other);
+    assert!(t.elapsed() < Duration::from_secs(20), "not held up");
+}
+
+#[test]
+fn servers_on_two_sockets_can_share_a_state_dir() {
+    let mut e = Env::new("two-socks");
+    e.serve(Path::new(NICELY));
+    // A second socket; its server's identity takes the shared file over.
+    for _ in 0..2 {
+        let out = show(&e, Path::new(NICELY))
+            .env("NICELY_SOCK", e.dir.join("t"))
+            .output()
+            .unwrap();
+        assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    }
+    let id = e.identity().expect("the second's identity");
+    assert_eq!(id["sock"], e.dir.join("t").display().to_string());
+    unsafe { libc::kill(id["pid"].as_i64().unwrap() as i32, libc::SIGTERM) };
+    // And the first still serves.
+    let out = show(&e, Path::new(NICELY)).output().unwrap();
+    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
+fn a_default_that_never_listens_is_stopped_and_the_clients_own_binary_serves() {
+    let e = Env::new("never-listens");
+    let fake = e.dir.join("other/hangs");
+    let pid = e.dir.join("hung.pid");
+    script(
+        &fake,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'nicely 99.0.0'; exit 0; }}\n\
+             echo $$ > {}\nexec sleep 60\n",
+            pid.display()
+        ),
+    );
+    let mut c = e.with_mise(&e.mise(&format!("echo {}", canonical(&fake))));
+    c.env("NICELY_TEST_START_MS", "500");
+    let id = e.started(&mut c);
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+    let pid: i32 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+    assert!(!alive(pid), "the hung server is stopped");
+}
+
+#[test]
+fn a_runtime_dir_too_long_for_nesting_fails_closed() {
+    let e = Env::new("sub-long");
+    // A short server socket, but no room for the socket a wrapper makes for nested wrappers, so an
+    // old nested wrapper (it doesn't check) would run ungoverned.
+    let sun = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
+    let mut long = e.dir.clone();
+    while long.as_os_str().len() < sun {
+        long.push("x".repeat(40));
+    }
+    let out = e
+        .nicely(Path::new(NICELY), &["--", "touch", "ran"])
+        .env("XDG_RUNTIME_DIR", &long)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{err}");
+    assert!(!e.dir.join("ran").exists(), "the task must not run: {err}");
+    assert!(
+        err.starts_with(&format!(
+            "nicely: the socket path {}/nicely-",
+            long.display()
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains("bytes, but a socket path must be under"),
+        "{err}"
+    );
 }

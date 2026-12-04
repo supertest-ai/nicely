@@ -40,7 +40,10 @@ impl Env {
             .spawn()
             .unwrap();
         let e = Env { dir, server };
-        until(30, "the server's identity", || e.identity().is_some());
+        // Its identity is written before it listens.
+        until(30, "the server", || {
+            e.identity().is_some() && UnixStream::connect(e.dir.join("s")).is_ok()
+        });
         e
     }
 

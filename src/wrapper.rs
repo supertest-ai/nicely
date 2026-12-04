@@ -1409,16 +1409,14 @@ mod tests {
 
     #[test]
     fn a_probe_that_floods_its_output_is_cut_off() {
-        // It exits at once, leaving a writer that never stops on its stdout.
-        let mut c = Command::new("sh");
-        c.args(["-c", "yes &"]);
+        let c = Command::new("yes");
         let t = Instant::now();
         let out = run_until(c, t + Duration::from_secs(2));
         assert!(
             t.elapsed() < Duration::from_secs(3),
             "bounded by the deadline"
         );
-        assert!(out.is_none_or(|o| o.len() <= 1 << 16), "bounded in bytes");
+        assert_eq!(out, None, "past 64 KB is no answer");
     }
 
     #[test]
