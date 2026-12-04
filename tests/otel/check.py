@@ -35,12 +35,25 @@ NUMBERS = {
     "finish_ms", "cpus_nominal", "cpus_pool", "cpus_granted", "cores_busy", "cores_ours",
     "cores_outside", "cores_yielding", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1",
     "psi_cpu_pct", "running", "queued",
+    # A task's decision context and peak cores.
+    "arrival_ms", "free_at_grant", "pool_at_grant", "share", "cap", "room_cpus", "room_mem_mb",
+    "pred_ms_at_width", "pred_ms_at_min", "knee", "head_reserved_ms", "peak_mc", "hist_cap",
+    # The pool controller's decision, in a sample.
+    "pool_target", "cores_competing_ema", "pool_dwell",
+    # A server's settings.
+    "protocol", "pid", "reserve", "baseline", "governed_share_floor", "idle_exit_s",
+    "shrink_dwell_s", "grow_dwell_s", "band", "ema_alpha",
 }
-BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop"}
+BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop", "feedback"}
 ENUMS = {
     "class": r"interactive|gate|background",
     "enforce": r"cgroup|watchdog",
     "pressure": r"normal|warn|critical|unknown|psi [0-9]+(\.[0-9]+)?%",
+    "cap_reason": r"history_peak|declared|pool|memory_funded|none",
+    "backfill_kind": r"none|ends_before_head|in_head_minimum_spare|unusable_by_head",
+    "pool_reason": r"nominal|competing_share|floor|band_hold",
+    "sched": r"fifo|easy|group",
+    "version": r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?",
 }
 KINDS = {"task", "run_start", "run_finish", "sample", "server_start"}
 WAIT_REASONS = {"cpu", "mem", "reservation", "backstop", "priority", "unknown", "parent"}
@@ -49,13 +62,22 @@ ALLOW = {
         "class", "cpus_min", "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms",
         "est_mem_mb", "enforce", "ran", "width", "mem_mb", "backfill", "wait_ms", "wait_by",
         "start_ms", "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed",
+        "arrival_ms", "free_at_grant", "pool_at_grant", "share", "cap", "cap_reason", "room_cpus",
+        "room_mem_mb", "mem_budget_mb", "cpus_nominal", "pred_ms_at_width", "pred_ms_at_min",
+        "knee", "head_reserved_ms", "backfill_kind", "peak_mc", "hist_cap",
     },
     "run_start": {"group", "run", "class"},
     "run_finish": {"group", "run", "class", "tasks", "start_ms", "finish_ms", "duration_ms"},
     "sample": {
         "cpus_nominal", "cpus_pool", "cpus_granted", "cores_busy", "cores_ours", "cores_outside",
         "cores_yielding", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct",
-        "pressure", "mem_backstop", "running", "queued",
+        "pressure", "mem_backstop", "running", "queued", "pool_target", "pool_reason",
+        "cores_competing_ema", "pool_dwell",
+    },
+    "server_start": {
+        "version", "protocol", "pid", "sched", "feedback", "reserve", "baseline", "mem_budget_mb",
+        "cpus_nominal", "governed_share_floor", "idle_exit_s", "shrink_dwell_s", "grow_dwell_s",
+        "band", "ema_alpha",
     },
 }
 
