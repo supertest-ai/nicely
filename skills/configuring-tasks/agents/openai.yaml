@@ -1,0 +1,4 @@
+interface:
+  display_name: "Configuring nicely tasks"
+  short_description: "Wrap heavy commands in nicely and pick flags"
+  default_prompt: "Use $configuring-tasks to wrap this repository's test command in nicely once, with the right flags."
