@@ -1570,6 +1570,13 @@ mod tests {
     }
 
     #[test]
+    fn the_one_line_header_keeps_the_competing_load_at_80_wide() {
+        let s = text_at(&fixture(), 80, 10);
+        let header = s.lines().next().unwrap();
+        assert!(header.contains("comp 11.0"), "{s}");
+    }
+
+    #[test]
     fn a_short_strip_keeps_the_header_running_and_queue() {
         let s = text_at(&fixture(), 80, 6);
         assert!(s.contains("web:e2e") && s.contains("api:test"), "{s}");
