@@ -210,8 +210,6 @@ pub struct MachineSample {
     pub yielding_mc: u64,
     /// Per-root CPU/RSS deltas for the frozen `snapshot_roots`.
     pub per_root: Vec<RootUsage>,
-    /// Hint of free tokens currently sitting in active leases' FIFOs (hint only, never ledger truth).
-    pub fifo_free_hint: Vec<(LeaseId, usize)>,
     /// OS available memory (MB).
     pub mem_avail_mb: usize,
     /// True if OS memory pressure backstop is active.

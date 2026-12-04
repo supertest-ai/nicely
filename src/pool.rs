@@ -52,7 +52,6 @@ pub enum CapReason {
     Pool,
     HistoryPeak,
     MemoryFunded,
-    Share,
 }
 
 impl CapReason {
@@ -63,7 +62,6 @@ impl CapReason {
             Self::Pool => "pool",
             Self::HistoryPeak => "history_peak",
             Self::MemoryFunded => "memory_funded",
-            Self::Share => "share",
         }
     }
 }

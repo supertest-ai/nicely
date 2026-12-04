@@ -380,7 +380,6 @@ proptest! {
                                         ours_mc: 500,
                                         yielding_mc: 0,
                                         per_root: vec![],
-                                        fifo_free_hint: vec![],
                                         mem_avail_mb: 4_000,
                                         mem_pressure: false,
                                         pressure_label: "normal".into(),
@@ -412,7 +411,6 @@ proptest! {
                                     ours_mc,
                                     yielding_mc: 0,
                                     per_root: vec![],
-                                    fifo_free_hint: vec![],
                                     mem_avail_mb: if mem_pressure { 0 } else { 4_000 },
                                     mem_pressure,
                                     pressure_label: if mem_pressure {

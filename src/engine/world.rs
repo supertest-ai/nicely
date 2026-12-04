@@ -161,10 +161,8 @@ pub struct GrantContext {
     pub backfill: bool,
     pub backfill_kind: Option<BackfillKind>,
     pub head_reserved_ms: Option<i64>,
-    pub initial_charge_mc: u64,
     pub pred_ms: Option<u64>,
     pub pred_knee: Option<usize>,
-    pub clamped: bool,
 }
 
 /// Carried state for a task connection.
@@ -196,7 +194,6 @@ pub struct TaskState {
     pub reported_peak_mc: Option<u64>,
     pub wait: WaitSplitMs,
     pub last_blocked: Option<(BlockReason, String)>,
-    pub last_wait_sent_mono_ms: Option<u64>,
     /// Historical fact: admitted as a spare-using backfill while this queue entry was head.
     pub past_head: Option<QueueId>,
     /// Legacy v0.4.1 nested leases currently borrowing slots from this task's width.
@@ -327,18 +324,11 @@ pub struct LeaseState {
     pub local_queue: VecDeque<LeaseId>,
     /// Pool charge (millicores) committed to this lease as a root (0 while borrowed from an owner).
     pub root_charge_mc: u64,
-    /// Tokens currently held in transit (`PendingPut` / `TakeTokens` routing) attributed to this
-    /// lease's subtree.
-    pub in_transit_tokens: usize,
-    /// Number of tokens borrowed from a task owner (legacy v0.4.1 client inside a task).
-    pub borrowed_from_task: usize,
     pub done: bool,
     pub cancelled: bool,
     pub eof: bool,
     pub grant_sent: bool,
     pub taker_armed: Option<OpId>,
-    /// Last sampled occupancy hint (never ledger truth).
-    pub fifo_free_hint: usize,
 }
 
 impl LeaseState {
@@ -489,7 +479,6 @@ pub struct WorldDelta {
     pub taken_for_routing: Vec<(LeaseId, TakePurpose, usize)>,
     pub arrived_tasks: Vec<TaskId>,
     pub oom_events: Vec<(TaskId, usize, usize, usize)>,
-    pub debug_events: Vec<String>,
 }
 
 /// Layer 2 — the complete carried world model.
@@ -839,7 +828,6 @@ impl WorldState {
                         reported_peak_mc: None,
                         wait,
                         last_blocked: None,
-                        last_wait_sent_mono_ms: None,
                         past_head: None,
                         legacy_children: BTreeMap::new(),
                         local_queue: VecDeque::new(),
@@ -932,14 +920,11 @@ impl WorldState {
                         lent_implicit_from_explicit: BTreeSet::new(),
                         local_queue: VecDeque::new(),
                         root_charge_mc: 0,
-                        in_transit_tokens: 0,
-                        borrowed_from_task: 0,
                         done: false,
                         cancelled: false,
                         eof: false,
                         grant_sent: false,
                         taker_armed: None,
-                        fifo_free_hint: 0,
                     },
                 );
                 if let Some(owner_id) = owner {
@@ -1131,13 +1116,6 @@ impl WorldState {
             t.last_sampled_cpu_ms = t.last_sampled_cpu_ms.saturating_add(interval_ms);
         }
 
-        // Update FIFO occupancy hints (hint only, never ledger truth).
-        for &(lid, free_hint) in &sample.fifo_free_hint {
-            if let Some(l) = self.leases.get_mut(&lid) {
-                l.fifo_free_hint = free_hint;
-            }
-        }
-
         // Update machine facts and competing load.
         let busy = sample.busy_mc as f64 / 1000.0;
         let ours = ours_mc as f64 / 1000.0;
@@ -1238,7 +1216,6 @@ impl WorldState {
             remaining_task_charge = remaining_task_charge.saturating_sub(transfer_mc);
             if let Some(cl) = self.leases.get_mut(&clid) {
                 cl.owner = None;
-                cl.borrowed_from_task = 0;
                 cl.root_charge_mc = cl.root_charge_mc.saturating_add(transfer_mc);
                 if let LeasePhase::Closing(ref mut cs) = cl.phase {
                     for (src, _) in &mut cs.teardown_tokens {

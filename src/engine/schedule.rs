@@ -463,10 +463,8 @@ fn build_grant_ctx(
         backfill: meta.backfill_kind.is_some(),
         backfill_kind: meta.backfill_kind,
         head_reserved_ms,
-        initial_charge_mc: out.charge_mc,
         pred_ms: expected_ms(t, out.grant.cpus),
         pred_knee: predicted_knee(t, out.cap),
-        clamped: out.clamped,
     }
 }
 
@@ -553,7 +551,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     // ------------------------------------------------------------------
     // Sub-pass 0a: Queue-first settlement of taken bytes (ADR §3 P1 #3).
     // ------------------------------------------------------------------
-    // Remember `owner.in_transit_tokens` is STILL charged to the root (`root_charge_mc`), so
+    // Remember the tokens in transit are still charged to the root (`root_charge_mc`), so
     // `subtree_tokens(root)` already reflects `current_held + in_transit_n`!
     let mut planned_child_puts: BTreeMap<LeaseId, usize> = BTreeMap::new();
     for &(owner_lid, purpose, n) in &delta.taken_for_routing {
@@ -934,20 +932,16 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         }
     }
 
-    // 2. Commit routed takes (clearing `in_transit_tokens` as each byte is assigned once!).
+    // 2. Commit routed takes.
     for action in &plan.routed_takes {
         match *action {
             RoutedTakeAction::ReturnToPool { root, n } => {
                 if let Some(rl) = w.leases.get_mut(&root) {
-                    rl.in_transit_tokens = rl.in_transit_tokens.saturating_sub(n);
                     rl.root_charge_mc = rl.root_charge_mc.saturating_sub((n as u64) * 1000);
                 }
                 w.repay_debt();
             }
             RoutedTakeAction::PutToChild { owner, child, n } => {
-                if let Some(ol) = w.leases.get_mut(&owner) {
-                    ol.in_transit_tokens = ol.in_transit_tokens.saturating_sub(n);
-                }
                 let put_op = w.alloc_op();
                 w.pending_ops.insert(
                     put_op,
@@ -962,7 +956,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             }
             RoutedTakeAction::FundChildImplicit { owner, child } => {
                 if let Some(ol) = w.leases.get_mut(&owner) {
-                    ol.in_transit_tokens = ol.in_transit_tokens.saturating_sub(1);
                     ol.lent_implicit_from_explicit.insert(child);
                     ol.local_queue.retain(|&id| id != child);
                 }
@@ -983,9 +976,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 cdelta.make_fifos.push((mk_op, child, 1));
             }
             RoutedTakeAction::ReturnToOwner { owner, n } => {
-                if let Some(ol) = w.leases.get_mut(&owner) {
-                    ol.in_transit_tokens = ol.in_transit_tokens.saturating_sub(n);
-                }
                 let put_op = w.alloc_op();
                 w.pending_ops.insert(
                     put_op,
@@ -1076,7 +1066,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 }
                 if let Some(l) = w.leases.get_mut(&ladm.lease) {
                     l.root_charge_mc = 0;
-                    l.borrowed_from_task = tokens;
                     l.phase = LeasePhase::Opening {
                         op: mk_op,
                         target_tokens: tokens,

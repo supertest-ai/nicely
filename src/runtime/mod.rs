@@ -23,8 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::effect::{Effect, EventRecord};
 use crate::engine::types::{
-    ConnId, EngineConfig, LeaseId, OpId, ProcKey, RunId, ServerStartHeader, TRACE_SCHEMA_VERSION,
-    WatcherId,
+    ConnId, EngineConfig, OpId, ProcKey, RunId, ServerStartHeader, TRACE_SCHEMA_VERSION, WatcherId,
 };
 use crate::engine::wire::{
     ClientFrame, LeaveOutcome, SampleRoot, ServerFrame, TermSignal, WireKind, WirePacket,
@@ -74,13 +73,10 @@ enum RuntimeMsg {
     Wire(WireKind),
 }
 
-enum SampleJob {
-    Sample {
-        op: OpId,
-        roots: Vec<SampleRoot>,
-        run_pids: Vec<RunId>,
-        fifo_hints: Vec<(LeaseId, usize)>,
-    },
+struct SampleJob {
+    op: OpId,
+    roots: Vec<SampleRoot>,
+    run_pids: Vec<RunId>,
 }
 
 fn now_wall_ms() -> u64 {
@@ -226,19 +222,15 @@ pub fn serve(
         let wire_tx = wire_tx.clone();
         thread::spawn(move || {
             let mut sampler = Sampler::new();
-            for job in sample_rx {
-                match job {
-                    SampleJob::Sample {
-                        op,
-                        roots,
-                        run_pids,
-                        fifo_hints,
-                    } => {
-                        let sample = sampler.sample(&roots, &run_pids, fifo_hints);
-                        if wire_tx.send(WireKind::Sampled { op, sample }).is_err() {
-                            return;
-                        }
-                    }
+            for SampleJob {
+                op,
+                roots,
+                run_pids,
+            } in sample_rx
+            {
+                let sample = sampler.sample(&roots, &run_pids);
+                if wire_tx.send(WireKind::Sampled { op, sample }).is_err() {
+                    return;
                 }
             }
         });
@@ -380,12 +372,10 @@ pub fn serve(
                     snapshot_roots,
                     run_pids,
                 } => {
-                    let fifo_hints = fifo_mgr.free_hints();
-                    let _ = sample_tx.send(SampleJob::Sample {
+                    let _ = sample_tx.send(SampleJob {
                         op,
                         roots: snapshot_roots,
                         run_pids,
-                        fifo_hints,
                     });
                 }
                 Effect::Record { record } => {

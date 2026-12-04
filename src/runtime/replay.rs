@@ -522,7 +522,6 @@ pub fn convert_events_jsonl_to_trace(
                         ours_mc,
                         yielding_mc,
                         per_root: Vec::new(),
-                        fifo_free_hint: Vec::new(),
                         mem_avail_mb,
                         mem_pressure,
                         pressure_label,

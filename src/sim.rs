@@ -424,7 +424,6 @@ fn scenario_fed(
                             0
                         },
                         per_root: vec![],
-                        fifo_free_hint: vec![],
                         mem_avail_mb: 64_000,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
@@ -1281,7 +1280,6 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                             overlaps_surviving_root: false,
                         },
                     ],
-                    fifo_free_hint: Vec::new(),
                     mem_avail_mb: 16_000,
                     mem_pressure: false,
                     pressure_label: "normal".into(),

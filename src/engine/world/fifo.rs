@@ -315,9 +315,6 @@ impl WorldState {
                 // Keep `n` bytes charged as unassigned in-transit tokens so Layer 3 evaluates
                 // projected subtree holdings (`current_held + in_transit`) against queue demand
                 // before routing (ADR §3 queue-first settlement!).
-                if let Some(owner_l) = self.leases.get_mut(&accounting_owner) {
-                    owner_l.in_transit_tokens += n;
-                }
                 delta.taken_for_routing.push((accounting_owner, purpose, n));
             }
         }

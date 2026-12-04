@@ -211,7 +211,6 @@ impl WorldState {
                                 }
                             }
                             *t.legacy_children.entry(ch).or_default() += ch_tokens;
-                            cl.borrowed_from_task = ch_tokens;
                         }
                     }
                     for w in local_queue {

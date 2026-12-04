@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
-use crate::engine::types::{LeaseId, ProcKey, RunId};
+use crate::engine::types::{ProcKey, RunId};
 use crate::engine::wire::{MachineSample, RootUsage, SampleRoot};
 use crate::machine;
 
@@ -355,12 +355,7 @@ impl Sampler {
         Self { prev: None }
     }
 
-    pub fn sample(
-        &mut self,
-        roots: &[SampleRoot],
-        run_pids: &[RunId],
-        fifo_free_hint: Vec<(LeaseId, usize)>,
-    ) -> MachineSample {
+    pub fn sample(&mut self, roots: &[SampleRoot], run_pids: &[RunId]) -> MachineSample {
         let now = Instant::now();
         let run_liveness: Vec<(RunId, bool)> = run_pids
             .iter()
@@ -476,7 +471,6 @@ impl Sampler {
             ours_mc,
             yielding_mc,
             per_root,
-            fifo_free_hint,
             mem_avail_mb,
             mem_pressure,
             pressure_label,

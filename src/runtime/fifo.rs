@@ -29,7 +29,6 @@ enum FifoCmd {
 struct LeaseHandle {
     tx: mpsc::Sender<FifoCmd>,
     wakeup_wr: OwnedFd,
-    fifo_fd_for_hint: Option<std::sync::Arc<std::sync::Mutex<Option<i32>>>>,
 }
 
 /// Manages serialized per-lease FIFO workers and posts result `WireKind`s back onto the main FIFO.
@@ -54,20 +53,17 @@ impl FifoManager {
         if !self.leases.contains_key(&lease) {
             let (tx, rx) = mpsc::channel::<FifoCmd>();
             let (wake_rd, wake_wr) = make_pipe()?;
-            let hint_fd = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let hint_fd_worker = hint_fd.clone();
             let out_tx = self.out_tx.clone();
             thread::Builder::new()
                 .name(format!("nicely-fifo-{}", lease.0))
                 .spawn(move || {
-                    run_lease_worker(lease, rx, wake_rd, out_tx, hint_fd_worker);
+                    run_lease_worker(lease, rx, wake_rd, out_tx);
                 })?;
             self.leases.insert(
                 lease,
                 LeaseHandle {
                     tx,
                     wakeup_wr: wake_wr,
-                    fifo_fd_for_hint: Some(hint_fd),
                 },
             );
         }
@@ -162,23 +158,6 @@ impl FifoManager {
             let _ = self.out_tx.send(WireKind::FifoRemoved { op, lease });
         }
     }
-
-    /// Reads current FIFO occupancy hints via `FIONREAD` (hint only, never ledger truth).
-    pub fn free_hints(&self) -> Vec<(LeaseId, usize)> {
-        let mut out = Vec::new();
-        for (&lid, h) in &self.leases {
-            if let Some(slot) = &h.fifo_fd_for_hint
-                && let Ok(guard) = slot.lock()
-                && let Some(fd) = *guard
-            {
-                let mut n: libc::c_int = 0;
-                if unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut n) } == 0 && n >= 0 {
-                    out.push((lid, n as usize));
-                }
-            }
-        }
-        out
-    }
 }
 
 fn make_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -207,10 +186,8 @@ fn run_lease_worker(
     rx: mpsc::Receiver<FifoCmd>,
     wake_rd: OwnedFd,
     out_tx: mpsc::Sender<WireKind>,
-    hint_fd: std::sync::Arc<std::sync::Mutex<Option<i32>>>,
 ) {
     let mut fifo: Option<File> = None;
-    let mut _probe: Option<File> = None;
 
     for cmd in rx {
         match cmd {
@@ -237,23 +214,10 @@ fn run_lease_worker(
                     .read(true)
                     .write(true)
                     .custom_flags(libc::O_NONBLOCK)
-                    .open(&path)
-                    .and_then(|f| {
-                        // Read-only O_NONBLOCK fd for FIONREAD: on macOS FIONREAD on O_RDWR
-                        // reports the write side.
-                        let p = OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NONBLOCK)
-                            .open(&path)?;
-                        Ok((f, p))
-                    });
+                    .open(&path);
                 match open_res {
-                    Ok((f, p)) => {
-                        if let Ok(mut g) = hint_fd.lock() {
-                            *g = Some(p.as_raw_fd());
-                        }
+                    Ok(f) => {
                         fifo = Some(f);
-                        _probe = Some(p);
                         let _ = out_tx.send(WireKind::FifoMade {
                             op,
                             lease,
@@ -350,10 +314,6 @@ fn run_lease_worker(
                 }
             }
             FifoCmd::Remove { op, path } => {
-                if let Ok(mut g) = hint_fd.lock() {
-                    *g = None;
-                }
-                drop(_probe.take());
                 drop(fifo.take());
                 let _ = std::fs::remove_file(&path);
                 let _ = out_tx.send(WireKind::FifoRemoved { op, lease });
