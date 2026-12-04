@@ -36,6 +36,7 @@ class Classify(unittest.TestCase):
         self.check("cargo clippy --all-targets", "HEAVY", "-j {cpus}")
         self.check("uv run pytest -x tests/", "HEAVY", "-n {cpus}")
         self.check("python3 -m pytest", "HEAVY", "-n {cpus}")
+        self.check("$VENV/bin/pytest -x", "HEAVY", "-n {cpus}")
         self.check("go test ./...", "HEAVY", "-p {cpus}")
         self.check("npx vitest run", "HEAVY", "--maxWorkers={cpus}")
         self.check("jest --ci", "HEAVY", "--maxWorkers={cpus}")
@@ -216,6 +217,12 @@ class Main(unittest.TestCase):
             os.makedirs(os.path.join(d, "node_modules", "x"))
             with open(os.path.join(d, "node_modules", "x", "package.json"), "w") as f:
                 f.write('{"scripts": {"t": "jest"}}')
+            # A nested checkout (a worktree, a vendored repository) is its own repository.
+            os.makedirs(os.path.join(d, "wt"))
+            with open(os.path.join(d, "wt", ".git"), "w") as f:
+                f.write("gitdir: elsewhere\n")
+            with open(os.path.join(d, "wt", "Makefile"), "w") as f:
+                f.write("t:\n\tcargo build\n")
             with open(os.path.join(d, "Makefile"), "w") as f:
                 f.write("t:\n\tgit status\n")
             with open(os.path.join(d, "run.sh"), "w") as f:
