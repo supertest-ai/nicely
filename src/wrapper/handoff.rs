@@ -12,6 +12,9 @@ use std::process::Command;
 #[cfg(target_os = "macos")]
 use std::thread;
 
+#[cfg(target_os = "macos")]
+mod watchdog;
+
 /// Another binary serves this machine (another version, or another copy of it): that binary's
 /// client speaks the server's protocol, so run this request through it, with the same arguments.
 /// A newer wrapper replaces an idle older server instead; a busy one is never restarted. Returns
@@ -224,6 +227,15 @@ fn verified_handoff(
             "loaded image mismatch: expected ({exp_dev},{exp_ino}), got {loaded:?}"
         ));
     }
+
+    let _watchdog = match watchdog::Watchdog::start(child_pid) {
+        Ok(watchdog) => watchdog,
+        Err(error) => {
+            unsafe { libc::kill(child_pid, libc::SIGKILL) };
+            watchdog::reap(child_pid);
+            return Err(format!("starting the handoff watchdog: {error}"));
+        }
+    };
 
     // Transfer foreground controlling terminal (if owned by caller) before resuming child.
     let tty_file = OpenOptions::new()
