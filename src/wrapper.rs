@@ -431,14 +431,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             thread::spawn(move || {
                 loop {
                     let mb = if scoped {
-                        let usec = std::fs::read_to_string(format!("{cg}/cpu.stat"))
+                        let ms = std::fs::read_to_string(format!("{cg}/cpu.stat"))
                             .ok()
-                            .and_then(|v| {
-                                v.lines().find_map(|l| {
-                                    l.strip_prefix("usage_usec ")?.parse::<u64>().ok()
-                                })
-                            });
-                        cpu_ms.fetch_max(usec.unwrap_or(0) / 1000, Relaxed);
+                            .and_then(|v| cpu_stat_ms(&v));
+                        cpu_ms.fetch_max(ms.unwrap_or(0), Relaxed);
                         std::fs::read_to_string(format!("{cg}/memory.peak"))
                             .ok()
                             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -720,6 +716,14 @@ fn reaped_peak_mb() -> u64 {
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
 /// noise (an interpreter's start-up spike over a 25 MB grant) doesn't get it killed.
+/// A cgroup's CPU time (ms) from its `cpu.stat` (`usage_usec`: user + system, every process ever in
+/// it, so a descendant that left the process tree still counts).
+fn cpu_stat_ms(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|l| l.strip_prefix("usage_usec ")?.parse::<u64>().ok())
+        .map(|us| us / 1000)
+}
+
 /// User + system CPU time (ms) of this process's reaped children and the descendants they reaped.
 fn reaped_cpu_ms() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -1217,6 +1221,13 @@ mod tests {
         ];
         assert_eq!(history::cores(&h), Some(1.0));
         assert_eq!(history::cores(&[run(10_000, Some(8_000), true)]), Some(1.0));
+    }
+
+    #[test]
+    fn a_scopes_cpu_time_is_its_usage() {
+        let stat = "usage_usec 2534000\nuser_usec 2000000\nsystem_usec 534000\nnr_periods 0\n";
+        assert_eq!(cpu_stat_ms(stat), Some(2534));
+        assert_eq!(cpu_stat_ms("nr_periods 0\n"), None);
     }
 
     #[test]

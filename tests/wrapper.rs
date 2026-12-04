@@ -830,6 +830,40 @@ fn history_in_a_scope_never_counts_file_pages_charged_elsewhere() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn history_in_a_scope_records_the_scopes_cpu_time() {
+    let e = Env::new("cpu-scope", &["--pool", "2", "--mem-budget", "4000"]);
+    let burn = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
+    let script = format!("({burn}) & ({burn}) & wait; times > times");
+    let c = e
+        .nicely(&["--cpus", "2", "--key", "burn", "--", "sh", "-c", &script])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    assert!(finish(c).success());
+    // `times`: the shell's and its children's user and system time, "XmY.ZZs" each.
+    let shell: f64 = e
+        .read("times")
+        .split_whitespace()
+        .filter_map(|t| {
+            let (m, s) = t.strip_suffix('s')?.split_once('m')?;
+            Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+        })
+        .sum();
+    let shell = (shell * 1000.0).round() as u64;
+    let line = history(&e, "burn").pop().unwrap();
+    let cpu: u64 = line
+        .split_whitespace()
+        .nth(3)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no CPU time in {line:?}"));
+    assert!(
+        cpu + 30 >= shell && cpu <= shell + 200,
+        "recorded {cpu} ms, the shell counted {shell} ms"
+    );
+}
+
 #[test]
 fn requests_carry_the_expected_duration_from_history() {
     let e = Env::new("dur", &["--pool", "2", "--mem-budget", "4000"]);
