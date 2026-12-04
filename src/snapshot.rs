@@ -86,9 +86,13 @@ pub struct TaskView {
     pub want_mem: usize,
     #[serde(rename = "want_mem_per_worker_mb")]
     pub mem_per_worker: usize,
-    /// CPUs it waits for (its minimum, or the head's reservation), or holds while it runs: its
-    /// width plus the cores its history uses beyond its widest width.
+    /// CPUs it waits for (its minimum, with the cores its history uses beyond its widest width),
+    /// or its grant's width while it runs.
     pub need_cpus: usize,
+    /// CPUs it holds from the pool while it runs (its width plus the cores its history uses beyond
+    /// its widest width), or would once started. 0 from a server too old to say.
+    #[serde(default)]
+    pub held_cpus: usize,
     #[serde(rename = "need_mem_mb")]
     pub need_mem: usize,
     /// Its grant (running tasks).

@@ -1809,7 +1809,7 @@ mod tests {
         let mut app = fixture();
         let lint = &mut app.snap.as_mut().unwrap().running[1];
         // One worker whose own threads keep ~4 cores busy: it holds 5 from the pool.
-        (lint.need_cpus, lint.cores, lint.hist_cores) = (5, Some(3.8), Some(4.8));
+        (lint.held_cpus, lint.cores, lint.hist_cores) = (5, Some(3.8), Some(4.8));
         assert!(text(&app).contains("3.8/5"), "cores used vs CPUs held");
         (app.selected, app.detail) = (Some(12), true);
         let s = text(&app);

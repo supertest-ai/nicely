@@ -1070,12 +1070,15 @@ fn a_task_that_used_more_cores_than_its_width_holds_them_and_keeps_its_workers()
         // do): it uses 5 with the quarter's headroom.
         fs::write(history_file(&e, "threaded"), "1 10 1000 4000\n").unwrap();
         assert_eq!(run("second"), "1", "{sched}: its workers stay as declared");
-        let grant: serde_json::Value = e
-            .read("server.jsonl")
-            .lines()
-            .rfind(|l| l.contains("\"ev\":\"grant\""))
-            .and_then(|l| serde_json::from_str(l).ok())
-            .unwrap();
+        // The server answers GRANT before it logs the grant: wait for the second run's.
+        let grant: serde_json::Value = until("the second grant event", || {
+            let log = e.read("server.jsonl");
+            let grants: Vec<&str> = log
+                .lines()
+                .filter(|l| l.contains("\"ev\":\"grant\""))
+                .collect();
+            grants.get(1).and_then(|l| serde_json::from_str(l).ok())
+        });
         assert_eq!(
             (&grant["cpus"], &grant["held"]),
             (&1.into(), &5.into()),

@@ -1462,6 +1462,7 @@ impl Server {
                     Some(_) => t.held,
                     None => need.cpus + self.extra(id),
                 },
+                held_cpus: 0,
                 need_mem: need.mem,
                 start_in_s,
                 start_at_least,
@@ -3961,8 +3962,11 @@ pub(crate) mod tests {
             assert_eq!(s.free, 0);
             let snap = s.snapshot();
             let t = snap.running.iter().find(|t| t.id == 1).unwrap();
-            assert_eq!((t.cpus, t.need_cpus), (1, 4));
+            // need_cpus keeps its meaning (a running task's width); what it holds is beside it.
+            assert_eq!((t.cpus, t.need_cpus, t.held_cpus), (1, 1, 4));
             assert!(snapshot::brief(&snap).contains("1 cpu holds 4"));
+            assert!(s.status().contains("-> cpus 1 holds 4 "), "{}", s.status());
+            assert!(s.state_line().contains("\"cpus\":1,\"held\":4,"));
             s.end_task(1);
             s.end_task(2);
             assert_eq!(s.free, 8, "every CPU it held comes back");
@@ -3999,6 +4003,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_task_that_keeps_its_width_busy_holds_only_its_width() {
+        // Its history's cores carry the same quarter as everything learned: not threads of its own.
+        for mut s in every_mode(8) {
+            let mut p = vec![];
+            elastic(&mut s, &mut p, 1, "A", (1, 8), 10, Some(10.0)); // 8 busy, plus a quarter
+            s.tasks.get_mut(&1).unwrap().info.hist_cap = None;
+            s.schedule_tasks();
+            assert_eq!(
+                s.tasks[&1].grant.map(|g| g.cpus),
+                Some(8),
+                "easy {}",
+                s.easy
+            );
+            assert_eq!(s.free, 0);
+        }
+        for (width, cores) in [(4, 5.0), (2, 2.5), (3, 3.8)] {
+            let (mut s, mut p) = (server(8, 0), vec![]);
+            elastic(&mut s, &mut p, 1, "A", (width, width), 10, Some(cores));
+            s.schedule_tasks();
+            assert_eq!(s.free, 8 - width as isize, "{width} at {cores}");
+        }
+    }
+
+    #[test]
+    fn a_lease_never_spends_cpus_a_task_holds() {
+        let (_g, dir) = rt_dir("held-lease");
+        let (mut s, mut p) = (server(8, 0), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (1, 1), 10, Some(10.0)); // one worker, all 8 held
+        s.schedule_tasks();
+        assert_eq!(s.free, 0);
+        let (a, b) = UnixStream::pair().unwrap();
+        p.push(b);
+        let mut l = lease(1, 1, 4, 2);
+        l.stream = a;
+        s.leases.insert(2, l);
+        s.schedule();
+        assert!(!s.leases[&2].active());
+        assert_eq!(s.free, 0);
+        s.end_task(1);
+        s.schedule();
+        assert_eq!(s.leases[&2].granted, 4);
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_single_threaded_task_holds_only_its_one_cpu() {
         for mut s in every_mode(8) {
             let mut p = vec![];
@@ -4011,7 +4061,7 @@ pub(crate) mod tests {
     #[test]
     fn a_heads_reservation_counts_every_cpu_a_running_task_holds() {
         let (mut s, mut p) = (grouped(8), vec![]);
-        elastic(&mut s, &mut p, 1, "A", (1, 1), 10, Some(5.6)); // holds 6
+        elastic(&mut s, &mut p, 1, "A", (1, 1), 10, Some(6.3)); // holds 6
         s.schedule_tasks();
         group_task(&mut s, &mut p, 2, 1, "A", 4, 10, None);
         group_task(&mut s, &mut p, 3, 1, "A", 2, 5, None);
