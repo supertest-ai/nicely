@@ -3004,11 +3004,18 @@ pub(crate) mod tests {
         (g, dir)
     }
 
-    /// Drives the controller with a constant raw ambient for `n` one-second samples.
-    fn drive(c: &mut Ctl, pool: &mut usize, ambient: f64, n: usize) -> Vec<(usize, usize)> {
+    /// Drives the controller with a constant raw ambient (competing outside load) and idle cores
+    /// for `n` one-second samples.
+    fn drive(
+        c: &mut Ctl,
+        pool: &mut usize,
+        ambient: f64,
+        idle: f64,
+        n: usize,
+    ) -> Vec<(usize, usize)> {
         let mut changes = vec![];
         for i in 0..n {
-            if let Some(p) = c.step(ambient, *pool) {
+            if let Some(p) = c.step(ambient, idle, *pool) {
                 changes.push((i, p));
                 *pool = p;
             }
@@ -3021,17 +3028,18 @@ pub(crate) mod tests {
         let mut c = Ctl::new(14, 0.0);
         let mut pool = 14;
         // 5 ungoverned busy threads: nothing happens before the shrink dwell, then 14 - 5 = 9.
-        let ch = drive(&mut c, &mut pool, 5.0, 120);
+        // The machine is contended throughout (no core idle).
+        let ch = drive(&mut c, &mut pool, 5.0, 0.0, 120);
         assert!(ch[0].0 + 1 >= SHRINK_DWELL as usize, "{ch:?}");
         assert_eq!(pool, 9);
         // Outside load is one more tenant: two tenants, so governed work keeps half the cores
         // however much the outside wants (10 or 20 busy threads).
-        drive(&mut c, &mut pool, 10.0, 120);
+        drive(&mut c, &mut pool, 10.0, 0.0, 120);
         assert_eq!(pool, 7);
-        assert!(drive(&mut c, &mut pool, 20.0, 60).is_empty());
+        assert!(drive(&mut c, &mut pool, 20.0, 0.0, 60).is_empty());
         assert_eq!(pool, 7);
         // Ambient gone: back to the nominal size, growth slower than shrinking.
-        let ch = drive(&mut c, &mut pool, 0.0, 300);
+        let ch = drive(&mut c, &mut pool, 0.0, 0.0, 300);
         assert_eq!(pool, 14);
         assert!(ch[0].0 + 1 >= GROW_DWELL as usize, "{ch:?}");
     }
@@ -3040,8 +3048,8 @@ pub(crate) mod tests {
     fn without_outside_load_the_pool_is_the_whole_machine() {
         let mut c = Ctl::new(24, 0.0);
         let mut pool = 24;
-        assert!(drive(&mut c, &mut pool, 0.0, 300).is_empty());
-        assert_eq!((pool, c.target()), (24, 24));
+        assert!(drive(&mut c, &mut pool, 0.0, 0.0, 300).is_empty());
+        assert_eq!((pool, c.target(pool)), (24, 24));
     }
 
     #[test]
@@ -3053,7 +3061,7 @@ pub(crate) mod tests {
         for i in 0..2000 {
             x = x.wrapping_mul(1103515245).wrapping_add(12345);
             let noise = ((x >> 16) % 31) as f64 / 10.0 - 1.5;
-            if let Some(p) = c.step(3.0 + noise, pool) {
+            if let Some(p) = c.step(3.0 + noise, 0.0, pool) {
                 changes.push((i, p));
                 pool = p;
             }
@@ -3077,7 +3085,7 @@ pub(crate) mod tests {
             } else {
                 1.0
             };
-            assert_eq!(c.step(a, pool), None, "sample {i}");
+            assert_eq!(c.step(a, 0.0, pool), None, "sample {i}");
         }
         assert_eq!(pool, 14);
     }
@@ -3086,7 +3094,81 @@ pub(crate) mod tests {
     fn baseline_is_not_pressure() {
         let mut c = Ctl::new(14, 2.5);
         let mut pool = 14;
-        assert!(drive(&mut c, &mut pool, 2.5, 120).is_empty());
+        assert!(drive(&mut c, &mut pool, 2.5, 0.0, 120).is_empty());
+    }
+
+    #[test]
+    fn outside_load_on_a_machine_with_idle_cores_never_shrinks_the_pool() {
+        // 5 cores of outside load, 4 cores idle: no one waits for a CPU, so the outside's use costs
+        // governed work nothing, however long it lasts.
+        let mut c = Ctl::new(14, 0.0);
+        let mut pool = 14;
+        assert!(drive(&mut c, &mut pool, 5.0, 4.0, 600).is_empty());
+        assert_eq!(pool, 14);
+        // Under a core idle is contention: then the outside gets what it uses, as before.
+        drive(&mut c, &mut pool, 5.0, 0.5, 120);
+        assert_eq!(pool, 9);
+    }
+
+    #[test]
+    fn a_shrunk_pool_grows_into_idle_cores_while_the_outside_load_stays() {
+        let mut c = Ctl::new(14, 0.0);
+        let mut pool = 14;
+        drive(&mut c, &mut pool, 5.0, 0.0, 120);
+        assert_eq!(pool, 9);
+        // Governed tasks use less than they hold, and 3 cores go idle: the pool grows by what is
+        // idle (no faster than growth's dwell), though the outside still uses its 5.
+        let ch = drive(&mut c, &mut pool, 5.0, 3.0, 300);
+        assert!(ch[0].0 + 1 >= GROW_DWELL as usize, "{ch:?}");
+        assert_eq!(ch[0].1, 12, "{ch:?}");
+        assert_eq!(pool, 14);
+    }
+
+    #[test]
+    fn nice_and_idle_scheduling_yield_by_the_kernels_weights() {
+        // Linux CFS: a nice-n task has weight w(n) against nice 0's 1024; SCHED_IDLE next to none.
+        assert_eq!(yield_share(0, 0), 0.0);
+        assert_eq!(yield_share(-5, 0), 0.0);
+        assert_eq!(yield_share(0, 3), 0.0, "SCHED_BATCH keeps nice 0's weight");
+        assert!((yield_share(19, 0) - (1.0 - 15.0 / 1024.0)).abs() < 1e-9);
+        assert!((yield_share(1, 0) - (1.0 - 820.0 / 1024.0)).abs() < 1e-9);
+        assert_eq!(yield_share(0, 5), 1.0);
+        assert_eq!(yield_share(19, 5), 1.0);
+    }
+
+    #[test]
+    fn a_background_process_counts_as_yielding_and_a_normal_one_does_not() {
+        // A busy process at the platform's background priority (macOS background QoS; Linux nice
+        // 19), and one at normal priority. Each is read once its CPU reaches 0.5 s, then stopped.
+        let busy = "my $t = time + 30; 1 while time < $t";
+        #[cfg(target_os = "macos")]
+        let bg = Command::new("taskpolicy")
+            .args(["-b", "perl", "-e", busy])
+            .spawn()
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        let bg = Command::new("nice")
+            .args(["-n", "19", "perl", "-e", busy])
+            .spawn()
+            .unwrap();
+        let fg = Command::new("perl").args(["-e", busy]).spawn().unwrap();
+        let mut seen = [(0.0, 0.0); 2];
+        for (i, mut child) in [bg, fg].into_iter().enumerate() {
+            let pid = child.id() as i32;
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(20) {
+                if let Some(e) = proc_table().get(&pid).filter(|e| e.1 >= 0.5) {
+                    seen[i] = (e.1, e.4);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let [(bg_cpu, bg_yield), (fg_cpu, fg_yield)] = seen;
+        assert!(bg_cpu >= 0.5 && bg_yield >= 0.9 * bg_cpu, "{seen:?}");
+        assert!(fg_cpu >= 0.5 && fg_yield <= 0.1 * fg_cpu, "{seen:?}");
     }
 
     #[test]
@@ -3576,7 +3658,8 @@ pub(crate) mod tests {
     /// One second of the feedback loop seeing `outside` busy cores that aren't ours.
     fn outside_load(s: &mut Server, outside: f64, secs: usize) {
         for _ in 0..secs {
-            if let Some(p) = s.ctl.step(outside, s.pool) {
+            // Outside load here contends for the machine: no core is left idle.
+            if let Some(p) = s.ctl.step(outside, 0.0, s.pool) {
                 s.resize(p);
             }
         }
