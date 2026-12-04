@@ -164,16 +164,17 @@ impl Ctl {
     }
 
     /// Why the controller wants the pool where it is going: `band_hold` (its target is within the
-    /// band, so `pool` stays), else what set the target: `nominal` (no competing load),
-    /// `floor` (the outside would leave less than the governed share's floor), `competing_share`.
+    /// band, so `pool` stays), else what set the target: `floor` (the outside would leave less than
+    /// the governed share's floor, even if that floor is the whole machine), `nominal` (the rounded
+    /// target is the whole machine: no competing load, or less than half a core), `competing_share`.
     fn why(&self, pool: usize) -> &'static str {
         let t = self.target();
         if t != pool && self.dir(t, pool) == 0 {
             "band_hold"
-        } else if t == self.nominal {
-            "nominal"
         } else if (self.nominal as f64 - self.ambient).round() < self.floor as f64 {
             "floor"
+        } else if t == self.nominal {
+            "nominal"
         } else {
             "competing_share"
         }

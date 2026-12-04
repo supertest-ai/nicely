@@ -89,9 +89,10 @@ follow):
   stayed beyond the band long enough.
 - `pool_reason`: why. `band_hold`: the target is within the band of the pool (2 to shrink, more
   than 2 to grow, unless it is the floor or the whole machine), so the pool stays where it is.
-  Otherwise what set the target: `nominal` (no competing load: the whole machine),
-  `competing_share` (nominal minus the competing load), or `floor` (the outside would leave less
-  than the governed share's floor, half the machine).
+  Otherwise what set the target: `floor` (the outside would leave less than the governed share's
+  floor, half the machine; on one CPU the floor is the whole machine), `nominal` (the rounded
+  target is the whole machine: no competing load, or under half a core of it), or
+  `competing_share` (nominal minus the competing load).
 - `cores_competing_ema`: the competing outside load (busy, neither ours nor yielding, less
   `--baseline`), smoothed. The target is `cpus_nominal` minus it, rounded, never under the floor.
 - `pool_dwell`: how many one-second steps the target has stayed beyond the band in one direction
