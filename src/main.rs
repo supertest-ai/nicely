@@ -4337,6 +4337,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pool_that_shrinks_and_regrows_lets_no_more_backfills_take_what_the_head_waits_for() {
+        // A task with no duration holds 6 of 10; the head needs 8, so it waits for it, and two
+        // 30 s tasks share what its 8 leave. The pool dipping to 9 and back changes none of that.
+        let (mut s, mut p) = (grouped(10), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 0, Some(0));
+        group_task(&mut s, &mut p, 2, 1, "A", 8, 40, None);
+        for id in 3..=6 {
+            group_task(&mut s, &mut p, id, 1, "A", 1, 30, None);
+        }
+        s.schedule_tasks();
+        let backfilled = |s: &Server| (3..=6).filter(|&id| running(s, id)).count();
+        assert_eq!(backfilled(&s), 2);
+        for pool in [9, 10] {
+            s.resize(pool);
+            s.schedule_tasks();
+        }
+        assert_eq!(backfilled(&s), 2, "the head fits when the first ends");
+    }
+
+    #[test]
     fn cpus_released_at_one_moment_count_together() {
         let (mut s, mut p) = (grouped(8), vec![]);
         let at = Instant::now();
