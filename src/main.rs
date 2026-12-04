@@ -3819,6 +3819,8 @@ pub(crate) mod tests {
         assert!((2.0..=2.5).contains(&cores), "25 CPU s over ~10 s: {cores}");
         let q = &snap.queue[0];
         assert_eq!((q.cpu_ms, q.cores, q.hist_cores), (None, None, Some(2.5)));
+        let b = snapshot::brief(&snap);
+        assert!(b.contains(&format!("4 cpu using {cores:.1}")), "{b}");
         let v = serde_json::to_value(r).unwrap();
         assert!(v["cpu_ms"].is_u64() && v["cores"].is_f64() && v.get("history_cores").is_some());
     }

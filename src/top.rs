@@ -464,6 +464,7 @@ mod tests {
             (6, 3000, 2140, 95.0, Some(240.0));
         (e2e.pid, e2e.pgid, e2e.enforce, e2e.hist_mb) =
             (Some(4242), Some(4243), Some("watchdog".into()), Some(500));
+        (e2e.cpu_ms, e2e.cores, e2e.hist_cores) = (Some(199_500), Some(2.1), Some(2.5));
         let mut lint = task(12, "fix-auth", "api:lint");
         (
             lint.cpus,
@@ -550,6 +551,7 @@ mod tests {
             "2/1/1",                                    // the second run, also visible
             "3m05s",                                    // its expected finish
             "web:e2e",
+            "2.1/6",    // cores used on average vs CPUs granted
             "2.1/3.0G", // peak vs grant
             "1m35s/4m00s",
             "api:test",
@@ -590,7 +592,14 @@ mod tests {
         let mut app = fixture();
         (app.selected, app.detail) = (Some(11), true);
         let s = text(&app);
-        for want in ["pid 4242", "pgid 4243", "watchdog", "history 500 MB"] {
+        for want in [
+            "pid 4242",
+            "pgid 4243",
+            "watchdog",
+            "history 500 MB",
+            "using 2.1 cores on average",
+            "history 2.5 cores",
+        ] {
             assert!(s.contains(want), "{want:?} missing from\n{s}");
         }
     }
