@@ -45,36 +45,88 @@ processors:
       - statements:
           - keep_keys(resource.attributes, ["host.name", "os.type"])
           - set(resource.attributes["host.name"], SHA256(Concat(["${env:NICELY_SALT}", resource.attributes["host.name"]], ""))) where resource.attributes["host.name"] != nil
-      # An allowlist, the fields docs/analysis.md lists for each kind: a new field isn't sent until
-      # it's added here. Flattening first turns a map or list into dotted keys, which aren't on it.
+      # An allowlist of exact keys (nothing is flattened): the fields docs/analysis.md lists for
+      # each kind, each kept only with its documented type or values. A new field or kind isn't
+      # sent until it's added here and in tests/otel/check.py.
       - statements:
-          - flatten(log.attributes)
+          - set(log.attributes["kind"], "other") where not IsMatch(log.attributes["kind"], "^(task|run_start|run_finish|sample|server_start)$")
           - >-
-            keep_keys(log.attributes, ["t", "kind", "task", "run", "group", "class",
-            "cpus_min", "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms", "est_mem_mb",
-            "ran", "width", "mem_mb", "enforce", "backfill", "wait_ms",
-            "wait_by.cpu", "wait_by.mem", "wait_by.reservation", "wait_by.backstop",
-            "wait_by.priority", "wait_by.unknown", "wait_by.parent",
-            "start_ms", "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed"])
+            keep_keys(log.attributes, ["t", "kind", "task", "run", "group", "class", "cpus_min",
+            "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms", "est_mem_mb", "ran",
+            "width", "mem_mb", "enforce", "backfill", "wait_ms", "wait_by", "start_ms",
+            "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed"])
             where log.attributes["kind"] == "task"
-          - keep_keys(log.attributes, ["t", "kind", "group", "run", "class"]) where log.attributes["kind"] == "run_start"
           - >-
-            keep_keys(log.attributes, ["t", "kind", "group", "run", "class", "tasks",
-            "start_ms", "finish_ms", "duration_ms"])
+            keep_keys(log.attributes, ["t", "kind", "group", "run", "class"])
+            where log.attributes["kind"] == "run_start"
+          - >-
+            keep_keys(log.attributes, ["t", "kind", "group", "run", "class", "tasks", "start_ms",
+            "finish_ms", "duration_ms"])
             where log.attributes["kind"] == "run_finish"
           - >-
             keep_keys(log.attributes, ["t", "kind", "cpus_nominal", "cpus_pool", "cpus_granted",
             "cores_busy", "cores_ours", "cores_outside", "mem_budget_mb", "mem_reserved_mb",
-            "mem_avail_mb", "load1", "psi_cpu_pct", "pressure", "mem_backstop", "running", "queued"])
+            "mem_avail_mb", "load1", "psi_cpu_pct", "pressure", "mem_backstop", "running",
+            "queued"])
             where log.attributes["kind"] == "sample"
-          # Any other kind, server_start included, is sent as just t and kind.
-          - >-
-            keep_keys(log.attributes, ["t", "kind"])
-            where log.attributes["kind"] != "task" and log.attributes["kind"] != "run_start"
-            and log.attributes["kind"] != "run_finish" and log.attributes["kind"] != "sample"
+          # server_start and any other kind: just t and kind.
+          - keep_keys(log.attributes, ["t", "kind"]) where log.attributes["kind"] == "server_start" or log.attributes["kind"] == "other"
+          # A value of any other type or value goes too, so no field can carry a label.
+          - delete_key(log.attributes, "task") where not IsString(log.attributes["task"])
+          - delete_key(log.attributes, "run") where not IsString(log.attributes["run"])
+          - delete_key(log.attributes, "group") where not IsString(log.attributes["group"])
+          - delete_key(log.attributes, "t") where not (IsInt(log.attributes["t"]) or IsDouble(log.attributes["t"]))
+          - delete_key(log.attributes, "cpus_min") where not (IsInt(log.attributes["cpus_min"]) or IsDouble(log.attributes["cpus_min"]))
+          - delete_key(log.attributes, "cpus_max") where not (IsInt(log.attributes["cpus_max"]) or IsDouble(log.attributes["cpus_max"]))
+          - delete_key(log.attributes, "mem_per_worker_mb") where not (IsInt(log.attributes["mem_per_worker_mb"]) or IsDouble(log.attributes["mem_per_worker_mb"]))
+          - delete_key(log.attributes, "mem_fixed_mb") where not (IsInt(log.attributes["mem_fixed_mb"]) or IsDouble(log.attributes["mem_fixed_mb"]))
+          - delete_key(log.attributes, "est_ms") where not (IsInt(log.attributes["est_ms"]) or IsDouble(log.attributes["est_ms"]))
+          - delete_key(log.attributes, "est_mem_mb") where not (IsInt(log.attributes["est_mem_mb"]) or IsDouble(log.attributes["est_mem_mb"]))
+          - delete_key(log.attributes, "width") where not (IsInt(log.attributes["width"]) or IsDouble(log.attributes["width"]))
+          - delete_key(log.attributes, "mem_mb") where not (IsInt(log.attributes["mem_mb"]) or IsDouble(log.attributes["mem_mb"]))
+          - delete_key(log.attributes, "wait_ms") where not (IsInt(log.attributes["wait_ms"]) or IsDouble(log.attributes["wait_ms"]))
+          - delete_key(log.attributes, "start_ms") where not (IsInt(log.attributes["start_ms"]) or IsDouble(log.attributes["start_ms"]))
+          - delete_key(log.attributes, "duration_ms") where not (IsInt(log.attributes["duration_ms"]) or IsDouble(log.attributes["duration_ms"]))
+          - delete_key(log.attributes, "peak_mb") where not (IsInt(log.attributes["peak_mb"]) or IsDouble(log.attributes["peak_mb"]))
+          - delete_key(log.attributes, "cpu_ms") where not (IsInt(log.attributes["cpu_ms"]) or IsDouble(log.attributes["cpu_ms"]))
+          - delete_key(log.attributes, "exit") where not (IsInt(log.attributes["exit"]) or IsDouble(log.attributes["exit"]))
+          - delete_key(log.attributes, "tasks") where not (IsInt(log.attributes["tasks"]) or IsDouble(log.attributes["tasks"]))
+          - delete_key(log.attributes, "finish_ms") where not (IsInt(log.attributes["finish_ms"]) or IsDouble(log.attributes["finish_ms"]))
+          - delete_key(log.attributes, "cpus_nominal") where not (IsInt(log.attributes["cpus_nominal"]) or IsDouble(log.attributes["cpus_nominal"]))
+          - delete_key(log.attributes, "cpus_pool") where not (IsInt(log.attributes["cpus_pool"]) or IsDouble(log.attributes["cpus_pool"]))
+          - delete_key(log.attributes, "cpus_granted") where not (IsInt(log.attributes["cpus_granted"]) or IsDouble(log.attributes["cpus_granted"]))
+          - delete_key(log.attributes, "cores_busy") where not (IsInt(log.attributes["cores_busy"]) or IsDouble(log.attributes["cores_busy"]))
+          - delete_key(log.attributes, "cores_ours") where not (IsInt(log.attributes["cores_ours"]) or IsDouble(log.attributes["cores_ours"]))
+          - delete_key(log.attributes, "cores_outside") where not (IsInt(log.attributes["cores_outside"]) or IsDouble(log.attributes["cores_outside"]))
+          - delete_key(log.attributes, "mem_budget_mb") where not (IsInt(log.attributes["mem_budget_mb"]) or IsDouble(log.attributes["mem_budget_mb"]))
+          - delete_key(log.attributes, "mem_reserved_mb") where not (IsInt(log.attributes["mem_reserved_mb"]) or IsDouble(log.attributes["mem_reserved_mb"]))
+          - delete_key(log.attributes, "mem_avail_mb") where not (IsInt(log.attributes["mem_avail_mb"]) or IsDouble(log.attributes["mem_avail_mb"]))
+          - delete_key(log.attributes, "load1") where not (IsInt(log.attributes["load1"]) or IsDouble(log.attributes["load1"]))
+          - delete_key(log.attributes, "psi_cpu_pct") where not (IsInt(log.attributes["psi_cpu_pct"]) or IsDouble(log.attributes["psi_cpu_pct"]))
+          - delete_key(log.attributes, "running") where not (IsInt(log.attributes["running"]) or IsDouble(log.attributes["running"]))
+          - delete_key(log.attributes, "queued") where not (IsInt(log.attributes["queued"]) or IsDouble(log.attributes["queued"]))
+          - delete_key(log.attributes, "ran") where not IsBool(log.attributes["ran"])
+          - delete_key(log.attributes, "backfill") where not IsBool(log.attributes["backfill"])
+          - delete_key(log.attributes, "oom") where not IsBool(log.attributes["oom"])
+          - delete_key(log.attributes, "clean") where not IsBool(log.attributes["clean"])
+          - delete_key(log.attributes, "reclaimed") where not IsBool(log.attributes["reclaimed"])
+          - delete_key(log.attributes, "mem_backstop") where not IsBool(log.attributes["mem_backstop"])
+          - delete_key(log.attributes, "class") where not IsMatch(log.attributes["class"], "^(interactive|gate|background)$")
+          - delete_key(log.attributes, "enforce") where not IsMatch(log.attributes["enforce"], "^(cgroup|watchdog)$")
+          - delete_key(log.attributes, "pressure") where not IsMatch(log.attributes["pressure"], "^(normal|warn|critical|unknown|psi [0-9]+(\\.[0-9]+)?%)$")
+          - delete_key(log.attributes, "wait_by") where not IsMap(log.attributes["wait_by"])
+          - keep_keys(log.attributes["wait_by"], ["cpu", "mem", "reservation", "backstop", "priority", "unknown", "parent"]) where IsMap(log.attributes["wait_by"])
+          - delete_key(log.attributes["wait_by"], "cpu") where IsMap(log.attributes["wait_by"]) and not (IsInt(log.attributes["wait_by"]["cpu"]) or IsDouble(log.attributes["wait_by"]["cpu"]))
+          - delete_key(log.attributes["wait_by"], "mem") where IsMap(log.attributes["wait_by"]) and not (IsInt(log.attributes["wait_by"]["mem"]) or IsDouble(log.attributes["wait_by"]["mem"]))
+          - delete_key(log.attributes["wait_by"], "reservation") where IsMap(log.attributes["wait_by"]) and not (IsInt(log.attributes["wait_by"]["reservation"]) or IsDouble(log.attributes["wait_by"]["reservation"]))
+          - delete_key(log.attributes["wait_by"], "backstop") where IsMap(log.attributes["wait_by"]) and not (IsInt(log.attributes["wait_by"]["backstop"]) or IsDouble(log.attributes["wait_by"]["backstop"]))
+          - delete_key(log.attributes["wait_by"], "priority") where IsMap(log.attributes["wait_by"]) and not (IsInt(log.attributes["wait_by"]["priority"]) or IsDouble(log.attributes["wait_by"]["priority"]))
+          - delete_key(log.attributes["wait_by"], "unknown") where IsMap(log.attributes["wait_by"]) and not (IsInt(log.attributes["wait_by"]["unknown"]) or IsDouble(log.attributes["wait_by"]["unknown"]))
+          - delete_key(log.attributes["wait_by"], "parent") where IsMap(log.attributes["wait_by"]) and not (IsInt(log.attributes["wait_by"]["parent"]) or IsDouble(log.attributes["wait_by"]["parent"]))
           - set(log.attributes["task"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["task"]], ""))) where log.attributes["task"] != nil
           - set(log.attributes["run"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["run"]], ""))) where log.attributes["run"] != nil
           - set(log.attributes["group"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["group"]], ""))) where log.attributes["group"] != nil
+
 
 exporters:
   otlp_http:
