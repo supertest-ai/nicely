@@ -276,12 +276,12 @@ value, so pin that version and run the check against any other version before up
 each record's timestamp is `t`. The attributes are an allowlist of exact keys, and a value of the
 wrong type is dropped too, so no field can carry a label:
 
-- For `task`, `run_start`, `run_finish` and `sample`, the fields listed above, except `thread` and
-  `parent`. Numbers are kept only as numbers and booleans only as booleans. `class`, `enforce` and
-  `pressure` are kept only with their documented values. `wait_by` keeps only the reasons listed,
-  with numeric values. A null field is left out.
-- `kind` is kept for those kinds and `server_start`, which is sent as `t` and `kind` alone. Any
-  other kind is sent as `kind: other` with only `t`.
+- For `task`, `run_start`, `run_finish`, `sample` and `server_start`, the fields listed above,
+  except `thread`, `parent` and `model` (a list). Numbers are kept only as numbers and booleans
+  only as booleans. `class`, `enforce`, `pressure`, `cap_reason`, `backfill_kind`, `pool_reason` and
+  `sched` are kept only with their documented values, and `version` only as a version number.
+  `wait_by` keeps only the reasons listed, with numeric values. A null field is left out.
+- `kind` is kept for those kinds. Any other kind is sent as `kind: other` with only `t`.
 - `task`, `run` and `group` are kept only as strings, replaced by the SHA-256 of a salt followed by
   the label.
 - Anything else is dropped before it's queued: new fields, nested maps and lists, and the body
