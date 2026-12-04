@@ -695,6 +695,127 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
 }
 
 #[test]
+fn nested_lease_keeps_pending_tokens_reserved_when_its_owners_finish() {
+    let mut cfg = EngineConfig::new(3, 8_000);
+    cfg.sched = SchedMode::Fifo;
+    let mut state = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let parent = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let child = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    let send = |state: &mut EngineState, seq: &mut u64, kind| {
+        *seq += 1;
+        step(state, &make_pkt(*seq, *seq * 10, kind))
+    };
+    let connect = |state: &mut EngineState, seq: &mut u64, conn, peer, frame| {
+        send(state, seq, WireKind::ConnOpened { conn, peer });
+        send(state, seq, WireKind::Frame { conn, frame })
+    };
+    connect(
+        &mut state,
+        &mut seq,
+        ConnId(1),
+        Some(task),
+        want_frame(3, 3, PriorityClass::Gate, None),
+    );
+    let effects = connect(
+        &mut state,
+        &mut seq,
+        ConnId(2),
+        Some(parent),
+        req_frame(3, PriorityClass::Gate, parent, vec![task]),
+    );
+    drive_fifo_effects(&mut state, &mut seq, effects);
+    let effects = connect(
+        &mut state,
+        &mut seq,
+        ConnId(3),
+        Some(child),
+        req_frame(3, PriorityClass::Gate, child, vec![parent, task]),
+    );
+    drive_fifo_effects(&mut state, &mut seq, effects.clone());
+    let (op, lease, n) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::TakeTokens { op, lease, max } => Some((*op, *lease, *max)),
+            _ => None,
+        })
+        .expect("parent lends tokens to the child");
+    let effects = send(&mut state, &mut seq, WireKind::TokensTaken { op, lease, n });
+    let (op, lease) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::PutTokens { op, lease, n: 2 } => Some((*op, *lease)),
+            _ => None,
+        })
+        .expect("child has two FIFO tokens in flight");
+
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    drive_fifo_effects(&mut state, &mut seq, effects);
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    );
+    let effects = connect(
+        &mut state,
+        &mut seq,
+        ConnId(4),
+        None,
+        want_frame(1, 1, PriorityClass::Gate, None),
+    );
+    let grants_waiter = |effects: &[Effect]| {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Send {
+                    conn: ConnId(4),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )
+        })
+    };
+    assert!(
+        !grants_waiter(&effects),
+        "in-flight tokens still reserve both slots"
+    );
+
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::TokensPut { op, lease, n: 1 },
+    );
+    assert!(
+        grants_waiter(&effects),
+        "the unwritten token frees one slot"
+    );
+}
+
+#[test]
 fn eof_after_fifo_made_before_grant_suppresses_grant_and_holds_through_put_failed_and_remove() {
     // ADR §3 Rule 3: multi-token lease gets FifoMade, initial PutTokens is in flight, client
     // hits EOF -> GRANT suppressed, OpFailed(n=0) + FifoRemoved releases commitment cleanly.
