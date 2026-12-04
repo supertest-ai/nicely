@@ -4304,6 +4304,9 @@ pub(crate) mod tests {
         s.schedule_tasks();
         assert!(!running(&s, 2));
         assert!(matches!(s.head, Some((2, Some(_), Some(g))) if g.cpus == 8));
+        // And says so: its minimum does fit.
+        let why = s.tasks[&2].blocked.clone().unwrap();
+        assert_eq!(why, ("cpu", "waits for 8 CPUs: done sooner than at 2 now".into()));
     }
 
     #[test]
