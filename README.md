@@ -60,13 +60,14 @@ the whole machine is doing.
   enclosing task's grant (`NICELY_CPUS`; without it, the available CPUs). So `-n 8` in a 2-CPU
   task gets 2, and leaving out `-n` gets the fewer of the available CPUs and the grant. The task's
   grant and history already cover its process tree, as with nested wrappers; a lease queued at
-  the server would wait on CPUs its own task holds. If `nicely run` is killed or CMD can't start,
-  a guardian process stops CMD's process group (SIGTERM, then SIGKILL after 2 s) and removes the
-  fifo once the group is gone. If the guardian is killed too, the enclosing task removes the fifo
-  when it ends (an enclosing wrapper of v0.4.1 or older doesn't). `MAKEFLAGS` names the jobserver
-  twice, for leases and private jobservers alike: as an inherited descriptor
-  (`--jobserver-fds=R,W`), then as the fifo (`--jobserver-auth=fifo:PATH`). `MAKEFLAGS` is split
-  on spaces, so a fifo path with whitespace is named by descriptor there too
+  the server would wait on CPUs its own task holds. CMD stays in `nicely run`'s process group, the
+  task's, so if `nicely run` is killed what it ran is the task's to stop, like any process in it:
+  the server stops a vanished task's process group, the macOS memory watchdog kills the task's
+  whole tree, and a Linux scope holds it all. `nicely run` removes its fifo when CMD ends; if it
+  didn't get to, the task removes it when it ends (an enclosing wrapper of v0.4.1 or older
+  doesn't). `MAKEFLAGS` names the jobserver twice, for leases and private jobservers alike: as an
+  inherited descriptor (`--jobserver-fds=R,W`), then as the fifo (`--jobserver-auth=fifo:PATH`).
+  `MAKEFLAGS` is split on spaces, so a fifo path with whitespace is named by descriptor there too
   (`--jobserver-auth=R,W`). Which readers that suits is in [Limits](#limits).
 
 ### Scheduling
@@ -304,14 +305,20 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   declaration, and isn't capped by what it uses until the task's history learns it.
 - **Not every jobserver reader can use `nicely run`'s.** Checked: GNU Make 3.81 (macOS's) uses the
   descriptor, GNU Make 4.4.1 and Ninja 1.13 the fifo (Ninja only without its own `-j`), and Cargo
-  takes the fifo (the `jobserver` crate reads the last `--jobserver-auth`). GNU Make 4.0 to 4.3
-  predate the fifo form and refuse it, exiting with an error, as they do on a lease from v0.4.1;
-  they work only when the path has whitespace and the descriptor is named in both places. Ninja
+  takes the fifo (the `jobserver` crate reads the last `--jobserver-auth`). GNU Make 4.0 and 4.1
+  read only `--jobserver-fds`, so they use the descriptor. GNU Make 4.2 and 4.3 predate the fifo
+  form and refuse it, exiting with an error, as they do on a lease from v0.4.1; they work only
+  when the path has whitespace and the descriptor is named in both places. Ninja
   doesn't read a descriptor, so under such a path it runs unbounded, and GNU Make 4.4.1 misreads a
   fifo path with a backslash in it. For those, use a runtime dir (`XDG_RUNTIME_DIR`, else
   `TMPDIR`) without whitespace or backslashes, as the defaults are. (Moving the fifo to a fixed
   directory under `/tmp` instead would trade this for a shared directory's ownership and symlink
   checks, and the server's lease fifos would have to move too.)
+- **A killed `nicely run` stops nothing itself.** What it ran inside a task stays the task's, and
+  goes only when the task's own teardown reaches it, as for any process the task leaves running:
+  a task that ends normally doesn't stop what it left behind, and the server stops a vanished
+  task's group with SIGTERM only. A nested wrapper under it runs its command in a group of its
+  own, which it stops when the task's teardown signals it.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are

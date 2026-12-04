@@ -2649,7 +2649,7 @@ fn token_fifo(path: &std::path::Path, tokens: usize) -> io::Result<File> {
 /// reads only `--jobserver-fds=R,W`. GNU Make 4.4 and the `jobserver` crate take the last
 /// `--jobserver-auth`, and Ninja reads only its `fifo:` form, so that comes last. MAKEFLAGS is
 /// split on whitespace, though (GNU Make cuts `fifo:PATH` at a space, and Cargo then runs a
-/// jobserver of its own), so a path with any is named by descriptor there too. GNU Make 4.0 to
+/// jobserver of its own), so a path with any is named by descriptor there too. GNU Make 4.2 and
 /// 4.3 refuse the fifo form; the README's Limits has the readers this suits.
 fn jobserver_flags(path: &std::path::Path) -> io::Result<(String, File)> {
     let f = OpenOptions::new().read(true).write(true).open(path)?;
