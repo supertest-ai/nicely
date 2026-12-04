@@ -138,11 +138,18 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
 
 /// Deterministic replay: rebuilds `EngineState` from `header`, groups consecutive packets by
 /// `batch_id`, and returns the canonical `Vec<Effect>` emitted for each batch.
+#[cfg(test)]
 pub fn replay(
     header: &ServerStartHeader,
     packets: &[WirePacket],
 ) -> (EngineState, Vec<Vec<Effect>>) {
-    let mut state = EngineState::from_header(header);
+    replay_from_state(EngineState::from_header(header), packets)
+}
+
+pub fn replay_from_state(
+    mut state: EngineState,
+    packets: &[WirePacket],
+) -> (EngineState, Vec<Vec<Effect>>) {
     let mut outputs = Vec::new();
     let mut i = 0;
     while i < packets.len() {

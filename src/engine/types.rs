@@ -250,7 +250,7 @@ impl EngineConfig {
     }
 }
 
-/// Versioned header opening every per-instance `inputs-*.jsonl` stream for replay.
+/// Startup header used by legacy traces and the historical events converter.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServerStartHeader {
     pub trace_schema_version: u32,

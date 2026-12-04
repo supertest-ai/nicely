@@ -769,6 +769,10 @@ fn main() {
             cfg.reserve = options.reserve.map_or((pool / 8).max(1), |n| n as usize);
             cfg.feedback = options.feedback;
             cfg.baseline = options.baseline.unwrap_or(0.0);
+            if !cfg.baseline.is_finite() {
+                eprintln!("nicely serve: --baseline must be finite");
+                exit(64);
+            }
             cfg.initial_mem_avail_mb = avail_mb;
             let idle_exit = options.idle_exit.unwrap_or(600.0);
             cfg.idle_exit_s = if idle_exit > 0.0 {
