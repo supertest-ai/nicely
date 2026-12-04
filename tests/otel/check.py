@@ -91,7 +91,9 @@ def decode(value):
         return {kv["key"]: decode(kv["value"]) for kv in value["kvlistValue"].get("values", [])}
     if "arrayValue" in value:
         return [decode(v) for v in value["arrayValue"].get("values", [])]
-    for k in ("stringValue", "doubleValue", "boolValue"):
+    if "doubleValue" in value:
+        return float(value["doubleValue"])  # OTLP JSON may write 4.0 as 4
+    for k in ("stringValue", "boolValue"):
         if k in value:
             return value[k]
     return None
