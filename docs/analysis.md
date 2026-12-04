@@ -50,7 +50,9 @@ running and either its `moon` has exited or it has been idle for 10 minutes.
 ### `sample`: the machine, every 10 seconds
 
 `cpus_nominal`, `cpus_pool` (after the CPU-feedback backstop), `cpus_granted`; `cores_busy`
-(machine-wide), `cores_ours` (our tasks' trees) and `cores_outside`; `mem_budget_mb`,
+(machine-wide), `cores_ours` (our tasks' trees) and `cores_outside`; `cores_yielding` (the
+part of the outside that ran at background or maintenance QoS, macOS only, not counted against the
+pool); `mem_budget_mb`,
 `mem_reserved_mb`, `mem_avail_mb`; `load1`; `psi_cpu_pct` (Linux PSI cpu some avg10, else null);
 `pressure` (the OS memory pressure level); `mem_backstop` (new memory grants are paused);
 `running` and `queued`.
@@ -148,7 +150,7 @@ ORDER BY waited_s DESC;
 How to read it:
 - Mostly `cpu` or `reservation`: the pool is the limit.
 - `mem`: the memory budget, or memory estimates that are too high (query 2).
-- `backstop`: outside load or memory pressure.
+- `backstop`: competing outside load or memory pressure.
 - `priority`: higher classes kept lower ones waiting.
 
 ### 5. The machine by hour: our cores against everyone else's
@@ -157,6 +159,7 @@ How to read it:
 SELECT date_trunc('hour', make_timestamp(t * 1000)) AS hour,
        round(avg(cores_ours), 1) AS ours,
        round(avg(cores_outside), 1) AS outside,
+       round(avg(cores_yielding), 1) AS yielding,
        round(max(load1), 1) AS peak_load,
        round(avg(mem_reserved_mb) / 1024, 1) AS reserved_gb,
        round(min(mem_avail_mb) / 1024, 1) AS min_avail_gb,
@@ -166,8 +169,9 @@ FROM ev WHERE kind = 'sample'
 GROUP BY hour ORDER BY hour;
 ```
 
-When `outside` is high and `avg_queued` is high, other work is crowding out governed tasks. That's
-the case the CPU-feedback backstop is for: it shrinks the pool to no less than half the machine.
+When `outside` less `yielding` is high and `avg_queued` is high, other work is crowding out
+governed tasks. That's the case the CPU-feedback backstop is for: it shrinks the pool to no less
+than half the machine.
 
 ## Shipping with OpenTelemetry
 

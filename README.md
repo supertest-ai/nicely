@@ -100,9 +100,15 @@ the whole machine is doing.
   credit within a small reserve. Classes act only in the queue: a task runs at the OS priority and
   `nice` its caller gave it, so governed work never ranks below ungoverned work.
 - **Backstops.**
-  - `--feedback` treats work outside nicely as one more tenant: the pool shrinks by the CPU it
-    uses, but never below half the machine, so governed work keeps an equal share under sustained
-    outside load. A request wider than the current pool starts at the pool's width rather than
+  - `--feedback` treats work outside nicely that competes for CPU as one more tenant: the pool
+    shrinks by the CPU it uses, but never below half the machine, so governed work keeps an equal
+    share under sustained outside load. On macOS, outside work running at background or
+    maintenance QoS (Spotlight, Time Machine, Photos analysis and the like) doesn't count: the
+    kernel gives it only CPUs nobody else wants, so it competes with nobody. Only this user's
+    processes can be read; root daemons' background work counts as competing, as does a
+    background process that starts and ends between two samples. Linux has no such class (`nice`
+    still takes a share), so all outside load counts there. This assumes governed work runs at the
+    default QoS, as nicely starts it; run under `taskpolicy -b`, it would be discounted too. A request wider than the current pool starts at the pool's width rather than
     waiting for it to regrow; group order still decides who goes first. Memory stays strict.
   - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
     some avg10 ≥ 20%).
