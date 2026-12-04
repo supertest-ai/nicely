@@ -2732,36 +2732,6 @@ fn connect() -> UnixStream {
     })
 }
 
-/// CPUs a running server has granted, if one answers. `nicely sample` can't see which processes
-/// are governed (the snapshot lists tasks, not jobserver leases), so it warns instead.
-/// One deadline for the whole exchange and a cap on the reply: a server that doesn't answer in
-/// time is unknown (None), and never delays the sample.
-fn granted_by_server() -> Option<usize> {
-    const DEADLINE: Duration = Duration::from_millis(300);
-    const MAX_REPLY: usize = 4 << 20;
-    let deadline = Instant::now() + DEADLINE;
-    let mut s = UnixStream::connect(sock_path()).ok()?;
-    s.set_write_timeout(Some(DEADLINE)).ok()?;
-    writeln!(s, "WATCH").ok()?;
-    let (mut reply, mut chunk) = (Vec::new(), [0u8; 16 << 10]);
-    let end = loop {
-        if let Some(i) = reply.iter().position(|&b| b == b'\n') {
-            break i;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || reply.len() > MAX_REPLY {
-            return None;
-        }
-        s.set_read_timeout(Some(left)).ok()?;
-        let n = s.read(&mut chunk).ok().filter(|&n| n > 0)?;
-        reply.extend_from_slice(&chunk[..n]);
-    };
-    match serde_json::from_slice(&reply[..end]).ok()? {
-        snapshot::Line::Snapshot(snap) => Some(snap.used),
-        _ => None,
-    }
-}
-
 /// Sends REQ and blocks until GRANT. Returns (granted, fifo path, reader).
 fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     let mut s = connect();
@@ -3049,22 +3019,13 @@ fn main() {
             }
         }
         Some("sample") => {
-            // Competing cores once a second, as feedback measures them: run it with nothing
-            // governed running for --baseline.
+            // Competing cores once a second, as feedback measures them, for --baseline. It can't
+            // see governed work (jobserver leases aren't listed anywhere it could read), so that
+            // counts as competing: run it while nothing governed runs.
             let secs: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30);
             if secs == 0 {
                 usage();
             }
-            let governed = |when| {
-                let n = granted_by_server().unwrap_or(0);
-                if n > 0 {
-                    eprintln!(
-                        "nicely: {n} CPUs granted {when}: this reading includes governed work; take a baseline while nothing governed runs"
-                    );
-                }
-                n > 0
-            };
-            let warned = governed("at the start");
             let mut v = Vec::with_capacity(secs);
             let mut prev = (Instant::now(), cpu_sample(&[]));
             for _ in 0..secs {
@@ -3086,9 +3047,6 @@ fn main() {
                 pct(&mut v, 0.9),
                 pct(&mut v, 1.0)
             );
-            if !warned {
-                governed("at the end");
-            }
         }
         Some("bench") => bench(args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000)),
         _ => usage(),
