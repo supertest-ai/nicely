@@ -3936,6 +3936,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_signal_after_the_command_exits_does_not_mark_it_stopped() {
+        let (rc, stopped) = supervise(
+            Command::new("true"),
+            |_| {},
+            |line| {
+                if line == "DONE" {
+                    // The wrapper is told to stop only after its command has finished on its own.
+                    unsafe { libc::raise(libc::SIGTERM) };
+                    thread::sleep(Duration::from_millis(200));
+                }
+            },
+        );
+        assert_eq!((rc, stopped), (0, false));
+    }
+
+    #[test]
+    fn a_model_line_is_read_strictly() {
+        assert_eq!(
+            parse_model("10:20:2.5,0:5:1"),
+            vec![(10, 20, 2.5), (0, 5, 1.0)]
+        );
+        // A run with a field too many, or that says it takes no time at all, says nothing.
+        assert_eq!(parse_model("0:0:0:extra"), vec![]);
+        assert_eq!(parse_model("0:0:4"), vec![]);
+        assert_eq!(parse_model("1:2:NaN,1:2:inf,x:1:1,"), vec![]);
+    }
+
+    #[test]
     fn overdue_tasks_are_expected_back_in_the_order_they_were_due() {
         // A (arrived first, 4 CPUs) was due at 20 s, B (3 CPUs) at 10 s: at 21 s both are late.
         // The head's 4 come back when B ends, as they did at 11 s; nothing takes them meanwhile.

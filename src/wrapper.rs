@@ -1509,8 +1509,11 @@ mod tests {
         assert_eq!(m(&[run(8, 10_000, 8000, 4000)]), vec![(8000, 8000, 4.0)]);
         // Its peak only as high as its average (a short run, or workers the sampler missed), or its
         // wall time rounded down: its work spread over its 8 the whole time, none of it serial.
-        assert_eq!(m(&[run(8, 10_007, 80_000, 7994)]), vec![(0, 80_000, 7.994)]);
-        assert_eq!(m(&[run(8, 1000, 8001, 8000)]), vec![(0, 8001, 8.0)]);
+        // Its work is at most what spread over them in its time: at its own width, its own time.
+        assert_eq!(m(&[run(8, 10_007, 80_000, 7994)]), vec![(0, 79_996, 7.994)]);
+        assert_eq!(m(&[run(8, 1000, 8001, 8000)]), vec![(0, 8000, 8.0)]);
+        // Busier than its 2 workers, within the quarter: still 10 s at 2, not 12.
+        assert_eq!(m(&[run(2, 10_000, 24_000, 2400)]), vec![(0, 20_000, 2.0)]);
         // Busier than its workers, past the quarter (its own threads, whatever its width), on
         // one core, or mostly waiting: all of it serial.
         assert_eq!(m(&[run(2, 10_000, 60_000, 8000)]), vec![(10_000, 0, 1.0)]);
