@@ -280,8 +280,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     {
         return rc;
     }
-    let conn =
-        UnixStream::connect(&target).or_else(|e| if nested { Err(e) } else { autostart(&target) });
+    let conn = UnixStream::connect(&target).or_else(|e| {
+        if nested {
+            Err(e)
+        } else {
+            autostart(&target, handed)
+        }
+    });
     let (stream, grant) = match conn {
         Ok(mut s) => {
             let w = &want;
@@ -668,15 +673,16 @@ fn retired(sock: &Path) -> bool {
 /// request is then handed to it. A lock beside the socket serialises racing wrappers, so the ones
 /// after the first find it up; the server's own lock makes sure only one ever serves a socket.
 /// If the default can't start, this binary serves. Fails at once if the server exits.
-fn autostart(sock: &Path) -> io::Result<UnixStream> {
+fn autostart(sock: &Path, handed: bool) -> io::Result<UnixStream> {
     let _ = std::fs::create_dir_all(runtime_dir());
     let lock = File::create(sock.with_extension("start"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
     if let Ok(s) = UnixStream::connect(sock) {
-        // Another wrapper started it meanwhile, maybe from another binary: hand off as to any.
-        if let Some(id) = other_server(sock) {
+        // Another wrapper started it meanwhile, maybe from another binary: hand off as to any,
+        // unless this wrapper was handed off already.
+        if !handed && let Some(id) = other_server(sock) {
             drop((s, lock));
             std::process::exit(exec_server_binary(&id));
         }
