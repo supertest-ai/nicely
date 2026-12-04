@@ -1315,8 +1315,11 @@ impl Server {
             pred_ms_at_width: ms(width),
             pred_ms_at_min: ms(w.cpu_min.min(ctx.cap)),
             knee: self.knee(id),
-            head_reserved_ms: head_at
-                .map(|at| wall + at.saturating_duration_since(now).as_millis() as u64),
+            // Signed: a reservation that passed meanwhile keeps its own instant.
+            head_reserved_ms: head_at.map(|at| match at.checked_duration_since(now) {
+                Some(ahead) => wall + ahead.as_millis() as u64,
+                None => wall.saturating_sub(now.duration_since(at).as_millis() as u64),
+            }),
             backfill_kind,
         }
     }
