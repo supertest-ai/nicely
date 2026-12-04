@@ -1585,7 +1585,9 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
     let script = format!(
         "{NICELY} run -n 2 -- ./missing; echo $? > missing; \
          env -u NICELY_CPUS {NICELY} run -n 1048576 -- sh -c 'echo $NICELY_GRANTED > tokens'; \
-         echo $? > huge"
+         echo $? > huge; \
+         env -u NICELY_CPUS NICELY_TEST_MACHINE=cpus=3,mem_avail=16000 \
+           {NICELY} run -n 1048576 -- sh -c 'echo $NICELY_GRANTED > tokens3'"
     );
     let outer = e
         .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
@@ -1597,8 +1599,11 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
         (e.read("missing"), e.read("huge")),
         ("127".into(), "0".into())
     );
-    // Without an enclosing grant, bounded by the machine's CPUs (the test's fixed 8).
-    assert_eq!(e.read("tokens"), "8");
+    // Without an enclosing grant, bounded by the machine's CPUs: the test's fixed 8, or 3.
+    assert_eq!(
+        (e.read("tokens"), e.read("tokens3")),
+        ("8".into(), "3".into())
+    );
     // A command that can't start ends `nicely run` at once; its guardian removes the fifo.
     until("no fifo left", || fifos(&e.dir).is_empty().then_some(()));
 }
@@ -1673,5 +1678,37 @@ fn a_private_fifo_is_removed_when_its_task_ends_even_if_nicely_run_and_its_guard
         .spawn()
         .unwrap();
     assert!(finish(outer).success());
+    assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_killed_nicely_run_the_task_execs_is_stopped_after_the_task_reaps_it() {
+    // The task execs `nicely run`: it leads its process group alone, and once the wrapper has
+    // reaped it that group is gone. The guardian is held until then.
+    let e = Env::new("runx", &["--pool", "2", "--mem-budget", "4000"]);
+    let outer = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            NICELY,
+            "run",
+            "-n",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "trap '' TERM; echo $PPID > run; echo $$ > cmd; exec ./hold",
+        ])
+        .env("NICELY_TEST_GUARDIAN_HOLD", e.dir.join("release"))
+        .spawn()
+        .unwrap();
+    let cmd = e.pid("cmd");
+    unsafe { libc::kill(e.pid("run"), libc::SIGKILL) };
+    assert!(!finish(outer).success());
+    e.go("release");
+    until("the command stopped", || {
+        (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
+    });
     assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
 }

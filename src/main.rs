@@ -2710,6 +2710,9 @@ fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     let home = unsafe { libc::getpgrp() };
+    // Test-only: after `nicely run` is gone, wait for this file (or its directory to go) before
+    // acting, so a test can let the enclosing task reap `nicely run` first.
+    let hold = std::env::var_os("NICELY_TEST_GUARDIAN_HOLD").map(PathBuf::from);
     // `nicely run` has no other threads yet, so the child may do anything a process can.
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
@@ -2731,6 +2734,11 @@ fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
                     break n;
                 }
             };
+            if let Some(h) = hold.filter(|_| n != 1) {
+                while !h.exists() && h.parent().is_some_and(|d| d.exists()) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
             // Out of the group first, so its SIGKILL can't take us before the fifo goes. (If
             // `nicely run`'s group is gone too, the enclosing task removes the fifo instead.)
             if n != 1 && libc::setpgid(0, home) == 0 {
