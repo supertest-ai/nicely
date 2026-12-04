@@ -746,6 +746,8 @@ struct Server {
     /// Exit after this long with nothing granted or waiting (None: never), idle since when.
     idle_exit: Option<Duration>,
     idle_since: Option<Instant>,
+    /// The scheduler's clock: None reads the real one; a simulation sets virtual time.
+    clock: Option<Instant>,
 }
 
 impl Server {
@@ -776,7 +778,12 @@ impl Server {
             last_sample_ms: None,
             idle_exit: None,
             idle_since: None,
+            clock: None,
         }
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.unwrap_or_else(Instant::now)
     }
 
     /// Nothing granted or waiting: no tasks and no jobserver leases.
@@ -837,7 +844,7 @@ impl Server {
     /// Admits waiting tasks in (priority, arrival) order while each one's minimum fits; free CPUs
     /// are shared with the tasks still waiting behind. Interactive tasks may use the reserve.
     fn schedule_tasks(&mut self) {
-        self.charge_waits(Instant::now());
+        self.charge_waits(self.now());
         self.head = None;
         if self.easy {
             return self.schedule_easy();
@@ -946,9 +953,10 @@ impl Server {
     /// Starts a task; `ahead_of`: the head whose reservation it backfilled ahead of.
     fn admit(&mut self, id: u64, g: pool::Grant, ahead_of: Option<u64>) {
         let ahead_task = ahead_of.map(|h| self.tasks[&h].info.task.clone());
+        let now = self.now();
         let t = self.tasks.get_mut(&id).unwrap();
         t.grant = Some(g);
-        t.started = Some(Instant::now());
+        t.started = Some(now);
         t.rec.started_ms = now_ms() as u64;
         t.rec.backfill = ahead_of.is_some();
         t.blocked = None;
@@ -1059,7 +1067,7 @@ impl Server {
                 continue;
             };
             self.set_blocked(head, short);
-            let now = Instant::now();
+            let now = self.now();
             let mut ends: Vec<(Option<Instant>, pool::Grant)> = self
                 .tasks
                 .values()
@@ -1220,7 +1228,7 @@ impl Server {
 
     /// The state a viewer shows, all computed here.
     fn snapshot(&self) -> snapshot::Snapshot {
-        let now = Instant::now();
+        let now = self.now();
         let queue = self.waiting_tasks();
         let head = self
             .head
@@ -1371,7 +1379,7 @@ impl Server {
         }
         let new = Group {
             arrival: t.seq,
-            last_seen: Instant::now(),
+            last_seen: self.now(),
             label: t.info.run.clone(),
             class: t.class.clone(),
             thread: t.info.thread.clone(),
@@ -1381,7 +1389,7 @@ impl Server {
             finished: false,
         };
         let g = t.group.clone();
-        self.finish_runs(Instant::now());
+        self.finish_runs(self.now());
         let live: std::collections::HashSet<&String> =
             self.tasks.values().map(|t| &t.group).collect();
         self.groups
@@ -1394,8 +1402,9 @@ impl Server {
                 }),
             );
         }
+        let now = self.now();
         let e = self.groups.entry(g).or_insert(new);
-        e.last_seen = Instant::now();
+        e.last_seen = now;
         e.finished = false;
     }
 
@@ -1466,7 +1475,7 @@ impl Server {
     fn record_task(&self, t: &Task) {
         let mut wait = t.rec.wait.clone();
         if t.grant.is_none() {
-            wait.charge(t.blocked.as_ref().map(|b| b.0), Instant::now());
+            wait.charge(t.blocked.as_ref().map(|b| b.0), self.now());
         }
         let w = &t.want;
         let v = serde_json::json!({
@@ -1495,8 +1504,9 @@ impl Server {
             return;
         };
         let ran = t.grant.is_some();
+        let now = self.now();
         if let Some(g) = self.groups.get_mut(&t.group) {
-            g.last_seen = Instant::now();
+            g.last_seen = now;
             g.last_ms = now_ms() as u64;
             g.done += ran as usize;
         }
