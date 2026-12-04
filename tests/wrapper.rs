@@ -599,8 +599,17 @@ fn the_watchdog_kills_a_task_over_its_memory_cap_and_says_so() {
 
 /// The lines of the memory/duration history the wrapper keeps for `key` under the test's state dir.
 fn history(e: &Env, key: &str) -> Vec<String> {
+    fs::read_to_string(history_file(e, key))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// The file holding `key`'s history.
+fn history_file(e: &Env, key: &str) -> PathBuf {
     let dir = e.dir.join("nicely/mem");
-    let f = fs::read_dir(&dir)
+    fs::read_dir(&dir)
         .unwrap()
         .map(|d| d.unwrap().path())
         .find(|p| {
@@ -609,12 +618,7 @@ fn history(e: &Env, key: &str) -> Vec<String> {
                 .to_string_lossy()
                 .starts_with(&format!("{key}-"))
         })
-        .unwrap_or_else(|| panic!("no history for {key} in {}", dir.display()));
-    fs::read_to_string(f)
-        .unwrap()
-        .lines()
-        .map(String::from)
-        .collect()
+        .unwrap_or_else(|| panic!("no history for {key} in {}", dir.display()))
 }
 
 #[test]
@@ -1043,6 +1047,42 @@ fn a_grant_is_capped_at_the_cores_the_task_has_used() {
     // capped at the bottom of its range.
     assert_eq!(run("first"), "8");
     assert_eq!(run("second"), "2");
+}
+
+#[test]
+fn a_task_that_used_more_cores_than_its_width_holds_them_and_keeps_its_workers() {
+    for sched in ["fifo", "group"] {
+        let e = Env::new(
+            &format!("held-{sched}"),
+            &["--pool", "8", "--mem-budget", "4000", "--sched", sched],
+        );
+        let run = |f: &str| {
+            let c = e
+                .nicely(&["--cpus", "1", "--key", "threaded", "--", "sh", "-c"])
+                .arg(format!("echo {{cpus}} > {f}"))
+                .spawn()
+                .unwrap();
+            assert!(finish(c).success());
+            e.read(f)
+        };
+        assert_eq!(run("first"), "1");
+        // As if its one worker had kept 4 cores busy for its whole second (as a tool's own threads
+        // do): it uses 5 with the quarter's headroom.
+        fs::write(history_file(&e, "threaded"), "1 10 1000 4000\n").unwrap();
+        assert_eq!(run("second"), "1", "{sched}: its workers stay as declared");
+        let grant: serde_json::Value = e
+            .read("server.jsonl")
+            .lines()
+            .filter(|l| l.contains("\"ev\":\"grant\""))
+            .last()
+            .and_then(|l| serde_json::from_str(l).ok())
+            .unwrap();
+        assert_eq!(
+            (&grant["cpus"], &grant["held"]),
+            (&1.into(), &5.into()),
+            "{sched}: {grant}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -3896,6 +3896,92 @@ pub(crate) mod tests {
         assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 4, mem: 400 }));
     }
 
+    /// Each scheduler: FIFO, then group.
+    fn every_mode(pool: usize) -> [Server; 2] {
+        [server(pool, 0), grouped(pool)]
+    }
+
+    #[test]
+    fn a_task_that_used_more_cores_than_its_width_holds_them_and_keeps_its_workers() {
+        for mut s in every_mode(8) {
+            let mut p = vec![];
+            elastic(&mut s, &mut p, 1, "A", (1, 1), 10, Some(3.8)); // one worker, ~4 cores busy
+            elastic(&mut s, &mut p, 2, "A", (1, 8), 10, None);
+            s.schedule_tasks();
+            assert_eq!(
+                s.tasks[&1].grant.map(|g| g.cpus),
+                Some(1),
+                "easy {}",
+                s.easy
+            );
+            assert_eq!(
+                s.tasks[&2].grant.map(|g| g.cpus),
+                Some(4),
+                "easy {}",
+                s.easy
+            );
+            assert_eq!(s.free, 0);
+            let snap = s.snapshot();
+            let t = snap.running.iter().find(|t| t.id == 1).unwrap();
+            assert_eq!((t.cpus, t.need_cpus), (1, 4));
+            assert!(snapshot::brief(&snap).contains("1 cpu holds 4"));
+            s.end_task(1);
+            s.end_task(2);
+            assert_eq!(s.free, 8, "every CPU it held comes back");
+        }
+    }
+
+    #[test]
+    fn a_task_waits_for_the_cores_its_history_says_it_uses() {
+        for mut s in every_mode(8) {
+            let mut p = vec![];
+            group_task(&mut s, &mut p, 1, 1, "A", 6, 10, Some(0));
+            elastic(&mut s, &mut p, 2, "A", (1, 1), 10, Some(3.8));
+            s.schedule_tasks();
+            assert!(!running(&s, 2), "easy {}", s.easy);
+            let (_, why) = why(&s.snapshot(), 2);
+            assert!(why.contains("needs 4 CPUs, 2 free"), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_cores_a_task_holds_beyond_its_width_are_capped_by_the_pool() {
+        for mut s in every_mode(4) {
+            let mut p = vec![];
+            elastic(&mut s, &mut p, 1, "A", (2, 2), 10, Some(9.0));
+            s.schedule_tasks();
+            assert_eq!(
+                s.tasks[&1].grant.map(|g| g.cpus),
+                Some(2),
+                "easy {}",
+                s.easy
+            );
+            assert_eq!(s.free, 0);
+        }
+    }
+
+    #[test]
+    fn a_heads_reservation_counts_every_cpu_a_running_task_holds() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (1, 1), 10, Some(5.6)); // holds 6
+        s.schedule_tasks();
+        group_task(&mut s, &mut p, 2, 1, "A", 4, 10, None);
+        group_task(&mut s, &mut p, 3, 1, "A", 2, 5, None);
+        s.schedule_tasks();
+        assert!(
+            matches!(s.head, Some((2, Some(_), _))),
+            "B reserved for when A ends"
+        );
+        assert!(running(&s, 3), "C backfills into the 2 left");
+    }
+
+    #[test]
+    fn a_task_holding_cores_beyond_its_width_is_expected_to_take_its_usual_time() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (1, 1), 10, Some(3.8));
+        assert_eq!(s.expected(1, 1), Some(Duration::from_secs(10)));
+    }
+
     #[test]
     fn a_task_with_no_known_limit_is_not_capped_by_its_average() {
         let (mut s, mut p) = (grouped(8), vec![]);
