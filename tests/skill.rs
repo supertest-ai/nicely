@@ -32,7 +32,10 @@ fn every_nicely_line_in_the_skill_parses() {
         let out = Command::new(NICELY)
             .args(&args)
             .args(["--", "true"])
+            // What the parser and the off path read, so the caller's settings can't change the verdict.
             .env_remove("NICELY")
+            .env_remove("NICELY_CLASS")
+            .env_remove("NICELY_TEST_MACHINE")
             .output()
             .unwrap();
         assert!(
