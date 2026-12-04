@@ -795,3 +795,52 @@ fn a_runtime_dir_too_long_for_nesting_fails_closed() {
         "{err}"
     );
 }
+
+#[test]
+fn a_client_whose_server_finds_another_starting_waits_for_that_one() {
+    let mut e = Env::new("starting");
+    // A server started by hand is starting: it holds the socket's lock and has written its
+    // identity, but doesn't listen yet.
+    let lock = fs::File::create(e.dir.join("s.lock")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    fs::create_dir_all(e.dir.join("nicely")).unwrap();
+    // Its pid: a live process the fixture may stop (never the test's own).
+    let mut stand_in = Command::new("sleep").arg("60").spawn().unwrap();
+    let id = serde_json::json!({
+        "pid": stand_in.id(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": 1,
+        "exe": canonical(Path::new(NICELY)),
+        "sock": e.dir.join("s").display().to_string(),
+    });
+    fs::write(e.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    let client = show(&e, Path::new(NICELY))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The server the client started found the lock held.
+    until("the client's server gives way", || {
+        fs::read_to_string(e.dir.join("nicely/serve.log"))
+            .is_ok_and(|l| l.contains("already running"))
+    });
+    // And the client has seen it exit (reaped it): from here a client that gave up is ungoverned.
+    let pid = client.id().to_string();
+    until("the client reaps it", || {
+        let ps = Command::new("ps")
+            .args(["-A", "-o", "ppid="])
+            .output()
+            .unwrap();
+        !String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .any(|l| l.trim() == pid)
+    });
+    // Then the starting server comes up.
+    drop(lock);
+    let _ = stand_in.kill();
+    let _ = stand_in.wait();
+    e.serve(Path::new(NICELY));
+    let out = client.wait_with_output().unwrap();
+    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}

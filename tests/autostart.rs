@@ -158,7 +158,11 @@ fn a_second_server_on_the_same_socket_refuses_to_start() {
     ok(&d.cmd(&["--cpus", "1", "--", "true"]).output().unwrap());
     let first = d.server_pid().unwrap();
     let out = d.cmd(&["serve"]).output().unwrap();
-    assert!(!out.status.success());
+    assert_eq!(
+        out.status.code(),
+        Some(75),
+        "its own exit code, which a starter waits through"
+    );
     assert!(String::from_utf8_lossy(&out.stderr).contains("already running"));
     // The first one still owns the socket.
     assert_eq!(d.server_pid(), Some(first));
