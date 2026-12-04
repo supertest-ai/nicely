@@ -64,6 +64,8 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
   `NICELY_TEST_TOP=WxH` (test-only) makes `nicely top` print one frame at that size as text, for
   e2e tests against a real server.
 - A change to scheduling shows its effect on the simulated benchmark (`src/sim.rs`): `cargo test
-  sim_ -- --nocapture` prints its table, before and after the change.
+  sim_ -- --nocapture` prints its table, before and after the change. The outside-load scenarios
+  run over 3 seeds by default, to keep the suite fast; their full 21-seed sweep is an ignored test,
+  run with `cargo test sim_ -- --ignored --nocapture`.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
   tag on `main`, which publishes binaries for mise's github backend.
