@@ -1,0 +1,253 @@
+# CLI, Config, and Environment Reference
+
+This page documents every command, flag, configuration option, environment variable, and file path
+shipped in `nicely` 0.6.0.
+
+- Want the quickstart? Start with [README.md](../README.md).
+- Want to understand scheduling, enforcement, and the 0.6.0 engine? See [How nicely Works](how-it-works.md).
+- Diagnosing a problem or version mismatch? See [Versions, Handoff & Troubleshooting](troubleshooting.md).
+
+## Opt-in and configuration precedence
+
+`nicely` wrappers are **off by default** so task definitions can live in shared repositories without
+affecting machines that have not opted in.
+
+Per-user config lives at:
+
+```text
+$XDG_CONFIG_HOME/nicely/config.toml   (default: ~/.config/nicely/config.toml, on macOS too)
+```
+
+Relative or empty `XDG_CONFIG_HOME` values are ignored per XDG rules, falling back to
+`~/.config/nicely/config.toml`.
+
+Example `config.toml`:
+
+```toml
+govern = true                                     # wrappers ask the server when NICELY is unset
+serve = "--sched group --feedback --idle-exit 0"  # flags for a server auto-started by a wrapper
+```
+
+### Precedence rules
+
+**Whether a task wrapper governs:**
+
+| Priority | Condition | Result | `nicely status --json` `governing` |
+|---|---|---|---|
+| 1 | `NICELY=1` | Governing **on** (`config.toml` is not consulted for this decision) | `{"on": true, "from": "env"}` |
+| 2 | `NICELY` set to anything else (for example `NICELY=0` or `NICELY=""`) | Governing **off** (`execv` directly) | `{"on": false, "from": "env"}` |
+| 3 | `NICELY` unset, `govern = true` in `config.toml` | Governing **on** (wrapper exports `NICELY=1` to `CMD` so nested and older wrappers govern too) | `{"on": true, "from": "config"}` |
+| 4 | `NICELY` unset, `govern = false` in `config.toml` | Governing **off** | `{"on": false, "from": "config"}` |
+| 5 | `NICELY` unset, `govern` omitted or file missing/malformed | Governing **off** | `{"on": false, "from": "default"}` |
+
+**Server auto-start flags:**
+
+1. If `NICELY_SERVE_ARGS` is set in the environment (even if empty), it is split on whitespace and
+   used as `nicely serve` arguments.
+2. Otherwise, if `serve` is set in `config.toml`, it is split on whitespace and used.
+3. Otherwise, `nicely serve` starts with its built-in defaults.
+
+**Config file resilience:** Unknown keys in `config.toml` are ignored so older binaries can read
+newer config files. A malformed or unreadable file prints a single warning line to stderr (including
+the line number on syntax errors) and is treated as absent, so a broken config never breaks a build.
+
+> [!NOTE]
+> Setting `NICELY=1` only in a project `mise.local.toml` works only in shells that load `mise`'s
+> `[env]`. Putting `govern = true` in `~/.config/nicely/config.toml` covers every shell, IDE, and
+> agent subprocess on the machine.
+
+## Task wrapper: `nicely [flags] -- CMD...`
+
+```sh
+nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+```
+
+The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **additive-only, forever**
+(see [CONTRIBUTING.md](../CONTRIBUTING.md)).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--cpus N\|A..B` | `1` | Whole CPU count (`4`, rigid) or work-conserving range (`2..6`). Choose the top near the task's scaling knee and the bottom as the narrowest width worth starting at. |
+| `--mem-per-worker SIZE` | `0` | Cold-start memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Replaced by measured history after a run completes. |
+| `--mem SIZE` | `0` | Cold-start fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. |
+| `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
+| `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
+
+**Memory size syntax (`SIZE`):** `1.5G`, `450M`, `1024K`, or plain MB (`450`). Suffixes are
+case-insensitive (`G`/`g` = 1024 MB, `M`/`m` = 1 MB, `K`/`k` = 1/1024 MB), rounded to whole MB.
+
+**Placeholders in `CMD`:**
+
+- `{cpus}` and `{workers}` — replaced anywhere in an argument with the granted CPU/worker count.
+- `{mem}` — replaced with the granted memory in MB.
+
+`nicely` executes `CMD` directly without invoking a shell (`nicely ... -- a && b` governs only `a`).
+To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{cpus} && b'`.
+
+**Environment exported to `CMD`:**
+
+- Always (both governed and off paths): `NICELY_CPUS`, `NICELY_WORKERS`, `NICELY_MEM_MB`.
+- When governed: `NICELY=1`, `NICELY_GROUP`, `NICELY_PARENT`, and `NICELY_PARENT_START`.
+
+**When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)`, `{mem}`
+becomes `mem_fixed + width * mem_per_worker`, and `nicely` calls `execv` directly (same PID,
+signals, exit code; no socket, server, output, or history).
+
+## Server: `nicely serve`
+
+Wrappers start `nicely serve` automatically when needed, or you can run it directly (for example in
+a terminal or user service):
+
+```sh
+nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] \
+  [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] \
+  [--idle-exit SECS]
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--pool N` | Available CPUs | Nominal CPU pool size (must be `>= 1`). |
+| `--reserve R` | `max(pool / 8, 1)` | Extra credit CPUs that `interactive` tasks can borrow above the pool. |
+| `--feedback` | Off | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). |
+| `--baseline B` | `0.0` | Competing outside cores ignored by `--feedback` as idle machine noise. Measure with `nicely sample`. |
+| `--mem-budget MB` | 75% of physical RAM | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory). |
+| `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
+| `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
+| `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
+
+> [!TIP]
+> The deprecated `--floor` flag is accepted for compatibility and ignored with a warning; the
+> governed share floor is always `max(pool / 2, 1)`.
+
+## Watching and status
+
+### `nicely top`
+
+Live terminal UI connected to the server's `WATCH` stream (reconnects every second if the server is
+restarting or not yet up). Sections adapt to terminal width and height, and colours use the
+terminal's named palette so light and dark themes both read cleanly.
+
+| Key | Action |
+|---|---|
+| `↑` / `k`, `↓` / `j` | Move selection across running and queued tasks |
+| `Enter` | Toggle the detail modal for the selected task (PID, PGID, enforcement mode, history, CPU average, thread ID, blocking reason) |
+| `Esc` | Close the detail modal |
+| `q` / `Ctrl-C` | Quit |
+
+### `nicely status [--brief|--json]`
+
+Both `nicely status` and `nicely top` check the socket's identity file and hand off to the running
+server's executable if it differs, so they always speak the running server's exact format.
+
+- **`nicely status`** prints one line from the server plus this shell's governing state:
+
+  ```text
+  pool=12 nominal=12 free=8 granted_leases=0 tasks_running=1 tasks_waiting=0 mem_reserved=1800 mem_budget=24576
+  governing: on (govern in /Users/alice/.config/nicely/config.toml)
+  ```
+
+- **`nicely status --brief`** prints a compact multi-line snapshot of the machine, runs, running
+  tasks, and queue:
+
+  ```text
+  nicely: group · CPU 4/12 · mem 1.8/24.6 GB · load 3.2 · pressure normal
+  run fix-login (gate): 2 done, 1 running, 1 queued, finishes ≥1m40s
+    running web:e2e 4 cpu using 2.4 / 1.8G 45s/2m00s
+    queued #1 api:test 4 cpu / 1.2G waited 12s, blocked by cpu: needs 4 CPUs, 2 free; starts ~1m15s
+  ```
+
+- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 1`). Key fields:
+  - `governing`: `{"on": true|false, "from": "env"|"config"|"default"}` — computed by the caller
+    (not the server) for the current shell.
+  - `cpus_nominal`, `cpus_pool`, `cpus_used`: nominal cores, current governed share, and rounded
+    committed CPU charge across active tasks and top-level leases.
+  - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset (on
+    macOS, excluding background/maintenance QoS), both minus `--baseline`. Older servers omit
+    `cpus_competing`; read `cpus_outside` as a fallback.
+  - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_pressure`, `mem_backstop`: memory
+    budget, reservations, OS available RAM, pressure label (`normal`/`warn`/`critical` on macOS,
+    `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants.
+  - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
+    tasks, and queued tasks with `blocked`, `why`, `start_in_s`, and `start_at_least`.
+
+## Jobserver leases: `nicely run`
+
+```sh
+nicely run [-n N] [--class interactive|gate|background] -- CMD...
+```
+
+Runs `CMD` with a POSIX/GNU Make jobserver attached (`MAKEFLAGS` and `CARGO_MAKEFLAGS` set with
+both `--jobserver-fds=R,W` and `--jobserver-auth=fifo:<path>`, `MFLAGS` removed, and
+`NICELY_GRANTED` set to the granted token count).
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-n N` | Available CPUs | Maximum jobserver tokens requested (`>= 1`). |
+| `--class C` | `gate` | Priority class (`interactive`, `gate`, or `background`). Note that `nicely run` defaults to `gate`, whereas leaf task wrappers default to `background`. |
+
+Key behavioral details:
+
+- **Top-level:** Connects directly to `nicely serve` (`REQ N CLASS`), enters the unified scheduling
+  queue alongside leaf tasks, and receives a server-managed token FIFO that can grow or reclaim idle
+  tokens dynamically. `nicely run` does **not** check `NICELY`/`config.toml` and does **not**
+  auto-start the server (exits `70` if no server is listening).
+- **Inside a live governed task:** If `NICELY_PARENT` points to a live enclosing task wrapper,
+  `nicely run` creates a private jobserver FIFO pre-filled with `min(N, NICELY_CPUS) - 1` explicit
+  tokens (the task's implicit slot makes `min(N, NICELY_CPUS)` total) and runs in the task's process
+  group without contacting the server. If `NICELY_PARENT` is stale, it logs a notice, clears
+  `NICELY_PARENT`/`NICELY_PARENT_START`, and asks the server instead.
+
+## Diagnostics and offline tools
+
+| Command | Purpose |
+|---|---|
+| `nicely sample [SECS]` | Sample competing outside CPU cores once per second for `SECS` seconds (default `30`), printing `competing_cores`, `busy_cores`, `yielding_cores`, `psi_some10`, and final `median`, `p90`, `max`. Run while idle to choose `--baseline`. |
+| `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry, Replay & OpenTelemetry](analysis.md#offline-replay). |
+| `nicely cpu ROOT_PID...` | Every 5 s, print `busy ours outside` CPU core rates for one or more root PIDs until their trees stop reporting CPU time. |
+| `nicely bench [ITERS]` | Measure lease round-trip and jobserver token acquire/release latency in microseconds against a running server (default `1000` iterations). |
+| `nicely --version` | Print `nicely X.Y.Z` (for example `nicely 0.6.0`). |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success (or wrapped command exited `0`). |
+| `64` | Invalid CLI usage or bad flag values (no command was run). |
+| `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
+| `75` | `nicely serve` found another server already holding `<sock>.lock`. |
+| `127` | Wrapped command could not be executed or spawned. |
+| `128 + sig` | Command terminated by signal `sig` (memory cap kills exit `137` if the command returned `0`, otherwise preserve its nonzero exit code). |
+
+## Environment variables
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
+| `NICELY_SERVE_ARGS` | Wrapper (autostart) | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
+| `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
+| `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
+| `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
+| `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
+| `NICELY_CGROUP` | Wrapper (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
+| `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task scopes (relying on worker counts alone). |
+| `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
+| `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |
+| `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |
+| `NICELY_OTEL_TRACES_FILE` | Server | Opt-in path (`0600`) for writing OTLP-JSON lines for `engine.step` and `runtime.effect` spans. |
+| `NICELY_HANDOFF` | Wrapper, `status`, `top` | Internal marker set during binary handoff so the target binary does not hand off again; stripped before running `CMD`. |
+| `NICELY_PARENT`, `NICELY_PARENT_START` | Wrapper, `run` | Exported by a governed wrapper to `CMD` so nested wrappers and `nicely run` subdivide the parent's grant safely. |
+| `NICELY_CPUS`, `NICELY_WORKERS`, `NICELY_MEM_MB`, `NICELY_GRANTED` | Exported to `CMD` | Granted resources exported to child processes (`NICELY_GRANTED` is set by `nicely run`). |
+| `T3CODE_THREAD_ID` | Wrapper | If set, recorded with the task and run in `top`, `status --json`, and local `events-*.jsonl` (never shipped by the OTel recipe). |
+
+## Files and directories
+
+| Location | Contents |
+|---|---|
+| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern` and `serve` defaults (default `~/.config/nicely/config.toml`). |
+| `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
+| `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
+| `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<pid>-<instance>.jsonl` | Per-instance `0600` engine input trace for deterministic `nicely replay` (pruned after 14 days). |
+| `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
+| `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients; removed on clean server exit. |
+| `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
+| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and jobserver FIFOs. Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
