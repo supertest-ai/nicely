@@ -63,11 +63,15 @@ Start `duckdb` and define one view over every month:
 
 ```sql
 CREATE VIEW ev AS
-SELECT * FROM read_json_auto('~/.local/state/nicely/events-*.jsonl', union_by_name = true);
+SELECT * FROM read_json_auto('~/.local/state/nicely/events-*.jsonl', union_by_name = true)
+UNION ALL BY NAME
+SELECT NULL::DOUBLE AS cores_yielding WHERE false;
 ```
 
 A column that is null on every line so far is typed `JSON`; the casts below (`::INT`, `::DOUBLE`)
-keep the queries working from the first day.
+keep the queries working from the first day. A field added since the oldest logs would be missing
+altogether over logs that predate it; the `UNION ALL BY NAME` declares it (`cores_yielding`, added
+after 0.4.1), so it reads as null there.
 
 ### 1. The knee per task: width against duration
 
