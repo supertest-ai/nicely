@@ -10,10 +10,10 @@
 //! Waiting leases and tasks share one queue, admitted in turn: class, then arrival (under
 //! `--sched group` a lease is a run of its own, arriving when it asked). A lease ahead of the task
 //! head takes what is free. Behind a head reserved under `--sched easy|group`, a lease (no known
-//! end) takes free tokens only from what the head's minimum leaves at its reservation, less what
-//! earlier leases took, so it never delays the head; only an interactive lease's credit beyond the
-//! free tokens is exempt. Running leases grow toward their share after every waiting request, and
-//! only into that same spare.
+//! end), credit included, takes only what the head leaves at its reservation to a run of its age
+//! (`Room`), less what earlier leases took, so it never delays or narrows the head. Each pass takes
+//! back tokens from leases over their share before the queue, and running leases grow toward
+//! their share after it, into the same room.
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
@@ -747,10 +747,8 @@ struct Server {
     /// The task at the head of the queue and its reservation, from the last scheduling pass.
     /// The head waits for that grant (easy/group; None: its minimum, or it can't fit).
     head: Option<(u64, Option<Instant>, Option<pool::Grant>)>,
-    /// What a reserved head's minimum leaves at its reservation, from this scheduling pass, less
-    /// what leases have taken since: all the free tokens a lease behind it may take (it has no known
-    /// end, so it may never delay the head). None: no reserved head.
-    lease_room: Option<usize>,
+    /// What a reserved head leaves for leases, from this scheduling pass (None: no reserved head).
+    lease_room: Option<Room>,
     mem_budget: usize,
     /// The memory the OS reports available, MB: the machine, read when scheduling. Tests fix it, so
     /// their verdicts never depend on the host they run on.
@@ -777,6 +775,29 @@ struct Server {
 
 /// One placement of the head's start, for judging a task behind it: when the head starts there,
 /// and the CPUs and MB left then by its minimum (`spare`) and by its widest (`unused`).
+/// What a reserved head leaves at its reservation for a backfill that runs past it, less what
+/// leases have taken since: a lease has no known end, so it may take no more, and never delays the
+/// head. As for a task, a lease of the head's run or an older one (`run`: the head's class and run)
+/// may take what the head's minimum leaves (`spare`), a younger one only what the head can't use
+/// even at its widest (`unused`). A lease is a run of its own, arriving when it asked.
+#[derive(Clone, Copy)]
+struct Room {
+    spare: usize,
+    unused: usize,
+    run: (u8, u64),
+}
+
+impl Room {
+    fn new(guards: &[Guard], run: (u8, u64)) -> Room {
+        let min = |f: fn(&Guard) -> usize| guards.iter().map(f).min().unwrap_or(0);
+        Room {
+            spare: min(|gd| gd.spare.0),
+            unused: min(|gd| gd.unused.0),
+            run,
+        }
+    }
+}
+
 /// A request waiting in the queue: a task, or a `nicely run` lease.
 #[derive(Clone, Copy)]
 enum Waiter {
@@ -851,31 +872,43 @@ impl Server {
             .is_some_and(|d| now.saturating_duration_since(since) >= d)
     }
 
-    /// Tokens a waiting lease of this rank may be admitted with: `free_for_lease`, and for an
-    /// interactive lease that may take every free token, credit up to `reserve` beyond the pool.
-    /// Credit is exempt from what a reserved head leaves; free tokens aren't.
-    fn available(&self, rank: u8) -> usize {
-        let free = self.free_for_lease();
-        if rank == 0 && free == self.free.max(0) as usize {
-            (self.free + self.reserve as isize).max(0) as usize
+    /// What a reserved head leaves this lease (None: no limit).
+    fn room_for(&self, id: u64) -> Option<usize> {
+        let l = &self.leases[&id];
+        let r = self.lease_room?;
+        Some(if (l.rank, l.seq) <= r.run {
+            r.spare
         } else {
-            free
-        }
+            r.unused
+        })
     }
 
-    /// Free tokens a lease may take behind the task queue's head: only what a reserved head
-    /// leaves. A running lease grows only from these, whatever its class.
-    fn free_for_lease(&self) -> usize {
+    /// Tokens a waiting lease may be admitted with: free ones, and for an interactive lease credit
+    /// up to `reserve` beyond the pool; behind a reserved head, credit included, no more than the
+    /// head leaves it.
+    fn available(&self, id: u64) -> usize {
+        let credit = if self.leases[&id].rank == 0 {
+            self.reserve as isize
+        } else {
+            0
+        };
+        let cap = (self.free + credit).max(0) as usize;
+        self.room_for(id).map_or(cap, |room| cap.min(room))
+    }
+
+    /// Free tokens a running lease may grow by, whatever its class: behind a reserved head, no more
+    /// than the head leaves it.
+    fn free_for_lease(&self, id: u64) -> usize {
         let free = self.free.max(0) as usize;
-        self.lease_room.map_or(free, |room| free.min(room))
+        self.room_for(id).map_or(free, |room| free.min(room))
     }
 
-    /// A lease takes `n` tokens. They come off what the head leaves whatever its class: an
-    /// interactive lease starting on credit isn't limited by it, but leaves the others less.
+    /// A lease takes `n` tokens. They come off what the head leaves.
     fn take(&mut self, n: usize) {
         self.free -= n as isize;
-        if let Some(room) = self.lease_room.as_mut() {
-            *room = room.saturating_sub(n);
+        if let Some(r) = self.lease_room.as_mut() {
+            r.spare = r.spare.saturating_sub(n);
+            r.unused = r.unused.saturating_sub(n);
         }
     }
 
@@ -1377,9 +1410,9 @@ impl Server {
             let run = self.class_and_run(&self.tasks[&head]);
             for &w in tail {
                 let id = match w {
-                    // A backfill with no known end: only what the head's minimum leaves.
+                    // A backfill with no known end: see `Room`.
                     Waiter::Lease(l) => {
-                        self.lease_room = guards.iter().map(|gd| gd.spare.0).min();
+                        self.lease_room = Some(Room::new(&guards, run));
                         let before = self.free;
                         self.admit_lease(l);
                         let g = (before - self.free) as usize;
@@ -1456,7 +1489,7 @@ impl Server {
                 let b = self.held(head, id, why);
                 self.set_blocked(id, b);
             }
-            self.lease_room = guards.iter().map(|gd| gd.spare.0).min();
+            self.lease_room = Some(Room::new(&guards, run));
             return;
         }
     }
@@ -1972,8 +2005,7 @@ impl Server {
 
     /// Admits a waiting lease with its share, or as much of it as it may take now.
     fn admit_lease(&mut self, id: u64) {
-        let (target, rank) = (self.leases[&id].target, self.leases[&id].rank);
-        let g = target.min(self.available(rank));
+        let g = self.leases[&id].target.min(self.available(id));
         if g == 0 {
             return;
         }
@@ -2061,7 +2093,7 @@ impl Server {
                     }
                     continue;
                 }
-                let avail = self.free_for_lease();
+                let avail = self.free_for_lease(*id);
                 let l = self.leases.get_mut(id).unwrap();
                 let Some(f) = &mut l.fifo else { continue };
                 let cap = if beyond_share { l.want } else { l.target };
