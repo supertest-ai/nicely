@@ -5010,9 +5010,18 @@ pub(crate) mod tests {
             "mem_backstop",
             "running",
             "queued",
+            "pool_target",
+            "pool_reason",
+            "cores_competing_ema",
+            "pool_dwell",
         ] {
             assert!(v.get(k).is_some(), "sample lacks {k}: {v}");
         }
+        // A server starts with no competing load: the controller wants the whole machine.
+        assert_eq!(v["pool_target"], 4);
+        assert_eq!(v["pool_reason"], "nominal");
+        assert_eq!(v["cores_competing_ema"], 0.0);
+        assert_eq!(v["pool_dwell"], 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5081,6 +5090,287 @@ pub(crate) mod tests {
         assert_eq!(v["clean"], true);
         assert_eq!(v["ran"], true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fields a task record adds for its decision: present in every record, null when unknown.
+    const DECISION: [&str; 18] = [
+        "arrival_ms",
+        "free_at_grant",
+        "pool_at_grant",
+        "share",
+        "cap",
+        "cap_reason",
+        "room_cpus",
+        "room_mem_mb",
+        "mem_budget_mb",
+        "cpus_nominal",
+        "pred_ms_at_width",
+        "pred_ms_at_min",
+        "knee",
+        "head_reserved_ms",
+        "backfill_kind",
+        "peak_mc",
+        "model",
+        "hist_cap",
+    ];
+
+    #[test]
+    fn every_task_record_carries_its_decision_context_and_null_when_unknown() {
+        let dir = record_dir("decision");
+        let mut s = easy(8, 4000);
+        s.events = Some(dir.clone());
+        let mut p = Vec::new();
+        let want = pool::Want {
+            cpu_min: 2,
+            cpu_max: 8,
+            mem_per_worker: 100,
+            mem_fixed: 0,
+        };
+        add_task(&mut s, &mut p, 1, 1, want, 0, None);
+        labelled(&mut s, 1, "r", "ran");
+        {
+            let i = &mut s.tasks.get_mut(&1).unwrap().info;
+            // Kept 3.2 cores busy at once (4 with headroom): 1 s serial, 8 CPU-s spread over 4.
+            i.hist_cap = Some(4.0);
+            i.model = vec![(1_000, 8_000, 4.0)];
+        }
+        easy_task(&mut s, &mut p, 2, 1, 8, 0, 0, None); // never fits beside 1: gives up queued
+        labelled(&mut s, 2, "r", "queued");
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(4));
+        s.tasks.get_mut(&1).unwrap().rec.peak_mc = Some(3_200);
+        s.end_task(2);
+        s.end_task(1);
+        let got = records(&dir, "task");
+        let by = |task: &str| got.iter().find(|v| v["task"] == task).unwrap().clone();
+        let (ran, queued) = (by("ran"), by("queued"));
+        for v in [&ran, &queued] {
+            for k in DECISION {
+                assert!(v.get(k).is_some(), "task record lacks {k}: {v}");
+            }
+            assert!(v["arrival_ms"].as_u64().unwrap() > 0, "{v}");
+        }
+        for k in DECISION.iter().filter(|k| **k != "arrival_ms") {
+            assert!(
+                queued[k].is_null(),
+                "a task that never ran has no {k}: {queued}"
+            );
+        }
+        let null = serde_json::Value::Null;
+        assert_eq!(ran["free_at_grant"], 8);
+        assert_eq!(ran["pool_at_grant"], 8);
+        assert_eq!(ran["share"], null, "EASY computes no share");
+        assert_eq!(ran["cap"], 4);
+        assert_eq!(ran["cap_reason"], "history_peak");
+        assert_eq!(ran["room_cpus"], 8);
+        assert_eq!(ran["room_mem_mb"], 4000);
+        assert_eq!(ran["mem_budget_mb"], 4000);
+        assert_eq!(ran["cpus_nominal"], 8);
+        // At 4 its work spreads over the 3.2 cores it was seen to use; at its minimum, over 2.
+        assert_eq!(ran["pred_ms_at_width"], 3_500);
+        assert_eq!(ran["pred_ms_at_min"], 5_000);
+        assert_eq!(
+            ran["knee"], 3,
+            "the narrowest width within 10% of its best time"
+        );
+        assert_eq!(ran["head_reserved_ms"], null, "it was the head");
+        assert_eq!(ran["backfill_kind"], "none");
+        assert_eq!(ran["peak_mc"], 3_200);
+        assert_eq!(ran["model"], serde_json::json!([[1_000, 8_000, 4.0]]));
+        assert_eq!(ran["hist_cap"], 4.0);
+        assert!(
+            ran["arrival_ms"].as_u64() <= ran["start_ms"].as_u64(),
+            "{ran}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The width choice's inputs, from a task record alone.
+    fn context_of(v: &serde_json::Value) -> pool::Context {
+        let n = |k: &str| v[k].as_u64().map(|x| x as usize);
+        pool::Context {
+            want: pool::Want {
+                cpu_min: n("cpus_min").unwrap(),
+                cpu_max: n("cpus_max").unwrap(),
+                mem_per_worker: n("mem_per_worker_mb").unwrap(),
+                mem_fixed: n("mem_fixed_mb").unwrap(),
+            },
+            cap: n("cap").unwrap(),
+            room_cpus: n("room_cpus").unwrap(),
+            room_mem: n("room_mem_mb"),
+            budget: n("mem_budget_mb"),
+            nominal: n("cpus_nominal"),
+        }
+    }
+
+    /// Schedules once, then ends every task: the records of those that pass granted.
+    fn decided(mut s: Server, tag: &str) -> Vec<serde_json::Value> {
+        let dir = record_dir(&format!("decide-{tag}"));
+        s.events = Some(dir.clone());
+        let ids: Vec<u64> = s.tasks.keys().copied().collect();
+        for &id in &ids {
+            labelled(&mut s, id, tag, &id.to_string());
+        }
+        let before: Vec<u64> = ids.iter().copied().filter(|&id| running(&s, id)).collect();
+        s.schedule_tasks();
+        let granted: Vec<String> = ids
+            .iter()
+            .filter(|&&id| running(&s, id) && !before.contains(&id))
+            .map(|id| id.to_string())
+            .collect();
+        for id in ids {
+            s.end_task(id);
+        }
+        let got = records(&dir, "task");
+        let _ = std::fs::remove_dir_all(&dir);
+        got.into_iter()
+            .filter(|v| granted.iter().any(|g| v["task"] == g.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn the_granted_width_follows_from_the_record_alone() {
+        let mut out = vec![];
+        let range = |cpu_min, cpu_max, mem_per_worker| pool::Want {
+            cpu_min,
+            cpu_max,
+            mem_per_worker,
+            mem_fixed: 0,
+        };
+        // EASY: a backfill that ends before the head's reservation.
+        let (mut s, mut p) = (easy(5, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 5, 0, 30, None);
+        easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, None);
+        out.extend(decided(s, "on-time"));
+        // Group: a task of the head's run in what the head's minimum leaves.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 7, 5, Some(0));
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 20, Some(8.0));
+        elastic(&mut s, &mut p, 3, "B", (1, 8), 10, None);
+        out.extend(decided(s, "spare"));
+        // Group: a younger run's task in what the head can't use (history caps it at 4).
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 7, 10, Some(0));
+        elastic(&mut s, &mut p, 2, "A", (2, 8), 20, Some(4.0));
+        group_task(&mut s, &mut p, 3, 1, "B", 1, 0, None);
+        out.extend(decided(s, "unusable"));
+        // History caps two heads that start now.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, Some(2.5));
+        elastic(&mut s, &mut p, 2, "B", (4, 8), 10, Some(1.0));
+        out.extend(decided(s, "history"));
+        // Memory funds 4 workers of a 2..8.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        s.mem_budget = 4000;
+        add_task(&mut s, &mut p, 1, 1, range(2, 8, 1000), 10, None);
+        s.join_group(1);
+        out.extend(decided(s, "memory"));
+        // A pool shrunk by outside load caps a range (group), and clamps a minimum (FIFO).
+        let (mut s, mut p) = (grouped(14), vec![]);
+        s.resize(7);
+        group_task(&mut s, &mut p, 1, 1, "A", 1, 0, Some(0));
+        elastic(&mut s, &mut p, 2, "A", (4, 32), 0, None);
+        out.extend(decided(s, "shrunk"));
+        let (mut s, mut p) = (server(8, 0), vec![]);
+        s.resize(5);
+        add_task(&mut s, &mut p, 1, 1, range(6, 8, 0), 30, None);
+        out.extend(decided(s, "clamped"));
+        // FIFO: simultaneous arrivals share what is free.
+        let (mut s, mut p) = (server(8, 0), vec![]);
+        for id in 1..=3 {
+            add_task(&mut s, &mut p, id, 1, range(2, 8, 0), 0, None);
+        }
+        out.extend(decided(s, "share"));
+
+        let mut kinds = std::collections::BTreeSet::new();
+        let mut reasons = std::collections::BTreeSet::new();
+        for v in &out {
+            let width = v["width"].as_u64().map(|w| w as usize);
+            assert_eq!(pool::decide(&context_of(v)), width, "{v}");
+            kinds.insert(v["backfill_kind"].as_str().unwrap().to_string());
+            reasons.insert(v["cap_reason"].as_str().unwrap().to_string());
+        }
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            kinds,
+            set(&[
+                "ends_before_head",
+                "in_head_minimum_spare",
+                "none",
+                "unusable_by_head"
+            ]),
+            "{out:#?}"
+        );
+        assert_eq!(
+            reasons,
+            set(&["declared", "history_peak", "memory_funded", "none", "pool"]),
+            "{out:#?}"
+        );
+        // FIFO's share is in the record (EASY's is null): free CPUs over those waiting.
+        let mut shares: Vec<_> = out
+            .iter()
+            .filter(|v| v["run"] == "share")
+            .map(|v| (v["share"].as_u64(), v["width"].as_u64()))
+            .collect();
+        shares.sort();
+        assert_eq!(
+            shares,
+            [(Some(2), Some(2)), (Some(3), Some(3)), (Some(3), Some(3))]
+        );
+        // A backfill knows when the head was reserved to start: after the backfill itself.
+        for v in out.iter().filter(|v| v["backfill_kind"] != "none") {
+            assert!(
+                v["head_reserved_ms"].as_u64() > v["start_ms"].as_u64(),
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pool_controller_says_why_it_wants_its_size() {
+        let mut c = Ctl::new(24, 0.0);
+        let mut pool = 24;
+        assert_eq!((c.target(), c.why(pool)), (24, "nominal"));
+        // The pool steps down as the competing load's average rises, and stops a token short: the
+        // last step is within the band, so the pool holds.
+        drive(&mut c, &mut pool, 6.0, 120);
+        assert_eq!((pool, c.target(), c.why(pool)), (19, 18, "band_hold"));
+        // Beyond the band, or there: what the competing outside load leaves.
+        c.ambient = 8.0;
+        assert_eq!(
+            (c.target(), c.why(19), c.why(16)),
+            (16, "competing_share", "competing_share")
+        );
+        assert_eq!(c.why(17), "band_hold");
+        // Never under half the machine, however much the outside wants (even within the band).
+        drive(&mut c, &mut pool, 20.0, 120);
+        assert_eq!((pool, c.target(), c.why(pool)), (12, 12, "floor"));
+        assert_eq!(c.why(13), "floor");
+    }
+
+    #[test]
+    fn the_server_start_record_holds_every_setting() {
+        let mut s = grouped(12);
+        s.feedback = true;
+        s.ctl = Ctl::new(12, 0.5);
+        s.idle_exit = Some(Duration::from_secs(300));
+        let v = s.settings();
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(v["protocol"], identity::PROTOCOL);
+        assert_eq!(v["sched"], "group");
+        assert_eq!(v["feedback"], true);
+        assert_eq!(v["reserve"], 0);
+        assert_eq!(v["baseline"], 0.5);
+        assert_eq!(v["mem_budget_mb"], 10_000);
+        assert_eq!(v["cpus_nominal"], 12);
+        assert_eq!(v["governed_share_floor"], 6);
+        assert_eq!(v["idle_exit_s"], 300.0);
+        for k in ["pid", "shrink_dwell_s", "grow_dwell_s", "band", "ema_alpha"] {
+            assert!(v.get(k).is_some(), "server_start lacks {k}: {v}");
+        }
+        s.idle_exit = None;
+        assert_eq!(s.settings()["idle_exit_s"], serde_json::Value::Null);
     }
 
     #[test]

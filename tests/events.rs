@@ -10,6 +10,27 @@ use std::time::{Duration, Instant};
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
+/// What a task record says about the decision that granted it: in every record, null if unknown.
+const DECISION: [&str; 18] = [
+    "arrival_ms",
+    "free_at_grant",
+    "pool_at_grant",
+    "share",
+    "cap",
+    "cap_reason",
+    "room_cpus",
+    "room_mem_mb",
+    "mem_budget_mb",
+    "cpus_nominal",
+    "pred_ms_at_width",
+    "pred_ms_at_min",
+    "knee",
+    "head_reserved_ms",
+    "backfill_kind",
+    "peak_mc",
+    "model",
+    "hist_cap",
+];
 
 struct Env {
     dir: PathBuf,
@@ -221,10 +242,32 @@ fn a_task_is_recorded_with_its_width_wait_by_reason_and_exit() {
     assert!(v["start_ms"].as_u64().unwrap() > 0);
     assert!(v["duration_ms"].as_u64().is_some());
     assert!(v["peak_mb"].as_u64().is_some());
+    // Its decision: the head, granted the whole pool when hold gave it back.
+    for k in DECISION {
+        assert!(v.get(k).is_some(), "task record lacks {k}: {v}");
+    }
+    assert!(v["arrival_ms"].as_u64() <= v["start_ms"].as_u64(), "{v}");
+    assert_eq!(v["pool_at_grant"], 2, "{v}");
+    assert_eq!(v["free_at_grant"], 2, "{v}");
+    assert_eq!(v["room_cpus"], 2, "{v}");
+    assert_eq!(
+        (v["cap"].clone(), v["cap_reason"].clone()),
+        (2.into(), "none".into()),
+        "{v}"
+    );
+    assert_eq!(v["share"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["backfill_kind"], "none", "{v}");
+    assert!(
+        v["peak_mc"].as_u64().is_some(),
+        "the wrapper reports its peak cores: {v}"
+    );
 
     let h = e.task("hold");
     assert_eq!(h["width"], 2);
     assert_eq!(h["exit"], 0);
+    for k in DECISION {
+        assert!(h.get(k).is_some(), "task record lacks {k}: {h}");
+    }
     // Each wrapper started a run of its own (no moon, no NICELY_GROUP); both were recorded.
     let runs: Vec<_> = e.records("run_start");
     assert!(runs.len() >= 2, "{runs:?}");
@@ -272,7 +315,35 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
             peak.is_null() || peak.as_u64().is_some_and(|mb| mb > 0),
             "{v}"
         );
+        for k in DECISION {
+            assert!(v.get(k).is_some(), "nested record lacks {k}: {v}");
+        }
+        // The wrapper shares its grant first come, first served: no reservation, no backfill,
+        // no machine-wide state and no memory metered (the parents declared none).
+        assert_eq!(v["backfill_kind"], "none", "{v}");
+        assert_eq!(v["pool_at_grant"], 2, "its parent's grant: {v}");
+        assert_eq!(v["free_at_grant"], 2, "{v}");
+        assert_eq!(v["share"], 2, "{v}");
+        assert_eq!(v["room_cpus"], 2, "{v}");
+        for k in [
+            "head_reserved_ms",
+            "room_mem_mb",
+            "mem_budget_mb",
+            "cpus_nominal",
+        ] {
+            assert!(v[k].is_null(), "{k}: {v}");
+        }
+        assert!(v["peak_mc"].as_u64().is_some(), "{v}");
+        assert!(v["arrival_ms"].as_u64() <= v["start_ms"].as_u64(), "{v}");
     }
+    assert_eq!(
+        (m["cap"].clone(), m["cap_reason"].clone()),
+        (2.into(), "none".into())
+    );
+    assert_eq!(
+        (i["cap"].clone(), i["cap_reason"].clone()),
+        (1.into(), "declared".into())
+    );
     assert_eq!(m["width"], 2, "{m}");
     assert_eq!(
         (m["cpus_min"].clone(), m["cpus_max"].clone()),
@@ -497,6 +568,7 @@ raise SystemExit(7)
     let mut done = false;
     let mut exit = None;
     let mut cpu = None;
+    let mut peak_mc = None;
     for line in reader.lines() {
         let line = line.unwrap();
         if let Some(json) = line.strip_prefix("NESTED ") {
@@ -510,6 +582,8 @@ raise SystemExit(7)
             done = true;
         } else if let Some(ms) = line.strip_prefix("CPU ") {
             cpu = ms.parse::<u64>().ok();
+        } else if let Some(mc) = line.strip_prefix("PEAK_MC ") {
+            peak_mc = mc.parse::<u64>().ok();
         } else if let Some(code) = line.strip_prefix("EXIT ") {
             exit = code
                 .split_whitespace()
@@ -525,6 +599,10 @@ raise SystemExit(7)
     assert_eq!(child.wait_with_output().unwrap().status.code(), Some(7));
     assert_eq!((frames, relayed, done, exit), (6, 3, true, Some(7)));
     assert!(cpu.is_some(), "the wrapper reports its task's CPU time");
+    assert!(
+        peak_mc.is_some(),
+        "the wrapper reports its task's peak cores"
+    );
 }
 
 #[test]
@@ -587,4 +665,44 @@ fn the_machine_is_sampled_when_the_server_starts() {
     let s = &e.records("sample")[0];
     assert_eq!(s["cpus_pool"], 3);
     assert!(s["load1"].as_f64().is_some());
+    assert_eq!(s["pool_reason"], "nominal", "{s}");
+    assert_eq!(s["pool_target"], 3, "{s}");
+}
+
+#[test]
+fn a_server_records_its_version_and_settings_once_when_it_starts() {
+    let e = Env::new(
+        "start",
+        &[
+            "--sched",
+            "group",
+            "--feedback",
+            "--mem-budget",
+            "3000",
+            "--idle-exit",
+            "0",
+        ],
+    );
+    until(30, "a server_start record", || {
+        !e.records("server_start").is_empty()
+    });
+    // Once per start: a task served afterwards writes no other.
+    let out = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    until(30, "the task's record", || !e.records("task").is_empty());
+    let starts = e.records("server_start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let v = &starts[0];
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"), "{v}");
+    assert_eq!(v["protocol"], 1, "{v}");
+    assert_eq!(v["pid"], e.server.id(), "{v}");
+    assert_eq!(v["sched"], "group", "{v}");
+    assert_eq!(v["feedback"], true, "{v}");
+    assert_eq!(v["mem_budget_mb"], 3000, "{v}");
+    // Its cores are the fixed machine's.
+    assert_eq!(v["cpus_nominal"], 8, "{v}");
+    assert_eq!(v["reserve"], 1, "{v}");
+    assert_eq!(v["governed_share_floor"], 4, "{v}");
+    assert_eq!(v["baseline"], 0.0, "{v}");
+    assert_eq!(v["idle_exit_s"], serde_json::Value::Null, "{v}");
 }
