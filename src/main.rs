@@ -725,7 +725,7 @@ struct Server {
     tasks: HashMap<u64, Task>,
     /// Memory pressure seen at the last tick: new grants get no memory meanwhile.
     mem_pressured: bool,
-    /// Rigid requests + EASY backfill instead of FIFO admission of ranges.
+    /// EASY: a reservation for the queue's head and backfill, instead of FIFO admission.
     easy: bool,
     /// EASY, ordered by group (oldest run first), then longest expected task first.
     grouped: bool,
@@ -893,8 +893,8 @@ impl Server {
     }
 
     /// The grant a FIFO request gets if its minimum can't fit the pool as it is now, or that
-    /// minimum's memory the budget: otherwise it would block the queue forever. As `rigid` clamps
-    /// the maximum, its CPUs are clamped to the pool and its memory stays that of its declared
+    /// minimum's memory the budget: otherwise it would block the queue forever. As `grant_at` clamps
+    /// a single width, its CPUs are clamped to the pool and its memory stays that of its declared
     /// minimum, up to the budget: a command that ignores {cpus} still runs that many workers. It
     /// then starts with nothing else holding what it needs. None: `fit` admits it as asked. An
     /// interactive task's pool includes the reserve it may use on credit.
@@ -3121,7 +3121,7 @@ pub(crate) mod tests {
         drop(peers);
     }
 
-    /// An EASY-mode server: rigid requests, head reservation, backfill.
+    /// An EASY-mode server: head reservation, backfill.
     fn easy(pool: usize, budget: usize) -> Server {
         let mut s = server(pool, 0);
         s.mem_budget = budget;
@@ -3306,7 +3306,7 @@ pub(crate) mod tests {
     #[test]
     fn fifo_keeps_a_clamped_minimums_memory_at_its_declared_width() {
         // Outside load shrank the pool to 4: a task that must run 8 workers starts at 4 CPUs, but a
-        // command that ignores {cpus} still runs 8, so its memory is that of 8, as `rigid` grants.
+        // command that ignores {cpus} still runs 8, so its memory is that of 8, as a single width's is.
         let (mut s, mut p) = (server(8, 0), vec![]);
         s.resize(4);
         let want = pool::Want {
