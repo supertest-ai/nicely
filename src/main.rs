@@ -246,28 +246,7 @@ pub(crate) fn enc(s: &str) -> String {
         .collect()
 }
 
-pub(crate) fn dec(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match (
-            b[i],
-            s.get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok()),
-        ) {
-            (b'%', Some(v)) => {
-                out.push(v);
-                i += 3;
-            }
-            (c, _) => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+pub(crate) use engine::wire::dec_wire as dec;
 
 /// A process's parent and short name (the executable's name as it was run).
 pub(crate) fn parent_and_name(pid: i32) -> Option<(i32, String)> {
