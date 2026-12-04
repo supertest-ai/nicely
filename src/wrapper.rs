@@ -257,16 +257,21 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
     // The hand-off marker is for this wrapper alone, not for the command. (No threads yet.)
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
-    // A socket no server could bind: refuse, nested or not, rather than run ungoverned.
+    // The socket nested wrappers ask on (NICELY_PARENT), carved out of this one's grant.
+    let sub = runtime_dir().join(format!("n{}.sock", std::process::id()));
+    // A socket no server or wrapper could bind: refuse, rather than run this task, or a nested one,
+    // ungoverned.
     let sun = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
-    let n = target.as_os_str().len();
-    if n >= sun {
-        eprintln!(
-            "nicely: the socket path {} is {n} bytes, but a socket path must be under {sun}: \
-             shorten NICELY_SOCK or XDG_RUNTIME_DIR",
-            target.display()
-        );
-        return 70;
+    for p in [&target, &sub] {
+        let n = p.as_os_str().len();
+        if n >= sun {
+            eprintln!(
+                "nicely: the socket path {} is {n} bytes, but a socket path must be under {sun}: \
+                 shorten NICELY_SOCK or XDG_RUNTIME_DIR",
+                p.display()
+            );
+            return 70;
+        }
     }
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
     if !nested
@@ -359,9 +364,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
 
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
-    let dir = runtime_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let sub = dir.join(format!("n{}.sock", std::process::id()));
+    let _ = std::fs::create_dir_all(runtime_dir());
     let _ = std::fs::remove_file(&sub);
     let nest = Arc::new((
         Mutex::new(Nested {
