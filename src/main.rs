@@ -923,12 +923,17 @@ impl Server {
             ids.sort_by_key(|id| {
                 let t = &self.tasks[id];
                 let est = if t.est_ms == 0 { u64::MAX } else { t.est_ms };
-                (t.rank, self.group_arrival(t), std::cmp::Reverse(est), t.seq)
+                (self.class_and_run(t), std::cmp::Reverse(est), t.seq)
             });
         } else {
             ids.sort_by_key(|id| (self.tasks[id].rank, self.tasks[id].seq));
         }
         ids
+    }
+
+    /// Where a task's class and run put it in group order: a lower value goes first.
+    fn class_and_run(&self, t: &Task) -> (u8, u64) {
+        (t.rank, self.group_arrival(t))
     }
 
     /// When a task's group first asked; a task without a group is a group of its own.
@@ -1110,7 +1115,8 @@ impl Server {
     }
 
     /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. Work-conserving: a
-    /// task never waits while CPUs it could use sit idle, unless starting it would delay the head.
+    /// task never waits while CPUs it could use sit idle, unless starting it would delay the head,
+    /// or, for a task of a younger run or lower class, narrow it.
     ///
     /// The head starts now, at the widest width that fits, whenever its minimum fits. Otherwise it
     /// gets a reservation: from a timeline of what comes back as running tasks end (Slurm-style, over
@@ -1203,14 +1209,15 @@ impl Server {
             );
             let (shadow, cpus, mem) = points[k];
             // What its minimum leaves then: a task that runs on past it (no duration yet, or a long
-            // one) narrows the head, but never delays it. Only the head's run or an older one may
-            // take it: narrowed, the head holds back its run's next task for as long as that task
-            // runs, and a younger run's must never delay an older one. A younger run takes only
-            // what the head can't use even at its widest.
+            // one) narrows the head, but never delays it. Only a task of the head's class and run,
+            // or ahead of them, may take it: a narrowed head runs longer, and holds back what waits
+            // behind it. Any other takes only what the head can't use even at its widest. As in
+            // EASY, only the head holds a reservation: a task behind it may still wait for what a
+            // backfill holds.
             // (It fits there, so `cpus` covers its minimum, and its widest.)
             let (mut spare_cpu, mut spare_mem) = (cpus as usize - min.cpus, mem - min.mem);
             let (mut unused_cpu, mut unused_mem) = (cpus as usize - need.cpus, mem - need.mem);
-            let run = self.group_arrival(&self.tasks[&head]);
+            let run = self.class_and_run(&self.tasks[&head]);
             self.head = Some((head, shadow, Some(need)));
             for &id in tail {
                 let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
@@ -1226,7 +1233,7 @@ impl Server {
                     self.admit(id, g, Some(head));
                     continue;
                 }
-                let older = self.group_arrival(&self.tasks[&id]) <= run;
+                let older = self.class_and_run(&self.tasks[&id]) <= run;
                 let (cpu, mem) = if older {
                     (spare_cpu, spare_mem)
                 } else {

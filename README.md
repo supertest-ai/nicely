@@ -77,12 +77,14 @@ the whole machine is doing.
   expected ends, by which enough CPUs and memory come back. A later task may start now, at the
   widest width that fits, only if it's then expected to end before that time; or at the widest
   width that fits in what the head's minimum leaves then: if it runs on, the head still starts on
-  time, narrower by what it holds. Only a task of the head's run, or an older one, may narrow it:
-  a narrowed head holds back its run's next task for as long as the backfill runs, and a younger
-  run must never delay an older one. A younger run's task takes only what the head can't use even
-  at its widest. So a first run, with no duration to judge by, waits only for a head that needs
-  every CPU coming back (or, from a younger run, for one that can use them), and the head can't
-  be starved.
+  time, narrower by what it holds. Only a task of the head's run (and class), or an older one, may
+  narrow it: a narrowed head runs longer. A younger run's task takes only what the head can't use
+  even at its widest. So a first run, with no duration to judge by, waits only for a head that
+  needs every CPU coming back (or, from a younger run, for one that can use them), and the head
+  can't be starved. As in EASY, only the head holds a reservation: a task behind it, even an
+  older run's, may still wait for what a backfill holds. Tasks whose end is unknown (no history,
+  or overdue) count as coming back one at a time, in arrival order; if they end in another order,
+  the head may wait for the one the timeline expected, never longer.
 - **Runs finish in arrival order.** Each `moon run` (or `NICELY_GROUP`) is a run. Runs are ordered
   oldest first, and within a run the longest expected task goes first (Graham's LPT rule). So one
   agent's check isn't stretched by another's small tasks filling every gap.
@@ -264,7 +266,9 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **Backfilling on time needs duration history.** A first run only fills what the head's minimum
   leaves, so behind a single-width head that needs every returning CPU it waits; from a younger
   run than the head's, it fills only what the head can't use, so CPUs the head could use but
-  doesn't need can sit idle until it starts. Run order is kept over those idle CPUs.
+  doesn't need can sit idle until it starts. That keeps a younger run from narrowing an older
+  run's head; it doesn't keep it from delaying the tasks behind that head (only reserving for every
+  older task would).
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.
 - **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.

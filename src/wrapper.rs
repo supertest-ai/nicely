@@ -1121,7 +1121,8 @@ pub(crate) mod history {
     /// most all parallel work, p = C, and the rest of the wall time serial, s = T - C/w. A serial
     /// phase may wait rather than compute, so no other split is safe: at fewer workers than it had
     /// this is the longest it can take, and the server judges backfills by it. A run on one core,
-    /// or without CPU time, is all serial. The most of each over its runs, as for the duration;
+    /// without CPU time, or busier on average than its workers (its own threads, whatever its
+    /// width), is all serial. The most of each over its runs, as for the duration;
     /// None without a finished run.
     pub fn model(h: &[Run]) -> Option<(u64, u64)> {
         finished(h)
@@ -1134,7 +1135,10 @@ pub(crate) mod history {
                 if w <= 1.0 {
                     return (r.dur_ms, 0);
                 }
-                let s = (r.dur_ms as f64 - c as f64 / w).max(0.0);
+                let s = r.dur_ms as f64 - c as f64 / w;
+                if s < 0.0 {
+                    return (r.dur_ms, 0); // busier than its workers: its own threads, not its width
+                }
                 (s.round() as u64, c)
             })
             .reduce(|(s, p), (s2, p2)| (s.max(s2), p.max(p2)))
