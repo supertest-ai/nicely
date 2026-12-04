@@ -14,7 +14,8 @@
 //! (`Room`), less what earlier leases took, so it never delays or narrows the head. Each pass takes
 //! back tokens from leases over their share before the queue, and running leases grow toward
 //! their share after it, into the same room. A request from inside a running task (found by
-//! process ancestry) is an older `nicely run`'s: it is granted at once within that task's grant.
+//! process ancestry) is an older `nicely run`'s: it is admitted as v0.4.1 admitted every lease
+//! (`Lease::inside`).
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
@@ -737,8 +738,9 @@ struct Lease {
     asked: Instant,
     /// A thread is blocked reading this fifo, queued for the next released token.
     taker: bool,
-    /// The task an older `nicely run` runs inside (see `request`): its tokens come out of that
-    /// task's grant, not the pool, so it is never queued, rebalanced or credited back.
+    /// The task an older `nicely run` runs inside (see `request`). Such a lease is admitted as
+    /// v0.4.1 admitted every lease: beside the tasks, from the pool less what other leases hold,
+    /// never queued behind its own task, and charged like any other.
     inside: Option<u64>,
 }
 
@@ -903,7 +905,7 @@ impl Server {
     /// What a reserved head leaves this lease (None: no limit).
     fn room_for(&self, id: u64) -> Option<usize> {
         let l = &self.leases[&id];
-        let r = self.lease_room?;
+        let r = self.lease_room.filter(|_| l.inside.is_none())?;
         Some(if (l.rank, l.seq) <= r.run {
             r.spare
         } else {
@@ -920,6 +922,10 @@ impl Server {
         } else {
             0
         };
+        if self.leases[&id].inside.is_some() {
+            let held: usize = self.leases.values().map(|l| l.granted).sum();
+            return (self.pool + credit as usize).saturating_sub(held);
+        }
         let cap = (self.free + credit).max(0) as usize;
         self.room_for(id).map_or(cap, |room| cap.min(room))
     }
@@ -943,7 +949,7 @@ impl Server {
     fn in_use(&self) -> usize {
         self.leases
             .values()
-            .filter(|l| l.active() && l.inside.is_none())
+            .filter(|l| l.active())
             .map(|l| l.granted.saturating_sub(l.free_in_fifo()))
             .sum()
     }
@@ -1924,7 +1930,6 @@ impl Server {
         let roots: Vec<i32> = self
             .leases
             .values()
-            .filter(|l| l.inside.is_none()) // within its task's tree, counted there
             .filter_map(|l| l.pgid)
             .chain(self.tasks.values().filter_map(|t| t.pgid))
             .collect();
@@ -2030,7 +2035,7 @@ impl Server {
     /// A `nicely run` lease request (REQ). One from inside a running task can only be from an older
     /// `nicely run` (a newer one there runs on a private jobserver and asks nothing): queued, it
     /// would wait for CPUs its own task holds, forever if the task holds the pool. So it is
-    /// granted at once, within that task's grant, as a newer one would run.
+    /// admitted as v0.4.1 admitted it (`Lease::inside`).
     fn request(&mut self, id: u64, want: usize, c: String, stream: UnixStream) {
         let (rank, weight) = class(&c).unwrap();
         let inside = peer_pid(&stream).and_then(|p| self.enclosing_task(p));
@@ -2056,21 +2061,9 @@ impl Server {
                 inside,
             },
         );
+        let inside = inside.map_or("null".into(), |t| t.to_string());
         self.log(format!(
-            "\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want}"
-        ));
-        let Some(task) = inside else { return };
-        let g = want
-            .min(self.tasks[&task].grant.map_or(1, |g| g.cpus))
-            .max(1);
-        if let Err(e) = self.open_fifo(id, g) {
-            let l = self.leases.get_mut(&id).unwrap();
-            let _ = writeln!(l.stream, "ERR {e}");
-            let _ = l.stream.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-        self.log(format!(
-            "\"ev\":\"admit\",\"id\":{id},\"class\":\"{c}\",\"want\":{want},\"granted\":{g},\"inside\":{task}"
+            "\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want},\"inside\":{inside}"
         ));
     }
 
@@ -2094,14 +2087,9 @@ impl Server {
         None
     }
 
-    /// Leases in (priority, arrival) order, but those inside a task (`Lease::inside`).
+    /// Leases in (priority, arrival) order.
     fn lease_ids(&self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self
-            .leases
-            .iter()
-            .filter(|(_, l)| l.inside.is_none())
-            .map(|(&id, _)| id)
-            .collect();
+        let mut ids: Vec<u64> = self.leases.keys().copied().collect();
         ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
         ids
     }
@@ -2262,9 +2250,7 @@ impl Server {
         }
         if l.active() {
             // Whatever was in flight comes back: the fifo dies with the lease.
-            if l.inside.is_none() {
-                self.free += l.granted as isize;
-            }
+            self.free += l.granted as isize;
             let _ = std::fs::remove_file(&l.path);
         }
         if !l.done
