@@ -50,7 +50,10 @@ running and either its `moon` has exited or it has been idle for 10 minutes.
 ### `sample`: the machine, every 10 seconds
 
 `cpus_nominal`, `cpus_pool` (after the CPU-feedback backstop), `cpus_granted`; `cores_busy`
-(machine-wide), `cores_ours` (our tasks' trees) and `cores_outside`; `mem_budget_mb`,
+(machine-wide), `cores_ours` (our tasks' trees) and `cores_outside` (the rest); `cores_yielding`
+(the part of `cores_outside` run at a priority that gives way to normal work, which the backstop
+counts as idle; on macOS only this user's processes can be read); `contended` (less than a core
+idle, yielding cores counted idle: only then does outside load shrink the pool); `mem_budget_mb`,
 `mem_reserved_mb`, `mem_avail_mb`; `load1`; `psi_cpu_pct` (Linux PSI cpu some avg10, else null);
 `pressure` (the OS memory pressure level); `mem_backstop` (new memory grants are paused);
 `running` and `queued`.
@@ -148,7 +151,7 @@ ORDER BY waited_s DESC;
 How to read it:
 - Mostly `cpu` or `reservation`: the pool is the limit.
 - `mem`: the memory budget, or memory estimates that are too high (query 2).
-- `backstop`: outside load or memory pressure.
+- `backstop`: competing outside load on a contended machine, or memory pressure.
 - `priority`: higher classes kept lower ones waiting.
 
 ### 5. The machine by hour: our cores against everyone else's
