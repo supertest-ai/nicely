@@ -216,7 +216,7 @@ def _segment(seg, in_make):
     if i >= len(toks) or toks[i] in NOT_COMMANDS or toks[i].endswith("()"):
         return None
     tool = "make" if toks[i] in MAKE_VARS else toks[i]
-    rest = [os.path.basename(tool) if tool.startswith(("/", "./")) else tool] + toks[i + 1:]
+    rest = [os.path.basename(tool) if "/" in tool else tool] + toks[i + 1:]
     if rest[0] == "nicely" and len(rest) > 1 and rest[1].startswith("--"):
         return "wrapped", [], []
     if rest[0] in ("sh", "bash", "zsh") and len(rest) > 2 and rest[1] == "-c":
@@ -612,7 +612,9 @@ def main(argv):
             files.append(path)
             continue
         for root, dirs, names in os.walk(path):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            # A nested checkout (a worktree, a vendored repository) is searched on its own.
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
+                             and not os.path.exists(os.path.join(root, d, ".git")))
             files.extend(os.path.join(root, f) for f in sorted(names)
                          if _kind(os.path.join(root, f))[0])
     rows = [r for f in files for r in scan(f)]
