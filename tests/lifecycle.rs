@@ -777,6 +777,16 @@ fn exact_replay_rejects_a_gap_marker_a_missing_first_packet_and_malformed_input(
     let control = replay();
     assert!(control.status.success(), "{control:?}");
 
+    let mut unsupported = checkpoint;
+    unsupported["checkpoint_schema_version"] = u32::MAX.into();
+    fs::write(&fixture, format!("{unsupported}\n{packets}")).unwrap();
+    let output = replay();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unsupported input checkpoint schema"),
+        "{output:?}"
+    );
+
     for damage in [
         "{\"input_log_gap\":\"oversized_packet\",\"seq\":1}\n",
         "",

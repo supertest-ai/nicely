@@ -22,9 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::effect::{Effect, EventRecord};
-use crate::engine::types::{
-    ConnId, EngineConfig, OpId, ProcKey, RunId, ServerStartHeader, TRACE_SCHEMA_VERSION, WatcherId,
-};
+use crate::engine::types::{ConnId, EngineConfig, OpId, ProcKey, RunId, WatcherId};
 use crate::engine::wire::{
     ClientFrame, LeaveOutcome, SampleRoot, ServerFrame, TermSignal, WireKind, WirePacket,
     parse_client_line,
@@ -127,14 +125,7 @@ pub fn serve(
     let start_mono = Instant::now();
     let start_wall = now_wall_ms();
     let instance_id = format!("{}-{start_wall}", std::process::id());
-    let header = ServerStartHeader {
-        trace_schema_version: TRACE_SCHEMA_VERSION,
-        scheduler_version: env!("CARGO_PKG_VERSION").to_string(),
-        charge_rule: config.charge_rule,
-        start_wall_ms: start_wall,
-        config: config.clone(),
-    };
-    let mut input_log = InputLogWriter::open(&state_dir, &instance_id, &header);
+    let mut input_log = InputLogWriter::new(&state_dir, instance_id);
 
     let (tx, rx) = mpsc::channel::<RuntimeMsg>();
 
@@ -324,9 +315,7 @@ pub fn serve(
             }
         }
 
-        for pkt in &batch {
-            input_log.record_packet(pkt);
-        }
+        input_log.record_batch(&state, &batch);
 
         let effects = engine::step_batch(&mut state, &batch);
 
