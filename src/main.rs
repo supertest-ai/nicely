@@ -3673,7 +3673,7 @@ pub(crate) mod tests {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 6, 10, Some(0)); // 2 free; 6 back in 10 s
         elastic(&mut s, &mut p, 2, "A", (4, 8), 20, Some(8.0)); // head: its 4 fit at 10 s
-        group_task(&mut s, &mut p, 3, 1, "B", 1, 0, None); // a first run: no duration
+        group_task(&mut s, &mut p, 3, 1, "A", 1, 0, None); // a first run: no duration
         s.schedule_tasks();
         assert!(
             running(&s, 3),
@@ -3687,8 +3687,36 @@ pub(crate) mod tests {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 6, 0, Some(0)); // a first run too: no end known
         elastic(&mut s, &mut p, 2, "A", (4, 8), 20, Some(8.0));
+        group_task(&mut s, &mut p, 3, 1, "A", 1, 0, None);
+        s.schedule_tasks();
+        assert!(running(&s, 3));
+    }
+
+    #[test]
+    fn a_younger_runs_task_never_takes_what_the_heads_minimum_leaves() {
+        // Run A's head (2..8) is reserved for 10 s, and its rigid 8 waits behind it. Run B's first
+        // run, if it ran on, would hold the rigid 8 back for as long as it runs: an older run's
+        // task delayed by a younger run's, without bound.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 7, 10, Some(0));
+        elastic(&mut s, &mut p, 2, "A", (2, 8), 20, None);
+        group_task(&mut s, &mut p, 3, 1, "A", 8, 5, None);
+        group_task(&mut s, &mut p, 4, 1, "B", 1, 0, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 4));
+        let why = &s.tasks[&4].blocked.as_ref().unwrap().1;
+        assert!(why.contains("older run"), "{why}");
+    }
+
+    #[test]
+    fn a_younger_runs_task_takes_what_the_head_cant_use() {
+        // Run A's head is capped at 4 by its history: of the 8 back at 10 s, 4 are spare.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 7, 10, Some(0));
+        elastic(&mut s, &mut p, 2, "A", (2, 8), 20, Some(4.0));
         group_task(&mut s, &mut p, 3, 1, "B", 1, 0, None);
         s.schedule_tasks();
+        assert!(!running(&s, 2));
         assert!(running(&s, 3));
     }
 
@@ -3701,7 +3729,7 @@ pub(crate) mod tests {
         group_task(&mut s, &mut p, 1, 1, "A", running, 0, Some(0)); // no end known
         elastic(&mut s, &mut p, 2, "A", (4, 32), 0, None);
         for id in [3, 4, 5, 6] {
-            group_task(&mut s, &mut p, id, 1, "B", 1, 0, None);
+            group_task(&mut s, &mut p, id, 1, "A", 1, 0, None); // its run's setup tasks
         }
         s.schedule_tasks();
         (s, p)
