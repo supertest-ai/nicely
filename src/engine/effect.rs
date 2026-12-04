@@ -684,6 +684,10 @@ pub fn project_effects(
         });
     }
 
+    for &conn in &delta.close_connections {
+        effects.push(Effect::Close { conn });
+    }
+
     // 2. Immediate teardown/cancellation effects from Layer 2.
     for &lease in &delta.immediate_cancel_takers {
         effects.push(Effect::CancelTaker { lease });

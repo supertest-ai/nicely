@@ -38,6 +38,7 @@ use self::replay::{InputLogWriter, OtlpFileSubscriber};
 use self::sampler::Sampler;
 
 const MAX_BATCH: usize = 64;
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 const RECENT_EVENTS_CAP: usize = 20;
 
 /// Error returned by `runtime::serve`.
@@ -293,6 +294,7 @@ pub fn serve(
                     WireKind::ConnOpened { conn, peer }
                 }
                 RuntimeMsg::Wire(wk) => {
+                    fifo_mgr.on_wire_result(&wk);
                     if let WireKind::ConnClosed { conn } = &wk {
                         conns.remove(conn);
                     }
@@ -345,9 +347,7 @@ pub fn serve(
             let _eff_guard = eff_span.enter();
             match eff {
                 Effect::Send { conn, frame } => {
-                    if let Some(stream) = conns.get_mut(&conn) {
-                        let _ = stream.write_all(frame.to_wire().as_bytes());
-                    }
+                    send_frame(&mut conns, conn, frame);
                 }
                 Effect::Close { conn } => {
                     if let Some(stream) = conns.remove(&conn) {
@@ -443,10 +443,8 @@ pub fn serve(
                 Effect::Leave { op, requester } => match try_leave_atomic(&sock, &door) {
                     LeaveAttempt::Left(held) => {
                         _held_start_lock = held;
-                        if let Some(conn) = requester
-                            && let Some(stream) = conns.get_mut(&conn)
-                        {
-                            let _ = stream.write_all(ServerFrame::Bye.to_wire().as_bytes());
+                        if let Some(conn) = requester {
+                            send_frame(&mut conns, conn, ServerFrame::Bye);
                         }
                         let _ = wire_tx.send(WireKind::LeaveResult {
                             op,
@@ -454,10 +452,8 @@ pub fn serve(
                         });
                     }
                     LeaveAttempt::Busy => {
-                        if let Some(conn) = requester
-                            && let Some(stream) = conns.get_mut(&conn)
-                        {
-                            let _ = stream.write_all(ServerFrame::Busy.to_wire().as_bytes());
+                        if let Some(conn) = requester {
+                            send_frame(&mut conns, conn, ServerFrame::Busy);
                         }
                         let _ = wire_tx.send(WireKind::LeaveResult {
                             op,
@@ -465,10 +461,8 @@ pub fn serve(
                         });
                     }
                     LeaveAttempt::RestoreFailed(error) => {
-                        if let Some(conn) = requester
-                            && let Some(stream) = conns.get_mut(&conn)
-                        {
-                            let _ = stream.write_all(ServerFrame::Busy.to_wire().as_bytes());
+                        if let Some(conn) = requester {
+                            send_frame(&mut conns, conn, ServerFrame::Busy);
                         }
                         let _ = wire_tx.send(WireKind::LeaveResult {
                             op,
@@ -487,6 +481,32 @@ pub fn serve(
             }
             return Ok(());
         }
+    }
+}
+
+fn send_frame(conns: &mut HashMap<ConnId, UnixStream>, conn: ConnId, frame: ServerFrame) {
+    let Some(stream) = conns.get_mut(&conn) else {
+        return;
+    };
+    let deadline = Instant::now() + CLIENT_WRITE_TIMEOUT;
+    let wire = frame.to_wire();
+    let mut remaining = wire.as_bytes();
+    while !remaining.is_empty() {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() || stream.set_write_timeout(Some(timeout)).is_err() {
+            break;
+        }
+        match stream.write(remaining) {
+            Ok(0) => break,
+            Ok(n) => remaining = &remaining[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !remaining.is_empty() {
+        // Wakes the reader, which reports EOF through the normal connection path.
+        let _ = stream.shutdown(Shutdown::Both);
+        conns.remove(&conn);
     }
 }
 
@@ -520,7 +540,7 @@ fn client_reader_thread(
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-        let frame = parse_client_line(&line, identity::PROTOCOL, |want, class| {
+        let mut frame = parse_client_line(&line, identity::PROTOCOL, |want, class| {
             let (peer_pgid, ancestors, pgrp_leader_parent) = sampler::observe_req_ancestry(peer);
             crate::engine::wire::ReqObservation {
                 want,
@@ -531,6 +551,14 @@ fn client_reader_thread(
                 pgrp_leader_parent,
             }
         });
+        if let ClientFrame::Pgid {
+            pgid,
+            ref mut leader_start_time,
+        } = frame
+            && leader_start_time.is_none()
+        {
+            *leader_start_time = sampler::proc_key_of(pgid).map(|pk| pk.start_time);
+        }
         if matches!(frame, ClientFrame::Watch | ClientFrame::ShutdownIfIdle) {
             // Watchers and SHUTDOWN_IF_IDLE callers do not keep an idle server alive.
             live.take();

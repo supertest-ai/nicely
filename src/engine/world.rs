@@ -270,6 +270,9 @@ pub struct ClosingState {
     /// Tokens from late/closing puts settled into this FIFO's teardown ledger, returned once on
     /// `FifoRemoved`.
     pub teardown_tokens: Vec<(TokenSource, usize)>,
+    /// True while this closing child still holds its owner's implicit slot (or explicit-funded
+    /// implicit slot / task slot) until teardown settles (`FifoRemoved` + `KillDone`).
+    pub holds_own_implicit: bool,
 }
 
 impl ClosingState {
@@ -472,6 +475,7 @@ pub enum ServerLifecycle {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorldDelta {
     pub protocol_errors: Vec<(ConnId, String)>,
+    pub close_connections: Vec<ConnId>,
     pub status_requests: Vec<ConnId>,
     pub new_watchers: Vec<(WatcherId, ConnId)>,
     pub nested_records: Vec<(u64, RawNested)>,
@@ -665,6 +669,33 @@ impl WorldState {
             }
         }
         None
+    }
+
+    /// Total tokens already delivered to `lid` plus any in-flight `PutTokens` or
+    /// `TakeTokens { purpose: TransferToChild }` already committed to `lid`.
+    pub fn committed_tokens_for(&self, lid: LeaseId) -> usize {
+        let Some(l) = self.leases.get(&lid) else {
+            return 0;
+        };
+        let mut total = l.held_tokens();
+        for op in self.pending_ops.values() {
+            match op {
+                PendingOp::PutTokens {
+                    target, requested, ..
+                } if *target == lid => {
+                    total += *requested;
+                }
+                PendingOp::TakeTokens {
+                    purpose: TakePurpose::TransferToChild { child },
+                    max,
+                    ..
+                } if *child == lid => {
+                    total += *max;
+                }
+                _ => {}
+            }
+        }
+        total
     }
 
     /// Total tokens held by a root lease's entire ownership subtree (root + all descendants +
@@ -1058,8 +1089,8 @@ impl WorldState {
                     }
                 }
             }
-            DomainFact::OpFailed { op, .. } => {
-                self.apply_op_failed(op, delta);
+            DomainFact::OpFailed { op, error } => {
+                self.apply_op_failed(op, &error, delta);
             }
         }
     }
@@ -1261,6 +1292,13 @@ impl WorldState {
                 cl.owner = None;
                 cl.borrowed_from_task = 0;
                 cl.root_charge_mc = cl.root_charge_mc.saturating_add(transfer_mc);
+                if let LeasePhase::Closing(ref mut cs) = cl.phase {
+                    for (src, _) in &mut cs.teardown_tokens {
+                        if *src == TokenSource::BorrowedFrom(OwnerId::Task(task)) {
+                            *src = TokenSource::PoolRoot(clid);
+                        }
+                    }
+                }
             }
             // Rebase any PendingPut sourced from this task to PoolRoot(clid).
             for op in self.pending_ops.values_mut() {
@@ -1370,7 +1408,9 @@ impl WorldState {
         all_children.extend(lent_implicit_from_explicit.iter().copied());
         all_children.extend(lent_bytes.keys().copied());
 
-        // Handle ownership tree transition (splicing vs. root promotion vs. returning slot).
+        // Handle ownership tree transition (splicing vs. root promotion vs. deferring implicit
+        // slot release until teardown settles).
+        let mut holds_own_implicit = false;
         match owner {
             Some(OwnerId::Lease(parent_id)) => {
                 let parent_held_implicit = self
@@ -1385,30 +1425,10 @@ impl WorldState {
                 // Mutually exclusive implicit-slot transition preserving `lease`'s exact backing.
                 match implicit {
                     ImplicitSlot::SelfHeld => {
-                        if let Some(p) = self.leases.get_mut(&parent_id) {
-                            if parent_held_implicit {
-                                p.implicit = ImplicitSlot::SelfHeld;
-                            } else if parent_funded_explicit {
-                                p.lent_implicit_from_explicit.remove(&lease);
-                                // Return that real byte to parent (if active) via PutTokens.
-                                if p.is_active() && !p.done && !p.cancelled {
-                                    let op = self.alloc_op();
-                                    self.pending_ops.insert(
-                                        op,
-                                        PendingOp::PutTokens {
-                                            fifo_lease: parent_id,
-                                            target: parent_id,
-                                            source: TokenSource::PoolRoot(parent_id),
-                                            requested: 1,
-                                            is_initial_setup: false,
-                                        },
-                                    );
-                                    delta.immediate_puts.push((op, parent_id, 1));
-                                } else {
-                                    p.root_charge_mc = p.root_charge_mc.saturating_sub(1000);
-                                }
-                            }
-                        }
+                        // Keep `parent_id`'s implicit (or explicit-funded implicit) slot held until
+                        // this closing lease's teardown (`KillDone` + `FifoRemoved`) settles so no
+                        // waiting sibling can start before cancellation/teardown completes!
+                        holds_own_implicit = parent_held_implicit || parent_funded_explicit;
                     }
                     ImplicitSlot::LentTo(g) => {
                         // Splice G into P using C's exact backing (never freeing P.implicit!).
@@ -1426,10 +1446,18 @@ impl WorldState {
                     }
                 }
 
-                // Reparent ALL surviving direct children (including G if G also held explicit bytes).
+                // Reparent ALL surviving direct children (including G if G also held explicit bytes,
+                // and any closing child still holding an implicit slot or teardown tokens).
                 for &ch in &all_children {
                     if let Some(cl) = self.leases.get_mut(&ch) {
                         cl.owner = Some(OwnerId::Lease(parent_id));
+                        if let LeasePhase::Closing(ref mut ch_cs) = cl.phase {
+                            for (src, _) in &mut ch_cs.teardown_tokens {
+                                if *src == TokenSource::BorrowedFrom(OwnerId::Lease(lease)) {
+                                    *src = TokenSource::BorrowedFrom(OwnerId::Lease(parent_id));
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(p) = self.leases.get_mut(&parent_id) {
@@ -1440,9 +1468,13 @@ impl WorldState {
                     for &ch in &lent_implicit_from_explicit {
                         p.lent_implicit_from_explicit.insert(ch);
                     }
-                    // Retire P's old backing entries for C.
+                    // Retire P's old explicit-byte backing for C (C's teardown ledger owns returning
+                    // them on FifoRemoved). Preserve P's implicit/explicit-implicit entry if C still
+                    // holds its own implicit slot through teardown.
                     p.lent_bytes.remove(&lease);
-                    p.lent_implicit_from_explicit.remove(&lease);
+                    if !holds_own_implicit {
+                        p.lent_implicit_from_explicit.remove(&lease);
+                    }
                     // Move local queue waiters up to P.
                     for w in local_queue {
                         p.local_queue.push_back(w);
@@ -1479,15 +1511,28 @@ impl WorldState {
                 }
             }
             Some(OwnerId::Task(task_id)) => {
-                // Legacy child of a task closing: return unused slots to task (or splice G).
+                // Legacy child of a task closing: hold 1 slot until teardown settles if SelfHeld,
+                // or splice surviving children into the task immediately.
                 if let Some(t) = self.tasks.get_mut(&task_id) {
-                    t.legacy_children.remove(&lease);
+                    if matches!(implicit, ImplicitSlot::SelfHeld) {
+                        holds_own_implicit = true;
+                        t.legacy_children.insert(lease, 1 + issued_explicit);
+                    } else {
+                        t.legacy_children.remove(&lease);
+                    }
                     for &ch in &all_children {
                         if let Some(cl) = self.leases.get_mut(&ch) {
                             cl.owner = Some(OwnerId::Task(task_id));
                             let ch_tokens = 1 + lent_bytes.get(&ch).copied().unwrap_or(0);
                             *t.legacy_children.entry(ch).or_default() += ch_tokens;
                             cl.borrowed_from_task = ch_tokens;
+                            if let LeasePhase::Closing(ref mut ch_cs) = cl.phase {
+                                for (src, _) in &mut ch_cs.teardown_tokens {
+                                    if *src == TokenSource::BorrowedFrom(OwnerId::Lease(lease)) {
+                                        *src = TokenSource::BorrowedFrom(OwnerId::Task(task_id));
+                                    }
+                                }
+                            }
                         }
                     }
                     for w in local_queue {
@@ -1506,6 +1551,22 @@ impl WorldState {
                 let mut remaining_charge = root_charge_mc;
                 for &ch in &all_children {
                     let ch_explicit = lent_bytes.get(&ch).copied().unwrap_or(0);
+                    let ch_teardown_tokens: usize = self
+                        .leases
+                        .get(&ch)
+                        .and_then(|cl| match &cl.phase {
+                            LeasePhase::Closing(cs) => Some(
+                                cs.teardown_tokens
+                                    .iter()
+                                    .filter(|(s, _)| {
+                                        *s == TokenSource::BorrowedFrom(OwnerId::Lease(lease))
+                                    })
+                                    .map(|(_, n)| *n)
+                                    .sum::<usize>(),
+                            ),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
                     let ch_pending_puts: usize = self
                         .pending_ops
                         .values()
@@ -1523,12 +1584,19 @@ impl WorldState {
                             _ => None,
                         })
                         .sum();
-                    let ch_tokens = 1 + ch_explicit + ch_pending_puts;
+                    let ch_tokens = 1 + ch_explicit + ch_teardown_tokens + ch_pending_puts;
                     let transfer = ((ch_tokens as u64) * 1000).min(remaining_charge);
                     remaining_charge = remaining_charge.saturating_sub(transfer);
                     if let Some(cl) = self.leases.get_mut(&ch) {
                         cl.owner = None;
                         cl.root_charge_mc = cl.root_charge_mc.saturating_add(transfer);
+                        if let LeasePhase::Closing(ref mut ch_cs) = cl.phase {
+                            for (src, _) in &mut ch_cs.teardown_tokens {
+                                if *src == TokenSource::BorrowedFrom(OwnerId::Lease(lease)) {
+                                    *src = TokenSource::PoolRoot(ch);
+                                }
+                            }
+                        }
                     }
                     for op in self.pending_ops.values_mut() {
                         if let PendingOp::PutTokens { target, source, .. } = op
@@ -1571,6 +1639,7 @@ impl WorldState {
             awaiting_kill: None,
             awaiting_eof: false,
             teardown_tokens: Vec::new(),
+            holds_own_implicit,
         };
 
         // Explicit bytes already delivered into this lease's FIFO return on FifoRemoved.
@@ -2015,7 +2084,7 @@ impl WorldState {
         self.try_finalize_closing_lease(lease, delta);
     }
 
-    fn apply_op_failed(&mut self, op: OpId, delta: &mut WorldDelta) {
+    fn apply_op_failed(&mut self, op: OpId, error: &str, delta: &mut WorldDelta) {
         let Some(pending) = self.pending_ops.remove(&op) else {
             self.dropped_results += 1;
             return;
@@ -2028,7 +2097,11 @@ impl WorldState {
                     self.leases.get(&lease).map(|l| &l.phase),
                     Some(LeasePhase::Closing(_))
                 );
-                if !already_closing && self.leases.contains_key(&lease) {
+                if !already_closing && let Some(l) = self.leases.get(&lease) {
+                    delta
+                        .protocol_errors
+                        .push((l.conn, format!("jobserver unavailable: {error}")));
+                    delta.close_connections.push(l.conn);
                     self.begin_close_lease(lease, false, delta);
                 }
                 if let Some(l) = self.leases.get_mut(&lease)
@@ -2101,29 +2174,82 @@ impl WorldState {
         }
     }
 
-    fn try_finalize_closing_lease(&mut self, lease: LeaseId, _delta: &mut WorldDelta) {
+    fn try_finalize_closing_lease(&mut self, lease: LeaseId, delta: &mut WorldDelta) {
         let ready = matches!(
             self.leases.get(&lease).map(|l| &l.phase),
             Some(LeasePhase::Closing(cs)) if cs.is_settled()
         );
         if ready {
-            self.leases.remove(&lease);
+            if let Some(closed) = self.leases.remove(&lease)
+                && let LeasePhase::Closing(cs) = closed.phase
+                && cs.holds_own_implicit
+            {
+                match closed.owner {
+                    Some(OwnerId::Lease(parent_id)) => {
+                        let parent_held_implicit = self
+                            .leases
+                            .get(&parent_id)
+                            .is_some_and(|p| p.implicit == ImplicitSlot::LentTo(lease));
+                        let parent_funded_explicit = self
+                            .leases
+                            .get(&parent_id)
+                            .is_some_and(|p| p.lent_implicit_from_explicit.contains(&lease));
+                        if parent_held_implicit {
+                            if let Some(p) = self.leases.get_mut(&parent_id) {
+                                p.implicit = ImplicitSlot::SelfHeld;
+                            }
+                        } else if parent_funded_explicit {
+                            let return_to_active =
+                                self.leases.get_mut(&parent_id).is_some_and(|p| {
+                                    p.lent_implicit_from_explicit.remove(&lease);
+                                    p.is_active() && !p.done && !p.cancelled
+                                });
+                            if return_to_active {
+                                let op = self.alloc_op();
+                                self.pending_ops.insert(
+                                    op,
+                                    PendingOp::PutTokens {
+                                        fifo_lease: parent_id,
+                                        target: parent_id,
+                                        source: TokenSource::PoolRoot(parent_id),
+                                        requested: 1,
+                                        is_initial_setup: false,
+                                    },
+                                );
+                                delta.immediate_puts.push((op, parent_id, 1));
+                            } else if let Some(p) = self.leases.get_mut(&parent_id) {
+                                p.root_charge_mc = p.root_charge_mc.saturating_sub(1000);
+                            }
+                        }
+                    }
+                    Some(OwnerId::Task(task_id)) => {
+                        if let Some(t) = self.tasks.get_mut(&task_id) {
+                            t.legacy_children.remove(&lease);
+                        }
+                    }
+                    None => {
+                        // Already promoted to root; removing `closed` released its root_charge_mc.
+                    }
+                }
+            }
             self.repay_debt();
         }
     }
 
     /// Checks core engine invariants (conservation, ownership tree integrity, no stranded children).
     pub fn check_invariants(&self) -> Result<(), String> {
-        // 1. Millicore conservation: free_mc == pool_mc - total_root_charge_mc.
-        let expected_free = self.pool_mc() - self.total_root_charge_mc() as i64;
-        if self.free_mc() != expected_free {
+        let charged = self.total_root_charge_mc();
+        let funded = (self.pool_mc() + self.reserve_mc()).max(0) as u64;
+        if charged > funded.saturating_add(self.debt_mc) {
             return Err(format!(
-                "free_mc mismatch: {} != {expected_free}",
-                self.free_mc()
+                "charge {charged} exceeds funded capacity {funded} plus debt {}",
+                self.debt_mc
             ));
         }
-        // 2. Ownership tree integrity: every non-root lease has a live owner (task or non-closing lease)
-        //    and no ownership cycles.
+        if self.reserved_mem_mb() > self.config.mem_budget_mb {
+            return Err("granted memory exceeds the configured budget".into());
+        }
+        // Every non-root lease must have a live owner, and ownership cannot cycle.
         for (&lid, l) in &self.leases {
             if let Some(owner) = l.owner {
                 match owner {

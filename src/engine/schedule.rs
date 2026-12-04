@@ -561,6 +561,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     // ------------------------------------------------------------------
     // Remember `owner.in_transit_tokens` is STILL charged to the root (`root_charge_mc`), so
     // `subtree_tokens(root)` already reflects `current_held + in_transit_n`!
+    let mut planned_child_puts: BTreeMap<LeaseId, usize> = BTreeMap::new();
     for &(owner_lid, purpose, n) in &delta.taken_for_routing {
         let root_id = w.root_owner_of(OwnerId::Lease(owner_lid));
         let owner_live = w
@@ -602,12 +603,35 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         if to_child > 0 {
             match purpose {
                 TakePurpose::TransferToChild { child } => {
-                    if w.leases.get(&child).is_some_and(|cl| cl.is_active()) {
-                        plan.routed_takes.push(RoutedTakeAction::PutToChild {
-                            owner: owner_lid,
-                            child,
-                            n: to_child,
-                        });
+                    if let Some(cl) = w.leases.get(&child)
+                        && cl.is_active()
+                    {
+                        let cur = w.committed_tokens_for(child)
+                            + planned_child_puts.get(&child).copied().unwrap_or(0);
+                        let send = to_child.min(cl.want.saturating_sub(cur));
+                        if send > 0 {
+                            plan.routed_takes.push(RoutedTakeAction::PutToChild {
+                                owner: owner_lid,
+                                child,
+                                n: send,
+                            });
+                            *planned_child_puts.entry(child).or_default() += send;
+                        }
+                        let rem = to_child.saturating_sub(send);
+                        if rem > 0 {
+                            if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
+                                plan.routed_takes.push(RoutedTakeAction::ReturnToOwner {
+                                    owner: owner_lid,
+                                    n: rem,
+                                });
+                            } else if let OwnerId::Lease(root_lid) = root_id {
+                                plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
+                                    root: root_lid,
+                                    n: rem,
+                                });
+                                sim_free_mc += (rem as i64) * 1000;
+                            }
+                        }
                     } else if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
                         plan.routed_takes.push(RoutedTakeAction::ReturnToOwner {
                             owner: owner_lid,
@@ -712,7 +736,8 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         if !armed && avail_explicit > 0 {
             for (&clid, cl) in &w.leases {
                 if cl.owner == Some(OwnerId::Lease(plid)) && cl.is_active() {
-                    let cur = cl.held_tokens();
+                    let cur = w.committed_tokens_for(clid)
+                        + planned_child_puts.get(&clid).copied().unwrap_or(0);
                     if cur < cl.want {
                         let need = (cl.want - cur).min(avail_explicit);
                         plan.takes.push(PlannedTake {

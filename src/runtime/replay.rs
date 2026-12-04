@@ -39,6 +39,8 @@ pub fn utc_date_str(wall_ms: u64) -> String {
 
 /// Per-instance append-only `inputs-YYYY-MM-DD-<pid>-<instance_id>.jsonl` writer.
 pub struct InputLogWriter {
+    dir: PathBuf,
+    last_prune_wall_ms: u64,
     file: Option<File>,
     #[cfg(test)]
     pub path: Option<PathBuf>,
@@ -60,12 +62,16 @@ impl InputLogWriter {
         });
         let mut writer = match opened {
             Ok(f) => Self {
+                dir: dir.to_path_buf(),
+                last_prune_wall_ms: header.start_wall_ms,
                 file: Some(f),
                 #[cfg(test)]
                 path: Some(path),
                 gap_count: 0,
             },
             Err(_) => Self {
+                dir: dir.to_path_buf(),
+                last_prune_wall_ms: header.start_wall_ms,
                 file: None,
                 #[cfg(test)]
                 path: None,
@@ -79,6 +85,11 @@ impl InputLogWriter {
     }
 
     pub fn record_packet(&mut self, pkt: &WirePacket) {
+        // Periodically enforce 14-day retention while a long-lived daemon stays running.
+        if pkt.wall_ms.saturating_sub(self.last_prune_wall_ms) >= 3_600_000 {
+            self.last_prune_wall_ms = pkt.wall_ms;
+            prune_old_inputs(&self.dir);
+        }
         if self.file.is_none() {
             return;
         }
@@ -345,6 +356,9 @@ impl Subscriber for OtlpFileSubscriber {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplayReport {
     pub approximate: bool,
+    pub input_log_gaps: usize,
+    pub malformed_lines: usize,
+    pub seq_gaps: usize,
     pub charge_rule: ChargeRule,
     pub packets: usize,
     pub batches: usize,
@@ -353,8 +367,6 @@ pub struct ReplayReport {
     pub leases_granted: usize,
     pub deterministic: bool,
     pub invariant_violations: Vec<String>,
-    pub total_recorded_wait_ms: u64,
-    pub total_replayed_wait_ms: u64,
     pub width_matches: usize,
     pub width_total: usize,
 }
@@ -371,22 +383,45 @@ pub fn replay_inputs_file(path: &Path) -> io::Result<ReplayReport> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad header: {e}")))?;
 
     let mut packets = Vec::new();
+    let mut input_log_gaps = 0usize;
+    let mut malformed_lines = 0usize;
+    let mut seq_gaps = 0usize;
+    let mut expected_seq = 1;
+
     for line in lines {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         if let Ok(pkt) = serde_json::from_str::<WirePacket>(&line) {
+            if pkt.seq != expected_seq {
+                seq_gaps += 1;
+            }
+            expected_seq = pkt.seq.saturating_add(1);
             packets.push(pkt);
+        } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+            && v.get("input_log_gap").is_some()
+        {
+            input_log_gaps += 1;
+            if let Some(s) = v.get("seq").and_then(|x| x.as_u64()) {
+                expected_seq = s.saturating_add(1);
+            }
+        } else {
+            malformed_lines += 1;
         }
     }
 
+    let incomplete = input_log_gaps > 0 || malformed_lines > 0 || seq_gaps > 0;
     let (eff1, report) = run_checked_replay(header.clone(), &packets, false, &HashMap::new());
     let (_, eff2_batches) = engine::replay(&header, &packets);
     let eff2: Vec<Effect> = eff2_batches.into_iter().flatten().collect();
     let deterministic = serde_json::to_vec(&eff1).ok() == serde_json::to_vec(&eff2).ok();
 
     Ok(ReplayReport {
+        approximate: incomplete,
+        input_log_gaps,
+        malformed_lines,
+        seq_gaps,
         deterministic,
         ..report
     })
@@ -399,11 +434,7 @@ pub fn replay_inputs_file(path: &Path) -> io::Result<ReplayReport> {
 pub fn convert_events_jsonl_to_trace(
     path: &Path,
     charge_rule_override: Option<ChargeRule>,
-) -> io::Result<(
-    ServerStartHeader,
-    Vec<WirePacket>,
-    HashMap<ConnId, (usize, u64)>,
-)> {
+) -> io::Result<(ServerStartHeader, Vec<WirePacket>, HashMap<ConnId, usize>)> {
     let f = File::open(path)?;
     let reader = BufReader::new(f);
 
@@ -489,7 +520,7 @@ pub fn convert_events_jsonl_to_trace(
     // Tuple: (wall_ms, tie_order, WireKind)
     let mut timeline: Vec<(u64, u8, WireKind)> = Vec::new();
     let mut next_conn = 1u64;
-    let mut recorded_task_truth: HashMap<ConnId, (usize, u64)> = HashMap::new();
+    let mut recorded_task_truth: HashMap<ConnId, usize> = HashMap::new();
 
     for ev in &raw_events {
         let kind = ev.v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
@@ -566,7 +597,7 @@ pub fn convert_events_jsonl_to_trace(
                     });
             let recorded_width = ev.v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
             if recorded_width > 0 {
-                recorded_task_truth.insert(cid, (recorded_width, wait_ms));
+                recorded_task_truth.insert(cid, recorded_width);
             }
 
             timeline.push((
@@ -761,7 +792,7 @@ fn run_checked_replay(
     header: ServerStartHeader,
     packets: &[WirePacket],
     approximate: bool,
-    recorded_truth: &HashMap<ConnId, (usize, u64)>,
+    recorded_truth: &HashMap<ConnId, usize>,
 ) -> (Vec<Effect>, ReplayReport) {
     let charge_rule = header.config.charge_rule;
     let mut state = EngineState::new(header.config, header.start_wall_ms);
@@ -772,8 +803,6 @@ fn run_checked_replay(
     let mut invariant_violations = Vec::new();
     let mut width_matches = 0usize;
     let mut width_total = 0usize;
-    let mut total_recorded_wait_ms = 0u64;
-    let mut total_replayed_wait_ms = 0u64;
 
     // For approximate events-*.jsonl replay, we track the last SampleMachine op issued so
     // synthetic SampleReady packets (op == 0) can substitute the current live sample op or skip.
@@ -812,13 +841,11 @@ fn run_checked_replay(
                 match frame {
                     crate::engine::wire::ServerFrame::GrantTask { cpus, .. } => {
                         tasks_granted += 1;
-                        if let Some(&(rec_width, rec_wait)) = recorded_truth.get(conn) {
+                        if let Some(&rec_width) = recorded_truth.get(conn) {
                             width_total += 1;
                             if *cpus == rec_width {
                                 width_matches += 1;
                             }
-                            total_recorded_wait_ms =
-                                total_recorded_wait_ms.saturating_add(rec_wait);
                         }
                     }
                     crate::engine::wire::ServerFrame::GrantLease { .. } => {
@@ -826,11 +853,6 @@ fn run_checked_replay(
                     }
                     _ => {}
                 }
-            }
-            if let Effect::Record { record } = e
-                && let crate::engine::effect::EventRecord::Task(tr) = record.as_ref()
-            {
-                total_replayed_wait_ms = total_replayed_wait_ms.saturating_add(tr.wait_ms);
             }
         }
         all_effects.extend(effs);
@@ -844,6 +866,9 @@ fn run_checked_replay(
 
     let report = ReplayReport {
         approximate,
+        input_log_gaps: 0,
+        malformed_lines: 0,
+        seq_gaps: 0,
         charge_rule,
         packets: packets.len(),
         batches,
@@ -852,8 +877,6 @@ fn run_checked_replay(
         leases_granted,
         deterministic: true,
         invariant_violations,
-        total_recorded_wait_ms,
-        total_replayed_wait_ms,
         width_matches,
         width_total,
     };
@@ -878,7 +901,7 @@ mod tests {
         };
         let mut writer = InputLogWriter::open(&dir, "test-1", &header);
         let log_path = writer.path.clone().expect("opened");
-        let packets = vec![
+        let mut packets = vec![
             WirePacket {
                 seq: 1,
                 batch_id: 1,
@@ -938,6 +961,27 @@ mod tests {
                 kind: WireKind::ConnClosed { conn: ConnId(1) },
             },
         ];
+        // A second client disconnects in the same batch as its request.
+        // Splitting this batch would produce an extra grant.
+        let mut request = packets[1].clone();
+        let WireKind::Frame { conn, .. } = &mut request.kind else {
+            unreachable!();
+        };
+        *conn = ConnId(2);
+        let mut disconnect = packets[3].clone();
+        disconnect.kind = WireKind::ConnClosed { conn: ConnId(2) };
+        let mut opened = packets[0].clone();
+        opened.kind = WireKind::ConnOpened {
+            conn: ConnId(2),
+            peer: None,
+        };
+        for (offset, mut packet) in [opened, request, disconnect].into_iter().enumerate() {
+            packet.seq = 5 + offset as u64;
+            packet.batch_id = 5;
+            packet.mono_ms = 600;
+            packet.wall_ms = header.start_wall_ms + 600;
+            packets.push(packet);
+        }
         for p in &packets {
             writer.record_packet(p);
         }
@@ -947,6 +991,7 @@ mod tests {
         assert!(report.deterministic);
         assert!(!report.approximate);
         assert_eq!(report.tasks_granted, 1);
+        assert_eq!(report.batches, 5);
         assert!(report.invariant_violations.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

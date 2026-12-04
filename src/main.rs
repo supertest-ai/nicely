@@ -830,11 +830,9 @@ fn supervise_with_waiter(
         exit(127)
     });
     let pgid = child.id() as i32;
-    if let Some(pk) = runtime::sampler::proc_key_of(pgid) {
-        report(&format!("PGID {pgid} {}", pk.start_time));
-    } else {
-        report(&format!("PGID {pgid}"));
-    }
+    // Emit protocol-1 `PGID <pgid>` so both v0.5.0 and newer servers register crash cleanup;
+    // newer servers resolve `leader_start_time` at their runtime boundary on receipt.
+    report(&format!("PGID {pgid}"));
     on_spawn(pgid);
 
     // Track whether the wrapper itself forwarded a signal, and which signal it forwarded.
@@ -1053,7 +1051,10 @@ fn main() {
             match res {
                 Ok(report) => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                    if !report.deterministic || !report.invariant_violations.is_empty() {
+                    if !report.deterministic
+                        || !report.invariant_violations.is_empty()
+                        || (!events_mode && report.approximate)
+                    {
                         exit(1);
                     }
                 }

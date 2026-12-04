@@ -76,8 +76,10 @@ pub fn assert_safety_invariants(
                 panic!("lease {lid:?} lends implicit slot to missing child {child:?}")
             });
             assert!(
-                !cl.is_closing(),
-                "lease {lid:?} lends implicit slot to closing child {child:?}"
+                cl.owner == Some(OwnerId::Lease(lid))
+                    && (!cl.is_closing()
+                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_own_implicit)),
+                "lease {lid:?} lends its implicit slot without a live or settling child {child:?}"
             );
             assert!(
                 !l.lent_implicit_from_explicit.contains(&child),
@@ -89,8 +91,10 @@ pub fn assert_safety_invariants(
                 panic!("lease {lid:?} has missing child {ch:?} in lent_implicit_from_explicit")
             });
             assert!(
-                !cl.is_closing(),
-                "lease {lid:?} has closing child {ch:?} in lent_implicit_from_explicit"
+                cl.owner == Some(OwnerId::Lease(lid))
+                    && (!cl.is_closing()
+                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_own_implicit)),
+                "lease {lid:?} lends an explicit token without a live or settling child {ch:?}"
             );
         }
         for (&ch, &bytes) in &l.lent_bytes {

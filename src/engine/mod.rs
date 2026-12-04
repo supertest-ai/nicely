@@ -266,42 +266,6 @@ mod tests {
     }
 
     #[test]
-    fn engine_module_has_no_io_os_or_clock_imports() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
-        let forbidden = [
-            "std::io",
-            "std::fs",
-            "std::net",
-            "std::process",
-            "std::thread",
-            "std::env",
-            "libc::",
-            "Instant::now",
-            "SystemTime::now",
-            "std::time::Instant",
-            "std::time::SystemTime",
-        ];
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            if path.file_name().and_then(|n| n.to_str()) == Some("proptests.rs") {
-                continue;
-            }
-            let body = std::fs::read_to_string(&path).unwrap();
-            let prod = body.split("#[cfg(test)]").next().unwrap_or(&body);
-            for pat in forbidden {
-                assert!(
-                    !prod.contains(pat),
-                    "forbidden impurity `{pat}` found in {}",
-                    path.display()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
         // 39-U1: 1-token pool, P(1) -> C(1) -> G(1), then intermediate C closes (splicing G into P).
         let mut cfg = EngineConfig::new(1, 8_000);

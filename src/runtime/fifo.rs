@@ -37,6 +37,7 @@ pub struct FifoManager {
     dir: PathBuf,
     out_tx: mpsc::Sender<WireKind>,
     leases: HashMap<LeaseId, LeaseHandle>,
+    pending_makes: HashMap<OpId, LeaseId>,
 }
 
 impl FifoManager {
@@ -45,44 +46,98 @@ impl FifoManager {
             dir,
             out_tx,
             leases: HashMap::new(),
+            pending_makes: HashMap::new(),
         }
     }
 
-    fn ensure_worker(&mut self, lease: LeaseId) -> &LeaseHandle {
-        self.leases.entry(lease).or_insert_with(|| {
+    fn ensure_worker(&mut self, lease: LeaseId) -> io::Result<&LeaseHandle> {
+        if !self.leases.contains_key(&lease) {
             let (tx, rx) = mpsc::channel::<FifoCmd>();
-            let (wake_rd, wake_wr) = make_pipe().expect("pipe for fifo cancel wakeup");
+            let (wake_rd, wake_wr) = make_pipe()?;
             let hint_fd = std::sync::Arc::new(std::sync::Mutex::new(None));
             let hint_fd_worker = hint_fd.clone();
             let out_tx = self.out_tx.clone();
-            thread::spawn(move || {
-                run_lease_worker(lease, rx, wake_rd, out_tx, hint_fd_worker);
-            });
-            LeaseHandle {
-                tx,
-                wakeup_wr: wake_wr,
-                fifo_fd_for_hint: Some(hint_fd),
+            thread::Builder::new()
+                .name(format!("nicely-fifo-{}", lease.0))
+                .spawn(move || {
+                    run_lease_worker(lease, rx, wake_rd, out_tx, hint_fd_worker);
+                })?;
+            self.leases.insert(
+                lease,
+                LeaseHandle {
+                    tx,
+                    wakeup_wr: wake_wr,
+                    fifo_fd_for_hint: Some(hint_fd),
+                },
+            );
+        }
+        Ok(self.leases.get(&lease).expect("just inserted"))
+    }
+
+    /// Reclaims worker handles whose `MakeFifo` failed (since no `RemoveFifo` will be issued).
+    pub fn on_wire_result(&mut self, kind: &WireKind) {
+        match kind {
+            WireKind::FifoMade { op, .. } => {
+                self.pending_makes.remove(op);
             }
-        })
+            WireKind::OpFailed { op, .. } => {
+                if let Some(lid) = self.pending_makes.remove(op) {
+                    self.leases.remove(&lid);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn make_fifo(&mut self, op: OpId, lease: LeaseId) {
         let path = self.dir.join(format!("l{}.fifo", lease.0));
-        let h = self.ensure_worker(lease);
-        let _ = h.tx.send(FifoCmd::Make { op, path });
+        let result = self.ensure_worker(lease).and_then(|h| {
+            h.tx.send(FifoCmd::Make { op, path })
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "FIFO worker exited"))
+        });
+        match result {
+            Ok(()) => {
+                self.pending_makes.insert(op, lease);
+            }
+            Err(e) => {
+                self.leases.remove(&lease);
+                let _ = self.out_tx.send(WireKind::OpFailed {
+                    op,
+                    error: format!("prepare FIFO worker: {e}"),
+                });
+            }
+        }
     }
 
     pub fn put_tokens(&mut self, op: OpId, lease: LeaseId, n: usize) {
-        let h = self.ensure_worker(lease);
-        // Wake any armed taker so Put is never delayed behind a poll.
-        let b = [1u8; 1];
-        let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
-        let _ = h.tx.send(FifoCmd::Put { op, n });
+        match self.ensure_worker(lease) {
+            Ok(h) => {
+                // Wake any armed taker so Put is never delayed behind a poll.
+                let b = [1u8; 1];
+                let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+                let _ = h.tx.send(FifoCmd::Put { op, n });
+            }
+            Err(e) => {
+                let _ = self.out_tx.send(WireKind::OpFailed {
+                    op,
+                    error: format!("spawn fifo worker: {e}"),
+                });
+            }
+        }
     }
 
     pub fn take_tokens(&mut self, op: OpId, lease: LeaseId, max: usize) {
-        let h = self.ensure_worker(lease);
-        let _ = h.tx.send(FifoCmd::Take { op, max });
+        match self.ensure_worker(lease) {
+            Ok(h) => {
+                let _ = h.tx.send(FifoCmd::Take { op, max });
+            }
+            Err(e) => {
+                let _ = self.out_tx.send(WireKind::OpFailed {
+                    op,
+                    error: format!("spawn fifo worker: {e}"),
+                });
+            }
+        }
     }
 
     pub fn cancel_taker(&self, lease: LeaseId) {
@@ -168,7 +223,7 @@ fn run_lease_worker(
                             op,
                             error: format!("invalid fifo path: {e}"),
                         });
-                        continue;
+                        return;
                     }
                 };
                 if unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) } != 0 {
@@ -176,7 +231,7 @@ fn run_lease_worker(
                         op,
                         error: format!("mkfifo: {}", io::Error::last_os_error()),
                     });
-                    continue;
+                    return;
                 }
                 let open_res = OpenOptions::new()
                     .read(true)
@@ -206,12 +261,14 @@ fn run_lease_worker(
                         });
                     }
                     Err(e) => {
-                        // ADR §2 P1 #1: atomic rollback — unlink created path before OpFailed!
+                        // ADR §2 P1 #1: atomic rollback — unlink created path before OpFailed,
+                        // and exit worker so descriptors/thread are never leaked.
                         let _ = std::fs::remove_file(&path);
                         let _ = out_tx.send(WireKind::OpFailed {
                             op,
                             error: format!("open fifo: {e}"),
                         });
+                        return;
                     }
                 }
             }

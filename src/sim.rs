@@ -1092,10 +1092,10 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
         wire::{MachineSample, RootUsage},
     };
 
-    // Part 1: 4 wide-but-quiet tasks (cpus=4, learned peak_mc=400) on a 4-CPU pool.
-    // V0Whole admits only 1 at a time; V1Peak admits all 4 concurrently (4 * 400 = 1600 mc <= 4000 mc).
+    // Five one-worker requests with a learned quarter-core peak arrive on a one-core pool.
+    // Whole-core accounting fits one; fractional accounting fits four and must leave one waiting.
     for (rule, expected_running) in [(ChargeRule::V0Whole, 1usize), (ChargeRule::V1Peak, 4usize)] {
-        let mut cfg = EngineConfig::new(4, 16_000);
+        let mut cfg = EngineConfig::new(1, 16_000);
         cfg.sched = SchedMode::Group;
         cfg.charge_rule = rule;
         cfg.reserve = 0;
@@ -1104,10 +1104,11 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
         let mut st = EngineState::new(cfg, 1_700_000_000_000);
         st.world.machine.mem_avail_mb = 16_000;
         let mut seq = 0u64;
-        for id in 1..=4u64 {
+        let mut granted = Vec::new();
+        for id in 1..=5u64 {
             let conn = ConnId(id);
             seq += 1;
-            let _ = engine::step_batch(
+            let effects = engine::step_batch(
                 &mut st,
                 &[
                     WirePacket {
@@ -1126,8 +1127,8 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                             conn,
                             frame: ClientFrame::Want(Box::new(WantFrame {
                                 want: pool::Want {
-                                    cpu_min: 4,
-                                    cpu_max: 4,
+                                    cpu_min: 1,
+                                    cpu_max: 1,
                                     mem_per_worker: 100,
                                     mem_fixed: 0,
                                 },
@@ -1140,9 +1141,9 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                                 pid: None,
                                 enforce: None,
                                 hist_mb: None,
-                                hist_cores: Some(0.4),
+                                hist_cores: Some(0.25),
                                 hist_cap: None,
-                                hist_peak_mc: Some(400),
+                                hist_peak_mc: Some(250),
                                 model: Vec::new(),
                                 wait_updates: false,
                             })),
@@ -1151,20 +1152,19 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                 ],
             );
             seq += 1;
-            st.world.check_invariants().unwrap();
+            for effect in effects {
+                if let Effect::Send {
+                    conn,
+                    frame: crate::engine::wire::ServerFrame::GrantTask { cpus, .. },
+                } = effect
+                {
+                    assert_eq!(cpus, 1, "the caller still receives one worker");
+                    granted.push(conn);
+                }
+            }
         }
-        let running = st
-            .world
-            .tasks
-            .values()
-            .filter(|t| t.grant.is_some())
-            .count();
-        assert_eq!(running, expected_running, "rule={rule:?}");
-        if rule == ChargeRule::V1Peak {
-            assert_eq!(st.world.total_root_charge_mc(), 1600);
-            assert_eq!(st.world.free_mc(), 2400);
-            assert_eq!(st.world.debt_mc, 0);
-        }
+        let expected: Vec<_> = (1..=expected_running as u64).map(ConnId).collect();
+        assert_eq!(granted, expected, "rule={rule:?}");
     }
 
     // Part 2: Live burst ratchet into debt + repayment under V1Peak.

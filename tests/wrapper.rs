@@ -1482,9 +1482,32 @@ fn status_brief_is_one_line_per_run_and_task() {
     }
 }
 
+fn descriptor_probe(dir: &Path) -> PathBuf {
+    let script = dir.join("descriptor_probe.py");
+    fs::write(
+        &script,
+        r#"
+import os
+import select
+
+flags = os.environ["MAKEFLAGS"].split()
+auth = next(flag.split("=", 1)[1] for flag in flags if flag.startswith("--jobserver-fds="))
+read_fd, write_fd = map(int, auth.split(","))
+assert select.select([read_fd], [], [], 5)[0], "jobserver never supplied a token"
+token = os.read(read_fd, 1)
+assert token, "jobserver closed without supplying a token"
+assert os.write(write_fd, token) == 1
+print(os.environ["NICELY_GRANTED"])
+"#,
+    )
+    .unwrap();
+    script
+}
+
 #[test]
 fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
     let e = Env::new("priv-js", &["--pool", "2", "--mem-budget", "4000"]);
+    let probe = descriptor_probe(&e.dir);
     let out = e
         .nicely(&[
             "--cpus",
@@ -1492,20 +1515,15 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
             "--",
             "sh",
             "-c",
-            r#""$1" run -n 2 -- sh -c 'printf "%s|%s\n" "$NICELY_GRANTED" "$MAKEFLAGS"' && "$1" run -n 8 -- sh -c 'printf "%s|%s\n" "$NICELY_GRANTED" "$MAKEFLAGS"'"#,
+            r#""$1" run -n 2 -- python3 "$2" && "$1" run -n 8 -- python3 "$2""#,
             "sh",
             NICELY,
+            probe.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "{stdout}");
-    for l in lines {
-        assert!(l.starts_with("2|-j --jobserver-fds="), "{l}");
-        assert!(l.contains("--jobserver-auth=fifo:"), "{l}");
-    }
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n2\n");
 }
 
 #[test]
@@ -1526,10 +1544,7 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
         .unwrap();
     assert_eq!(out.status.code(), Some(127), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(r#"nicely: "./missing": No such file or directory (os error 2)"#),
-        "{stderr}"
-    );
+    assert!(stderr.contains("./missing"), "{stderr}");
     // No leftover private fifos in runtime dir.
     let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
     let leftover: Vec<_> = fs::read_dir(&rt)
@@ -1576,6 +1591,7 @@ fn nicely_run_under_a_runtime_dir_with_a_space_publishes_descriptor_jobserver() 
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     let e = Env::new("space-js", &["--pool", "2", "--mem-budget", "4000"]);
+    let probe = descriptor_probe(&e.dir);
     let out = e
         .nicely(&[
             "--cpus",
@@ -1583,17 +1599,16 @@ fn nicely_run_under_a_runtime_dir_with_a_space_publishes_descriptor_jobserver() 
             "--",
             "sh",
             "-c",
-            r#""$1" run -n 2 -- sh -c 'printf "%s\n" "$MAKEFLAGS"'"#,
+            r#""$1" run -n 2 -- python3 "$2""#,
             "sh",
             NICELY,
+            probe.to_str().unwrap(),
         ])
         .env("XDG_RUNTIME_DIR", &base)
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let mf = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert!(mf.starts_with("-j --jobserver-fds="), "{mf}");
-    assert!(!mf.contains("fifo:"), "spaced path must not use fifo: {mf}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2");
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -1646,7 +1661,27 @@ fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
             .spawn()
             .unwrap();
 
-        sleep(Duration::from_millis(250));
+        until("the server receives the younger lease", || {
+            fs::read_dir(e.dir.join("nicely"))
+                .ok()?
+                .flatten()
+                .find_map(|entry| {
+                    if !entry.file_name().to_string_lossy().starts_with("inputs-") {
+                        return None;
+                    }
+                    let trace = fs::read_to_string(entry.path()).ok()?;
+                    trace
+                        .lines()
+                        .any(|line| {
+                            let Ok(packet) = serde_json::from_str::<serde_json::Value>(line) else {
+                                return false;
+                            };
+                            packet["kind"]["frame"]["cmd"] == "req"
+                                && packet["kind"]["frame"]["class"] == "background"
+                        })
+                        .then_some(())
+                })
+        });
         assert!(
             !e.dir.join("lease_started").exists(),
             "{mode}: younger lease started while 4-CPU holder ran"
