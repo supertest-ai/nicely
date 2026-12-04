@@ -2344,7 +2344,10 @@ impl Server {
 
 /// A WANT line's model: "serial:work:spread" per run, comma-separated; a malformed run is dropped.
 fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
-    v.split(',')
+    // The latest runs, no more than a history keeps: a line's length never sizes the record.
+    let runs: Vec<&str> = v.split(',').collect();
+    runs[runs.len().saturating_sub(wrapper::history::KEEP)..]
+        .iter()
         .filter_map(|run| {
             let mut f = run.split(':');
             let (s, p, w) = (f.next()?, f.next()?, f.next()?);

@@ -1056,7 +1056,7 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
 pub(crate) mod history {
     use std::path::PathBuf;
 
-    const KEEP: usize = 10;
+    pub(crate) const KEEP: usize = 10;
 
     fn path(key: &str) -> PathBuf {
         let name: String = key
