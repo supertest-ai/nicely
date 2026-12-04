@@ -90,9 +90,9 @@ the whole machine is doing.
   older run's, may still wait for what a backfill holds. Tasks whose end is unknown count as
   coming back one at a time: overdue ones first (they're due any moment), in the order they were
   due, then those with no history after every known end, in arrival order. If they end in another
-  order, the head may wait for the one the timeline expected, never longer. Each pass plans against
-  the timeline as it stands, so backfills started in different passes may both count on the same
-  unknown end.
+  order, the head may wait for the one the timeline expected, never longer. A task started in what
+  the head's minimum leaves counts as coming back only after the head starts, while that head
+  waits, so a later pass can't spend the same CPUs again.
 - **Runs finish in arrival order.** Each `moon run` (or `NICELY_GROUP`) is a run. Runs are ordered
   oldest first, and within a run the longest expected task goes first (Graham's LPT rule). So one
   agent's check isn't stretched by another's small tasks filling every gap.

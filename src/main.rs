@@ -1138,7 +1138,9 @@ impl Server {
     /// history, or overdue) come back one at a time: overdue ones first, in the order they were due,
     /// and those with no history after every known end, in arrival order. As in
     /// EASY, that guarantee is against the timeline: if they end in another order, the head may wait
-    /// for the one the timeline expected, never longer.
+    /// for the one the timeline expected, never longer. A task started in what the head's minimum
+    /// leaves was let in on the grounds that it runs on past the head's start: while that head
+    /// waits, it counts as coming back after everything, so later passes never spend it again.
     ///
     /// Starting narrow can't be undone (a worker count is fixed for the run), but waiting for more
     /// CPUs leaves the ones that are free unused. In the benchmark's simulation (src/sim.rs), heads
@@ -1165,6 +1167,13 @@ impl Server {
                         Some(e) if e <= now => 0,
                         Some(_) => 1,
                         None => 2,
+                    };
+                    // Started in what this head's minimum leaves: it was let in on the grounds
+                    // that it runs on past the head's start, so it comes back after everything.
+                    let order = if t.rec.past_head == Some(head) {
+                        3
+                    } else {
+                        order
                     };
                     Some((order, end, id, g))
                 })
@@ -1264,6 +1273,7 @@ impl Server {
                         unused_mem.saturating_sub(g.mem),
                     );
                     self.admit(id, g, Some(head));
+                    self.tasks.get_mut(&id).unwrap().rec.past_head = Some(head);
                     continue;
                 }
                 let spare = if older {
