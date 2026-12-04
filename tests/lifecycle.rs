@@ -671,7 +671,7 @@ fn a_failed_fifo_request_ends_and_the_next_lease_gets_the_pool() {
     let e = Env::new("fifo-fail", &["--pool", "2", "--reserve", "0"]);
     // A directory at the FIFO path makes creation fail even when running as root.
     let runtime = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
-    fs::create_dir(runtime.join("l1.fifo")).unwrap();
+    fs::create_dir(runtime.join(format!("l{}-1.fifo", e.server.id()))).unwrap();
 
     let request = || {
         let mut stream = UnixStream::connect(e.dir.join("s")).unwrap();

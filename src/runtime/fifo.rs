@@ -86,7 +86,9 @@ impl FifoManager {
     }
 
     pub fn make_fifo(&mut self, op: OpId, lease: LeaseId) {
-        let path = self.dir.join(format!("l{}.fifo", lease.0));
+        let path = self
+            .dir
+            .join(format!("l{}-{}.fifo", std::process::id(), lease.0));
         let result = self.ensure_worker(lease).and_then(|h| {
             h.tx.send(FifoCmd::Make { op, path })
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "FIFO worker exited"))
