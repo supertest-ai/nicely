@@ -11,8 +11,13 @@
 //! it background QoS, with the controller fed all of it (v0.4.1) or only what competes, and counts
 //! the competing CPU-seconds starved. `cargo test sim_ -- --nocapture` prints the tables; the second
 //! over 3 seeds, and over all 21 with `--ignored`.
-use super::*;
+use crate::engine::types::{ConnId, EngineConfig, PriorityClass, SchedMode, TaskId};
+use crate::engine::wire::{ClientFrame, MachineSample, WantFrame, WireKind, WirePacket};
+use crate::engine::world::PendingOp;
+use crate::engine::{EngineState, step_batch};
+use crate::pool::{self, ChargeRule};
 use crate::wrapper::history;
+use std::collections::HashMap;
 
 /// Widths the sweep measured.
 const WIDTHS: [usize; 7] = [2, 4, 6, 8, 12, 16, 24];
@@ -273,30 +278,41 @@ fn scenario_fed(
     outside: Option<Outside>,
 ) -> Outcome {
     let cores = outside.map_or(24, |o| o.cores);
-    let mut s = Server::new(cores, 0);
-    s.feedback = outside.is_some();
-    s.easy = true;
-    s.grouped = grouped;
-    s.mem_budget = 9000;
-    s.os_avail_mb = || 64_000;
+    let mut cfg = EngineConfig::new(cores, 9_000);
+    cfg.feedback = outside.is_some();
+    cfg.sched = if grouped {
+        SchedMode::Group
+    } else {
+        SchedMode::Easy
+    };
+    cfg.charge_rule = ChargeRule::V0Whole;
+    cfg.reserve = 0;
+    cfg.idle_exit_s = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    s.world.machine.mem_avail_mb = 64_000;
     if pool != cores {
-        s.resize(pool);
+        s.world.pool_cpus = pool;
     }
-    let base = Instant::now();
-    let mut peers = vec![];
-    // (run, spec index) -> state; ids are run * 100 + index.
+    let mut seq = 0u64;
+    let mut batch_id = 0u64;
+    // (run, spec index) -> state; sim keys are run * 100 + index, mapped to ConnId/TaskId.
     let mut asked = std::collections::HashSet::new();
-    let mut ends: HashMap<u64, f64> = HashMap::new(); // running: id -> end (s)
-    let mut noise: HashMap<u64, f64> = HashMap::new(); // running: id -> its time factor
-    let mut done: HashMap<u64, f64> = HashMap::new(); // finished: id -> end (s)
-    let mut began: HashMap<u64, f64> = HashMap::new(); // running: id -> start (s)
+    let mut key_to_task: HashMap<u64, (ConnId, TaskId)> = HashMap::new();
+    let mut ends: HashMap<u64, f64> = HashMap::new(); // running: sim_id -> end (s)
+    let mut noise: HashMap<u64, f64> = HashMap::new(); // running: sim_id -> its time factor
+    let mut done: HashMap<u64, f64> = HashMap::new(); // finished: sim_id -> end (s)
+    let mut began: HashMap<u64, f64> = HashMap::new(); // running: sim_id -> start (s)
     let (mut next_tick, mut starved, mut pool_s, mut resizes) = (1.0f64, 0.0, 0.0, 0);
     let mut acc = (0.0f64, 0.0f64, 0.0f64); // CPU-s this second: ours, competing, yielding
     let id = |r: usize, i: usize| (r * 100 + i) as u64;
     let total = starts.len() * specs.len();
     let (mut t, mut idle_fit, mut used, mut granted) = (0.0f64, 0.0, 0.0, 0.0);
     while done.len() < total {
-        s.clock = Some(base + Duration::from_secs_f64(t));
+        let mono_ms = (t * 1000.0).round() as u64;
+        let wall_ms = 1_700_000_000_000 + mono_ms;
+        batch_id += 1;
+        let mut batch: Vec<WirePacket> = Vec::new();
+
         // Finished tasks give their grants back and record their history.
         let mut finished: Vec<(u64, f64)> = ends
             .iter()
@@ -304,11 +320,12 @@ fn scenario_fed(
             .map(|(&id, &e)| (id, e))
             .collect();
         finished.sort_by_key(|&(id, _)| id);
-        for (tid, end) in finished {
-            let spec = &specs[tid as usize % 100];
-            let g = s.tasks[&tid].grant.unwrap();
+        for (sim_id, end) in finished {
+            let spec = &specs[sim_id as usize % 100];
+            let (conn, tid) = key_to_task[&sim_id];
+            let g = s.world.tasks[&tid].grant.unwrap();
             let (wall, cpu, peak) = spec.model.at(g.cpus);
-            let f = noise[&tid];
+            let f = noise[&sim_id];
             let (wall, cpu) = (wall * f, cpu * f);
             hist.entry(spec.name).or_default().push(history::Run {
                 failed: false,
@@ -323,12 +340,30 @@ fn scenario_fed(
             if h.len() > 10 {
                 h.remove(0);
             }
-            s.tasks.get_mut(&tid).unwrap().done = true;
-            s.end_task(tid);
-            ends.remove(&tid);
-            done.insert(tid, end);
+            seq += 1;
+            batch.push(WirePacket {
+                seq,
+                batch_id,
+                mono_ms,
+                wall_ms,
+                kind: WireKind::Frame {
+                    conn,
+                    frame: ClientFrame::Done,
+                },
+            });
+            seq += 1;
+            batch.push(WirePacket {
+                seq,
+                batch_id,
+                mono_ms,
+                wall_ms,
+                kind: WireKind::ConnClosed { conn },
+            });
+            ends.remove(&sim_id);
+            done.insert(sim_id, end);
         }
         // Runs that have started ask for every task whose dependency is done.
+        let mut newly_asked = Vec::new();
         for (r, &st) in starts.iter().enumerate().filter(|(_, st)| **st <= t) {
             for (i, spec) in specs.iter().enumerate() {
                 let ready = spec.dep.is_none_or(|d| {
@@ -337,51 +372,136 @@ fn scenario_fed(
                 });
                 if ready && asked.insert(id(r, i)) {
                     let _ = st;
-                    want(&mut s, &mut peers, id(r, i), r, spec, hist);
+                    let sim_id = id(r, i);
+                    let conn = ConnId(sim_id + 1);
+                    let want_frame = build_want_frame(r, spec, hist);
+                    seq += 1;
+                    batch.push(WirePacket {
+                        seq,
+                        batch_id,
+                        mono_ms,
+                        wall_ms,
+                        kind: WireKind::ConnOpened { conn, peer: None },
+                    });
+                    seq += 1;
+                    batch.push(WirePacket {
+                        seq,
+                        batch_id,
+                        mono_ms,
+                        wall_ms,
+                        kind: WireKind::Frame {
+                            conn,
+                            frame: ClientFrame::Want(Box::new(want_frame)),
+                        },
+                    });
+                    newly_asked.push((sim_id, conn));
                 }
             }
         }
-        // A controller sample for each second gone by.
+        // A controller sample for each second gone by (folded before scheduling, matching v0.5.0).
         while let Some(o) = outside.filter(|_| next_tick <= t) {
-            let before = s.pool;
+            let before = s.world.pool_cpus;
             let (ours, comp, y) = acc;
-            s.feed(
-                ours + comp + y,
-                ours,
-                if o.arm == Arm::Subtract { y } else { 0.0 },
+            let op = s.world.alloc_op();
+            s.world
+                .pending_ops
+                .insert(op, PendingOp::SampleMachine { roots: vec![] });
+            seq += 1;
+            batch.push(WirePacket {
+                seq,
+                batch_id,
+                mono_ms,
+                wall_ms,
+                kind: WireKind::Sampled {
+                    op,
+                    sample: MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: ((ours + comp + y) * 1000.0).round() as u64,
+                        ours_mc: (ours * 1000.0).round() as u64,
+                        yielding_mc: if o.arm == Arm::Subtract {
+                            (y * 1000.0).round() as u64
+                        } else {
+                            0
+                        },
+                        per_root: vec![],
+                        fifo_free_hint: vec![],
+                        mem_avail_mb: 64_000,
+                        mem_pressure: false,
+                        pressure_label: "normal".into(),
+                        load1: ours + comp + y,
+                        psi_cpu_pct: None,
+                        run_liveness: vec![],
+                    },
+                },
+            });
+            // Fold just the observation through WorldState to track per-second pool_s/resizes
+            // identically when multiple ticks elapse in one step, without running schedule early.
+            let pkt = batch.pop().unwrap();
+            let mut d = crate::engine::world::WorldDelta::default();
+            let facts = crate::engine::session::project_wire(
+                &mut s.sessions,
+                &pkt,
+                &s.world.config.version.clone(),
+                s.world.config.protocol,
+                s.world.config.pid,
             );
-            resizes += (s.pool != before) as usize;
-            pool_s += s.pool as f64;
+            for f in facts {
+                s.world.apply_fact(f, &mut d);
+            }
+            resizes += (s.world.pool_cpus != before) as usize;
+            pool_s += s.world.pool_cpus as f64;
             next_tick += 1.0;
             acc = (0.0, 0.0, 0.0);
         }
-        let before = s.free;
-        s.schedule_tasks();
+
+        let before_free = s.world.free_mc();
+        if !batch.is_empty() {
+            step_batch(&mut s, &batch);
+        }
+        // Record newly assigned TaskIds for newly asked connections.
+        for (sim_id, conn) in newly_asked {
+            if let Some(crate::engine::session::ConnRole::Task(tid)) = s.sessions.role_of(conn) {
+                key_to_task.insert(sim_id, (conn, tid));
+            }
+        }
         // Scheduling never grants CPUs it doesn't have (a shrunk pool may already owe some).
-        assert!(s.free >= before.min(0), "overdrawn: {before} -> {}", s.free);
-        let mut started: Vec<u64> = s
-            .tasks
+        assert!(
+            s.world.free_mc() >= before_free.min(0),
+            "overdrawn: {before_free} -> {}",
+            s.world.free_mc()
+        );
+        let mut started: Vec<u64> = key_to_task
             .iter()
-            .filter(|(id, t)| t.grant.is_some() && !ends.contains_key(id))
-            .map(|(id, _)| *id)
+            .filter_map(|(&sim_id, &(_, tid))| {
+                let task = s.world.tasks.get(&tid)?;
+                (task.grant.is_some() && !ends.contains_key(&sim_id)).then_some(sim_id)
+            })
             .collect();
         started.sort();
-        for tid in started {
-            let task = &s.tasks[&tid];
+        for sim_id in started {
+            let (_, tid) = key_to_task[&sim_id];
+            let task = &s.world.tasks[&tid];
             if let Some(g) = task.grant {
-                let spec = &specs[tid as usize % 100];
-                assert!(g.cpus >= 1 && g.cpus <= s.pool, "{} got {g:?}", spec.name);
+                let spec = &specs[sim_id as usize % 100];
+                assert!(
+                    g.cpus >= 1 && g.cpus <= s.world.pool_cpus,
+                    "{} got {g:?}",
+                    spec.name
+                );
                 let (wall, cpu, _) = spec.model.at(g.cpus);
                 let f = rng.factor();
-                noise.insert(tid, f);
+                noise.insert(sim_id, f);
                 let (wall, cpu) = (wall * f, cpu * f);
-                ends.insert(tid, t + wall);
-                began.insert(tid, t);
+                ends.insert(sim_id, t + wall);
+                began.insert(sim_id, t);
                 used += cpu;
                 granted += wall * g.cpus as f64;
             }
         }
-        assert!(s.reserved_mb() <= s.mem_budget, "memory over the budget");
+        assert!(
+            s.world.reserved_mem_mb() <= s.world.config.mem_budget_mb,
+            "memory over the budget"
+        );
         // A burst starting, the outside's step and the controller's next sample change the rates.
         let bursts = ends
             .keys()
@@ -401,21 +521,26 @@ fn scenario_fed(
         assert!(
             t < 3600.0,
             "still running at {t:.1} s: {:?}",
-            s.waiting_tasks()
+            crate::engine::schedule::unified_queue(&s.world)
         );
         assert!(
             next < f64::MAX || done.len() == total,
             "stuck at {t:.1} s with nothing running: {:?}",
-            s.waiting_tasks()
+            crate::engine::schedule::unified_queue(&s.world)
         );
         // Until then: CPUs idle while some waiting task's minimum fits them.
-        let free = s.free.max(0) as usize;
-        let free_mem = s.free_mem(64_000);
-        let fits = s.waiting_tasks().iter().any(|w| {
-            let want = s.tasks[w].want;
-            let lo = want.cpu_min.min(s.pool);
-            lo <= free && want.mem_fixed + lo * want.mem_per_worker <= free_mem
-        });
+        let free = (s.world.free_mc().max(0) / 1000) as usize;
+        let free_mem = s.world.free_mem_mb();
+        let fits = crate::engine::schedule::unified_queue(&s.world)
+            .iter()
+            .any(|&q| match q {
+                crate::engine::types::QueueId::Task(tid) => {
+                    let want = s.world.tasks[&tid].want.want;
+                    let lo = want.cpu_min.min(s.world.pool_cpus);
+                    lo <= free && want.mem_fixed + lo * want.mem_per_worker <= free_mem
+                }
+                _ => false,
+            });
         if fits && next < f64::MAX {
             idle_fit += free as f64 * (next - t);
         }
@@ -423,11 +548,12 @@ fn scenario_fed(
             let dt = next - t;
             let ours: f64 = ends
                 .keys()
-                .map(|id| {
-                    let w = s.tasks[id].grant.unwrap().cpus;
-                    specs[*id as usize % 100]
+                .map(|sim_id| {
+                    let (_, tid) = key_to_task[sim_id];
+                    let w = s.world.tasks[&tid].grant.unwrap().cpus;
+                    specs[*sim_id as usize % 100]
                         .model
-                        .rate(w, t, began[id], noise[id])
+                        .rate(w, t, began[sim_id], noise[sim_id])
                 })
                 .sum();
             let (want, yielding) = match o.step {
@@ -464,14 +590,7 @@ fn scenario_fed(
 }
 
 /// A request as the wrapper makes it: memory and duration from history, as the server takes it.
-fn want(
-    s: &mut Server,
-    peers: &mut Vec<UnixStream>,
-    id: u64,
-    run: usize,
-    spec: &Spec,
-    hist: &Histories,
-) {
+fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
     let h = hist.get(spec.name).map(Vec::as_slice).unwrap_or_default();
     let per_worker = spec.per > 0;
     let mut want = pool::Want {
@@ -488,38 +607,28 @@ fn want(
             want.mem_fixed = mb;
         }
     }
-    let (a, b) = UnixStream::pair().unwrap();
-    peers.push(b);
-    s.seq += 1;
-    let task = Task {
+    let hist_peak_mc = h
+        .iter()
+        .filter(|r| !r.failed && !r.killed)
+        .filter_map(|r| r.peak_mc)
+        .max();
+    WantFrame {
         want,
-        rank: 1,
-        class: "gate".into(),
-        grant: None,
-        stream: a,
-        pgid: None,
-        done: false,
-        peak_kb: 0,
-        cpu_ms: None,
-        seq: s.seq,
-        asked: s.now(),
+        class: PriorityClass::Gate,
         est_ms: history::duration(h),
-        started: None,
         group: format!("run{run}"),
-        info: TaskInfo {
-            task: spec.name.into(),
-            run: format!("run{run}"),
-            hist_mb,
-            hist_cores: history::cores(h),
-            hist_cap: history::cap(h),
-            model: history::model(h),
-            ..Default::default()
-        },
-        blocked: None,
-        rec: Default::default(),
-    };
-    s.tasks.insert(id, task);
-    s.join_group(id);
+        task: spec.name.into(),
+        run: format!("run{run}"),
+        thread: None,
+        pid: None,
+        enforce: None,
+        hist_mb,
+        hist_cores: history::cores(h),
+        hist_cap: history::cap(h),
+        hist_peak_mc,
+        model: history::model(h),
+        wait_updates: false,
+    }
 }
 
 /// xorshift64*: a seeded source of variation, so every run of the simulation is the same.
@@ -644,17 +753,69 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
                 fixed: 0,
                 dep: None,
             };
-            let mut s = Server::new(8, 0);
-            (s.easy, s.grouped, s.mem_budget) = (true, true, 9000);
-            s.os_avail_mb = || 64_000;
-            let mut peers = vec![];
+            let mut cfg = EngineConfig::new(8, 9_000);
+            cfg.sched = SchedMode::Group;
+            cfg.charge_rule = ChargeRule::V0Whole;
+            cfg.reserve = 0;
+            cfg.idle_exit_s = 0;
+            let mut s = EngineState::new(cfg, 1_700_000_000_000);
+            s.world.machine.mem_avail_mb = 64_000;
+            let mut seq = 0u64;
             if narrow {
-                want(&mut s, &mut peers, 1, 0, &blocker, &hist);
-                s.schedule_tasks();
+                let wf = build_want_frame(0, &blocker, &hist);
+                seq += 1;
+                let p1 = WirePacket {
+                    seq,
+                    batch_id: 1,
+                    mono_ms: 0,
+                    wall_ms: 1_700_000_000_000,
+                    kind: WireKind::ConnOpened {
+                        conn: ConnId(1),
+                        peer: None,
+                    },
+                };
+                seq += 1;
+                let p2 = WirePacket {
+                    seq,
+                    batch_id: 1,
+                    mono_ms: 0,
+                    wall_ms: 1_700_000_000_000,
+                    kind: WireKind::Frame {
+                        conn: ConnId(1),
+                        frame: ClientFrame::Want(Box::new(wf)),
+                    },
+                };
+                step_batch(&mut s, &[p1, p2]);
             }
-            want(&mut s, &mut peers, 2, 1, &spec, &hist);
-            s.schedule_tasks();
-            let w = s.tasks[&2].grant.expect("started").cpus;
+            let wf = build_want_frame(1, &spec, &hist);
+            seq += 1;
+            let p1 = WirePacket {
+                seq,
+                batch_id: 2,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::ConnOpened {
+                    conn: ConnId(2),
+                    peer: None,
+                },
+            };
+            seq += 1;
+            let p2 = WirePacket {
+                seq,
+                batch_id: 2,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Frame {
+                    conn: ConnId(2),
+                    frame: ClientFrame::Want(Box::new(wf)),
+                },
+            };
+            step_batch(&mut s, &[p1, p2]);
+            let Some(crate::engine::session::ConnRole::Task(tid)) = s.sessions.role_of(ConnId(2))
+            else {
+                panic!("task not bound");
+            };
+            let w = s.world.tasks[&tid].grant.expect("started").cpus;
             let (wall, cpu, _) = model.at(w);
             hist.entry("suite").or_default().push(history::Run {
                 failed: false,

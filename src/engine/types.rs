@@ -242,7 +242,7 @@ impl EngineConfig {
             shrink_dwell: 5,
             grow_dwell: 15,
             band: 2,
-            ema_alpha: 0.25,
+            ema_alpha: 0.095,
         }
     }
 }
