@@ -727,7 +727,8 @@ struct Server {
     /// Each group (run) seen recently.
     groups: HashMap<String, Group>,
     /// The task at the head of the queue and its reservation, from the last scheduling pass.
-    head: Option<(u64, Option<Instant>)>,
+    /// The head waits for that grant (easy/group; None: its minimum, or it can't fit).
+    head: Option<(u64, Option<Instant>, Option<pool::Grant>)>,
     mem_budget: usize,
     /// The memory the OS reports available, MB: the machine, read when scheduling. Tests fix it, so
     /// their verdicts never depend on the host they run on.
@@ -875,7 +876,7 @@ impl Server {
                     .shortfall(*id, need, avail)
                     .unwrap_or(("cpu", "its minimum doesn't fit".into()));
                 self.set_blocked(*id, b);
-                self.head = Some((*id, None));
+                self.head = Some((*id, None, None));
                 for &later in &ids[n + 1..] {
                     let b = self.held(*id, later, "waits behind the head (FIFO)".into());
                     self.set_blocked(later, b);
@@ -1027,7 +1028,7 @@ impl Server {
     /// A task behind the head that doesn't fit now either waits for the head (only the head waits
     /// for resources as such), unless a backstop is what keeps it out.
     fn behind(&self, head: u64, id: u64, avail: usize, then: &str) -> (&'static str, String) {
-        match self.shortfall(id, self.rigid(id), avail) {
+        match self.shortfall(id, self.grant_at(id, self.widths(id).0), avail) {
             Some(b) if b.0 == "backstop" => b,
             Some((_, why)) => self.held(head, id, format!("{why}; {then}")),
             None => self.held(head, id, then.into()),
@@ -1038,63 +1039,111 @@ impl Server {
         self.tasks.get_mut(&id).unwrap().blocked = Some(b);
     }
 
-    /// A rigid request: its full width, clamped to the pool as it is now (a task wider than the
-    /// governed share starts at the share's width rather than wait for outside load to go). Its
-    /// memory stays that of its declared width (clamped to the budget): a command that ignores
-    /// {cpus} still runs all its workers, and a narrowed memory grant would get it killed.
-    fn rigid(&self, id: u64) -> pool::Grant {
-        let w = &self.tasks[&id].want;
-        let declared = w.cpu_max.min(self.ctl.nominal).max(1);
+    /// The widths an easy/group request may run at, lo..=hi: its range, no wider than the machine,
+    /// the pool as it is now (a task wider than the governed share starts at the share's width
+    /// rather than wait for outside load to go), or the cores its history says it uses (already
+    /// with a quarter's headroom, rounded up; never below its declared minimum). A rigid request
+    /// (min == max) keeps its one width, clamped like the rest.
+    fn widths(&self, id: u64) -> (usize, usize) {
+        let t = &self.tasks[&id];
+        let w = &t.want;
+        let used = t
+            .info
+            .hist_cores
+            .map_or(w.cpu_max, |c| (c.ceil() as usize).max(w.cpu_min));
+        let hi = w
+            .cpu_max
+            .min(used)
+            .min(self.ctl.nominal)
+            .min(self.pool)
+            .max(1);
+        (w.cpu_min.min(hi), hi)
+    }
+
+    /// The grant at width `w`: memory for `w` workers, but never less than for its declared minimum
+    /// (up to the machine), clamped to the budget. A command that ignores {cpus} still runs its
+    /// minimum's workers, so a request narrowed below it (by a shrunk pool) mustn't be killed.
+    fn grant_at(&self, id: u64, w: usize) -> pool::Grant {
+        let want = &self.tasks[&id].want;
+        let floor = want.cpu_min.min(self.ctl.nominal);
         pool::Grant {
-            cpus: declared.min(self.pool),
-            mem: (w.mem_fixed + declared * w.mem_per_worker).min(self.mem_budget),
+            cpus: w,
+            mem: (want.mem_fixed + w.max(floor) * want.mem_per_worker).min(self.mem_budget),
         }
     }
 
-    /// EASY backfilling (Lifka 1995): start waiting tasks in order while each one's whole request
-    /// fits. When the head doesn't, give it a reservation: the earliest expected end of running tasks
-    /// by which enough CPUs and memory come back (Slurm-style: a timeline of releases over both
-    /// resources). A later task may start now only if it fits now and either is expected to end by
-    /// then, or fits in what the head won't need at that time. Unknown durations never jump the head
-    /// on time; an overdue task is assumed to end now.
+    /// The widest grant within its widths that fits `cpus` and `mem`.
+    fn widest(&self, id: u64, cpus: usize, mem: usize) -> Option<pool::Grant> {
+        let (lo, hi) = self.widths(id);
+        (lo..=hi.min(cpus))
+            .rev()
+            .map(|w| self.grant_at(id, w))
+            .find(|g| g.mem <= mem)
+    }
+
+    /// Expected run time at width `w`, from history (None: no duration yet). Its work spreads over
+    /// at most the cores it uses, so it takes its usual time at that width or wider and longer in
+    /// proportion when narrower (an overestimate when part of it is serial: narrow starts are judged
+    /// pessimistically). Without CPU history it is taken to use its whole width.
+    fn expected(&self, id: u64, w: usize) -> Option<Duration> {
+        let t = &self.tasks[&id];
+        let cores = t.info.hist_cores.unwrap_or(self.widths(id).1 as f64);
+        (t.est_ms > 0).then(|| Duration::from_millis(t.est_ms).mul_f64((cores / w as f64).max(1.0)))
+    }
+
+    /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. Work-conserving: a
+    /// task never waits while CPUs it could use sit idle, unless starting it would delay the head.
+    ///
+    /// The head starts now, at the widest width that fits, whenever its minimum fits. Otherwise it
+    /// gets a reservation: from a timeline of what comes back as running tasks end (Slurm-style, over
+    /// CPUs and memory), the first point at which its minimum fits, at the widest width that fits
+    /// then. A later task may start now at the widest width that fits if it is then expected to end
+    /// by the head's reservation, or else at the widest width that fits in what the head won't need
+    /// at that time. Unknown durations never jump the head on time; an overdue task is assumed to
+    /// end now. So CPUs stay idle only while every waiting task would delay the head.
+    ///
+    /// Starting narrow can't be undone (a worker count is fixed for the run), but waiting for more
+    /// CPUs leaves the ones that are free unused. In the benchmark's simulation (src/sim.rs), heads
+    /// that waited when waiting would finish them sooner (Cirne & Berman's moldable choice) did no
+    /// better overall than this, and left CPUs idle.
     fn schedule_easy(&mut self) {
         let avail = (self.os_avail_mb)();
         let ids = self.waiting_tasks();
         let mut rest = ids.as_slice();
         while let Some((&head, tail)) = rest.split_first() {
-            let need = self.rigid(head);
-            let Some(short) = self.shortfall(head, need, avail) else {
-                self.admit(head, need, None);
-                rest = tail;
-                continue;
-            };
-            self.set_blocked(head, short);
             let now = self.now();
-            let mut ends: Vec<(Option<Instant>, pool::Grant)> = self
+            let mut ends: Vec<(Option<Instant>, u64, pool::Grant)> = self
                 .tasks
-                .values()
-                .filter_map(|t| {
+                .iter()
+                .filter_map(|(&id, t)| {
                     let end = t
                         .started
                         .filter(|_| t.est_ms > 0)
                         .map(|st| (st + Duration::from_millis(t.est_ms)).max(now));
-                    t.grant.map(|g| (end, g))
+                    t.grant.map(|g| (end, id, g))
                 })
                 .collect();
-            ends.sort_by_key(|(end, _)| (end.is_none(), *end));
-            let (mut cpus, mut mem) = (self.free_cpu_for(head), self.free_mem(avail));
-            let mut reservation = None;
-            for (end, g) in ends {
-                cpus += g.cpus;
-                mem += g.mem;
-                if cpus >= need.cpus && mem >= need.mem {
-                    reservation = Some((end, cpus - need.cpus, mem - need.mem));
-                    break;
-                }
+            // Ties in arrival order, not the map's.
+            ends.sort_by_key(|(end, id, _)| (end.is_none(), *end, *id));
+            let mut points = vec![(Some(now), self.free_cpu_for(head), self.free_mem(avail))];
+            for (end, _, g) in ends {
+                let &(_, cpus, mem) = points.last().unwrap();
+                points.push((end, cpus + g.cpus, mem + g.mem));
             }
-            // Not even when everything running ends (the pool shrank, memory pressure): wait.
-            let Some((shadow, mut spare_cpu, mut spare_mem)) = reservation else {
-                self.head = Some((head, None));
+            // The first point where it fits: now, or its reservation.
+            let pick = points
+                .iter()
+                .enumerate()
+                .find_map(|(k, &(_, cpus, mem))| Some((k, self.widest(head, cpus, mem)?)));
+            let Some((k, need)) = pick else {
+                // Not even when everything running ends (the pool shrank, memory pressure): wait.
+                let need = self.grant_at(head, self.widths(head).0);
+                let short = self.shortfall(head, need, avail);
+                self.set_blocked(
+                    head,
+                    short.unwrap_or(("cpu", "its minimum doesn't fit".into())),
+                );
+                self.head = Some((head, None, None));
                 for &id in tail {
                     let then = "the head can't fit even when everything running ends";
                     let b = self.behind(head, id, avail, then);
@@ -1102,38 +1151,51 @@ impl Server {
                 }
                 return;
             };
-            self.head = Some((head, shadow));
+            if k == 0 {
+                self.admit(head, need, None);
+                rest = tail;
+                continue;
+            }
+            let min = self.grant_at(head, self.widths(head).0);
+            let short = self.shortfall(head, min, avail);
+            self.set_blocked(
+                head,
+                short.unwrap_or(("cpu", "its minimum doesn't fit".into())),
+            );
+            let (shadow, cpus, mem) = points[k];
+            let (mut spare_cpu, mut spare_mem) = (cpus - need.cpus, mem - need.mem);
+            self.head = Some((head, shadow, Some(need)));
             for &id in tail {
-                let g = self.rigid(id);
-                if self.shortfall(id, g, avail).is_some() {
+                let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
+                let Some(g) = self.widest(id, free_cpu, free_mem) else {
                     let b = self.behind(head, id, avail, "the head goes first");
                     self.set_blocked(id, b);
                     continue;
+                };
+                let end = self.expected(id, g.cpus).map(|t| now + t);
+                if let (Some(end), Some(sh)) = (end, shadow)
+                    && end <= sh
+                {
+                    self.admit(id, g, Some(head));
+                    continue;
                 }
-                let est = self.tasks[&id].est_ms;
-                let end = now + Duration::from_millis(est);
-                let ends_in_time = est > 0 && shadow.is_some_and(|sh| end <= sh);
-                let in_spare = g.cpus <= spare_cpu && g.mem <= spare_mem;
-                if ends_in_time || in_spare {
-                    if !ends_in_time {
-                        spare_cpu -= g.cpus;
-                        spare_mem -= g.mem;
-                    }
+                let spared = self.widest(id, free_cpu.min(spare_cpu), free_mem.min(spare_mem));
+                if let Some(g) = spared {
+                    spare_cpu -= g.cpus;
+                    spare_mem -= g.mem;
                     self.admit(id, g, Some(head));
                     continue;
                 }
                 let spare = format!(
                     "and needs more than the {spare_cpu} CPUs / {spare_mem} MB the head leaves"
                 );
-                let why = match shadow {
-                    _ if est == 0 => {
-                        format!("unknown duration, so it can't backfill on time, {spare}")
-                    }
-                    Some(sh) => format!(
+                let why = match (end, shadow) {
+                    (None, _) => format!("unknown duration, so it can't backfill on time, {spare}"),
+                    (Some(end), Some(sh)) => format!(
                         "would end {:.0} s after the head's reservation, {spare}",
                         end.duration_since(sh).as_secs_f64()
                     ),
-                    None => format!("the head's reservation time is unknown, {spare}"),
+                    (Some(_), None) => format!("the head's reservation time is unknown, {spare}"),
                 };
                 let b = self.held(head, id, why);
                 self.set_blocked(id, b);
@@ -1234,8 +1296,8 @@ impl Server {
         let queue = self.waiting_tasks();
         let head = self
             .head
-            .filter(|(id, _)| queue.contains(id))
-            .map(|(id, at)| snapshot::Head {
+            .filter(|(id, ..)| queue.contains(id))
+            .map(|(id, at, _)| snapshot::Head {
                 id,
                 reservation_in_s: at.map(|a| a.saturating_duration_since(now).as_secs_f64()),
             });
@@ -1245,7 +1307,11 @@ impl Server {
             let cpu_ms = t.rec.cpu_ms.or(t.cpu_ms).filter(|_| t.grant.is_some());
             let need = match t.grant {
                 Some(g) => g,
-                None if self.easy => self.rigid(id),
+                // The head waits for its reservation's grant; any other could start at its minimum.
+                None if self.easy => match self.head {
+                    Some((h, _, Some(need))) if h == id => need,
+                    _ => self.grant_at(id, self.widths(id).0),
+                },
                 None => self.clamped(id).unwrap_or(pool::Grant {
                     cpus: t.want.cpu_min,
                     mem: t.want.mem_fixed + t.want.cpu_min * t.want.mem_per_worker,
@@ -3348,7 +3414,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_task_started_narrow_keeps_the_memory_of_its_declared_width() {
+    fn a_task_started_narrow_keeps_the_memory_of_its_declared_minimum() {
         // A command may ignore {cpus} and run its declared 12 workers on the 7 CPUs it got: slower,
         // but its memory is that of 12 workers, and a narrowed memory grant would get it killed.
         let (mut s, mut p) = (grouped(14), vec![]);
@@ -3356,7 +3422,7 @@ pub(crate) mod tests {
         outside_load(&mut s, 20.0, 120);
         group_task(&mut s, &mut p, 1, 1, "A", 12, 60, None);
         let w = &mut s.tasks.get_mut(&1).unwrap().want;
-        (w.cpu_min, w.mem_per_worker, w.mem_fixed) = (1, 450, 100);
+        (w.mem_per_worker, w.mem_fixed) = (450, 100);
         s.schedule_tasks();
         let declared = 100 + 12 * 450;
         assert_eq!(
@@ -3364,6 +3430,22 @@ pub(crate) mod tests {
             Some(pool::Grant {
                 cpus: 7,
                 mem: declared
+            })
+        );
+        // A range says the command runs {cpus} workers: memory for the width it got, never less
+        // than for its minimum.
+        let (mut s, mut p) = (grouped(14), vec![]);
+        (s.mem_budget, s.os_avail_mb) = (8_000, || 6_000);
+        outside_load(&mut s, 20.0, 120);
+        group_task(&mut s, &mut p, 1, 1, "A", 12, 60, None);
+        let w = &mut s.tasks.get_mut(&1).unwrap().want;
+        (w.cpu_min, w.mem_per_worker, w.mem_fixed) = (8, 450, 100);
+        s.schedule_tasks();
+        assert_eq!(
+            s.tasks[&1].grant,
+            Some(pool::Grant {
+                cpus: 7,
+                mem: 100 + 8 * 450
             })
         );
     }
@@ -3509,22 +3591,23 @@ pub(crate) mod tests {
     fn an_elastic_head_starts_now_at_what_is_free_when_that_finishes_sooner() {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 6, 60, Some(0)); // 6 CPUs for another minute
-        // 10 s at its full width; at the 2 free CPUs about 40 s, still sooner than 60 + 10.
-        elastic(&mut s, &mut p, 2, "B", (2, 8), 10, Some(8.0));
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 10, Some(8.0)); // its minimum fits the 2 free
         s.schedule_tasks();
         assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 2, mem: 200 }));
     }
 
     #[test]
-    fn an_elastic_head_waits_for_its_width_when_starting_narrow_would_finish_later() {
+    fn an_elastic_head_is_reserved_for_when_its_minimum_fits() {
         let (mut s, mut p) = (grouped(8), vec![]);
-        group_task(&mut s, &mut p, 1, 1, "A", 6, 5, Some(0)); // its 6 CPUs come back in 5 s
-        elastic(&mut s, &mut p, 2, "B", (2, 8), 20, Some(8.0)); // 2 now: ~80 s; 8 at 5 s: 25 s
-        elastic(&mut s, &mut p, 3, "C", (2, 8), 0, None); // unknown duration: can't delay B
+        group_task(&mut s, &mut p, 1, 1, "A", 7, 5, Some(0)); // 1 CPU free; 7 back in 5 s
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 20, Some(8.0));
+        elastic(&mut s, &mut p, 3, "C", (1, 8), 0, None); // unknown duration: can't delay B
         s.schedule_tasks();
         assert!(!running(&s, 2) && !running(&s, 3));
-        assert_eq!(s.head.map(|h| h.0), Some(2));
-        assert!(s.head.unwrap().1.is_some(), "B is reserved for when A ends");
+        let (head, at, need) = s.head.unwrap();
+        assert_eq!((head, need.map(|g| g.cpus)), (2, Some(8)));
+        assert!(at.is_some(), "B is reserved for when A ends");
+        assert_eq!(s.tasks[&2].blocked.as_ref().unwrap().0, "cpu");
     }
 
     #[test]
@@ -3548,12 +3631,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn without_duration_history_an_elastic_head_waits_for_its_width() {
+    fn an_elastic_head_starts_now_without_history_too() {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 6, 10, Some(0));
-        elastic(&mut s, &mut p, 2, "B", (2, 8), 0, None); // its first run: measured at full width
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 0, None);
         s.schedule_tasks();
-        assert!(!running(&s, 2));
+        assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(2));
     }
 
     #[test]
@@ -3569,9 +3652,9 @@ pub(crate) mod tests {
     #[test]
     fn an_older_runs_elastic_task_still_goes_before_a_younger_runs() {
         let (mut s, mut p) = (grouped(8), vec![]);
-        group_task(&mut s, &mut p, 1, 1, "A", 4, 10, Some(0));
+        group_task(&mut s, &mut p, 1, 1, "A", 4, 15, Some(0));
         elastic(&mut s, &mut p, 2, "B", (2, 8), 10, Some(8.0)); // younger run, asked first
-        elastic(&mut s, &mut p, 3, "A", (2, 8), 10, Some(8.0)); // A's: 4 now (20 s) or 8 at 10 s
+        elastic(&mut s, &mut p, 3, "A", (2, 8), 10, Some(8.0)); // A's, older: the 4 free
         s.schedule_tasks();
         assert_eq!(s.tasks[&3].grant.map(|g| g.cpus), Some(4));
         assert!(!running(&s, 2));
