@@ -117,9 +117,59 @@ impl Drop for Env {
 fn only_job_report(err: &str, sig: &str) {
     let lines: Vec<&str> = err.lines().collect();
     assert!(
-        lines.len() <= 1 && lines.iter().all(|l| l.contains(sig)),
+        lines.len() <= 1 && lines.iter().all(|l| is_job_report(l, sig)),
         "stderr: {err}"
     );
+}
+
+/// The shell's report of a job ended by `sig`: dash's (`Killed`), or bash's as sh
+/// (`sh: line 1: 4242 Killed: 9      CMD`). Never a line of nicely's.
+fn is_job_report(line: &str, sig: &str) -> bool {
+    if line.contains("nicely:") {
+        return false;
+    }
+    if line == sig {
+        return true;
+    }
+    let Some(rest) = line.strip_prefix("sh: line ") else {
+        return false;
+    };
+    let Some((n, rest)) = rest.split_once(": ") else {
+        return false;
+    };
+    let mut words = rest.split_whitespace();
+    let num = format!("{}", if sig == "Killed" { 9 } else { 15 });
+    n.parse::<u32>().is_ok()
+        && words.next().is_some_and(|pid| pid.parse::<u32>().is_ok())
+        && words.next() == Some(&format!("{sig}:")[..])
+        && words.next() == Some(&num[..])
+}
+
+#[test]
+fn only_the_shells_job_report_passes_for_one() {
+    assert!(is_job_report("Killed", "Killed"));
+    assert!(is_job_report(
+        "sh: line 1: 4242 Killed: 9      ./x run",
+        "Killed"
+    ));
+    assert!(is_job_report(
+        "sh: line 3: 7 Terminated: 15  ./x",
+        "Terminated"
+    ));
+    assert!(!is_job_report("nicely: Killed", "Killed"));
+    assert!(!is_job_report(
+        "sh: line 1: 4242 Killed: 9  nicely: x",
+        "Killed"
+    ));
+    assert!(!is_job_report(
+        "nicely: running ungoverned (Killed)",
+        "Killed"
+    ));
+    assert!(!is_job_report("Killed by something", "Killed"));
+    assert!(!is_job_report(
+        "sh: line 1: 4242 Terminated: 15  ./x",
+        "Killed"
+    ));
 }
 
 /// Polls `f` until it returns something; panics (hang guard) after GUARD.
@@ -1534,14 +1584,18 @@ fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
     // taken back.
     // Then the same from a process reparented away from the task (double-forked), still in its
     // process group.
+    // `orphan PARENT CMD...` runs CMD once its parent is no longer PARENT, whoever adopted it.
     fs::write(
         e.dir.join("orphan"),
-        "#!/bin/sh\nP=$PPID; while kill -0 $P 2>/dev/null; do sleep 0.02; done; exec \"$@\"\n",
+        "#!/bin/sh\nP=$1; shift; i=0\n\
+         while [ \"$(ps -o ppid= -p $$ | tr -d ' ')\" = \"$P\" ]; do\n\
+         i=$((i + 1)); [ $i -lt 1500 ] || exit 1; sleep 0.02\ndone\nexec \"$@\"\n",
     )
     .unwrap();
     fs::set_permissions(e.dir.join("orphan"), fs::Permissions::from_mode(0o755)).unwrap();
     let script = "./hold leased; \"$1\" run -n 2 -- \"$1\" --cpus 1 -- sh -c 'echo $NICELY_CPUS > c'; \
-         (./orphan \"$1\" run -n 2 -- sh -c 'echo $NICELY_GRANTED > orphaned' &); ./hold orphaned";
+         sh -c './orphan $$ \"$@\" &' sh \"$1\" run -n 2 -- sh -c 'echo $NICELY_GRANTED > orphaned'; \
+         ./hold orphaned";
     let outer = e
         .task("2", script)
         .env("MOON_TARGET", "app:outer") // its label, whatever the caller's environment
@@ -1873,7 +1927,7 @@ fn a_task_killed_by_sigkill_was_cancelled_so_what_it_left_running_is_stopped() {
         ])
         .spawn()
         .unwrap();
-    assert!(!finish(outer).success());
+    assert_eq!(finish(outer).code(), Some(128 + libc::SIGKILL));
     let helper = e.pid("helper");
     until("the helper stopped", || {
         (unsafe { libc::kill(helper, 0) } != 0).then_some(())

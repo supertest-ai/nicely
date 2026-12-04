@@ -4385,6 +4385,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
+        let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("nicely-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // A member of the group notes the leader's state when SIGTERM reaches it: still a zombie,
+        // its pid (the group's id) reserved, or gone.
+        // (Its stderr is closed: it would report its own sleep ended by the same SIGTERM.)
+        let member = "exec 2>/dev/null; \
+                      trap 'ps -o stat= -p \"$1\" > \"$2/st.tmp\"; mv \"$2/st.tmp\" \"$2/st\"; exit' TERM; \
+                      touch \"$2/ready\"; while :; do sleep 0.02; done";
+        let leader = "sh -c \"$M\" sh $$ \"$1\" & \
+                      while [ ! -e \"$1/ready\" ]; do sleep 0.02; done; kill -KILL $$";
+        let mut c = Command::new("sh");
+        c.args(["-c", leader, "sh"]).arg(&d).env("M", member);
+        // Read at DONE, before the leader is reaped.
+        let mut st = String::new();
+        let (rc, stopped) = supervise(
+            c,
+            true,
+            |_| {},
+            |line| {
+                let t = Instant::now();
+                while line == "DONE" && t.elapsed() < Duration::from_secs(30) {
+                    if let Ok(s) = std::fs::read_to_string(d.join("st")) {
+                        st = s;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            },
+        );
+        // Its exit status survives.
+        assert_eq!((rc, stopped), (128 + libc::SIGKILL, false));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            st.trim().starts_with('Z'),
+            "the leader was {st:?} when its group was signalled"
+        );
+    }
+
+    #[test]
     fn a_signal_after_the_command_exits_does_not_mark_it_stopped() {
         let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         let (rc, stopped) = supervise(
