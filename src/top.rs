@@ -509,7 +509,7 @@ fn header(s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
             parts.push((
                 3,
                 vec![Span::styled(
-                    format!("competing {:.1}", s.competing),
+                    format!("comp {:.1}", s.competing),
                     Style::new().fg(OUTSIDE),
                 )],
             ));
