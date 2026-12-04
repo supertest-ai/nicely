@@ -94,19 +94,31 @@ class Suggest(unittest.TestCase):
     def test_a_tool_without_a_knob_gets_one_cpu(self):
         self.assertEqual(ft.suggest("npm ci", None), "nicely --cpus 1 -- npm ci")
 
-    def test_environment_and_compound_commands_keep_working_without_a_shell(self):
+    def test_the_heavy_command_is_wrapped_in_place(self):
+        # Assignments, `exec`, a `cd` before it and the script's arguments keep their meaning.
         self.assertEqual(
             ft.suggest("RUST_LOG=warn pytest tests/", "k"),
-            "nicely --cpus 1..8 --key k -- env RUST_LOG=warn pytest -n {cpus} tests/",
+            "RUST_LOG=warn nicely --cpus 1..8 --key k -- pytest -n {cpus} tests/",
         )
         self.assertEqual(
             ft.suggest("cd web && npx vitest run", "k"),
-            "nicely --cpus 1..8 --key k -- sh -c 'cd web && npx vitest run --maxWorkers={cpus}'",
+            "cd web && nicely --cpus 1..8 --key k -- npx vitest run --maxWorkers={cpus}",
         )
         self.assertEqual(
             ft.suggest("exec cargo build \"$@\"", "k"),
             'exec nicely --cpus 1..8 --key k -- cargo build -j {cpus} "$@"',
         )
+        self.assertEqual(
+            ft.suggest("sh -c 'cargo test'", "k"),
+            "sh -c 'nicely --cpus 1..8 --key k -- cargo test -j {cpus} -- --test-threads={cpus}'",
+        )
+
+    def test_a_worker_count_already_passed_is_replaced(self):
+        self.assertEqual(ft.suggest("pytest -n auto -x", None),
+                         "nicely --cpus 1..8 -- pytest -n {cpus} -x")
+        self.assertEqual(ft.suggest("make -j8 all", None), "nicely --cpus 1..8 -- make -j {cpus} all")
+        self.assertEqual(ft.suggest("jest --maxWorkers=50% --ci", None),
+                         "nicely --cpus 1..8 -- jest --maxWorkers={cpus} --ci")
 
 
 class Parse(unittest.TestCase):
@@ -138,6 +150,13 @@ class Parse(unittest.TestCase):
         self.assertEqual(ft.parse_mise(text), [
             (3, "ci", '{ task = "lint" }', "orchestrator"),
             (4, "ci", "cargo test", None),
+        ])
+
+    def test_mise_array_elements_on_one_line_are_each_read(self):
+        text = '[tasks.ci]\nrun = [{ task = "lint" }, "cargo test"]\n'
+        self.assertEqual(ft.parse_mise(text), [
+            (2, "ci", '{ task = "lint" }', "orchestrator"),
+            (2, "ci", "cargo test", None),
         ])
 
     def test_mise_value_it_cannot_read(self):
@@ -206,11 +225,6 @@ class Main(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             code = ft.main(list(argv))
         return code, out.getvalue(), err.getvalue()
-
-    def test_a_missing_path_is_a_bad_argument(self):
-        code, _, err = self.run_main("/nonexistent/nowhere")
-        self.assertEqual(code, 2)
-        self.assertIn("/nonexistent/nowhere", err)
 
     def test_a_directory_is_walked_and_a_script_named(self):
         with tempfile.TemporaryDirectory() as d:

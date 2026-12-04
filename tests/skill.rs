@@ -184,10 +184,12 @@ fn the_finder_lists_every_fixture_command_with_its_status_and_knob() {
 }
 
 /// The adopt routine's step: put a HEAVY row's suggested line in place of its command. Each one
-/// must run through nicely (governing off, through a shell as a task runner would) with its knob
-/// filled in at the granted width.
+/// must run through nicely (governing off, through a shell as a task runner would, from a
+/// directory where the fixture's `cd web` works) with its knob filled in at the granted width.
 #[test]
 fn every_suggested_wrap_runs_through_nicely_with_its_knob_filled() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("skill-suggest");
+    std::fs::create_dir_all(dir.join("web")).unwrap();
     let heavy: Vec<_> = fixture_rows()
         .into_iter()
         .filter(|r| r["status"] == "HEAVY")
@@ -195,14 +197,20 @@ fn every_suggested_wrap_runs_through_nicely_with_its_knob_filled() {
     assert!(heavy.len() >= 10, "{heavy:?}");
     for row in heavy {
         let suggest = row["suggest"].as_str().unwrap();
-        let line = suggest
-            .strip_prefix("exec ")
-            .unwrap_or(suggest)
-            .strip_prefix("nicely --")
-            .unwrap_or_else(|| panic!("not a nicely line: {suggest}"));
-        let (flags, cmd) = line.split_once(" -- ").unwrap();
+        // The line as written, with this build's nicely and `echo` in front of its command.
+        let at = suggest
+            .find("nicely --")
+            .unwrap_or_else(|| panic!("no nicely line: {suggest}"));
+        let flags_end = at + suggest[at..].find(" -- ").unwrap();
+        let flags = &suggest[at + "nicely".len()..flags_end];
+        let script = format!(
+            "{}\"$0\"{flags} -- echo {}",
+            &suggest[..at],
+            &suggest[flags_end + " -- ".len()..]
+        );
         let out = Command::new("sh")
-            .args(["-c", &format!("\"$0\" --{flags} -- echo {cmd}"), NICELY])
+            .args(["-c", &script, NICELY])
+            .current_dir(&dir)
             .env_remove("NICELY")
             .env_remove("NICELY_CLASS")
             .env("NICELY_TEST_MACHINE", "cpus=4,mem_avail=8000")
@@ -217,7 +225,6 @@ fn every_suggested_wrap_runs_through_nicely_with_its_knob_filled() {
         assert_eq!(unfilled(&echoed), None, "{suggest}");
         let knob = row["knob"].as_str().unwrap();
         if knob.starts_with("none") {
-            // `flags` is what follows `nicely --`, so it starts with `cpus N`.
             assert_eq!(flags.split_whitespace().nth(1), Some("1"), "{suggest}");
         } else {
             for part in knob.split(" -- ") {
