@@ -222,6 +222,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             .map_or(nproc, |machine| machine.cpus);
         return run_off(&want, nproc, cmd);
     }
+    // Governed, maybe by the config file: tell a server binary we hand off to and the wrappers in
+    // CMD, which may be older versions that read only NICELY. (No threads yet.)
+    unsafe { std::env::set_var("NICELY", "1") };
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
     let run_label = labels::run_label(
