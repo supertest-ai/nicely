@@ -4401,6 +4401,30 @@ pub(crate) mod tests {
         assert!(!running(&s, 2) && running(&s, 3));
     }
 
+    #[test]
+    fn a_head_that_waits_for_its_width_gets_it_when_that_comes_back() {
+        // 7 of 8 back in 1 s: a 2..7 head waits for them rather than start at its share now (3,
+        // beside its run's rigid 4), and a younger run's 1-CPU task takes the one 7 leave.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        group_task(&mut s, &mut p, 1, 1, "holder", 1, 1, Some(0));
+        s.tasks.get_mut(&1).unwrap().started = Some(t0);
+        elastic(&mut s, &mut p, 2, "old", (2, 7), 42, None);
+        s.tasks.get_mut(&2).unwrap().info.model = vec![(0, 42_000, 7.0, 7)];
+        group_task(&mut s, &mut p, 3, 1, "old", 4, 10, None);
+        group_task(&mut s, &mut p, 4, 1, "young", 1, 2, None);
+        s.schedule_tasks();
+        assert!(matches!(s.head, Some((2, Some(_), Some(g))) if g.cpus == 7));
+        assert!(running(&s, 4) && !running(&s, 2));
+        // On time: it starts at the 7 it waited for, not at its share again, waiting once more.
+        s.clock = Some(t0 + Duration::from_secs(1));
+        s.tasks.get_mut(&1).unwrap().done = true;
+        s.end_task(1);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 2..=2), [Some(7)]);
+    }
+
     /// Signals raised in tests reach every supervisor in the process: one test at a time.
     static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
