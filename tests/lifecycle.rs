@@ -1,7 +1,7 @@
 //! The server's lifecycle: its identity file, a clean exit on SIGTERM, exiting when idle, and
 //! SHUTDOWN_IF_IDLE, which it honours only with nothing granted or waiting.
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -557,4 +557,115 @@ fn a_malformed_test_machine_stops_the_server_with_why() {
         err.contains("NICELY_TEST_MACHINE") && err.contains("mem_avail=6G"),
         "{err}"
     );
+}
+
+#[test]
+fn a_failed_fifo_request_ends_and_the_next_lease_gets_the_pool() {
+    let e = Env::new("fifo-fail", &["--pool", "2", "--reserve", "0"]);
+    // A directory at the FIFO path makes creation fail even when running as root.
+    let runtime = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    fs::create_dir(runtime.join("l1.fifo")).unwrap();
+
+    let request = || {
+        let mut stream = UnixStream::connect(e.dir.join("s")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        writeln!(stream, "REQ 2 gate").unwrap();
+        BufReader::new(stream)
+    };
+    let mut failed = request();
+    let mut reply = String::new();
+    failed
+        .read_line(&mut reply)
+        .expect("FIFO creation failure must reach the client");
+    assert!(reply.starts_with("ERR "), "{reply:?}");
+    reply.clear();
+    assert_eq!(
+        failed.read_line(&mut reply).unwrap(),
+        0,
+        "server closes failed lease"
+    );
+
+    let mut next = request();
+    next.read_line(&mut reply).unwrap();
+    assert!(reply.starts_with("GRANT 2 "), "{reply:?}");
+}
+
+#[test]
+fn exact_replay_rejects_a_gap_marker_a_missing_first_packet_and_malformed_input() {
+    let e = Env::new("replay-gap", &[]);
+    assert!(!e.ask("STATUS").is_empty());
+    let state = e.dir.join("nicely");
+    let source = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("inputs-")
+        })
+        .unwrap();
+    let contents = fs::read_to_string(source).unwrap();
+    let (header, packets) = contents.split_once('\n').unwrap();
+    let (_, tail) = packets.split_once('\n').unwrap();
+    let tail = tail.lines().collect::<Vec<_>>().join("\n");
+    assert!(!tail.is_empty(), "trace should include the status request");
+
+    let fixture = e.dir.join("fixture.jsonl");
+    let replay = || {
+        e.nicely(&["replay", fixture.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+    fs::write(&fixture, &contents).unwrap();
+    let control = replay();
+    assert!(control.status.success(), "{control:?}");
+
+    for damage in [
+        "{\"input_log_gap\":\"oversized_packet\",\"seq\":1}\n",
+        "",
+        "{broken\n",
+    ] {
+        fs::write(&fixture, format!("{header}\n{damage}{tail}\n")).unwrap();
+        let output = replay();
+        assert!(
+            !output.status.success(),
+            "replay accepted {damage:?}: {output:?}"
+        );
+    }
+}
+
+#[test]
+fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
+    let e = Env::new("slow-client", &["--pool", "1", "--reserve", "0"]);
+    let connect = || {
+        let stream = UnixStream::connect(e.dir.join("s")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+
+    let mut holder = BufReader::new(connect());
+    writeln!(holder.get_mut(), "WANT 1 1 0 0 gate").unwrap();
+    let mut reply = String::new();
+    holder.read_line(&mut reply).unwrap();
+    assert!(reply.starts_with("GRANT "));
+
+    let mut slow = connect();
+    // The wait update includes the head's task label. Make it larger than a socket buffer.
+    let label = "x".repeat(1024 * 1024);
+    writeln!(slow, "WANT 1 1 0 0 gate 0 g task={label} wait=1").unwrap();
+    slow.read_exact(&mut [0])
+        .expect("server started sending the wait update");
+
+    let mut other = BufReader::new(connect());
+    writeln!(other.get_mut(), "STATUS").unwrap();
+    reply.clear();
+    other
+        .read_line(&mut reply)
+        .expect("healthy client gets its status reply");
+    assert!(reply.starts_with("pool="), "{reply:?}");
 }
