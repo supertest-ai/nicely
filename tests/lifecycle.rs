@@ -180,6 +180,29 @@ fn sigterm_is_a_clean_exit() {
 }
 
 #[test]
+fn a_server_that_cannot_publish_its_identity_never_leaves_a_socket() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-ident-{}", std::process::id()));
+    fs::create_dir_all(dir.join("s.identity.json")).unwrap();
+    let sock = dir.join("s");
+    let out = Command::new(NICELY)
+        .arg("serve")
+        .env("NICELY_SOCK", &sock)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_LOG")
+        .output()
+        .unwrap();
+    let left_socket = sock.exists();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        !left_socket,
+        "the server published a socket with no identity"
+    );
+}
+
+#[test]
 fn stopping_the_server_leaves_a_granted_command_running() {
     let mut e = Env::new("term-work", &["--pool", "2"]);
     let task = e

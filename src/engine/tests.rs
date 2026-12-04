@@ -224,6 +224,156 @@ fn drive_fifo_effects(state: &mut EngineState, seq: &mut u64, effects: Vec<Effec
     all
 }
 
+fn granted_nested_fifo_chain() -> (EngineState, u64) {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.reserve = 0;
+    let mut state = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let mut ancestors = Vec::new();
+    for (id, width) in [(1, 4), (2, 3), (3, 3)] {
+        let peer = ProcKey {
+            pid: 10 + id as i32,
+            start_time: id,
+        };
+        let effects = request(
+            &mut state,
+            &mut seq,
+            ConnId(id),
+            Some(peer),
+            req_frame(width, PriorityClass::Gate, peer, ancestors.clone()),
+        );
+        ancestors.insert(0, peer);
+        let effects = drive_fifo_effects(&mut state, &mut seq, effects);
+        if id > 1 {
+            let (op, lease, max) = effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::TakeTokens { op, lease, max } if *lease == LeaseId(id - 1) => {
+                        Some((*op, *lease, *max))
+                    }
+                    _ => None,
+                })
+                .expect("the parent lends its FIFO tokens");
+            let effects = send(
+                &mut state,
+                &mut seq,
+                WireKind::TokensTaken { op, lease, n: max },
+            );
+            drive_fifo_effects(&mut state, &mut seq, effects);
+        }
+    }
+    (state, seq)
+}
+
+fn remove_lease_fifo(state: &mut EngineState, seq: &mut u64, owner: ConnId) -> Vec<Effect> {
+    let effects = send(
+        state,
+        seq,
+        WireKind::Frame {
+            conn: owner,
+            frame: ClientFrame::Done,
+        },
+    );
+    let (op, lease) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::RemoveFifo { op, lease, .. } => Some((*op, *lease)),
+            _ => None,
+        })
+        .expect("the lease closes its FIFO");
+    send(state, seq, WireKind::FifoRemoved { op, lease })
+}
+
+#[test]
+fn returned_nested_tokens_reach_the_live_ancestor_when_the_intermediate_closes() {
+    let (mut state, mut seq) = granted_nested_fifo_chain();
+    let effects = remove_lease_fifo(&mut state, &mut seq, ConnId(3));
+    let op = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::PutTokens {
+                op,
+                lease: LeaseId(2),
+                n: 2,
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("the grandchild returns both explicit tokens");
+    let closing = send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::TokensPut {
+            op,
+            lease: LeaseId(2),
+            n: 0,
+        },
+    );
+    let effects = drive_fifo_effects(&mut state, &mut seq, closing);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PutTokens {
+            lease: LeaseId(1),
+            n: 2,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn reclaiming_a_descendant_token_does_not_charge_the_survivor_for_it() {
+    let (mut state, mut seq) = granted_nested_fifo_chain();
+    let op = state.world.alloc_op();
+    state.world.pending_ops.insert(
+        op,
+        PendingOp::TakeTokens {
+            fifo_lease: LeaseId(3),
+            accounting_owner: LeaseId(3),
+            purpose: crate::engine::world::TakePurpose::ReclaimToPool,
+            max: 1,
+        },
+    );
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::TokensTaken {
+            op,
+            lease: LeaseId(3),
+            n: 1,
+        },
+    );
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    drive_fifo_effects(&mut state, &mut seq, effects);
+    let effects = request(
+        &mut state,
+        &mut seq,
+        ConnId(4),
+        None,
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Send {
+            conn: ConnId(4),
+            frame: ServerFrame::GrantTask { cpus: 2, .. }
+        }
+    )));
+}
+
 #[test]
 fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
     // 39-U1: 1-token pool, P(1) -> C(1) -> G(1), then intermediate C closes (splicing G into P).
