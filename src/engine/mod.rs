@@ -21,10 +21,10 @@ pub mod world;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::effect::Effect;
-use crate::engine::session::SessionState;
+use crate::engine::session::{DomainFact, SessionState};
 use crate::engine::types::{EngineConfig, ServerStartHeader};
 use crate::engine::wire::WirePacket;
-use crate::engine::world::{WorldDelta, WorldState};
+use crate::engine::world::{ServerLifecycle, WorldDelta, WorldState};
 
 /// Complete deterministic engine state (Layer 1 session table + Layer 2 world facts).
 /// Derived scheduling state (Layer 3 `SchedulePlan`) is NEVER carried here.
@@ -57,7 +57,7 @@ pub fn step(state: &mut EngineState, pkt: &WirePacket) -> Vec<Effect> {
 /// all packets fold passively through Observation (Layers 0–2), then Action (Layer 3),
 /// Commit (Layer 3b), and Outputs (Layer 4) run once.
 pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> {
-    if batch.is_empty() {
+    if batch.is_empty() || state.world.lifecycle == ServerLifecycle::Exited {
         return Vec::new();
     }
     let span = tracing::info_span!(
@@ -86,6 +86,11 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
         }
         let mut applied_any = false;
         for fact in facts {
+            if matches!(fact, DomainFact::Signal) {
+                state.world.apply_fact(fact, &mut delta);
+                span.record("effects", tracing::field::display(0));
+                return Vec::new();
+            }
             let d0 = state.world.dropped_results;
             state.world.apply_fact(fact, &mut delta);
             if state.world.dropped_results == d0 {

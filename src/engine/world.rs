@@ -775,22 +775,8 @@ impl WorldState {
             DomainFact::ShutdownIfIdleRequested { conn } => {
                 delta.leave_requests.push(Some(conn));
             }
-            DomainFact::Signal(_sig) => {
-                self.lifecycle = ServerLifecycle::Draining;
-                // Cancel all running tasks and leases on shutdown signal.
-                let task_ids: Vec<TaskId> = self.tasks.keys().copied().collect();
-                for tid in task_ids {
-                    self.cancel_task(tid, delta);
-                }
-                let root_leases: Vec<LeaseId> = self
-                    .leases
-                    .values()
-                    .filter(|l| l.owner.is_none() && !l.is_closing())
-                    .map(|l| l.id)
-                    .collect();
-                for lid in root_leases {
-                    self.begin_close_lease(lid, true, delta);
-                }
+            DomainFact::Signal => {
+                self.lifecycle = ServerLifecycle::Exited;
             }
             DomainFact::Tick { socket_missing } => {
                 delta.tick_received = true;
@@ -1217,40 +1203,6 @@ impl WorldState {
                 r.finished = true;
                 delta.finished_runs.push(r.clone());
             }
-        }
-    }
-
-    fn cancel_task(&mut self, task: TaskId, delta: &mut WorldDelta) {
-        let (kill_info, children) = {
-            let Some(t) = self.tasks.get_mut(&task) else {
-                return;
-            };
-            t.cancelled = true;
-            let kill_info = t.pgid.map(|pgid| {
-                let leader = t.leader_start_time.map(|st| ProcKey {
-                    pid: pgid,
-                    start_time: st,
-                });
-                (pgid, leader)
-            });
-            let children: Vec<LeaseId> = t.legacy_children.keys().copied().collect();
-            (kill_info, children)
-        };
-        if let Some((pgid, leader)) = kill_info {
-            let op = self.alloc_op();
-            self.pending_ops.insert(
-                op,
-                PendingOp::Kill {
-                    target: OwnerId::Task(task),
-                    pgid,
-                },
-            );
-            delta
-                .immediate_kills
-                .push((op, OwnerId::Task(task), pgid, leader));
-        }
-        for clid in children {
-            self.begin_close_lease(clid, true, delta);
         }
     }
 

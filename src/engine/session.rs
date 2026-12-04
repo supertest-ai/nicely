@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::types::{ConnId, LeaseId, OpId, OwnerId, ProcKey, TaskId, WatcherId};
 use crate::engine::wire::{
-    ClientFrame, LeaveOutcome, MachineSample, RawNested, ReqObservation, TermSignal, WantFrame,
-    WireKind, WirePacket,
+    ClientFrame, LeaveOutcome, MachineSample, RawNested, ReqObservation, WantFrame, WireKind,
+    WirePacket,
 };
 
 /// Connection role fixed by the first role-binding frame on a connection.
@@ -146,7 +146,7 @@ pub enum DomainFact {
     Tick {
         socket_missing: bool,
     },
-    Signal(TermSignal),
+    Signal,
     MachineSampled {
         op: OpId,
         sample: Box<MachineSample>,
@@ -365,7 +365,7 @@ pub fn project_wire(
         WireKind::Tick | WireKind::TickWithoutSocket => out.push(DomainFact::Tick {
             socket_missing: matches!(&pkt.kind, WireKind::TickWithoutSocket),
         }),
-        WireKind::Signal { signal } => out.push(DomainFact::Signal(*signal)),
+        WireKind::Signal { .. } => out.push(DomainFact::Signal),
         WireKind::Sampled { op, sample } => out.push(DomainFact::MachineSampled {
             op: *op,
             sample: Box::new(sample.clone()),

@@ -1048,7 +1048,7 @@ pub fn project_effects(
         }
     }
 
-    // 9. Draining completion (after signal or failed socket restore): exit once all work drains.
+    // 9. Draining completion after a failed socket restore: exit once all work drains.
     if w.lifecycle == ServerLifecycle::Draining
         && w.is_idle()
         && sessions.non_exempt_count() == 0

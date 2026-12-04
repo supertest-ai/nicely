@@ -275,7 +275,6 @@ pub fn serve(
     // Retained open through process exit on a successful atomic `Leave`.
     let mut _held_start_lock: Option<File> = None;
     let mut left_via_effect = false;
-    let mut unlinked_on_signal = false;
 
     // Emit initial `server_start` record via an empty initial batch or on first step; emitting
     // `Tick`-less startup ensures `events-YYYY-MM.jsonl` records server_start immediately.
@@ -324,19 +323,6 @@ pub fn serve(
             match rx.try_recv() {
                 Ok(msg) => push_msg(msg, &mut conns, &mut batch),
                 Err(_) => break,
-            }
-        }
-
-        // On explicit termination signal, unlink the socket immediately and close open streams
-        // so non-exempt connections drain promptly.
-        let saw_signal = batch
-            .iter()
-            .any(|p| matches!(p.kind, WireKind::Signal { .. }));
-        if saw_signal && !unlinked_on_signal {
-            unlinked_on_signal = true;
-            let _ = std::fs::remove_file(&sock);
-            for stream in conns.values() {
-                let _ = stream.shutdown(Shutdown::Both);
             }
         }
 
