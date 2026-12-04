@@ -4822,6 +4822,8 @@ pub(crate) mod tests {
             "cores_busy",
             "cores_ours",
             "cores_outside",
+            "cores_yielding",
+            "contended",
             "mem_reserved_mb",
             "mem_avail_mb",
             "load1",
