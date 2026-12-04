@@ -240,6 +240,7 @@ fn scenario_of(
             let f = noise[&tid];
             let (wall, cpu) = (wall * f, cpu * f);
             hist.entry(spec.name).or_default().push(history::Run {
+                failed: false,
                 workers: g.cpus,
                 mb: peak as u64,
                 killed: false,
@@ -383,6 +384,7 @@ fn want(
             hist_mb,
             hist_cores: history::cores(h),
             hist_cap: history::cap(h),
+            spread: history::spread(h),
             serial_ms: history::model(h).map(|m| m.0),
             work_ms: history::model(h).map(|m| m.1),
             ..Default::default()
@@ -529,6 +531,7 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
             let w = s.tasks[&2].grant.expect("started").cpus;
             let (wall, cpu, _) = model.at(w);
             hist.entry("suite").or_default().push(history::Run {
+                failed: false,
                 workers: w,
                 mb: 100,
                 killed: false,
