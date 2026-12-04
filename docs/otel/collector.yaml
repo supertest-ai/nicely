@@ -1,5 +1,5 @@
 # Ships nicely's event record as OTLP logs. See docs/analysis.md, "Shipping with OpenTelemetry".
-# For otelcol-contrib 0.166.0 or later. Needs NICELY_SALT; OTEL_EXPORTER_OTLP_ENDPOINT defaults to
+# Tested with otelcol-contrib 0.166.0; run tests/otel/check.py before upgrading. Needs NICELY_SALT; OTEL_EXPORTER_OTLP_ENDPOINT defaults to
 # http://localhost:4318.
 
 receivers:
