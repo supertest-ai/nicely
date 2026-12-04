@@ -1288,8 +1288,9 @@ impl Server {
         } else {
             "none"
         };
+        // Both clocks at once, before the slower fields: the reservation maps between them.
+        let (now, wall) = (self.now(), now_ms() as u64);
         let ms = |w: usize| self.expected(id, w).map(|d| d.as_millis() as u64);
-        let now = self.now();
         events::Decision {
             ctx,
             free: self.free,
@@ -1301,7 +1302,7 @@ impl Server {
             pred_ms_at_min: ms(w.cpu_min.min(ctx.cap)),
             knee: self.knee(id),
             head_reserved_ms: head_at
-                .map(|at| now_ms() as u64 + at.saturating_duration_since(now).as_millis() as u64),
+                .map(|at| wall + at.saturating_duration_since(now).as_millis() as u64),
             backfill_kind,
         }
     }
