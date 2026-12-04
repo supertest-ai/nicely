@@ -84,6 +84,10 @@ exporters:
       batch: {}
 
 service:
+  # At info, resource detection logs the plain host name. Never debug: it logs records and the salt.
+  telemetry:
+    logs:
+      level: warn
   extensions: [file_storage]
   pipelines:
     logs:
