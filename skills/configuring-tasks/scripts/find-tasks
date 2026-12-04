@@ -203,6 +203,9 @@ def _segment(seg, in_make, key):
     while lead < len(toks) and (toks[lead] in KEYWORDS or ASSIGN.match(toks[lead])
                                 or toks[lead] in ("exec", "nohup", "command")):
         lead += 1
+        while toks[lead - 1] in ("exec", "nohup", "command") and lead < len(toks) \
+                and toks[lead].startswith("-"):
+            lead += 1
     i = 0
     while i < len(toks):
         t = toks[i]
@@ -267,7 +270,7 @@ def _drop_count(seg, start, end, flag):
         span = 0
         if w == name:
             value = seg[k + 1][0] if k + 1 < end else ""
-            span = 2 if re.match(r"^(\d+%?|auto|logical)$", value) else 1
+            span = 2 if re.match(r"^(\d+%?|auto|logical|\$.+)$", value) else 1
         elif w.startswith(name + "=") or (
                 len(name) == 2 and re.match(re.escape(name) + r"(\d+|auto)$", w)):
             span = 1
