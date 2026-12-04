@@ -18,9 +18,10 @@
 //! cores its leases' process trees used and the cores outside processes ran at a priority that gives way
 //! to normal work (macOS background/maintenance QoS, Linux nice and SCHED_IDLE by weight); what is left
 //! (minus `--baseline`) is competing ungoverned demand. The machine is contended while, over the last 5 s,
-//! the median of the cores idle (yielding ones counted idle) is under one. Contended, the pool's effective
-//! size is nominal - ambient (median of the last 5 s, then smoothed over ~10 s); otherwise outside load
-//! costs nothing: the pool keeps its size and grows by the cores idle. It changes only when at least BAND
+//! the median of the cores idle (yielding ones counted idle) is under one. The pool's effective size is the
+//! governed share, nominal - ambient (median of the last 5 s, then smoothed over ~10 s); uncontended, it may
+//! be more when governed tasks leave cores idle that they hold: what they hold plus the idle cores at the
+//! cores a held CPU uses (median of the last 5 s), so it never grows into contention. It changes only when at least BAND
 //! away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free tokens;
 //! tokens over the new size are debt until released. Outside load is one more tenant: the pool never
 //! shrinks below an equal share of the machine (nominal / TENANTS), so governed work keeps progressing however
