@@ -201,12 +201,45 @@ fn a_watcher_doesnt_keep_an_idle_server_up() {
 }
 
 #[test]
-fn an_idle_server_whose_socket_was_removed_still_leaves() {
-    // A tmp cleaner, or logout removing the runtime dir: nobody new can connect, so once idle it
-    // goes, and the next wrapper can start a server of its own.
-    let mut e = Env::new("gone", &["--pool", "2", "--idle-exit", "1"]);
+fn a_server_with_idle_exit_disabled_leaves_after_its_socket_is_removed() {
+    let mut e = Env::new("gone", &["--pool", "2", "--idle-exit", "0"]);
     fs::remove_file(e.dir.join("s")).unwrap();
-    assert!(e.exited(30).success());
+    assert!(e.exited(5).success());
+    e.cleaned_up();
+}
+
+#[test]
+fn deleting_the_socket_does_not_interrupt_a_granted_command() {
+    let mut e = Env::new("gone-active", &["--pool", "2", "--idle-exit", "0"]);
+    let task = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "touch running; while [ ! -e go ]; do sleep 0.02; done; touch finished",
+        ])
+        .spawn()
+        .unwrap();
+    until(5, "the granted command starts", || {
+        e.dir.join("running").exists()
+    });
+
+    fs::remove_file(e.dir.join("s")).unwrap();
+    let removed_at = e.log_t().unwrap_or(0);
+    until(5, "the server ticks after deletion", || {
+        e.log_t().is_some_and(|tick| tick > removed_at)
+    });
+    assert!(
+        e.server.try_wait().unwrap().is_none(),
+        "active grant keeps the server up"
+    );
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(task.wait_with_output().unwrap().status.success());
+    assert!(e.dir.join("finished").exists());
+    assert!(e.exited(5).success());
+    e.cleaned_up();
 }
 
 #[test]
