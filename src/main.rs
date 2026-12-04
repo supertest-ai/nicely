@@ -2745,8 +2745,10 @@ fn tokens(
 }
 
 /// Whether `parent` (NICELY_PARENT, `n<pid>.sock`) is the socket of a task we run under: its
-/// wrapper is our ancestor. An ancestor predates us, so a later process reusing a dead wrapper's
-/// pid isn't taken for it. `procs`: `proc_table`.
+/// wrapper is our ancestor, or (reparented, as a double-forked process is) the leader of our
+/// process group, the task's process, is the wrapper's child. An ancestor predates us, and no pid
+/// is handed out while it names a live group, so a later process reusing a dead wrapper's pid
+/// isn't taken for it. `procs`: `proc_table`.
 fn under_task(parent: &Path, procs: &HashMap<i32, (i32, f64, u64, i32)>) -> bool {
     let wrapper = parent.file_name().and_then(|n| {
         n.to_str()?
@@ -2762,7 +2764,8 @@ fn under_task(parent: &Path, procs: &HashMap<i32, (i32, f64, u64, i32)>) -> bool
         }
         p = procs.get(&p).map_or(0, |e| e.0);
     }
-    false
+    let leader = unsafe { libc::getpgrp() };
+    wrapper.is_some() && procs.get(&leader).map(|e| e.0) == wrapper
 }
 
 /// `cpus`: the CPUs available (the test machine's, when fixed).
