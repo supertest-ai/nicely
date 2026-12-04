@@ -248,6 +248,7 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         let out = Command::new(NICELY)
             .args(args)
             .env_remove("NICELY")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env_remove("NICELY_TEST_MACHINE")
             .output()
             .unwrap();

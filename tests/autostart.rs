@@ -27,13 +27,30 @@ impl Dir {
             .env("NICELY_SOCK", self.0.join("s"))
             .env("XDG_RUNTIME_DIR", &self.0)
             .env("XDG_STATE_HOME", &self.0)
+            .env("XDG_CONFIG_HOME", self.0.join("cfg"))
+            .env("HOME", &self.0)
             .env("NICELY_CGROUP", "0")
             .env("NICELY_SERVE_ARGS", "--pool 3")
             .env("NICELY_TEST_MACHINE", MACHINE)
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_GROUP")
+            .env_remove("NICELY_CLASS")
             .current_dir(&self.0);
         c
+    }
+
+    fn configure(&self, text: &str) -> PathBuf {
+        let dir = self.0.join("cfg/nicely");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn task_without_env_overrides(&self) -> Command {
+        let mut cmd = self.cmd(&["--cpus", "1..8", "--", "echo", "{cpus}"]);
+        cmd.env_remove("NICELY").env_remove("NICELY_SERVE_ARGS");
+        cmd
     }
 
     /// The pid of the server holding this socket's lock, if one started.
@@ -197,4 +214,86 @@ fn a_server_that_exits_at_once_is_not_waited_for() {
         log.contains("usage"),
         "the server's own error is kept: {log}"
     );
+}
+
+#[test]
+fn config_alone_governs_and_supplies_the_autostart_args() {
+    let d = Dir::new("config-on");
+    d.configure(
+        r#"
+govern = true
+serve = "--pool 2 --idle-exit 0"
+unknown = "ignored"
+"#,
+    );
+    let out = d.task_without_env_overrides().output().unwrap();
+    ok(&out);
+    assert_eq!(
+        out.stdout, b"2\n",
+        "the command received the server's grant"
+    );
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(d.server_pid().is_some_and(alive));
+}
+
+#[test]
+fn config_is_used_only_when_the_respective_environment_setting_is_unset() {
+    let d = Dir::new("config-override");
+    let config = d.configure("govern = true\nserve = \"--pool 2\"\n");
+    for value in ["0", "", "yes"] {
+        let out = d
+            .task_without_env_overrides()
+            .env("NICELY", value)
+            .output()
+            .unwrap();
+        ok(&out);
+        assert_eq!(out.stdout, b"8\n", "explicit off with NICELY={value:?}");
+        assert_eq!(d.server_pid(), None);
+    }
+    fs::write(config, "govern = false\nserve = \"--pool 2\"\n").unwrap();
+    let out = d.task_without_env_overrides().output().unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"8\n");
+    assert_eq!(d.server_pid(), None);
+
+    let out = d
+        .task_without_env_overrides()
+        .env("NICELY", "1")
+        .env("NICELY_SERVE_ARGS", "--pool 3")
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"3\n");
+    assert!(d.server_pid().is_some_and(alive));
+}
+
+#[test]
+fn config_serve_is_ignored_when_the_environment_value_is_empty() {
+    let d = Dir::new("config-empty");
+    d.configure("govern = true\nserve = \"--pool 2\"\n");
+    let out = d
+        .task_without_env_overrides()
+        .env("NICELY_SERVE_ARGS", "")
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"8\n");
+    assert!(
+        d.server_pid().is_some_and(alive),
+        "the wrapper was governed"
+    );
+}
+
+#[test]
+fn malformed_config_warns_once_and_the_command_runs_ungoverned() {
+    let d = Dir::new("config-bad");
+    let path = d.configure("govern = true\nserve = [\"--pool\", \"2\"]\n");
+    let out = d.task_without_env_overrides().output().unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"8\n");
+    assert_eq!(d.server_pid(), None);
+    let warning = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(warning.contains(path.to_str().unwrap()), "{warning}");
+    assert!(warning.contains("line 2"), "{warning}");
 }
