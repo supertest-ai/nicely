@@ -733,6 +733,21 @@ fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
                 .parse::<u64>()
                 .unwrap();
             assert!(start > 0 && end >= start, "{span}");
+            let attrs = span["attributes"].as_array().unwrap();
+            let names: &[&str] = if span["name"] == "engine.step" {
+                &["batch_id", "packets", "effects"]
+            } else {
+                &["batch_id"]
+            };
+            for key in names {
+                let value = attrs.iter().find(|attr| attr["key"] == *key).unwrap();
+                let count = value["value"]["stringValue"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(count > 0 || *key == "effects", "{span}");
+            }
             for (key, len) in [("traceId", 32), ("spanId", 16)] {
                 let id = span[key].as_str().unwrap();
                 assert_eq!(id.len(), len, "{span}");

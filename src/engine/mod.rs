@@ -62,8 +62,8 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
     }
     let span = tracing::info_span!(
         "engine.step",
-        batch_id = batch[0].batch_id,
-        packets = batch.len(),
+        batch_id = %batch[0].batch_id,
+        packets = %batch.len(),
         effects = tracing::field::Empty,
     );
     let _enter = span.enter();
@@ -114,7 +114,7 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
                 path: path.clone(),
             });
         }
-        span.record("effects", cleanup.len());
+        span.record("effects", tracing::field::display(cleanup.len()));
         return cleanup;
     }
 
@@ -127,7 +127,7 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
     // Outputs (Layer 4): project canonical `Vec<Effect>`.
     let effects =
         effect::project_effects(&mut state.world, &state.sessions, &delta, &plan, &commit);
-    span.record("effects", effects.len());
+    span.record("effects", tracing::field::display(effects.len()));
     effects
 }
 

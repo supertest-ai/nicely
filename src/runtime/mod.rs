@@ -37,7 +37,6 @@ use crate::{events, identity, snapshot};
 use self::fifo::FifoManager;
 use self::replay::InputLogWriter;
 use self::sampler::Sampler;
-use self::trace_file::OtlpFileSubscriber;
 
 const MAX_BATCH: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -98,7 +97,7 @@ pub fn serve(
     state_dir: PathBuf,
     log_path: Option<PathBuf>,
 ) -> Result<(), ServeError> {
-    let _ = OtlpFileSubscriber::try_install_from_env();
+    let _trace_file = trace_file::install();
 
     std::fs::create_dir_all(&runtime_dir)?;
     std::fs::set_permissions(&runtime_dir, PermissionsExt::from_mode(0o700))?;
@@ -343,7 +342,7 @@ pub fn serve(
         for eff in effects {
             let eff_span = tracing::info_span!(
                 "runtime.effect",
-                batch_id = batch_id,
+                batch_id = %batch_id,
                 kind = effect_name(&eff),
             );
             let _eff_guard = eff_span.enter();
