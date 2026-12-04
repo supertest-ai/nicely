@@ -80,8 +80,9 @@ the whole machine is doing.
 - **Learned CPU is held.** A task whose history uses more cores than its widest width (a
   `--cpus 1` compiler or test runner with threads of its own) holds those cores from the pool too,
   in every mode, as learned memory overrides a declared `--mem`: a "1" that keeps 4 cores busy is
-  counted as 4, so the machine isn't oversubscribed. Its workers (`{cpus}`) stay as declared. It is
-  the nearest whole core of its history's average (with the 25%), capped by the pool.
+  counted as 4, so the machine isn't oversubscribed. Its workers (`{cpus}`) stay as declared. The cores
+  it holds beyond its width are its history's average over its widest width, both with the 25%,
+  to the nearest whole core, capped so its minimum still fits the pool.
 - **EASY backfilling** (Lifka 1995). Tasks start in order while each one's minimum fits. When the
   head of the queue's doesn't, it gets a reservation: the earliest time, from running tasks'
   expected ends, by which enough CPUs and memory come back. A later task may start now, at the
