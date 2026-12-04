@@ -202,6 +202,47 @@ fn a_server_that_wont_answer_never_delays_sample() {
 }
 
 #[test]
+fn sample_warns_about_a_jobserver_lease_granted_during_its_reading() {
+    let e = Env::new("smpl", &["--pool", "2"]);
+    let sample = e
+        .nicely(&["sample", "2"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sleep(Duration::from_millis(500)); // past its first probe
+    let hold = e
+        .nicely(&[
+            "run",
+            "-n",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "touch running; while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "the lease runs", || e.dir.join("running").exists());
+    // A lease, not a task: the snapshot lists no running tasks, but its CPUs are granted.
+    let snap: serde_json::Value = serde_json::from_str(&e.ask("WATCH")).unwrap();
+    let snap = &snap["snapshot"];
+    assert!(
+        snap["running"].as_array().unwrap().is_empty() && snap["cpus_used"].as_u64() >= Some(1),
+        "{snap}"
+    );
+    let o = sample.wait_with_output().unwrap();
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(hold.wait_with_output().unwrap().status.success());
+    assert!(o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("granted at the end") && err.contains("includes governed work"),
+        "{err}"
+    );
+}
+
+#[test]
 fn sample_warns_when_its_reading_includes_governed_work() {
     let warned = |o: &std::process::Output| {
         assert!(o.status.success(), "{o:?}");
