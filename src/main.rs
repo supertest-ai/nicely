@@ -396,9 +396,9 @@ fn machine_busy() -> f64 {
     }
 }
 
-/// Memory (KB) of a task: the tree under `root` plus anything still in its process group
-/// (`root` leads one), so a descendant reparented away from the tree is still counted.
-pub(crate) fn task_mem_kb(root: i32) -> (u64, Vec<i32>) {
+/// Memory (KB) and CPU time (s) of a task: the tree under `root` plus anything still in its
+/// process group (`root` leads one), so a descendant reparented away from the tree is still counted.
+pub(crate) fn task_usage(root: i32) -> (u64, f64, Vec<i32>) {
     let table = proc_table();
     let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
     for (&pid, &(ppid, ..)) in &table {
@@ -417,7 +417,8 @@ pub(crate) fn task_mem_kb(root: i32) -> (u64, Vec<i32>) {
         }
     }
     let kb = seen.iter().filter_map(|p| table.get(p)).map(|e| e.2).sum();
-    (kb, seen.into_iter().collect())
+    let cpu = seen.iter().filter_map(|p| table.get(p)).map(|e| e.1).sum();
+    (kb, cpu, seen.into_iter().collect())
 }
 
 /// Is the machine short of memory? macOS: the kernel's pressure level is critical (4). Warn (2) is
@@ -600,6 +601,11 @@ enum Ev {
     ShutdownIfIdle {
         stream: UnixStream,
     },
+    /// The wrapper's measure of its task tree's user + system CPU time (ms).
+    Cpu {
+        id: u64,
+        ms: u64,
+    },
     /// The wrapper's command exited: its exit code and measured peak (MB).
     Exit {
         id: u64,
@@ -618,6 +624,8 @@ struct Task {
     pgid: Option<i32>,
     done: bool,
     peak_kb: u64,
+    /// Its process tree's CPU time so far (ms), sampled each tick while it runs.
+    cpu_ms: Option<u64>,
     seq: u64,
     asked: Instant,
     /// Expected run time from the task's history (0 = unknown), and when it started.
@@ -656,6 +664,8 @@ struct TaskInfo {
     pid: Option<i32>,
     enforce: Option<String>,
     hist_mb: Option<usize>,
+    /// The history's average cores (the most a recent run used, plus a quarter).
+    hist_cores: Option<f64>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
     wait: bool,
 }
@@ -1220,6 +1230,7 @@ impl Server {
         let view = |id: u64| {
             let t = &self.tasks[&id];
             let (cpus, mem) = t.grant.map_or((0, 0), |g| (g.cpus, g.mem));
+            let cpu_ms = t.rec.cpu_ms.or(t.cpu_ms).filter(|_| t.grant.is_some());
             let need = match t.grant {
                 Some(g) => g,
                 None if self.easy => self.rigid(id),
@@ -1250,6 +1261,11 @@ impl Server {
                 cpus,
                 mem,
                 peak_mb: t.peak_kb >> 10,
+                cpu_ms,
+                cores: cpu_ms
+                    .zip(t.started)
+                    .map(|(ms, st)| ms as f64 / st.elapsed().as_millis().max(1) as f64),
+                hist_cores: t.info.hist_cores,
                 elapsed_s: t.started.unwrap_or(t.asked).elapsed().as_secs_f64(),
                 est_s: (t.est_ms > 0).then(|| t.est_ms as f64 / 1000.0),
                 blocked: t.blocked.as_ref().map(|b| b.0.to_string()),
@@ -1464,6 +1480,7 @@ impl Server {
             "start_ms": t.grant.map(|_| t.rec.started_ms),
             "duration_ms": t.started.map(|s| s.elapsed().as_millis() as u64),
             "peak_mb": t.rec.peak_mb.unwrap_or(t.peak_kb >> 10),
+            "cpu_ms": t.rec.cpu_ms.or(t.cpu_ms),
             "exit": t.rec.exit, "oom": t.rec.oom, "clean": t.done,
             "reclaimed": t.grant.is_some() && !t.done,
         });
@@ -1522,8 +1539,9 @@ impl Server {
             .sum::<f64>()
             / dt;
         for t in self.tasks.values_mut() {
-            if let Some(kb) = t.pgid.and_then(|p| cur.trees.get(&p)).map(|t| t.1) {
+            if let Some(&(cpu, kb)) = t.pgid.and_then(|p| cur.trees.get(&p)) {
                 t.peak_kb = t.peak_kb.max(kb);
+                t.cpu_ms = t.cpu_ms.max(Some((cpu * 1000.0) as u64));
             }
         }
         let ambient = (busy - ours).max(0.0);
@@ -1892,6 +1910,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                         "pid" => info.pid = v.parse().ok(),
                         "enforce" => info.enforce = Some(dec(v)),
                         "hist" => info.hist_mb = v.parse().ok(),
+                        "cores" => info.hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
                         "wait" => info.wait = v == "1",
                         _ => {}
                     }
@@ -1942,6 +1961,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                 }
             }
             ["DONE"] => Some(Ev::Done { id }),
+            ["CPU", ms] => ms.parse().ok().map(|ms| Ev::Cpu { id, ms }),
             ["EXIT", rc, peak] => match (rc.parse(), peak.parse()) {
                 (Ok(rc), Ok(peak_mb)) => Some(Ev::Exit { id, rc, peak_mb }),
                 _ => None,
@@ -2144,6 +2164,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                     pgid: None,
                     done: false,
                     peak_kb: 0,
+                    cpu_ms: None,
                     seq: s.seq,
                     asked: Instant::now(),
                     est_ms,
@@ -2195,6 +2216,11 @@ fn serve(mut s: Server) -> io::Result<()> {
                 s.maybe_sample(now_ms() as u64);
             }
             Ok(Ev::Nested { record }) => s.record("task", record),
+            Ok(Ev::Cpu { id, ms }) => {
+                if let Some(t) = s.tasks.get_mut(&id) {
+                    t.rec.cpu_ms = Some(ms);
+                }
+            }
             Ok(Ev::Exit { id, rc, peak_mb }) => {
                 if let Some(t) = s.tasks.get_mut(&id) {
                     t.rec.exit = Some(rc);
@@ -2950,6 +2976,7 @@ pub(crate) mod tests {
                     pgid: None,
                     done: false,
                     peak_kb: 0,
+                    cpu_ms: None,
                     seq: s.seq,
                     asked: Instant::now(),
                     est_ms: 0,
@@ -3039,6 +3066,7 @@ pub(crate) mod tests {
                 pgid: None,
                 done: false,
                 peak_kb: 0,
+                cpu_ms: None,
                 seq: s.seq,
                 asked: now,
                 est_ms: est * 1000,

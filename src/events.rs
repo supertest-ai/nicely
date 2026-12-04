@@ -81,6 +81,8 @@ pub struct TaskRecord {
     pub exit: Option<i32>,
     pub peak_mb: Option<u64>,
     pub oom: bool,
+    /// From the wrapper: the task tree's user + system CPU time (ms).
+    pub cpu_ms: Option<u64>,
 }
 
 #[cfg(test)]

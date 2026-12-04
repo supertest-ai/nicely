@@ -36,7 +36,7 @@
 use crate::pool::{self, Grant, Want};
 use crate::{
     class, dec, enc, now_ms, parent_and_name, runtime_dir, snapshot, sock_path, supervise,
-    task_mem_kb,
+    task_usage,
 };
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -271,7 +271,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -283,6 +283,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 if scoped { "cgroup" } else { "watchdog" },
                 crate::identity::PROTOCOL,
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
+                history::cores(&hist).map_or_else(String::new, |c| format!(" cores={c}")),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -415,25 +416,36 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Every 200 ms: the task's memory (Linux: its scope's memory.peak, which is gone with the scope;
     // otherwise its process tree plus process group, phys_footprint on macOS). Without a cgroup this
     // is also the enforcement: past the cap the whole task is killed.
+    // Its CPU time likewise: the scope's cpu.stat, else the tree's own plus reaped children's time.
     let cap = if grant.mem > 0 { cap_mb(grant.mem) } else { 0 };
     let peak = Arc::new(AtomicU64::new(0));
+    let cpu_ms = Arc::new(AtomicU64::new(0));
     let over = Arc::new(AtomicBool::new(false));
     let watch = {
-        let (peak, over) = (peak.clone(), over.clone());
+        let (peak, cpu_ms, over) = (peak.clone(), cpu_ms.clone(), over.clone());
         let uid = unsafe { libc::getuid() };
         let cg = format!(
-            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope/memory.peak"
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope"
         );
         move |pgid: i32| {
             thread::spawn(move || {
                 loop {
                     let mb = if scoped {
-                        std::fs::read_to_string(&cg)
+                        let usec = std::fs::read_to_string(format!("{cg}/cpu.stat"))
+                            .ok()
+                            .and_then(|v| {
+                                v.lines().find_map(|l| {
+                                    l.strip_prefix("usage_usec ")?.parse::<u64>().ok()
+                                })
+                            });
+                        cpu_ms.fetch_max(usec.unwrap_or(0) / 1000, Relaxed);
+                        std::fs::read_to_string(format!("{cg}/memory.peak"))
                             .ok()
                             .and_then(|v| v.trim().parse::<u64>().ok())
                             .map_or(0, |b| b >> 20)
                     } else {
-                        let (kb, pids) = task_mem_kb(pgid);
+                        let (kb, cpu, pids) = task_usage(pgid);
+                        cpu_ms.fetch_max((cpu * 1000.0) as u64, Relaxed);
                         let own_peak = largest_peak_kb(&pids);
                         if cap > 0 && (kb >> 10) as usize > cap && !over.swap(true, Relaxed) {
                             unsafe { libc::killpg(pgid, libc::SIGKILL) };
@@ -450,6 +462,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         }
     };
     let reaped_before = reaped_peak_mb();
+    let reaped_cpu_before = reaped_cpu_ms();
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
     let mut rc = supervise(c, watch, |line| up.send(line));
@@ -493,6 +506,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         up.send(&format!("OOM {} {cap} {}", grant.mem, peak.max(cap as u64)));
     }
     let reported_peak = if killed { peak.max(cap as u64) } else { peak };
+    // The kernel's count for the reaped command and the descendants it waited for is exact, and
+    // has the last moments the sampler missed; the sampler has descendants nobody waited for.
+    let cpu_ms = cpu_ms
+        .load(Relaxed)
+        .max(reaped_cpu_ms().saturating_sub(reaped_cpu_before));
+    // A line an older hop ignores (CONTRIBUTING: versions on one machine).
+    up.send(&format!("CPU {cpu_ms}"));
     up.send(&format!("EXIT {rc} {reported_peak}"));
     // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
     // cap) so the next run fits, instead of creeping up 25% per kill.
@@ -509,6 +529,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             mb,
             killed,
             dur_ms,
+            cpu_ms: Some(cpu_ms),
         },
     );
     rc
@@ -699,6 +720,14 @@ fn reaped_peak_mb() -> u64 {
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
 /// noise (an interpreter's start-up spike over a 25 MB grant) doesn't get it killed.
+/// User + system CPU time (ms) of this process's reaped children and the descendants they reaped.
+fn reaped_cpu_ms() -> u64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) };
+    let ms = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
+    ms(ru.ru_utime) + ms(ru.ru_stime)
+}
+
 fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
 }
@@ -845,7 +874,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     let start_ms = now_ms() as u64;
     let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
     let want_line = std::mem::take(&mut line);
-    let (mut exit, mut oom, mut peak, mut clean) = (None, false, None, false);
+    let (mut exit, mut oom, mut peak, mut clean, mut cpu) = (None, false, None, false, None);
     while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
         // PGID / DONE: the nested task is in our process tree anyway.
         if line.starts_with("NESTED ") {
@@ -855,6 +884,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
             ["EXIT", rc, p] => (exit, peak) = (rc.parse::<i32>().ok(), p.parse::<u64>().ok()),
             ["OOM", _, _, p] => (oom, peak) = (true, p.parse::<u64>().ok()),
             ["DONE"] => clean = true,
+            ["CPU", ms] => cpu = ms.parse::<u64>().ok(),
             _ => {}
         }
         line.clear();
@@ -868,6 +898,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
         oom,
         peak,
         clean,
+        cpu,
     };
     up.send(&format!(
         "NESTED {}",
@@ -891,6 +922,7 @@ struct Done {
     oom: bool,
     peak: Option<u64>,
     clean: bool,
+    cpu: Option<u64>,
 }
 
 /// A nested task's line in the event record, the same fields as the server writes for its own
@@ -914,7 +946,7 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
         "ran": true, "width": d.grant.cpus, "mem_mb": d.grant.mem, "backfill": false,
         "wait_ms": d.wait_ms, "wait_by": {"parent": d.wait_ms},
         "start_ms": d.start_ms, "duration_ms": d.duration_ms,
-        "peak_mb": d.peak.filter(|&mb| mb > 0), "exit": d.exit, "oom": d.oom, "clean": d.clean,
+        "peak_mb": d.peak.filter(|&mb| mb > 0), "cpu_ms": d.cpu, "exit": d.exit, "oom": d.oom, "clean": d.clean,
         "reclaimed": false,
     })
 }
@@ -946,17 +978,20 @@ mod history {
             .join(format!("{name}-{hash:016x}"))
     }
 
-    /// One recorded run: its workers, its peak MB (0: not measured), how long it ran, and whether it
-    /// was killed at its cap (then the peak is a guess: twice what was seen).
+    /// One recorded run: its workers, its peak MB (0: not measured), how long it ran, its tree's
+    /// CPU time (None: recorded before it was), and whether it was killed at its cap (then the peak
+    /// is a guess: twice what was seen).
     #[derive(Clone, Copy)]
     pub struct Run {
         pub workers: usize,
         pub mb: u64,
         pub killed: bool,
         pub dur_ms: u64,
+        pub cpu_ms: Option<u64>,
     }
 
-    /// A line: "workers peak_mb [dur_ms] [killed]" (older lines have no duration).
+    /// A line: "workers peak_mb [dur_ms [cpu_ms]] [killed]" (older lines have neither). An older
+    /// binary reads the first three fields and `killed`, so it ignores the CPU time.
     pub fn parse(l: &str) -> Option<Run> {
         let f: Vec<&str> = l.split_whitespace().collect();
         Some(Run {
@@ -964,6 +999,7 @@ mod history {
             mb: f.get(1)?.parse().ok()?,
             killed: f.contains(&"killed"),
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
+            cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
         })
     }
 
@@ -1006,6 +1042,22 @@ mod history {
             .map(|m| (m * 1.25).ceil() as usize)
     }
 
+    /// Cores to expect it to use: the highest average (CPU time over wall time) of its recent runs,
+    /// plus a quarter, as for memory; killed runs only without a finished one. None without a
+    /// measured run. One decimal.
+    pub fn cores(h: &[Run]) -> Option<f64> {
+        let h: Vec<&Run> = h
+            .iter()
+            .filter(|r| r.cpu_ms.is_some() && r.dur_ms > 0)
+            .collect();
+        let clean = h.iter().any(|r| !r.killed);
+        h.iter()
+            .filter(|r| !clean || !r.killed)
+            .map(|r| r.cpu_ms.unwrap() as f64 / r.dur_ms as f64)
+            .max_by(f64::total_cmp)
+            .map(|c| (c * 1.25 * 10.0).round() / 10.0)
+    }
+
     pub fn record(key: &str, run: Run) {
         let mut h = load(key);
         h.push(run);
@@ -1013,10 +1065,11 @@ mod history {
             .iter()
             .map(|r| {
                 format!(
-                    "{} {} {}{}\n",
+                    "{} {} {}{}{}\n",
                     r.workers,
                     r.mb,
                     r.dur_ms,
+                    r.cpu_ms.map_or_else(String::new, |c| format!(" {c}")),
                     if r.killed { " killed" } else { "" }
                 )
             })
@@ -1074,7 +1127,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         let pid = child.id() as i32;
-        let (now_kb, _) = task_mem_kb(pid);
+        let (now_kb, _, _) = task_usage(pid);
         let own = largest_peak_kb(&[pid]);
         let _ = std::fs::remove_file(&d);
         child.wait().unwrap();

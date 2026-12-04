@@ -96,6 +96,12 @@ pub struct TaskView {
     pub mem: usize,
     /// Highest memory seen for its process tree, MB.
     pub peak_mb: u64,
+    /// Running: its process tree's user + system CPU time so far (ms), and that over its elapsed
+    /// time: the cores it has used on average. None until measured.
+    #[serde(default)]
+    pub cpu_ms: Option<u64>,
+    #[serde(default)]
+    pub cores: Option<f64>,
     /// Running: seconds since it started. Waiting: seconds it has waited.
     pub elapsed_s: f64,
     /// Expected run time from its history.
@@ -115,6 +121,9 @@ pub struct TaskView {
     pub enforce: Option<String>,
     #[serde(rename = "history_mb")]
     pub hist_mb: Option<usize>,
+    /// Its history's average cores (the most it used on a recent run, plus a quarter).
+    #[serde(rename = "history_cores", default)]
+    pub hist_cores: Option<f64>,
     pub thread: Option<String>,
 }
 
