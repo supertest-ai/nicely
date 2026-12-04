@@ -43,17 +43,25 @@ Declare `--cpus 1..N` and pass `{cpus}` to the tool's worker flag. The bottom is
 width at which the task makes progress, which is rarely more than 1. The top is its knee: the
 width past which it stops getting faster (the cores of the machine if you don't know yet).
 
-A range and a single width schedule differently:
+How a range is granted depends on the server's `--sched` mode (set through `NICELY_SERVE_ARGS`;
+the README recommends `--sched group`):
 
-- **A range** (`--cpus 1..8`) starts as soon as its minimum fits, at the widest width that's free
-  then, up to its top. With `1..N` it starts on one free CPU rather than wait.
-- **A single width** (`--cpus 4`) is rigid: it waits until all 4 are free.
-- **Either way the width is fixed for the run.** A task started at 2 stays at 2 after CPUs come
-  back; its next run gets its chance at more.
-- **History caps a range.** Each run records the most cores it kept busy at once (over 1 s
-  windows). Later grants are capped at that peak plus 25%, never below the minimum, so a suite
+- **`--sched group` or `easy`.** A range (`--cpus 1..8`) starts as soon as its minimum fits, at
+  the widest width that's free then, up to its top: with `1..N` it starts on one free CPU rather
+  than wait. History also caps it: each run records the most cores it kept busy at once (over 1 s
+  windows), and later grants are capped at that peak plus 25%, never below the minimum. So a suite
   declared `1..16` that never keeps more than 2 cores busy isn't handed 16. A run that kept every
-  worker busy says nothing about how many more it could use, so it lifts the cap.
+  worker busy says nothing about how many more it could use, so it lifts the cap, unless a wider
+  run kept as many busy and still stopped short of its width; then the cap stays.
+- **`--sched fifo` (the default).** Tasks start in class and arrival order, each at whatever fits
+  between its minimum and top, sharing the free CPUs evenly with the tasks still waiting behind
+  it. The first task whose minimum doesn't fit holds every task behind it. There is no learned
+  cap: an idle machine hands a `1..8` task 8 every time.
+- **A single width** (`--cpus 4`) is rigid in every mode: it waits until all 4 are free, and
+  history never narrows it. One wider than the pool is clamped to the pool, so it waits for the
+  machine to be free rather than forever.
+- **The width is fixed for the run.** A task started at 2 stays at 2 after CPUs come back; its
+  next run gets its chance at more.
 
 A minimum above what the task can use only makes it wait for CPUs it then leaves idle. Keep
 minimums low; let the top and the learned cap do the limiting.
@@ -90,9 +98,16 @@ tasks:
 
 make and cargo can also share a jobserver: the older `nicely run -n N --class C -- CMD` mode
 leases up to N tokens and runs CMD with `MAKEFLAGS` and `CARGO_MAKEFLAGS` set to a private
-jobserver, whose tokens the server rebalances while it runs. It takes no `--cpus`, `--mem` or
-placeholders and records no history; prefer a `nicely --cpus` line unless you need tokens to move
-mid-run.
+jobserver, whose tokens the server rebalances while it runs. Two limits:
+
+- The jobserver is a named FIFO (`--jobserver-auth=fifo:PATH`), which only GNU Make 4.4+ (or
+  another Make that supports the fifo jobserver) and cargo read. An older make, such as the 3.81
+  macOS ships, ignores it and runs as many jobs as its own `-j` says.
+- It always needs a server: with `NICELY` unset and no server running it fails ("cannot reach
+  server", exit 70) instead of running the command.
+
+It also takes no `--cpus`, `--mem` or placeholders and records no history. Prefer a
+`nicely --cpus` line unless you need tokens to move mid-run.
 
 ### Tools with their own thread pools
 
@@ -107,46 +122,67 @@ tasks:
     command: nicely --cpus 1..8 --mem 1G -- env GOMAXPROCS={cpus} ./bin/scanner
 ```
 
-Without it the tool starts a thread per core whatever it was granted. On Linux each task's scope
-has `CPUQuota` set to its CPUs (unless `NICELY_CPU_LIMIT=none`), so extra threads only contend; on
-macOS nothing limits them.
+Without it the tool starts a thread per core whatever it was granted. `GOMAXPROCS` limits the
+threads running Go code at once, not every thread the process has. From Go 1.25, on Linux, its
+default already follows the cgroup's CPU limit, so inside a nicely scope it matches the grant;
+setting it explicitly still covers older Go and the cases below without a quota.
+
+How hard the CPU grant is depends on where the task runs:
+
+- **Linux, top-level task:** a systemd scope with `CPUQuota` set to its CPUs, so extra threads
+  only contend with each other. `NICELY_CPU_LIMIT=none` drops the quota.
+- **`NICELY_CGROUP=0`, no `systemd-run`, macOS, or a nested task** (a `nicely` inside another's
+  grant, which stays in its parent's scope): no quota of its own. The grant is only the worker
+  count you pass the tool; a tool that ignores `{cpus}` uses what it likes.
 
 ## 3. Then check its history, and re-declare
 
 The event record (`~/.local/state/nicely/events-YYYY-MM.jsonl`, fields in
-[docs/analysis.md](../../docs/analysis.md)) has, per task, the width it ran at, its duration and
-its CPU time. `cpu_ms / duration_ms` is the cores it used on average, and
-`cpu_ms / (width * duration_ms)` the share of its grant it used. In `duckdb`:
+[docs/analysis.md](../../docs/analysis.md)) has a `task` line per run with the width it ran at,
+its duration and its CPU time. `cpu_ms / duration_ms` is the cores it used on average, and
+`cpu_ms / (width * duration_ms)` the share of its grant it used. This query needs task lines that
+have `cpu_ms` (older lines don't; it skips them). It declares its columns so that it also binds
+on a short or old log. In `duckdb`:
 
 ```sql
-CREATE VIEW ev AS
-SELECT * FROM read_json_auto('~/.local/state/nicely/events-*.jsonl', union_by_name = true);
+CREATE VIEW tasks AS
+SELECT * FROM read_json('~/.local/state/nicely/events-*.jsonl', format = 'newline_delimited',
+  columns = {kind: 'VARCHAR', task: 'VARCHAR', ran: 'BOOLEAN', exit: 'BIGINT', oom: 'BOOLEAN',
+             cpus_min: 'BIGINT', cpus_max: 'BIGINT', width: 'BIGINT',
+             duration_ms: 'BIGINT', cpu_ms: 'BIGINT'})
+WHERE kind = 'task';
 
-SELECT task, count(*) AS runs,
-       min(cpus_min) AS declared_min, max(cpus_max) AS declared_max,
-       round(median(width), 1) AS granted,
-       round(median(cpu_ms::DOUBLE / duration_ms), 2) AS cores_used,
-       round(median(cpu_ms::DOUBLE / (width * duration_ms)), 2) AS used_of_granted,
-       round(median(duration_ms) / 1000, 1) AS median_s
-FROM ev
-WHERE kind = 'task' AND ran AND exit::INT = 0 AND NOT oom
-  AND cpu_ms IS NOT NULL AND duration_ms > 0
-GROUP BY task
-ORDER BY used_of_granted;
+SELECT task, width, count(*) AS runs,
+       min(cpus_min) || '..' || max(cpus_max) AS declared,
+       round(median(duration_ms) / 1000, 1) AS median_s,
+       round(median(cpu_ms / duration_ms), 2) AS cores_used,
+       round(median(cpu_ms / (width * duration_ms)), 2) AS used_of_granted
+FROM tasks
+WHERE ran AND exit = 0 AND oom IS NOT TRUE AND cpu_ms IS NOT NULL AND duration_ms > 0
+GROUP BY task, width
+ORDER BY task, width;
 ```
 
-`cpus_min` and `cpus_max` are the declared range; the learned cap shows only in `width`, which
-never exceeds it.
+`declared` is the `--cpus` range as written; the learned cap shows only in `width`.
+
+`task` is a label, not the history's key. The label is `MOON_TARGET`, else `--key`, else the
+command's basename. The history is keyed by `--key`, else `MOON_TARGET`, else the whole command
+line. So two unkeyed commands outside moon with the same program (`pytest a/`, `pytest b/`) share
+one label here but have separate histories. Give them a `--key` before reading their rows.
 
 How to read it:
 
-- **Used under one core: declare 1.** Parallel-capable tools on small inputs often stay serial.
-  For instance a per-package type-checker declared `4..32` might use a median 0.29 cores, 0.28 of
-  its grant: `--cpus 1`. A minimum of 4 only made it wait for 4 free CPUs and hold 3 idle.
-- **Scales: keep a range, narrowed to the widths that pay.** Compare duration against width
-  (query 1 in docs/analysis.md finds the knee from runs at different widths). For instance a unit
-  suite declared `4..16` that ran about 1.8× faster at 2.5 to 3 times the width earns a range,
-  from 1 to the width where it stops getting faster.
+- **Judge by duration across widths, not by cores alone.** Compare `median_s` between widths on
+  comparable inputs (a quiet machine, the same change), several runs each. A tool that waits on
+  I/O, or works in bursts, can average well under one core and still finish much faster when
+  wider. Query 1 in docs/analysis.md finds the knee: the narrowest width within 10% of the best.
+- **No faster when wider, and under one core: declare 1.** Parallel-capable tools on small inputs
+  often stay serial. For instance a per-package type-checker declared `4..32` might use a median
+  0.29 cores, at most about 0.07 of even its narrowest grant, and take as long at 4 as at 16:
+  `--cpus 1`. Its minimum of 4 only made it wait for 4 free CPUs and hold at least 3 idle.
+- **Faster when wider: keep a range, narrowed to the widths that pay.** For instance a unit suite
+  declared `4..16` that ran about 1.8× faster at 2.5 to 3 times the width earns a range, from 1
+  to its knee.
 - **A low `used_of_granted` at every width** means serial phases or fewer workers than `{cpus}`:
   check that `{cpus}` actually reaches the tool.
 
@@ -164,19 +200,28 @@ averages 0.3.
   workers are at most memory ÷ per-worker.
 - **Both**: `--mem` is the fixed part and `--mem-per-worker` each worker's share on top.
 
-Sizes are `1.5G`, `300M`, `512K` or plain MB. A declaration is only the cold-start default: after
-a run, the request is the highest measured peak of the last 10 runs plus 25% (per worker when
-declared per worker). An under-declared task is OOM-killed once, past 1.5× its grant (at least
-256 MB over it), before history catches up, so declare a little high on a new task. Query 2 in
-docs/analysis.md compares grants against peaks.
+Sizes are `1.5G`, `300M`, `512K` or plain MB. A declaration is only the cold-start default. After
+a run, the request is the highest measured peak of the last 10 runs plus 25%. With
+`--mem-per-worker` that replaces only the per-worker share (each run's peak per worker, less the
+declared `--mem` spread over the wider of the range's top and that run's width); the declared `--mem` stays as the fixed part.
+
+Past 1.5× its grant (at least 256 MB over it) a task is killed. Its real peak is unknown, so the
+kill is recorded as twice what was seen (at least the cap), and the next run asks for that plus
+25%. A task that needs more still is killed again and asks for double again, so a badly
+under-declared task can take a few runs to fit. With `--mem-per-worker`, a kill counts until a
+later run finishes at no more workers. Declare a little high on a new task. Query 2 in
+docs/analysis.md compares grants and estimates against peaks.
 
 ## Class and key
 
-- **`--class interactive|gate|background`** orders the queue only: interactive before gate before
-  background. The default is `background`, or `NICELY_CLASS`. It never changes the OS priority.
-- **`--key K`** names the task's history. Without it history is keyed by `MOON_TARGET`, else the
-  whole command line, so outside moon a change to the command starts the history again. Give one
-  to a task run outside moon, or to keep a history across a command change:
+- **`--class interactive|gate|background`** orders the server's queue: interactive before gate
+  before background. The default is `background`, or `NICELY_CLASS`. An interactive task may also
+  start on credit within a small reserve of CPUs. It never changes the OS priority. Nested tasks
+  queue in their parent's grant first come, first served, whatever their class.
+- **`--key K`** names the task's history, ahead of `MOON_TARGET`. Without it the history is keyed
+  by `MOON_TARGET`, else the whole command line, so outside moon a change to the command starts
+  the history again. Give one to a task run outside moon, or to keep a history across a command
+  change:
 
 ```
 nicely --cpus 1..8 --mem-per-worker 300M --class interactive --key app:test -- vitest run --maxWorkers={cpus}
