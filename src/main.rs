@@ -7,11 +7,13 @@
 //! is a private fifo holding the lease's tokens minus the implicit one. The server rebalances
 //! leases every tick by weight (interactive 4, gate 2, background 1): it tops up leases below their
 //! share from free pool tokens and takes back only *free* tokens (never kills) from leases above it.
-//! Leases and tasks share one order (class, then arrival). Each pass admits the waiting leases
-//! ahead of the task queue's head, then schedules tasks, then the other leases. Behind a task head
-//! reserved under `--sched easy|group`, a lease (no known end) is admitted, or grows, only into
-//! what the head's minimum leaves at its reservation, less what other leases took in that pass, so
-//! it never delays the head; only an interactive lease starting on credit may.
+//! Waiting leases and tasks share one queue, admitted in turn: class, then arrival (under
+//! `--sched group` a lease is a run of its own, arriving when it asked). A lease ahead of the task
+//! head takes what is free. Behind a head reserved under `--sched easy|group`, a lease (no known
+//! end) takes free tokens only from what the head's minimum leaves at its reservation, less what
+//! earlier leases took, so it never delays the head; only an interactive lease's credit beyond the
+//! free tokens is exempt. Running leases grow toward their share after every waiting request, and
+//! only into that same spare.
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
@@ -745,9 +747,9 @@ struct Server {
     /// The task at the head of the queue and its reservation, from the last scheduling pass.
     /// The head waits for that grant (easy/group; None: its minimum, or it can't fit).
     head: Option<(u64, Option<Instant>, Option<pool::Grant>)>,
-    /// What a reserved head's minimum leaves at its reservation, from the last scheduling pass, less
-    /// what leases have taken since: all a non-interactive lease may take (it has no known end, so
-    /// it may never delay the head). None: no reserved head.
+    /// What a reserved head's minimum leaves at its reservation, from this scheduling pass, less
+    /// what leases have taken since: all the free tokens a lease behind it may take (it has no known
+    /// end, so it may never delay the head). None: no reserved head.
     lease_room: Option<usize>,
     mem_budget: usize,
     /// The memory the OS reports available, MB: the machine, read when scheduling. Tests fix it, so
@@ -775,6 +777,21 @@ struct Server {
 
 /// One placement of the head's start, for judging a task behind it: when the head starts there,
 /// and the CPUs and MB left then by its minimum (`spare`) and by its widest (`unused`).
+/// A request waiting in the queue: a task, or a `nicely run` lease.
+#[derive(Clone, Copy)]
+enum Waiter {
+    Task(u64),
+    Lease(u64),
+}
+
+/// The tasks among these waiters, in order.
+fn tasks_of(queue: &[Waiter]) -> impl Iterator<Item = u64> + '_ {
+    queue.iter().filter_map(|w| match *w {
+        Waiter::Task(id) => Some(id),
+        Waiter::Lease(_) => None,
+    })
+}
+
 struct Guard {
     shadow: Option<Instant>,
     spare: (usize, usize),
@@ -886,18 +903,32 @@ impl Server {
             .sum()
     }
 
-    /// Admits waiting tasks in (priority, arrival) order while each one's minimum fits; free CPUs
-    /// are shared with the tasks still waiting behind. Interactive tasks may use the reserve.
+    /// Admits waiting tasks and leases in queue order while each one's minimum fits; free CPUs
+    /// are shared with the tasks still waiting behind. Interactive tasks may use the reserve. A
+    /// lease takes what it may (`admit_lease`); one that gets nothing doesn't hold up the queue,
+    /// whose next requests can't get a CPU either.
     fn schedule_tasks(&mut self) {
         self.charge_waits(self.now());
         self.head = None;
         self.lease_room = None;
+        self.compute_targets();
         if self.easy {
             return self.schedule_easy();
         }
-        let ids = self.waiting_tasks();
+        let queue = self.queue();
+        let ids: Vec<u64> = tasks_of(&queue).collect();
         let avail = (self.os_avail_mb)();
-        for (n, id) in ids.iter().enumerate() {
+        // Tasks still waiting behind this one.
+        let mut behind = ids.len();
+        for w in queue {
+            let id = &match w {
+                Waiter::Lease(l) => {
+                    self.admit_lease(l);
+                    continue;
+                }
+                Waiter::Task(id) => id,
+            };
+            behind -= 1;
             let free_cpu = self.free_cpu_for(*id);
             let free_mem = self.free_mem(avail);
             let w = self.tasks[id].want;
@@ -907,7 +938,7 @@ impl Server {
                     need,
                 ),
                 None => (
-                    pool::fit(&w, free_cpu, free_mem, ids.len() - n - 1),
+                    pool::fit(&w, free_cpu, free_mem, behind),
                     pool::Grant {
                         cpus: w.cpu_min,
                         mem: w.mem_fixed + w.cpu_min * w.mem_per_worker,
@@ -920,7 +951,7 @@ impl Server {
                     .unwrap_or(("cpu", "its minimum doesn't fit".into()));
                 self.set_blocked(*id, b);
                 self.head = Some((*id, None, None));
-                for &later in &ids[n + 1..] {
+                for &later in &ids[ids.len() - behind..] {
                     let b = self.held(*id, later, "waits behind the head (FIFO)".into());
                     self.set_blocked(later, b);
                 }
@@ -948,25 +979,34 @@ impl Server {
         })
     }
 
-    /// Waiting tasks in admission order: priority class, then arrival.
+    /// Waiting tasks in admission order.
     fn waiting_tasks(&self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self
-            .tasks
-            .iter()
-            .filter(|(_, t)| t.grant.is_none())
-            .map(|(id, _)| *id)
-            .collect();
-        if self.grouped {
-            // Oldest run first; within a run, longest expected task first (unknown counts as long).
-            ids.sort_by_key(|id| {
-                let t = &self.tasks[id];
+        tasks_of(&self.queue()).collect()
+    }
+
+    /// Waiting tasks and leases in admission order: priority class, then arrival (one counter for
+    /// both). In group order, oldest run first and, within a run, longest expected task first
+    /// (unknown counts as long); a lease is a run of its own, arriving when it asked.
+    fn queue(&self) -> Vec<Waiter> {
+        let tasks = self.tasks.iter().filter(|(_, t)| t.grant.is_none());
+        let leases = self.leases.iter().filter(|(_, l)| !l.active());
+        let mut q: Vec<_> = tasks
+            .map(|(&id, t)| {
                 let est = if t.est_ms == 0 { u64::MAX } else { t.est_ms };
-                (self.class_and_run(t), std::cmp::Reverse(est), t.seq)
-            });
-        } else {
-            ids.sort_by_key(|id| (self.tasks[id].rank, self.tasks[id].seq));
-        }
-        ids
+                let run = if self.grouped {
+                    self.class_and_run(t)
+                } else {
+                    (t.rank, t.seq)
+                };
+                ((run, std::cmp::Reverse(est), t.seq), Waiter::Task(id))
+            })
+            .chain(leases.map(|(&id, l)| {
+                let key = ((l.rank, l.seq), std::cmp::Reverse(u64::MAX), l.seq);
+                (key, Waiter::Lease(id))
+            }))
+            .collect();
+        q.sort_by_key(|(key, _)| *key);
+        q.into_iter().map(|(_, w)| w).collect()
     }
 
     /// Where a task's class and run put it in group order: a lower value goes first.
@@ -1196,9 +1236,18 @@ impl Server {
     /// better overall than this, and left CPUs idle.
     fn schedule_easy(&mut self) {
         let avail = (self.os_avail_mb)();
-        let ids = self.waiting_tasks();
-        let mut rest = ids.as_slice();
-        while let Some((&head, tail)) = rest.split_first() {
+        let queue = self.queue();
+        let mut rest = queue.as_slice();
+        while let Some((&first, tail)) = rest.split_first() {
+            // A lease ahead of the head isn't a backfill: it takes what it may now.
+            let head = match first {
+                Waiter::Lease(l) => {
+                    self.admit_lease(l);
+                    rest = tail;
+                    continue;
+                }
+                Waiter::Task(id) => id,
+            };
             let now = self.now();
             // Each running task's end, and when it's expected back: overdue ones any moment, but
             // when exactly is unknown; then those within their time; then those with no duration.
@@ -1286,7 +1335,7 @@ impl Server {
                     short.unwrap_or(("cpu", "its minimum doesn't fit".into())),
                 );
                 self.head = Some((head, None, None));
-                for &id in tail {
+                for id in tasks_of(tail) {
                     let then = "the head can't fit even when everything running ends";
                     let b = self.behind(head, id, avail, then);
                     self.set_blocked(id, b);
@@ -1326,7 +1375,22 @@ impl Server {
                 })
                 .collect();
             let run = self.class_and_run(&self.tasks[&head]);
-            for &id in tail {
+            for &w in tail {
+                let id = match w {
+                    // A backfill with no known end: only what the head's minimum leaves.
+                    Waiter::Lease(l) => {
+                        self.lease_room = guards.iter().map(|gd| gd.spare.0).min();
+                        let before = self.free;
+                        self.admit_lease(l);
+                        let g = (before - self.free) as usize;
+                        for gd in &mut guards {
+                            gd.spare.0 = gd.spare.0.saturating_sub(g);
+                            gd.unused.0 = gd.unused.0.saturating_sub(g);
+                        }
+                        continue;
+                    }
+                    Waiter::Task(id) => id,
+                };
                 let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
                 let Some(widest) = self.widest(id, free_cpu, free_mem) else {
                     let b = self.behind(head, id, avail, "the head goes first");
@@ -1890,38 +1954,11 @@ impl Server {
         }
     }
 
-    /// One scheduling pass: waiting leases ahead of the task queue, then tasks, then the other
-    /// leases, so a lease behind the head is judged against what the head leaves now, not before
-    /// the pool resized or a task ended.
+    /// One scheduling pass: the queue of waiting tasks and leases, then the leases' shares and
+    /// growth, against what the head leaves now, not before the pool resized or a task ended.
     fn pass(&mut self) {
-        self.admit_leases_ahead();
         self.schedule_tasks();
         self.schedule();
-    }
-
-    /// Admits, from free tokens, each waiting lease ahead of the task queue's head in the queue's
-    /// own order (class, then arrival, which leases and tasks share): it isn't a backfill, so it
-    /// doesn't yield to the head, reserved or not. In group order the head is the one the groups put
-    /// first; a lease, having no run, is still compared by class and arrival.
-    fn admit_leases_ahead(&mut self) {
-        let Some(head) = self.waiting_tasks().first().map(|id| {
-            let t = &self.tasks[id];
-            (t.rank, t.seq)
-        }) else {
-            return;
-        };
-        self.lease_room = None;
-        self.compute_targets();
-        let mut ids: Vec<u64> = self
-            .leases
-            .iter()
-            .filter(|(_, l)| !l.active() && (l.rank, l.seq) < head)
-            .map(|(&id, _)| id)
-            .collect();
-        ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
-        for id in ids {
-            self.admit_lease(id);
-        }
     }
 
     /// Admits a waiting lease with its share, or as much of it as it may take now.
@@ -3770,12 +3807,15 @@ pub(crate) mod tests {
         s.pass();
         assert_eq!((s.leases[&3].granted, s.free), (1, -1));
         easy_task(&mut s, &mut p, 4, 1, 6, 0, 30, None); // head: 7 back when 2 ends, 1 spare
-        add_lease(&mut s, &mut p, 5, 2, 1);
         s.pass();
-        assert!(!running(&s, 4) && !s.leases[&5].active());
+        assert!(!running(&s, 4));
         s.end_task(1); // 3 free: the interactive lease grows by 1, which leaves the head no spare
         s.pass();
         assert_eq!(s.leases[&3].granted, 2);
+        // A running lease grows after every waiting request has had its turn, so this one asks
+        // after the growth.
+        add_lease(&mut s, &mut p, 5, 2, 1);
+        s.pass();
         assert!(
             !s.leases[&5].active(),
             "a lease took the spare the interactive one used"
