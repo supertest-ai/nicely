@@ -1,0 +1,584 @@
+//! Layer 1 — Session & Frame projection.
+//! Converts raw Layer 0 `WirePacket`s into strongly typed `DomainFact`s.
+//! Role binding happens once per connection; cross-role frames cannot reach Layer 2.
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::types::{ConnId, LeaseId, OpId, OwnerId, ProcKey, TaskId, WatcherId};
+use crate::engine::wire::{
+    ClientFrame, LeaveOutcome, MachineSample, RawNested, ReqObservation, TermSignal, WantFrame,
+    WireKind, WirePacket,
+};
+
+/// Connection role fixed by the first role-binding frame on a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnRole {
+    Unbound,
+    Task(TaskId),
+    Lease(LeaseId),
+    Watcher(WatcherId),
+    Status,
+    ShutdownIfIdle,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnEntry {
+    pub role: ConnRole,
+    pub peer: Option<ProcKey>,
+}
+
+/// Layer 1 carried state: active connections and monotonic entity ID allocators.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub conns: BTreeMap<ConnId, ConnEntry>,
+    pub next_task_id: u64,
+    pub next_lease_id: u64,
+    pub next_watcher_id: u64,
+    pub rejected_frames: u64,
+}
+
+impl SessionState {
+    pub fn new() -> Self {
+        Self {
+            conns: BTreeMap::new(),
+            next_task_id: 1,
+            next_lease_id: 1,
+            next_watcher_id: 1,
+            rejected_frames: 0,
+        }
+    }
+
+    /// Number of open connections that keep the server from idle-exiting.
+    /// Watchers (`WATCH`) and `SHUTDOWN_IF_IDLE` requesters are exempt (v0.5.0 contract).
+    pub fn non_exempt_count(&self) -> usize {
+        self.conns
+            .values()
+            .filter(|c| !matches!(c.role, ConnRole::Watcher(_) | ConnRole::ShutdownIfIdle))
+            .count()
+    }
+
+    pub fn role_of(&self, conn: ConnId) -> Option<ConnRole> {
+        self.conns.get(&conn).map(|c| c.role)
+    }
+}
+
+/// Strongly typed domain facts emitted by Layer 1 and consumed by Layer 2 (`WorldState`).
+/// Never re-queued onto the outer FIFO.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DomainFact {
+    TaskArrived {
+        task: TaskId,
+        conn: ConnId,
+        peer: Option<ProcKey>,
+        want: Box<WantFrame>,
+    },
+    TaskPgid {
+        task: TaskId,
+        pgid: i32,
+        leader_start_time: Option<u64>,
+    },
+    TaskDone {
+        task: TaskId,
+    },
+    TaskCpu {
+        task: TaskId,
+        ms: u64,
+    },
+    TaskPeakMc {
+        task: TaskId,
+        mc: u64,
+    },
+    TaskExit {
+        task: TaskId,
+        rc: i32,
+        peak_mb: u64,
+    },
+    TaskOom {
+        task: TaskId,
+        grant_mb: usize,
+        cap_mb: usize,
+        peak_mb: usize,
+    },
+    TaskClosed {
+        task: TaskId,
+        conn: ConnId,
+    },
+    LeaseArrived {
+        lease: LeaseId,
+        conn: ConnId,
+        obs: ReqObservation,
+    },
+    LeasePgid {
+        lease: LeaseId,
+        pgid: i32,
+        leader_start_time: Option<u64>,
+    },
+    LeaseDone {
+        lease: LeaseId,
+    },
+    LeaseClosed {
+        lease: LeaseId,
+        conn: ConnId,
+    },
+    NestedReported {
+        record: RawNested,
+    },
+    WatcherJoined {
+        watcher: WatcherId,
+        conn: ConnId,
+    },
+    WatcherClosed {
+        watcher: WatcherId,
+        conn: ConnId,
+    },
+    StatusRequested {
+        conn: ConnId,
+    },
+    ShutdownIfIdleRequested {
+        conn: ConnId,
+    },
+    ProtocolError {
+        conn: ConnId,
+        message: String,
+    },
+    Tick,
+    Signal(TermSignal),
+    MachineSampled {
+        op: OpId,
+        sample: Box<MachineSample>,
+    },
+    FifoMade {
+        op: OpId,
+        lease: LeaseId,
+        path: String,
+    },
+    TokensTaken {
+        op: OpId,
+        lease: LeaseId,
+        n: usize,
+    },
+    TokensPut {
+        op: OpId,
+        lease: LeaseId,
+        n: usize,
+    },
+    FifoRemoved {
+        op: OpId,
+        lease: LeaseId,
+    },
+    KillDone {
+        op: OpId,
+        target: OwnerId,
+        killed: bool,
+    },
+    LeaveResult {
+        op: OpId,
+        outcome: LeaveOutcome,
+    },
+    OpFailed {
+        op: OpId,
+        error: String,
+    },
+}
+
+/// Projects one Layer 0 `WirePacket` through Layer 1 (`SessionState`) into 0..N `DomainFact`s.
+pub fn project_wire(
+    sessions: &mut SessionState,
+    pkt: &WirePacket,
+    server_version: &str,
+    server_protocol: u32,
+    server_pid: u32,
+) -> Vec<DomainFact> {
+    let mut out = Vec::new();
+    match &pkt.kind {
+        WireKind::ConnOpened { conn, peer } => {
+            sessions.conns.insert(
+                *conn,
+                ConnEntry {
+                    role: ConnRole::Unbound,
+                    peer: *peer,
+                },
+            );
+        }
+        WireKind::ConnClosed { conn } => {
+            if let Some(entry) = sessions.conns.remove(conn) {
+                match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskClosed { task, conn: *conn }),
+                    ConnRole::Lease(lease) => {
+                        out.push(DomainFact::LeaseClosed { lease, conn: *conn })
+                    }
+                    ConnRole::Watcher(watcher) => out.push(DomainFact::WatcherClosed {
+                        watcher,
+                        conn: *conn,
+                    }),
+                    ConnRole::Unbound | ConnRole::Status | ConnRole::ShutdownIfIdle => {}
+                }
+            }
+        }
+        WireKind::Frame { conn, frame } => {
+            let Some(entry) = sessions.conns.get_mut(conn) else {
+                sessions.rejected_frames += 1;
+                return out;
+            };
+            match frame {
+                // Role-neutral frames (CONTRIBUTING.md + tests/lifecycle.rs:366).
+                ClientFrame::Unknown => {}
+                ClientFrame::Nested { record } => {
+                    out.push(DomainFact::NestedReported {
+                        record: record.clone(),
+                    });
+                }
+                ClientFrame::ProtocolMismatch { client_proto } => {
+                    out.push(DomainFact::ProtocolError {
+                        conn: *conn,
+                        message: format!(
+                            "protocol {client_proto} not supported: this server is nicely {server_version} (protocol {server_protocol}); stop it (kill {server_pid}) or use its binary"
+                        ),
+                    });
+                }
+                ClientFrame::BadRequest => {
+                    out.push(DomainFact::ProtocolError {
+                        conn: *conn,
+                        message: "bad request".into(),
+                    });
+                }
+                // Role-binding frames: valid only while Unbound.
+                ClientFrame::Want(want) => {
+                    if entry.role == ConnRole::Unbound {
+                        let task = TaskId(sessions.next_task_id);
+                        sessions.next_task_id += 1;
+                        entry.role = ConnRole::Task(task);
+                        out.push(DomainFact::TaskArrived {
+                            task,
+                            conn: *conn,
+                            peer: entry.peer,
+                            want: want.clone(),
+                        });
+                    } else {
+                        sessions.rejected_frames += 1;
+                    }
+                }
+                ClientFrame::Req(obs) => {
+                    if entry.role == ConnRole::Unbound {
+                        let lease = LeaseId(sessions.next_lease_id);
+                        sessions.next_lease_id += 1;
+                        entry.role = ConnRole::Lease(lease);
+                        let mut obs = obs.clone();
+                        if obs.peer.is_none() {
+                            obs.peer = entry.peer;
+                        }
+                        out.push(DomainFact::LeaseArrived {
+                            lease,
+                            conn: *conn,
+                            obs,
+                        });
+                    } else {
+                        sessions.rejected_frames += 1;
+                    }
+                }
+                ClientFrame::Watch => {
+                    if entry.role == ConnRole::Unbound {
+                        let watcher = WatcherId(sessions.next_watcher_id);
+                        sessions.next_watcher_id += 1;
+                        entry.role = ConnRole::Watcher(watcher);
+                        out.push(DomainFact::WatcherJoined {
+                            watcher,
+                            conn: *conn,
+                        });
+                    } else {
+                        sessions.rejected_frames += 1;
+                    }
+                }
+                ClientFrame::Status => {
+                    if entry.role == ConnRole::Unbound {
+                        entry.role = ConnRole::Status;
+                        out.push(DomainFact::StatusRequested { conn: *conn });
+                    } else {
+                        sessions.rejected_frames += 1;
+                    }
+                }
+                ClientFrame::ShutdownIfIdle => {
+                    if entry.role == ConnRole::Unbound {
+                        entry.role = ConnRole::ShutdownIfIdle;
+                        out.push(DomainFact::ShutdownIfIdleRequested { conn: *conn });
+                    } else {
+                        sessions.rejected_frames += 1;
+                    }
+                }
+                // Role-specific frames: strictly typed by connection role.
+                ClientFrame::Pgid {
+                    pgid,
+                    leader_start_time,
+                } => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskPgid {
+                        task,
+                        pgid: *pgid,
+                        leader_start_time: *leader_start_time,
+                    }),
+                    ConnRole::Lease(lease) => out.push(DomainFact::LeasePgid {
+                        lease,
+                        pgid: *pgid,
+                        leader_start_time: *leader_start_time,
+                    }),
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::Done => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskDone { task }),
+                    ConnRole::Lease(lease) => out.push(DomainFact::LeaseDone { lease }),
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::Cpu { ms } => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskCpu { task, ms: *ms }),
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::PeakMc { mc } => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskPeakMc { task, mc: *mc }),
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::Exit { rc, peak_mb } => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskExit {
+                        task,
+                        rc: *rc,
+                        peak_mb: *peak_mb,
+                    }),
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::Oom {
+                    grant_mb,
+                    cap_mb,
+                    peak_mb,
+                } => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskOom {
+                        task,
+                        grant_mb: *grant_mb,
+                        cap_mb: *cap_mb,
+                        peak_mb: *peak_mb,
+                    }),
+                    _ => sessions.rejected_frames += 1,
+                },
+            }
+        }
+        WireKind::Tick => out.push(DomainFact::Tick),
+        WireKind::Signal { signal } => out.push(DomainFact::Signal(*signal)),
+        WireKind::Sampled { op, sample } => out.push(DomainFact::MachineSampled {
+            op: *op,
+            sample: Box::new(sample.clone()),
+        }),
+        WireKind::FifoMade { op, lease, path } => out.push(DomainFact::FifoMade {
+            op: *op,
+            lease: *lease,
+            path: path.clone(),
+        }),
+        WireKind::TokensTaken { op, lease, n } => out.push(DomainFact::TokensTaken {
+            op: *op,
+            lease: *lease,
+            n: *n,
+        }),
+        WireKind::TokensPut { op, lease, n } => out.push(DomainFact::TokensPut {
+            op: *op,
+            lease: *lease,
+            n: *n,
+        }),
+        WireKind::FifoRemoved { op, lease } => out.push(DomainFact::FifoRemoved {
+            op: *op,
+            lease: *lease,
+        }),
+        WireKind::KillDone { op, target, killed } => out.push(DomainFact::KillDone {
+            op: *op,
+            target: *target,
+            killed: *killed,
+        }),
+        WireKind::LeaveResult { op, outcome } => out.push(DomainFact::LeaveResult {
+            op: *op,
+            outcome: outcome.clone(),
+        }),
+        WireKind::OpFailed { op, error } => out.push(DomainFact::OpFailed {
+            op: *op,
+            error: error.clone(),
+        }),
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::types::PriorityClass;
+    use crate::pool::Want;
+
+    fn pkt(kind: WireKind) -> WirePacket {
+        WirePacket {
+            seq: 1,
+            batch_id: 1,
+            mono_ms: 100,
+            wall_ms: 1_700_000_000_000,
+            kind,
+        }
+    }
+
+    #[test]
+    fn nested_and_unknown_before_want_do_not_bind_connection_role() {
+        let mut s = SessionState::new();
+        let c = ConnId(1);
+        project_wire(
+            &mut s,
+            &pkt(WireKind::ConnOpened {
+                conn: c,
+                peer: None,
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        let f1 = project_wire(
+            &mut s,
+            &pkt(WireKind::Frame {
+                conn: c,
+                frame: ClientFrame::Unknown,
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        assert!(f1.is_empty());
+        assert_eq!(s.role_of(c), Some(ConnRole::Unbound));
+
+        let mut fields = serde_json::Map::new();
+        fields.insert("task".into(), "inner".into());
+        let f2 = project_wire(
+            &mut s,
+            &pkt(WireKind::Frame {
+                conn: c,
+                frame: ClientFrame::Nested {
+                    record: RawNested { fields },
+                },
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        assert!(matches!(f2.as_slice(), [DomainFact::NestedReported { .. }]));
+        assert_eq!(s.role_of(c), Some(ConnRole::Unbound));
+
+        let f3 = project_wire(
+            &mut s,
+            &pkt(WireKind::Frame {
+                conn: c,
+                frame: ClientFrame::Want(Box::new(WantFrame {
+                    want: Want {
+                        cpu_min: 1,
+                        cpu_max: 1,
+                        mem_per_worker: 0,
+                        mem_fixed: 0,
+                    },
+                    class: PriorityClass::Background,
+                    est_ms: 0,
+                    group: "g".into(),
+                    task: "t".into(),
+                    run: String::new(),
+                    thread: None,
+                    pid: None,
+                    enforce: None,
+                    hist_mb: None,
+                    hist_cores: None,
+                    hist_cap: None,
+                    hist_peak_mc: None,
+                    model: vec![],
+                    wait_updates: false,
+                })),
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        assert!(matches!(f3.as_slice(), [DomainFact::TaskArrived { .. }]));
+        assert_eq!(s.role_of(c), Some(ConnRole::Task(TaskId(1))));
+    }
+
+    #[test]
+    fn cpu_frame_on_lease_connection_is_rejected_at_layer_1() {
+        let mut s = SessionState::new();
+        let c = ConnId(1);
+        project_wire(
+            &mut s,
+            &pkt(WireKind::ConnOpened {
+                conn: c,
+                peer: None,
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        project_wire(
+            &mut s,
+            &pkt(WireKind::Frame {
+                conn: c,
+                frame: ClientFrame::Req(ReqObservation {
+                    want: 1,
+                    class: PriorityClass::Gate,
+                    peer: None,
+                    peer_pgid: None,
+                    ancestors: vec![],
+                    pgrp_leader_parent: None,
+                }),
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        assert_eq!(s.role_of(c), Some(ConnRole::Lease(LeaseId(1))));
+
+        let res = project_wire(
+            &mut s,
+            &pkt(WireKind::Frame {
+                conn: c,
+                frame: ClientFrame::Cpu { ms: 500 },
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        assert!(res.is_empty());
+        assert_eq!(s.rejected_frames, 1);
+    }
+
+    #[test]
+    fn watchers_and_shutdown_requesters_are_exempt_from_non_exempt_count() {
+        let mut s = SessionState::new();
+        for id in 1..=3 {
+            project_wire(
+                &mut s,
+                &pkt(WireKind::ConnOpened {
+                    conn: ConnId(id),
+                    peer: None,
+                }),
+                "0.5.0",
+                1,
+                42,
+            );
+        }
+        assert_eq!(s.non_exempt_count(), 3);
+        project_wire(
+            &mut s,
+            &pkt(WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Watch,
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        project_wire(
+            &mut s,
+            &pkt(WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::ShutdownIfIdle,
+            }),
+            "0.5.0",
+            1,
+            42,
+        );
+        assert_eq!(s.non_exempt_count(), 1);
+    }
+}

@@ -1,0 +1,503 @@
+//! Layer 0 — Edge / Wire packets.
+//! Every external byte or OS observation is parsed once into strongly typed `WirePacket`s.
+//! Only `WirePacket` crosses the dispatcher FIFO and gets logged to `inputs-*.jsonl`.
+use serde::{Deserialize, Serialize};
+
+use crate::engine::types::{ConnId, LeaseId, OpId, OwnerId, PriorityClass, ProcKey, RunId};
+use crate::pool::Want;
+
+/// Maximum runs retained from a `WANT` line's `model=` field (#45-9).
+pub const MAX_MODEL_RUNS: usize = 10;
+
+/// One serialized input delivered to `engine::step_batch`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WirePacket {
+    pub seq: u64,
+    pub batch_id: u64,
+    pub mono_ms: u64,
+    pub wall_ms: u64,
+    pub kind: WireKind,
+}
+
+/// Exhaustive set of external inputs and handler completions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireKind {
+    ConnOpened {
+        conn: ConnId,
+        peer: Option<ProcKey>,
+    },
+    Frame {
+        conn: ConnId,
+        frame: ClientFrame,
+    },
+    ConnClosed {
+        conn: ConnId,
+    },
+    Tick,
+    Signal {
+        signal: TermSignal,
+    },
+    Sampled {
+        op: OpId,
+        sample: MachineSample,
+    },
+    FifoMade {
+        op: OpId,
+        lease: LeaseId,
+        path: String,
+    },
+    TokensTaken {
+        op: OpId,
+        lease: LeaseId,
+        n: usize,
+    },
+    TokensPut {
+        op: OpId,
+        lease: LeaseId,
+        n: usize,
+    },
+    FifoRemoved {
+        op: OpId,
+        lease: LeaseId,
+    },
+    KillDone {
+        op: OpId,
+        target: OwnerId,
+        killed: bool,
+    },
+    LeaveResult {
+        op: OpId,
+        outcome: LeaveOutcome,
+    },
+    OpFailed {
+        op: OpId,
+        error: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TermSignal {
+    SigTerm,
+    SigInt,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LeaveOutcome {
+    Left,
+    Busy,
+    RestoreFailed { error: String },
+}
+
+/// Strongly typed client protocol frame parsed once at the socket reader edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Want(Box<WantFrame>),
+    Req(ReqObservation),
+    Pgid {
+        pgid: i32,
+        leader_start_time: Option<u64>,
+    },
+    Done,
+    Cpu {
+        ms: u64,
+    },
+    PeakMc {
+        mc: u64,
+    },
+    Exit {
+        rc: i32,
+        peak_mb: u64,
+    },
+    Oom {
+        grant_mb: usize,
+        cap_mb: usize,
+        peak_mb: usize,
+    },
+    Nested {
+        record: RawNested,
+    },
+    Watch,
+    Status,
+    ShutdownIfIdle,
+    /// Protocol mismatch detected on `WANT proto=...`.
+    ProtocolMismatch {
+        client_proto: String,
+    },
+    /// Syntactically invalid `WANT` or `REQ` that warrants an `ERR bad request` reply.
+    BadRequest,
+    /// Unknown line from a newer or older client: ignored per CONTRIBUTING.md.
+    Unknown,
+}
+
+/// Parsed `WANT` request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WantFrame {
+    pub want: Want,
+    pub class: PriorityClass,
+    pub est_ms: u64,
+    pub group: String,
+    pub task: String,
+    pub run: String,
+    pub thread: Option<String>,
+    pub pid: Option<i32>,
+    pub enforce: Option<String>,
+    pub hist_mb: Option<usize>,
+    pub hist_cores: Option<f64>,
+    pub hist_cap: Option<f64>,
+    /// Measured 1 s peak in millicores from recent clean runs (`peak_mc=` additive wire key).
+    pub hist_peak_mc: Option<u64>,
+    /// Up to 10 `(serial_ms, work_ms, spread)` runs from `model=`.
+    pub model: Vec<(u64, u64, f64)>,
+    pub wait_updates: bool,
+}
+
+/// Fresh request-time ancestry observation attached to `REQ` at the socket edge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReqObservation {
+    pub want: usize,
+    pub class: PriorityClass,
+    pub peer: Option<ProcKey>,
+    pub peer_pgid: Option<i32>,
+    /// Full ancestor chain walked at `REQ` time, including PID 1.
+    pub ancestors: Vec<ProcKey>,
+    /// Parent of the caller's process-group leader (recognises reparented children in a task's pgrp).
+    pub pgrp_leader_parent: Option<ProcKey>,
+}
+
+/// Raw JSON object sent on a `NESTED <json>` line, parsed at the edge.
+/// Keeps arbitrary legacy fields while Layer 4 enforces server-owned `t`, `kind: "task"`,
+/// and explicit `null` for any missing `#45` fields.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RawNested {
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Root frozen in `Effect::SampleMachine` so sampling is self-contained for its interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SampleRoot {
+    pub id: OwnerId,
+    pub pgid: Option<i32>,
+    pub root_proc: Option<ProcKey>,
+}
+
+/// Per-root CPU/RSS measured over a coherent `[t_start, t_end]` interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootUsage {
+    pub id: OwnerId,
+    /// CPU time consumed during this interval (ms), reconciled for multi-generation reaping.
+    pub cpu_ms: u64,
+    /// Current resident memory of the root's tree (KB).
+    pub rss_kb: u64,
+    /// Whether this root's wrapper/leader is inside another surviving governed root's sampled union.
+    pub overlaps_surviving_root: bool,
+}
+
+/// Self-contained machine sample delivered by the thin sampler handler.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MachineSample {
+    /// Monotonic interval duration in ms (`t_end - t_start`, >= 1).
+    pub dt_ms: u64,
+    /// Total machine busy CPU over the interval, in millicores (`busy_cores * 1000`).
+    pub busy_mc: u64,
+    /// Disjoint union of all governed trees over the interval, in millicores.
+    pub ours_mc: u64,
+    /// macOS background/maintenance QoS CPU strictly outside the governed union, in millicores.
+    pub yielding_mc: u64,
+    /// Per-root CPU/RSS deltas for the frozen `snapshot_roots`.
+    pub per_root: Vec<RootUsage>,
+    /// Hint of free tokens currently sitting in active leases' FIFOs (hint only, never ledger truth).
+    pub fifo_free_hint: Vec<(LeaseId, usize)>,
+    /// OS available memory (MB).
+    pub mem_avail_mb: usize,
+    /// True if OS memory pressure backstop is active.
+    pub mem_pressure: bool,
+    /// Human-readable pressure string (`normal` | `warn` | `critical` | `psi N%`).
+    pub pressure_label: String,
+    /// 1-minute load average.
+    pub load1: f64,
+    /// Linux PSI cpu some avg10 (%).
+    pub psi_cpu_pct: Option<f64>,
+    /// Liveness of tracked run-owner PIDs for deterministic `run_finish`.
+    pub run_liveness: Vec<(RunId, bool)>,
+}
+
+/// Strongly typed frame emitted by Layer 4 to a client socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "frame", rename_all = "snake_case")]
+pub enum ServerFrame {
+    GrantTask { cpus: usize, mem_mb: usize },
+    GrantLease { tokens: usize, fifo_path: String },
+    Wait { line: String },
+    StatusText { body: String },
+    Bye,
+    Busy,
+    Err { message: String },
+}
+
+impl ServerFrame {
+    /// Wire representation sent to the client socket (always newline-terminated except multi-line
+    /// `StatusText` which carries its own newlines).
+    pub fn to_wire(&self) -> String {
+        match self {
+            Self::GrantTask { cpus, mem_mb } => format!("GRANT {cpus} {mem_mb}\n"),
+            Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
+            Self::Wait { line } => format!("WAIT {line}\n"),
+            Self::StatusText { body } => body.clone(),
+            Self::Bye => "BYE\n".into(),
+            Self::Busy => "BUSY\n".into(),
+            Self::Err { message } => format!("ERR {message}\n"),
+        }
+    }
+}
+
+/// Parses a `WANT` line's `model=` field (`serial:work:spread,...`), keeping only the latest
+/// [`MAX_MODEL_RUNS`] valid runs (#45-9).
+pub fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
+    let mut runs: Vec<(u64, u64, f64)> = v
+        .split(',')
+        .filter_map(|run| {
+            let mut f = run.split(':');
+            let (s, p, w) = (f.next()?, f.next()?, f.next()?);
+            let w: f64 = w.parse().ok().filter(|w: &f64| w.is_finite())?;
+            let (s, p): (u64, u64) = (s.parse().ok()?, p.parse().ok()?);
+            (f.next().is_none() && (s, p) != (0, 0)).then_some((s, p, w))
+        })
+        .collect();
+    if runs.len() > MAX_MODEL_RUNS {
+        let keep_from = runs.len() - MAX_MODEL_RUNS;
+        runs.drain(0..keep_from);
+    }
+    runs
+}
+
+/// Decodes `%XX`-encoded values used on `WANT` lines.
+pub fn dec_wire(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses a single client protocol line at Layer 0.
+/// For `REQ`, the caller supplies the request-time OS ancestry observation.
+pub fn parse_client_line(
+    line: &str,
+    expected_proto: u32,
+    req_obs: impl FnOnce(usize, PriorityClass) -> ReqObservation,
+) -> ClientFrame {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if let Some(json) = trimmed.strip_prefix("NESTED ") {
+        return match serde_json::from_str::<serde_json::Value>(json) {
+            Ok(serde_json::Value::Object(fields)) => ClientFrame::Nested {
+                record: RawNested { fields },
+            },
+            _ => ClientFrame::Unknown,
+        };
+    }
+
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    match parts.as_slice() {
+        ["REQ", n, c] => match (n.parse::<usize>(), PriorityClass::parse(c)) {
+            (Ok(want), Some(class)) if want >= 1 => ClientFrame::Req(req_obs(want, class)),
+            _ => ClientFrame::BadRequest,
+        },
+        ["REQ", ..] => ClientFrame::BadRequest,
+        ["PGID", p] => match p.parse::<i32>() {
+            Ok(pgid) => ClientFrame::Pgid {
+                pgid,
+                leader_start_time: None,
+            },
+            Err(_) => ClientFrame::Unknown,
+        },
+        ["PGID", p, st] => match (p.parse::<i32>(), st.parse::<u64>()) {
+            (Ok(pgid), Ok(start)) => ClientFrame::Pgid {
+                pgid,
+                leader_start_time: Some(start),
+            },
+            _ => ClientFrame::Unknown,
+        },
+        ["WANT", lo, hi, per, fixed, c, rest @ ..] => {
+            let est_ms = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let group = rest.get(1).map_or_else(String::new, |g| (*g).to_string());
+            let mut task = String::new();
+            let mut run = String::new();
+            let mut thread = None;
+            let mut pid = None;
+            let mut enforce = None;
+            let mut hist_mb = None;
+            let mut hist_cores = None;
+            let mut hist_cap = None;
+            let mut hist_peak_mc = None;
+            let mut model = Vec::new();
+            let mut wait_updates = false;
+
+            for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
+                match k {
+                    "task" => task = dec_wire(v),
+                    "run" => run = dec_wire(v),
+                    "thread" => thread = Some(dec_wire(v)),
+                    "pid" => pid = v.parse().ok(),
+                    "enforce" => enforce = Some(dec_wire(v)),
+                    "hist" => hist_mb = v.parse().ok(),
+                    "cores" => hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
+                    "cap" => hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
+                    "peak_mc" => hist_peak_mc = v.parse().ok(),
+                    "model" => model = parse_model(v),
+                    "wait" => wait_updates = v == "1",
+                    _ => {}
+                }
+            }
+
+            let raw_proto = rest.iter().find_map(|f| f.strip_prefix("proto="));
+            let proto = raw_proto.map_or(Some(1), |v| v.parse::<u32>().ok());
+            if proto != Some(expected_proto) {
+                return ClientFrame::ProtocolMismatch {
+                    client_proto: raw_proto.unwrap_or("?").to_string(),
+                };
+            }
+
+            match (
+                lo.parse::<usize>(),
+                hi.parse::<usize>(),
+                per.parse::<usize>(),
+                fixed.parse::<usize>(),
+                PriorityClass::parse(c),
+            ) {
+                (Ok(cpu_min), Ok(cpu_max), Ok(mem_per_worker), Ok(mem_fixed), Some(class))
+                    if cpu_min >= 1 && cpu_max >= cpu_min =>
+                {
+                    ClientFrame::Want(Box::new(WantFrame {
+                        want: Want {
+                            cpu_min,
+                            cpu_max,
+                            mem_per_worker,
+                            mem_fixed,
+                        },
+                        class,
+                        est_ms,
+                        group,
+                        task,
+                        run,
+                        thread,
+                        pid,
+                        enforce,
+                        hist_mb,
+                        hist_cores,
+                        hist_cap,
+                        hist_peak_mc,
+                        model,
+                        wait_updates,
+                    }))
+                }
+                _ => ClientFrame::BadRequest,
+            }
+        }
+        ["WANT", ..] => ClientFrame::BadRequest,
+        ["DONE"] => ClientFrame::Done,
+        ["CPU", ms] => ms
+            .parse()
+            .map_or(ClientFrame::Unknown, |ms| ClientFrame::Cpu { ms }),
+        ["PEAK_MC", mc] => mc
+            .parse()
+            .map_or(ClientFrame::Unknown, |mc| ClientFrame::PeakMc { mc }),
+        ["EXIT", rc, peak] => match (rc.parse(), peak.parse()) {
+            (Ok(rc), Ok(peak_mb)) => ClientFrame::Exit { rc, peak_mb },
+            _ => ClientFrame::Unknown,
+        },
+        ["OOM", g, cap, peak] => match (g.parse(), cap.parse(), peak.parse()) {
+            (Ok(grant_mb), Ok(cap_mb), Ok(peak_mb)) => ClientFrame::Oom {
+                grant_mb,
+                cap_mb,
+                peak_mb,
+            },
+            _ => ClientFrame::Unknown,
+        },
+        ["WATCH"] => ClientFrame::Watch,
+        ["STATUS"] => ClientFrame::Status,
+        ["SHUTDOWN_IF_IDLE"] => ClientFrame::ShutdownIfIdle,
+        _ => ClientFrame::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_obs(want: usize, class: PriorityClass) -> ReqObservation {
+        ReqObservation {
+            want,
+            class,
+            peer: None,
+            peer_pgid: None,
+            ancestors: Vec::new(),
+            pgrp_leader_parent: None,
+        }
+    }
+
+    #[test]
+    fn model_keeps_only_the_latest_ten_valid_runs() {
+        let raw: Vec<String> = (1..=4000).map(|i| format!("{i}:100:2.0")).collect();
+        let parsed = parse_model(&raw.join(","));
+        assert_eq!(parsed.len(), 10);
+        assert_eq!(parsed[0].0, 3991);
+        assert_eq!(parsed[9].0, 4000);
+    }
+
+    #[test]
+    fn want_parses_additive_peak_mc_and_rejects_protocol_mismatch() {
+        let f = parse_client_line(
+            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci peak_mc=350 proto=1",
+            1,
+            dummy_obs,
+        );
+        match f {
+            ClientFrame::Want(w) => {
+                assert_eq!(w.want.cpu_min, 1);
+                assert_eq!(w.want.cpu_max, 4);
+                assert_eq!(w.hist_peak_mc, Some(350));
+                assert_eq!(w.class, PriorityClass::Gate);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let bad = parse_client_line("WANT 1 1 0 0 background 0 g task=t proto=99", 1, dummy_obs);
+        assert_eq!(
+            bad,
+            ClientFrame::ProtocolMismatch {
+                client_proto: "99".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_and_malformed_nested_lines_are_ignored() {
+        assert_eq!(
+            parse_client_line("FROM_A_NEWER_VERSION x=1", 1, dummy_obs),
+            ClientFrame::Unknown
+        );
+        assert_eq!(
+            parse_client_line("NESTED not json", 1, dummy_obs),
+            ClientFrame::Unknown
+        );
+        assert!(matches!(
+            parse_client_line(r#"NESTED {"task":"inner","width":1}"#, 1, dummy_obs),
+            ClientFrame::Nested { .. }
+        ));
+    }
+}
