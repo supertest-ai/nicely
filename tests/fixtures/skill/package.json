@@ -1,0 +1,12 @@
+{
+  "name": "web",
+  "scripts": {
+    "build": "vite build",
+    "test": "jest",
+    "test:ci": "npm run build && npm test",
+    "e2e": "nicely --cpus 1..4 --key web:e2e -- playwright test --workers={cpus}",
+    "deps": "npm ci",
+    "status": "git status --short",
+    "lint": "eslint ."
+  }
+}

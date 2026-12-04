@@ -1,0 +1,19 @@
+language: typescript
+
+tasks:
+  check:
+    command: 'pnpm run typecheck'
+    deps: [typecheck]
+  typecheck:
+    command: tsc --noEmit
+  e2e:
+    command: nicely --cpus 1..6 --mem-per-worker 450M -- playwright test --workers={cpus}
+  unit:
+    script: |
+      vitest run
+      echo done
+  fmt:
+    command:
+      - prettier
+      - --check
+      - .

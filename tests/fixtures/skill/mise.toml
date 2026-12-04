@@ -1,0 +1,28 @@
+[tools]
+rust = "1.90"
+
+[tasks.test]
+run = "nicely --cpus 1..8 --mem-per-worker 500M --key app:test -- cargo test -j {cpus} -- --test-threads={cpus}"
+
+[tasks.build]
+description = "Release build"
+run = "cargo build --release"
+
+[tasks.ci]
+run = ["mise run lint", "mise run test"]
+
+[tasks.lint]
+run = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets -- -D warnings",
+  { task = "typecheck" },
+]
+
+[tasks.gen]
+run = """
+mkdir -p out
+RUST_LOG=info ./tools/generate out
+"""
+
+[tasks]
+docs = "cargo doc --no-deps"

@@ -1,0 +1,3 @@
+tasks:
+  clippy:
+    command: cargo clippy --workspace
