@@ -3937,6 +3937,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overdue_tasks_come_back_one_by_one_like_unknown_ones() {
+        // Both should have ended 10 s ago: when either will is unknown, so they never count as one
+        // release that the tasks behind could take, one at a time, before the head gets its 5.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0 + Duration::from_secs(20));
+        group_task(&mut s, &mut p, 1, 1, "A", 3, 10, None);
+        started(&mut s, 1, 3, t0);
+        group_task(&mut s, &mut p, 2, 1, "A", 2, 10, None);
+        started(&mut s, 2, 2, t0);
+        group_task(&mut s, &mut p, 3, 1, "A", 5, 20, None); // 3 free: not its 5
+        for id in [4, 5, 6] {
+            group_task(&mut s, &mut p, id, 1, "A", 1, 0, None);
+        }
+        s.schedule_tasks();
+        assert!(!running(&s, 3));
+        let backfilled = [4, 5, 6].iter().filter(|&&id| running(&s, id)).count();
+        assert_eq!(
+            backfilled, 1,
+            "only what the head's 5 leaves when the first ends"
+        );
+    }
+
+    #[test]
     fn cpus_released_at_one_moment_count_together() {
         let (mut s, mut p) = (grouped(8), vec![]);
         let at = Instant::now();
