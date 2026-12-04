@@ -5636,6 +5636,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fifo_ignores_history_so_its_reason_does_too() {
+        // FIFO grants through `pool::fit`, which takes no history: with or without one, the same
+        // request gets the same width for the same reason.
+        let want = pool::Want {
+            cpu_min: 2,
+            cpu_max: 32,
+            mem_per_worker: 0,
+            mem_fixed: 0,
+        };
+        let got: Vec<_> = [None, Some(7.8)]
+            .into_iter()
+            .map(|hist| {
+                let (mut s, mut p) = (server(8, 0), vec![]);
+                add_task(&mut s, &mut p, 1, 1, want, 30, None);
+                s.tasks.get_mut(&1).unwrap().info.hist_cap = hist;
+                let v = decided(s, "fifo-history").remove(0);
+                (
+                    v["width"].clone(),
+                    v["cap"].clone(),
+                    v["cap_reason"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(got[0], got[1]);
+        assert_eq!(got[0].2, "none", "{got:?}");
+    }
+
+    #[test]
     fn the_pool_controller_says_why_it_wants_its_size() {
         let mut c = Ctl::new(24, 0.0);
         let mut pool = 24;
