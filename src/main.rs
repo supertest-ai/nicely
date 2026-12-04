@@ -809,6 +809,8 @@ struct Server {
     sample: (f64, f64, usize, Option<f64>),
     /// Last tick: outside cores at a yielding priority (`proc_table`).
     yielding: f64,
+    /// The machine's online cores, the scope of its busy time (a `--pool` may be fewer).
+    cores: usize,
     leases: HashMap<u64, Lease>,
     log: Option<File>,
     seq: u64,
@@ -854,6 +856,7 @@ impl Server {
             os_avail_mb: || mem_mb().1,
             sample: (0.0, 0.0, 0, None),
             yielding: 0.0,
+            cores: pool,
             leases: HashMap::new(),
             log: None,
             seq: 0,
@@ -1866,9 +1869,6 @@ impl Server {
             .filter_map(|(p, y)| Some((y - prev.yielding.get(p)?).max(0.0)))
             .sum::<f64>()
             / dt;
-        // Yielding work gives way to ours, so it competes for nothing and its cores count as idle.
-        let ambient = (busy - ours - yielding).max(0.0);
-        let idle = (self.ctl.nominal as f64 - busy + yielding).max(0.0);
         self.yielding = yielding;
         self.sample = (busy, ours, self.in_use(), psi_some10());
         let pressured = mem_pressure();
@@ -1876,6 +1876,15 @@ impl Server {
             self.mem_pressured = pressured;
             self.event(serde_json::json!({"ev": "mem_pressure", "on": pressured}));
         }
+        self.feed(busy, ours, yielding);
+    }
+
+    /// One second's sample into the feedback loop: busy cores machine-wide, ours, and outside
+    /// cores at a yielding priority.
+    fn feed(&mut self, busy: f64, ours: f64, yielding: f64) {
+        // Yielding work gives way to ours, so it competes for nothing and its cores count as idle.
+        let ambient = (busy - ours - yielding).max(0.0);
+        let idle = (self.ctl.nominal as f64 - busy + yielding).max(0.0);
         if let Some(p) = self.ctl.step(ambient, idle, self.pool)
             && self.feedback
         {
@@ -3190,6 +3199,21 @@ pub(crate) mod tests {
         // Under a core idle is contention: then the outside gets what it uses, as before.
         drive(&mut c, &mut pool, 5.0, 0.5, 120);
         assert_eq!(pool, 9);
+    }
+
+    #[test]
+    fn a_configured_pool_measures_idle_cores_on_the_whole_machine() {
+        // `--pool 8 --feedback` on 16 cores: busy time is the machine's, so idle is too.
+        let mut s = Server::new(8, 0);
+        (s.cores, s.feedback) = (16, true);
+        for _ in 0..120 {
+            s.feed(8.0, 0.0, 0.0); // 8 outside, 8 idle: no one waits
+        }
+        assert_eq!(s.pool, 8);
+        for _ in 0..120 {
+            s.feed(16.0, 0.0, 0.0); // the machine is full: the outside gets its share
+        }
+        assert_eq!(s.pool, 4);
     }
 
     #[test]
