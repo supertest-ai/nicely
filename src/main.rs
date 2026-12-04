@@ -4440,6 +4440,33 @@ pub(crate) mod tests {
         assert_eq!(cpus(&s, 2..=2), [Some(7)]);
     }
 
+    #[test]
+    fn a_share_never_grows_past_what_its_memory_funds() {
+        // 250 MB a worker in a 1000 MB budget: 4 workers at most, so its peer takes the rest.
+        let (mut s, mut p) = (grouped(12), vec![]);
+        s.mem_budget = 1000;
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 30, None);
+        s.tasks.get_mut(&1).unwrap().want.mem_per_worker = 250;
+        elastic(&mut s, &mut p, 2, "A", (6, 8), 20, None);
+        s.tasks.get_mut(&2).unwrap().want.mem_per_worker = 0;
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=2), [Some(4), Some(8)]);
+    }
+
+    #[test]
+    fn an_interactive_share_counts_the_reserve() {
+        // 4 free and 4 more on credit: a lone interactive 2..8 starts now at 8.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        s.reserve = 4;
+        group_task(&mut s, &mut p, 1, 1, "holder", 4, 2, Some(0));
+        elastic(&mut s, &mut p, 2, "foreground", (2, 8), 20, None);
+        let t = s.tasks.get_mut(&2).unwrap();
+        t.rank = 0;
+        t.info.model = vec![(0, 80_000, 8.0, 8)];
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 2..=2), [Some(8)]);
+    }
+
     /// Signals raised in tests reach every supervisor in the process: one test at a time.
     static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
