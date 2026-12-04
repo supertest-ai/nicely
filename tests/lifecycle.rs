@@ -152,6 +152,41 @@ fn sample_over_zero_seconds_is_a_usage_error() {
 }
 
 #[test]
+fn sample_warns_when_its_reading_includes_governed_work() {
+    let warned = |o: &std::process::Output| {
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8_lossy(&o.stderr).contains("includes governed work")
+    };
+    // No server: nothing governed, no warning.
+    let none = Command::new(NICELY)
+        .args(["sample", "1"])
+        .env("NICELY_SOCK", "/nonexistent/nicely.sock")
+        .output()
+        .unwrap();
+    assert!(!warned(&none), "{none:?}");
+    let e = Env::new("smp", &["--pool", "2"]);
+    let idle = e.nicely(&["sample", "1"]).output().unwrap();
+    assert!(!warned(&idle), "{idle:?}");
+    let hold = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "touch running; while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "the task runs", || e.dir.join("running").exists());
+    let busy = e.nicely(&["sample", "1"]).output().unwrap();
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(hold.wait_with_output().unwrap().status.success());
+    // Still exit 0, so scripts keep working: the warning is on stderr.
+    assert!(warned(&busy), "{busy:?}");
+}
+
+#[test]
 fn a_server_started_with_the_retired_floor_flag_still_starts() {
     // `--floor` was a tuned pool floor; the governed share's floor is now half the machine. A
     // machine's NICELY_SERVE_ARGS may still carry it, so it's accepted and ignored.
