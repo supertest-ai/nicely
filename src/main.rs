@@ -3077,9 +3077,9 @@ fn main() {
                         );
                     }
                     "--sched" => match args.get(i + 1).map(String::as_str) {
-                        Some("easy") => easy = true,
+                        Some("easy") => (easy, grouped) = (true, false),
                         Some("group") => (easy, grouped) = (true, true),
-                        Some("fifo") => easy = false,
+                        Some("fifo") => (easy, grouped) = (false, false),
                         _ => usage(),
                     },
                     "--feedback" => {
