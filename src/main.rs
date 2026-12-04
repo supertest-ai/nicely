@@ -2694,10 +2694,12 @@ fn stop_group(g: i32) {
 /// The cleanup owner of a private jobserver, for when `nicely run` can't clean up itself (SIGKILL,
 /// or a command that can't start): a forked process leading a process group of its own, which the
 /// command joins. Started before the fifo is made, so no moment leaves one without an owner. It
-/// waits on a pipe from `nicely run`. A byte means the command finished; end of file without one
-/// means `nicely run` died, so it leaves the group and stops it (`stop_group`). Then it removes
-/// the fifo. It ignores the signals `nicely run` forwards to the group. Returns its pid (the
-/// group) and the pipe's write end. If it's killed too, the enclosing task removes the fifo.
+/// waits on a pipe from `nicely run`. A byte means the command finished: it removes the fifo. End
+/// of file without one means `nicely run` died: it forks a helper into a session of its own, out
+/// of the group whatever became of any other, and exits. The group lives on while the command is
+/// in it, and its id can't be reused meanwhile; the helper stops it (`stop_group`), then removes
+/// the fifo. The guardian ignores the signals `nicely run` forwards to the group. Returns its pid
+/// (the group) and the pipe's write end. If it's killed too, the enclosing task removes the fifo.
 fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
     use std::os::unix::io::FromRawFd;
     let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
@@ -2709,7 +2711,6 @@ fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
     for fd in fds {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
-    let home = unsafe { libc::getpgrp() };
     // Test-only: after `nicely run` is gone, wait for this file (or its directory to go) before
     // acting, so a test can let the enclosing task reap `nicely run` first.
     let hold = std::env::var_os("NICELY_TEST_GUARDIAN_HOLD").map(PathBuf::from);
@@ -2739,10 +2740,19 @@ fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
                     thread::sleep(Duration::from_millis(20));
                 }
             }
-            // Out of the group first, so its SIGKILL can't take us before the fifo goes. (If
-            // `nicely run`'s group is gone too, the enclosing task removes the fifo instead.)
-            if n != 1 && libc::setpgid(0, home) == 0 {
-                stop_group(me);
+            if n != 1 {
+                match libc::fork() {
+                    // Not a group leader, so it can start a session: its SIGKILL can't take it.
+                    0 => {
+                        libc::setsid();
+                        stop_group(me);
+                    }
+                    // Can't leave: stop what SIGTERM stops.
+                    -1 => {
+                        libc::killpg(me, libc::SIGTERM);
+                    }
+                    _ => libc::_exit(0),
+                }
             }
             libc::unlink(path.as_ptr());
             libc::_exit(0)

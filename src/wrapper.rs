@@ -350,7 +350,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
     let dir = runtime_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let sub = dir.join(format!("n{}.sock", std::process::id()));
+    let sub = nest_sock(&dir);
     let _ = std::fs::remove_file(&sub);
     let nest = Arc::new((
         Mutex::new(Nested {
@@ -484,18 +484,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             n.open > 0
         });
     let _ = std::fs::remove_file(&sub);
-    // A `nicely run` in the task names its private jobserver after `sub`. If it and its guardian
-    // were killed (the macOS watchdog kills the whole tree), the fifo is left: remove it now.
-    if let (Some(dir), Some(name)) = (sub.parent(), sub.file_name()) {
-        let prefix = format!("{}-r", name.to_string_lossy());
-        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let n = f.file_name();
-            let n = n.to_string_lossy();
-            if n.starts_with(&prefix) && n.ends_with(".fifo") {
-                let _ = std::fs::remove_file(f.path());
-            }
-        }
-    }
+    sweep_fifos(&sub);
     // Linux without a scope: the sampler can miss a short peak on a busy machine; the kernel's
     // high-water mark for the reaped tree can't. It's the largest single process, a floor under the
     // tree's peak, and it survives exec, so it counts only if it rose during the task. In a scope,
@@ -556,6 +545,44 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         },
     );
     rc
+}
+
+/// This wrapper's socket for nested requests: `n<pid>-<token>.sock`, the token telling it from an
+/// earlier wrapper's that had the same pid.
+fn nest_sock(dir: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let token = nanos ^ NEXT.fetch_add(1, Relaxed).rotate_right(7);
+    dir.join(format!("n{}-{:x}.sock", std::process::id(), token))
+}
+
+/// A `nicely run` in the task names its private jobserver `<sub>-r<pid>.fifo`. If it and its
+/// guardian were killed (the macOS watchdog kills the whole tree), the fifo is left: remove it,
+/// once that `nicely run` is gone. Another wrapper's socket has another token, so its fifos are
+/// never touched.
+fn sweep_fifos(sub: &Path) {
+    let (Some(dir), Some(name)) = (sub.parent(), sub.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}-r", name.to_string_lossy());
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = f.file_name();
+        let pid = n
+            .to_string_lossy()
+            .strip_prefix(&prefix)
+            .and_then(|r| r.strip_suffix(".fifo"))
+            .and_then(|p| p.parse::<i32>().ok());
+        let gone = |p: i32| {
+            p > 0
+                && unsafe { libc::kill(p, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        };
+        if pid.is_some_and(gone) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
 }
 
 /// The WANT line's model key: " model=serial:work:spread,..." per run, or nothing.
