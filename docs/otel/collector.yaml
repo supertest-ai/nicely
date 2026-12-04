@@ -57,7 +57,8 @@ processors:
             "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed", "arrival_ms",
             "free_at_grant", "pool_at_grant", "share", "cap", "cap_reason", "room_cpus",
             "room_mem_mb", "mem_budget_mb", "cpus_nominal", "pred_ms_at_width", "pred_ms_at_min",
-            "knee", "head_reserved_ms", "backfill_kind", "peak_mc", "hist_cap"])
+            "knee", "head_reserved_ms", "backfill_kind", "peak_mc", "hist_cap",
+            "mem_floor_cpus"])
             where log.attributes["kind"] == "task"
           - >-
             keep_keys(log.attributes, ["t", "kind", "group", "run", "class"])
@@ -128,6 +129,7 @@ processors:
           - delete_key(log.attributes, "head_reserved_ms") where not (IsInt(log.attributes["head_reserved_ms"]) or IsDouble(log.attributes["head_reserved_ms"]))
           - delete_key(log.attributes, "peak_mc") where not (IsInt(log.attributes["peak_mc"]) or IsDouble(log.attributes["peak_mc"]))
           - delete_key(log.attributes, "hist_cap") where not (IsInt(log.attributes["hist_cap"]) or IsDouble(log.attributes["hist_cap"]))
+          - delete_key(log.attributes, "mem_floor_cpus") where not (IsInt(log.attributes["mem_floor_cpus"]) or IsDouble(log.attributes["mem_floor_cpus"]))
           - delete_key(log.attributes, "pool_target") where not (IsInt(log.attributes["pool_target"]) or IsDouble(log.attributes["pool_target"]))
           - delete_key(log.attributes, "cores_competing_ema") where not (IsInt(log.attributes["cores_competing_ema"]) or IsDouble(log.attributes["cores_competing_ema"]))
           - delete_key(log.attributes, "pool_dwell") where not (IsInt(log.attributes["pool_dwell"]) or IsDouble(log.attributes["pool_dwell"]))
