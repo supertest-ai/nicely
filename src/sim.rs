@@ -368,6 +368,7 @@ fn want(
         rank: 1,
         class: "gate".into(),
         grant: None,
+        held: 0,
         stream: a,
         pgid: None,
         done: false,

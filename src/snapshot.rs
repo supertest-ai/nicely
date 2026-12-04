@@ -86,7 +86,8 @@ pub struct TaskView {
     pub want_mem: usize,
     #[serde(rename = "want_mem_per_worker_mb")]
     pub mem_per_worker: usize,
-    /// What it waits for (the rigid width in easy/group mode, the minimum in fifo), or its grant.
+    /// CPUs it waits for (its minimum, or the head's reservation), or holds while it runs: its
+    /// width plus the cores its history uses beyond its widest width.
     pub need_cpus: usize,
     #[serde(rename = "need_mem_mb")]
     pub need_mem: usize,
@@ -207,9 +208,15 @@ pub fn brief(s: &Snapshot) -> String {
         let mine = |t: &&TaskView| t.group == group;
         for t in s.running.iter().filter(mine) {
             out.push_str(&format!(
-                "  running {} {} cpu{}{} {}/{}\n",
+                "  running {} {} cpu{}{}{} {}/{}\n",
                 t.task,
                 t.cpus,
+                // Its history's cores beyond its width are held from the pool too.
+                if t.need_cpus > t.cpus {
+                    format!(" holds {}", t.need_cpus)
+                } else {
+                    String::new()
+                },
                 t.cores.map_or(String::new(), |c| format!(" using {c:.1}")),
                 mem(t.mem),
                 dur(t.elapsed_s),

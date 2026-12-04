@@ -961,9 +961,11 @@ fn runs_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
 fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
     let ts = &s.running;
     let runs: Vec<String> = ts.iter().map(|t| run_name(s, &t.run, &t.group)).collect();
+    // What it holds from the pool: its width, plus its own threads' cores (need_cpus).
+    let held = |t: &TaskView| t.cpus.max(t.need_cpus);
     let cpu = |t: &TaskView| match t.cores {
-        Some(c) => format!("{c:.1}/{}", t.cpus),
-        None => t.cpus.to_string(),
+        Some(c) => format!("{c:.1}/{}", held(t)),
+        None => held(t).to_string(),
     };
     let mem = |t: &TaskView| {
         if t.mem > 0 {
@@ -979,7 +981,7 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
             .drop(2),
         Col::new(
             if ts.iter().any(|t| t.cores.is_some()) {
-                "used/cpu"
+                "used/held"
             } else {
                 "cpu"
             },
@@ -1004,7 +1006,7 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
             0 => Line::styled(clip(&t.task, cw as usize), Style::new().bold()),
             1 => Line::styled(clip(&runs[i], cw as usize), dim()),
             2 => match t.cores {
-                Some(c) => Line::styled(cpu(t), cores_style(c, t.cpus)),
+                Some(c) => Line::styled(cpu(t), cores_style(c, held(t))),
                 None => Line::raw(cpu(t)),
             },
             3 if t.mem == 0 => Line::styled(mem(t), dim()),
@@ -1172,14 +1174,25 @@ fn detail(f: &mut Frame, t: &TaskView) {
                 t.est_s.map_or("unknown".into(), dur)
             )),
         ]));
+        let held = t.cpus.max(t.need_cpus);
         lines.push(Line::from(match t.cores {
             Some(c) => vec![
                 key("using"),
-                Span::styled(format!("{c:.1} cores"), cores_style(c, t.cpus)),
-                Span::raw(format!(" on average of {} · {hist}", t.cpus)),
+                Span::styled(format!("{c:.1} cores"), cores_style(c, held)),
+                Span::raw(format!(" on average of {held} · {hist}")),
             ],
             None => vec![Span::raw(format!("CPU use not measured yet · {hist}"))],
         }));
+        if held > t.cpus {
+            lines.push(Line::from(vec![
+                key("holds"),
+                Span::raw(format!(
+                    "{held} CPUs for {} worker{}: its history uses more cores than its width",
+                    t.cpus,
+                    if t.cpus == 1 { "" } else { "s" }
+                )),
+            ]));
+        }
     } else {
         let why = t.blocked.as_deref().unwrap_or("—");
         lines.push(Line::from(vec![
@@ -1789,6 +1802,18 @@ mod tests {
         snap(&mut app).head.as_mut().unwrap().reservation_in_s = Some(0.0);
         let s = text(&app);
         assert!(s.contains("head due now"), "{s}");
+    }
+
+    #[test]
+    fn a_task_holding_more_cpus_than_its_workers_shows_what_it_holds() {
+        let mut app = fixture();
+        let lint = &mut app.snap.as_mut().unwrap().running[1];
+        // One worker whose own threads keep ~4 cores busy: it holds 5 from the pool.
+        (lint.need_cpus, lint.cores, lint.hist_cores) = (5, Some(3.8), Some(4.8));
+        assert!(text(&app).contains("3.8/5"), "cores used vs CPUs held");
+        (app.selected, app.detail) = (Some(12), true);
+        let s = text(&app);
+        assert!(s.contains("holds 5 CPUs for 1 worker"), "{s}");
     }
 
     #[test]

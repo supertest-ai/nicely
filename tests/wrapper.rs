@@ -1073,8 +1073,7 @@ fn a_task_that_used_more_cores_than_its_width_holds_them_and_keeps_its_workers()
         let grant: serde_json::Value = e
             .read("server.jsonl")
             .lines()
-            .filter(|l| l.contains("\"ev\":\"grant\""))
-            .last()
+            .rfind(|l| l.contains("\"ev\":\"grant\""))
             .and_then(|l| serde_json::from_str(l).ok())
             .unwrap();
         assert_eq!(
