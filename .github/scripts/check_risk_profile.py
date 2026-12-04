@@ -6,8 +6,14 @@ friends) and checks that every field is present, filled, and given once.
 
 The block is the marker line, an optional heading, and the bullet list right
 after them (blank lines between those are fine); it ends at the first line that
-is neither a bullet nor an indented continuation of one. Fenced code (``` or ~~~) and HTML comments are ignored
-everywhere, so a quoted copy of the block or its fields never counts.
+is neither a bullet nor an indented continuation of one. Fenced code (``` or ~~~)
+and HTML comments are skipped while looking for the block.
+
+That skipping only approximates how GitHub renders Markdown, so the tier check
+also fails closed: every `Risk tier:` value anywhere in the raw body (quoted,
+fenced, commented or indented, bulleted or bold) must match the block's tier.
+A PR that quotes an example with a different tier fails on purpose; that
+ambiguity goes to a human rather than being guessed.
 
 Usage:
     check_risk_profile.py <file>       # a file holding the PR body
@@ -24,6 +30,8 @@ import sys
 from pathlib import Path
 
 OPEN_MARKER = "<!-- risk-profile:v1 -->"
+# Any `Risk tier:` label in a raw line, bold or not; group 1 is the rest of the line.
+ANY_TIER = re.compile(r"risk tier\s*\**\s*:(.*)", re.IGNORECASE)
 TIERS = ("low", "medium", "high")
 
 REQUIRED_LABELS: dict[str, str] = {
@@ -138,6 +146,23 @@ def validate_body(body: str) -> dict[str, str]:
             f"risk-profile:v1 tier {fields['tier']!r} is not one of {', '.join(TIERS)}. "
             f"The tier is about the worst credible escaped failure, not diff size."
         )
+    # splitlines() also splits on U+2028, U+2029 and the other Unicode line separators.
+    conflicts = sorted(
+        {
+            value
+            for line in body.splitlines()
+            if (match := ANY_TIER.search(line))
+            and (value := " ".join(match.group(1).strip("*_` \t").split()).lower())
+            and not _is_placeholder(value)
+            and value != fields["tier"]
+        }
+    )
+    if conflicts:
+        raise ProfileError(
+            f"risk-profile:v1 block says tier {fields['tier']!r}, but the body also gives "
+            f"Risk tier: {', '.join(map(repr, conflicts))}. Every `Risk tier:` in the body, "
+            f"quoted examples included, must match the block's; remove or reword the others."
+        )
     return fields
 
 
@@ -166,10 +191,11 @@ def self_test() -> None:
         else:
             raise AssertionError(f"expected failure containing {needle!r}")
 
+    template = Path(__file__).resolve().parents[1].joinpath("pull_request_template.md").read_text()
     fails("", "no risk-profile:v1 block")
     fails("no marker\n- Risk tier: low\n", "no risk-profile:v1 block")
     fails(
-        Path(__file__).resolve().parents[1].joinpath("pull_request_template.md").read_text(),
+        template,
         "placeholder: blast-radius, budget, detection, recovery, scope-trigger, tier, worst-failure",
     )
     fails(valid.replace("- Verification budget: unit tests\n", ""), "placeholder: budget.")
@@ -180,21 +206,70 @@ def self_test() -> None:
         "placeholder: detection.",
     )
     fails(valid.replace("Low", "critical"), "not one of low, medium, high")
+    # The template's own comment line, left in a filled body, must not trip the tier cross-check.
+    assert validate_body(template.splitlines()[0] + "\n" + valid)["tier"] == "low"
 
     high = valid.replace("Low", "High")
     fenced_low = "```\n- Risk tier: low\n```\n"
-    # A later field outside the block, fenced, after a blank line or in a comment, never overrides.
+    conflict = "but the body also gives Risk tier: 'low'"
+    # Any other tier anywhere in the body fails closed: later, fenced, commented, bold, bulleted.
     for later in (
         "\nMore text.\n- Risk tier: low\n",
         "\n" + fenced_low,
         "~~~md\n- Risk tier: low\n~~~\n",
         "<!--\n- Risk tier: low\n-->\n",
+        "\n**Risk tier:** low\n",
+        "\n  + **Risk tier**: Low\n",
+        "\nsee `Risk tier: low`\n",
     ):
-        assert validate_body(high + later)["tier"] == "high", later
-    # A fenced line inside the list is ignored, and the list carries on after it.
-    assert validate_body(high.replace("- Detection", fenced_low + "- Detection"))["tier"] == "high"
-    # A fenced or commented copy of the whole block is not a block.
-    assert validate_body("```\n" + valid.replace("Low", "high") + "```\n" + valid)["tier"] == "low"
+        fails(high + later, conflict)
+    fails(high.replace("- Detection", fenced_low + "- Detection"), conflict)
+    fails("```\n" + valid.replace("Low", "high") + "```\n" + valid, "also gives Risk tier: 'high'")
+    # A quoted example with the block's own tier passes, as do placeholders.
+    assert validate_body(high + "\n```\n- **Risk tier:**  HIGH \n- Risk tier: <low | high>\n```\n")
+    # The gate's round-2 reproductions (D1-D6): GitHub shows the high block and puts the low
+    # example in a code block, while the block search picks the example. Each must fail.
+    example_low = OPEN_MARKER + "\n" + valid.split(OPEN_MARKER + "\n", 1)[1]
+    real_high = high.split(OPEN_MARKER + "\n", 1)[1]
+
+    def indent(text: str, n: int) -> str:
+        return "".join(" " * n + line + "\n" for line in text.splitlines())
+
+    for name, body in {
+        "D1 mistyped marker, indented example": "<!-- risk-profile: v1 -->\n"
+        + real_high
+        + "\nExample:\n\n"
+        + indent(example_low, 4),
+        "D2 no marker, list-nested fence": real_high
+        + "\n- Example:\n\n"
+        + indent("```\n" + example_low + "```", 6),
+        "D3 `<!--` in prose": "Mentions `<!--` here.\n\n"
+        + OPEN_MARKER
+        + "\n"
+        + real_high
+        + "\nExample:\n\n"
+        + indent(example_low, 4),
+        "D4 unclosed <!-- in prose": "An unclosed <!-- here.\n\n"
+        + OPEN_MARKER
+        + "\n"
+        + real_high
+        + "\nExample:\n\n"
+        + indent(example_low, 4),
+        "D5 backtick in a fence info string": "Run:\n```sh`echo`\n\n"
+        + OPEN_MARKER
+        + "\n"
+        + real_high
+        + "\nExample:\n\n```\n"
+        + example_low
+        + "```\n",
+        "D6 U+2028": real_high + "\nSee:\u2028" + example_low.replace("\n", "\u2028") + "\n",
+    }.items():
+        try:
+            validate_body(body)
+        except ProfileError as exc:
+            assert "also gives Risk tier: 'high'" in str(exc), (name, str(exc))
+        else:
+            raise AssertionError(f"{name}: expected a tier conflict")
     fails("```\n" + valid + "```\n", "no risk-profile:v1 block")
     fails("<!--\n" + valid + "-->\n", "no risk-profile:v1 block")
     fails(valid + "\n" + valid, "more than one risk-profile:v1 block")
