@@ -1,4 +1,4 @@
-<!-- Describe the change above the block. Every field below is required (no `<...>` placeholders) and is checked by `.github/scripts/check_risk_profile.py`, which also fails if a risk tier quoted anywhere else in the body differs from the block's. -->
+<!-- Describe the change above the block. Every field below is required (no `<...>` placeholders) and is checked by `.github/scripts/check_risk_profile.py`. It fails if the block's marker or any field name appears more than once anywhere in the body, so don't paste a second copy of the block. -->
 
 <!-- risk-profile:v1 -->
 ## Risk profile

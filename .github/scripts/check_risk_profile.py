@@ -9,11 +9,19 @@ after them (blank lines between those are fine); it ends at the first line that
 is neither a bullet nor an indented continuation of one. Fenced code (``` or ~~~)
 and HTML comments are skipped while looking for the block.
 
-That skipping only approximates how GitHub renders Markdown, so the tier check
-also fails closed: every `Risk tier:` value anywhere in the raw body (quoted,
-fenced, commented or indented, bulleted or bold) must match the block's tier.
-A PR that quotes an example with a different tier fails on purpose; that
-ambiguity goes to a human rather than being guessed.
+That skipping only approximates how GitHub renders Markdown, so the body is also
+checked in a folded form (NFKC, HTML entities decoded, zero-width characters and
+`*`, `_`, backticks and backslashes removed, casefolded, whitespace collapsed):
+- the marker, loosely matched (`risk profile v1` with any spaces, hyphens or
+  colons), appears exactly once, counting commented, fenced and quoted copies;
+- each of the seven labels, loosely matched, appears exactly once where a label
+  can sit: at the start of a line after list, heading, table or quote markup, or
+  after an HTML tag or comment boundary (a word like "recovery" mid-sentence
+  doesn't count);
+- every `Risk tier:` value in the raw body matches the block's tier.
+So a PR body that quotes an example of the block fails on purpose, and a human
+reviews it. Lookalike letters NFKC doesn't fold (Cyrillic U+0456 for `i`) can still disguise
+a label; the check guards against mistakes, not a deliberately adversarial body.
 
 Usage:
     check_risk_profile.py <file>       # a file holding the PR body
@@ -25,14 +33,19 @@ Stdlib only.
 
 from __future__ import annotations
 
+import html
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 OPEN_MARKER = "<!-- risk-profile:v1 -->"
 # Any `Risk tier:` label in a raw line, bold or not; group 1 is the rest of the line.
 ANY_TIER = re.compile(r"risk tier\s*\**\s*:(.*)", re.IGNORECASE)
 TIERS = ("low", "medium", "high")
+MARKER_TOKEN = re.compile(r"risk[\s\-]*profile[\s\-:]*v1")
+# Removed before counting: zero-width characters, and Markdown emphasis, code and escapes.
+DROPPED = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff*_`\\"))
 
 REQUIRED_LABELS: dict[str, str] = {
     "risk tier": "tier",
@@ -42,6 +55,11 @@ REQUIRED_LABELS: dict[str, str] = {
     "recovery": "recovery",
     "verification budget": "budget",
     "scope-growth trigger": "scope-trigger",
+}
+# Each label where a label can sit in the folded body; words may be split by spaces or hyphens.
+LABEL_PATTERNS = {
+    label: re.compile(r"^[ \-+>#|.)\d]*" + r"[\s\-]*".join(re.split(r"[ \-]", label)), re.MULTILINE)
+    for label in REQUIRED_LABELS
 }
 
 
@@ -96,18 +114,29 @@ def _visible_lines(body: str) -> list[str]:
     return lines
 
 
+def _folded(body: str) -> str:
+    """The body as the counts read it: NFKC, entities decoded, :data:`DROPPED` removed,
+    casefolded, and each line's whitespace collapsed (lines split as str.splitlines does)."""
+    text = unicodedata.normalize("NFKC", html.unescape(unicodedata.normalize("NFKC", body)))
+    text = text.translate(DROPPED).casefold()
+    return "\n".join(" ".join(line.split()) for line in text.splitlines())
+
+
 def validate_body(body: str) -> dict[str, str]:
     """Return the block's fields, tier lowercased, or raise :class:`ProfileError` explaining why not."""
+    folded = _folded(body)
+    if (count := len(MARKER_TOKEN.findall(folded))) > 1:
+        raise ProfileError(
+            f"more than one risk-profile:v1 block in the PR body ({count} markers, counting "
+            f"mistyped, commented and quoted ones); keep exactly one and remove any quoted copy, "
+            f"or have a human review the PR."
+        )
     lines = _visible_lines(body)
     markers = [i for i, line in enumerate(lines) if line.strip() == OPEN_MARKER]
     if not markers:
         raise ProfileError(
             "no risk-profile:v1 block in the PR body; copy the block from "
             ".github/pull_request_template.md."
-        )
-    if len(markers) > 1:
-        raise ProfileError(
-            "more than one risk-profile:v1 block in the PR body; keep one, and fence any quoted copy."
         )
 
     rest = iter(lines[markers[0] + 1 :])
@@ -162,6 +191,19 @@ def validate_body(body: str) -> dict[str, str]:
             f"risk-profile:v1 block says tier {fields['tier']!r}, but the body also gives "
             f"Risk tier: {', '.join(map(repr, conflicts))}. Every `Risk tier:` in the body, "
             f"quoted examples included, must match the block's; remove or reword the others."
+        )
+    # A tag or comment boundary can start a label as a line start can.
+    labelled = re.sub(r"<!--|-->|</?[a-z][^<>\n]*>", "\n", folded)
+    if wrong := {
+        label: count
+        for label, pattern in LABEL_PATTERNS.items()
+        if (count := len(pattern.findall(labelled))) != 1
+    }:
+        raise ProfileError(
+            "each risk-profile:v1 label must appear exactly once in the PR body, counting quoted, "
+            "commented and reworded copies: "
+            + ", ".join(f"{label!r} appears {count} times" for label, count in wrong.items())
+            + ". Remove any quoted copy of the block, or have a human review the PR."
         )
     return fields
 
@@ -224,52 +266,100 @@ def self_test() -> None:
     ):
         fails(high + later, conflict)
     fails(high.replace("- Detection", fenced_low + "- Detection"), conflict)
-    fails("```\n" + valid.replace("Low", "high") + "```\n" + valid, "also gives Risk tier: 'high'")
-    # A quoted example with the block's own tier passes, as do placeholders.
-    assert validate_body(high + "\n```\n- **Risk tier:**  HIGH \n- Risk tier: <low | high>\n```\n")
-    # The gate's round-2 reproductions (D1-D6): GitHub shows the high block and puts the low
-    # example in a code block, while the block search picks the example. Each must fail.
-    example_low = OPEN_MARKER + "\n" + valid.split(OPEN_MARKER + "\n", 1)[1]
-    real_high = high.split(OPEN_MARKER + "\n", 1)[1]
+    fails("```\n" + valid.replace("Low", "high") + "```\n" + valid, "more than one risk-profile:v1")
+    # A quoted copy of a label fails even when it agrees with the block (it used to pass).
+    fails(
+        high + "\n```\n- **Risk tier:**  HIGH \n- Risk tier: <low | high>\n```\n",
+        "'risk tier' appears 3 times",
+    )
+    # Label words mid-sentence aren't labels, and a filled template keeps its comments.
+    assert validate_body(
+        "Adds crash recovery and leak detection; see the risk tier docs.\n" + valid
+    )
+    assert validate_body(re.sub(r": <[^>\n]*>", ": medium", template))["tier"] == "medium"
 
     def indent(text: str, n: int) -> str:
         return "".join(" " * n + line + "\n" for line in text.splitlines())
 
-    for name, body in {
-        "D1 mistyped marker, indented example": "<!-- risk-profile: v1 -->\n"
-        + real_high
-        + "\nExample:\n\n"
-        + indent(example_low, 4),
-        "D2 no marker, list-nested fence": real_high
-        + "\n- Example:\n\n"
-        + indent("```\n" + example_low + "```", 6),
-        "D3 `<!--` in prose": "Mentions `<!--` here.\n\n"
-        + OPEN_MARKER
-        + "\n"
-        + real_high
-        + "\nExample:\n\n"
-        + indent(example_low, 4),
-        "D4 unclosed <!-- in prose": "An unclosed <!-- here.\n\n"
-        + OPEN_MARKER
-        + "\n"
-        + real_high
-        + "\nExample:\n\n"
-        + indent(example_low, 4),
-        "D5 backtick in a fence info string": "Run:\n```sh`echo`\n\n"
-        + OPEN_MARKER
-        + "\n"
-        + real_high
-        + "\nExample:\n\n```\n"
-        + example_low
-        + "```\n",
-        "D6 U+2028": real_high + "\nSee:\u2028" + example_low.replace("\n", "\u2028") + "\n",
-    }.items():
+    # The round-3 gate's generator, case for case: a mistyped, hidden or missing marker beside a
+    # complete low example block, which the block search may pick while GitHub shows the high one.
+    rest = (
+        "- Worst credible failure: w\n- Blast radius: b\n- Detection: d\n- Recovery: r\n"
+        "- Verification budget: v\n- Scope-growth trigger: s\n"
+    )
+    ex_low = OPEN_MARKER + "\n## Risk profile\n- Risk tier: low\n" + rest
+
+    def real(tier_line: str = "- Risk tier: high") -> str:
+        return "## Risk profile\n" + tier_line + "\n" + rest
+
+    def d1(tier_line: str = "- Risk tier: high") -> str:
+        return (
+            "<!-- risk-profile: v1 -->\n" + real(tier_line) + "\nExample:\n\n" + indent(ex_low, 4)
+        )
+
+    m = OPEN_MARKER + "\n"
+    escaping = {
+        "D1": d1(),
+        "D2": real() + "\n- Example:\n\n" + indent("```\n" + ex_low + "```", 6),
+        "D3": "Mentions `<!--` here.\n\n" + m + real() + "\nExample:\n\n" + indent(ex_low, 4),
+        "D4": "An unclosed <!-- here.\n\n" + m + real() + "\nExample:\n\n" + indent(ex_low, 4),
+        "D5": "Run:\n```sh`echo`\n\n" + m + real() + "\nExample:\n\n```\n" + ex_low + "```\n",
+        "D6": real() + "\nSee:\u2028" + ex_low.replace("\n", "\u2028") + "\n",
+    }
+    variants = {
+        "V01 hyphen": "- Risk-tier: high",
+        "V02 two spaces": "- Risk  tier: high",
+        "V03 NBSP": "- Risk\u00a0tier: high",
+        "V04 Cyrillic i": "- R\u0456sk tier: high",
+        "V05 full-width colon": "- Risk tier\uff1a high",
+        "V06 Tier only": "- Tier: high",
+        "V07 heading": "### Risk tier\n\nhigh\n",
+        "V08 table": "| Field | Value |\n| --- | --- |\n| Risk tier | high |\n",
+        "V09 equals": "- Risk tier = high",
+        "V10 html li": "<ul><li>Risk tier: high</li></ul>\n",
+        "V11 &nbsp; entity": "- Risk&nbsp;tier: high",
+        "V12 underscore bold": "- __Risk tier__: high",
+        "V13 backtick label": "- `Risk tier`: high",
+        "V14 <b> label": "- <b>Risk tier</b>: high",
+        "V15 escaped colon": "- Risk tier\\: high",
+        "V16 bold first word": "- **Risk** tier: high",
+        "V17 soft line break": "- Risk\n  tier: high",
+        "V18 U+2028 after colon": "- Risk tier:\u2028high",
+        "V19 &#58; entity": "- Risk tier&#58; high",
+        "V20 zero-width space": "- Risk\u200btier: high",
+        "V21 empty comment": "- Risk tier<!-- -->: high",
+        "V22 em dash": "- Risk tier \u2014 high",
+        "C01 space before colon": "- Risk tier : high",
+        "C02 upper case": "- RISK TIER: HIGH",
+        "C03 no space after colon": "- Risk tier:high",
+        "C04 <strong> label": "- <strong>Risk tier:</strong> high",
+        "C05 entity in value": "- Risk tier: h&#105;gh",
+    }
+    escaping |= {"D1+" + name: d1(tier_line) for name, tier_line in variants.items()}
+    assert len(escaping) == 33, len(escaping)
+    # The same labels with no visible marker (the D2 and D6 frames), where the label counts decide.
+    for name, tier_line in variants.items():
+        escaping["D2+" + name] = escaping["D2"].replace("- Risk tier: high", tier_line, 1)
+        escaping["D6+" + name] = escaping["D6"].replace("- Risk tier: high", tier_line, 1)
+    # The gate's other frames that a quoted example makes ambiguous.
+    link_ref = "[x]: /u '\n" + ex_low.replace("## Risk profile\n", "") + "'\n\n"
+    escaping |= {
+        "M1 correct marker + V02": m + real("- Risk  tier: high"),
+        "S2 prose Risk  tier: high": "Risk  tier: high in my view.\n\n"
+        + m
+        + real("- Risk tier: low"),
+        "H1 link-ref title": link_ref + "<!-- risk-profile: v1 -->\n" + real(),
+        "H2 link-ref title + V02": link_ref
+        + "<!-- risk-profile: v1 -->\n"
+        + real("- Risk  tier: high"),
+    }
+    for name, body in escaping.items():
         try:
             validate_body(body)
-        except ProfileError as exc:
-            assert "also gives Risk tier: 'high'" in str(exc), (name, str(exc))
+        except ProfileError:
+            pass
         else:
-            raise AssertionError(f"{name}: expected a tier conflict")
+            raise AssertionError(f"{name}: expected a failure")
     fails("```\n" + valid + "```\n", "no risk-profile:v1 block")
     fails("<!--\n" + valid + "-->\n", "no risk-profile:v1 block")
     fails(valid + "\n" + valid, "more than one risk-profile:v1 block")
