@@ -60,6 +60,7 @@ impl Env {
         let mut c = Command::new(NICELY);
         c.args(args)
             .env("NICELY", "1")
+            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")

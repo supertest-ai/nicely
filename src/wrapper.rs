@@ -5,6 +5,9 @@
 //! NICELY_MEM_MB) and returns the grant when CMD exits. If the wrapper dies, the server reclaims the
 //! grant when its socket closes.
 //!
+//! Off (NICELY set and not `1`, or unset with no `govern = true` in the config file, see config.rs):
+//! it becomes CMD at the top of `--cpus`, touching nothing.
+//!
 //! Nesting: the wrapper serves the same request on a socket of its own (NICELY_PARENT), carved out of
 //! its grant. A nested wrapper (a gate run that calls `moon run`) subdivides the parent's grant
 //! instead of asking the machine. So it never waits on the pool while its parent holds a grant (no
@@ -211,7 +214,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         return usage();
     }
     let cmd = &args[i + 1..];
-    if std::env::var("NICELY").as_deref() != Ok("1") {
+    if !crate::config::current().0 {
         // A stale test fixture must not stop an ungoverned command.
         let nproc = crate::machine::from_env()
             .ok()
@@ -219,6 +222,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             .map_or(nproc, |machine| machine.cpus);
         return run_off(&want, nproc, cmd);
     }
+    // Governed, maybe by the config file: tell a server binary we hand off to and the wrappers in
+    // CMD, which may be older versions that read only NICELY. (No threads yet.)
+    unsafe { std::env::set_var("NICELY", "1") };
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
     let run_label = labels::run_label(
@@ -643,7 +649,8 @@ fn retired(sock: &Path) -> bool {
     true
 }
 
-/// No server: start `nicely serve` (with NICELY_SERVE_ARGS) detached, and connect once it listens.
+/// No server: start `nicely serve` (with NICELY_SERVE_ARGS, else the config file's `serve`) detached,
+/// and connect once it listens.
 /// A lock beside the socket serialises racing wrappers, so the ones after the first find it up; the
 /// server's own lock makes sure only one ever serves a socket. Fails at once if the server exits.
 fn autostart(sock: &Path) -> io::Result<UnixStream> {
@@ -658,7 +665,10 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
     let state = crate::state_dir();
     std::fs::create_dir_all(&state)?;
     let log = state.join("serve.log");
-    let args = std::env::var("NICELY_SERVE_ARGS").unwrap_or_default();
+    let args = std::env::var("NICELY_SERVE_ARGS")
+        .ok()
+        .or_else(|| crate::config::load().serve.clone())
+        .unwrap_or_default();
     let exe = std::env::current_exe()?;
     // Linux: a scope of its own, or it lives in the caller's cgroup and dies when that unit (a
     // gate's service, a terminal's session) is stopped. systemd-run --scope execs it: same pid.

@@ -17,7 +17,8 @@ nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K
   `NICELY_MEM_MB` for CMD, but only the placeholders are covered by the compatibility rule.
 - CMD is run directly, not through a shell. `nicely … -- a && b` governs only `a`; to govern a
   compound command, give it one: `-- sh -c 'a -j{cpus} && b'`.
-- With `NICELY` unset or not `1`, nicely becomes CMD (same pid, signals and exit code) with `{cpus}`
+- With governing off (`NICELY` set and not `1`, or unset with no `govern = true` in
+  `~/.config/nicely/config.toml`), nicely becomes CMD (same pid, signals and exit code) with `{cpus}`
   = the top of `--cpus`, capped at the CPUs available, and `{mem}` = `--mem` + that width ×
   `--mem-per-worker`. The line is safe to commit for machines that don't govern, and its top is the
   task's width there.
@@ -88,7 +89,8 @@ To make a repository's tasks play nicely, when asked to:
 7. **Edit** the file at the row's line, starting from `suggest`. Keep the file's own form: quotes
    escaped inside a TOML or JSON string, a Make recipe's `@`, `exec` on a script's last command.
 8. **Check** the new line with governing off: insert `echo` before CMD and run
-   `env -u NICELY nicely … -- echo CMD …`. Inspect the substituted arguments at the top width.
+   `NICELY=0 nicely … -- echo CMD …` (`NICELY=0`, not unset, so a `govern = true` config can't
+   turn it on). Inspect the substituted arguments at the top width.
 9. **Run it once governed**, through its entrypoint with `NICELY=1`, and confirm `nicely status
    --brief` lists it under its key while it runs.
 10. **Report** a table of every row: what changed (before and after), and what was left alone and

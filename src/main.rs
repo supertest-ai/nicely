@@ -1,5 +1,6 @@
-//! nicely: a per-user CPU and memory governor for parallel tasks. `nicely run` is the older
-//! jobserver mode:
+//! nicely: a per-user CPU and memory governor for parallel tasks. A wrapper governs with
+//! NICELY=1, or with NICELY unset and `govern = true` in the per-user config file (config.rs), which
+//! also gives a started server's arguments. `nicely run` is the older jobserver mode:
 //!
 //! `nicely serve` owns a pool of tokens (default: core count). `nicely run -n N --class C -- cmd`
 //! asks for up to N tokens and runs `cmd` with `MAKEFLAGS=-j --jobserver-auth=fifo:PATH`, where PATH
@@ -31,6 +32,7 @@
 //! admitted in priority order (interactive > gate > background), then arrival; an interactive task
 //! may start on credit within the reserve. Closing the socket returns the grant (and, unless the
 //! client said DONE, SIGTERMs the task's process group).
+mod config;
 mod events;
 mod identity;
 mod machine;
@@ -2965,6 +2967,9 @@ fn main() {
             BufReader::new(s).read_line(&mut line).unwrap();
             match serde_json::from_str(&line) {
                 Ok(snapshot::Line::Snapshot(snap)) => {
+                    // This shell's governing beside the server's snapshot.
+                    let mut snap = serde_json::to_value(&snap).unwrap();
+                    snap["governing"] = config::report().0;
                     println!("{}", serde_json::to_string_pretty(&snap).unwrap())
                 }
                 _ => {
@@ -2993,6 +2998,7 @@ fn main() {
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             print!("{out}");
+            println!("{}", config::report().1);
         }
         Some(a) if a.starts_with("--") => exit(wrapper::main(&args, nproc)),
         Some("cpu") => {
