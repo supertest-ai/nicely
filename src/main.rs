@@ -825,6 +825,9 @@ struct Server {
     sample: (f64, f64, usize, Option<f64>),
     /// Last tick: cores of outside work that yields (macOS background QoS), not counted against the pool.
     yielding: f64,
+    /// All outside load (busy, less ours), smoothed as the controller smooths the competing part:
+    /// the status's `cpus_outside`. Only its average is used.
+    outside: Ctl,
     leases: HashMap<u64, Lease>,
     log: Option<File>,
     seq: u64,
@@ -870,6 +873,7 @@ impl Server {
             os_avail_mb: || mem_mb().1,
             sample: (0.0, 0.0, 0, None),
             yielding: 0.0,
+            outside: Ctl::new(pool, 0.0),
             leases: HashMap::new(),
             log: None,
             seq: 0,
@@ -1672,7 +1676,8 @@ impl Server {
             sched: sched.into(),
             nominal: self.ctl.nominal,
             pool: self.pool,
-            outside: self.ctl.ambient,
+            outside: self.outside.ambient,
+            competing: self.ctl.ambient,
             used: (self.pool as isize - self.free).max(0) as usize,
             mem_budget: self.mem_budget,
             mem_reserved: self.reserved_mb(),
@@ -1880,6 +1885,7 @@ impl Server {
 
     /// One controller sample: outside load that competes for CPU (busy, less ours, less what yields).
     fn feed(&mut self, busy: f64, ours: f64, yielding: f64) {
+        self.outside.step((busy - ours).max(0.0), self.pool);
         if let Some(p) = self.ctl.step(competing(busy, ours, yielding), self.pool)
             && self.feedback
         {
@@ -2924,6 +2930,7 @@ fn main() {
             }
             let mut s = Server::new(pool, reserve.unwrap_or((pool / 8).max(1)));
             s.ctl = Ctl::new(pool, baseline);
+            s.outside = Ctl::new(pool, baseline);
             s.feedback = feedback;
             s.easy = easy;
             s.grouped = grouped;
