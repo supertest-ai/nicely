@@ -4075,6 +4075,53 @@ pub(crate) mod tests {
         assert_eq!(s.expected(1, 4), Some(Duration::from_secs(10)));
     }
 
+    /// A waiting 2..8 task on an 8-CPU machine, alone, with these runs as its history's model.
+    fn ranged(runs: Vec<(u64, u64, f64, usize)>) -> Server {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        s.tasks.get_mut(&1).unwrap().info.model = runs;
+        s.schedule_tasks();
+        s
+    }
+
+    #[test]
+    fn a_range_is_granted_no_wider_than_its_history_says_is_any_faster() {
+        // At 8 it kept 4 busy: 10 s at 4 or wider, so the other 4 CPUs stay free for others.
+        let s = ranged(vec![(0, 40_000, 4.0, 8)]);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(4));
+        assert_eq!(s.widths(1), (2, 4));
+    }
+
+    #[test]
+    fn a_run_that_kept_every_worker_busy_says_wider_may_be_faster() {
+        // At 2 it kept both busy: it may use more, so it gets its range back.
+        let s = ranged(vec![(0, 20_000, 2.0, 2)]);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(8));
+        // At 4 it kept 2 busy: no wider than that is any faster.
+        let s = ranged(vec![(0, 20_000, 2.0, 4)]);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(2));
+    }
+
+    #[test]
+    fn widths_are_compared_by_the_runs_at_least_that_wide() {
+        // A run at 2 that kept 1.5 busy says nothing about 4: the run at 8 does (10 s at 4, 13 at
+        // 3), so it starts at 4, where the slowest run would say no width is faster than 2.
+        let s = ranged(vec![(0, 30_000, 1.5, 2), (0, 40_000, 4.0, 8)]);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(4));
+        assert_eq!(s.time_at(1, 3), Some(40_000.0 / 3.0));
+        // Past every run's width, the widest runs say.
+        let s = ranged(vec![(0, 30_000, 2.0, 2), (0, 12_000, 4.0, 4)]);
+        assert_eq!(s.time_at(1, 6), Some(2000.0));
+    }
+
+    #[test]
+    fn a_range_without_each_runs_width_keeps_its_whole_range() {
+        // From an older wrapper: which widths its runs saw is unknown.
+        let s = ranged(vec![(0, 40_000, 4.0, 0)]);
+        assert_eq!(s.time_at(1, 4), None);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(8));
+    }
+
     /// Signals raised in tests reach every supervisor in the process: one test at a time.
     static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
