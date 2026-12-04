@@ -1557,7 +1557,8 @@ fn fifos(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn a_killed_nicely_runs_command_stays_in_its_task_and_goes_when_the_task_is_reclaimed() {
     // Killing `nicely run` stops nothing by itself: what it ran is the enclosing task's, and the
-    // task's own teardown reaches it, run directly or through a nested wrapper.
+    // task's own teardown reaches it, run directly or through a nested wrapper. The task lives on
+    // (`hold alive`) until its wrapper vanishes.
     for (tag, inner) in [
         ("runk", String::new()),
         ("runkn", format!("{NICELY} --cpus 1 -- ")),
@@ -1565,7 +1566,7 @@ fn a_killed_nicely_runs_command_stays_in_its_task_and_goes_when_the_task_is_recl
         let e = Env::new(tag, &["--pool", "2", "--mem-budget", "4000"]);
         let script = format!(
             "echo $$ > task; {NICELY} run -n 2 -- {inner}sh -c 'echo $$ > cmd; exec ./hold' & \
-             echo $! > run; wait"
+             echo $! > run; wait; exec ./hold alive"
         );
         let mut outer = e
             .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
@@ -1717,4 +1718,109 @@ fn a_task_in_a_long_runtime_dir_still_serves_its_nested_requests() {
         .unwrap();
     assert!(finish(outer).success());
     assert_eq!(e.read("c"), "1");
+}
+
+#[test]
+fn a_task_whose_process_is_killed_by_a_signal_has_its_group_stopped() {
+    // The task execs `nicely run`, which is killed: the task was cancelled, so what it ran goes
+    // before its grant does.
+    let e = Env::new("runsig", &["--pool", "2", "--mem-budget", "4000"]);
+    let outer = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            NICELY,
+            "run",
+            "-n",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "echo $PPID > run; echo $$ > cmd; exec ./hold",
+        ])
+        .spawn()
+        .unwrap();
+    let cmd = e.pid("cmd");
+    unsafe { libc::kill(e.pid("run"), libc::SIGKILL) };
+    assert!(!finish(outer).success());
+    until("the command stopped", || {
+        (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
+    });
+}
+
+/// A command that counts each SIGTERM it's delivered (`got`: one `t` each, through a wakeup fd, so
+/// two deliveries are two) and runs until `go` exists, then writes `exited`.
+const COUNT_TERMS: &str = "
+import os, select, signal
+r, w = os.pipe()
+os.set_blocking(w, False)
+signal.set_wakeup_fd(w)
+signal.signal(signal.SIGTERM, lambda *a: None)
+open('cmd.tmp', 'w').write(str(os.getpid()))
+os.rename('cmd.tmp', 'cmd')
+while not os.path.exists('go'):
+    if select.select([r], [], [], 0.02)[0]:
+        n = len(os.read(r, 64))
+        with open('got', 'a') as f:
+            f.write('t' * n)
+open('exited', 'w').close()
+";
+
+#[test]
+fn nicely_run_in_a_task_delivers_each_sigterm_to_its_command_once() {
+    let e = Env::new("runterm", &["--pool", "2", "--mem-budget", "4000"]);
+    let script = format!(
+        "{NICELY} run -n 2 -- python3 -c \"$COUNT\" & echo $! > run; wait; exec ./hold alive"
+    );
+    let outer = e
+        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .env("COUNT", COUNT_TERMS)
+        .spawn()
+        .unwrap();
+    e.pid("cmd");
+    // At `nicely run` alone: passed on.
+    unsafe { libc::kill(e.pid("run"), libc::SIGTERM) };
+    until("one delivery", || (e.read("got") == "t").then_some(()));
+    // At the task's group (the wrapper passes its own on): it reaches the command itself, and
+    // `nicely run` doesn't pass it on again.
+    unsafe { libc::kill(outer.id() as i32, libc::SIGTERM) };
+    until("a second delivery", || {
+        (e.read("got").len() >= 2).then_some(())
+    });
+    e.go("go");
+    wait_for(&e.dir.join("exited"));
+    assert!(!finish(outer).success());
+    assert_eq!(e.read("got"), "tt");
+}
+
+#[test]
+fn nicely_run_with_a_parent_that_is_gone_leases_from_the_server_and_says_so() {
+    // A process that outlived its task inherits NICELY_PARENT, but no task serves it any more.
+    let e = Env::new("runstale", &["--pool", "8", "--mem-budget", "4000"]);
+    let gone = e.dir.join("n1.sock");
+    let out = e
+        .nicely(&[
+            "run",
+            "-n",
+            "8",
+            "--",
+            "sh",
+            "-c",
+            "echo $NICELY_GRANTED ${NICELY_PARENT-unset} > g",
+        ])
+        .env("NICELY_PARENT", &gone)
+        .env("NICELY_CPUS", "3")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!(
+            "nicely: no task serves NICELY_PARENT={}: asking the server instead\n",
+            gone.display()
+        )
+    );
+    assert_eq!(e.read("g"), "8 unset");
+    assert!(e.read("server.jsonl").contains("\"ev\":\"request\""));
 }
