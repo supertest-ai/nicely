@@ -3609,6 +3609,99 @@ pub(crate) mod tests {
         assert!(!running(&s, 2) && running(&s, 3) && !running(&s, 4) && !running(&s, 5));
     }
 
+    /// A `nicely run` lease of this class rank wanting `want` tokens.
+    fn add_lease(s: &mut Server, peers: &mut Vec<UnixStream>, id: u64, rank: u8, want: usize) {
+        let (a, b) = UnixStream::pair().unwrap();
+        peers.push(b);
+        let weight = [4, 2, 1][rank as usize];
+        let mut l = lease(rank, weight, want, id);
+        l.stream = a;
+        s.leases.insert(id, l);
+    }
+
+    /// One pass of the serve loop: leases, then tasks.
+    fn pass(s: &mut Server) {
+        s.schedule();
+        s.schedule_tasks();
+    }
+
+    #[test]
+    fn a_lease_behind_a_reserved_head_waits_for_it() {
+        let (_g, dir) = rt_dir("t3");
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0)); // holds all 4
+        easy_task(&mut s, &mut p, 2, 1, 4, 0, 30, None); // head: reserved for when 1 ends
+        pass(&mut s);
+        add_lease(&mut s, &mut p, 3, 1, 1); // `nicely run -n 1`
+        pass(&mut s);
+        assert!(
+            !s.leases[&3].active(),
+            "a lease took a CPU the running task holds"
+        );
+        s.end_task(1);
+        pass(&mut s);
+        assert!(
+            running(&s, 2),
+            "the head didn't start when its CPUs came back"
+        );
+        assert!(!s.leases[&3].active());
+        assert_eq!(s.free, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lease_takes_what_a_reserved_head_leaves() {
+        let (_g, dir) = rt_dir("t4");
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 2, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 2, 0, 0, Some(0)); // no known end
+        easy_task(&mut s, &mut p, 3, 1, 3, 0, 30, None); // head: 3 of the 4 when both end
+        pass(&mut s);
+        add_lease(&mut s, &mut p, 4, 2, 2);
+        pass(&mut s);
+        assert!(!s.leases[&4].active(), "nothing is free yet");
+        s.end_task(1); // 2 free now, but the head leaves only 1 at its reservation
+        pass(&mut s);
+        assert_eq!(s.leases[&4].granted, 1);
+        assert!(!running(&s, 3));
+        s.end_task(2);
+        pass(&mut s);
+        assert!(running(&s, 3), "the lease delayed the head");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_running_lease_grows_only_into_what_a_reserved_head_leaves() {
+        let (_g, dir) = rt_dir("t5");
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0));
+        add_lease(&mut s, &mut p, 2, 2, 4); // its share is 4; 1 is free
+        pass(&mut s);
+        assert_eq!(s.leases[&2].granted, 1);
+        easy_task(&mut s, &mut p, 3, 1, 3, 0, 30, None); // head: the 3 task 1 holds
+        pass(&mut s);
+        assert!(!running(&s, 3));
+        s.end_task(1);
+        pass(&mut s);
+        assert!(running(&s, 3), "the lease grew into the head's CPUs");
+        assert_eq!((s.leases[&2].granted, s.free), (1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interactive_lease_starts_on_credit_behind_a_reserved_head() {
+        let (_g, dir) = rt_dir("t6");
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        s.reserve = 1;
+        easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 4, 0, 30, None);
+        pass(&mut s);
+        add_lease(&mut s, &mut p, 3, 0, 1);
+        pass(&mut s);
+        assert_eq!((s.leases[&3].granted, s.free), (1, -1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn easy_lets_any_task_use_what_the_head_will_not_need() {
         let (mut s, mut p) = (easy(6, 10_000), vec![]);
