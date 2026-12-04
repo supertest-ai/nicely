@@ -205,8 +205,8 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 - `nicely status --json`: one snapshot with stable field names (`schema` is versioned).
   `cpus_outside` is all busy cores outside governed work; `cpus_competing` is the part of it that
   competes for CPU (on macOS, less background-QoS work), which the feedback loop sizes the pool by.
-  Both are smoothed and less `--baseline`: 5 busy outside cores with `--baseline 2` settle near 3.
-  A server older than `cpus_competing` omits it; read `cpus_outside` in its place.
+  Both are smoothed and less `--baseline`: 5 competing outside cores with `--baseline 2` settle
+  near 3. A server older than `cpus_competing` omits it; read `cpus_outside` in its place.
 
 ### Environment
 
