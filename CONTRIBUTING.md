@@ -65,8 +65,9 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
   e2e tests against a real server.
 - Debug builds (the ones tests run) let a test fake versions and mise: `NICELY_TEST_VERSION=EXE=V`
   makes the binary at EXE report and serve as version V, `NICELY_TEST_MISE` is the mise the wrapper
-  asks for the user's default (none if unset, so the host's mise never counts), and
-  `NICELY_TEST_DEADLINE_MS` is how long it may take. Release builds ignore all three.
+  asks for the user's default (none if unset, so the host's mise never counts),
+  `NICELY_TEST_DEADLINE_MS` is how long it may take, and `NICELY_TEST_START_MS` how long a started
+  server may take to listen. Release builds ignore all four.
 - A change to scheduling shows its effect on the simulated benchmark (`src/sim.rs`): `cargo test
   sim_ -- --nocapture` prints its table, before and after the change.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
