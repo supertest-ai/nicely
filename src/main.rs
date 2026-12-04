@@ -3200,6 +3200,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sample_and_feedback_measure_the_same_competing_load() {
+        let at = |busy, tree, y| CpuSample {
+            busy,
+            trees: [(9, (tree, 0))].into(),
+            yielding: [((7, 100), y)].into(),
+        };
+        // Over 2 s: 20 busy core-s, 8 of them ours and 6 at background QoS.
+        let (busy, ours, yielding) = rates(&at(100.0, 20.0, 5.0), &at(120.0, 28.0, 11.0), 2.0);
+        assert_eq!((busy, ours, yielding), (10.0, 4.0, 3.0));
+        assert_eq!(competing(busy, ours, yielding), 3.0);
+        // What a baseline is measured in: 3 busy cores all at background QoS compete with nothing.
+        assert_eq!(competing(3.0, 0.0, 3.0), 0.0);
+        assert_eq!(competing(2.0, 1.5, 1.0), 0.0);
+    }
+
+    #[test]
     fn a_process_s_first_background_cpu_counts_from_a_zero_read() {
         // Read at 0 ticks, then at 4 (1 s of 0.25 s ticks): its first second at background counts.
         let prev = yields_of([((7, 100), 0)], 0.25);
