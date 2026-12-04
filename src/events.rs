@@ -77,6 +77,9 @@ pub struct TaskRecord {
     pub started_ms: u64,
     /// Started ahead of the head's reservation.
     pub backfill: bool,
+    /// Backfilled into what this head's minimum leaves when it starts: expected to run on past
+    /// that, so while that head waits, never counted as coming back before it starts.
+    pub past_head: Option<u64>,
     /// From the wrapper: the command's exit code and its measured peak (MB).
     pub exit: Option<i32>,
     pub peak_mb: Option<u64>,
