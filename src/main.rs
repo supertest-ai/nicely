@@ -9,8 +9,9 @@
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
-//! private fifo of up to N tokens, never more than the task's grant (NICELY_CPUS), because the
-//! task's grant and history already cover its process tree.
+//! private fifo of up to N tokens, never more than the task's grant (NICELY_CPUS, else the available
+//! CPUs), because the task's grant and history already cover its process tree. A guardian process
+//! stops the command's group and removes the fifo if `nicely run` dies first.
 //!
 //! Priority reserve (`--reserve R`): an implicit token can't be taken back, so an interactive lease
 //! arriving at a full pool would wait for a whole lease to end. Instead it is admitted at once with

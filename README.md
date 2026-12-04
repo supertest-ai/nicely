@@ -54,12 +54,16 @@ the whole machine is doing.
   gated task, say). They subdivide the parent's grant instead of waiting on the machine, so nesting
   can't deadlock.
 - **Jobserver mode.** `nicely run [-n N] [--class C] -- CMD` asks the server for a lease of up to
-  N tokens (default: all cores) and runs CMD with a make jobserver holding them (`MAKEFLAGS`,
-  `CARGO_MAKEFLAGS`, and `NICELY_GRANTED` = the tokens). Inside a governed task it asks nobody: CMD
-  gets a private jobserver of N tokens, never more than the enclosing task's grant
-  (`NICELY_CPUS`), so `-n 8` in a 2-CPU task gets 2. The task's grant and history already cover
-  its process tree, as with nested wrappers. A lease queued at the server would wait on CPUs its
-  own task holds.
+  N tokens (default N: the CPUs available to the process) and runs CMD with a make jobserver
+  holding them (`MAKEFLAGS`, `CARGO_MAKEFLAGS`, and `NICELY_GRANTED` = the tokens). Inside a
+  governed task it asks nobody: CMD gets a private jobserver of N tokens, never more than the
+  enclosing task's grant (`NICELY_CPUS`; without it, the available CPUs). So `-n 8` in a 2-CPU
+  task gets 2, and leaving out `-n` gets the fewer of the available CPUs and the grant. The task's
+  grant and history already cover its process tree, as with nested wrappers; a lease queued at
+  the server would wait on CPUs its own task holds. If `nicely run` is killed or CMD can't start,
+  a guardian process stops CMD's process group (SIGTERM, as the server does for a lease) and
+  removes the fifo. A fifo path with whitespace is passed as an inherited descriptor
+  (`--jobserver-auth=R,W`), because `MAKEFLAGS` is split on spaces.
 
 ### Scheduling
 
@@ -287,11 +291,13 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.
 - **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.
-- **A `nicely run` inside a task spends the task's grant.** Its tokens aren't carved out of the
-  grant, so wrappers nested beside it can take the same CPUs (Linux's `CPUQuota` still caps the
-  task as a whole). What its jobs use counts as the task's, like any process in it, so the first
-  such run gets only what the task declares, and isn't capped by what it uses until the task's
-  history learns it.
+- **A `nicely run` inside a task spends the task's grant.** Its tokens follow the width the task
+  was granted (which history may narrow below the declared top, as for any task), but aren't
+  carved out of it: wrappers nested beside it are granted the same CPUs. Only a `CPUQuota` holds
+  the total to the grant: on Linux, a task in a scope of its own (not with `NICELY_CGROUP=0` or
+  `NICELY_CPU_LIMIT=none`, nor a nested task, which shares its parent's). What its jobs use counts
+  as the task's, like any process in it, so the first such run is sized only by the task's
+  declaration, and isn't capped by what it uses until the task's history learns it.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
