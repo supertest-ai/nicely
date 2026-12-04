@@ -1,6 +1,7 @@
 //! The per-user config file, `$XDG_CONFIG_HOME/nicely/config.toml` (default
-//! `~/.config/nicely/config.toml`, on macOS too), so governing doesn't depend on what a shell
-//! loaded into its environment:
+//! `~/.config/nicely/config.toml`, on macOS too), so whether a wrapper governs (asks the server for
+//! its grant rather than running CMD at once) doesn't depend on what a shell loaded into its
+//! environment:
 //!
 //! ```toml
 //! govern = true                                     # NICELY, when set, wins

@@ -163,7 +163,9 @@ is set: `NICELY=1` governs and any other value (`NICELY=0`) doesn't, whatever th
 `NICELY_SERVE_ARGS` replaces `serve`. So CI and a one-off opt-out keep working. Without the file,
 or with `NICELY` set, nothing changes from earlier versions. Unknown keys are ignored. A malformed
 file is reported once on stderr and ignored, so it never breaks a build; the wrapper then runs
-ungoverned. `nicely status` ends with whether this shell governs and what decided it.
+ungoverned. A wrapper governing by the file sets `NICELY=1` for CMD, so nested wrappers, older
+versions included, govern too. `nicely status` ends with whether this shell governs and what
+decided it (not while a server of an older version runs: its own binary answers).
 
 The environment alone works too, but only in shells that load it: an agent's shell that skips
 mise's `[env]` runs wrapped commands ungoverned.
