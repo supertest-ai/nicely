@@ -2880,23 +2880,41 @@ pub(crate) fn supervise(
             unsafe { libc::killpg(pgid, sig) };
         }
     });
-    let status = child.wait().unwrap();
+    // Unreaped, so its pid, the group's id, stays reserved until the group has been signalled.
+    let killed_by = exit_signal(pgid);
     // Told before it exited: a signal after that (while it says DONE) came too late to matter.
     let stopped = stopped.load(std::sync::atomic::Ordering::Relaxed);
     let cancelled = matches!(
-        status.signal(),
+        killed_by,
         Some(libc::SIGKILL | libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGQUIT)
     );
     if own_group && cancelled && !stopped {
         unsafe { libc::killpg(pgid, libc::SIGTERM) };
     }
     report("DONE");
+    let status = child.wait().unwrap();
     let rc = match (status.code(), status.signal()) {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
         _ => 1,
     };
     (rc, stopped)
+}
+
+/// Waits for child `pid` to exit without reaping it; the signal that killed it, if one did.
+fn exit_signal(pid: i32) -> Option<i32> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOWAIT;
+    while unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } != 0 {
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let status = unsafe { info.si_status() };
+    #[cfg(not(target_os = "linux"))]
+    let status = info.si_status;
+    matches!(info.si_code, libc::CLD_KILLED | libc::CLD_DUMPED).then_some(status)
 }
 
 fn pct(v: &mut [f64], p: f64) -> f64 {
