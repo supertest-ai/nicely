@@ -437,31 +437,63 @@ pub fn main() -> i32 {
 mod tests {
     use super::*;
     use crate::snapshot::{Head, RunView, TaskView};
+    use ratatui::buffer::Buffer;
+    use ratatui::style::Color;
     use ratatui::{Terminal, backend::TestBackend};
 
-    fn text(app: &App) -> String {
-        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    /// The sizes the layout is checked at: a narrow pane, a classic terminal, a large one, a huge
+    /// one, a short strip and a tiny split.
+    const SIZES: [(u16, u16); 6] = [(60, 15), (80, 24), (120, 40), (200, 60), (80, 6), (40, 8)];
+
+    fn screen(app: &App, w: u16, h: u16) -> Buffer {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| render(f, app)).unwrap();
-        let buf = t.backend().buffer().clone();
-        (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        t.backend().buffer().clone()
+    }
+
+    fn text_at(app: &App, w: u16, h: u16) -> String {
+        dump(&screen(app, w, h))
+    }
+
+    fn text(app: &App) -> String {
+        text_at(app, 80, 24)
+    }
+
+    /// The style of the cell where `needle` first starts on screen.
+    fn style_of(buf: &Buffer, needle: &str) -> Style {
+        for y in 0..buf.area.height {
+            let row: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            let line = row.concat();
+            if let Some(byte) = line.find(needle) {
+                // Cells are one column each here (no wide characters on screen).
+                let x = line[..byte].chars().count() as u16;
+                return buf[(x, y)].style();
+            }
+        }
+        panic!("{needle:?} not on screen:\n{}", dump(buf));
     }
 
     fn task(id: u64, run: &str, task: &str) -> TaskView {
         TaskView {
             id,
+            group: run.into(),
             run: run.into(),
             task: task.into(),
             class: "gate".into(),
             want_cpus: "6..6".into(),
+            ..Default::default()
+        }
+    }
+
+    fn run(label: &str, done: usize, running: usize, queued: usize, eta: Option<f64>) -> RunView {
+        RunView {
+            group: label.into(),
+            label: label.into(),
+            class: "gate".into(),
+            done,
+            running,
+            queued,
+            eta_s: eta,
             ..Default::default()
         }
     }
@@ -487,22 +519,14 @@ mod tests {
             Some("cpu".into()),
             Some("needs 8 CPUs, 3 free".into()),
         );
+        head.start_in_s = Some(42.0);
         let mut behind = task(14, "fix-auth", "web:vitest");
         (behind.elapsed_s, behind.blocked, behind.why) = (
             18.0,
             Some("reservation".into()),
             Some("would end 80 s after the head's reservation".into()),
         );
-        let run = |label: &str, done, running, queued, eta| RunView {
-            group: label.into(),
-            label: label.into(),
-            class: "gate".into(),
-            done,
-            running,
-            queued,
-            eta_s: eta,
-            ..Default::default()
-        };
+        (behind.start_in_s, behind.start_at_least) = (Some(42.0), true);
         let mut app = App {
             sock: "/run/user/1000/nicely.sock".into(),
             snap: Some(Snapshot {
@@ -546,51 +570,207 @@ mod tests {
         app
     }
 
+    fn snap(app: &mut App) -> &mut Snapshot {
+        app.snap.as_mut().unwrap()
+    }
+
     #[test]
     fn renders_every_panel_in_80x24() {
         let s = text(&fixture());
         for want in [
-            "19/24",                                    // CPUs used of nominal
-            "outside load 11 cores, governed share 13", // the feedback loop's fair share
-            "6.1/9.0 GB",                               // memory reserved / budget
-            "load 12.3",                                //
-            "fix-login",                                // a run
-            "4/1/1",                                    // done / running / queued
-            "2/1/1",                                    // the second run, also visible
-            "3m05s",                                    // its expected finish
-            "web:e2e",
-            "2.1/6",    // cores used on average vs CPUs granted
-            "2.1/3.0G", // peak vs grant
-            "1m35s/4m00s",
-            "api:test",
-            "cpu",
-            "reservation",
-            "reserved in 42s", // the head's reservation
-            "backfill",
-            "ahead of api:test",
-            "OOM",
-            "712",
-            "backstop",
+            "19/13 granted",    // CPUs granted of the governed share
+            "of 24",            // the machine's cores
+            "outside 11.2",     // the feedback loop's outside load
+            "6.1/9.0G",         // memory reserved / budget
+            "14.2G free",       //
+            "load 12.3",        //
+            "fix-login",        // a run
+            "4/1/1",            // done / running / queued
+            "2/1/1",            // the second run, also visible
+            "≥3m05s",           // its expected finish
+            "web:e2e",          //
+            "2.1/3.0G",         // peak vs grant
+            "1m35s/4m00s",      // ran / expected
+            "2m25s",            // left
+            "api:test",         //
+            "cpu",              // what it's blocked by
+            "reservation",      //
+            "reserved in 42s",  // the head's reservation
+            "backfill",         //
+            "ahead of api:test", //
+            "OOM",              //
+            "712",              //
+            "backstop",         //
         ] {
             assert!(s.contains(want), "{want:?} missing from\n{s}");
         }
         assert!(s.lines().count() <= 24);
-        assert!(
-            !s.lines().next().unwrap().ends_with('f'),
-            "header cut off:\n{s}"
+    }
+
+    #[test]
+    fn every_size_shows_the_load_what_runs_and_what_waits() {
+        for (w, h) in SIZES {
+            let s = text_at(&fixture(), w, h);
+            for want in ["CPU", "19/13", "6.1/9.0G", "web:e2e", "api:test"] {
+                assert!(s.contains(want), "{w}x{h}: {want:?} missing from\n{s}");
+            }
+        }
+        for (w, h) in [(60, 15), (80, 24), (120, 40), (200, 60)] {
+            let s = text_at(&fixture(), w, h);
+            for want in ["Runs", "Running", "Queue", "fix-login", "api:lint", "web:vitest"] {
+                assert!(s.contains(want), "{w}x{h}: {want:?} missing from\n{s}");
+            }
+        }
+        for (w, h) in [(80, 24), (120, 40), (200, 60)] {
+            let s = text_at(&fixture(), w, h);
+            for want in ["Events", "OOM", "ahead of api:test", "reservation"] {
+                assert!(s.contains(want), "{w}x{h}: {want:?} missing from\n{s}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_screen_says_why_a_task_waits_and_when_it_starts() {
+        let s = text_at(&fixture(), 120, 40);
+        assert!(s.contains("needs 8 CPUs, 3 free"), "{s}");
+        assert!(s.contains("~42s") && s.contains("≥42s"), "when each starts: {s}");
+        assert!(s.contains("nicely") && s.contains("group"), "a title line: {s}");
+        assert!(s.contains("q quit"), "key hints: {s}");
+    }
+
+    #[test]
+    fn a_short_strip_keeps_the_header_running_and_queue() {
+        let s = text_at(&fixture(), 80, 6);
+        assert!(s.contains("web:e2e") && s.contains("api:test"), "{s}");
+        assert!(!s.contains("Events"), "events go first:\n{s}");
+    }
+
+    #[test]
+    fn columns_sit_next_to_the_names_not_at_the_far_edge() {
+        let s = text_at(&fixture(), 200, 60);
+        let line = s.lines().find(|l| l.contains("web:e2e")).unwrap();
+        let after_name = line.find("web:e2e").unwrap() + "web:e2e".len();
+        let peak = line.find("2.1/3.0G").unwrap();
+        assert!(peak - after_name < 30, "a gap between name and figures:\n{s}");
+    }
+
+    #[test]
+    fn spare_rows_go_to_the_section_with_the_most_to_show() {
+        // (least, most) rows per section, in priority order.
+        let need = [(2, 6), (1, 1), (2, 9)];
+        assert_eq!(plan(30, &need), [6, 1, 9], "all of it fits");
+        assert_eq!(plan(10, &need), [3, 1, 6], "the longest list gets most");
+        assert_eq!(plan(4, &need), [2, 1, 1], "the last gets what's left");
+        assert_eq!(plan(2, &need), [2, 0, 0], "then nothing");
+    }
+
+    #[test]
+    fn many_running_tasks_take_the_room_an_empty_queue_leaves() {
+        let mut app = fixture();
+        let s = snap(&mut app);
+        s.queue.clear();
+        s.head = None;
+        for i in 0..12 {
+            let mut t = task(100 + i, "fix-login", &format!("pkg{i}:test"));
+            (t.cpus, t.mem, t.elapsed_s) = (1, 100, 1.0);
+            s.running.push(t);
+        }
+        let out = text_at(&app, 80, 24);
+        assert!(out.contains("pkg11:test"), "every running task shown:\n{out}");
+        assert_eq!(
+            out.lines().filter(|l| l.contains("Queue")).count(),
+            1,
+            "{out}"
         );
+        assert!(out.contains("empty"), "an empty queue says so in one line:\n{out}");
+    }
+
+    #[test]
+    fn columns_drop_by_rank_as_width_runs_out() {
+        let cols = [
+            Col::new("task", 20).shrink(8),
+            Col::new("run", 12).drop(2),
+            Col::new("cpu", 3),
+            Col::new("bar", 10).drop(3).grow(30),
+        ];
+        assert_eq!(fit(&cols, 80), [Some(20), Some(12), Some(3), Some(30)]);
+        assert_eq!(fit(&cols, 30), [Some(13), Some(12), Some(3), None]);
+        assert_eq!(fit(&cols, 15), [Some(11), None, Some(3), None]);
+    }
+
+    #[test]
+    fn long_names_end_in_an_ellipsis() {
+        assert_eq!(clip("platform-frontend-next:ci", 10), "platform-…");
+        assert_eq!(clip("short", 10), "short");
+        let mut app = fixture();
+        snap(&mut app).running[0].task = "platform-frontend-next:ci-integration-suite".into();
+        let s = text_at(&app, 60, 15);
+        assert!(s.contains('…'), "{s}");
+    }
+
+    #[test]
+    fn runs_with_the_same_label_are_told_apart() {
+        let mut app = fixture();
+        let s = snap(&mut app);
+        let mut a = run("t3/wrap-moon-tasks", 1, 0, 0, None);
+        let mut b = a.clone();
+        (a.group, b.group) = ("17562".into(), "20811".into());
+        s.runs = vec![a, b];
+        let out = text_at(&app, 80, 24);
+        assert!(out.contains("17562") && out.contains("20811"), "{out}");
+    }
+
+    #[test]
+    fn unknowns_show_a_dash_not_a_question_mark() {
+        for (w, h) in SIZES {
+            let s = text_at(&fixture(), w, h);
+            assert!(!s.contains('?'), "{w}x{h}:\n{s}");
+        }
+        assert!(text_at(&fixture(), 120, 40).contains('—'));
+    }
+
+    #[test]
+    fn colour_marks_what_matters() {
+        let mut app = fixture();
+        snap(&mut app).running[1].peak_mb = 790; // 790 of 800 MB: close to its grant
+        snap(&mut app).running[0].elapsed_s = 230.0; // 10 s of 240 left
+        let buf = screen(&app, 120, 40);
+        assert_eq!(style_of(&buf, "OOM").fg, Some(Color::Red));
+        assert_eq!(style_of(&buf, "790/800M").fg, Some(Color::Red));
+        assert_eq!(style_of(&buf, "10s").fg, Some(Color::Green), "about to finish");
+        assert_eq!(style_of(&buf, "▶").fg, Some(Color::Cyan), "the queue's head");
+        assert!(style_of(&buf, "api:test").add_modifier.contains(Modifier::BOLD));
+        // Only the terminal's named colours, so its theme (light or dark) picks the shades.
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let st = buf[(x, y)].style();
+                for c in [st.fg, st.bg].into_iter().flatten() {
+                    assert!(
+                        !matches!(
+                            c,
+                            Color::Rgb(..) | Color::Indexed(_) | Color::White | Color::Black
+                        ),
+                        "{c:?} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_memory_backstop_is_loud() {
+        let mut app = fixture();
+        snap(&mut app).mem_backstop = true;
+        for (w, h) in SIZES {
+            let buf = screen(&app, w, h);
+            assert_eq!(style_of(&buf, "BACKSTOP").fg, Some(Color::Red), "{w}x{h}");
+        }
     }
 
     #[test]
     fn an_overdue_reservation_says_due_now() {
         let mut app = fixture();
-        app.snap
-            .as_mut()
-            .unwrap()
-            .head
-            .as_mut()
-            .unwrap()
-            .reservation_in_s = Some(0.0);
+        snap(&mut app).head.as_mut().unwrap().reservation_in_s = Some(0.0);
         let s = text(&app);
         assert!(s.contains("head due now"), "{s}");
     }
@@ -599,6 +779,10 @@ mod tests {
     fn enter_shows_the_selected_tasks_detail() {
         let mut app = fixture();
         (app.selected, app.detail) = (Some(11), true);
+        for (w, h) in SIZES {
+            let s = text_at(&app, w, h);
+            assert!(s.contains("pid 4242"), "{w}x{h}: {s}");
+        }
         let s = text(&app);
         for want in [
             "pid 4242",
