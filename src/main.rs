@@ -869,13 +869,16 @@ impl Server {
     /// minimum's memory the budget: otherwise it would block the queue forever. As `rigid` clamps
     /// the maximum, its CPUs are clamped to the pool and its memory stays that of its declared
     /// minimum, up to the budget: a command that ignores {cpus} still runs that many workers. It
-    /// then starts with nothing else holding what it needs. None: `fit` admits it as asked.
+    /// then starts with nothing else holding what it needs. None: `fit` admits it as asked. An
+    /// interactive task's pool includes the reserve it may use on credit.
     fn clamped(&self, id: u64) -> Option<pool::Grant> {
-        let w = &self.tasks[&id].want;
-        let declared = w.cpu_min.min(self.ctl.nominal).max(1);
+        let t = &self.tasks[&id];
+        let credit = if t.rank == 0 { self.reserve } else { 0 };
+        let w = &t.want;
+        let declared = w.cpu_min.min(self.ctl.nominal + credit).max(1);
         let mem = w.mem_fixed + declared * w.mem_per_worker;
-        (w.cpu_min > self.pool || mem > self.mem_budget).then(|| pool::Grant {
-            cpus: declared.min(self.pool),
+        (w.cpu_min > self.pool + credit || mem > self.mem_budget).then(|| pool::Grant {
+            cpus: declared.min(self.pool + credit),
             mem: mem.min(self.mem_budget),
         })
     }
