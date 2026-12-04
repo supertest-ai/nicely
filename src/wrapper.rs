@@ -463,6 +463,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // This wrapper and its descendants write complete lines to the same connection.
     let mut rc = supervise(c, watch, |line| up.send(line));
     let dur_ms = started.elapsed().as_millis() as u64;
+    // Before this wrapper reaps any child of its own (systemctl, below).
+    let reaped_cpu = reaped_cpu_ms().saturating_sub(reaped_cpu_before);
     // Nested wrappers have exited with the task: let their records go up before this one closes.
     // (Bounded: a daemon the task left behind may keep a nested grant.)
     let _ = nest
@@ -504,9 +506,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let reported_peak = if killed { peak.max(cap as u64) } else { peak };
     // The kernel's count for the reaped command and the descendants it waited for is exact, and
     // has the last moments the sampler missed; the sampler has descendants nobody waited for.
-    let cpu_ms = cpu_ms
-        .load(Relaxed)
-        .max(reaped_cpu_ms().saturating_sub(reaped_cpu_before));
+    let cpu_ms = cpu_ms.load(Relaxed).max(reaped_cpu);
     // A line an older hop ignores (CONTRIBUTING: versions on one machine).
     up.send(&format!("CPU {cpu_ms}"));
     up.send(&format!("EXIT {rc} {reported_peak}"));
@@ -714,8 +714,6 @@ fn reaped_peak_mb() -> u64 {
     }
 }
 
-/// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
-/// noise (an interpreter's start-up spike over a 25 MB grant) doesn't get it killed.
 /// A cgroup's CPU time (ms) from its `cpu.stat` (`usage_usec`: user + system, every process ever in
 /// it, so a descendant that left the process tree still counts).
 fn cpu_stat_ms(stat: &str) -> Option<u64> {
@@ -732,6 +730,8 @@ fn reaped_cpu_ms() -> u64 {
     ms(ru.ru_utime) + ms(ru.ru_stime)
 }
 
+/// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
+/// noise (an interpreter's start-up spike over a 25 MB grant) doesn't get it killed.
 fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
 }
