@@ -194,13 +194,31 @@ def secrets():
     return [CANARY, SALT, socket.gethostname()]
 
 
+# The names the recipe itself writes: a host name inside one of them (a host called `feed`, and
+# the key `feedback`) is no leak.
+VOCAB = sorted(
+    set().union(*ALLOW.values()) | KINDS | WAIT_REASONS | {"t", "kind", "other", "host.name", "os.type"},
+    key=len,
+    reverse=True,
+)
+
+
+def found(secret, hay):
+    """Whether `secret` is in `hay` (str or bytes) other than inside a name the recipe writes."""
+    enc = (lambda s: s) if isinstance(hay, str) else str.encode
+    for name in VOCAB:
+        if secret in name:
+            hay = hay.replace(enc(name), enc(""))
+    return enc(secret) in hay
+
+
 def assert_private(home, log, where):
     store = home / ".local/state/otelcol/storage"
     assert store.stat().st_mode & 0o077 == 0, f"storage directory is {oct(store.stat().st_mode)}"
     stored = b"".join(f.read_bytes() for f in store.rglob("*") if f.is_file())
     for s in secrets():
-        assert s not in log, f"{s!r} in the Collector's log ({where}):\n{log}"
-        assert s.encode() not in stored, f"{s!r} in the storage directory ({where})"
+        assert not found(s, log), f"{s!r} in the Collector's log ({where}):\n{log}"
+        assert not found(s, stored), f"{s!r} in the storage directory ({where})"
     return stored
 
 
@@ -281,12 +299,21 @@ def check_queue(otelcol):
         server.shutdown()
     sent = b"".join(Refuse.bodies)
     for s in secrets():
-        assert s.encode() not in sent, f"{s!r} in an OTLP request"
+        assert not found(s, sent), f"{s!r} in an OTLP request"
     print(f"ok: {len(Refuse.bodies)} OTLP requests and the persistent queue hold no plain label")
+
+
+def check_found():
+    # A host named like part of a key isn't found in the key, but is found as a value.
+    assert not found("feed", b"\n\x08feedback")
+    assert found("feed", b"\n\x08feedback\x12\x06\n\x04feed")
+    assert found("box", "host box")
+    print("ok: a host name inside a key the recipe writes isn't taken for a leak")
 
 
 def main():
     otelcol = sys.argv[1]
+    check_found()
     check_fails_closed(otelcol, None)
     check_fails_closed(otelcol, "")
     check_ships(otelcol, use_xdg=False)
