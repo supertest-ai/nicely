@@ -3181,6 +3181,11 @@ pub(crate) mod tests {
         assert!(!under_task(&sock(std::process::id() as i32), &procs));
         assert!(!under_task(&sock(41), &procs));
         assert!(!under_task(Path::new("/r/elsewhere"), &procs));
+        // Reparented away from the task but still in its process group: the group's leader (the
+        // task's process) is the wrapper's child, so the task is live.
+        let procs = HashMap::from([(unsafe { libc::getpgrp() }, (77, 0.0, 0, 0))]);
+        assert!(under_task(&sock(77), &procs));
+        assert!(!under_task(&sock(78), &procs));
     }
 
     #[test]

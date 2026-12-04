@@ -1,5 +1,6 @@
 //! End-to-end tests of `nicely --cpus ... -- cmd` against a real `nicely serve`.
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -65,6 +66,11 @@ impl Env {
         until(&format!("a pid in {f}"), || self.read(f).parse().ok())
     }
 
+    /// A new file `f` in the test's dir, to take a command's output.
+    fn file(&self, f: &str) -> fs::File {
+        fs::File::create(self.dir.join(f)).unwrap()
+    }
+
     fn go(&self, f: &str) {
         fs::write(self.dir.join(f), "").unwrap();
     }
@@ -85,6 +91,11 @@ impl Env {
         c
     }
 
+    /// A task of `cpus` running `sh -c script`, with this nicely binary as `$1`.
+    fn task(&self, cpus: &str, script: &str) -> Command {
+        self.nicely(&["--cpus", cpus, "--", "sh", "-c", script, "sh", NICELY])
+    }
+
     fn read(&self, f: &str) -> String {
         fs::read_to_string(self.dir.join(f))
             .unwrap_or_default()
@@ -99,6 +110,16 @@ impl Drop for Env {
         let _ = self.server.wait();
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Asserts `err` is at most one line, the shell's report of a job it ran ending by a signal
+/// (`sig`: "Killed", "Terminated"), so anything else nicely says fails the test.
+fn only_job_report(err: &str, sig: &str) {
+    let lines: Vec<&str> = err.lines().collect();
+    assert!(
+        lines.len() <= 1 && lines.iter().all(|l| l.contains(sig)),
+        "stderr: {err}"
+    );
 }
 
 /// Polls `f` until it returns something; panics (hang guard) after GUARD.
@@ -1489,14 +1510,9 @@ fn status_brief_is_one_line_per_run_and_task() {
 fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
     // Queued at the server, the lease would wait forever for the CPUs its own task holds.
     let e = Env::new("run", &["--pool", "2", "--mem-budget", "4000"]);
-    let script = format!(
-        "{NICELY} run -n 2 -- sh -c 'echo $NICELY_GRANTED $MAKEFLAGS > r2'; \
-         {NICELY} run -n 8 -- sh -c 'echo $NICELY_GRANTED > r8'"
-    );
-    let c = e
-        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
-        .spawn()
-        .unwrap();
+    let script = "\"$1\" run -n 2 -- sh -c 'echo $NICELY_GRANTED $MAKEFLAGS > r2'; \
+         \"$1\" run -n 8 -- sh -c 'echo $NICELY_GRANTED > r8'";
+    let c = e.task("2", script).spawn().unwrap();
     assert!(finish(c).success());
     let r2 = e.read("r2");
     assert!(r2.starts_with("2 -j --jobserver-fds="), "{r2}");
@@ -1516,11 +1532,18 @@ fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
     // The outer task holds the whole pool, then waits for a lease outside it to have every token
     // in use (its implicit one, and the one in its fifo taken as a job would), so none can be
     // taken back.
-    let script = format!(
-        "./hold leased; {NICELY} run -n 2 -- {NICELY} --cpus 1 -- sh -c 'echo $NICELY_CPUS > c'"
-    );
+    // Then the same from a process reparented away from the task (double-forked), still in its
+    // process group.
+    fs::write(
+        e.dir.join("orphan"),
+        "#!/bin/sh\nP=$PPID; while kill -0 $P 2>/dev/null; do sleep 0.02; done; exec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(e.dir.join("orphan"), fs::Permissions::from_mode(0o755)).unwrap();
+    let script = "./hold leased; \"$1\" run -n 2 -- \"$1\" --cpus 1 -- sh -c 'echo $NICELY_CPUS > c'; \
+         (./orphan \"$1\" run -n 2 -- sh -c 'echo $NICELY_GRANTED > orphaned' &); ./hold orphaned";
     let outer = e
-        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .task("2", script)
         .env("MOON_TARGET", "app:outer") // its label, whatever the caller's environment
         .spawn()
         .unwrap();
@@ -1534,7 +1557,8 @@ fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
     // Queued at the server, the inner lease would wait for the other one to end.
     assert!(finish(outer).success());
     assert_eq!(e.read("c"), "1");
-    // The server saw only the outer task's request: the inner one was served inside its grant.
+    assert_eq!(e.read("orphaned"), "2");
+    // The server saw only the outer task's request: the inner ones were served inside its grant.
     assert_eq!(groups(&e).len(), 1);
     e.go("go");
     assert!(finish(other).success());
@@ -1561,18 +1585,14 @@ fn a_killed_nicely_runs_command_stays_in_its_task_and_goes_when_the_task_is_recl
     // (`hold alive`) until its wrapper vanishes.
     for (tag, inner) in [
         ("runk", String::new()),
-        ("runkn", format!("{NICELY} --cpus 1 -- ")),
+        ("runkn", "\"$1\" --cpus 1 -- ".to_string()),
     ] {
         let e = Env::new(tag, &["--pool", "2", "--mem-budget", "4000"]);
         let script = format!(
-            "echo $$ > task; {NICELY} run -n 2 -- {inner}sh -c 'echo $$ > cmd; exec ./hold' & \
+            "echo $$ > task; \"$1\" run -n 2 -- {inner}sh -c 'echo $$ > cmd; exec ./hold' & \
              echo $! > run; wait; exec ./hold alive"
         );
-        let mut outer = e
-            .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
-            .stderr(Stdio::null()) // the shell reports its killed job
-            .spawn()
-            .unwrap();
+        let mut outer = e.task("2", &script).stderr(e.file("err")).spawn().unwrap();
         let cmd = e.pid("cmd");
         let task = e.pid("task");
         unsafe { libc::kill(e.pid("run"), libc::SIGKILL) };
@@ -1593,6 +1613,7 @@ fn a_killed_nicely_runs_command_stays_in_its_task_and_goes_when_the_task_is_recl
         until("the command stopped", || {
             (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
         });
+        only_job_report(&e.read("err"), "Killed");
     }
 }
 
@@ -1600,17 +1621,12 @@ fn a_killed_nicely_runs_command_stays_in_its_task_and_goes_when_the_task_is_recl
 fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
     let e = Env::new("runf", &["--pool", "2", "--mem-budget", "4000"]);
     // A missing command, and more tokens than a fifo holds with no enclosing grant to bound them.
-    let script = format!(
-        "{NICELY} run -n 2 -- ./missing 2> err; echo $? > missing; \
-         env -u NICELY_CPUS {NICELY} run -n 1048576 -- sh -c 'echo $NICELY_GRANTED > tokens'; \
+    let script = "\"$1\" run -n 2 -- ./missing 2> err; echo $? > missing; \
+         env -u NICELY_CPUS \"$1\" run -n 1048576 -- sh -c 'echo $NICELY_GRANTED > tokens'; \
          echo $? > huge; \
          env -u NICELY_CPUS NICELY_TEST_MACHINE=cpus=3,mem_avail=16000 \
-           {NICELY} run -n 1048576 -- sh -c 'echo $NICELY_GRANTED > tokens3'"
-    );
-    let outer = e
-        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
-        .spawn()
-        .unwrap();
+           \"$1\" run -n 1048576 -- sh -c 'echo $NICELY_GRANTED > tokens3'";
+    let outer = e.task("2", script).spawn().unwrap();
     assert!(finish(outer).success());
     assert_eq!(
         e.read("err"),
@@ -1636,9 +1652,9 @@ fn nicely_run_under_a_runtime_dir_with_a_space_publishes_a_jobserver_make_can_pa
     let e = Env::new("runs", &["--pool", "2", "--mem-budget", "4000"]);
     let read = "echo \"$MAKEFLAGS\" > mf; fd=${MAKEFLAGS##*--jobserver-auth=}; fd=${fd%%,*}; \
                 dd if=/dev/fd/$fd of=tok bs=1 count=1 2>/dev/null";
-    let script = format!("{NICELY} run -n 2 -- sh -c '{read}'");
+    let script = format!("\"$1\" run -n 2 -- sh -c '{read}'");
     let outer = e
-        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .task("2", &script)
         .env("XDG_RUNTIME_DIR", e.dir.join("run dir"))
         .spawn()
         .unwrap();
@@ -1688,14 +1704,11 @@ fn a_lease_from_a_server_whose_runtime_dir_has_a_space_still_runs() {
 #[test]
 fn a_private_fifo_is_removed_when_its_task_ends_even_if_nicely_run_was_killed() {
     let e = Env::new("runw", &["--pool", "2", "--mem-budget", "4000"]);
-    let script = format!("{NICELY} run -n 2 -- sh -c 'kill -9 $PPID; touch killed'; ./hold killed");
-    let outer = e
-        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
-        .stderr(Stdio::null()) // the shell reports its killed job
-        .spawn()
-        .unwrap();
+    let script = "\"$1\" run -n 2 -- sh -c 'kill -9 $PPID; touch killed'; ./hold killed";
+    let outer = e.task("2", script).stderr(e.file("err")).spawn().unwrap();
     assert!(finish(outer).success());
     assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
+    only_job_report(&e.read("err"), "Killed");
 }
 
 /// The longest Unix socket path: `sun_path` less its terminating NUL.
@@ -1710,9 +1723,9 @@ fn a_task_in_a_long_runtime_dir_still_serves_its_nested_requests() {
     let base = e.dir.join("r");
     let pad = SUN_PATH_MAX - base.as_os_str().len() - tail.len();
     let runtime = base.join("x".repeat(pad - 1));
-    let script = format!("{NICELY} --cpus 8 -- sh -c 'echo $NICELY_CPUS > c'");
+    let script = "\"$1\" --cpus 8 -- sh -c 'echo $NICELY_CPUS > c'";
     let outer = e
-        .nicely(&["--cpus", "1", "--", "sh", "-c", &script])
+        .task("1", script)
         .env("XDG_RUNTIME_DIR", &runtime)
         .spawn()
         .unwrap();
@@ -1773,13 +1786,12 @@ open('exited', 'w').close()
 #[test]
 fn nicely_run_in_a_task_leaves_signals_to_the_kernel() {
     let e = Env::new("runterm", &["--pool", "2", "--mem-budget", "4000"]);
-    let script = format!(
-        "{NICELY} run -n 2 -- python3 -c \"$COUNT\" & echo $! > run; wait; exec ./hold alive"
-    );
+    let script =
+        "\"$1\" run -n 2 -- python3 -c \"$COUNT\" & echo $! > run; wait; exec ./hold alive";
     let outer = e
-        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .task("2", script)
         .env("COUNT", COUNT_TERMS)
-        .stderr(Stdio::null()) // the shell reports its killed job
+        .stderr(e.file("err"))
         .spawn()
         .unwrap();
     let cmd = e.pid("cmd");
@@ -1799,6 +1811,7 @@ fn nicely_run_in_a_task_leaves_signals_to_the_kernel() {
     wait_for(&e.dir.join("exited"));
     assert!(!finish(outer).success());
     assert_eq!(e.read("got"), "t");
+    only_job_report(&e.read("err"), "Terminated");
 }
 
 #[test]
@@ -1806,9 +1819,9 @@ fn a_group_sigterm_while_nicely_run_starts_its_command_reaches_the_command_once(
     let e = Env::new("runkick", &["--pool", "2", "--mem-budget", "4000"]);
     // The command signals the task's group as soon as it can count: `nicely run` is just past
     // starting it.
-    let script = format!("KICK=$PPID {NICELY} run -n 2 -- python3 -c \"$COUNT\"");
+    let script = "KICK=$PPID \"$1\" run -n 2 -- python3 -c \"$COUNT\"";
     let outer = e
-        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .task("2", script)
         .env("COUNT", COUNT_TERMS)
         .spawn()
         .unwrap();
