@@ -192,7 +192,7 @@ struct CpuSample {
     yielding: Yields,
 }
 
-/// (pid, start time µs) -> cumulative CPU seconds the process ran at background or maintenance QoS.
+/// (pid, start time in mach ticks) -> cumulative CPU seconds the process ran at background or maintenance QoS.
 /// Keyed by start time too, so a reused pid can't look like a jump.
 pub(crate) type Yields = HashMap<(i32, u64), f64>;
 
@@ -209,19 +209,15 @@ fn yield_counters(table: &HashMap<i32, (i32, f64, u64, i32)>, skip: &HashSet<i32
         let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
         unsafe { libc::mach_timebase_info(&mut tb) };
         let tick = tb.numer as f64 / tb.denom as f64 / 1e9;
-        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
         for &pid in table.keys().filter(|p| !skip.contains(p)) {
-            let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
             let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-            if unsafe {
-                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), bsz)
-            } == bsz
-                && unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) }
-                    == 0
+            // The start time comes from the same read as the counters, so a pid reused between two
+            // calls can't pair one process's start with another's counters.
+            if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) }
+                == 0
             {
-                let start = bi.pbi_start_tvsec * 1_000_000 + bi.pbi_start_tvusec;
                 reads.push((
-                    (pid, start),
+                    (pid, ru.ri_proc_start_abstime),
                     ru.ri_cpu_time_qos_background + ru.ri_cpu_time_qos_maintenance,
                 ));
             }
