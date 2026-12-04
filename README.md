@@ -340,9 +340,9 @@ mise run gate-evidence -- <n>         # check review approval, verify pass, CI s
 ```
 
 The review uses [supertest-ai/review-workflow](https://github.com/supertest-ai/review-workflow) at
-the revision `mise.toml` pins, run through `uvx`, with the routing and rules in
-`.review-workflow.toml`. Those rules are read from `main` where a branch forked, so a change to
-them applies from the next pull request. Review runs are written to `.review/` and `.reviews/`
+the revision `mise.toml` pins, run through `uvx`, with the routing and prompt rules in
+`.review-workflow.toml`. Prompt rules (`[prompts]`) and follow-up convergence routing are read
+from the base branch where a branch forked, while first-pass routing reads the working tree. Review runs are written to `.review/` and `.reviews/`
 (both gitignored). `verify` doesn't run CI's otel recipe job, which needs the `otelcol-contrib`
 build CI pins. The risk profile is the block in `.github/pull_request_template.md`.
 

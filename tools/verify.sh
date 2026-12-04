@@ -22,9 +22,10 @@ if [[ -f "$pass" ]]; then
 fi
 
 mkdir -p "$verify_cache/passed-v1"
-# One run at a time per user. An flock on fd 9 belongs to its open file, which
-# the kernel closes when this shell and its children exit, even on SIGKILL, so
-# the lock never goes stale. Python stands in for flock(1), which macOS lacks.
+# One run at a time per user. An flock on fd 9 belongs to this shell's open file
+# description; children close fd 9 (9>&-) so no detached subprocess can inherit
+# and retain the lock after verify.sh exits, even on SIGKILL. Python stands in
+# for flock(1), which macOS lacks.
 exec 9>>"$verify_cache/lock"
 if ! python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
   echo "verify: another verify run holds $verify_cache/lock" >&2
@@ -32,13 +33,13 @@ if ! python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'
 fi
 
 co="$verify_cache/checkout"
-if [[ ! -f "$co/.git" ]] || ! git -C "$co" rev-parse --git-dir >/dev/null 2>&1; then
-  rm -rf "$co"
-  git -C "$root" worktree prune
-  git -C "$root" worktree add -q --detach "$co" "$commit"
+if [[ ! -f "$co/.git" ]] || ! git -C "$co" rev-parse --git-dir >/dev/null 2>&1 9>&-; then
+  rm -rf "$co" 9>&-
+  git -C "$root" worktree prune 9>&-
+  git -C "$root" worktree add -q --detach "$co" "$commit" 9>&-
 fi
-git -C "$co" checkout -q --detach --force "$commit"
-git -C "$co" clean -q -ffdx -e target
+git -C "$co" checkout -q --detach --force "$commit" 9>&-
+git -C "$co" clean -q -ffdx -e target 9>&-
 
 log="$verify_cache/last.log"
 echo "verify: building and testing $commit (tree $tree), log $log"
@@ -48,7 +49,7 @@ if (
   cargo fmt --check &&
   cargo clippy --all-targets -- -D warnings &&
   cargo test
-) >"$log" 2>&1; then
+) 9>&- >"$log" 2>&1; then
   echo "commit $commit $(date -u +%FT%TZ)" >"$pass"
   echo "verify: PASS tree $tree"
 else

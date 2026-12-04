@@ -1,6 +1,4 @@
 # Repository review configuration for supertest-ai/nicely (supertest-ai/review-workflow).
-# Read from main where the reviewed change forked, so a change here takes effect
-# for the PRs that fork after it merges, never for the PR that makes it.
 
 [local_convergence]
 # No frontend, so no design specialist.
@@ -68,6 +66,11 @@ name = "repo tooling"
 paths = [".github/**", "tools/**", "mise.toml", ".review-workflow.toml"]
 specialists = ["security", "behavior", "runtime", "tests", "economy", "coherence"]
 
+# nicely's own review prompt text, replacing the package's repository-agnostic
+# defaults block by block (review_workflow.prompt.RepositoryRules). Read from
+# the base branch where the reviewed change forked, so prompt changes apply
+# from the next pull request (first-pass local run routing reads the working
+# tree, while convergence follow-ups read routing from the base branch).
 [prompts]
 review_rules = '''
 - Speculative hardening is not a finding: a guard against an input, caller or
