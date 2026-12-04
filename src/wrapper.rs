@@ -484,6 +484,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             n.open > 0
         });
     let _ = std::fs::remove_file(&sub);
+    // A `nicely run` in the task names its private jobserver after `sub`. If it and its guardian
+    // were killed (the macOS watchdog kills the whole tree), the fifo is left: remove it now.
+    if let (Some(dir), Some(name)) = (sub.parent(), sub.file_name()) {
+        let prefix = format!("{}-r", name.to_string_lossy());
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let n = f.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with(&prefix) && n.ends_with(".fifo") {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
     // Linux without a scope: the sampler can miss a short peak on a busy machine; the kernel's
     // high-water mark for the reaped tree can't. It's the largest single process, a floor under the
     // tree's peak, and it survives exec, so it counts only if it rose during the task. In a scope,

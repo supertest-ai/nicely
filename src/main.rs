@@ -2642,32 +2642,60 @@ fn token_fifo(path: &std::path::Path, tokens: usize) -> io::Result<File> {
     filled
 }
 
-/// MAKEFLAGS for the jobserver fifo at `path`. MAKEFLAGS is split on whitespace (GNU Make cuts
-/// `fifo:PATH` at a space, and Cargo then runs a jobserver of its own), so a path with any is
-/// passed instead as an inherited descriptor, in the spellings GNU Make (`--jobserver-fds` before
-/// 4.2) and the `jobserver` crate read. The handle must stay open until the command has started.
-fn jobserver_flags(path: &std::path::Path) -> io::Result<(String, Option<File>)> {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    if !bytes.iter().any(u8::is_ascii_whitespace) {
-        return Ok((format!("-j --jobserver-auth=fifo:{}", path.display()), None));
-    }
+/// MAKEFLAGS for the jobserver fifo at `path`, and the descriptor it names, opened on the fifo and
+/// inherited by the command (keep it open until the command has started). Every reader gets one
+/// it parses: GNU Make 3.81 (macOS's) reads only `--jobserver-fds=R,W`. GNU Make 4.4 and the
+/// `jobserver` crate take the last `--jobserver-auth`, and Ninja reads only its `fifo:` form, so
+/// that comes last. MAKEFLAGS is split on whitespace, though (GNU Make cuts `fifo:PATH` at a space,
+/// and Cargo then runs a jobserver of its own), so a path with any is named by descriptor there too.
+fn jobserver_flags(path: &std::path::Path) -> io::Result<(String, File)> {
     let f = OpenOptions::new().read(true).write(true).open(path)?;
     let n = f.as_raw_fd();
     if unsafe { libc::fcntl(n, libc::F_SETFD, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    let spaced = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(u8::is_ascii_whitespace);
+    let auth = if spaced {
+        format!("{n},{n}")
+    } else {
+        format!("fifo:{}", path.display())
+    };
     Ok((
-        format!("-j --jobserver-fds={n},{n} --jobserver-auth={n},{n}"),
-        Some(f),
+        format!("-j --jobserver-fds={n},{n} --jobserver-auth={auth}"),
+        f,
     ))
+}
+
+/// How long a group told to stop (SIGTERM) has before it's killed (SIGKILL).
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// Stops process group `g`: SIGTERM, then SIGKILL if any of it is left after `STOP_GRACE`.
+/// Returns once it's gone, or another grace has passed (a member stuck in the kernel).
+fn stop_group(g: i32) {
+    let alive = || unsafe { libc::killpg(g, 0) } == 0;
+    unsafe { libc::killpg(g, libc::SIGTERM) };
+    for next in [Some(libc::SIGKILL), None] {
+        let t = Instant::now();
+        while alive() && t.elapsed() < STOP_GRACE {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(sig) = next.filter(|_| alive()) {
+            unsafe { libc::killpg(g, sig) };
+        }
+    }
 }
 
 /// The cleanup owner of a private jobserver, for when `nicely run` can't clean up itself (SIGKILL,
 /// or a command that can't start): a forked process leading a process group of its own, which the
-/// command joins. It waits on a pipe from `nicely run`. A byte means the command finished; end of
-/// file without one means `nicely run` died, so it stops the group (SIGTERM, as the server does to
-/// a lease whose client vanished). Either way it removes the fifo. It ignores the signals
-/// `nicely run` forwards to the group. Returns its pid (the group) and the pipe's write end.
+/// command joins. Started before the fifo is made, so no moment leaves one without an owner. It
+/// waits on a pipe from `nicely run`. A byte means the command finished; end of file without one
+/// means `nicely run` died, so it leaves the group and stops it (`stop_group`). Then it removes
+/// the fifo. It ignores the signals `nicely run` forwards to the group. Returns its pid (the
+/// group) and the pipe's write end. If it's killed too, the enclosing task removes the fifo.
 fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
     use std::os::unix::io::FromRawFd;
     let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
@@ -2679,10 +2707,12 @@ fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
     for fd in fds {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
-    // `nicely run` has no other threads yet, and the child makes only async-signal-safe calls.
+    let home = unsafe { libc::getpgrp() };
+    // `nicely run` has no other threads yet, so the child may do anything a process can.
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
         0 => unsafe {
+            let me = libc::getpid();
             libc::setpgid(0, 0);
             for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 libc::signal(sig, libc::SIG_IGN);
@@ -2699,8 +2729,10 @@ fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
                     break n;
                 }
             };
-            if n != 1 {
-                libc::killpg(libc::getpid(), libc::SIGTERM);
+            // Out of the group first, so its SIGKILL can't take us before the fifo goes. (If
+            // `nicely run`'s group is gone too, the enclosing task removes the fifo instead.)
+            if n != 1 && libc::setpgid(0, home) == 0 {
+                stop_group(me);
             }
             libc::unlink(path.as_ptr());
             libc::_exit(0)
@@ -2736,14 +2768,22 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut line)
         .unwrap();
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    match parts.as_slice() {
-        ["GRANT", g, path] => (s, g.parse().unwrap(), path.to_string()),
-        _ => {
+    match parse_grant(&line) {
+        Some((g, path)) => (s, g, path),
+        None => {
             eprintln!("nicely: server refused: {}", line.trim());
             exit(70)
         }
     }
+}
+
+/// `GRANT <tokens> <fifo path>`: the path is the rest of the line, spaces and all.
+fn parse_grant(line: &str) -> Option<(usize, String)> {
+    let (g, path) = line
+        .strip_prefix("GRANT ")?
+        .trim_end_matches(['\n', '\r'])
+        .split_once(' ')?;
+    Some((g.parse().ok()?, path.to_string()))
 }
 
 /// Where a `nicely run`'s tokens come from.
@@ -2754,27 +2794,24 @@ enum Tokens {
     Private(File, usize, PathBuf),
 }
 
-/// Gets `nicely run`'s tokens. Inside a governed task (`parent`) they're its own: up to `n`, never
-/// more than `bound` (the enclosing task's grant, else the available cores), with no lease. The task's grant and history already cover
-/// its process tree, and queueing at the server while that task holds CPUs is hold-and-wait.
-/// Otherwise `ask` requests a lease from the server.
+/// Gets `nicely run`'s tokens. Inside a governed task (`private`: the fifo to make) they're its
+/// own: up to `n`, never more than `bound` (the enclosing task's grant, else the available CPUs),
+/// with no lease. The task's grant and history already cover its process tree, and queueing at
+/// the server while that task holds CPUs is hold-and-wait. Otherwise `ask` requests a lease.
 fn tokens(
     n: usize,
     class: &str,
-    parent: bool,
+    private: Option<&std::path::Path>,
     bound: usize,
     ask: impl FnOnce(usize, &str) -> (UnixStream, usize, String),
 ) -> Tokens {
-    if !parent {
+    let Some(path) = private else {
         let (s, granted, path) = ask(n, class);
         return Tokens::Lease(s, granted, path);
-    }
+    };
     let n = n.min(bound.max(1));
-    let dir = runtime_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("r{}.fifo", std::process::id()));
-    match token_fifo(&path, n) {
-        Ok(f) => Tokens::Private(f, n, path),
+    match token_fifo(path, n) {
+        Ok(f) => Tokens::Private(f, n, path.to_path_buf()),
         Err(e) => {
             eprintln!("nicely: cannot make a jobserver at {}: {e}", path.display());
             exit(70)
@@ -2782,29 +2819,30 @@ fn tokens(
     }
 }
 
-fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
+/// `cpus`: the CPUs available (the test machine's, when fixed).
+fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
     let t0 = Instant::now();
-    let parent = std::env::var_os("NICELY_PARENT").is_some();
     let bound = std::env::var("NICELY_CPUS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
-    let (lease, _private, granted, path) = match tokens(n, class, parent, bound, request) {
-        Tokens::Lease(s, granted, path) => (Some(s), None, granted, PathBuf::from(path)),
-        Tokens::Private(f, granted, path) => (None, Some(f), granted, path),
-    };
-    let guard = if lease.is_some() {
-        None
-    } else {
-        match guardian(&path) {
-            Ok(g) => Some(g),
-            Err(e) => {
-                let _ = std::fs::remove_file(&path);
-                eprintln!("nicely: cannot start the jobserver's cleanup: {e}");
-                exit(70)
-            }
-        }
-    };
+        .unwrap_or(cpus);
+    // Named after the enclosing task's socket, so that task removes it when it ends, whatever
+    // becomes of us and our guardian.
+    let private = std::env::var_os("NICELY_PARENT").map(|mut p| {
+        p.push(format!("-r{}.fifo", std::process::id()));
+        PathBuf::from(p)
+    });
+    let guard = private.as_ref().map(|p| {
+        guardian(p).unwrap_or_else(|e| {
+            eprintln!("nicely: cannot start the jobserver's cleanup: {e}");
+            exit(70)
+        })
+    });
+    let (lease, _private, granted, path) =
+        match tokens(n, class, private.as_deref(), bound, request) {
+            Tokens::Lease(s, granted, path) => (Some(s), None, granted, PathBuf::from(path)),
+            Tokens::Private(f, granted, path) => (None, Some(f), granted, path),
+        };
     if std::env::var_os("NICELY_VERBOSE").is_some() {
         eprintln!(
             "nicely: granted {granted}/{n} ({class}) after {:?}: {}",
@@ -3001,7 +3039,9 @@ fn main() {
             }
         }
         Some("run") => {
-            let (mut n, mut cls) = (nproc, "gate".to_string());
+            // As the off path does: a test's fixed machine, not the host.
+            let cpus = machine::from_env().ok().flatten().map_or(nproc, |m| m.cpus);
+            let (mut n, mut cls) = (cpus, "gate".to_string());
             let mut i = 1;
             while i < args.len() && args[i] != "--" {
                 match args[i].as_str() {
@@ -3019,7 +3059,7 @@ fn main() {
             if class(&cls).is_none() || n == 0 || i + 1 >= args.len() {
                 usage()
             }
-            exit(run(n, &cls, &args[i + 1..]))
+            exit(run(n, &cls, &args[i + 1..], cpus))
         }
         // The server's own binary reads its state: it speaks that server's protocol.
         Some("status" | "top")
