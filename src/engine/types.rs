@@ -233,7 +233,7 @@ impl EngineConfig {
             protocol: crate::identity::PROTOCOL,
             pid: 0,
             sched: SchedMode::Group,
-            charge_rule: ChargeRule::V0Whole,
+            charge_rule: ChargeRule::V1Peak,
             cpus_nominal: cpus_nominal.max(1),
             reserve: 1,
             feedback: true,

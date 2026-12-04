@@ -1082,3 +1082,256 @@ fn sim_a_burst_is_busy_from_the_time_it_was_scheduled_at() {
     assert_eq!(m.rate(4, began + 20.0 * f, began, f), 4.0);
     assert!(m.rate(4, began, began, f) < 2.0);
 }
+
+#[test]
+fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
+    use crate::engine::{
+        self,
+        effect::Effect,
+        types::{OwnerId, TaskId},
+        wire::{MachineSample, RootUsage},
+    };
+
+    // Part 1: 4 wide-but-quiet tasks (cpus=4, learned peak_mc=400) on a 4-CPU pool.
+    // V0Whole admits only 1 at a time; V1Peak admits all 4 concurrently (4 * 400 = 1600 mc <= 4000 mc).
+    for (rule, expected_running) in [(ChargeRule::V0Whole, 1usize), (ChargeRule::V1Peak, 4usize)] {
+        let mut cfg = EngineConfig::new(4, 16_000);
+        cfg.sched = SchedMode::Group;
+        cfg.charge_rule = rule;
+        cfg.reserve = 0;
+        cfg.feedback = false;
+        cfg.idle_exit_s = 0;
+        let mut st = EngineState::new(cfg, 1_700_000_000_000);
+        st.world.machine.mem_avail_mb = 16_000;
+        let mut seq = 0u64;
+        for id in 1..=4u64 {
+            let conn = ConnId(id);
+            seq += 1;
+            let _ = engine::step_batch(
+                &mut st,
+                &[
+                    WirePacket {
+                        seq,
+                        batch_id: id * 2 - 1,
+                        mono_ms: 0,
+                        wall_ms: 1_700_000_000_000,
+                        kind: WireKind::ConnOpened { conn, peer: None },
+                    },
+                    WirePacket {
+                        seq: seq + 1,
+                        batch_id: id * 2 - 1,
+                        mono_ms: 0,
+                        wall_ms: 1_700_000_000_000,
+                        kind: WireKind::Frame {
+                            conn,
+                            frame: ClientFrame::Want(Box::new(WantFrame {
+                                want: pool::Want {
+                                    cpu_min: 4,
+                                    cpu_max: 4,
+                                    mem_per_worker: 100,
+                                    mem_fixed: 0,
+                                },
+                                class: PriorityClass::Gate,
+                                est_ms: 10_000,
+                                group: format!("r{id}"),
+                                task: format!("quiet-{id}"),
+                                run: format!("r{id}"),
+                                thread: None,
+                                pid: None,
+                                enforce: None,
+                                hist_mb: None,
+                                hist_cores: Some(0.4),
+                                hist_cap: None,
+                                hist_peak_mc: Some(400),
+                                model: Vec::new(),
+                                wait_updates: false,
+                            })),
+                        },
+                    },
+                ],
+            );
+            seq += 1;
+            st.world.check_invariants().unwrap();
+        }
+        let running = st
+            .world
+            .tasks
+            .values()
+            .filter(|t| t.grant.is_some())
+            .count();
+        assert_eq!(running, expected_running, "rule={rule:?}");
+        if rule == ChargeRule::V1Peak {
+            assert_eq!(st.world.total_root_charge_mc(), 1600);
+            assert_eq!(st.world.free_mc(), 2400);
+            assert_eq!(st.world.debt_mc, 0);
+        }
+    }
+
+    // Part 2: Live burst ratchet into debt + repayment under V1Peak.
+    // Two 4-CPU tasks start on a 4-CPU pool at peak_mc=500 each (total 1000 mc <= 4000 mc).
+    // Both burst to 3000 mc -> each ratchets to 3000 mc (total 6000 mc -> 2000 mc involuntary debt).
+    // A 3rd quiet task waits until debt is repaid when task 1 finishes.
+    let mut cfg = EngineConfig::new(4, 16_000);
+    cfg.sched = SchedMode::Group;
+    cfg.charge_rule = ChargeRule::V1Peak;
+    cfg.reserve = 0;
+    cfg.feedback = false;
+    cfg.idle_exit_s = 0;
+    let mut st = EngineState::new(cfg, 1_700_000_000_000);
+    st.world.machine.mem_avail_mb = 16_000;
+    let mut seq = 0u64;
+    let mut bid = 0u64;
+    let add_bursty = |st: &mut EngineState, seq: &mut u64, bid: &mut u64, id: u64, mono_ms: u64| {
+        let conn = ConnId(id);
+        *bid += 1;
+        *seq += 1;
+        let p1 = WirePacket {
+            seq: *seq,
+            batch_id: *bid,
+            mono_ms,
+            wall_ms: 1_700_000_000_000 + mono_ms,
+            kind: WireKind::ConnOpened { conn, peer: None },
+        };
+        *seq += 1;
+        let p2 = WirePacket {
+            seq: *seq,
+            batch_id: *bid,
+            mono_ms,
+            wall_ms: 1_700_000_000_000 + mono_ms,
+            kind: WireKind::Frame {
+                conn,
+                frame: ClientFrame::Want(Box::new(WantFrame {
+                    want: pool::Want {
+                        cpu_min: 4,
+                        cpu_max: 4,
+                        mem_per_worker: 0,
+                        mem_fixed: 0,
+                    },
+                    class: PriorityClass::Gate,
+                    est_ms: 10_000,
+                    group: format!("g{id}"),
+                    task: format!("b{id}"),
+                    run: format!("g{id}"),
+                    thread: None,
+                    pid: None,
+                    enforce: None,
+                    hist_mb: None,
+                    hist_cores: Some(0.5),
+                    hist_cap: None,
+                    hist_peak_mc: Some(500),
+                    model: Vec::new(),
+                    wait_updates: false,
+                })),
+            },
+        };
+        let _ = engine::step_batch(st, &[p1, p2]);
+        st.world.check_invariants().unwrap();
+    };
+    add_bursty(&mut st, &mut seq, &mut bid, 1, 0);
+    add_bursty(&mut st, &mut seq, &mut bid, 2, 0);
+    assert_eq!(st.world.total_root_charge_mc(), 1000);
+
+    // Tick at 1000ms -> request sample -> deliver burst sample (3000ms CPU each over 1000ms dt!).
+    bid += 1;
+    seq += 1;
+    let effs = engine::step_batch(
+        &mut st,
+        &[WirePacket {
+            seq,
+            batch_id: bid,
+            mono_ms: 1000,
+            wall_ms: 1_700_000_001_000,
+            kind: WireKind::Tick,
+        }],
+    );
+    let sample_op = effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    bid += 1;
+    seq += 1;
+    let _ = engine::step_batch(
+        &mut st,
+        &[WirePacket {
+            seq,
+            batch_id: bid,
+            mono_ms: 1000,
+            wall_ms: 1_700_000_001_000,
+            kind: WireKind::Sampled {
+                op: sample_op,
+                sample: MachineSample {
+                    dt_ms: 1000,
+                    busy_mc: 6000,
+                    ours_mc: 6000,
+                    yielding_mc: 0,
+                    per_root: vec![
+                        RootUsage {
+                            id: OwnerId::Task(TaskId(1)),
+                            cpu_ms: 3000,
+                            rss_kb: 0,
+                            overlaps_surviving_root: false,
+                        },
+                        RootUsage {
+                            id: OwnerId::Task(TaskId(2)),
+                            cpu_ms: 3000,
+                            rss_kb: 0,
+                            overlaps_surviving_root: false,
+                        },
+                    ],
+                    fifo_free_hint: Vec::new(),
+                    mem_avail_mb: 16_000,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 6.0,
+                    psi_cpu_pct: None,
+                    run_liveness: Vec::new(),
+                },
+            },
+        }],
+    );
+    st.world.check_invariants().unwrap();
+    assert_eq!(st.world.total_root_charge_mc(), 6000);
+    assert_eq!(st.world.debt_mc, 2000, "overflow above pool becomes debt");
+
+    // 3rd task arrives while in debt -> must wait!
+    add_bursty(&mut st, &mut seq, &mut bid, 3, 1000);
+    assert!(
+        st.world.tasks[&TaskId(3)].grant.is_none(),
+        "must not admit while in burst debt"
+    );
+
+    // Task 1 finishes -> releases 3000 mc, repays all 2000 mc debt, leaves 1000 mc free -> Task 3 starts!
+    bid += 1;
+    seq += 1;
+    let _ = engine::step_batch(
+        &mut st,
+        &[
+            WirePacket {
+                seq,
+                batch_id: bid,
+                mono_ms: 2000,
+                wall_ms: 1_700_000_002_000,
+                kind: WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: ClientFrame::Done,
+                },
+            },
+            WirePacket {
+                seq: seq + 1,
+                batch_id: bid,
+                mono_ms: 2000,
+                wall_ms: 1_700_000_002_000,
+                kind: WireKind::ConnClosed { conn: ConnId(1) },
+            },
+        ],
+    );
+    st.world.check_invariants().unwrap();
+    assert_eq!(st.world.debt_mc, 0, "debt repaid on release");
+    assert!(
+        st.world.tasks[&TaskId(3)].grant.is_some(),
+        "task 3 admitted once debt repaid"
+    );
+}

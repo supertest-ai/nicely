@@ -956,7 +956,7 @@ fn main() {
             let mut budget = None;
             let mut idle_exit = 600.0;
             let mut sched = SchedMode::Fifo;
-            let mut charge_rule = ChargeRule::V0Whole;
+            let mut charge_rule = ChargeRule::V1Peak;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
