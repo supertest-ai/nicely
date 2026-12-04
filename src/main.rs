@@ -923,6 +923,11 @@ impl Server {
         self.clock.unwrap_or_else(Instant::now)
     }
 
+    /// The scheduler's clock and the wall clock (epoch ms), read together.
+    fn clocks(&self) -> (Instant, u64) {
+        (self.now(), self.wall.unwrap_or_else(|| now_ms() as u64))
+    }
+
     /// Nothing granted or waiting: no tasks and no jobserver leases.
     fn idle(&self) -> bool {
         self.tasks.is_empty() && self.leases.is_empty()
@@ -1298,7 +1303,7 @@ impl Server {
             "none"
         };
         // Both clocks at once, before the slower fields: the reservation maps between them.
-        let (now, wall) = (self.now(), now_ms() as u64);
+        let (now, wall) = self.clocks();
         let ms = |w: usize| self.expected(id, w).map(|d| d.as_millis() as u64);
         events::Decision {
             ctx,
