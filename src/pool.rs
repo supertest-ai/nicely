@@ -578,4 +578,37 @@ mod tests {
         b.hist_cap = Some(2.0);
         assert_eq!(decide_mc(&a), decide_mc(&b));
     }
+
+    #[test]
+    fn easy_and_group_fund_each_extra_worker_and_keep_memory_when_narrowed() {
+        let mut inp = base_input(
+            want(2, 8, 1_000, 200),
+            PolicyBounds::EasyOrGroup,
+            ChargeRule::V0Whole,
+        );
+        inp.mem_budget_mb = 4_200;
+        inp.free_mem_mb = 4_200;
+        assert_eq!(
+            decide_mc(&inp).unwrap().grant,
+            Grant {
+                cpus: 4,
+                mem: 4_200
+            }
+        );
+
+        inp.want.cpu_min = 6;
+        inp.pool = 3;
+        inp.free_mc = 3_000;
+        inp.mem_budget_mb = 8_000;
+        inp.free_mem_mb = 6_200;
+        assert_eq!(
+            decide_mc(&inp).unwrap().grant,
+            Grant {
+                cpus: 3,
+                mem: 6_200
+            }
+        );
+        inp.free_mem_mb -= 1;
+        assert!(decide_mc(&inp).is_none());
+    }
 }
