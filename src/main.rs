@@ -837,6 +837,11 @@ impl Server {
         self.free += pool as isize - self.pool as isize;
         let (from, free) = (self.pool, self.free);
         self.pool = pool;
+        // A backfill let in on the grounds that it runs past the head's start was judged against
+        // the pool as it was: now, when it ends may be what the head waits for.
+        for t in self.tasks.values_mut() {
+            t.rec.past_head = None;
+        }
         // The CPU backstop: other load on the machine shrank (or regrew) the pool.
         self.event(serde_json::json!({"ev": "resize", "from": from, "to": pool, "free": free}));
     }
