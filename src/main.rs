@@ -1410,6 +1410,14 @@ impl Server {
                     let b = self.behind(head, id, avail, then);
                     self.set_blocked(id, b);
                 }
+                // It may be waiting on a lease, whose end is unknown: it keeps its place, and
+                // leases behind it take nothing meanwhile, as the tasks behind it don't.
+                let run = self.class_and_run(&self.tasks[&head]);
+                self.lease_room = Some(Room {
+                    spare: 0,
+                    unused: 0,
+                    run,
+                });
                 return;
             };
             if k == 0 {
