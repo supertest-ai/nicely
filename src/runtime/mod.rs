@@ -602,7 +602,6 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
     #[cfg(target_os = "linux")]
     {
         // Linux 6.9+ race-free `pidfd_send_signal(PIDFD_SIGNAL_PROCESS_GROUP)` with fallback.
-        const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 1;
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid as libc::c_int, 0u32) };
         if pidfd >= 0 {
             let mut ok = true;
@@ -617,7 +616,7 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
                         pidfd as libc::c_int,
                         libc::SIGTERM,
                         std::ptr::null::<libc::siginfo_t>(),
-                        PIDFD_SIGNAL_PROCESS_GROUP,
+                        libc::PIDFD_SIGNAL_PROCESS_GROUP,
                     )
                 };
                 if rc == 0 {

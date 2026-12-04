@@ -226,8 +226,10 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
             "--",
             "sh",
             "-c",
-            "sh -c 'trap \"touch worker-stopped; exit 0\" TERM; touch worker-ready; +             for i in $(seq 1 1000); do sleep 0.02; done' & echo $$ > pid; wait",
+            r#"sh -c 'trap "touch worker-stopped; exit 0" TERM; touch worker-ready;
+                while [ -f worker-ready ]; do sleep 0.02; done' & echo $$ > pid; wait"#,
         ])
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("pid"));
@@ -239,7 +241,7 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     until_listed(&e, "queue", "b");
     a.kill().unwrap(); // SIGKILL: no DONE, no cleanup in the wrapper
     a.wait().unwrap();
-    // `a`'s command would hold its grant for 300 s: b runs only if the server reclaims it.
+    // The command waits indefinitely unless the server reclaims its grant and stops it.
     assert!(finish(b).success());
     // The orphaned command was stopped too.
     let pid = e.pid("pid");
