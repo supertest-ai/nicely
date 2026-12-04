@@ -1200,9 +1200,14 @@ impl Server {
             );
             let (shadow, cpus, mem) = points[k];
             // What its minimum leaves then: a task that runs on past it (no duration yet, or a long
-            // one) narrows the head, but never delays it.
-            // (It fits there, so `cpus` covers its minimum.)
+            // one) narrows the head, but never delays it. Only the head's run or an older one may
+            // take it: narrowed, the head holds back its run's next task for as long as that task
+            // runs, and a younger run's must never delay an older one. A younger run takes only
+            // what the head can't use even at its widest.
+            // (It fits there, so `cpus` covers its minimum, and its widest.)
             let (mut spare_cpu, mut spare_mem) = (cpus as usize - min.cpus, mem - min.mem);
+            let (mut unused_cpu, mut unused_mem) = (cpus as usize - need.cpus, mem - need.mem);
+            let run = self.group_arrival(&self.tasks[&head]);
             self.head = Some((head, shadow, Some(need)));
             for &id in tail {
                 let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
@@ -1218,16 +1223,29 @@ impl Server {
                     self.admit(id, g, Some(head));
                     continue;
                 }
-                let spared = self.widest(id, free_cpu.min(spare_cpu), free_mem.min(spare_mem));
-                if let Some(g) = spared {
+                let older = self.group_arrival(&self.tasks[&id]) <= run;
+                let (cpu, mem) = if older {
+                    (spare_cpu, spare_mem)
+                } else {
+                    (unused_cpu, unused_mem)
+                };
+                if let Some(g) = self.widest(id, free_cpu.min(cpu), free_mem.min(mem)) {
                     spare_cpu -= g.cpus;
                     spare_mem -= g.mem;
+                    (unused_cpu, unused_mem) = (
+                        unused_cpu.saturating_sub(g.cpus),
+                        unused_mem.saturating_sub(g.mem),
+                    );
                     self.admit(id, g, Some(head));
                     continue;
                 }
-                let spare = format!(
-                    "and needs more than the {spare_cpu} CPUs / {spare_mem} MB the head leaves"
-                );
+                let spare = if older {
+                    format!("and needs more than the {cpu} CPUs / {mem} MB the head leaves")
+                } else {
+                    format!(
+                        "and needs more than the {cpu} CPUs / {mem} MB the head can't use (an older run's head)"
+                    )
+                };
                 let why = match (end, shadow) {
                     (None, _) => format!("unknown duration, so it can't backfill on time, {spare}"),
                     (Some(end), Some(sh)) => format!(
@@ -3642,7 +3660,7 @@ pub(crate) mod tests {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 7, 5, Some(0)); // 1 CPU free; 7 back in 5 s
         elastic(&mut s, &mut p, 2, "B", (2, 8), 20, Some(8.0));
-        elastic(&mut s, &mut p, 3, "C", (1, 8), 0, None); // unknown duration: the 1 B can spare
+        elastic(&mut s, &mut p, 3, "B", (1, 8), 10, None); // runs past 5 s: the 1 B can spare
         s.schedule_tasks();
         assert!(!running(&s, 2));
         assert_eq!(s.tasks[&3].grant.map(|g| g.cpus), Some(1));
