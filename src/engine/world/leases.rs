@@ -178,12 +178,9 @@ impl WorldState {
                 let old_source = TokenSource::BorrowedFrom(OwnerId::Lease(lease));
                 let new_source = TokenSource::BorrowedFrom(OwnerId::Task(task_id));
                 if let Some(t) = self.tasks.get_mut(&task_id) {
-                    if matches!(implicit, ImplicitSlot::SelfHeld) {
-                        holds_own_implicit = true;
-                        t.legacy_children.insert(lease, 1 + issued_explicit);
-                    } else {
-                        t.legacy_children.remove(&lease);
-                    }
+                    holds_own_implicit = matches!(implicit, ImplicitSlot::SelfHeld);
+                    let reserved = t.legacy_children.remove(&lease).unwrap_or(0);
+                    let mut transferred = 0;
                     for &ch in &all_children {
                         if let Some(cl) = self.leases.get_mut(&ch) {
                             cl.owner = Some(OwnerId::Task(task_id));
@@ -211,7 +208,12 @@ impl WorldState {
                                 }
                             }
                             *t.legacy_children.entry(ch).or_default() += ch_tokens;
+                            transferred += ch_tokens;
                         }
+                    }
+                    let retiring = reserved.saturating_sub(transferred);
+                    if retiring > 0 {
+                        t.legacy_children.insert(lease, retiring);
                     }
                     for w in local_queue {
                         t.local_queue.push_back(w);
@@ -448,10 +450,9 @@ impl WorldState {
         if ready {
             if let Some(closed) = self.leases.remove(&lease)
                 && let LeasePhase::Closing(cs) = closed.phase
-                && cs.holds_own_implicit
             {
                 match closed.owner {
-                    Some(OwnerId::Lease(parent_id)) => {
+                    Some(OwnerId::Lease(parent_id)) if cs.holds_own_implicit => {
                         let parent_held_implicit = self
                             .leases
                             .get(&parent_id)
@@ -492,8 +493,8 @@ impl WorldState {
                             t.legacy_children.remove(&lease);
                         }
                     }
-                    None => {
-                        // Already promoted to root; removing `closed` released its root_charge_mc.
+                    _ => {
+                        // Removing a closed root releases its remaining charge.
                     }
                 }
             }

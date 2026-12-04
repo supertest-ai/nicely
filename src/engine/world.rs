@@ -1252,7 +1252,7 @@ impl WorldState {
             t.want.group.clone()
         });
         if let Some(r) = self.runs.get_mut(&run_id) {
-            r.done_count += 1;
+            r.done_count += usize::from(t.grant.is_some());
             r.last_wall_ms = self.now_wall_ms;
             r.last_seen_mono_ms = self.now_mono_ms;
         }
