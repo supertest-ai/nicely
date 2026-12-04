@@ -1874,4 +1874,13 @@ mod tests {
         let s = text_at(&app, 80, 4);
         assert!(s.contains("web:vitest"), "the selected task is shown:\n{s}");
     }
+
+    #[test]
+    fn a_queue_past_u16_rows_draws() {
+        let mut app = fixture();
+        let t = snap(&mut app).queue[1].clone();
+        snap(&mut app).queue = vec![t; 70_000];
+        let s = text_at(&app, 80, 24);
+        assert!(s.contains("of 70000"), "{s}");
+    }
 }
