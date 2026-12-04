@@ -15,7 +15,9 @@
 //! debt is repaid from the next tokens other leases release (they are over their share by then).
 //!
 //! Feedback (`--feedback`): every second the server measures busy cores machine-wide and subtracts the
-//! cores its leases' process trees used; what is left (minus `--baseline`) is ungoverned demand. Median of
+//! cores its leases' process trees used and, on macOS, the cores other processes ran at background or
+//! maintenance QoS (the kernel runs those only on CPUs nothing else wants, so they compete with nobody);
+//! what is left (minus `--baseline`) is ungoverned demand that competes. Median of
 //! the last 5 s, then smoothed over ~10 s, it sets the pool's effective size, nominal - ambient, changed only
 //! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
 //! tokens; tokens over the new size are debt until released. Outside load is one more tenant: the pool never
@@ -39,7 +41,7 @@ mod snapshot;
 mod top;
 mod wrapper;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -187,6 +189,53 @@ impl Ctl {
 struct CpuSample {
     busy: f64,
     trees: HashMap<i32, (f64, u64)>,
+    yielding: Yields,
+}
+
+/// (pid, start time µs) -> cumulative CPU seconds the process ran at background or maintenance QoS.
+/// Keyed by start time too, so a reused pid can't look like a jump.
+pub(crate) type Yields = HashMap<(i32, u64), f64>;
+
+/// Background-QoS CPU of the processes in `table` outside `skip` (our own trees). macOS only: the
+/// kernel gives that work the CPU only when nothing else wants it, so it competes with nobody. Other
+/// users' processes (root daemons) can't be read (EPERM) and count as competing. Linux has no such
+/// class (nice still takes a share), so nothing yields there. Assumes governed work runs at default QoS.
+#[allow(deprecated)]
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables, unused_mut))]
+fn yield_counters(table: &HashMap<i32, (i32, f64, u64, i32)>, skip: &HashSet<i32>) -> Yields {
+    let mut y = Yields::new();
+    #[cfg(target_os = "macos")]
+    {
+        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+        unsafe { libc::mach_timebase_info(&mut tb) };
+        let tick = tb.numer as f64 / tb.denom as f64 / 1e9;
+        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        for &pid in table.keys().filter(|p| !skip.contains(p)) {
+            let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), bsz)
+            } == bsz
+                && unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) }
+                    == 0
+            {
+                let ticks = ru.ri_cpu_time_qos_background + ru.ri_cpu_time_qos_maintenance;
+                if ticks > 0 {
+                    let start = bi.pbi_start_tvsec * 1_000_000 + bi.pbi_start_tvusec;
+                    y.insert((pid, start), ticks as f64 * tick);
+                }
+            }
+        }
+    }
+    y
+}
+
+/// Cores of yielding work over `dt` seconds: only processes seen at both ends, never negative.
+fn yielding_rate(prev: &Yields, cur: &Yields, dt: f64) -> f64 {
+    cur.iter()
+        .filter_map(|(k, c)| Some((c - prev.get(k)?).max(0.0)))
+        .sum::<f64>()
+        / dt
 }
 
 /// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group), for this user's
@@ -470,11 +519,13 @@ fn cpu_sample(roots: &[i32]) -> CpuSample {
     for (&pid, &(ppid, ..)) in &table {
         kids.entry(ppid).or_default().push(pid);
     }
+    let mut ours = HashSet::new();
     let trees = roots
         .iter()
         .map(|&root| {
             let (mut cpu, mut kb, mut stack) = (0.0, 0, vec![root]);
             while let Some(p) = stack.pop() {
+                ours.insert(p);
                 if let Some(e) = table.get(&p) {
                     cpu += e.1;
                     kb += e.2;
@@ -486,6 +537,7 @@ fn cpu_sample(roots: &[i32]) -> CpuSample {
         .collect();
     CpuSample {
         busy: machine_busy(),
+        yielding: yield_counters(&table, &ours),
         trees,
     }
 }
@@ -740,6 +792,8 @@ struct Server {
     os_avail_mb: fn() -> usize,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
+    /// Last tick: cores of outside work that yields (macOS background QoS), not counted against the pool.
+    yielding: f64,
     leases: HashMap<u64, Lease>,
     log: Option<File>,
     seq: u64,
@@ -784,6 +838,7 @@ impl Server {
             mem_budget: mem_mb().0 * 3 / 4,
             os_avail_mb: || mem_mb().1,
             sample: (0.0, 0.0, 0, None),
+            yielding: 0.0,
             leases: HashMap::new(),
             log: None,
             seq: 0,
@@ -1687,6 +1742,7 @@ impl Server {
             "cpus_nominal": self.ctl.nominal, "cpus_pool": self.pool,
             "cpus_granted": (self.pool as isize - self.free).max(0),
             "cores_busy": busy, "cores_ours": ours, "cores_outside": (busy - ours).max(0.0),
+            "cores_yielding": self.yielding,
             "mem_budget_mb": self.mem_budget, "mem_reserved_mb": self.reserved_mb(),
             "mem_avail_mb": (self.os_avail_mb)(), "load1": load1, "psi_cpu_pct": psi,
             "pressure": pressure, "mem_backstop": self.mem_pressured,
@@ -1758,8 +1814,8 @@ impl Server {
         }));
     }
 
-    /// Ambient = busy cores machine-wide minus the cores our leases' process trees used, over the
-    /// last second. Under contention the kernel shares CPUs fairly, so this converges on what
+    /// Ambient = busy cores machine-wide minus the cores our leases' process trees used and the
+    /// cores outside work spent yielding (macOS background QoS), over the last second. Under contention the kernel shares CPUs fairly, so this converges on what
     /// ungoverned work wants; momentary queueing of other processes doesn't count.
     fn on_tick(&mut self) {
         let roots: Vec<i32> = self
@@ -1788,14 +1844,19 @@ impl Server {
                 t.cpu_ms = t.cpu_ms.max(Some((cpu * 1000.0) as u64));
             }
         }
-        let ambient = (busy - ours).max(0.0);
+        self.yielding = yielding_rate(&prev.yielding, &cur.yielding, dt);
         self.sample = (busy, ours, self.in_use(), psi_some10());
         let pressured = mem_pressure();
         if pressured != self.mem_pressured {
             self.mem_pressured = pressured;
             self.event(serde_json::json!({"ev": "mem_pressure", "on": pressured}));
         }
-        if let Some(p) = self.ctl.step(ambient, self.pool)
+        self.feed(busy, ours, self.yielding);
+    }
+
+    /// One controller sample: outside load that competes for CPU (busy, less ours, less what yields).
+    fn feed(&mut self, busy: f64, ours: f64, yielding: f64) {
+        if let Some(p) = self.ctl.step((busy - ours - yielding).max(0.0), self.pool)
             && self.feedback
         {
             self.resize(p);
@@ -3091,15 +3152,20 @@ pub(crate) mod tests {
 
     #[test]
     fn outside_work_that_yields_never_shrinks_the_pool() {
-        // 14 cores, 8 busy outside, 3 of them at background QoS: the pool gives the competing 5
-        // their share, 14 - 5, where counting all 8 would leave 6.
-        for (yielding, want) in [(3.0, 9), (0.0, 6)] {
+        // 14 cores, 6 busy outside: at background QoS they leave the pool whole; competing, it gives
+        // them their share, 14 - 6.
+        for (yielding, want) in [(6.0, 14), (2.0, 10), (0.0, 8)] {
             let mut s = Server::new(14, 0);
             s.feedback = true;
             for _ in 0..120 {
-                s.feed(8.0, 0.0, yielding);
+                s.feed(6.0, 0.0, yielding);
             }
-            assert_eq!(s.pool, want, "{yielding} yielding");
+            // Within the band above the target: the pool moves in steps of at least BAND.
+            assert!(
+                (want..want + BAND).contains(&s.pool),
+                "{yielding} yielding: {}",
+                s.pool
+            );
         }
     }
 
