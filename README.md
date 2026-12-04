@@ -83,7 +83,9 @@ the whole machine is doing.
     some avg10 ≥ 20%).
 
 `--sched easy` is the same without run ordering. `--sched fifo` (the default) admits tasks at
-whatever width fits between their minimum and maximum.
+whatever width fits between their minimum and maximum. A minimum wider than the pool, or whose
+memory is over the budget, is clamped to them, so a request bigger than the machine runs alone
+rather than block the queue forever.
 
 ## Install
 
