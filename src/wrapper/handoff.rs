@@ -27,6 +27,9 @@ pub(super) fn hand_off(sock: &Path) -> Option<i32> {
 
 /// The live server on `sock`, if it runs another executable than this one.
 pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
+    if !sock.exists() {
+        return None;
+    }
     let id = crate::identity::live(sock)?;
     let me = std::env::current_exe()
         .and_then(|e| e.canonicalize())

@@ -46,7 +46,9 @@ impl Env {
         c.args(["serve", "--pool", "2"]).stderr(Stdio::null());
         self.env(&mut c);
         self.server = Some(c.spawn().unwrap());
-        until("the server's identity", || self.identity().is_some());
+        until("the server listens with an identity", || {
+            self.identity().is_some() && self.dir.join("s").exists()
+        });
     }
 
     fn env(&self, c: &mut Command) {

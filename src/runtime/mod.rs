@@ -119,22 +119,10 @@ pub fn serve(
     write!(lock, "{}", std::process::id())?;
 
     let _ = std::fs::remove_file(&sock);
-    let door = Door::bind(&sock)?;
 
     let mut debug_log = log_path
         .map(|p| OpenOptions::new().create(true).append(true).open(p))
         .transpose()?;
-
-    let governed_floor = (config.cpus_nominal / 2).max(1);
-    eprintln!(
-        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {})",
-        config.cpus_nominal,
-        sock.display(),
-        config.reserve,
-        config.feedback,
-        governed_floor,
-        config.baseline
-    );
 
     let start_mono = Instant::now();
     let start_wall = now_wall_ms();
@@ -158,40 +146,6 @@ pub fn serve(
             for wk in wire_rx {
                 if tx.send(RuntimeMsg::Wire(wk)).is_err() {
                     return;
-                }
-            }
-        });
-    }
-
-    // Acceptor thread: sends `Opened` BEFORE spawning `client_thread` so connection registration
-    // strictly precedes any client frame on the same `ConnId`.
-    {
-        let tx = tx.clone();
-        let door = door.clone();
-        let wire_tx = wire_tx.clone();
-        thread::spawn(move || {
-            let mut next_conn = 0u64;
-            loop {
-                match door.accept() {
-                    Ok((stream, live)) => {
-                        next_conn += 1;
-                        let conn = ConnId(next_conn);
-                        let peer = sampler::peer_proc_key(&stream);
-                        let Ok(reader_stream) = stream.try_clone() else {
-                            continue;
-                        };
-                        if tx.send(RuntimeMsg::Opened { conn, peer, stream }).is_err() {
-                            return;
-                        }
-                        let wtx = wire_tx.clone();
-                        thread::spawn(move || {
-                            client_reader_thread(conn, reader_stream, peer, wtx, live);
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!("nicely: accept: {e}");
-                        thread::sleep(Duration::from_millis(100));
-                    }
                 }
             }
         });
@@ -254,8 +208,60 @@ pub fn serve(
         });
     }
 
-    // Write server identity only once listener + acceptor are ready.
-    identity::write(&identity::mine(&sock)?)?;
+    // A successful connect must already have an identity for cross-version handoff.
+    let identity = identity::mine(&sock)?;
+    let door = match identity::write(&identity).and_then(|()| Door::bind(&sock)) {
+        Ok(door) => door,
+        Err(error) => {
+            identity::remove_if_mine(&sock);
+            return Err(error.into());
+        }
+    };
+
+    let governed_floor = (config.cpus_nominal / 2).max(1);
+    eprintln!(
+        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {})",
+        config.cpus_nominal,
+        sock.display(),
+        config.reserve,
+        config.feedback,
+        governed_floor,
+        config.baseline
+    );
+
+    // Acceptor thread: sends `Opened` BEFORE spawning `client_thread` so connection registration
+    // strictly precedes any client frame on the same `ConnId`.
+    {
+        let tx = tx.clone();
+        let door = door.clone();
+        let wire_tx = wire_tx.clone();
+        thread::spawn(move || {
+            let mut next_conn = 0u64;
+            loop {
+                match door.accept() {
+                    Ok((stream, live)) => {
+                        next_conn += 1;
+                        let conn = ConnId(next_conn);
+                        let peer = sampler::peer_proc_key(&stream);
+                        let Ok(reader_stream) = stream.try_clone() else {
+                            continue;
+                        };
+                        if tx.send(RuntimeMsg::Opened { conn, peer, stream }).is_err() {
+                            return;
+                        }
+                        let wtx = wire_tx.clone();
+                        thread::spawn(move || {
+                            client_reader_thread(conn, reader_stream, peer, wtx, live);
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("nicely: accept: {e}");
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        });
+    }
 
     let mut fifo_mgr = FifoManager::new(runtime_dir, wire_tx.clone());
     let mut state = EngineState::new(config, start_wall);

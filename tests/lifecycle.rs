@@ -51,7 +51,9 @@ impl Env {
             .spawn()
             .unwrap();
         let e = Env { dir, server };
-        until(30, "the server's identity", || e.identity().is_some());
+        until(30, "the server listens with an identity", || {
+            e.identity().is_some() && e.dir.join("s").exists()
+        });
         e
     }
 
