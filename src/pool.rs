@@ -1,9 +1,11 @@
 //! CPU + memory grants for `nicely --cpus A..B --mem-per-worker M [--mem F] -- cmd`.
 //! Shared by the server (the machine's pool) and the wrapper (a parent grant subdivided for nested
 //! wrappers), so nesting follows the same rules as the top level.
+#![allow(dead_code)] // Removed once engine::schedule replaces the legacy server loop.
+use serde::{Deserialize, Serialize};
 
 /// What a task asks for. Memory in MB.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Want {
     pub cpu_min: usize,
     pub cpu_max: usize,
@@ -12,10 +14,367 @@ pub struct Want {
 }
 
 /// What it gets: `cpus` = workers (a worker per CPU); `mem` = fixed + workers * per-worker.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub cpus: usize,
     pub mem: usize,
+}
+
+/// Versioned CPU charge rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChargeRule {
+    /// Whole-CPU accounting: every worker charges 1000 mc (v0.5.0 parity).
+    V0Whole,
+    /// Learned fractional peak accounting: raw measured 1 s peak rounded up to 50 mc (min 50 mc),
+    /// never exceeding `width * 1000`, falling back to whole width without history.
+    #[default]
+    V1Peak,
+}
+
+/// Policy-specific width bounds passed to [`decide_mc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyBounds {
+    /// FIFO: shares free capacity evenly with `behind` waiters, and clamps oversized minimums
+    /// against `pool + credit` / `mem_budget` so a request wider than the machine still runs.
+    Fifo,
+    /// EASY / group: width range `lo..=hi` is capped by `nominal`, `pool`, and `hist_cap` (never
+    /// `pool + reserve`), and no FIFO share split is applied.
+    EasyOrGroup,
+}
+
+/// Why a granted task's width was capped below the machine / available room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapReason {
+    None,
+    Declared,
+    Pool,
+    HistoryPeak,
+    MemoryFunded,
+    Share,
+}
+
+impl CapReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Declared => "declared",
+            Self::Pool => "pool",
+            Self::HistoryPeak => "history_peak",
+            Self::MemoryFunded => "memory_funded",
+            Self::Share => "share",
+        }
+    }
+}
+
+/// Rounds `mc` up to the nearest 50 mc quantum.
+pub fn ceil50(mc: u64) -> u64 {
+    mc.div_ceil(50) * 50
+}
+
+/// Millicores charged for `width` workers under `rule`.
+pub fn charge_mc(width: usize, hist_peak_mc: Option<u64>, rule: ChargeRule) -> u64 {
+    let full = (width as u64).saturating_mul(1000);
+    match rule {
+        ChargeRule::V0Whole => full,
+        ChargeRule::V1Peak => match hist_peak_mc {
+            Some(peak) => full.min(ceil50(peak).max(50)),
+            None => full,
+        },
+    }
+}
+
+/// Exact inputs to [`decide_mc`]. Persisting these fields in a task record guarantees that
+/// replaying [`decide_mc`] from the record alone reproduces the granted width.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DecideInput {
+    pub want: Want,
+    pub policy: PolicyBounds,
+    pub rule: ChargeRule,
+    /// Nominal machine CPUs.
+    pub nominal: usize,
+    /// Current governed pool CPUs.
+    pub pool: usize,
+    /// Interactive credit CPUs available to this task (0 for non-interactive).
+    pub credit: usize,
+    /// Signed free millicores currently available (excluding `credit`; negative when in debt).
+    pub free_mc: i64,
+    /// Free memory available for this grant (MB).
+    pub free_mem_mb: usize,
+    /// Total memory budget (MB).
+    pub mem_budget_mb: usize,
+    /// Number of waiting requests behind this one in FIFO mode (0 in EASY/group).
+    pub behind: usize,
+    /// History worker cap (`cap=` from wrapper; ignored in FIFO).
+    pub hist_cap: Option<f64>,
+    /// Measured 1 s peak in millicores from recent clean runs (`peak_mc=` from wrapper).
+    pub hist_peak_mc: Option<u64>,
+    /// Optional EASY/group backfill millicore cap from the head's guards (`None` when not guarded).
+    pub guard_cpu_mc: Option<u64>,
+    /// Optional EASY/group backfill memory cap from the head's guards (MB).
+    pub guard_mem_mb: Option<usize>,
+}
+
+/// Result of [`decide_mc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecideOutput {
+    pub grant: Grant,
+    pub charge_mc: u64,
+    pub cap: usize,
+    pub cap_reason: CapReason,
+    pub share: Option<usize>,
+    pub room_cpus: usize,
+    pub room_mc: u64,
+    pub mem_floor_cpus: usize,
+    pub clamped: bool,
+}
+
+/// Computes the grant `w` can receive under `V0Whole` or `V1Peak`, for FIFO or EASY/group.
+/// Returns `None` if even the effective minimum does not fit in the current room.
+pub fn decide_mc(inp: &DecideInput) -> Option<DecideOutput> {
+    let avail_mc_signed = inp.free_mc + (inp.credit as i64) * 1000;
+    let avail_mc = avail_mc_signed.max(0) as u64;
+    let effective_mc = inp.guard_cpu_mc.map_or(avail_mc, |g| avail_mc.min(g));
+    let effective_mem = inp
+        .guard_mem_mb
+        .map_or(inp.free_mem_mb, |g| inp.free_mem_mb.min(g));
+    let room_mc = effective_mc;
+    let room_cpus = (effective_mc / 1000) as usize;
+
+    match inp.policy {
+        PolicyBounds::Fifo => decide_fifo(inp, effective_mc, effective_mem, room_cpus, room_mc),
+        PolicyBounds::EasyOrGroup => {
+            decide_easy_or_group(inp, effective_mc, effective_mem, room_cpus, room_mc)
+        }
+    }
+}
+
+fn mem_for(w: &Want, cpus: usize) -> usize {
+    w.mem_fixed
+        .saturating_add(cpus.saturating_mul(w.mem_per_worker))
+}
+
+fn max_workers_for_mem(w: &Want, free_mem: usize) -> Option<usize> {
+    if w.mem_per_worker == 0 && w.mem_fixed == 0 {
+        return Some(usize::MAX);
+    }
+    let room = free_mem.checked_sub(w.mem_fixed)?;
+    match room.checked_div(w.mem_per_worker) {
+        Some(workers) => Some(workers),
+        None => Some(usize::MAX),
+    }
+}
+
+/// Ported verbatim from v0.5.0 `Server::clamped` (extended cleanly to millicore admission).
+pub fn fifo_clamped(inp: &DecideInput) -> Option<(Grant, CapReason, usize)> {
+    let w = &inp.want;
+    let pool_plus_credit = inp.pool.saturating_add(inp.credit);
+    let declared = w.cpu_min.min(inp.nominal.saturating_add(inp.credit)).max(1);
+    let mem = mem_for(w, declared);
+    let over_pool = w.cpu_min > pool_plus_credit;
+    let over_mem = mem > inp.mem_budget_mb;
+    if !over_pool && !over_mem {
+        return None;
+    }
+    let grant = Grant {
+        cpus: declared.min(pool_plus_credit).max(1),
+        mem: mem.min(inp.mem_budget_mb),
+    };
+    let reason = if over_pool {
+        CapReason::Pool
+    } else {
+        CapReason::MemoryFunded
+    };
+    let mem_floor_cpus = inp.nominal.saturating_add(inp.credit);
+    Some((grant, reason, mem_floor_cpus))
+}
+
+fn decide_fifo(
+    inp: &DecideInput,
+    effective_mc: u64,
+    effective_mem: usize,
+    room_cpus: usize,
+    room_mc: u64,
+) -> Option<DecideOutput> {
+    let w = &inp.want;
+    let pool_plus_credit = inp.pool.saturating_add(inp.credit);
+    let nominal_plus_credit = inp.nominal.saturating_add(inp.credit);
+
+    if let Some((clamped_grant, reason, mem_floor_cpus)) = fifo_clamped(inp) {
+        let need_mc = charge_mc(clamped_grant.cpus, inp.hist_peak_mc, inp.rule);
+        if effective_mc < need_mc || effective_mem < clamped_grant.mem {
+            return None;
+        }
+        return Some(DecideOutput {
+            grant: clamped_grant,
+            charge_mc: need_mc,
+            cap: clamped_grant.cpus,
+            cap_reason: reason,
+            share: None,
+            room_cpus,
+            room_mc,
+            mem_floor_cpus,
+            clamped: true,
+        });
+    }
+
+    // FIFO cap is never wider than `pool + credit` or `want.cpu_max`.
+    let cap = w.cpu_max.min(pool_plus_credit).max(w.cpu_min);
+    let mem_workers = max_workers_for_mem(w, effective_mem)?;
+    if mem_workers < w.cpu_min {
+        return None;
+    }
+
+    // Share free capacity evenly with `behind` waiters.
+    let share_cpus = match inp.rule {
+        ChargeRule::V0Whole => {
+            if room_cpus < w.cpu_min {
+                return None;
+            }
+            (room_cpus / (inp.behind + 1)).max(w.cpu_min)
+        }
+        ChargeRule::V1Peak => {
+            let min_mc = charge_mc(w.cpu_min, inp.hist_peak_mc, inp.rule);
+            if effective_mc < min_mc {
+                return None;
+            }
+            let share_mc = (effective_mc / (inp.behind as u64 + 1)).max(min_mc);
+            // Widest integer worker count in `cpu_min..=cap` whose charge fits `share_mc`.
+            let max_by_share_mc = (w.cpu_min..=cap)
+                .rev()
+                .find(|&c| charge_mc(c, inp.hist_peak_mc, inp.rule) <= share_mc)?;
+            // If `hist_peak_mc` is absent, this equals `(room_cpus / (behind + 1)).max(cpu_min)`.
+            // If `hist_peak_mc` is present and small, still respect fair worker count share when
+            // multiple waiters share `pool_plus_credit`.
+            if inp.hist_peak_mc.is_some() && inp.behind > 0 {
+                let fair_workers = (pool_plus_credit / (inp.behind + 1)).max(w.cpu_min);
+                max_by_share_mc.min(fair_workers)
+            } else {
+                max_by_share_mc
+            }
+        }
+    };
+
+    let mut cpus = share_cpus.min(cap).min(mem_workers);
+    // Verify charge fits `effective_mc` (handles any edge rounding).
+    while cpus >= w.cpu_min && charge_mc(cpus, inp.hist_peak_mc, inp.rule) > effective_mc {
+        if cpus == 0 {
+            return None;
+        }
+        cpus -= 1;
+    }
+    if cpus < w.cpu_min {
+        return None;
+    }
+
+    let grant = Grant {
+        cpus,
+        mem: mem_for(w, cpus),
+    };
+    let c_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
+    let cap_reason = if mem_workers < cap && cpus == mem_workers {
+        CapReason::MemoryFunded
+    } else if pool_plus_credit < w.cpu_max && cap == pool_plus_credit && inp.pool < inp.nominal {
+        CapReason::Pool
+    } else if w.cpu_max < inp.nominal && cap == w.cpu_max {
+        CapReason::Declared
+    } else {
+        CapReason::None
+    };
+
+    Some(DecideOutput {
+        grant,
+        charge_mc: c_mc,
+        cap,
+        cap_reason,
+        share: Some(share_cpus),
+        room_cpus,
+        room_mc,
+        mem_floor_cpus: nominal_plus_credit,
+        clamped: false,
+    })
+}
+
+/// Width bounds for EASY / group mode, ported verbatim from v0.5.0 `Server::widths`.
+pub fn easy_widths(inp: &DecideInput) -> (usize, usize, CapReason) {
+    let w = &inp.want;
+    let hist_w = inp
+        .hist_cap
+        .map_or(w.cpu_max, |c| (c.ceil() as usize).max(w.cpu_min));
+    let hi = w.cpu_max.min(hist_w).min(inp.nominal).min(inp.pool).max(1);
+    let lo = w.cpu_min.min(hi);
+
+    // Determine which bound actually limited `hi` below the machine (`nominal`).
+    let cap_reason = if hi < inp.nominal {
+        if inp.hist_cap.is_some() && hist_w <= hi && hist_w < w.cpu_max && hist_w < inp.pool {
+            CapReason::HistoryPeak
+        } else if inp.pool <= hi && inp.pool < inp.nominal && inp.pool <= w.cpu_max {
+            CapReason::Pool
+        } else if w.cpu_max < inp.nominal && w.cpu_max <= hi {
+            CapReason::Declared
+        } else if inp.hist_cap.is_some() && hist_w <= hi && hist_w < inp.nominal {
+            CapReason::HistoryPeak
+        } else {
+            CapReason::Pool
+        }
+    } else {
+        CapReason::None
+    };
+    (lo, hi, cap_reason)
+}
+
+/// Memory for a task granted `cpus` workers in EASY/group mode (clamping oversized minimum memory
+/// to `mem_budget_mb` just like v0.5.0 `Server::grant_at`).
+pub fn easy_grant_at(w: &Want, cpus: usize, mem_budget_mb: usize) -> Grant {
+    Grant {
+        cpus,
+        mem: mem_for(w, cpus).min(mem_budget_mb),
+    }
+}
+
+fn decide_easy_or_group(
+    inp: &DecideInput,
+    effective_mc: u64,
+    effective_mem: usize,
+    room_cpus: usize,
+    room_mc: u64,
+) -> Option<DecideOutput> {
+    let w = &inp.want;
+    let (lo, hi, base_cap_reason) = easy_widths(inp);
+    let mut picked = None;
+    for cpus in (lo..=hi).rev() {
+        let g = easy_grant_at(w, cpus, inp.mem_budget_mb);
+        let c_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
+        if c_mc <= effective_mc && g.mem <= effective_mem {
+            picked = Some((g, c_mc));
+            break;
+        }
+    }
+    let (grant, c_mc) = picked?;
+    let mem_workers = max_workers_for_mem(w, effective_mem).unwrap_or(0);
+    let cap_reason = if grant.cpus < hi
+        && mem_workers < hi
+        && grant.cpus == mem_workers
+        && charge_mc(hi, inp.hist_peak_mc, inp.rule) <= effective_mc
+    {
+        CapReason::MemoryFunded
+    } else {
+        base_cap_reason
+    };
+
+    Some(DecideOutput {
+        grant,
+        charge_mc: c_mc,
+        cap: hi,
+        cap_reason,
+        share: None,
+        room_cpus,
+        room_mc,
+        mem_floor_cpus: inp.nominal,
+        clamped: lo < w.cpu_min || mem_for(w, grant.cpus) > inp.mem_budget_mb,
+    })
 }
 
 /// The grant `w` can have now from `free_cpu` / `free_mem`, sharing free CPUs evenly with the
@@ -50,6 +409,25 @@ mod tests {
             cpu_max,
             mem_per_worker,
             mem_fixed,
+        }
+    }
+
+    fn base_input(w: Want, policy: PolicyBounds, rule: ChargeRule) -> DecideInput {
+        DecideInput {
+            want: w,
+            policy,
+            rule,
+            nominal: 8,
+            pool: 8,
+            credit: 0,
+            free_mc: 8_000,
+            free_mem_mb: 16_000,
+            mem_budget_mb: 16_000,
+            behind: 0,
+            hist_cap: None,
+            hist_peak_mc: None,
+            guard_cpu_mc: None,
+            guard_mem_mb: None,
         }
     }
 
@@ -93,5 +471,112 @@ mod tests {
         );
         assert_eq!(fit(&want(1, 1, 0, 500), 4, 400, 0), None);
         assert_eq!(fit(&want(1, 1, 0, 500), 0, 2000, 0), None);
+    }
+
+    #[test]
+    fn fifo_clamp_matches_v0_5_0_nominal_reserve_and_memory_rules() {
+        // Nominal 8, pool 4, interactive reserve 1, interactive 10..12 @ 100 MB/worker:
+        // declared = min(10, 8+1) = 9 -> mem = 900 MB, cpus = min(9, 4+1) = 5.
+        let mut inp = base_input(
+            want(10, 12, 100, 0),
+            PolicyBounds::Fifo,
+            ChargeRule::V0Whole,
+        );
+        inp.nominal = 8;
+        inp.pool = 4;
+        inp.credit = 1;
+        inp.free_mc = 4_000;
+        let out = decide_mc(&inp).unwrap();
+        assert_eq!(out.grant, Grant { cpus: 5, mem: 900 });
+        assert_eq!(out.cap_reason, CapReason::Pool);
+        assert!(out.clamped);
+    }
+
+    #[test]
+    fn fifo_shares_free_capacity_with_behind_waiters_not_active_workers() {
+        // 1 active worker on an 8-CPU pool (free = 7) and 1 waiter (behind = 0): grants 7 workers.
+        let mut inp = base_input(want(1, 8, 0, 0), PolicyBounds::Fifo, ChargeRule::V0Whole);
+        inp.free_mc = 7_000;
+        inp.behind = 0;
+        let out = decide_mc(&inp).unwrap();
+        assert_eq!(out.grant.cpus, 7);
+        assert_eq!(out.charge_mc, 7_000);
+        assert_eq!(out.share, Some(7));
+    }
+
+    #[test]
+    fn easy_group_width_caps_at_pool_not_pool_plus_reserve() {
+        // Nominal 8, pool 4, interactive reserve 2, interactive 8..8: EASY/group caps width at 4.
+        let mut inp = base_input(
+            want(8, 8, 0, 0),
+            PolicyBounds::EasyOrGroup,
+            ChargeRule::V0Whole,
+        );
+        inp.nominal = 8;
+        inp.pool = 4;
+        inp.credit = 2;
+        inp.free_mc = 4_000;
+        let out = decide_mc(&inp).unwrap();
+        assert_eq!(out.grant.cpus, 4);
+        assert_eq!(out.cap, 4);
+        assert_eq!(out.cap_reason, CapReason::Pool);
+    }
+
+    #[test]
+    fn cap_reason_is_none_when_declared_max_equals_nominal_even_with_interactive_reserve() {
+        // Settles #45-U1: 1..8 interactive on 8-CPU pool with reserve 1 -> room_cpus = 9,
+        // cpus_max == nominal (8) -> cap_reason is None, not Declared.
+        let mut inp = base_input(want(1, 8, 0, 0), PolicyBounds::Fifo, ChargeRule::V0Whole);
+        inp.nominal = 8;
+        inp.pool = 8;
+        inp.credit = 1;
+        inp.free_mc = 8_000;
+        let out = decide_mc(&inp).unwrap();
+        assert_eq!(out.grant.cpus, 8);
+        assert_eq!(out.room_cpus, 9);
+        assert_eq!(out.cap_reason, CapReason::None);
+    }
+
+    #[test]
+    fn v1_peak_charges_raw_peak_rounded_up_to_50mc_with_50mc_floor_and_width_cap() {
+        // 0.25-core peak -> 250 mc -> 4 tasks fit per core.
+        assert_eq!(charge_mc(1, Some(250), ChargeRule::V1Peak), 250);
+        // 0.21-core peak -> rounds up to 250 mc.
+        assert_eq!(charge_mc(1, Some(210), ChargeRule::V1Peak), 250);
+        // 0 mc sub-second peak -> 50 mc floor.
+        assert_eq!(charge_mc(1, Some(0), ChargeRule::V1Peak), 50);
+        // Peak above width -> capped at width * 1000.
+        assert_eq!(charge_mc(1, Some(2_400), ChargeRule::V1Peak), 1_000);
+        // No history -> full width.
+        assert_eq!(charge_mc(4, None, ChargeRule::V1Peak), 4_000);
+        // V0Whole always charges full width.
+        assert_eq!(charge_mc(2, Some(250), ChargeRule::V0Whole), 2_000);
+    }
+
+    #[test]
+    fn v1_peak_admits_wide_low_peak_task_into_fractional_millicore_room() {
+        // 450 mc free, 2..4 task with 400 mc learned peak -> fits under V1Peak, waits under V0Whole.
+        let mut inp = base_input(
+            want(2, 4, 0, 0),
+            PolicyBounds::EasyOrGroup,
+            ChargeRule::V1Peak,
+        );
+        inp.free_mc = 450;
+        inp.hist_peak_mc = Some(400);
+        let out = decide_mc(&inp).unwrap();
+        assert_eq!(out.grant.cpus, 4);
+        assert_eq!(out.charge_mc, 400);
+
+        inp.rule = ChargeRule::V0Whole;
+        assert!(decide_mc(&inp).is_none());
+    }
+
+    #[test]
+    fn fifo_ignores_history_cap_so_its_cap_reason_does_too() {
+        let mut a = base_input(want(1, 8, 0, 0), PolicyBounds::Fifo, ChargeRule::V0Whole);
+        a.hist_cap = None;
+        let mut b = a;
+        b.hist_cap = Some(2.0);
+        assert_eq!(decide_mc(&a), decide_mc(&b));
     }
 }
