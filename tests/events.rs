@@ -386,6 +386,7 @@ raise SystemExit(7)
     let mut relayed = 0;
     let mut done = false;
     let mut exit = None;
+    let mut cpu = None;
     for line in reader.lines() {
         let line = line.unwrap();
         if let Some(json) = line.strip_prefix("NESTED ") {
@@ -397,6 +398,8 @@ raise SystemExit(7)
             }
         } else if line == "DONE" {
             done = true;
+        } else if let Some(ms) = line.strip_prefix("CPU ") {
+            cpu = ms.parse::<u64>().ok();
         } else if let Some(code) = line.strip_prefix("EXIT ") {
             exit = code
                 .split_whitespace()
@@ -411,6 +414,7 @@ raise SystemExit(7)
     }
     assert_eq!(child.wait_with_output().unwrap().status.code(), Some(7));
     assert_eq!((frames, relayed, done, exit), (6, 3, true, Some(7)));
+    assert!(cpu.is_some(), "the wrapper reports its task's CPU time");
 }
 
 #[test]
