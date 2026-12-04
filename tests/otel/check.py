@@ -38,6 +38,7 @@ NUMBERS = {
     # A task's decision context and peak cores.
     "arrival_ms", "free_at_grant", "pool_at_grant", "share", "cap", "room_cpus", "room_mem_mb",
     "pred_ms_at_width", "pred_ms_at_min", "knee", "head_reserved_ms", "peak_mc", "hist_cap",
+    "mem_floor_cpus",
     # The pool controller's decision, in a sample.
     "pool_target", "cores_competing_ema", "pool_dwell",
     # A server's settings.
@@ -64,7 +65,7 @@ ALLOW = {
         "start_ms", "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed",
         "arrival_ms", "free_at_grant", "pool_at_grant", "share", "cap", "cap_reason", "room_cpus",
         "room_mem_mb", "mem_budget_mb", "cpus_nominal", "pred_ms_at_width", "pred_ms_at_min",
-        "knee", "head_reserved_ms", "backfill_kind", "peak_mc", "hist_cap",
+        "knee", "head_reserved_ms", "backfill_kind", "peak_mc", "hist_cap", "mem_floor_cpus",
     },
     "run_start": {"group", "run", "class"},
     "run_finish": {"group", "run", "class", "tasks", "start_ms", "finish_ms", "duration_ms"},
