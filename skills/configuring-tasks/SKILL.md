@@ -1,6 +1,6 @@
 ---
 name: configuring-tasks
-description: Wrap a heavy build, test or check command in nicely and choose its --cpus, --mem, --mem-per-worker, --class and --key, for a one-off agent command or a maintained mise, Make, moon, package or script entrypoint. Use when adding or re-declaring a nicely line or deciding where a command should be wrapped; not for running or configuring the nicely server.
+description: Put nicely in front of heavy build, test, lint, type-check and install commands, with the tool's worker knob and --cpus, --mem, --mem-per-worker, --class and --key, and adopt a repository's mise, Make, moon, package or script tasks with the bundled find-tasks script. Use when about to run such a command yourself on a machine with nicely, or when writing, editing or auditing build tasks or a nicely line; not for running or configuring the nicely server.
 ---
 
 # Configuring tasks for nicely
@@ -24,44 +24,88 @@ nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K
 - Sizes: `450M`, `1.5G`, `1024K`, or plain MB. `--cpus` takes whole CPUs only (`1`, `4`, `2..8`).
   A bad line prints nicely's usage and exits 64 without running anything.
 
-## Wrap each heavy command once
+## One-off commands
 
-Decide who owns the wrapping before writing a line. Search the repository first, for example
-`rg -n --hidden 'nicely --' -g '!target' -g '!node_modules'`.
+Before you run a heavy command yourself (a full build, a test suite, clippy or a type check, an
+install) on a machine with `nicely` on PATH, put nicely in front of it, unless the entrypoint you
+run already does (its line starts with `nicely --`). The line to reach for:
+`nicely --cpus 1..8 --mem-per-worker 500M --key <repo>:<task> -- <command with its knob>`.
 
-- **The entrypoint already wraps it** (a mise task, Make target, moon task, package script or
-  script whose command line starts with `nicely --`): run the entrypoint as it is. Don't put
-  another `nicely` in front of it.
-- **A maintained entrypoint runs it unwrapped**, and the task is to configure it: wrap the heavy
-  command inside the entrypoint, the leaf that does the work, so every caller (people, agents, CI,
-  hooks) gets the same declaration. Don't wrap the orchestrator above it (`moon run`, `mise run`,
-  a Make target that only calls others, `npm run` of another script) as well.
-- **You're running it once** (an agent's ad hoc `cargo test`, `pytest`, `go test ./...`), and no
-  entrypoint wraps it: put nicely in front of that command yourself, with a `--key`. Running an
-  unwrapped entrypoint once is the same case, but it can only use `{cpus}` if it takes a worker
-  count you can pass; otherwise declare the width it spawns on its own. Point out the missing
-  wrap rather than editing the entrypoint unasked.
-- **Light commands aren't tasks.** `git`, `rg`, formatters on a few files or one test by name finish
-  before a grant would matter; leave them unwrapped.
+```sh
+nicely --cpus 1..8 --mem-per-worker 500M --key nicely:test -- cargo test -j {cpus} -- --test-threads={cpus}
+nicely --cpus 1..8 --mem-per-worker 250M --key api:test -- pytest -n {cpus}
+nicely --cpus 1 --mem 1G --key web:typecheck -- tsc --noEmit
+```
 
-One wrap per command keeps one declaration and one history for it. A wrapper inside another
-wrapper's command asks the outer wrapper rather than the machine: its work subdivides the outer
-grant, so a doubled wrap makes the outer declaration decide the inner task's resources.
+| Tool | Knob |
+|---|---|
+| `cargo build`, `check`, `clippy`, `doc` | `-j {cpus}` |
+| `cargo test` | `-j {cpus} -- --test-threads={cpus}` |
+| `pytest` (with pytest-xdist) | `-n {cpus}` |
+| `go test`, `go build` | `-p {cpus}` |
+| `vitest`, `jest` | `--maxWorkers={cpus}` |
+| `playwright test` | `--workers={cpus}` |
+| `make`, `ninja`, `ctest` | `-j {cpus}` |
+| `tsc`, `webpack`, `vite build`, `npm ci`, `pip install`, `uv sync` | none: `--cpus 1` |
+
+Replace a worker count the command already passes (`-n auto`, `-j8`) with the knob. Light commands
+stay unwrapped: `git`, `rg`, formatters, one test by name, anything done in seconds. Running an
+unwrapped entrypoint (`mise run test`) is the same case, but it can only use `{cpus}` if it takes
+a worker count you can pass; otherwise declare the width it spawns on its own, and point out the
+missing wrap rather than editing the entrypoint unasked.
+
+## Adopt a build script
+
+To make a repository's tasks play nicely, when asked to:
+
+1. **Find.** Run `scripts/find-tasks` from this skill's folder, at the repository root (or with
+   the files and directories to read). It reads mise tasks, Makefiles, moon tasks, package.json
+   scripts and any shell script you name, and prints one line per command:
+   `path:line  task  command  STATUS  knob`. STATUS is `wrapped`, `HEAVY`, `light`,
+   `orchestrator` (runs another task) or `?` (not recognised). `--json` gives the same rows with
+   a `suggest` line for each HEAVY one. Read every `?` row yourself; when a task runs a script
+   (`bash scripts/ci/test.sh`), run find-tasks on that script too.
+2. **Look for central wrapping.** A repository may govern its tasks some other way: a wrapper
+   script every task calls, or inherited task config (moon's `.moon/tasks`, a shared mise include)
+   that puts `nicely` in front. find-tasks reads each line alone, so those commands show as
+   unwrapped. Search (`rg -n --hidden 'nicely' -g '!target' -g '!node_modules'`) and leave
+   commands already governed that way alone.
+3. **Decide ownership.** Wrap each HEAVY command once, in the leaf that does the work, so every
+   caller (people, agents, CI, hooks) gets the same declaration. Never wrap an `orchestrator` row
+   (`mise run`, `moon run`, `npm run` of another script, a Make target that only calls make): wrap
+   the leaf it runs. A wrapper inside another wrapper's command subdivides the outer grant, so a
+   doubled wrap lets the outer declaration decide the inner task's resources.
+4. **Choose `--cpus`** from the knob: a knob takes `--cpus 1..N` with `{cpus}` passed to it (N is
+   the knee, below; 8 if unknown); `none` takes `--cpus 1`.
+5. **Measure memory once.** Run the command unwrapped under `/usr/bin/time -l` (macOS; maximum
+   resident set size in bytes) or `/usr/bin/time -v` (Linux, GNU time; in KB). That is the largest single
+   process's peak. Declare a little above it: as `--mem` for a single-process tool, and as
+   `--mem-per-worker` when each worker is its own process (jest, vitest, pytest-xdist, the
+   compilers under cargo, make or ninja). For workers that are threads of one process, divide it
+   by the worker count it ran with.
+6. **Class and key.** Pick the class (below). Give every non-moon task a stable `--key
+   <project>:<task>`, unique per command; inside a moon task leave it out.
+7. **Edit** the file at the row's line, starting from `suggest`. Keep the file's own form: quotes
+   escaped inside a TOML or JSON string, a Make recipe's `@`, `exec` on a script's last command.
+8. **Check** the new line with governing off: insert `echo` before CMD and run
+   `env -u NICELY nicely … -- echo CMD …`. Inspect the substituted arguments at the top width.
+9. **Run it once governed**, through its entrypoint with `NICELY=1`, and confirm `nicely status
+   --brief` lists it under its key while it runs.
+10. **Report** a table of every row: what changed (before and after), and what was left alone and
+    why (light, orchestrator, already wrapped, wrapped centrally, `?` and what it turned out to be).
 
 ## Choosing `--cpus`
 
 - **The tool spreads work over a worker count it accepts** (a flag or environment variable, and
   more workers really do more at once): declare a range `--cpus 1..N` and pass `{cpus}` to that
   knob. The top is the width past which it stops getting faster (the machine's cores when unknown);
-  the bottom is the narrowest width worth starting at, usually 1.
+  the bottom is the narrowest width worth starting at, usually 1. Keep it low: a minimum above
+  what the task can use makes it wait for CPUs it then leaves idle.
 - **It doesn't**, or more workers don't help: `--cpus 1`. A range on a tool that ignores `{cpus}`
   only holds CPUs it leaves idle. Installs, code generation and migrations mostly wait on disk or
   network: `--cpus 1`.
 - **A single width** (`--cpus 4`) asks for a fixed width up to what the machine can grant. Use it
   when the command has no useful range, and pass its grant to the worker knob when one exists.
-
-Keep the bottom low: a minimum above what the task can use makes it wait for CPUs it then leaves
-idle.
 
 ## Choosing memory
 
@@ -85,23 +129,14 @@ idle.
 
 ## Examples
 
-A one-off agent command, and one with a compound command:
-
-```sh
-nicely --cpus 1..8 --mem-per-worker 500M --key nicely:test -- cargo test -j {cpus} -- --test-threads={cpus}
-nicely --cpus 1..8 --mem 2G --key api:build -- sh -c 'make -j{cpus} && make check'
-nicely --cpus 1..8 --mem-per-worker 250M --key api:test -- pytest -n {cpus}
-nicely --cpus 1..8 --mem-per-worker 400M --key api:go-test -- go test -p {cpus} ./...
-```
-
-A mise task (single braces pass through mise's templates unchanged):
+A mise task (single braces pass through mise's templates unchanged), and a compound command:
 
 ```toml
 [tasks.test]
 run = "nicely --cpus 1..8 --mem-per-worker 300M --key web:test -- vitest run --maxWorkers={cpus}"
 
-[tasks.typecheck]
-run = "nicely --cpus 1 --mem 800M --key web:typecheck -- tsc --noEmit"
+[tasks.build]
+run = "nicely --cpus 1..8 --mem 2G --key api:build -- sh -c 'make -j{cpus} && make check'"
 ```
 
 Make recipes wrap the heavy commands where they run:
@@ -135,13 +170,11 @@ A script wraps the heavy command and `exec`s it, so signals and the exit code pa
 exec nicely --cpus 1..8 --mem-per-worker 600M --key app:build -- cargo build --release -j {cpus} "$@"
 ```
 
-## Check and re-declare
+## Re-declare from history
 
-- Check a new line with governing off: insert `echo` before CMD and run
-  `env -u NICELY nicely … -- echo CMD …`. Inspect the substituted arguments at the top width.
-- `nicely status --brief` and `nicely top` show running tasks' use against their grant.
-- To re-declare from history, use the queries in nicely's
-  [docs/analysis.md](https://github.com/supertest-ai/nicely/blob/main/docs/analysis.md): the
-  width-against-duration query for the knee, and the CPU query (`cpu_ms / duration_ms`, cores used
-  on average). Low average CPU use is a reason to try fewer workers. Compare several runs at
-  different widths under similar load before lowering the ceiling.
+`nicely status --brief` and `nicely top` show running tasks' use against their grant. To re-declare
+from history, use the queries in nicely's
+[docs/analysis.md](https://github.com/supertest-ai/nicely/blob/main/docs/analysis.md): the
+width-against-duration query for the knee, and the CPU query (`cpu_ms / duration_ms`, cores used
+on average). Low average CPU use is a reason to try fewer workers. Compare several runs at
+different widths under similar load before lowering the ceiling.

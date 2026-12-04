@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""List the commands a repository's tasks run, and which of them nicely should govern.
+
+usage: find-tasks [--json] [PATH...]
+
+Each PATH is a file or a directory (default: the current repository). A directory is searched
+for mise.toml / .mise.toml (and mise file tasks), Makefiles, moon.yml / .moon/tasks/*.yml and
+package.json; a file is read by its name, and any other file as a shell script. One line per
+command:
+
+    path:line  task  command  STATUS  knob
+
+STATUS is `wrapped` (starts with `nicely --`), `HEAVY` (wrap it), `light` (leave it),
+`orchestrator` (runs another task: wrap that task's leaf instead) or `?` (not recognised: read
+it). knob is how a HEAVY tool takes the granted width, or `none -> --cpus 1`. `--json` prints
+the rows as a JSON array, with a `suggest` line for each HEAVY row to start from.
+
+Line-based, stdlib only, Python 3.9+: it reads common task layouts, not every TOML or YAML form.
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+CPUS = "{cpus}"
+# The heavy tools: (command prefix, flags to add after it, flags after the tool's own `--`).
+# Flags None: the tool takes no worker count, so it runs at --cpus 1.
+HEAVY = [
+    (("cargo", "test"), "-j {cpus}", "--test-threads={cpus}"),
+    (("cargo", "build"), "-j {cpus}", None),
+    (("cargo", "check"), "-j {cpus}", None),
+    (("cargo", "clippy"), "-j {cpus}", None),
+    (("cargo", "doc"), "-j {cpus}", None),
+    (("cargo", "bench"), "-j {cpus}", None),
+    (("cargo", "install"), "-j {cpus}", None),
+    (("pytest",), "-n {cpus}", None),  # pytest-xdist
+    (("go", "test"), "-p {cpus}", None),
+    (("go", "build"), "-p {cpus}", None),
+    (("vitest", "run"), "--maxWorkers={cpus}", None),
+    (("vitest",), "--maxWorkers={cpus}", None),
+    (("jest",), "--maxWorkers={cpus}", None),
+    (("playwright", "test"), "--workers={cpus}", None),
+    (("make",), "-j {cpus}", None),
+    (("gmake",), "-j {cpus}", None),
+    (("ninja",), "-j {cpus}", None),
+    (("ctest",), "-j {cpus}", None),
+    (("tsc",), None, None),
+    (("webpack",), None, None),
+    (("vite", "build"), None, None),
+    (("next", "build"), None, None),
+    (("npm", "ci"), None, None),
+    (("npm", "install"), None, None),
+    (("pnpm", "install"), None, None),
+    (("yarn", "install"), None, None),
+    (("pip", "install"), None, None),
+    (("pip3", "install"), None, None),
+    (("uv", "sync"), None, None),
+    (("uv", "pip", "install"), None, None),
+]
+ORCHESTRATORS = [
+    ("mise", "run"), ("mise", "r"), ("moon", "run"), ("moon", "check"), ("moon", "ci"),
+    ("npm", "run"), ("npm", "run-script"), ("npm", "test"), ("npm", "t"), ("npm", "start"),
+    ("bun", "run"), ("turbo", "run"), ("nx", "run"),
+]
+# `pnpm <script>` and `yarn <script>` run a package script when nothing above matched.
+SCRIPT_RUNNERS = ("pnpm", "yarn")
+LIGHT = [
+    (w,) for w in (
+        "git", "rg", "grep", "echo", "printf", "cd", "pwd", "ls", "cat", "cp", "mv", "rm",
+        "mkdir", "rmdir", "touch", "ln", "chmod", "sed", "awk", "true", "false", "test", "[",
+        "exit", "set", "export", "unset", "source", ".", "sleep", "date", "which", "trap",
+        "shift", "read", "wait", "return", "gofmt", "rustfmt",
+    )
+] + [("cargo", "fmt"), ("go", "fmt"), ("mise", "install")]
+# Prefixes that run the next word as the command (their own options are skipped).
+WRAPPERS = [
+    ("uv", "run"), ("npx",), ("pnpm", "exec"), ("pnpm", "dlx"), ("bunx",), ("poetry", "run"),
+    ("python", "-m"), ("python3", "-m"), ("exec",), ("time",), ("command",), ("nohup",),
+]
+KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "(", "time"}
+NOT_COMMANDS = {"fi", "done", "esac", "}", ")", "for", "case", "select", "function"}
+ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+MAKE_VARS = {"$(MAKE)", "${MAKE}", "$MAKE"}
+RANK = {"HEAVY": 0, "?": 1, "wrapped": 2, "orchestrator": 3, "light": 4}
+SKIP_DIRS = {".git", ".jj", "node_modules", "target", ".venv", "venv", "__pycache__"}
+MISE_FILES = {"mise.toml", ".mise.toml", "mise.local.toml", ".mise.local.toml"}
+MAKEFILES = {"Makefile", "makefile", "GNUmakefile"}
+OPS = ("&&", "||", ";;", "|&", ";", "|", "&")
+
+
+# --- shell words ---------------------------------------------------------------------------
+
+def _close_paren(s, i):
+    """The index after the `)` closing the `$(` at i."""
+    depth, j = 0, i + 1
+    while j < len(s):
+        c = s[j]
+        if c in "'\"":
+            k = s.find(c, j + 1)
+            if k < 0:
+                break
+            j = k
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    raise ValueError("unclosed $(")
+
+
+def _scan(s):
+    """A shell line's words and operators as (value, start, end, is_op). Raises ValueError."""
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c == "#":
+            break
+        op = None if s.startswith("&>", i) else next((o for o in OPS if s.startswith(o, i)), None)
+        if op:
+            out.append((op, i, i + len(op), True))
+            i += len(op)
+            continue
+        start, val = i, []
+        while i < n and not s[i].isspace() and s[i] not in ";|":
+            c = s[i]
+            if c == "&" and not (s[i - 1] in "<>" or s.startswith("&>", i)):
+                break
+            if c == "'":
+                j = s.find("'", i + 1)
+                if j < 0:
+                    raise ValueError("unclosed '")
+                val.append(s[i + 1:j])
+                i = j + 1
+            elif c == '"':
+                j = i + 1
+                while j < n and s[j] != '"':
+                    if s[j] == "\\" and j + 1 < n:
+                        val.append(s[j + 1] if s[j + 1] in '"\\$`' else s[j:j + 2])
+                        j += 2
+                    elif s.startswith("$(", j):
+                        k = _close_paren(s, j)
+                        val.append(s[j:k])
+                        j = k
+                    else:
+                        val.append(s[j])
+                        j += 1
+                if j >= n:
+                    raise ValueError('unclosed "')
+                i = j + 1
+            elif c == "\\":
+                val.append(s[i + 1:i + 2])
+                i += 2
+            elif s.startswith("$(", i):
+                k = _close_paren(s, i)
+                val.append(s[i:k])
+                i = k
+            elif c == "`":
+                j = s.find("`", i + 1)
+                if j < 0:
+                    raise ValueError("unclosed `")
+                val.append(s[i:j + 1])
+                i = j + 1
+            else:
+                val.append(c)
+                i += 1
+        out.append(("".join(val), start, i, False))
+    return out
+
+
+def _segments(words):
+    segs, cur = [], []
+    for w in words:
+        if w[3]:
+            segs.append(cur)
+            cur = []
+        else:
+            cur.append(w)
+    return [s for s in segs + [cur] if s]
+
+
+def _match(toks, i, table):
+    """The longest prefix in table that toks[i:] starts with."""
+    hits = [p for p in table if tuple(toks[i:i + len(p)]) == p]
+    return max(hits, key=len) if hits else None
+
+
+def _segment(seg, in_make, key):
+    """(status, heavy entries, edits) for one simple command, or None for shell syntax alone.
+
+    edits are (start, end, text) replacements that wrap a heavy command in nicely in place, with
+    its knob, for suggest()."""
+    toks = [w[0] for w in seg]
+    lead = 0  # where nicely goes: after keywords, assignments and exec, which keep their meaning
+    while lead < len(toks) and (toks[lead] in KEYWORDS or ASSIGN.match(toks[lead])
+                                or toks[lead] in ("exec", "nohup", "command")):
+        prefix = toks[lead] in ("exec", "nohup", "command")
+        lead += 1
+        while prefix and lead < len(toks) and toks[lead].startswith("-"):
+            lead += 1
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t in KEYWORDS or ASSIGN.match(t):
+            i += 1
+        elif t == "env":
+            i += 1
+            while i < len(toks) and (toks[i].startswith("-") or ASSIGN.match(toks[i])):
+                i += 2 if toks[i] == "-u" else 1
+        elif _match(toks, i, WRAPPERS):
+            i += len(_match(toks, i, WRAPPERS))
+            while i < len(toks) and toks[i].startswith("-"):
+                i += 1
+        else:
+            break
+    if i >= len(toks) or toks[i] in NOT_COMMANDS or toks[i].endswith("()"):
+        return None
+    tool = "make" if toks[i] in MAKE_VARS else toks[i]
+    rest = [os.path.basename(tool) if "/" in tool else tool] + toks[i + 1:]
+    if rest[0] == "nicely" and len(rest) > 1 and rest[1].startswith("--"):
+        return "wrapped", [], []
+    if rest[0] in ("sh", "bash", "zsh") and len(rest) > 2 and rest[1] == "-c":
+        found = _line(seg[i + 2][0], False, key)
+        if found is None:
+            return None
+        status, entries, edits = found
+        edits = [(seg[i + 2][1], seg[i + 2][2], shlex.quote(_apply(seg[i + 2][0], edits)))]
+        return status, entries, edits if entries else []
+    if rest[0] == "make" and in_make:
+        return "orchestrator", [], []
+    entry = next((e for e in HEAVY if e[0] == _match(rest, 0, [h[0] for h in HEAVY])), None)
+    if rest == ["yarn"]:  # bare yarn installs
+        entry = next(e for e in HEAVY if e[0] == ("yarn", "install"))
+    if entry:
+        prefix, flags, after = entry
+        args = i + len(prefix)
+        sep = next((k for k in range(args, len(seg)) if toks[k] == "--"), len(seg))
+        head = "nicely --cpus %s%s -- " % ("1..8" if flags else "1", " --key " + key if key else "")
+        edits = [(seg[lead][1], seg[lead][1], head)]
+        if flags:
+            edits += _drop_count(seg, args, sep, flags.split()[0])
+            edits.append((seg[args - 1][2], seg[args - 1][2], " " + flags))
+        if after:
+            edits += _drop_count(seg, sep + 1, len(seg), after.split("=")[0])
+            end = seg[sep][2] if sep < len(seg) else seg[-1][2]
+            edits.append((end, end, (" " if sep < len(seg) else " -- ") + after))
+        return "HEAVY", [entry], edits
+    if _match(rest, 0, ORCHESTRATORS) or (
+            rest[0] in SCRIPT_RUNNERS and len(rest) > 1 and not rest[1].startswith("-")):
+        return "orchestrator", [], []
+    if _match(rest, 0, LIGHT):
+        return "light", [], []
+    return "?", [], []
+
+
+def _drop_count(seg, start, end, flag):
+    """Edits removing a worker count already passed in seg[start:end] (`-n auto`, `-j8`, `--maxWorkers=50%`)."""
+    name = flag.split("=")[0]
+    edits, k = [], start
+    while k < end:
+        w = seg[k][0]
+        span = 0
+        if w == name:
+            value = seg[k + 1][0] if k + 1 < end else ""
+            # A count is a number, a keyword or one variable; "$@" is the caller's arguments.
+            span = 2 if re.match(r"^(\d+%?|auto|logical|\$(?![@*]).+)$", value) else 1
+        elif w.startswith(name + "=") or (
+                len(name) == 2 and re.match(re.escape(name) + r"(\d+|auto)$", w)):
+            span = 1
+        if span:
+            edits.append((seg[k - 1][2], seg[k + span - 1][2], ""))
+        k += span or 1
+    return edits
+
+
+def _line(cmd, in_make, key=None):
+    """(status, heavy entries, edits) for a command line, None for shell syntax alone."""
+    try:
+        found = [f for f in (_segment(s, in_make, key) for s in _segments(_scan(cmd))) if f]
+    except ValueError:
+        return "?", [], []
+    if not found:
+        return None
+    status = min((f[0] for f in found), key=RANK.get)
+    return status, [e for f in found for e in f[1]], [e for f in found for e in f[2]]
+
+
+def _apply(text, edits):
+    """Applies (start, end, new) edits from the right; insertions at one point keep their order."""
+    for _, (start, end, new) in sorted(enumerate(edits), key=lambda e: (e[1][0], e[1][1], e[0]),
+                                       reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _knob(entry):
+    _, flags, after = entry
+    if flags is None:
+        return "none -> --cpus 1"
+    return flags + (" -- " + after if after else "")
+
+
+def classify(cmd, in_make=False):
+    """(status, knob) for one command line, or None when it is shell syntax alone."""
+    found = _line(cmd, in_make)
+    if found is None:
+        return None
+    status, entries, _ = found
+    knobs = []
+    for e in entries:
+        if _knob(e) not in knobs:
+            knobs.append(_knob(e))
+    return status, ("; ".join(knobs) if status == "HEAVY" else None)
+
+
+def suggest(cmd, key, in_make=False):
+    """cmd with each heavy command wrapped in nicely where it stands, with its knob; None if it
+    isn't HEAVY. The top of --cpus, 8, stands in for the width past which the tool stops getting
+    faster; the agent sets it."""
+    found = _line(cmd, in_make, key)
+    if found is None or found[0] != "HEAVY":
+        return None
+    return _apply(cmd, found[2]).strip()
+
+
+# --- task files ----------------------------------------------------------------------------
+
+def _script_lines(numbered):
+    """(line, command) for each command in (line, text) pairs: continuations joined, comments
+    and shell syntax alone left out."""
+    out, cur, first = [], None, 0
+    for n, text in numbered:
+        s = text.strip()
+        if cur is None:
+            if not s or s.startswith("#"):
+                continue
+            cur, first = s, n
+        else:
+            cur += " " + s
+        if cur.endswith("\\"):
+            cur = cur[:-1].rstrip()
+            continue
+        if classify(cur.lstrip("@+-")) is not None:
+            out.append((first, cur))
+        cur = None
+    if cur and classify(cur) is not None:
+        out.append((first, cur))
+    return out
+
+
+def _commands(rows, n, task, value):
+    rows.extend((ln, task, c, None) for ln, c in _script_lines((n, s) for s in value.splitlines()))
+
+
+TOML_STR = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
+
+
+def _toml_str(m):
+    if m.group(1) is None:
+        return m.group(2)
+    try:
+        return json.loads('"' + m.group(1) + '"')
+    except ValueError:
+        return m.group(1)
+
+
+def parse_mise(text):
+    """(line, task, command, forced status) for each command of a mise TOML file's tasks."""
+    rows, lines, task, root, i = [], text.splitlines(), None, False, 0
+    while i < len(lines):
+        n, s = i + 1, lines[i].strip()
+        i += 1
+        if s.startswith("["):
+            m = re.match(r"\[\s*tasks\s*\.\s*(.+?)\s*\]\s*(#.*)?$", s)
+            task = m.group(1).strip("\"'") if m else None
+            root = s.split("#")[0].strip() == "[tasks]"
+            continue
+        if root:
+            m = re.match(r"""([A-Za-z0-9_:.\-]+|"[^"]*"|'[^']*')\s*=\s*(.*)$""", s)
+            if not m:
+                continue
+            name, value = m.group(1), m.group(2)
+            if name.endswith(".run"):
+                name = name[:-4]
+            elif "." in name and name[0] not in "\"'":
+                continue
+            if value.startswith("{"):
+                run = re.search(r"\brun\s*=\s*(.*)$", value)
+                if not run:
+                    continue
+                value = run.group(1)
+            name = name.strip("\"'")
+        elif task:
+            m = re.match(r"run\s*=\s*(.*)$", s)
+            if not m:
+                continue
+            name, value = task, m.group(1)
+        else:
+            continue
+        i = _mise_value(rows, lines, i, n, name, value.strip())
+    return rows
+
+
+def _mise_value(rows, lines, i, n, name, v):
+    """Adds the commands of one `run` value; returns the index of the line after it."""
+    if v[:3] in ('"""', "'''"):
+        q, body = v[:3], v[3:]
+        if q in body:
+            _commands(rows, n, name, body[:body.index(q)])
+            return i
+        content = [(n, body)]
+        while i < len(lines) and q not in lines[i]:
+            content.append((i + 1, lines[i]))
+            i += 1
+        if i < len(lines):
+            content.append((i + 1, lines[i][:lines[i].index(q)]))
+            i += 1
+        rows.extend((ln, name, c, None) for ln, c in _script_lines(content))
+    elif v.startswith("["):
+        rest, ln = v[1:], n
+        while True:
+            bare = TOML_STR.sub("", rest)
+            if not rest.strip().startswith("#"):
+                for m in re.finditer(r"\{[^}]*\}|" + TOML_STR.pattern, rest):
+                    if not m.group(0).startswith("{"):
+                        _commands(rows, ln, name, _toml_str(m))
+                    elif re.search(r"\btasks?\s*=", m.group(0)):
+                        rows.append((ln, name, m.group(0), "orchestrator"))
+            if "]" in re.sub(r"\{[^}]*\}", "", bare) or i >= len(lines):
+                return i
+            rest, ln = lines[i], i + 1
+            i += 1
+    else:
+        m = TOML_STR.match(v)
+        if m:
+            _commands(rows, n, name, _toml_str(m))
+        else:
+            rows.append((n, name, v, "?"))
+    return i
+
+
+def parse_make(text):
+    """(line, target, recipe line, None) for each command in a Makefile's recipes."""
+    rows, lines, target, i = [], text.splitlines(), None, 0
+    while i < len(lines):
+        line, n = lines[i], i + 1
+        i += 1
+        if line.startswith("\t"):
+            if target is None:
+                continue
+            cmd = line[1:]
+            while cmd.rstrip().endswith("\\") and i < len(lines):
+                cmd = cmd.rstrip()[:-1].rstrip() + " " + lines[i].strip()
+                i += 1
+            _commands(rows, n, target, cmd)
+            continue
+        s = line.strip()
+        if not s or s.startswith("#") or re.match(r"(ifeq|ifneq|ifdef|ifndef|else|endif)\b", s):
+            continue
+        m = re.match(r"([^\s:=#][^:=#]*?)\s*::?(?!=)(.*)$", s)
+        target = m.group(1).split()[0] if m else None
+        if target and target.startswith("."):
+            target = None
+        if target and ";" in m.group(2):
+            _commands(rows, n, target, m.group(2).split(";", 1)[1])
+    return rows
+
+
+def _yaml_scalar(v):
+    v = v.strip()
+    if len(v) > 1 and v[0] == v[-1] == '"':
+        try:
+            return json.loads(v)
+        except ValueError:
+            return v[1:-1]
+    if len(v) > 1 and v[0] == v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    return v
+
+
+def parse_moon(text):
+    """(line, task, command, None) for each `command`/`script` of a moon tasks file."""
+    rows, lines, i = [], text.splitlines(), 0
+    in_tasks, task_indent, task = False, None, None
+
+    def indent(line):
+        return len(line) - len(line.lstrip(" "))
+
+    while i < len(lines):
+        line, n = lines[i], i + 1
+        i += 1
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        ind = indent(line)
+        if ind == 0:
+            in_tasks, task_indent, task = s.split("#")[0].strip() == "tasks:", None, None
+            continue
+        if not in_tasks:
+            continue
+        if task_indent is None:
+            task_indent = ind
+        if ind == task_indent:
+            m = re.match(r"""(["']?)([^"':]+)\1\s*:\s*$""", s)
+            task = m.group(2) if m else None
+            continue
+        m = re.match(r"(command|script)\s*:\s*(.*)$", s)
+        if task is None or not m:
+            continue
+        v = m.group(2).strip()
+        if v[:1] in ("|", ">"):
+            block = []
+            while i < len(lines) and (not lines[i].strip() or indent(lines[i]) > ind):
+                block.append((i + 1, lines[i]))
+                i += 1
+            if v[0] == ">":
+                block = [(next((b for b in block if b[1].strip()), (n, ""))[0],
+                          " ".join(b[1].strip() for b in block))]
+            rows.extend((ln, task, c, None) for ln, c in _script_lines(block))
+            continue
+        if v.startswith("["):
+            v = " ".join(_yaml_scalar(x) for x in v.strip("[] ").split(","))
+        elif not v:
+            items = []
+            while i < len(lines) and lines[i].strip().startswith("-") and indent(lines[i]) >= ind:
+                items.append(_yaml_scalar(lines[i].strip()[1:]))
+                i += 1
+            v = " ".join(items)
+        else:
+            v = _yaml_scalar(v)
+        _commands(rows, n, task, v)
+    return rows
+
+
+def parse_package(text):
+    """(line, script, command, None) for each of package.json's scripts."""
+    scripts = json.loads(text).get("scripts")
+    rows, pos = [], text.find('"scripts"')
+    for name, cmd in (scripts.items() if isinstance(scripts, dict) else []):
+        m = re.compile(re.escape(json.dumps(name, ensure_ascii=False)) + r"\s*:").search(text, pos)
+        n = text.count("\n", 0, m.start()) + 1 if m else 1
+        pos = m.end() if m else pos
+        if isinstance(cmd, str):
+            _commands(rows, n, name, cmd)
+    return rows
+
+
+def parse_shell(text):
+    """(line, None, command, None) for each command of a shell script."""
+    lines = [(n, l) for n, l in enumerate(text.splitlines(), 1) if not (n == 1 and l.startswith("#!"))]
+    return [(n, None, c, None) for n, c in _script_lines(lines)]
+
+
+PARSERS = {"mise": parse_mise, "make": parse_make, "moon": parse_moon,
+           "package": parse_package, "shell": parse_shell}
+
+
+def _kind(path):
+    """The task file kind a directory search reads, and a task name for file tasks."""
+    parts = os.path.abspath(path).split(os.sep)
+    name, parent = parts[-1], parts[-2]
+    if name in MISE_FILES or (name == "config.toml" and parent in ("mise", ".mise")):
+        return "mise", None
+    if name in MAKEFILES or name.endswith(".mk"):
+        return "make", None
+    if name in ("moon.yml", "moon.yaml") or (
+            parent == ".moon" and name in ("tasks.yml", "tasks.yaml")) or (
+            parent == "tasks" and len(parts) > 2 and parts[-3] == ".moon"
+            and name.endswith((".yml", ".yaml"))):
+        return "moon", None
+    if name == "package.json":
+        return "package", None
+    for k in range(len(parts) - 2, 0, -1):  # mise file tasks
+        if parts[k] == "mise-tasks" or (parts[k] == "tasks" and parts[k - 1] in ("mise", ".mise")):
+            return "shell", ":".join(parts[k + 1:])
+    return None, None
+
+
+def scan(path):
+    kind, task = _kind(path)
+    kind = kind or "shell"
+    task = task or os.path.splitext(os.path.basename(path))[0]
+    shown = os.path.relpath(path)
+    if shown.startswith(".."):
+        shown = os.path.abspath(path)
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    try:
+        parsed = PARSERS[kind](text)
+    except ValueError as e:
+        parsed = [(1, task, "unreadable: %s" % e, "?")]
+    rows, project = [], os.path.basename(os.path.dirname(os.path.abspath(path)))
+    for line, name, cmd, forced in parsed:
+        name = name or task
+        in_make = kind == "make"
+        run = cmd.lstrip("@+-") if in_make else cmd
+        status, knob = (forced, None) if forced else classify(run, in_make)
+        key = None if kind == "moon" else project + ":" + name  # moon sets MOON_TARGET
+        rows.append({"path": shown, "line": line, "task": name, "command": cmd, "status": status,
+                     "knob": knob, "suggest": suggest(run, key, in_make) if status == "HEAVY" else None})
+    return rows
+
+
+def _repo_root():
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+        return out or os.getcwd()
+    except (OSError, subprocess.CalledProcessError):
+        return os.getcwd()
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="find-tasks",
+                                description="List task commands and which need nicely.")
+    p.add_argument("--json", action="store_true", help="print the rows as JSON, with suggest lines")
+    p.add_argument("paths", nargs="*", help="files or directories (default: this repository)")
+    a = p.parse_args(argv)
+    paths = a.paths or [_repo_root()]
+    for path in paths:
+        if not os.path.exists(path):
+            print("find-tasks: no such file or directory: %s" % path, file=sys.stderr)
+            return 2
+    files = []
+    for path in paths:
+        if not os.path.isdir(path):
+            files.append(path)
+            continue
+        for root, dirs, names in os.walk(path):
+            # A nested checkout (a worktree, a vendored repository) is searched on its own.
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
+                             and not os.path.exists(os.path.join(root, d, ".git")))
+            files.extend(os.path.join(root, f) for f in sorted(names)
+                         if _kind(os.path.join(root, f))[0])
+    rows = [r for f in files for r in scan(f)]
+    if a.json:
+        print(json.dumps(rows, indent=1, ensure_ascii=False))
+    else:
+        for r in rows:
+            print("%s:%s  %s  %s  %s  %s" % (r["path"], r["line"], r["task"], r["command"],
+                                            r["status"], r["knob"] or "-"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
