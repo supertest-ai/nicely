@@ -1085,6 +1085,7 @@ mod tests {
     #[test]
     fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
         let run = |workers, mb, killed| history::Run {
+            cpu_ms: None,
             workers,
             mb,
             killed,
@@ -1110,6 +1111,7 @@ mod tests {
     #[test]
     fn expected_duration_is_the_longest_recent_clean_run() {
         let run = |dur_ms, killed| history::Run {
+            cpu_ms: None,
             workers: 1,
             mb: 1,
             killed,
@@ -1134,6 +1136,48 @@ mod tests {
             history::parse("2 300 4500").map(|r| (r.dur_ms, r.killed)),
             Some((4500, false))
         );
+    }
+
+    #[test]
+    fn history_learns_average_cores_as_cpu_time_over_wall_time_plus_a_quarter() {
+        let run = |dur_ms, cpu_ms, killed| history::Run {
+            workers: 7,
+            mb: 100,
+            killed,
+            dur_ms,
+            cpu_ms,
+        };
+        assert_eq!(history::cores(&[]), None);
+        // Recorded before CPU time was, or too short to say.
+        assert_eq!(history::cores(&[run(10_000, None, false)]), None);
+        assert_eq!(history::cores(&[run(0, Some(5), false)]), None);
+        // 2 and 1.6 cores on average: the highest, plus a quarter.
+        let h = [
+            run(10_000, Some(20_000), false),
+            run(10_000, Some(16_000), false),
+        ];
+        assert_eq!(history::cores(&h), Some(2.5));
+        // A killed run's CPU time counts only without a clean one.
+        let h = [
+            run(10_000, Some(70_000), true),
+            run(10_000, Some(8_000), false),
+        ];
+        assert_eq!(history::cores(&h), Some(1.0));
+        assert_eq!(history::cores(&[run(10_000, Some(8_000), true)]), Some(1.0));
+    }
+
+    #[test]
+    fn history_lines_carry_cpu_time_and_older_lines_still_parse() {
+        let r = history::parse("7 900 10000 20000").unwrap();
+        assert_eq!(
+            (r.dur_ms, r.cpu_ms, r.killed),
+            (10_000, Some(20_000), false)
+        );
+        let r = history::parse("7 900 10000 20000 killed").unwrap();
+        assert_eq!((r.cpu_ms, r.killed), (Some(20_000), true));
+        let r = history::parse("2 300 4500 killed").unwrap();
+        assert_eq!((r.dur_ms, r.cpu_ms, r.killed), (4_500, None, true));
+        assert_eq!(history::parse("2 300 4500").unwrap().cpu_ms, None);
     }
 
     #[test]

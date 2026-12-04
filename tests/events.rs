@@ -235,6 +235,7 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
         assert!(v["wait_by"]["parent"].as_u64().is_some(), "{v}");
         assert!(v["start_ms"].as_u64().unwrap() > 0, "{v}");
         assert!(v["duration_ms"].as_u64().is_some(), "{v}");
+        assert!(v["cpu_ms"].as_u64().is_some(), "{v}");
         let peak = v.get("peak_mb").unwrap();
         assert!(
             peak.is_null() || peak.as_u64().is_some_and(|mb| mb > 0),
@@ -252,6 +253,73 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
     assert_eq!(i["mem_fixed_mb"], 10, "{i}");
     assert_eq!(i["exit"], 4, "{i}");
     assert_eq!(i["oom"], false, "{i}");
+}
+
+/// CPU seconds a shell's `times` printed (itself and its children, user and system), in ms.
+fn times_ms(out: &str) -> u64 {
+    let secs: f64 = out
+        .split_whitespace()
+        .filter_map(|t| {
+            let (m, s) = t.strip_suffix('s')?.split_once('m')?;
+            Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+        })
+        .sum();
+    (secs * 1000.0).round() as u64
+}
+
+#[test]
+fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
+    let e = Env::new("cpu", &["--pool", "4", "--mem-budget", "4000"]);
+    // Two busy children, then the shell's own account of the CPU it and they used.
+    let burn = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
+    let script = format!("({burn}) & ({burn}) & wait; times > times");
+    let out = e
+        .nicely(&["--cpus", "2", "--key", "burn", "--", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let shell = times_ms(&fs::read_to_string(e.dir.join("times")).unwrap());
+    let v = e.task("burn");
+    let cpu = v["cpu_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no cpu_ms: {v}"));
+    // `times` counts in clock ticks (10 ms) and runs just before the shell exits.
+    assert!(
+        cpu + 30 >= shell && cpu <= shell + 200,
+        "recorded {cpu} ms, the shell counted {shell} ms: {v}"
+    );
+
+    // The next run of the same task: its CPU time shows while it runs, with what history learned.
+    let spin = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--key",
+            "burn",
+            "--",
+            "sh",
+            "-c",
+            "while [ ! -e go ]; do :; done",
+        ])
+        .spawn()
+        .unwrap();
+    let mut seen = serde_json::Value::Null;
+    until(30, "the running task shows CPU time", || {
+        seen = e.status()["running"]
+            .as_array()
+            .and_then(|r| r.first().cloned())
+            .unwrap_or_default();
+        seen["cpu_ms"].as_u64().is_some_and(|ms| ms > 0) && seen["cores"].as_f64().is_some()
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+    let hist = seen["history_cores"].as_f64();
+    assert!(hist.is_some_and(|c| c > 0.0), "{seen}");
+    let mut spin = spin;
+    assert!(spin.wait().unwrap().success());
 }
 
 #[test]

@@ -3745,6 +3745,7 @@ pub(crate) mod tests {
             t.rec.started_ms = 1_000;
             t.rec.exit = Some(3);
             t.rec.peak_mb = Some(420);
+            t.rec.cpu_ms = Some(9_000);
         }
         s.end_task(7);
         let got = records(&dir, "task");
@@ -3768,11 +3769,30 @@ pub(crate) mod tests {
         assert_eq!(v["est_ms"], 20_000);
         assert_eq!(v["est_mem_mb"], 500);
         assert_eq!(v["peak_mb"], 420);
+        assert_eq!(v["cpu_ms"], 9_000, "the task tree's user + system CPU time");
         assert_eq!(v["exit"], 3);
         assert_eq!(v["oom"], false);
         assert_eq!(v["clean"], true);
         assert_eq!(v["ran"], true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_snapshot_shows_a_tasks_cpu_time_average_cores_and_learned_cores() {
+        let (mut s, mut p) = (easy(8, 4000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 4, 0, 0, Some(10)); // running for 10 s
+        easy_task(&mut s, &mut p, 2, 1, 4, 0, 0, None);
+        s.tasks.get_mut(&1).unwrap().cpu_ms = Some(25_000);
+        s.tasks.get_mut(&2).unwrap().info.hist_cores = Some(2.5);
+        let snap = s.snapshot();
+        let r = &snap.running[0];
+        assert_eq!(r.cpu_ms, Some(25_000));
+        let cores = r.cores.unwrap();
+        assert!((2.0..=2.5).contains(&cores), "25 CPU s over ~10 s: {cores}");
+        let q = &snap.queue[0];
+        assert_eq!((q.cpu_ms, q.cores, q.hist_cores), (None, None, Some(2.5)));
+        let v = serde_json::to_value(r).unwrap();
+        assert!(v["cpu_ms"].is_u64() && v["cores"].is_f64() && v.get("history_cores").is_some());
     }
 
     #[test]
