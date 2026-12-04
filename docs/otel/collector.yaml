@@ -146,7 +146,7 @@ processors:
           - delete_key(log.attributes, "backfill_kind") where not IsMatch(log.attributes["backfill_kind"], "^(none|ends_before_head|in_head_minimum_spare|unusable_by_head)$")
           - delete_key(log.attributes, "pool_reason") where not IsMatch(log.attributes["pool_reason"], "^(nominal|competing_share|floor|band_hold)$")
           - delete_key(log.attributes, "sched") where not IsMatch(log.attributes["sched"], "^(fifo|easy|group)$")
-          - delete_key(log.attributes, "version") where not IsMatch(log.attributes["version"], "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$")
+          - delete_key(log.attributes, "version") where not IsMatch(log.attributes["version"], "^[0-9]+\\.[0-9]+\\.[0-9]+(-(alpha|beta|rc)\\.[0-9]+)?$")
           - delete_key(log.attributes, "ran") where not IsBool(log.attributes["ran"])
           - delete_key(log.attributes, "backfill") where not IsBool(log.attributes["backfill"])
           - delete_key(log.attributes, "oom") where not IsBool(log.attributes["oom"])

@@ -279,7 +279,7 @@ wrong type is dropped too, so no field can carry a label:
 - For `task`, `run_start`, `run_finish`, `sample` and `server_start`, the fields listed above,
   except `thread`, `parent` and `model` (a list). Numbers are kept only as numbers and booleans
   only as booleans. `class`, `enforce`, `pressure`, `cap_reason`, `backfill_kind`, `pool_reason` and
-  `sched` are kept only with their documented values, and `version` only as a version number.
+  `sched` are kept only with their documented values, and `version` only as `MAJOR.MINOR.PATCH`, optionally with `-alpha.N`, `-beta.N` or `-rc.N`.
   `wait_by` keeps only the reasons listed, with numeric values. A null field is left out.
 - `kind` is kept for those kinds. Any other kind is sent as `kind: other` with only `t`.
 - `task`, `run` and `group` are kept only as strings, replaced by the SHA-256 of a salt followed by
