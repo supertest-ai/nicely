@@ -110,7 +110,7 @@ SELECT task, count(*) AS runs,
        round(median(peak_mb / mem_mb), 2) AS used_of_grant,
        round(max(peak_mb / mem_mb), 2) AS worst,
        round(median(peak_mb / CASE WHEN mem_per_worker_mb > 0
-                                   THEN est_mem_mb::DOUBLE * width
+                                   THEN est_mem_mb::DOUBLE * width + mem_fixed_mb
                                    ELSE est_mem_mb::DOUBLE END), 2) AS actual_over_estimate,
        count(*) FILTER (WHERE oom) AS oom_kills
 FROM ev
