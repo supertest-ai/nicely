@@ -3705,6 +3705,12 @@ pub(crate) mod tests {
         s
     }
 
+    /// `s` on a fixed scheduler clock and its paired wall clock: no real time passes in a test.
+    fn pinned(mut s: Server) -> Server {
+        (s.clock, s.wall) = (Some(Instant::now()), Some(1_800_000_000_000));
+        s
+    }
+
     /// A rigid task `cpus` wide with `mem` MB, expected to take `est` s (0 = unknown). `ran`: already
     /// running for that many seconds (else waiting).
     #[allow(clippy::too_many_arguments)]
@@ -3741,7 +3747,7 @@ pub(crate) mod tests {
         let (a, b) = UnixStream::pair().unwrap();
         peers.push(b);
         s.seq += 1;
-        let now = Instant::now();
+        let now = s.now(); // a pinned server's fixtures are on its clock
         let (cpus, mem) = (
             want.cpu_min,
             want.mem_fixed + want.cpu_min * want.mem_per_worker,
@@ -5450,7 +5456,7 @@ pub(crate) mod tests {
             mem_fixed: 0,
         };
         // EASY: a backfill that ends before the head's reservation.
-        let (mut s, mut p) = (easy(5, 10_000), vec![]);
+        let (mut s, mut p) = (pinned(easy(5, 10_000)), vec![]);
         easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0));
         easy_task(&mut s, &mut p, 2, 1, 5, 0, 30, None);
         easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, None);
@@ -5458,7 +5464,7 @@ pub(crate) mod tests {
         // EASY: the head is shown at a known moment (D's end, 20 s), but would start sooner when
         // B, overdue and let in past it, comes back at a moment nobody knows. C ends well before
         // 20 s, but runs past the other placement in what it leaves: that one decides its kind.
-        let (mut s, mut p) = (easy(9, 10_000), vec![]);
+        let (mut s, mut p) = (pinned(easy(9, 10_000)), vec![]);
         easy_task(&mut s, &mut p, 1, 1, 4, 0, 20, Some(0)); // D
         easy_task(&mut s, &mut p, 2, 1, 4, 0, 5, Some(10)); // B
         easy_task(&mut s, &mut p, 3, 1, 4, 0, 10, None); // the head
@@ -5472,41 +5478,41 @@ pub(crate) mod tests {
         );
         out.extend(unknown);
         // Group: a task of the head's run in what the head's minimum leaves.
-        let (mut s, mut p) = (grouped(8), vec![]);
+        let (mut s, mut p) = (pinned(grouped(8)), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 7, 5, Some(0));
         elastic(&mut s, &mut p, 2, "B", (2, 8), 20, Some(8.0));
         elastic(&mut s, &mut p, 3, "B", (1, 8), 10, None);
         out.extend(decided(s, "spare"));
         // Group: a younger run's task in what the head can't use (history caps it at 4).
-        let (mut s, mut p) = (grouped(8), vec![]);
+        let (mut s, mut p) = (pinned(grouped(8)), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 7, 10, Some(0));
         elastic(&mut s, &mut p, 2, "A", (2, 8), 20, Some(4.0));
         group_task(&mut s, &mut p, 3, 1, "B", 1, 0, None);
         out.extend(decided(s, "unusable"));
         // History caps two heads that start now.
-        let (mut s, mut p) = (grouped(8), vec![]);
+        let (mut s, mut p) = (pinned(grouped(8)), vec![]);
         elastic(&mut s, &mut p, 1, "A", (2, 8), 10, Some(2.5));
         elastic(&mut s, &mut p, 2, "B", (4, 8), 10, Some(1.0));
         out.extend(decided(s, "history"));
         // Memory funds 4 workers of a 2..8.
-        let (mut s, mut p) = (grouped(8), vec![]);
+        let (mut s, mut p) = (pinned(grouped(8)), vec![]);
         s.mem_budget = 4000;
         add_task(&mut s, &mut p, 1, 1, range(2, 8, 1000), 10, None);
         s.join_group(1);
         out.extend(decided(s, "memory"));
         // A pool shrunk by outside load caps a range (group), and clamps a minimum (FIFO).
-        let (mut s, mut p) = (grouped(14), vec![]);
+        let (mut s, mut p) = (pinned(grouped(14)), vec![]);
         s.resize(7);
         group_task(&mut s, &mut p, 1, 1, "A", 1, 0, Some(0));
         elastic(&mut s, &mut p, 2, "A", (4, 32), 0, None);
         out.extend(decided(s, "shrunk"));
-        let (mut s, mut p) = (server(8, 0), vec![]);
+        let (mut s, mut p) = (pinned(server(8, 0)), vec![]);
         s.resize(5);
         add_task(&mut s, &mut p, 1, 1, range(6, 8, 0), 30, None);
         out.extend(decided(s, "clamped"));
         // FIFO clamps an interactive minimum to the pool and the reserve it may use (4 + 1), and
         // keeps the memory of as many workers as the machine and that reserve hold (8 + 1).
-        let (mut s, mut p) = (server(8, 1), vec![]);
+        let (mut s, mut p) = (pinned(server(8, 1)), vec![]);
         s.resize(4);
         add_task(&mut s, &mut p, 1, 0, range(10, 12, 100), 30, None);
         let clamped = decided(s, "interactive");
@@ -5520,7 +5526,7 @@ pub(crate) mod tests {
         out.extend(clamped);
         // FIFO clamps a minimum whose memory the budget can't fund (2 × 600 MB in 1000): memory,
         // not the machine, holds it to its minimum.
-        let (mut s, mut p) = (server(8, 0), vec![]);
+        let (mut s, mut p) = (pinned(server(8, 0)), vec![]);
         s.mem_budget = 1000;
         add_task(&mut s, &mut p, 1, 1, range(2, 8, 600), 30, None);
         let funded = decided(s, "budget");
@@ -5532,7 +5538,7 @@ pub(crate) mod tests {
         assert_eq!(funded[0]["cap_reason"], "memory_funded", "{funded:?}");
         out.extend(funded);
         // FIFO: a range wider than the machine is capped at what it could run, the pool.
-        let (mut s, mut p) = (server(8, 0), vec![]);
+        let (mut s, mut p) = (pinned(server(8, 0)), vec![]);
         add_task(&mut s, &mut p, 1, 1, range(2, 32, 0), 30, None);
         let wide = decided(s, "wide");
         assert_eq!(
@@ -5546,7 +5552,7 @@ pub(crate) mod tests {
         );
         out.extend(wide);
         // FIFO: simultaneous arrivals share what is free.
-        let (mut s, mut p) = (server(8, 0), vec![]);
+        let (mut s, mut p) = (pinned(server(8, 0)), vec![]);
         for id in 1..=3 {
             add_task(&mut s, &mut p, id, 1, range(2, 8, 0), 0, None);
         }
