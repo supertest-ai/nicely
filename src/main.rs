@@ -1207,9 +1207,19 @@ impl Server {
     /// theirs first, so runs still finish in order. A task whose minimum doesn't fit gets none.
     fn shares(&self, ids: &[u64], avail: usize) -> HashMap<u64, usize> {
         let (mut cpus, mut mem) = (self.free.max(0) as usize, self.free_mem(avail));
-        let run = |id: &u64| self.grouped.then(|| self.class_and_run(&self.tasks[id]));
+        // (Under easy, the queue by class: an interactive class may share the reserve too.)
+        let run = |id: &u64| {
+            let t = &self.tasks[id];
+            if self.grouped {
+                self.class_and_run(t)
+            } else {
+                (t.rank, 0)
+            }
+        };
         let mut shares = HashMap::new();
         for tasks in ids.chunk_by(|a, b| run(a) == run(b)) {
+            let credit = self.free_cpu_for(tasks[0]) - self.free.max(0) as usize;
+            cpus += credit;
             // (id, width, knee) of each task whose minimum fits.
             let mut fit: Vec<(u64, usize, usize)> = vec![];
             for &id in tasks {
@@ -1220,11 +1230,18 @@ impl Server {
                     fit.push((id, lo, knee));
                 }
             }
-            // One more worker's memory, if it has it.
+            // One more worker's memory, if it has it and the budget funds it (as `widest`).
             let more = |id: u64, w: usize| self.grant_at(id, w + 1).mem - self.grant_at(id, w).mem;
+            let funded = |id: u64, w: usize| {
+                let want = &self.tasks[&id].want;
+                want.mem_fixed + (w + 1) * want.mem_per_worker <= self.grant_at(id, w + 1).mem
+            };
             while cpus > 0 {
                 let Some(k) = (0..fit.len())
-                    .filter(|&k| fit[k].1 < fit[k].2 && more(fit[k].0, fit[k].1) <= mem)
+                    .filter(|&k| {
+                        let (id, w, knee) = fit[k];
+                        w < knee && funded(id, w) && more(id, w) <= mem
+                    })
                     .min_by_key(|&k| (fit[k].1, k))
                 else {
                     break;
@@ -1233,6 +1250,7 @@ impl Server {
                 fit[k].1 += 1;
             }
             shares.extend(fit.into_iter().map(|(id, w, _)| (id, w)));
+            cpus = cpus.saturating_sub(credit); // credit left unused isn't free
         }
         shares
     }
