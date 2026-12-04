@@ -389,6 +389,9 @@ pub enum PendingOp {
     Kill {
         target: OwnerId,
         pgid: i32,
+        // Lease kills retain accounting in the closing lease instead.
+        charge_mc: u64,
+        mem_mb: usize,
     },
     SampleMachine {
         roots: Vec<OwnerId>,
@@ -559,6 +562,18 @@ impl WorldState {
         (self.config.reserve as i64) * 1000
     }
 
+    fn pending_task_cancellations(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        self.pending_ops.values().filter_map(|op| match op {
+            PendingOp::Kill {
+                target: OwnerId::Task(_),
+                charge_mc,
+                mem_mb,
+                ..
+            } => Some((*charge_mc, *mem_mb)),
+            _ => None,
+        })
+    }
+
     /// Total committed root charge across all running tasks and root/closing leases (millicores).
     pub fn total_root_charge_mc(&self) -> u64 {
         let task_mc: u64 = self
@@ -568,7 +583,10 @@ impl WorldState {
             .map(|t| t.charge_mc)
             .sum();
         let lease_mc: u64 = self.leases.values().map(|l| l.root_charge_mc).sum();
-        task_mc.saturating_add(lease_mc)
+        let cancelling_mc: u64 = self.pending_task_cancellations().map(|(cpu, _)| cpu).sum();
+        task_mc
+            .saturating_add(lease_mc)
+            .saturating_add(cancelling_mc)
     }
 
     /// Signed free millicores in the pool (`pool_mc - total_root_charge_mc`).
@@ -582,6 +600,7 @@ impl WorldState {
         self.tasks
             .values()
             .filter_map(|t| t.grant.map(|g| g.mem))
+            .chain(self.pending_task_cancellations().map(|(_, mem)| mem))
             .sum()
     }
 
@@ -599,7 +618,9 @@ impl WorldState {
 
     /// True if nothing is granted, waiting, opening, or closing.
     pub fn is_idle(&self) -> bool {
-        self.tasks.is_empty() && self.leases.is_empty()
+        self.tasks.is_empty()
+            && self.leases.is_empty()
+            && self.pending_task_cancellations().next().is_none()
     }
 
     /// Recomputes `debt_mc` after involuntary events (pool shrink, burst ratchet, legacy upgrade):
@@ -968,6 +989,8 @@ impl WorldState {
                         PendingOp::Kill {
                             target: OwnerId::Lease(lease),
                             pgid,
+                            charge_mc: 0,
+                            mem_mb: 0,
                         },
                     );
                     if let Some(l) = self.leases.get_mut(&lease)
@@ -1020,10 +1043,12 @@ impl WorldState {
                 self.apply_fifo_removed(op, lease, delta);
             }
             DomainFact::KillDone { op, target, .. } => {
-                if self.pending_ops.remove(&op).is_none() {
+                if !matches!(self.pending_ops.get(&op), Some(PendingOp::Kill { target: expected, .. }) if *expected == target)
+                {
                     self.dropped_results += 1;
                     return;
                 }
+                self.pending_ops.remove(&op);
                 if let OwnerId::Lease(lid) = target {
                     if let Some(l) = self.leases.get_mut(&lid)
                         && let LeasePhase::Closing(ref mut cs) = l.phase
@@ -1033,6 +1058,7 @@ impl WorldState {
                     }
                     self.try_finalize_closing_lease(lid, delta);
                 }
+                self.repay_debt();
             }
             DomainFact::LeaveResult { op, outcome } => {
                 if self.pending_ops.remove(&op).is_none() {
@@ -1186,6 +1212,7 @@ impl WorldState {
             }
         }
         // If task was running and disconnected without DONE, cancel its pgid.
+        let mut pending_cancel = None;
         let unclean = t.grant.is_some() && !t.done && !t.cancelled;
         if unclean {
             t.cancelled = true;
@@ -1195,13 +1222,7 @@ impl WorldState {
                     start_time: st,
                 });
                 let op = self.alloc_op();
-                self.pending_ops.insert(
-                    op,
-                    PendingOp::Kill {
-                        target: OwnerId::Task(task),
-                        pgid,
-                    },
-                );
+                pending_cancel = Some((op, pgid));
                 delta
                     .immediate_kills
                     .push((op, OwnerId::Task(task), pgid, leader));
@@ -1236,6 +1257,17 @@ impl WorldState {
             if t.cancelled {
                 self.begin_close_lease(clid, true, delta);
             }
+        }
+        if let Some((op, pgid)) = pending_cancel {
+            self.pending_ops.insert(
+                op,
+                PendingOp::Kill {
+                    target: OwnerId::Task(task),
+                    pgid,
+                    charge_mc: remaining_task_charge,
+                    mem_mb: t.grant.map_or(0, |grant| grant.mem),
+                },
+            );
         }
         // Release any local-queued waiters to become top-level waiting leases.
         for clid in t.local_queue.drain(..) {
@@ -1336,6 +1368,7 @@ impl WorldState {
                     }
                     self.try_finalize_closing_lease(lid, delta);
                 }
+                self.repay_debt();
             }
             PendingOp::SampleMachine { .. } => {
                 if self.last_sample_op == Some(op) {
