@@ -104,7 +104,7 @@ pub struct TaskView {
     pub cores: Option<f64>,
     /// Running: seconds since it started. Waiting: seconds it has waited.
     pub elapsed_s: f64,
-    /// Expected run time from its history.
+    /// Expected run time from its history, at the width it runs at (or would start at).
     #[serde(rename = "expected_s")]
     pub est_s: Option<f64>,
     /// Waiting: cpu | mem | reservation | backstop | priority, and why in words.
