@@ -851,11 +851,12 @@ impl Server {
         }
     }
 
-    /// A lease of this rank takes `n` tokens.
-    fn take(&mut self, rank: u8, n: usize) {
+    /// A lease takes `n` tokens. They come off what the head leaves whatever its class: an
+    /// interactive lease isn't limited by it, but leaves the others less.
+    fn take(&mut self, n: usize) {
         self.free -= n as isize;
-        if let Some(room) = self.lease_room.as_mut().filter(|_| rank != 0) {
-            *room -= n;
+        if let Some(room) = self.lease_room.as_mut() {
+            *room = room.saturating_sub(n);
         }
     }
 
@@ -1955,7 +1956,7 @@ impl Server {
                     }
                     match self.open_fifo(*id, g) {
                         Ok(()) => {
-                            self.take(rank, g);
+                            self.take(g);
                             let l = &self.leases[id];
                             let (cls, want, waited) =
                                 (l.class.clone(), l.want, l.asked.elapsed().as_millis());
@@ -1983,7 +1984,7 @@ impl Server {
                 if f.write_all(&vec![b'+'; add]).is_ok() {
                     l.granted += add;
                     let g = l.granted;
-                    self.take(rank, add);
+                    self.take(add);
                     self.log(format!(
                         "\"ev\":\"grow\",\"id\":{id},\"n\":{add},\"granted\":{g}"
                     ));
