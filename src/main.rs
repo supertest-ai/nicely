@@ -1070,9 +1070,23 @@ impl Server {
     /// The widths an easy/group request may run at, lo..=hi: its range, no wider than the machine,
     /// the pool as it is now (a task wider than the governed share starts at the share's width
     /// rather than wait for outside load to go), or the limit its history found (the most cores it
-    /// kept busy at once, with a quarter's headroom, rounded up; never below its declared minimum).
-    /// A rigid request (min == max) keeps its one width, clamped like the rest.
+    /// kept busy at once, with a quarter's headroom, rounded up; never below its declared minimum),
+    /// and no wider than its knee: the narrowest width its history says is as fast as the widest
+    /// (`time_at`), so the CPUs past it go to other tasks. A rigid request (min == max) keeps its
+    /// one width, clamped like the rest.
     fn widths(&self, id: u64) -> (usize, usize) {
+        let (lo, hi) = self.range(id);
+        let Some(fastest) = self.time_at(id, hi) else {
+            return (lo, hi);
+        };
+        let knee = (lo..hi)
+            .find(|&w| self.time_at(id, w).is_some_and(|t| t <= fastest))
+            .unwrap_or(hi);
+        (lo, knee)
+    }
+
+    /// `widths` before the knee.
+    fn range(&self, id: u64) -> (usize, usize) {
         let t = &self.tasks[&id];
         let w = &t.want;
         let used = t
@@ -1138,6 +1152,40 @@ impl Server {
             })
             .fold(0.0, f64::max);
         Duration::try_from_secs_f64(ms / 1000.0).ok()
+    }
+
+    /// Expected run time (ms) at width `w`, for comparing widths (None: no model yet, or one
+    /// without each run's width, from an older wrapper). A run says how long narrower widths
+    /// take: its serial time plus its work over the width, or over the cores it kept busy if fewer
+    /// (Amdahl's, as `expected`). Wider than it ran, it says nothing faster unless it kept every
+    /// worker busy (within the quarter), as the cap does. So at each width it takes the longest
+    /// any run at least that wide says (past every run's width, the widest runs'), never the
+    /// slower runs of narrower widths, which would make every width look as slow as the
+    /// narrowest. `expected` stays the longest any run says: a reservation counts on it.
+    fn time_at(&self, id: u64, w: usize) -> Option<f64> {
+        let model = &self.tasks[&id].info.model;
+        if model.is_empty() || model.iter().any(|r| r.3 == 0) {
+            return None;
+        }
+        let w = w.max(1);
+        let seen = model.iter().map(|r| r.3).max().unwrap();
+        let ms = model
+            .iter()
+            .filter(|r| if w <= seen { r.3 >= w } else { r.3 == seen })
+            .map(|&(serial, work, spread, workers)| {
+                let spread = spread.max(1.0);
+                let busy = spread * wrapper::history::HEADROOM >= workers as f64;
+                let over = if w <= workers {
+                    (w as f64).min(spread)
+                } else if busy {
+                    w as f64
+                } else {
+                    spread
+                };
+                serial as f64 + work as f64 / over
+            })
+            .fold(0.0, f64::max);
+        Some(ms)
     }
 
     /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. Work-conserving: a
