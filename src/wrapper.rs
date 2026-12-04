@@ -261,6 +261,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
 
     // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
+    // Fail closed if the target socket or our nested socket exceeds `sun_path` or `NAME_MAX` (43-16).
+    let dir = runtime_dir();
+    let sub = dir.join(format!("n{}.sock", std::process::id()));
+    for sock_check in [&target, &sub] {
+        if let Err(msg) = check_socket_path(sock_check) {
+            eprintln!("nicely: {msg}");
+            return 70;
+        }
+    }
     // The hand-off marker is for this wrapper alone, not for the command. (No threads yet.)
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
@@ -270,8 +279,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     {
         return rc;
     }
-    let conn =
-        UnixStream::connect(&target).or_else(|e| if nested { Err(e) } else { autostart(&target) });
+    let conn = match UnixStream::connect(&target) {
+        Ok(s) => Ok(s),
+        Err(e) if nested => Err(e),
+        Err(_) => match autostart(&target, handed) {
+            AutostartOutcome::Connected(s) => Ok(s),
+            AutostartOutcome::HandOff(rc) => return rc,
+            AutostartOutcome::Failed(e) => Err(e),
+        },
+    };
     let (stream, grant) = match conn {
         Ok(mut s) => {
             let w = &want;
@@ -355,9 +371,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
 
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
-    let dir = runtime_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let sub = dir.join(format!("n{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sub);
     sweep_private_fifos(&sub);
     let nest = Arc::new((
@@ -597,13 +611,43 @@ impl PeakWindow {
 /// a learned limit and the load it is compared with mean the same thing.
 const PEAK_WINDOW: Duration = Duration::from_secs(1);
 
+/// Validates a Unix domain socket path against `sizeof(sockaddr_un.sun_path)` and `NAME_MAX`
+/// before connecting or creating anything (43-16).
+pub(crate) fn check_socket_path(path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let sun_limit = {
+        let dummy: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        std::mem::size_of_val(&dummy.sun_path)
+    };
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= sun_limit {
+        return Err(format!(
+            "socket path {} is {} bytes (limit is {} bytes)",
+            path.display(),
+            bytes.len(),
+            sun_limit - 1
+        ));
+    }
+    for comp in path.components() {
+        let clen = comp.as_os_str().as_bytes().len();
+        if clen > 255 {
+            return Err(format!(
+                "socket path {} has a component of {clen} bytes (limit is 255 bytes)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Another binary serves this machine (another version, or another copy of it): that binary's
 /// client speaks the server's protocol, so run this request through it, with the same arguments.
 /// A newer wrapper replaces an idle older server instead; a busy one is never restarted. Returns
 /// the exit code when the hand-off failed: never run ungoverned behind a server's back.
 fn hand_off(sock: &Path) -> Option<i32> {
     let id = other_server(sock)?;
-    if crate::identity::newer(env!("CARGO_PKG_VERSION"), &id.version) && retired(sock) {
+    let my_ver = crate::identity::current_version();
+    if crate::identity::newer(&my_ver, &id.version) && retired(sock) {
         return None;
     }
     Some(exec_server_binary(&id))
@@ -618,9 +662,25 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     (Path::new(&id.exe) != me).then_some(id)
 }
 
-/// Replaces this process with the server's binary, same arguments, marked as handed off. Returns
-/// only if that fails: then says so, and gives the exit code.
+/// Replaces or supervises this request with the server's binary, marked as handed off.
+/// When the server's authoritative identity includes loaded main-image `(exe_dev, exe_ino)`,
+/// validates the executable without relying on it to cooperate (Linux `fexecve`; macOS suspended
+/// `posix_spawn` in its own process group + `PROC_PIDREGIONPATHINFO` + `SIGTTOU`-masked
+/// `tcsetpgrp` foreground handoff/restore per ADR 0001 §8).
 pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
+    if let (Some(exp_dev), Some(exp_ino)) = (id.exe_dev, id.exe_ino) {
+        match verified_handoff(id, exp_dev, exp_ino) {
+            Ok(rc) => return rc,
+            Err(msg) => {
+                eprintln!(
+                    "nicely: this machine's server (pid {}, nicely {}) runs {}, which failed verification: {msg}; \
+                     stop that server (kill {}) or restore its binary",
+                    id.pid, id.version, id.exe, id.pid
+                );
+                return 70;
+            }
+        }
+    }
     let e = Command::new(&id.exe)
         .args(std::env::args_os().skip(1))
         .env("NICELY_HANDOFF", "1")
@@ -631,6 +691,231 @@ pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
         id.pid, id.version, id.exe, id.pid
     );
     70
+}
+
+#[cfg(target_os = "linux")]
+fn verified_handoff(
+    id: &crate::identity::Identity,
+    exp_dev: u64,
+    exp_ino: u64,
+) -> Result<i32, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let f = File::open(&id.exe).map_err(|e| format!("open: {e}"))?;
+    let meta = f.metadata().map_err(|e| format!("fstat: {e}"))?;
+    if (meta.dev(), meta.ino()) != (exp_dev, exp_ino) {
+        return Err(format!(
+            "loaded image mismatch: expected ({exp_dev},{exp_ino}), got ({},{})",
+            meta.dev(),
+            meta.ino()
+        ));
+    }
+    let mut argv_c: Vec<CString> = Vec::new();
+    argv_c.push(CString::new(id.exe.as_bytes()).map_err(|e| e.to_string())?);
+    for a in std::env::args_os().skip(1) {
+        argv_c.push(CString::new(a.as_bytes()).map_err(|e| e.to_string())?);
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+
+    let mut env_c: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        if k == "NICELY_HANDOFF" {
+            continue;
+        }
+        let mut kv = k.as_bytes().to_vec();
+        kv.push(b'=');
+        kv.extend_from_slice(v.as_bytes());
+        if let Ok(cs) = CString::new(kv) {
+            env_c.push(cs);
+        }
+    }
+    env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    let mut env_ptrs: Vec<*const libc::c_char> = env_c.iter().map(|s| s.as_ptr()).collect();
+    env_ptrs.push(std::ptr::null());
+
+    unsafe {
+        libc::fexecve(f.as_raw_fd(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+    }
+    Err(format!("fexecve: {}", io::Error::last_os_error()))
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn tcsetpgrp_masked(tty_fd: i32, pgrp: libc::pid_t) -> bool {
+    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTTOU);
+        libc::sigprocmask(libc::SIG_BLOCK, &set, &mut old);
+        let ok = libc::tcsetpgrp(tty_fd, pgrp) == 0;
+        libc::sigprocmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+        ok
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verified_handoff(
+    id: &crate::identity::Identity,
+    exp_dev: u64,
+    exp_ino: u64,
+) -> Result<i32, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const POSIX_SPAWN_SETPGROUP: libc::c_short = 0x0002;
+    const POSIX_SPAWN_START_SUSPENDED: libc::c_short = 0x0080;
+
+    let c_exe = CString::new(id.exe.as_bytes()).map_err(|e| e.to_string())?;
+    let mut argv_c: Vec<CString> = Vec::new();
+    argv_c.push(c_exe.clone());
+    for a in std::env::args_os().skip(1) {
+        argv_c.push(CString::new(a.as_bytes()).map_err(|e| e.to_string())?);
+    }
+    let mut argv_ptrs: Vec<*mut libc::c_char> = argv_c
+        .iter()
+        .map(|s| s.as_ptr() as *mut libc::c_char)
+        .collect();
+    argv_ptrs.push(std::ptr::null_mut());
+
+    let mut env_c: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        if k == "NICELY_HANDOFF" {
+            continue;
+        }
+        let mut kv = k.as_bytes().to_vec();
+        kv.push(b'=');
+        kv.extend_from_slice(v.as_bytes());
+        if let Ok(cs) = CString::new(kv) {
+            env_c.push(cs);
+        }
+    }
+    env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    let mut env_ptrs: Vec<*mut libc::c_char> = env_c
+        .iter()
+        .map(|s| s.as_ptr() as *mut libc::c_char)
+        .collect();
+    env_ptrs.push(std::ptr::null_mut());
+
+    let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+    if unsafe { libc::posix_spawnattr_init(&mut attr) } != 0 {
+        return Err(format!(
+            "posix_spawnattr_init: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let rc_flags = unsafe {
+        libc::posix_spawnattr_setflags(
+            &mut attr,
+            POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETPGROUP,
+        )
+    };
+    let rc_pgrp = unsafe { libc::posix_spawnattr_setpgroup(&mut attr, 0) };
+    if rc_flags != 0 || rc_pgrp != 0 {
+        unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+        return Err("failed to configure posix_spawnattr".into());
+    }
+
+    let mut child_pid: libc::pid_t = 0;
+    let spawn_rc = unsafe {
+        libc::posix_spawn(
+            &mut child_pid,
+            c_exe.as_ptr(),
+            std::ptr::null(),
+            &attr,
+            argv_ptrs.as_ptr(),
+            env_ptrs.as_ptr(),
+        )
+    };
+    unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+    if spawn_rc != 0 {
+        return Err(format!(
+            "posix_spawn: {}",
+            io::Error::from_raw_os_error(spawn_rc)
+        ));
+    }
+
+    // Verify loaded main executable image BEFORE executing any instruction!
+    let loaded = crate::identity::loaded_image_id(child_pid);
+    if loaded != Some((exp_dev, exp_ino)) {
+        unsafe {
+            libc::kill(child_pid, libc::SIGKILL);
+            let mut st: libc::c_int = 0;
+            libc::waitpid(child_pid, &mut st, 0);
+        }
+        return Err(format!(
+            "loaded image mismatch: expected ({exp_dev},{exp_ino}), got {loaded:?}"
+        ));
+    }
+
+    // Transfer foreground controlling terminal (if owned by caller) before resuming child.
+    let tty_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok();
+    let tty_fd = tty_file.as_ref().map_or(-1, |f| f.as_raw_fd());
+    let caller_pgrp = unsafe { libc::getpgrp() };
+    let mut transferred_tty = false;
+    if tty_fd >= 0 && unsafe { libc::tcgetpgrp(tty_fd) } == caller_pgrp {
+        transferred_tty = unsafe { tcsetpgrp_masked(tty_fd, child_pid) };
+    }
+
+    // Forward termination signals to the child's process group.
+    if let Ok(mut sigs) = signal_hook::iterator::Signals::new([
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGQUIT,
+    ]) {
+        thread::spawn(move || {
+            for sig in sigs.forever() {
+                unsafe { libc::kill(-child_pid, sig) };
+            }
+        });
+    }
+
+    // Resume the verified child.
+    unsafe { libc::kill(-child_pid, libc::SIGCONT) };
+
+    let restore_tty = |transferred: bool, fd: i32, cpid: libc::pid_t, caller: libc::pid_t| {
+        if transferred && fd >= 0 && unsafe { libc::tcgetpgrp(fd) } == cpid {
+            let _ = unsafe { tcsetpgrp_masked(fd, caller) };
+        }
+    };
+
+    loop {
+        let mut st: libc::c_int = 0;
+        let w = unsafe { libc::waitpid(child_pid, &mut st, libc::WUNTRACED) };
+        if w < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            restore_tty(transferred_tty, tty_fd, child_pid, caller_pgrp);
+            return Ok(1);
+        }
+        if libc::WIFSTOPPED(st) {
+            restore_tty(transferred_tty, tty_fd, child_pid, caller_pgrp);
+            // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
+            unsafe { libc::raise(libc::SIGSTOP) };
+            // On resume: recheck foreground ownership before transferring back to child.
+            if transferred_tty && tty_fd >= 0 && unsafe { libc::tcgetpgrp(tty_fd) } == caller_pgrp {
+                let _ = unsafe { tcsetpgrp_masked(tty_fd, child_pid) };
+            }
+            unsafe { libc::kill(-child_pid, libc::SIGCONT) };
+            continue;
+        }
+        restore_tty(transferred_tty, tty_fd, child_pid, caller_pgrp);
+        if libc::WIFEXITED(st) {
+            return Ok(libc::WEXITSTATUS(st));
+        }
+        if libc::WIFSIGNALED(st) {
+            return Ok(128 + libc::WTERMSIG(st));
+        }
+        return Ok(1);
+    }
 }
 
 /// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it
@@ -658,69 +943,460 @@ fn retired(sock: &Path) -> bool {
     true
 }
 
-/// No server: start `nicely serve` (with NICELY_SERVE_ARGS, else the config file's `serve`) detached,
-/// and connect once it listens.
-/// A lock beside the socket serialises racing wrappers, so the ones after the first find it up; the
-/// server's own lock makes sure only one ever serves a socket. Fails at once if the server exits.
-fn autostart(sock: &Path) -> io::Result<UnixStream> {
-    let _ = std::fs::create_dir_all(runtime_dir());
-    let lock = File::create(sock.with_extension("start"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if let Ok(s) = UnixStream::connect(sock) {
-        return Ok(s);
-    }
-    let state = crate::state_dir();
-    std::fs::create_dir_all(&state)?;
-    let log = state.join("serve.log");
-    let args = std::env::var("NICELY_SERVE_ARGS")
+const PROBE_MAX_BYTES: usize = 64 * 1024;
+const FAIL_MARKER_TTL_SECS: u64 = 15;
+
+fn probe_deadline() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NICELY_TEST_DEADLINE_MS")
         .ok()
-        .or_else(|| crate::config::load().serve.clone())
-        .unwrap_or_default();
-    let exe = std::env::current_exe()?;
-    // Linux: a scope of its own, or it lives in the caller's cgroup and dies when that unit (a
-    // gate's service, a terminal's session) is stopped. systemd-run --scope execs it: same pid.
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(5)
+}
+
+fn start_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NICELY_TEST_START_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(30)
+}
+
+/// Runs a probe command in its own process group with a strict wall deadline and 64 KiB output
+/// cap; does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
+pub(crate) fn run_bounded_probe(
+    mut cmd: Command,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pgid = child.id() as i32;
+    let stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut overflow = false;
+
+    let drain_nonblock = |fd: i32, out: &mut Vec<u8>, buf: &mut [u8], overflow: &mut bool| {
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let n = n as usize;
+                if out.len().saturating_add(n) > max_bytes {
+                    *overflow = true;
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            } else {
+                break;
+            }
+        }
+    };
+
+    let status = loop {
+        drain_nonblock(fd, &mut out, &mut buf, &mut overflow);
+        if overflow || Instant::now() >= deadline {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                // One final non-blocking drain of bytes written before exit (ignoring lingering helpers).
+                drain_nonblock(fd, &mut out, &mut buf, &mut overflow);
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                break st;
+            }
+            Ok(None) => {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20));
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut pfd, 1, rem.as_millis() as i32) };
+            }
+            Err(_) => {
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    if overflow || !status.success() || Instant::now() > deadline {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn mise_env_fingerprint(home: &Path) -> String {
+    let mut parts = vec![format!("HOME={}", home.display())];
+    for key in [
+        "MISE_DATA_DIR",
+        "MISE_CONFIG_DIR",
+        "MISE_CACHE_DIR",
+        "MISE_STATE_DIR",
+        "MISE_GLOBAL_CONFIG_FILE",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            parts.push(format!("{key}={v}"));
+        }
+    }
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("NICELY_TEST_MISE") {
+        parts.push(format!("TEST_MISE={v}"));
+    }
+    // Include mtimes of common global mise config paths so config edits recover immediately.
+    let cfg_dir = std::env::var_os("MISE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config/mise"));
+    for candidate in [
+        cfg_dir.join("config.toml"),
+        home.join(".tool-versions"),
+        std::env::var_os("MISE_GLOBAL_CONFIG_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    ] {
+        if !candidate.as_os_str().is_empty()
+            && let Ok(m) = std::fs::metadata(&candidate)
+            && let Ok(mt) = m.modified()
+            && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+        {
+            parts.push(format!("mt:{}={}", candidate.display(), dur.as_nanos()));
+        }
+    }
+    format!("{:016x}", fnv1a_hash(&parts.join("|")))
+}
+
+fn fail_marker_path(sock: &Path, key: &str) -> PathBuf {
+    let h = fnv1a_hash(&format!("{}|{key}", sock.display()));
+    crate::state_dir().join(format!("autostart-fail-{h:016x}.marker"))
+}
+
+fn fail_marker_active(sock: &Path, key: &str) -> bool {
+    let p = fail_marker_path(sock, key);
+    let Ok(m) = std::fs::metadata(&p) else {
+        return false;
+    };
+    let Ok(mt) = m.modified() else {
+        return false;
+    };
+    mt.elapsed()
+        .is_ok_and(|age| age < Duration::from_secs(FAIL_MARKER_TTL_SECS))
+}
+
+fn write_fail_marker(sock: &Path, key: &str) {
+    let p = fail_marker_path(sock, key);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&p, key.as_bytes());
+}
+
+/// Probes `mise which nicely` from `$HOME` with sanitized `MISE_*` env and verifies the returned
+/// single absolute executable path reports a newer `nicely X.Y.Z` version (43-1..43-7).
+fn find_default_binary(sock: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    if home.as_os_str().is_empty() || !home.is_dir() {
+        return None;
+    }
+
+    let lookup_key = format!("lookup_failed:{}", mise_env_fingerprint(&home));
+    if fail_marker_active(sock, &lookup_key) {
+        return None;
+    }
+
+    let deadline = Instant::now() + probe_deadline();
+    let mise_bin = {
+        #[cfg(debug_assertions)]
+        let test_mise = std::env::var("NICELY_TEST_MISE")
+            .ok()
+            .filter(|v| !v.is_empty());
+        #[cfg(not(debug_assertions))]
+        let test_mise: Option<String> = None;
+        test_mise.unwrap_or_else(|| "mise".to_string())
+    };
+
+    let mut c = Command::new(&mise_bin);
+    c.args(["which", "nicely"]).current_dir(&home);
+    // Clear every MISE_* except the five data/config/cache/state vars, and disable auto-install.
+    for (k, _) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        if ks.starts_with("MISE_")
+            && !matches!(
+                ks.as_ref(),
+                "MISE_DATA_DIR"
+                    | "MISE_CONFIG_DIR"
+                    | "MISE_CACHE_DIR"
+                    | "MISE_STATE_DIR"
+                    | "MISE_GLOBAL_CONFIG_FILE"
+            )
+        {
+            c.env_remove(&k);
+        }
+    }
+    c.env("MISE_AUTO_INSTALL", "0");
+
+    let Some(which_out) = run_bounded_probe(c, deadline, PROBE_MAX_BYTES) else {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    };
+    let trimmed = which_out.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    }
+    let cand = PathBuf::from(trimmed);
+    if !cand.is_absolute() {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    }
+    let Ok(meta) = std::fs::metadata(&cand) else {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    }
+    let cand_canon = cand.canonicalize().ok()?;
+    let me_canon = std::env::current_exe().ok()?.canonicalize().ok()?;
+    if cand_canon == me_canon {
+        return None;
+    }
+
+    // Probe `<candidate> --version` within the same 5 s deadline.
+    let mut vc = Command::new(&cand_canon);
+    vc.arg("--version");
+    let Some(ver_out) = run_bounded_probe(vc, deadline, PROBE_MAX_BYTES) else {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    };
+    let ver_line = ver_out.trim_end_matches(['\r', '\n']);
+    if ver_line.contains('\n') || ver_line.contains('\r') {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    }
+    let Some(cand_ver) = ver_line.strip_prefix("nicely ") else {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    };
+    let my_ver = crate::identity::current_version();
+    if !crate::identity::newer(cand_ver, &my_ver) {
+        return None;
+    }
+    Some(cand_canon)
+}
+
+enum AutostartOutcome {
+    Connected(UnixStream),
+    HandOff(i32),
+    Failed(io::Error),
+}
+
+enum StartResult {
+    Connected(UnixStream),
+    /// Server exited 75 (`AlreadyRunning`); caller should keep waiting for the incumbent.
+    IncumbentWon(UnixStream),
+    Failed(io::Error),
+}
+
+fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> StartResult {
     let mut c = if server_scope() {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "-q", "--collect", "--unit"])
             .arg(format!("nicely-serve-{}", std::process::id()))
             .arg("--")
-            .arg(&exe)
+            .arg(exe)
             .env("DBUS_SESSION_BUS_ADDRESS", user_bus());
         c
     } else {
-        Command::new(&exe)
+        Command::new(exe)
+    };
+    let stderr_file = match OpenOptions::new().create(true).append(true).open(log) {
+        Ok(f) => f,
+        Err(e) => return StartResult::Failed(e),
     };
     c.arg("serve")
         .args(args.split_whitespace())
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(OpenOptions::new().create(true).append(true).open(&log)?);
-    // Its own session: the terminal's ^C and hangup are for the task, not the machine's server.
+        .stderr(stderr_file);
     unsafe {
         c.pre_exec(|| {
             libc::setsid();
             Ok(())
         })
     };
-    let mut server = c.spawn()?;
+    let mut server = match c.spawn() {
+        Ok(s) => s,
+        Err(e) => return StartResult::Failed(e),
+    };
+    let timeout = start_timeout();
     let t = Instant::now();
+    let mut exited_code: Option<i32> = None;
     loop {
         if let Ok(s) = UnixStream::connect(sock) {
-            return Ok(s);
+            return if exited_code == Some(75) {
+                StartResult::IncumbentWon(s)
+            } else {
+                StartResult::Connected(s)
+            };
         }
-        if let Some(st) = server.try_wait()? {
-            let e = format!("the server it started exited ({st}); see {}", log.display());
-            return Err(io::Error::other(e));
+        if exited_code.is_none() {
+            match server.try_wait() {
+                Ok(Some(st)) => {
+                    let code = st.code();
+                    if code == Some(75) || code == Some(0) {
+                        // Exit 75: another server holds the lock — keep polling for incumbent (43-15).
+                        // Exit 0: daemonized / forked server (43-11) — keep polling for socket.
+                        exited_code = code;
+                    } else {
+                        return StartResult::Failed(io::Error::other(format!(
+                            "the server it started exited ({st}); see {}",
+                            log.display()
+                        )));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return StartResult::Failed(e),
+            }
         }
-        if t.elapsed() > Duration::from_secs(30) {
-            return Err(io::Error::other(
-                "the server it started isn't listening after 30 s",
+        if t.elapsed() > timeout {
+            if exited_code.is_none() {
+                let _ = server.kill();
+                let _ = server.wait();
+            }
+            return StartResult::Failed(io::Error::other(
+                "the server it started isn't listening before timeout",
             ));
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// No server: start the user's newer default `nicely` (if any) or our own binary detached, and
+/// connect once it listens. Serializes racing wrappers under `<sock>.start` and hands off to the
+/// actual winning incumbent when another binary serves the socket (43-1..43-15).
+fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
+    use std::os::unix::fs::MetadataExt;
+
+    let _ = std::fs::create_dir_all(runtime_dir());
+    let lock = match File::create(sock.with_extension("start")) {
+        Ok(f) => f,
+        Err(e) => return AutostartOutcome::Failed(e),
+    };
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return AutostartOutcome::Failed(io::Error::last_os_error());
+    }
+    // Always check for a live socket first (43-13, 43-14): if another wrapper started a server
+    // while we waited on the lock, hand off to it unless we were already handed off.
+    if let Ok(s) = UnixStream::connect(sock) {
+        drop(lock);
+        if !handed && let Some(id) = other_server(sock) {
+            drop(s);
+            return AutostartOutcome::HandOff(exec_server_binary(&id));
+        }
+        return AutostartOutcome::Connected(s);
+    }
+
+    let state = crate::state_dir();
+    if let Err(e) = std::fs::create_dir_all(&state) {
+        return AutostartOutcome::Failed(e);
+    }
+    let log = state.join("serve.log");
+    let args = std::env::var("NICELY_SERVE_ARGS")
+        .ok()
+        .or_else(|| crate::config::load().serve.clone())
+        .unwrap_or_default();
+
+    // Try a newer default nicely first (unless already handed off or recently failed).
+    if !handed && let Some(cand) = find_default_binary(sock) {
+        let cand_key = std::fs::metadata(&cand)
+            .ok()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!(
+                    "cand:{}:{}:{}:{mt}:{:016x}",
+                    cand.display(),
+                    m.dev(),
+                    m.ino(),
+                    fnv1a_hash(&args)
+                )
+            })
+            .unwrap_or_else(|| format!("cand:{}", cand.display()));
+
+        if !fail_marker_active(sock, &cand_key) {
+            match spawn_and_wait(&cand, sock, &log, &args) {
+                StartResult::Connected(s) | StartResult::IncumbentWon(s) => {
+                    drop(lock);
+                    // Hand off to the ACTUAL winning server's identity (ADR §8 #2).
+                    if let Some(id) = other_server(sock) {
+                        drop(s);
+                        return AutostartOutcome::HandOff(exec_server_binary(&id));
+                    }
+                    return AutostartOutcome::Connected(s);
+                }
+                StartResult::Failed(_) => {
+                    write_fail_marker(sock, &cand_key);
+                }
+            }
+        }
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return AutostartOutcome::Failed(e),
+    };
+    match spawn_and_wait(&exe, sock, &log, &args) {
+        StartResult::Connected(s) | StartResult::IncumbentWon(s) => {
+            drop(lock);
+            if !handed && let Some(id) = other_server(sock) {
+                drop(s);
+                return AutostartOutcome::HandOff(exec_server_binary(&id));
+            }
+            AutostartOutcome::Connected(s)
+        }
+        StartResult::Failed(e) => AutostartOutcome::Failed(e),
     }
 }
 
@@ -1870,5 +2546,21 @@ mod tests {
             "timeout took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn a_probe_past_its_deadline_counts_for_nothing() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "sleep 0.2; echo /bin/true"]);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        assert_eq!(run_bounded_probe(c, deadline, PROBE_MAX_BYTES), None);
+    }
+
+    #[test]
+    fn a_probe_that_floods_its_output_is_cut_off() {
+        let mut c = Command::new("python3");
+        c.args(["-c", "import sys; sys.stdout.write('x' * 200000)"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(run_bounded_probe(c, deadline, PROBE_MAX_BYTES), None);
     }
 }

@@ -1306,6 +1306,7 @@ pub fn main() -> i32 {
         down: Some("connecting".into()),
         ..Default::default()
     };
+    #[cfg(debug_assertions)]
     if let Some((w, h)) = std::env::var("NICELY_TEST_TOP").ok().and_then(|v| {
         let (w, h) = v.split_once('x')?;
         Some((w.parse().ok()?, h.parse().ok()?))

@@ -19,15 +19,21 @@ pub fn fixed() -> Option<&'static Fixed> {
     FIXED.get()
 }
 
-/// Reads the variable and fixes the machine; None when unset. A malformed value is an error naming
-/// it, never ignored: a test that set it would otherwise run on the host after all.
+/// Reads the variable and fixes the machine; None when unset (debug/test builds only).
 pub fn from_env() -> Result<Option<&'static Fixed>, String> {
-    let Some(v) = std::env::var_os(VAR) else {
-        return Ok(None);
-    };
-    let v = v.to_string_lossy();
-    let m = parse(&v).map_err(|e| format!("{VAR}={v:?}: {e}"))?;
-    Ok(Some(FIXED.get_or_init(|| m)))
+    #[cfg(not(debug_assertions))]
+    {
+        Ok(None)
+    }
+    #[cfg(debug_assertions)]
+    {
+        let Some(v) = std::env::var_os(VAR) else {
+            return Ok(None);
+        };
+        let v = v.to_string_lossy();
+        let m = parse(&v).map_err(|e| format!("{VAR}={v:?}: {e}"))?;
+        Ok(Some(FIXED.get_or_init(|| m)))
+    }
 }
 
 /// Parses `cpus=N,mem_avail=MB`: both keys, once each, positive integers, nothing else.

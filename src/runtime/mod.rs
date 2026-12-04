@@ -481,7 +481,7 @@ pub fn serve(
 
         if state.world.lifecycle == ServerLifecycle::Exited {
             if _held_start_lock.is_some() {
-                left_identity();
+                left_identity(&sock);
             } else {
                 leave_cleanup(&sock);
             }
@@ -614,11 +614,11 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
 
 fn leave_cleanup(sock: &Path) {
     let _ = std::fs::remove_file(sock);
-    left_identity();
+    left_identity(sock);
 }
 
-fn left_identity() {
-    identity::remove_if_mine();
+fn left_identity(sock: &Path) {
+    identity::remove_if_mine(sock);
     eprintln!("nicely: server exiting");
 }
 

@@ -1131,6 +1131,12 @@ fn main() {
             print!("{out}");
             println!("{}", config::report().1);
         }
+        Some("--version") => {
+            if args.len() != 1 {
+                usage();
+            }
+            println!("nicely {}", identity::current_version());
+        }
         Some(a) if a.starts_with("--") => exit(wrapper::main(&args, nproc)),
         Some("cpu") => {
             let roots: Vec<i32> = args[1..].iter().filter_map(|a| a.parse().ok()).collect();

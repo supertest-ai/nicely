@@ -355,3 +355,229 @@ fn status_handed_off_answers_itself_and_a_missing_server_binary_is_named() {
         "names the binary and the server: {err}"
     );
 }
+
+#[test]
+fn version_prints_this_binary_and_takes_no_arguments() {
+    let out = Command::new(NICELY).arg("--version").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("nicely {}", env!("CARGO_PKG_VERSION"))
+    );
+    let extra = Command::new(NICELY)
+        .args(["--version", "extra"])
+        .output()
+        .unwrap();
+    assert_eq!(extra.status.code(), Some(64), "{extra:?}");
+}
+
+#[test]
+fn a_socket_path_too_long_fails_closed() {
+    let e = Env::new("longsock");
+    let too_long = e.dir.join("x".repeat(120));
+    let out = e
+        .nicely(Path::new(NICELY), &["--", "touch", "ran"])
+        .env("NICELY_SOCK", &too_long)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(70), "{out:?}");
+    assert!(!e.dir.join("ran").exists(), "task must not run");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("limit"), "{err}");
+
+    let long_rt = e.dir.join("r".repeat(100));
+    let out2 = e
+        .nicely(Path::new(NICELY), &["--", "touch", "ran2"])
+        .env("XDG_RUNTIME_DIR", &long_rt)
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(70), "{out2:?}");
+    assert!(!e.dir.join("ran2").exists(), "task must not run");
+}
+
+#[test]
+fn servers_on_two_sockets_can_share_a_state_dir() {
+    let e = Env::new("two-socks");
+    let s1 = e.dir.join("s1");
+    let s2 = e.dir.join("s2");
+    let mut c1 = e.nicely(Path::new(NICELY), &["serve", "--pool", "2"]);
+    c1.env("NICELY_SOCK", &s1).stderr(Stdio::null());
+    let mut p1 = c1.spawn().unwrap();
+    let mut c2 = e.nicely(&e.other, &["serve", "--pool", "2"]);
+    c2.env("NICELY_SOCK", &s2).stderr(Stdio::null());
+    let mut p2 = c2.spawn().unwrap();
+
+    until("both per-socket identities", || {
+        e.dir.join("s1.identity.json").exists() && e.dir.join("s2.identity.json").exists()
+    });
+    // Client on s1 connects cleanly without being confused by s2 overwriting server.json!
+    let out1 = e
+        .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "ok1"])
+        .env("NICELY_SOCK", &s1)
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out1), "ok1");
+    let out2 = e
+        .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "ok2"])
+        .env("NICELY_SOCK", &s2)
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out2), "ok2");
+
+    let _ = p1.kill();
+    let _ = p1.wait();
+    let _ = p2.kill();
+    let _ = p2.wait();
+}
+
+#[test]
+fn a_default_nicely_newer_than_the_client_starts_the_server_and_hands_off() {
+    let e = Env::new("default-new");
+    let home = e.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    // Wrapper script around `e.other` that reports version 99.0.0 when probed with --version,
+    // and otherwise runs the real `e.other` binary directly (using a real binary for `mise which`).
+    // Actually, pass `e.other` directly with NICELY_TEST_VERSION=99.0.0 on the server/default,
+    // while the client runs with NICELY_TEST_VERSION=0.1.0! Wait: both inherit env unless wrapped.
+    // Use a tiny shell wrapper for fake `mise` that records cwd/args/env and prints `e.other`,
+    // and let `e.other` be our newer default binary (real version >= 0.5.0) while client runs with
+    // NICELY_TEST_VERSION=0.1.0? No, child inherits NICELY_TEST_VERSION too!
+    // Instead, fake `mise` prints a wrapper script? No — for loaded-image verification, let's test
+    // BOTH: fake `mise` pointing to `e.other` with a real compiled binary where client sets
+    // `NICELY_TEST_VERSION=0.0.1` and `e.other` is invoked via a script that unsets `NICELY_TEST_VERSION`!
+    // Wait: if `mise which nicely` returns `cand_script` (exec'ing `e.other` after unsetting
+    // `NICELY_TEST_VERSION`), `e.other` runs as the server and writes `e.other`'s own loaded-image
+    // `(exe_dev, exe_ino)` into `<sock>.identity.json`, so `other_server` sees `e.other` directly
+    // and verified handoff verifies `e.other`'s exact `(exe_dev, exe_ino)`!!
+    let cand = e.dir.join("cand-default");
+    script(
+        &cand,
+        &format!(
+            "#!/bin/sh\nunset NICELY_TEST_VERSION\nexec \"{}\" \"$@\"\n",
+            e.other.display()
+        ),
+    );
+    let mise_log = e.dir.join("mise.log");
+    let fake_mise = e.dir.join("fake-mise");
+    script(
+        &fake_mise,
+        &format!(
+            "#!/bin/sh\nprintf '%s|%s|%s|%s\n' \"$PWD\" \"$*\" \"${{MISE_AUTO_INSTALL-unset}}\" \"${{MISE_EXTRA-unset}}\" > \"{}\"\nprintf '%s\n' \"{}\"\n",
+            mise_log.display(),
+            cand.display()
+        ),
+    );
+
+    let out = e
+        .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "hello"])
+        .env("HOME", &home)
+        .env("NICELY_TEST_VERSION", "0.0.1")
+        .env("NICELY_TEST_MISE", &fake_mise)
+        .env("MISE_EXTRA", "should-be-cleared")
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out), "hello");
+
+    let mlog = fs::read_to_string(&mise_log).unwrap();
+    assert_eq!(
+        mlog.trim(),
+        format!(
+            "{}|which nicely|0|unset",
+            home.canonicalize().unwrap().display()
+        ),
+        "mise cwd, args, and sanitized env: {mlog}"
+    );
+    let id = e.identity().expect("server identity");
+    assert_eq!(id["exe"], canonical(&e.other), "default binary served");
+}
+
+#[test]
+fn hung_helper_and_missing_home_fall_back_to_clients_own_binary() {
+    // 1. Hung mise is cut off at deadline; client starts its own binary.
+    {
+        let e = Env::new("mise-hang");
+        let home = e.dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let hung_mise = e.dir.join("hung-mise");
+        script(&hung_mise, "#!/bin/sh\nsleep 30\n");
+        let t0 = Instant::now();
+        let out = e
+            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own1"])
+            .env("HOME", &home)
+            .env("NICELY_TEST_MISE", &hung_mise)
+            .env("NICELY_TEST_DEADLINE_MS", "200")
+            .output()
+            .unwrap();
+        assert_eq!(ok(&out), "own1");
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        assert_eq!(e.identity().unwrap()["exe"], canonical(Path::new(NICELY)));
+    }
+
+    // 2. Helper holding stdout after mise exits does not stall client.
+    {
+        let e = Env::new("mise-helper");
+        let home = e.dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let helper_mise = e.dir.join("helper-mise");
+        script(
+            &helper_mise,
+            "#!/bin/sh\nsleep 30 &\necho /nonexistent/nicely\n",
+        );
+        let t0 = Instant::now();
+        let out = e
+            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own2"])
+            .env("HOME", &home)
+            .env("NICELY_TEST_MISE", &helper_mise)
+            .output()
+            .unwrap();
+        assert_eq!(ok(&out), "own2");
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "helper stalled probe"
+        );
+    }
+
+    // 3. Missing HOME does not invoke mise at all.
+    {
+        let e = Env::new("no-home");
+        let sentinel = e.dir.join("mise-ran");
+        let fake_mise = e.dir.join("fake-mise");
+        script(
+            &fake_mise,
+            &format!("#!/bin/sh\ntouch \"{}\"\n", sentinel.display()),
+        );
+        let out = e
+            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own3"])
+            .env_remove("HOME")
+            .env("NICELY_TEST_MISE", &fake_mise)
+            .output()
+            .unwrap();
+        assert_eq!(ok(&out), "own3");
+        assert!(!sentinel.exists(), "mise must not run without HOME");
+    }
+
+    // 4. Newer default that cannot serve falls back to client's own binary.
+    {
+        let e = Env::new("cand-fail");
+        let home = e.dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let broken = e.dir.join("broken-default");
+        script(
+            &broken,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'nicely 99.0.0'; exit 0; fi\nexit 2\n",
+        );
+        let fake_mise = e.dir.join("fake-mise");
+        script(
+            &fake_mise,
+            &format!("#!/bin/sh\necho \"{}\"\n", broken.display()),
+        );
+        let out = e
+            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own4"])
+            .env("HOME", &home)
+            .env("NICELY_TEST_MISE", &fake_mise)
+            .output()
+            .unwrap();
+        assert_eq!(ok(&out), "own4");
+        assert_eq!(e.identity().unwrap()["exe"], canonical(Path::new(NICELY)));
+    }
+}
