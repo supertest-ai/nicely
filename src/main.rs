@@ -834,13 +834,15 @@ impl Server {
             .is_some_and(|d| now.saturating_duration_since(since) >= d)
     }
 
-    /// Tokens a waiting lease of this rank may be admitted with: for an interactive lease free ones
-    /// and credit up to `reserve` beyond the pool, else `free_for_lease`.
+    /// Tokens a waiting lease of this rank may be admitted with: `free_for_lease`, and for an
+    /// interactive lease that may take every free token, credit up to `reserve` beyond the pool.
+    /// Credit is exempt from what a reserved head leaves; free tokens aren't.
     fn available(&self, rank: u8) -> usize {
-        if rank == 0 {
+        let free = self.free_for_lease();
+        if rank == 0 && free == self.free.max(0) as usize {
             (self.free + self.reserve as isize).max(0) as usize
         } else {
-            self.free_for_lease()
+            free
         }
     }
 
