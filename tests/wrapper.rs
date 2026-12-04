@@ -1515,10 +1515,12 @@ fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
     );
     let outer = e
         .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .env("MOON_TARGET", "app:outer") // its label, whatever the caller's environment
         .spawn()
         .unwrap();
-    until_listed(&e, "running", "sh");
-    let busy = "dd if=\"${MAKEFLAGS#*fifo:}\" of=/dev/null bs=1 count=1 2>/dev/null; touch leased; exec ./hold";
+    until_listed(&e, "running", "app:outer");
+    // Busy only once it really holds the token.
+    let busy = "dd if=\"${MAKEFLAGS#*fifo:}\" of=/dev/null bs=1 count=1 2>/dev/null && touch leased; exec ./hold";
     let other = e
         .nicely(&["run", "-n", "2", "--", "sh", "-c", busy])
         .spawn()
