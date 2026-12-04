@@ -20,6 +20,11 @@ struct Env {
 impl Env {
     /// A server with its own socket and runtime dir. Short paths: macOS sockets max out at 104 bytes.
     fn new(tag: &str, serve_args: &[&str]) -> Env {
+        Env::with_runtime(tag, serve_args, ".")
+    }
+
+    /// A server whose runtime dir (its leases' fifos) is `runtime` under the test's dir.
+    fn with_runtime(tag: &str, serve_args: &[&str], runtime: &str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("lw-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -27,7 +32,7 @@ impl Env {
             .arg("serve")
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_RUNTIME_DIR", dir.join(runtime))
             .env("XDG_STATE_HOME", &dir) // the event record per test, not the user's
             .env("NICELY_LOG", dir.join("server.jsonl"))
             .env("NICELY_TEST_MACHINE", MACHINE)
@@ -1494,7 +1499,8 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
         .unwrap();
     assert!(finish(c).success());
     let r2 = e.read("r2");
-    assert!(r2.starts_with("2 -j --jobserver-auth=fifo:"), "{r2}");
+    assert!(r2.starts_with("2 -j --jobserver-fds="), "{r2}");
+    assert!(r2.contains(" --jobserver-auth=fifo:"), "{r2}");
     // More than the enclosing task's grant is bounded by it.
     assert_eq!(e.read("r8"), "2");
     let log = e.read("server.jsonl");
@@ -1551,8 +1557,10 @@ fn fifos(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn a_killed_nicely_run_inside_a_task_leaves_nothing_running_or_behind() {
     let e = Env::new("runk", &["--pool", "2", "--mem-budget", "4000"]);
-    let script =
-        format!("{NICELY} run -n 2 -- sh -c 'echo $$ > cmd; exec ./hold' & echo $! > run; wait");
+    // A command that ignores SIGTERM is killed once the grace runs out.
+    let script = format!(
+        "{NICELY} run -n 2 -- sh -c 'trap \"\" TERM; echo $$ > cmd; exec ./hold' & echo $! > run; wait"
+    );
     let outer = e
         .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
         .stderr(Stdio::null()) // the shell reports its killed job
@@ -1576,7 +1584,8 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
     // A missing command, and more tokens than a fifo holds with no enclosing grant to bound them.
     let script = format!(
         "{NICELY} run -n 2 -- ./missing; echo $? > missing; \
-         env -u NICELY_CPUS {NICELY} run -n 1048576 -- true; echo $? > huge"
+         env -u NICELY_CPUS {NICELY} run -n 1048576 -- sh -c 'echo $NICELY_GRANTED > tokens'; \
+         echo $? > huge"
     );
     let outer = e
         .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
@@ -1588,6 +1597,8 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
         (e.read("missing"), e.read("huge")),
         ("127".into(), "0".into())
     );
+    // Without an enclosing grant, bounded by the machine's CPUs (the test's fixed 8).
+    assert_eq!(e.read("tokens"), "8");
     // A command that can't start ends `nicely run` at once; its guardian removes the fifo.
     until("no fifo left", || fifos(&e.dir).is_empty().then_some(()));
 }
@@ -1610,4 +1621,57 @@ fn nicely_run_under_a_runtime_dir_with_a_space_publishes_a_jobserver_make_can_pa
     assert!(!mf.contains("fifo:"), "{mf}");
     // Its one token beyond the implicit one, read through the descriptor MAKEFLAGS names.
     assert_eq!(e.read("tok"), "+", "{mf}");
+}
+
+/// A command that saves MAKEFLAGS in `mf` and reads one token, into `tok`, through the descriptor
+/// `--jobserver-fds` names (all GNU Make 3.81 reads).
+const READ_FDS: &str = "echo \"$MAKEFLAGS\" > mf; fd=${MAKEFLAGS#*--jobserver-fds=}; fd=${fd%%,*}; \
+                        dd if=/dev/fd/$fd of=tok bs=1 count=1 2>/dev/null";
+
+#[test]
+fn a_lease_is_published_as_descriptors_and_as_its_fifo() {
+    let e = Env::new("runl", &["--pool", "2", "--mem-budget", "4000"]);
+    let c = e
+        .nicely(&["run", "-n", "2", "--", "sh", "-c", READ_FDS])
+        .spawn()
+        .unwrap();
+    assert!(finish(c).success());
+    let mf = e.read("mf");
+    assert!(mf.contains(" --jobserver-auth=fifo:"), "{mf}");
+    assert_eq!(e.read("tok"), "+", "{mf}");
+}
+
+#[test]
+fn a_lease_from_a_server_whose_runtime_dir_has_a_space_still_runs() {
+    // The fifo's path ends the server's GRANT line: a space in it is part of the path.
+    let e = Env::with_runtime(
+        "runls",
+        &["--pool", "2", "--mem-budget", "4000"],
+        "server space",
+    );
+    let c = e
+        .nicely(&["run", "-n", "2", "--", "sh", "-c", READ_FDS])
+        .spawn()
+        .unwrap();
+    assert!(finish(c).success());
+    let mf = e.read("mf");
+    assert!(!mf.contains("fifo:"), "{mf}");
+    assert_eq!(e.read("tok"), "+", "{mf}");
+}
+
+#[test]
+fn a_private_fifo_is_removed_when_its_task_ends_even_if_nicely_run_and_its_guardian_were_killed() {
+    // As the macOS memory watchdog does: everything under the task is killed at once. The
+    // command's process group is led by the guardian.
+    let e = Env::new("runw", &["--pool", "2", "--mem-budget", "4000"]);
+    let script = format!(
+        "{NICELY} run -n 2 -- sh -c 'kill -9 $PPID $(ps -o pgid= -p $$); touch killed'; ./hold killed"
+    );
+    let outer = e
+        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .stderr(Stdio::null()) // the shell reports its killed job
+        .spawn()
+        .unwrap();
+    assert!(finish(outer).success());
+    assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
 }

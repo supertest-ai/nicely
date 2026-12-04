@@ -3162,20 +3162,22 @@ pub(crate) mod tests {
         let asked = |_: usize, _: &str| -> (UnixStream, usize, String) {
             panic!("asked the server for a lease")
         };
-        // Its own -n, bounded by the enclosing task's grant (NICELY_CPUS, else the cores).
+        // Its own -n, bounded by the enclosing task's grant (NICELY_CPUS, else the cores), in the
+        // fifo it was given.
+        let at = runtime_dir().join("n1.sock-r2.fifo");
         for (n, bound, want) in [(2, 4, 2), (8, 4, 4)] {
-            let Tokens::Private(mut fifo, got, path) = tokens(n, "gate", true, bound, asked) else {
+            let Tokens::Private(mut fifo, got, path) = tokens(n, "gate", Some(&at), bound, asked)
+            else {
                 panic!("not a private jobserver")
             };
-            assert_eq!(got, want);
+            assert_eq!((got, &path), (want, &at));
             // The command has the implicit token; the fifo holds the rest.
             let mut buf = [0u8; 16];
             assert_eq!(fifo.read(&mut buf).unwrap(), want - 1);
-            assert!(path.starts_with(&dir), "{}", path.display());
         }
         // Outside a governed task it asks the server, for its whole -n.
         let mut conn = Some(UnixStream::pair().unwrap().0);
-        let t = tokens(8, "gate", false, 4, |n, class| {
+        let t = tokens(8, "gate", None, 4, |n, class| {
             assert_eq!((n, class), (8, "gate"));
             (conn.take().unwrap(), 8, "l1.fifo".into())
         });
@@ -3194,34 +3196,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fifo_path_with_a_space_is_published_as_descriptors() {
+    fn a_jobserver_is_published_as_inherited_descriptors_and_as_its_fifo_when_it_can_be() {
         let (_g, dir) = rt_dir("space");
-        // MAKEFLAGS is split on spaces, so a path is published only without one.
+        // Descriptors always: GNU Make 3.81 (macOS's) reads only --jobserver-fds. The fifo last,
+        // where a path can be published (MAKEFLAGS is split on spaces): GNU Make 4.4 and the
+        // jobserver crate take the last --jobserver-auth, and Ninja reads only the fifo form.
         let plain = runtime_dir().join("plain.fifo");
-        let _keep = token_fifo(&plain, 2).unwrap();
-        let (flags, fd) = jobserver_flags(&plain).unwrap();
-        assert_eq!(
-            flags,
-            format!("-j --jobserver-auth=fifo:{}", plain.display())
-        );
-        assert!(fd.is_none());
-
         let spaced = runtime_dir().join("a b.fifo");
-        let _keep = token_fifo(&spaced, 2).unwrap();
-        let (flags, fd) = jobserver_flags(&spaced).unwrap();
-        let mut fd = fd.expect("a descriptor for the child");
-        let n = fd.as_raw_fd();
-        // Both spellings: GNU Make before 4.2 reads --jobserver-fds.
-        assert_eq!(
-            flags,
-            format!("-j --jobserver-fds={n},{n} --jobserver-auth={n},{n}")
-        );
-        // The child inherits it, and it reads the fifo's token.
-        let fl = unsafe { libc::fcntl(n, libc::F_GETFD) };
-        assert_eq!(fl & libc::FD_CLOEXEC, 0);
-        let mut b = [0u8; 1];
-        assert_eq!(fd.read(&mut b).unwrap(), 1);
+        for path in [&plain, &spaced] {
+            let _keep = token_fifo(path, 2).unwrap();
+            let (flags, mut fd) = jobserver_flags(path).unwrap();
+            let n = fd.as_raw_fd();
+            let auth = if path == &plain {
+                format!("fifo:{}", plain.display())
+            } else {
+                format!("{n},{n}")
+            };
+            assert_eq!(
+                flags,
+                format!("-j --jobserver-fds={n},{n} --jobserver-auth={auth}")
+            );
+            // The child inherits it, and it reads the fifo's token.
+            let fl = unsafe { libc::fcntl(n, libc::F_GETFD) };
+            assert_eq!(fl & libc::FD_CLOEXEC, 0);
+            let mut b = [0u8; 1];
+            assert_eq!(fd.read(&mut b).unwrap(), 1);
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_grant_names_its_fifo_with_the_rest_of_the_line() {
+        // The server's runtime dir may have spaces in it.
+        assert_eq!(
+            parse_grant("GRANT 2 /tmp/server space/nicely-501/l1.fifo\n"),
+            Some((2, "/tmp/server space/nicely-501/l1.fifo".to_string()))
+        );
+        assert_eq!(
+            parse_grant("GRANT 2 /run/l1.fifo"),
+            Some((2, "/run/l1.fifo".into()))
+        );
+        assert_eq!(parse_grant("ERR busy"), None);
+        assert_eq!(parse_grant("GRANT x /run/l1.fifo"), None);
     }
 
     pub(crate) static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
