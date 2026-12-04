@@ -201,11 +201,11 @@ pub(crate) type Yields = HashMap<(i32, u64), f64>;
 /// users' processes (root daemons) can't be read (EPERM) and count as competing. Linux has no such
 /// class (nice still takes a share), so nothing yields there. Assumes governed work runs at default QoS.
 #[allow(deprecated)]
-#[cfg_attr(not(target_os = "macos"), allow(unused_variables, unused_mut))]
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 fn yield_counters(table: &HashMap<i32, (i32, f64, u64, i32)>, skip: &HashSet<i32>) -> Yields {
-    let mut y = Yields::new();
     #[cfg(target_os = "macos")]
     {
+        let mut reads = vec![];
         let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
         unsafe { libc::mach_timebase_info(&mut tb) };
         let tick = tb.numer as f64 / tb.denom as f64 / 1e9;
@@ -219,15 +219,29 @@ fn yield_counters(table: &HashMap<i32, (i32, f64, u64, i32)>, skip: &HashSet<i32
                 && unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) }
                     == 0
             {
-                let ticks = ru.ri_cpu_time_qos_background + ru.ri_cpu_time_qos_maintenance;
-                if ticks > 0 {
-                    let start = bi.pbi_start_tvsec * 1_000_000 + bi.pbi_start_tvusec;
-                    y.insert((pid, start), ticks as f64 * tick);
-                }
+                let start = bi.pbi_start_tvsec * 1_000_000 + bi.pbi_start_tvusec;
+                reads.push((
+                    (pid, start),
+                    ru.ri_cpu_time_qos_background + ru.ri_cpu_time_qos_maintenance,
+                ));
             }
         }
+        yields_of(reads, tick)
     }
-    y
+    #[cfg(target_os = "linux")]
+    {
+        Yields::new()
+    }
+}
+
+/// Counters from per-process reads of background + maintenance QoS mach ticks.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn yields_of(reads: impl IntoIterator<Item = ((i32, u64), u64)>, tick: f64) -> Yields {
+    reads
+        .into_iter()
+        .filter(|&(_, ticks)| ticks > 0)
+        .map(|(k, ticks)| (k, ticks as f64 * tick))
+        .collect()
 }
 
 /// Cores of yielding work over `dt` seconds: only processes seen at both ends, never negative.
