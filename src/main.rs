@@ -3199,6 +3199,14 @@ pub(crate) mod tests {
         assert_eq!(yielding_rate(&prev, &cur, 1.0), 0.0);
     }
 
+    #[test]
+    fn a_process_s_first_background_cpu_counts_from_a_zero_read() {
+        // Read at 0 ticks, then at 4 (1 s of 0.25 s ticks): its first second at background counts.
+        let prev = yields_of([((7, 100), 0)], 0.25);
+        let cur = yields_of([((7, 100), 4)], 0.25);
+        assert_eq!(yielding_rate(&prev, &cur, 1.0), 1.0);
+    }
+
     /// A process at background QoS that burns 0.3 s of its own CPU and stops itself reads as
     /// yielding, read once stopped: load only slows it. (`taskpolicy -b` clamps it to background
     /// whatever QoS this test runs at.)
