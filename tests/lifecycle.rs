@@ -180,6 +180,36 @@ fn sigterm_is_a_clean_exit() {
 }
 
 #[test]
+fn stopping_the_server_leaves_a_granted_command_running() {
+    let mut e = Env::new("term-work", &["--pool", "2"]);
+    let task = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "touch running; while [ ! -e go ]; do sleep 0.02; done; touch finished",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until(5, "the granted command starts", || {
+        e.dir.join("running").exists()
+    });
+    assert_eq!(
+        unsafe { libc::kill(e.server.id() as i32, libc::SIGTERM) },
+        0
+    );
+    assert!(e.exited(5).success());
+    fs::write(e.dir.join("go"), "").unwrap();
+    let result = task.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(e.dir.join("finished").exists());
+    e.cleaned_up();
+}
+
+#[test]
 fn an_idle_server_exits_by_itself() {
     let mut e = Env::new("idle", &["--idle-exit", "1"]);
     assert!(e.exited(60).success());
