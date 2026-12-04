@@ -322,9 +322,9 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   takes the fifo (the `jobserver` crate reads the last `--jobserver-auth`). GNU Make 4.0 and 4.1
   read only `--jobserver-fds`, so they use the descriptor. GNU Make 4.2 and 4.3 predate the fifo
   form and refuse it, exiting with an error, as they do on a lease from v0.4.1; they work only
-  when the path has whitespace and the descriptor is named in both places. Ninja
-  doesn't read a descriptor, so under such a path it runs unbounded, and GNU Make 4.4.1 misreads a
-  fifo path with a backslash in it. For those, use a runtime dir (`XDG_RUNTIME_DIR`, else
+  when the path has whitespace and the descriptor is named in both places. Ninja doesn't read a
+  descriptor, so under such a path it uses its own default parallelism, finite but able to exceed
+  the grant, and GNU Make 4.4.1 misreads a fifo path with a backslash in it. For those, use a runtime dir (`XDG_RUNTIME_DIR`, else
   `TMPDIR`) without whitespace or backslashes, as the defaults are. (Moving the fifo to a fixed
   directory under `/tmp` instead would trade this for a shared directory's ownership and symlink
   checks, and the server's lease fifos would have to move too.)
