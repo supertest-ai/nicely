@@ -364,6 +364,7 @@ fn want(
     peers.push(b);
     s.seq += 1;
     let task = Task {
+        client: None,
         want,
         rank: 1,
         class: "gate".into(),

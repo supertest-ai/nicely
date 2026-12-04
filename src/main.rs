@@ -13,7 +13,8 @@
 //! end), credit included, takes only what the head leaves at its reservation to a run of its age
 //! (`Room`), less what earlier leases took, so it never delays or narrows the head. Each pass takes
 //! back tokens from leases over their share before the queue, and running leases grow toward
-//! their share after it, into the same room.
+//! their share after it, into the same room. A request from inside a running task (found by
+//! process ancestry) is an older `nicely run`'s: it is granted at once within that task's grant.
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
@@ -275,6 +276,28 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
         }
     }
     t
+}
+
+/// The pid of the process at the other end of a Unix socket: the one that connected.
+fn peer_pid(s: &UnixStream) -> Option<i32> {
+    let fd = s.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    let pid = {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let (level, name) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID);
+        (unsafe { libc::getsockopt(fd, level, name, (&raw mut pid).cast(), &mut len) } == 0)
+            .then_some(pid)
+    };
+    #[cfg(target_os = "linux")]
+    let pid = {
+        let mut c: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let (level, name) = (libc::SOL_SOCKET, libc::SO_PEERCRED);
+        (unsafe { libc::getsockopt(fd, level, name, (&raw mut c).cast(), &mut len) } == 0)
+            .then_some(c.pid)
+    };
+    pid.filter(|&p| p > 0)
 }
 
 /// Request fields are space-separated: whitespace, `%` and control bytes in a label are %XX.
@@ -633,6 +656,8 @@ enum Ev {
 
 /// A leaf task's CPU + memory grant, held until its connection closes.
 struct Task {
+    /// The wrapper's pid, from its socket: an older `nicely run` inside the task descends from it.
+    client: Option<i32>,
     want: pool::Want,
     rank: u8,
     class: String,
@@ -712,6 +737,9 @@ struct Lease {
     asked: Instant,
     /// A thread is blocked reading this fifo, queued for the next released token.
     taker: bool,
+    /// The task an older `nicely run` runs inside (see `request`): its tokens come out of that
+    /// task's grant, not the pool, so it is never queued, rebalanced or credited back.
+    inside: Option<u64>,
 }
 
 impl Lease {
@@ -915,7 +943,7 @@ impl Server {
     fn in_use(&self) -> usize {
         self.leases
             .values()
-            .filter(|l| l.active())
+            .filter(|l| l.active() && l.inside.is_none())
             .map(|l| l.granted.saturating_sub(l.free_in_fifo()))
             .sum()
     }
@@ -1022,7 +1050,10 @@ impl Server {
     /// (unknown counts as long); a lease is a run of its own, arriving when it asked.
     fn queue(&self) -> Vec<Waiter> {
         let tasks = self.tasks.iter().filter(|(_, t)| t.grant.is_none());
-        let leases = self.leases.iter().filter(|(_, l)| !l.active());
+        let leases = self
+            .leases
+            .iter()
+            .filter(|(_, l)| !l.active() && l.inside.is_none());
         let mut q: Vec<_> = tasks
             .map(|(&id, t)| {
                 let est = if t.est_ms == 0 { u64::MAX } else { t.est_ms };
@@ -1893,6 +1924,7 @@ impl Server {
         let roots: Vec<i32> = self
             .leases
             .values()
+            .filter(|l| l.inside.is_none()) // within its task's tree, counted there
             .filter_map(|l| l.pgid)
             .chain(self.tasks.values().filter_map(|t| t.pgid))
             .collect();
@@ -1938,8 +1970,7 @@ impl Server {
 
     /// Weighted water-filling of the pool over active and waiting leases, capped at `want`.
     fn compute_targets(&mut self) {
-        let mut ids: Vec<u64> = self.leases.keys().copied().collect();
-        ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
+        let ids = self.lease_ids();
         let mut remaining = self.pool;
         let mut open: Vec<u64> = ids.clone();
         for id in &ids {
@@ -1996,9 +2027,81 @@ impl Server {
         self.grow();
     }
 
-    /// Leases in (priority, arrival) order.
+    /// A `nicely run` lease request (REQ). One from inside a running task can only be from an older
+    /// `nicely run` (a newer one there runs on a private jobserver and asks nothing): queued, it
+    /// would wait for CPUs its own task holds, forever if the task holds the pool. So it is
+    /// granted at once, within that task's grant, as a newer one would run.
+    fn request(&mut self, id: u64, want: usize, c: String, stream: UnixStream) {
+        let (rank, weight) = class(&c).unwrap();
+        let inside = peer_pid(&stream).and_then(|p| self.enclosing_task(p));
+        self.seq += 1;
+        self.leases.insert(
+            id,
+            Lease {
+                rank,
+                weight,
+                class: c.clone(),
+                want,
+                granted: 0,
+                target: 0,
+                fifo: None,
+                probe: None,
+                path: PathBuf::new(),
+                stream,
+                pgid: None,
+                done: false,
+                seq: self.seq,
+                asked: Instant::now(),
+                taker: false,
+                inside,
+            },
+        );
+        self.log(format!(
+            "\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want}"
+        ));
+        let Some(task) = inside else { return };
+        let g = want
+            .min(self.tasks[&task].grant.map_or(1, |g| g.cpus))
+            .max(1);
+        if let Err(e) = self.open_fifo(id, g) {
+            let l = self.leases.get_mut(&id).unwrap();
+            let _ = writeln!(l.stream, "ERR {e}");
+            let _ = l.stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        self.log(format!(
+            "\"ev\":\"admit\",\"id\":{id},\"class\":\"{c}\",\"want\":{want},\"granted\":{g},\"inside\":{task}"
+        ));
+    }
+
+    /// The running task whose wrapper `pid` descends from, if any.
+    fn enclosing_task(&self, pid: i32) -> Option<u64> {
+        let procs = proc_table();
+        let mut p = pid;
+        for _ in 0..64 {
+            let found = self
+                .tasks
+                .iter()
+                .find(|(_, t)| t.grant.is_some() && t.client == Some(p));
+            if let Some((&id, _)) = found {
+                return Some(id);
+            }
+            p = procs.get(&p)?.0;
+            if p <= 1 {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Leases in (priority, arrival) order, but those inside a task (`Lease::inside`).
     fn lease_ids(&self) -> Vec<u64> {
-        let mut ids: Vec<u64> = self.leases.keys().copied().collect();
+        let mut ids: Vec<u64> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| l.inside.is_none())
+            .map(|(&id, _)| id)
+            .collect();
         ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
         ids
     }
@@ -2159,7 +2262,9 @@ impl Server {
         }
         if l.active() {
             // Whatever was in flight comes back: the fifo dies with the lease.
-            self.free += l.granted as isize;
+            if l.inside.is_none() {
+                self.free += l.granted as isize;
+            }
             let _ = std::fs::remove_file(&l.path);
         }
         if !l.done
@@ -2496,33 +2601,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                 want,
                 class: c,
                 stream,
-            }) => {
-                let (rank, weight) = class(&c).unwrap();
-                s.seq += 1;
-                s.leases.insert(
-                    id,
-                    Lease {
-                        rank,
-                        weight,
-                        class: c.clone(),
-                        want,
-                        granted: 0,
-                        target: 0,
-                        fifo: None,
-                        probe: None,
-                        path: PathBuf::new(),
-                        stream,
-                        pgid: None,
-                        done: false,
-                        seq: s.seq,
-                        asked: Instant::now(),
-                        taker: false,
-                    },
-                );
-                s.log(format!(
-                    "\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want}"
-                ));
-            }
+            }) => s.request(id, want, c, stream),
             Ok(Ev::Pgid { id, pgid }) => {
                 if let Some(l) = s.leases.get_mut(&id) {
                     l.pgid = Some(pgid);
@@ -2555,6 +2634,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                     "run": info.run, "task": info.task, "est_ms": est_ms,
                 }));
                 let t = Task {
+                    client: peer_pid(&stream),
                     want,
                     rank,
                     class: c,
@@ -3281,6 +3361,7 @@ pub(crate) mod tests {
             seq,
             asked: Instant::now(),
             taker: false,
+            inside: None,
         }
     }
 
@@ -3625,6 +3706,7 @@ pub(crate) mod tests {
             s.tasks.insert(
                 id,
                 Task {
+                    client: None,
                     want,
                     rank: 1,
                     class: "gate".into(),
@@ -3715,6 +3797,7 @@ pub(crate) mod tests {
         s.tasks.insert(
             id,
             Task {
+                client: None,
                 want,
                 rank,
                 class: "gate".into(),
