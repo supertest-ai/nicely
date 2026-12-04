@@ -3859,6 +3859,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn under_outside_load_its_runs_short_setup_tasks_fill_what_the_heads_minimum_leaves() {
+        // As seen live: a first run holds 4 of the 7 (its end unknown), the run's 4..32 check is
+        // the head, and the same run's 1-CPU setup tasks, each 9 ms by its history, waited behind
+        // it on "reservation" with 3 CPUs idle. They're its own run's: they take the 3.
+        let (mut s, mut p) = (grouped(14), vec![]);
+        s.resize(7);
+        group_task(&mut s, &mut p, 1, 1, "A", 4, 0, Some(0));
+        elastic(&mut s, &mut p, 2, "A", (4, 32), 0, None);
+        for id in [3, 4, 5, 6] {
+            group_task(&mut s, &mut p, id, 1, "A", 1, 0, None);
+            s.tasks.get_mut(&id).unwrap().est_ms = 9;
+        }
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+        let ran = [3, 4, 5, 6].iter().filter(|&&id| running(&s, id)).count();
+        assert_eq!((ran, s.free), (3, 0), "the 3 the head's 4 leave, not idle");
+    }
+
+    #[test]
     fn a_rigid_head_is_still_never_delayed_by_a_task_without_history() {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 6, 10, Some(0));
