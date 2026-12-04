@@ -3090,6 +3090,66 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn outside_work_that_yields_never_shrinks_the_pool() {
+        // 14 cores, 8 busy outside, 3 of them at background QoS: the pool gives the competing 5
+        // their share, 14 - 5, where counting all 8 would leave 6.
+        for (yielding, want) in [(3.0, 9), (0.0, 6)] {
+            let mut s = Server::new(14, 0);
+            s.feedback = true;
+            for _ in 0..120 {
+                s.feed(8.0, 0.0, yielding);
+            }
+            assert_eq!(s.pool, want, "{yielding} yielding");
+        }
+    }
+
+    #[test]
+    fn yielding_is_each_processs_background_cpu_over_the_interval() {
+        let y =
+            |v: &[(i32, u64, f64)]| -> Yields { v.iter().map(|&(p, s, c)| ((p, s), c)).collect() };
+        let prev = y(&[(7, 100, 50.0), (8, 100, 10.0)]);
+        // Over a 2 s interval, 7 ran 1.5 s at background QoS (0.75 cores) and 8 none.
+        let cur = y(&[(7, 100, 51.5), (8, 100, 10.0)]);
+        assert_eq!(yielding_rate(&prev, &cur, 2.0), 0.75);
+        // Pid 8 exited and its pid was reused by a process started later: no interval, not 90 s.
+        let cur = y(&[(7, 100, 50.0), (8, 200, 100.0)]);
+        assert_eq!(yielding_rate(&prev, &cur, 1.0), 0.0);
+        // A counter that went back counts nothing.
+        let cur = y(&[(7, 100, 49.0)]);
+        assert_eq!(yielding_rate(&prev, &cur, 1.0), 0.0);
+    }
+
+    /// A process at background QoS that burns 0.3 s of its own CPU and stops itself reads as
+    /// yielding, read once stopped: load only slows it. (`taskpolicy -b` clamps it to background
+    /// whatever QoS this test runs at.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_background_qos_process_counts_as_yielding() {
+        let burn = r#"1 while (times)[0] < 0.3; kill "STOP", $$"#;
+        let mut child = Command::new("taskpolicy")
+            .args(["-b", "perl", "-e", burn])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED) }, pid);
+        assert!(libc::WIFSTOPPED(st), "it ended instead of stopping");
+        let table = proc_table();
+        let yields: f64 = yield_counters(&table, &Default::default())
+            .iter()
+            .filter(|(k, _)| k.0 == pid)
+            .map(|(_, c)| c)
+            .sum();
+        let cpu = table[&pid].1;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            cpu >= 0.3 && yields >= 0.9 * cpu,
+            "cpu {cpu} yielding {yields}"
+        );
+    }
+
+    #[test]
     fn interactive_borrows_within_reserve_and_releases_repay_first() {
         let (_g, dir) = rt_dir("t1");
         let mut peers = vec![];
@@ -4739,6 +4799,7 @@ pub(crate) mod tests {
             "cores_busy",
             "cores_ours",
             "cores_outside",
+            "cores_yielding",
             "mem_reserved_mb",
             "mem_avail_mb",
             "load1",
