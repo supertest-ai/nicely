@@ -1382,6 +1382,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_probe_past_its_deadline_counts_for_nothing() {
+        let mut c = Command::new("echo");
+        c.arg("x");
+        assert_eq!(run_until(c, Instant::now()), None, "not even started");
+        let mut c = Command::new("echo");
+        c.arg("x");
+        let until = Instant::now() + Duration::from_secs(5);
+        assert_eq!(run_until(c, until), Some(b"x\n".to_vec()));
+    }
+
+    #[test]
+    fn a_probe_that_floods_its_output_is_cut_off() {
+        // It exits at once, leaving a writer that never stops on its stdout.
+        let mut c = Command::new("sh");
+        c.args(["-c", "yes &"]);
+        let t = Instant::now();
+        let out = run_until(c, t + Duration::from_secs(2));
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "bounded by the deadline"
+        );
+        assert!(out.is_none_or(|o| o.len() <= 1 << 16), "bounded in bytes");
+    }
+
+    #[test]
     fn the_reaped_peak_covers_a_child_too_quick_for_the_sampler() {
         // A child that touches 600 MB and exits at once: a 200 ms sampler may or may not see it,
         // the kernel's high-water mark for reaped children always does. (The mark is this whole

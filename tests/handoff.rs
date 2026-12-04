@@ -1,6 +1,8 @@
 //! Several versions on one machine: a wrapper hands its request to the running server's own binary,
 //! a newer wrapper replaces an idle older server, and a busy one is never restarted.
 use std::fs;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
@@ -489,13 +491,24 @@ fn a_helper_mise_leaves_holding_its_output_doesnt_hold_up_the_client() {
     let mut c = e.with_mise(&mise);
     as_version(&e, &mut c, "99.0.0");
     c.env("NICELY_TEST_DEADLINE_MS", "30000");
+    // Bounded on its own: a client blocked on the helper would otherwise wait for the fixture.
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let t = Instant::now();
-    let id = e.started(&mut c);
-    assert_eq!(id["exe"], canonical(&e.other));
-    assert!(
-        t.elapsed() < Duration::from_secs(30),
-        "not held up to the deadline"
-    );
+    while child.try_wait().unwrap().is_none() {
+        if t.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("held up by the helper");
+        }
+        sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(e.identity().expect("a server")["exe"], canonical(&e.other));
 }
 
 /// A client asked to run `touch ran` on `sock` must refuse: nothing runs, exit 70, and stderr names
@@ -544,4 +557,126 @@ fn version_prints_this_binary_and_takes_no_arguments() {
         .unwrap();
     assert_eq!(out.status.code(), Some(64));
     assert!(out.stdout.is_empty() && !e.dir.join("ran").exists());
+}
+
+/// A fake default nicely in the copy's directory: `--version` prints `version`, anything else exits 64.
+fn fake_default(e: &Env, version: &str) -> PathBuf {
+    let p = e.dir.join("other/fake");
+    script(
+        &p,
+        &format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{version}'; exit 0; }}\nexit 64\n"),
+    );
+    p
+}
+
+#[test]
+fn a_newer_default_that_cant_serve_falls_back_to_the_clients_own_binary() {
+    let e = Env::new("cant-serve");
+    let fake = fake_default(&e, "nicely 99.0.0");
+    let id = e.started(&mut e.with_mise(&e.mise(&format!("echo {}", canonical(&fake)))));
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+}
+
+#[test]
+fn a_default_with_a_malformed_version_isnt_used() {
+    let e = Env::new("malformed");
+    let fake = fake_default(&e, "nicely 99.0.0.1");
+    let id = e.started(&mut e.with_mise(&e.mise(&format!("echo {}", canonical(&fake)))));
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+}
+
+#[test]
+fn without_a_home_the_default_isnt_looked_for() {
+    let e = Env::new("no-home");
+    let mise = e.mise(&format!("echo {}", canonical(&e.other)));
+    for home in [None, Some(""), Some("/nonexistent")] {
+        let mut c = e.with_mise(&mise);
+        as_version(&e, &mut c, "99.0.0");
+        match home {
+            None => c.env_remove("HOME"),
+            Some(h) => c.env("HOME", h),
+        };
+        let id = e.started(&mut c);
+        assert_eq!(id["exe"], canonical(Path::new(NICELY)), "HOME {home:?}");
+        assert!(
+            !e.dir.join("mise.log").exists(),
+            "mise not asked with HOME {home:?}"
+        );
+        unsafe { libc::kill(id["pid"].as_i64().unwrap() as i32, libc::SIGTERM) };
+        until("the server leaves", || e.identity().is_none());
+    }
+}
+
+#[test]
+fn a_client_waiting_to_start_a_server_hands_off_to_one_started_meanwhile() {
+    let mut e = Env::new("waiter");
+    // Another client is starting a server: it holds the start lock.
+    let lock = fs::File::create(e.dir.join("s.start")).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let client = show(&e, Path::new(NICELY))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It found no server and waits for the lock (it makes the runtime dir just before).
+    until("the client waits", || {
+        fs::read_dir(&e.dir).unwrap().any(|f| {
+            f.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("nicely-")
+        })
+    });
+    // What the other client started: another binary, newer.
+    let other = e.other.clone();
+    let mut c = Command::new(&other);
+    c.args(["serve", "--pool", "2"]).stderr(Stdio::null());
+    e.env(&mut c);
+    as_version(&e, &mut c, "99.0.0");
+    e.server = Some(c.spawn().unwrap());
+    until("the server listens", || {
+        UnixStream::connect(e.dir.join("s")).is_ok()
+    });
+    drop(lock);
+    let out = client.wait_with_output().unwrap();
+    let (args, parent) = ok(&out)
+        .split_once('\n')
+        .map(|(a, p)| (a.to_string(), p.to_string()))
+        .unwrap();
+    assert_eq!(args, "a b||2|unset|");
+    assert!(
+        parent.contains(&*other.display().to_string()),
+        "through its binary: {parent}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
+fn a_nested_socket_path_too_long_fails_closed() {
+    let e = Env::new("nested-long");
+    // A short server socket, but a runtime dir too long for the socket a wrapper makes for nesting.
+    let sun = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
+    let mut long = e.dir.clone();
+    while long.as_os_str().len() < sun {
+        long.push("x".repeat(40));
+    }
+    let out = e
+        .nicely(
+            Path::new(NICELY),
+            &["--", "sh", "-c", &format!("{NICELY} -- touch ran")],
+        )
+        .env("XDG_RUNTIME_DIR", &long)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{err}");
+    assert!(
+        !e.dir.join("ran").exists(),
+        "the nested task must not run: {err}"
+    );
+    assert!(
+        err.contains("bytes, but a socket path must be under"),
+        "{err}"
+    );
+    assert!(err.contains(&*long.display().to_string()), "{err}");
 }

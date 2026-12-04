@@ -21,6 +21,14 @@ impl Dir {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(NICELY);
+        // Nothing inherited from the shell running the tests (NICELY_VERBOSE, NICELY_TEST_*, ...).
+        for (k, _) in std::env::vars_os() {
+            if k.to_str()
+                .is_some_and(|k| k.starts_with("NICELY") || k.starts_with("MISE_"))
+            {
+                c.env_remove(k);
+            }
+        }
         c.args(args)
             .env("NICELY", "1")
             .env("NICELY_SOCK", self.0.join("s"))

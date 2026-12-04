@@ -110,6 +110,16 @@ mod tests {
         assert!(!newer("0.1.0", "0.2.0"));
         assert!(!newer("0.1.0-rc1", "0.1.0"));
         assert!(!newer("garbage", "0.1.0"), "unparsable is never newer");
+        for bad in [
+            "99.0.0.1",
+            "99.0",
+            "+99.0.0",
+            "99.0.0 ",
+            "99.0.0\nx",
+            "99..0",
+        ] {
+            assert!(!newer(bad, "0.1.0"), "{bad:?} is not a version");
+        }
         assert!(newer("0.1.0", "garbage"), "anything beats unparsable");
     }
 
