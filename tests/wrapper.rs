@@ -73,7 +73,6 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")
             .env("XDG_STATE_HOME", &self.dir)
-            .env("XDG_CONFIG_HOME", &self.dir) // memory history per test, not the user's
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
@@ -1166,6 +1165,7 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
 fn status_json(e: &Env) -> serde_json::Value {
     let out = Command::new(NICELY)
         .args(["status", "--json"])
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
         .output()

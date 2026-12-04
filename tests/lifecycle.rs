@@ -522,6 +522,7 @@ fn admission_follows_the_test_machine_not_the_host() {
     let status = || {
         let out = Command::new(NICELY)
             .args(["status", "--json"])
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", e.dir.join("s"))
             .output()
             .unwrap();

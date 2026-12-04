@@ -118,6 +118,7 @@ impl Env {
     fn status(&self) -> serde_json::Value {
         let out = Command::new(NICELY)
             .args(["status", "--json"])
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
             .output()
             .unwrap();
