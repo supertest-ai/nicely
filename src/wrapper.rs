@@ -546,9 +546,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     rc
 }
 
-/// The WANT line's model key: " model=serial:work:spread,..." per run, or nothing.
-pub(crate) fn model_key(m: &[(u64, u64, f64)]) -> String {
-    let runs: Vec<String> = m.iter().map(|(s, p, w)| format!("{s}:{p}:{w}")).collect();
+/// The WANT line's model key: " model=serial:work:spread:workers,..." per run, or nothing.
+pub(crate) fn model_key(m: &[(u64, u64, f64, usize)]) -> String {
+    let runs: Vec<String> = m
+        .iter()
+        .map(|(s, p, w, n)| format!("{s}:{p}:{w}:{n}"))
+        .collect();
     if runs.is_empty() {
         String::new()
     } else {
@@ -1149,7 +1152,7 @@ pub(crate) mod history {
     }
 
     /// How long each finished run says it takes, as (serial ms, parallel CPU-ms, the cores that
-    /// work was spread over), so the server can expect the longest of `serial + work / width` at the
+    /// work was spread over, the workers it had), so the server can expect the longest of `serial + work / width` at the
     /// width it grants (Amdahl), never spread wider than that run was. From a run's wall time T and
     /// CPU time C at the cores it kept busy at once (w, its workers or its peak if lower): its CPU
     /// time is at most all parallel work, p = min(C, T·w) (no more than w cores do in T), and the
@@ -1159,25 +1162,26 @@ pub(crate) mod history {
     /// threads, whatever its width), is all serial. Each run on its own: one run's serial time
     /// with another's spread would say faster than either. Empty without a finished run with a
     /// duration.
-    pub fn model(h: &[Run]) -> Vec<(u64, u64, f64)> {
+    pub fn model(h: &[Run]) -> Vec<(u64, u64, f64, usize)> {
         finished(h)
             .filter(|r| r.dur_ms > 0) // a line from before durations were recorded
             .map(|r| {
                 let (t, workers) = (r.dur_ms as f64, r.workers as f64);
                 let Some(c) = r.cpu_ms.map(|c| c as f64) else {
-                    return (r.dur_ms, 0, 1.0);
+                    return (r.dur_ms, 0, 1.0, r.workers);
                 };
                 let w = r
                     .peak_mc
                     .map_or(workers, |m| m as f64 / 1000.0)
                     .min(workers);
                 if w <= 1.0 || c > t * workers * HEADROOM {
-                    return (r.dur_ms, 0, 1.0);
+                    return (r.dur_ms, 0, 1.0, r.workers);
                 }
                 // Its work spread over w cores fits in its time (more CPU is its own threads, or a
                 // peak read a hair low from its average), so at its own width it takes T, no more.
                 let p = c.min(t * w);
-                ((t - p / w).max(0.0).round() as u64, p.round() as u64, w)
+                let s = (t - p / w).max(0.0).round() as u64;
+                (s, p.round() as u64, w, r.workers)
             })
             .collect()
     }
@@ -1566,19 +1570,31 @@ mod tests {
             vec![(8750, 18_000, 8.0, 8)]
         );
         // At 8 workers it kept 4 busy: its work spread over 4, and never wider.
-        assert_eq!(m(&[run(8, 4000, 10_000, 4000)]), vec![(1500, 10_000, 4.0, 8)]);
+        assert_eq!(
+            m(&[run(8, 4000, 10_000, 4000)]),
+            vec![(1500, 10_000, 4.0, 8)]
+        );
         // 8 s waiting, then 8 CPU-s on 4 cores: at 2 it takes 8 + 4 = 12 s, not the 10 it took.
         assert_eq!(m(&[run(8, 10_000, 8000, 4000)]), vec![(8000, 8000, 4.0, 8)]);
         // Its peak only as high as its average (a short run, or workers the sampler missed), or its
         // wall time rounded down: its work spread over its 8 the whole time, none of it serial.
         // Its work is at most what spread over them in its time: at its own width, its own time.
-        assert_eq!(m(&[run(8, 10_007, 80_000, 7994)]), vec![(0, 79_996, 7.994, 8)]);
+        assert_eq!(
+            m(&[run(8, 10_007, 80_000, 7994)]),
+            vec![(0, 79_996, 7.994, 8)]
+        );
         assert_eq!(m(&[run(8, 1000, 8001, 8000)]), vec![(0, 8000, 8.0, 8)]);
         // Busier than its 2 workers, within the quarter: still 10 s at 2, not 12.
-        assert_eq!(m(&[run(2, 10_000, 24_000, 2400)]), vec![(0, 20_000, 2.0, 2)]);
+        assert_eq!(
+            m(&[run(2, 10_000, 24_000, 2400)]),
+            vec![(0, 20_000, 2.0, 2)]
+        );
         // Busier than its workers, past the quarter (its own threads, whatever its width), on
         // one core, or mostly waiting: all of it serial.
-        assert_eq!(m(&[run(2, 10_000, 60_000, 8000)]), vec![(10_000, 0, 1.0, 2)]);
+        assert_eq!(
+            m(&[run(2, 10_000, 60_000, 8000)]),
+            vec![(10_000, 0, 1.0, 2)]
+        );
         assert_eq!(m(&[run(2, 5000, 100, 50)]), vec![(5000, 0, 1.0, 2)]);
         assert_eq!(m(&[run(1, 5000, 4000, 1000)]), vec![(5000, 0, 1.0, 1)]);
         // Each run on its own, with the width it ran at: the server takes the longest of them at

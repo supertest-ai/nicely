@@ -672,9 +672,9 @@ struct TaskInfo {
     hist_cores: Option<f64>,
     /// The most cores it may use at once, from its history (None: no limit known).
     hist_cap: Option<f64>,
-    /// Its history's model, per run: serial ms, parallel work in CPU-ms, and the cores that work
-    /// was spread over (`history::model`).
-    model: Vec<(u64, u64, f64)>,
+    /// Its history's model, per run: serial ms, parallel work in CPU-ms, the cores that work was
+    /// spread over, and the workers it had (0: unknown, from an older wrapper) (`history::model`).
+    model: Vec<(u64, u64, f64, usize)>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
     wait: bool,
 }
@@ -1132,7 +1132,7 @@ impl Server {
         let ms = i
             .model
             .iter()
-            .map(|&(serial, work, spread)| {
+            .map(|&(serial, work, spread, _)| {
                 let over = (w.max(1) as f64).min(limit).min(spread.max(1.0));
                 serial as f64 + work as f64 / over
             })
@@ -2114,16 +2114,21 @@ impl Server {
     }
 }
 
-/// A WANT line's model: "serial:work:spread" per run, comma-separated; a malformed run is dropped.
-fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
+/// A WANT line's model: "serial:work:spread:workers" per run, comma-separated ("serial:work:spread"
+/// from an older wrapper: workers unknown, 0); a malformed run is dropped.
+fn parse_model(v: &str) -> Vec<(u64, u64, f64, usize)> {
     v.split(',')
         .filter_map(|run| {
             let mut f = run.split(':');
             let (s, p, w) = (f.next()?, f.next()?, f.next()?);
             let w: f64 = w.parse().ok().filter(|w: &f64| w.is_finite())?;
             let (s, p): (u64, u64) = (s.parse().ok()?, p.parse().ok()?);
-            // Exactly three fields, and a run that took some time: anything else is not ours.
-            (f.next().is_none() && (s, p) != (0, 0)).then_some((s, p, w))
+            let n = match f.next() {
+                None => 0,
+                Some(n) => n.parse().ok().filter(|&n| n > 0)?,
+            };
+            // Three or four fields, and a run that took some time: anything else is not ours.
+            (f.next().is_none() && (s, p) != (0, 0)).then_some((s, p, w, n))
         })
         .collect()
 }
