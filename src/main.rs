@@ -872,6 +872,8 @@ struct Server {
     idle_since: Option<Instant>,
     /// The scheduler's clock: None reads the real one; a simulation sets virtual time.
     clock: Option<Instant>,
+    /// The wall clock (epoch ms) at `clock`: None reads the real one.
+    wall: Option<u64>,
 }
 
 /// One placement of the head's start, for judging a task behind it: when the head starts there,
@@ -913,6 +915,7 @@ impl Server {
             idle_exit: None,
             idle_since: None,
             clock: None,
+            wall: None,
         }
     }
 
@@ -5596,28 +5599,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_backfills_head_reservation_is_on_the_wall_clock_of_the_releasing_tasks_end() {
-        // An oversized pool, so the backfill's knee takes a while to work out: the reservation
-        // must still be when the running task is expected to end (10 s after it started), not
-        // that late by the time spent on the record.
-        let n = 400_000;
-        let (mut s, mut p) = (easy(n, 10_000), vec![]);
-        let started_ms = now_ms() as u64;
-        easy_task(&mut s, &mut p, 1, 1, n - 1, 0, 10, Some(0));
-        easy_task(&mut s, &mut p, 2, 1, n, 0, 10, None); // the head: needs every CPU
+    fn a_backfills_head_reservation_is_the_releasing_tasks_end_on_the_paired_wall_clock() {
+        // The clocks read together: W ms on the wall at t0. The running task started 3 s before
+        // and is expected to take 10, so the head is reserved for W + 7 s exactly.
+        let (mut s, mut p) = (easy(8, 10_000), vec![]);
+        let (t0, w) = (Instant::now(), 1_800_000_000_000);
+        (s.clock, s.wall) = (Some(t0), Some(w));
+        easy_task(&mut s, &mut p, 1, 1, 7, 0, 10, Some(0));
+        s.tasks.get_mut(&1).unwrap().started = Some(t0 - Duration::from_secs(3));
+        easy_task(&mut s, &mut p, 2, 1, 8, 0, 10, None); // the head: needs every CPU
         easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, None); // ends long before
-        modelled(&mut s, 3, 5, 0);
-        let t = Instant::now();
         s.schedule_tasks();
-        let took = t.elapsed();
         let d = s.tasks[&3].rec.decision.clone().expect("backfilled");
         assert_eq!(d.backfill_kind, "ends_before_head");
-        let at = d.head_reserved_ms.unwrap() as i64;
-        let want = started_ms as i64 + 10_000;
-        assert!(
-            (at - want).abs() <= 20,
-            "reserved {at}, expected {want} (took {took:?})"
-        );
+        assert_eq!(d.head_reserved_ms, Some(w + 7_000));
     }
 
     #[test]
