@@ -109,13 +109,11 @@ make, cargo and ninja can also take a jobserver from `nicely run [-n N] [--class
 - **On its own** it asks the server for a lease of up to N tokens (default: the CPUs available),
   which the server rebalances while CMD runs. It always needs a server: with `NICELY` unset and no
   server running it fails ("cannot reach server", exit 70) instead of running CMD.
-- **Inside a governed task** (`nicely --cpus 1..16 -- nicely run -- make`) it asks nobody: CMD
-  gets a private jobserver of N tokens, never more than the task's grant. With governing off the
-  outer `nicely` becomes the command, so the inner `nicely run` is on its own again and needs a
-  server.
-- `MAKEFLAGS` names the jobserver twice: as inherited descriptors (`--jobserver-fds=R,W`, which
-  GNU Make 3.81 and later read), then as a fifo (`--jobserver-auth=fifo:PATH`, which GNU Make
-  4.4+, cargo and ninja take). A fifo path with spaces is named by descriptor only.
+- **Not inside a governed task.** `nicely --cpus 1..16 -- nicely run -- make` leases tokens on
+  top of the task's grant, so the build is counted twice and can wait on other leases while its
+  task holds CPUs. Inside a task, pass the grant instead: `make -j{cpus}`.
+- `MAKEFLAGS` names the jobserver as a fifo (`--jobserver-auth=fifo:PATH`), which GNU Make 4.4+,
+  cargo and ninja take. Older GNU Make can't use it.
 
 It takes no `--mem` or placeholders and records no history of its own. `make -j{cpus}` in a
 `nicely --cpus` line works with governing off too; use `nicely run` when you need tokens shared
