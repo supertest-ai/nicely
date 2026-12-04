@@ -1031,11 +1031,13 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
             .find_map(|x| x.strip_prefix(k)?.strip_prefix('='))
             .map(dec)
     };
+    let w = d.decision.ctx.want;
     let mut v = serde_json::json!({
         "run": kv("run").unwrap_or_default(), "task": kv("task").unwrap_or_default(),
         "thread": kv("thread"), "group": f.get(7), "class": f.get(5), "parent": parent,
-        "cpus_min": num(1), "cpus_max": num(2),
-        "mem_per_worker_mb": num(3), "mem_fixed_mb": num(4),
+        // As its wrapper took it: cut to its parent's grant, without memory its parent can't fund.
+        "cpus_min": w.cpu_min, "cpus_max": w.cpu_max,
+        "mem_per_worker_mb": w.mem_per_worker, "mem_fixed_mb": w.mem_fixed,
         "est_ms": num(6), "est_mem_mb": kv("hist").and_then(|v| v.parse::<u64>().ok()),
         "enforce": kv("enforce"),
         "ran": true, "width": d.grant.cpus, "mem_mb": d.grant.mem, "backfill": false,

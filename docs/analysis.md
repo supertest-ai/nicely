@@ -26,7 +26,7 @@ They're scheduled by the wrapper they run under, which sends their record up to 
 | `run`, `task`, `thread`, `group` | Labels: the run (`NICELY_LABEL`, else the git branch, else the directory), the task (`MOON_TARGET`, else `--key`, else the command's name), the T3 Code thread id if set, and the group the scheduler ordered it by (`NICELY_GROUP`, else the nearest `moon` ancestor's pid, else the wrapper's pid). |
 | `parent` | A nested task's parent: the task label of the wrapper whose grant it ran in. Absent for a top-level task. |
 | `class` | `interactive`, `gate` or `background`. |
-| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb` | The request after history was applied: `--cpus A..B`, plus `--mem-per-worker` or `--mem`, replaced by the measured history when there is one. |
+| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb` | The request after history was applied: `--cpus A..B`, plus `--mem-per-worker` or `--mem`, replaced by the measured history when there is one. A nested task's as its wrapper took it: CPUs cut to its parent's grant, and no memory (0) if its parent's couldn't fund its minimum. |
 | `est_ms`, `est_mem_mb` | The history's estimates when it asked: expected duration (0 = unknown), and memory (per worker if it asked per worker, else for the whole task; null = no history). |
 | `ran` | It was granted and started. False: it gave up (or was killed) while queued. |
 | `width`, `mem_mb` | **The width it actually ran at** (the `{cpus}` it got) and the memory granted. Width varies naturally with the load, so `width` against `duration_ms` is how speedup curves can be learned. |
