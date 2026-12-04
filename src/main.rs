@@ -4170,6 +4170,56 @@ pub(crate) mod tests {
         assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(8));
     }
 
+    fn cpus(s: &Server, ids: std::ops::RangeInclusive<u64>) -> Vec<Option<usize>> {
+        ids.map(|id| s.tasks[&id].grant.map(|g| g.cpus)).collect()
+    }
+
+    #[test]
+    fn a_runs_waiting_tasks_share_what_is_free() {
+        // Three 2..8 tasks of one run on 12 CPUs start at 4 each, not at 8, 4 and not at all.
+        let (mut s, mut p) = (grouped(12), vec![]);
+        for id in 1..=3 {
+            elastic(&mut s, &mut p, id, "A", (2, 8), 10, None);
+        }
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=3), [Some(4); 3]);
+        // On 13, the one ahead in the queue takes the CPU left over.
+        let (mut s, mut p) = (grouped(13), vec![]);
+        for id in 1..=3 {
+            elastic(&mut s, &mut p, id, "A", (2, 8), 10, None);
+        }
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=3), [Some(5), Some(4), Some(4)]);
+    }
+
+    #[test]
+    fn a_share_goes_no_wider_than_a_tasks_knee() {
+        // One of them is no faster past 4: the other takes the CPUs it can't use.
+        let (mut s, mut p) = (grouped(12), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        elastic(&mut s, &mut p, 2, "A", (2, 8), 10, None);
+        s.tasks.get_mut(&1).unwrap().info.model = vec![(0, 40_000, 4.0, 8)];
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=2), [Some(4), Some(8)]);
+    }
+
+    #[test]
+    fn an_older_runs_tasks_take_their_shares_before_a_younger_runs() {
+        let (mut s, mut p) = (grouped(12), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 10, None);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=2), [Some(8), Some(4)]);
+        // Three of the older run's fill the machine: the younger run's waits.
+        let (mut s, mut p) = (grouped(12), vec![]);
+        for id in 1..=3 {
+            elastic(&mut s, &mut p, id, "A", (2, 8), 10, None);
+        }
+        elastic(&mut s, &mut p, 4, "B", (2, 8), 10, None);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=4), [Some(4), Some(4), Some(4), None]);
+    }
+
     /// Signals raised in tests reach every supervisor in the process: one test at a time.
     static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
