@@ -184,19 +184,19 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, target)
 }
 
-/// Writes legacy `server.json` first (without dev/ino for backward compatibility with older
-/// clients), then writes authoritative per-socket `<sock>.identity.json` (with loaded-image
-/// dev/ino) so the per-socket file is always at least as recent as `server.json`.
+/// Writes authoritative per-socket `<sock>.identity.json` (with loaded-image dev/ino) first,
+/// then writes legacy `server.json` (without dev/ino for backward compatibility with older
+/// clients) so that once `server.json` is visible, `<sock>.identity.json` is already in place.
 pub fn write(id: &Identity) -> std::io::Result<()> {
+    let sock_id_path = socket_path(Path::new(&id.sock));
+    write_atomic(&sock_id_path, &serde_json::to_vec_pretty(id)?)?;
+
     let legacy = Identity {
         exe_dev: None,
         exe_ino: None,
         ..id.clone()
     };
-    write_atomic(&path(), &serde_json::to_vec_pretty(&legacy)?)?;
-
-    let sock_id_path = socket_path(Path::new(&id.sock));
-    write_atomic(&sock_id_path, &serde_json::to_vec_pretty(id)?)
+    write_atomic(&path(), &serde_json::to_vec_pretty(&legacy)?)
 }
 
 /// Removes both `<sock>.identity.json` and legacy `server.json` if owned by this process.
@@ -234,7 +234,7 @@ pub fn live(sock: &Path) -> Option<Identity> {
             if sid.pid == lid.pid
                 && (lid.version != sid.version || lid.exe != sid.exe)
                 && let (Some(st), Some(lt)) = (smt, lmt)
-                && lt > st
+                && lt >= st
             {
                 Some(lid)
             } else {

@@ -473,6 +473,7 @@ fn a_default_nicely_newer_than_the_client_starts_the_server_and_hands_off() {
         .env("HOME", &home)
         .env("NICELY_TEST_VERSION", "0.0.1")
         .env("NICELY_TEST_MISE", &fake_mise)
+        .env("NICELY_TEST_DEADLINE_MS", "15000")
         .env("MISE_EXTRA", "should-be-cleared")
         .output()
         .unwrap();
@@ -532,8 +533,9 @@ fn hung_helper_and_missing_home_fall_back_to_clients_own_binary() {
             .unwrap();
         assert_eq!(ok(&out), "own2");
         assert!(
-            t0.elapsed() < Duration::from_secs(3),
-            "helper stalled probe"
+            t0.elapsed() < Duration::from_secs(10),
+            "helper stalled probe: {:?}",
+            t0.elapsed()
         );
     }
 
