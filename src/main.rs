@@ -3019,6 +3019,9 @@ fn main() {
             // Competing cores once a second, as feedback measures them: run it with nothing
             // governed running for --baseline.
             let secs: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30);
+            if secs == 0 {
+                usage();
+            }
             let mut v = Vec::with_capacity(secs);
             let mut prev = (Instant::now(), cpu_sample(&[]));
             for _ in 0..secs {
