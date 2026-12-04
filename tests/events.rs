@@ -83,6 +83,23 @@ impl Env {
             .unwrap()
     }
 
+    /// The numbers on the first line of a task's history.
+    fn history(&self, key: &str) -> Vec<u64> {
+        let f = fs::read_dir(self.dir.join("nicely/mem"))
+            .unwrap()
+            .map(|d| d.unwrap().path())
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with(&format!("{key}-"))
+            })
+            .unwrap_or_else(|| panic!("history for {key}"));
+        let text = fs::read_to_string(f).unwrap();
+        let line = text.lines().next().unwrap_or_default();
+        line.split_whitespace()
+            .filter_map(|v| v.parse().ok())
+            .collect()
+    }
+
     fn status(&self) -> serde_json::Value {
         let out = Command::new(NICELY)
             .args(["status", "--json"])
@@ -293,28 +310,12 @@ fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
         "recorded {cpu} ms, the shell counted {shell} ms: {v}"
     );
     // Its history has the most cores it kept busy at once (milli-cores), never below its average.
-    let dir = e.dir.join("nicely/mem");
-    let f = fs::read_dir(&dir)
-        .unwrap()
-        .map(|d| d.unwrap().path())
-        .find(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("burn-")
-        })
-        .expect("history for burn");
-    let line = fs::read_to_string(f).unwrap();
-    let n: Vec<u64> = line
-        .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    let [_, _, dur, cpu, peak] = n[..] else {
-        panic!("history line {line:?}")
+    let [_, _, dur, cpu, peak] = e.history("burn")[..] else {
+        panic!("history for burn")
     };
     assert!(
         peak >= cpu * 1000 / dur.max(1),
-        "peak {peak} below the average: {line:?}"
+        "peak {peak} below the average: {cpu} ms over {dur} ms"
     );
 
     // The next run of the same task: its CPU time shows while it runs, with what history learned.
@@ -352,6 +353,33 @@ fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
     assert!(hist.is_some_and(|c| c > 0.0), "{seen}");
     let mut spin = spin;
     assert!(spin.wait().unwrap().success());
+}
+
+#[test]
+fn a_burst_is_recorded_as_its_peak_not_its_average() {
+    let e = Env::new("burst", &["--pool", "4", "--mem-budget", "4000"]);
+    // Two cores busy for 1.5 s, by the clock, then idle for 3 s: on average under one core, at
+    // its peak two (fewer on a busy machine, but the ratio holds: both scale with its share).
+    let burn = "perl -MTime::HiRes=time -e '$t = time + 1.5; 1 while time < $t'";
+    let script = format!("{burn} & {burn} & wait; sleep 3");
+    let out = e
+        .nicely(&["--cpus", "2", "--key", "burst", "--", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    e.task("burst");
+    let [_, _, dur, cpu, peak] = e.history("burst")[..] else {
+        panic!("history for burst")
+    };
+    let average = cpu * 1000 / dur.max(1);
+    assert!(
+        peak >= 2 * average,
+        "peak {peak} mc against an average of {average} mc over {dur} ms"
+    );
 }
 
 #[test]

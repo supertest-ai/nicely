@@ -1356,6 +1356,22 @@ mod tests {
     }
 
     #[test]
+    fn a_run_capped_at_its_limit_keeps_the_cap() {
+        // Peaked at 4 of 8, so capped at 5; at 5 it peaks at 4 again (busy within the quarter) and
+        // the cap stays. Run after run: not just once in every ten.
+        assert_eq!(history::cap(&[peaked(8, 4000), peaked(5, 4000)]), Some(5.0));
+        let h = [
+            peaked(8, 4000),
+            peaked(5, 4000),
+            peaked(5, 3900),
+            peaked(5, 4000),
+        ];
+        assert_eq!(history::cap(&h), Some(5.0));
+        // Past the most the wider run kept busy: it may use more, so no limit is known.
+        assert_eq!(history::cap(&[peaked(8, 4000), peaked(5, 4800)]), None);
+    }
+
+    #[test]
     fn an_idle_or_no_op_run_never_caps_a_busy_one() {
         // A no-op build at 8 never got past one core: it says nothing about a full build at 2.
         assert_eq!(history::cap(&[peaked(2, 2000), peaked(8, 800)]), None);
