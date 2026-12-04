@@ -5250,7 +5250,7 @@ pub(crate) mod tests {
     }
 
     /// The fields a task record adds for its decision: present in every record, null when unknown.
-    const DECISION: [&str; 18] = [
+    const DECISION: [&str; 19] = [
         "arrival_ms",
         "free_at_grant",
         "pool_at_grant",
@@ -5261,6 +5261,7 @@ pub(crate) mod tests {
         "room_mem_mb",
         "mem_budget_mb",
         "cpus_nominal",
+        "mem_floor_cpus",
         "pred_ms_at_width",
         "pred_ms_at_min",
         "knee",
@@ -5356,7 +5357,7 @@ pub(crate) mod tests {
             room_cpus: n("room_cpus").unwrap(),
             room_mem: n("room_mem_mb"),
             budget: n("mem_budget_mb"),
-            nominal: n("cpus_nominal"),
+            nominal: n("mem_floor_cpus"),
         }
     }
 
@@ -5433,6 +5434,20 @@ pub(crate) mod tests {
         s.resize(5);
         add_task(&mut s, &mut p, 1, 1, range(6, 8, 0), 30, None);
         out.extend(decided(s, "clamped"));
+        // FIFO clamps an interactive minimum to the pool and the reserve it may use (4 + 1), and
+        // keeps the memory of as many workers as the machine and that reserve hold (8 + 1).
+        let (mut s, mut p) = (server(8, 1), vec![]);
+        s.resize(4);
+        add_task(&mut s, &mut p, 1, 0, range(10, 12, 100), 30, None);
+        let clamped = decided(s, "interactive");
+        assert_eq!(
+            (&clamped[0]["width"], &clamped[0]["mem_mb"]),
+            (&serde_json::json!(5), &serde_json::json!(900)),
+            "{clamped:?}"
+        );
+        assert_eq!(clamped[0]["cap_reason"], "pool", "{clamped:?}");
+        assert_eq!(clamped[0]["cpus_nominal"], 8, "{clamped:?}");
+        out.extend(clamped);
         // FIFO: simultaneous arrivals share what is free.
         let (mut s, mut p) = (server(8, 0), vec![]);
         for id in 1..=3 {
@@ -5444,7 +5459,11 @@ pub(crate) mod tests {
         let mut reasons = std::collections::BTreeSet::new();
         for v in &out {
             let width = v["width"].as_u64().map(|w| w as usize);
-            assert_eq!(pool::decide(&context_of(v)), width, "{v}");
+            let c = context_of(v);
+            assert_eq!(pool::decide(&c), width, "{v}");
+            // And its memory, as the record documents it.
+            let mem = pool::mem_at(&c.want, width.unwrap(), c.nominal, c.budget);
+            assert_eq!(v["mem_mb"].as_u64(), Some(mem as u64), "{v}");
             kinds.insert(v["backfill_kind"].as_str().unwrap().to_string());
             reasons.insert(v["cap_reason"].as_str().unwrap().to_string());
         }

@@ -11,7 +11,7 @@ const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 /// What a task record says about the decision that granted it: in every record, null if unknown.
-const DECISION: [&str; 18] = [
+const DECISION: [&str; 19] = [
     "arrival_ms",
     "free_at_grant",
     "pool_at_grant",
@@ -22,6 +22,7 @@ const DECISION: [&str; 18] = [
     "room_mem_mb",
     "mem_budget_mb",
     "cpus_nominal",
+    "mem_floor_cpus",
     "pred_ms_at_width",
     "pred_ms_at_min",
     "knee",
@@ -330,6 +331,7 @@ fn nested_tasks_are_recorded_with_their_parent_at_every_depth() {
             "room_mem_mb",
             "mem_budget_mb",
             "cpus_nominal",
+            "mem_floor_cpus",
         ] {
             assert!(v[k].is_null(), "{k}: {v}");
         }

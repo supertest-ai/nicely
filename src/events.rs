@@ -193,6 +193,7 @@ mod tests {
             "room_mem_mb",
             "mem_budget_mb",
             "cpus_nominal",
+            "mem_floor_cpus",
             "pred_ms_at_width",
             "pred_ms_at_min",
             "knee",
