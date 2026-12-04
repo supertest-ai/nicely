@@ -2823,17 +2823,8 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
     }
     // Inside a task the command stays in our process group, the task's: the task's own teardown
     // (the server's stop of its group, the watchdog, its scope) reaches it whatever becomes of us.
-    let rc = supervise(
-        c,
-        private.is_none(),
-        |_| {},
-        |line| {
-            if let Some(s) = &lease {
-                let _ = writeln!(&*s, "{line}");
-            }
-        },
-    )
-    .0;
+    let up = wrapper::Up::new(lease, String::new());
+    let rc = supervise(c, private.is_none(), |_| {}, |line| up.send(line)).0;
     if let Some(p) = &private {
         let _ = std::fs::remove_file(p);
     }

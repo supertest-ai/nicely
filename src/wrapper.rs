@@ -362,10 +362,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         }),
         Condvar::new(),
     ));
-    let up = Up {
-        stream: Arc::new(Mutex::new(stream)),
-        parent: task_label,
-    };
+    let up = Up::new(stream, task_label);
     if let Ok(l) = UnixListener::bind(&sub) {
         let (nest, up) = (nest.clone(), up.clone());
         thread::spawn(move || serve_nested(l, grant, nest, up));
@@ -866,15 +863,36 @@ struct Nested {
 /// Where nested tasks' records go: the connection this wrapper's own grant came from (the server's,
 /// or its parent wrapper's), and this wrapper's task label, their parent.
 #[derive(Clone)]
-struct Up {
+pub(crate) struct Up {
     stream: Arc<Mutex<Option<UnixStream>>>,
     parent: String,
 }
 
+/// How long a line going up may wait on a peer that reads nothing, before the connection is
+/// given up: the command's exit is reaped only after DONE is sent.
+const UP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl Up {
-    fn send(&self, line: &str) {
-        if let Some(s) = self.stream.lock().unwrap().as_mut() {
-            let _ = s.write_all(format!("{}\n", line.trim_end()).as_bytes());
+    pub(crate) fn new(stream: Option<UnixStream>, parent: String) -> Up {
+        if let Some(s) = &stream {
+            let _ = s.set_write_timeout(Some(UP_WRITE_TIMEOUT));
+        }
+        Up {
+            stream: Arc::new(Mutex::new(stream)),
+            parent,
+        }
+    }
+
+    /// Sends `line`; one the peer doesn't take in time closes the connection, which the peer
+    /// takes as the end.
+    pub(crate) fn send(&self, line: &str) {
+        let mut stream = self.stream.lock().unwrap();
+        if let Some(s) = stream.as_mut()
+            && s.write_all(format!("{}\n", line.trim_end()).as_bytes())
+                .is_err()
+        {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            *stream = None;
         }
     }
 }
