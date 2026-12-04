@@ -75,9 +75,10 @@ the whole machine is doing.
   head of the queue's doesn't, it gets a reservation: the earliest time, from running tasks'
   expected ends, by which enough CPUs and memory come back. A later task may start now, at the
   widest width that fits, only if it's then expected to end before that time; or at the widest
-  width that fits in what the head won't need. So CPUs stay idle only while every waiting task
-  would delay the head. A task with no duration history never jumps the head on time, so the head
-  can't be starved.
+  width that fits in what the head's minimum leaves then: if it runs on, the head still starts on
+  time, narrower by what it holds. So a first run, with no duration to judge by, waits only for a
+  head that needs every CPU coming back, CPUs stay idle only while every waiting task would delay
+  the head, and the head can't be starved.
 - **Runs finish in arrival order.** Each `moon run` (or `NICELY_GROUP`) is a run. Runs are ordered
   oldest first, and within a run the longest expected task goes first (Graham's LPT rule). So one
   agent's check isn't stretched by another's small tasks filling every gap.
@@ -256,7 +257,8 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **Starting narrow is final for that run.** A task that starts at its minimum because that's what's
   free stays there after more CPUs come back (its next run gets its width back). A range's bottom
   is what it may be started at.
-- **Backfilling needs duration history.** A task's first run never jumps the head on time.
+- **Backfilling on time needs duration history.** A first run only fills what the head's minimum
+  leaves, so behind a single-width head that needs every returning CPU it waits.
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.
 - **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.
