@@ -116,7 +116,10 @@ UNION ALL BY NAME
 SELECT NULL::DOUBLE AS cores_yielding, NULL::VARCHAR AS pool_reason,
        NULL::DOUBLE AS cores_competing_ema, NULL::BIGINT AS arrival_ms,
        NULL::BIGINT AS pred_ms_at_width, NULL::BIGINT AS knee, NULL::VARCHAR AS cap_reason,
-       NULL::VARCHAR AS backfill_kind
+       NULL::VARCHAR AS backfill_kind,
+       -- What query 6 reads of each kind, for a log with samples and no tasks yet, or the other way.
+       NULL::BOOLEAN AS ran, NULL::BIGINT AS wait_ms, NULL::BIGINT AS start_ms, NULL::JSON AS wait_by,
+       NULL::BOOLEAN AS mem_backstop, NULL::BIGINT AS cpus_pool, NULL::BIGINT AS cpus_nominal
 WHERE false;
 ```
 
@@ -125,7 +128,8 @@ keep the queries working from the first day. `sample_size = -1` reads every line
 columns, not just the first ones, so a field that first appears deep in a month file (after an
 upgrade) is still found. A field added since the oldest logs would be missing altogether over logs
 that predate it; the `UNION ALL BY NAME` declares the ones the queries use (`cores_yielding`, and
-the pool controller's and decision fields, all added after 0.4.1), so they read as null there.
+the pool controller's and decision fields, all added after 0.4.1), so they read as null there, and
+the fields query 6 joins on, so it runs over a log with only one kind.
 
 ### 1. The knee per task: width against duration
 
