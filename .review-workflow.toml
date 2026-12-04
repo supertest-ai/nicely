@@ -1,0 +1,162 @@
+# Repository review configuration for supertest-ai/nicely (supertest-ai/review-workflow).
+# Both routing ([local_convergence]) and prompt rules ([prompts]) are read from
+# branch_base (origin/main at fork point), so unmerged changes here apply only
+# after merge and a PR changing this file runs under the base branch's config
+# (or package defaults before this file lands).
+
+[local_convergence]
+# No frontend, so no design specialist.
+full_specialists = [
+  "security",
+  "compliance",
+  "behavior",
+  "runtime",
+  "schema",
+  "tests",
+  "economy",
+  "coherence",
+  "architecture",
+  "clarity",
+]
+default_specialists = ["behavior", "tests"]
+light_specialists = ["security", "behavior"]
+
+[local_convergence.escape_hatches]
+max_files_before_full = 20
+max_changed_lines_before_full = 500
+max_production_additions_before_full = 200
+new_production_files = "full"
+
+# Rules add up: a change gets every specialist of every rule it matches.
+
+[[local_convergence.rules]]
+name = "documentation"
+match = "all"
+paths = ["*.md", "**/*.md"]
+specialists = ["coherence"]
+
+[[local_convergence.rules]]
+name = "rust"
+paths = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "rust-toolchain"]
+specialists = ["behavior", "runtime", "tests", "economy", "coherence", "architecture"]
+
+# Task-side syntax, the off path, the wire protocol, server.json and hand-off.
+[[local_convergence.rules]]
+name = "compatibility and versions"
+paths = [
+  "src/main.rs",
+  "src/wrapper.rs",
+  "src/identity.rs",
+  "tests/compat.rs",
+  "tests/handoff.rs",
+  "tests/lifecycle.rs",
+  "tests/autostart.rs",
+]
+specialists = ["security", "schema"]
+
+# What the server records and reports: the event record and `nicely status --json`.
+[[local_convergence.rules]]
+name = "event record and status"
+paths = ["src/events.rs", "src/snapshot.rs", "tests/events.rs"]
+specialists = ["compliance", "schema"]
+
+[[local_convergence.rules]]
+name = "otel recipe"
+paths = ["docs/otel/**", "tests/otel/**", "docs/analysis.md"]
+specialists = ["security", "compliance", "behavior", "tests", "coherence"]
+
+[[local_convergence.rules]]
+name = "repo tooling"
+paths = [".github/**", "tools/**", "mise.toml", ".review-workflow.toml"]
+specialists = ["security", "behavior", "runtime", "tests", "economy", "coherence"]
+
+# nicely's own review prompt text, replacing the package's repository-agnostic
+# defaults block by block (review_workflow.prompt.RepositoryRules). Like routing
+# above, read from branch_base (origin/main at fork point).
+[prompts]
+review_rules = '''
+- Speculative hardening is not a finding: a guard against an input, caller or
+  misuse that nothing in this repository produces, or flexibility nothing
+  requires.
+- Ask for a test only when you can name the runtime failure it would catch. A
+  request to pin a literal the code defines, to test a third-party, CLI or
+  framework guarantee, or to witness a failure that is already loud is not a
+  finding. Report the risk, if it is real, without asking for the test.
+- Threat model (README.md): nicely governs one user's own tasks. It is not a
+  security boundary against that user: any of their processes can talk to the
+  socket, edit `$XDG_STATE_HOME/nicely`, or run a command ungoverned. Judge
+  changes on accident paths (a wrapper killed with SIGKILL, a version mismatch,
+  a loaded machine, a crashed server), never on a same-user caller cheating.
+  Exposure to OTHER users (socket directory, fifos, state files) is in scope.
+- Grant accounting (README.md, src/main.rs): every CPU grant, memory grant and
+  jobserver token is returned exactly once: when the command exits, and when
+  the client's socket closes without DONE (the server reclaims it and SIGTERMs
+  the process group). Nested wrappers subdivide their parent's grant and never
+  take from the machine's pool. A path that leaks, double-returns or
+  double-counts a grant or token is a blocking bug.
+- Compatibility (CONTRIBUTING.md): the task-side syntax (`--cpus`,
+  `--mem-per-worker`, `--mem`, `--class`, `--key`, `--`, `{cpus}`,
+  `{workers}`, `{mem}`) is additive-only, forever. A line in the
+  `tests/compat.rs` corpus is never edited or deleted. With `NICELY` unset or
+  not `1`, nicely `execv`s the command at the capped width with the same pid
+  and exit code, and uses no server, socket, output or history.
+- Versions (CONTRIBUTING.md): `server.json` keeps `pid`, `version`,
+  `protocol`, `exe` and `sock`. A new wire line is safe for an older hop to
+  ignore, or it bumps `identity::PROTOCOL`. A wrapper never runs ungoverned
+  when it cannot hand off. `SHUTDOWN_IF_IDLE` is honoured only with nothing
+  granted or waiting and no other client connected or connecting.
+- Enforcement (README.md): on Linux each task runs in its own systemd user
+  scope (`CPUQuota`, `MemoryMax` with swap off), and the server in a scope of
+  its own so stopping the caller's unit does not take it down; on macOS a
+  watchdog enforces the same memory cap. Priority classes act only in the queue:
+  a governed task keeps its caller's OS scheduling priority (`nice` / QoS) and
+  is never demoted below ungoverned work.
+- Event record and status (CONTRIBUTING.md, docs/analysis.md): record fields
+  are only ever added; `nicely status --json` changes carry a `schema` bump.
+- OTel recipe privacy (docs/analysis.md): only allowlisted attributes of the
+  documented types leave the machine; `task`, `run`, `group` and `host.name`
+  are sent only as salted SHA-256 hashes; the Collector refuses to start
+  without `NICELY_SALT`; the body (the raw line) is never sent; nothing logs a
+  plain label or the salt. A new record field is not shipped until it is added
+  to the allowlist and to `tests/otel/check.py`.
+- Tests (CONTRIBUTING.md): no test waits a fixed time for an ordering; it waits
+  for a condition or injects the clock. A verdict depends only on the code:
+  e2e servers run on `NICELY_TEST_MACHINE`. A scheduling change shows the
+  `src/sim.rs` benchmark before and after.'''
+
+[prompts.specialists]
+security = '''
+Focus exclusively on accidental safety boundaries in changed code, within
+nicely's threat model (the repository rules): it governs one user's tasks and
+is not a boundary against that user.
+- Other users reaching this user's socket, fifos, server.json, history or event
+  record: a directory or file created with a wider mode, or under a shared path
+  without the uid in it.
+- Signals or kills reaching the wrong process: a stale pid, a process group
+  that is not the task's, a scope or cgroup that is not the task's.
+- A wrapper running its command ungoverned when governing is on and it cannot
+  reach or hand off to the server.
+- Command or argument injection in `systemd-run`/`systemctl` invocations,
+  placeholder substitution, or shell helpers in `tools/` and `.github/`.
+- Secrets (`NICELY_SALT`, tokens) or plain labels leaking into logs, the
+  Collector's output, CI logs, or widened CI workflow permissions.
+
+NOT YOURS TO FLAG:
+- The same user forging requests, editing state files, or running a command
+  without nicely. The repository rules place those outside the threat model.
+
+If the diff does not touch file or socket creation, process signalling,
+subprocess invocation, the OTel recipe, or CI workflows, return no findings.'''
+
+[prompts.triage_concerns]
+security = '''
+Engage when the diff creates or changes the mode of a socket, fifo or state
+file; signals or kills processes, groups or scopes; invokes `systemd-run`,
+`systemctl` or a shell; changes what the OTel recipe sends or logs; or widens
+CI workflow permissions or token exposure. Do not engage for a same-user
+caller cheating, which the repository rules place outside the threat model.'''
+compliance = '''
+Engage when the diff adds or changes a field of the event record, the status
+JSON, or the OTel recipe's allowlist, hashing, salt handling, log level or
+exporters, or when it writes a label (task key, run label, branch, directory,
+host name, thread id (`T3CODE_THREAD_ID`)) somewhere new.'''
