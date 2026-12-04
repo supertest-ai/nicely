@@ -226,11 +226,12 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
             "--",
             "sh",
             "-c",
-            "echo $$ > pid; exec sleep 300",
+            "sh -c 'trap \"touch worker-stopped; exit 0\" TERM; touch worker-ready; +             for i in $(seq 1 1000); do sleep 0.02; done' & echo $$ > pid; wait",
         ])
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("pid"));
+    wait_for(&e.dir.join("worker-ready"));
     let b = e
         .nicely(&["--cpus", "1", "--key", "b", "--", "true"])
         .spawn()
@@ -245,6 +246,7 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     until("orphaned command stopped", || {
         (unsafe { libc::kill(pid, 0) } != 0).then_some(())
     });
+    wait_for(&e.dir.join("worker-stopped"));
 }
 
 #[test]
