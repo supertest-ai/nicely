@@ -4205,6 +4205,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn backfills_with_no_duration_in_later_passes_never_take_what_the_head_waits_for() {
+        // One task holds 4 of 8 for 10 s; the head needs 5, so it waits for it. First runs that
+        // arrive one pass at a time may share the 3 its 5 leaves then, never take more.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 4, 10, Some(0));
+        group_task(&mut s, &mut p, 2, 1, "A", 5, 0, None); // no duration either: first by arrival
+        for id in [3, 4, 5, 6] {
+            group_task(&mut s, &mut p, id, 1, "A", 1, 0, None);
+            s.schedule_tasks();
+        }
+        assert!(!running(&s, 2));
+        assert!(
+            s.free + 4 >= 5,
+            "the head fits when the first ends: {} free",
+            s.free
+        );
+    }
+
+    #[test]
     fn cpus_released_at_one_moment_count_together() {
         let (mut s, mut p) = (grouped(8), vec![]);
         let at = Instant::now();
