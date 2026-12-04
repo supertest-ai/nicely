@@ -7,7 +7,10 @@
 //! benchmark's: one run; three at once; four 30 s apart; three at once beside 8 cores of outside
 //! load (the pool at its governed share, 16); and the three at once again as first runs, with no
 //! history, alone and beside the outside load; and first runs as a larger repository declares
-//! them (ranges from 4, a dozen one-CPU setup tasks per run) beside 12 cores of outside load. `cargo test sim_ -- --nocapture` prints the table.
+//! them (ranges from 4, a dozen one-CPU setup tasks per run) beside 12 cores of outside load. A second
+//! table sizes the pool with the feedback loop beside steady outside load that yields, competes, or
+//! both (`scenario_fed`), under the backstop as it was up to v0.4.1 and as it is. `cargo test sim_
+//! -- --nocapture` prints both tables.
 use super::*;
 use crate::wrapper::history;
 

@@ -15,10 +15,14 @@
 //! debt is repaid from the next tokens other leases release (they are over their share by then).
 //!
 //! Feedback (`--feedback`): every second the server measures busy cores machine-wide and subtracts the
-//! cores its leases' process trees used; what is left (minus `--baseline`) is ungoverned demand. Median of
-//! the last 5 s, then smoothed over ~10 s, it sets the pool's effective size, nominal - ambient, changed only
-//! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
-//! tokens; tokens over the new size are debt until released. Outside load is one more tenant: the pool never
+//! cores its leases' process trees used and the cores outside processes ran at a priority that gives way
+//! to normal work (macOS background/maintenance QoS, Linux nice and SCHED_IDLE by weight); what is left
+//! (minus `--baseline`) is competing ungoverned demand. The machine is contended while, over the last 5 s,
+//! the median of the cores idle (yielding ones counted idle) is under one. Contended, the pool's effective
+//! size is nominal - ambient (median of the last 5 s, then smoothed over ~10 s); otherwise outside load
+//! costs nothing: the pool keeps its size and grows by the cores idle. It changes only when at least BAND
+//! away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free tokens;
+//! tokens over the new size are debt until released. Outside load is one more tenant: the pool never
 //! shrinks below an equal share of the machine (nominal / TENANTS), so governed work keeps progressing however
 //! much the outside wants, and gets everything it can use when the outside is quiet. Only CPU is shared this
 //! way: the memory budget never bends (memory is what fails; CPU contention only slows).

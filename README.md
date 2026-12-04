@@ -100,10 +100,17 @@ the whole machine is doing.
   credit within a small reserve. Classes act only in the queue: a task runs at the OS priority and
   `nice` its caller gave it, so governed work never ranks below ungoverned work.
 - **Backstops.**
-  - `--feedback` treats work outside nicely as one more tenant: the pool shrinks by the CPU it
-    uses, but never below half the machine, so governed work keeps an equal share under sustained
-    outside load. A request wider than the current pool starts at the pool's width rather than
-    waiting for it to regrow; group order still decides who goes first. Memory stays strict.
+  - `--feedback` treats work outside nicely as one more tenant, but only when the machine is
+    contended (less than a core idle): then the pool shrinks by the CPU the outside uses, never
+    below half the machine, so governed work keeps an equal share under sustained outside load.
+    While a core sits idle, outside load costs governed work nothing: the pool keeps its size and
+    grows into the idle cores. Outside work that gives way to normal work never counts against the
+    pool: macOS background and maintenance QoS (Spotlight, Time Machine, photo analysis), and on
+    Linux nice and `SCHED_IDLE` processes in proportion to their scheduler weight. On macOS only
+    this user's processes can be read, so other users' background daemons (root's among them)
+    still count as competing, and only while the machine is contended. A request wider than the
+    current pool starts at the pool's width rather than waiting for it to regrow; group order still
+    decides who goes first. Memory stays strict.
   - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
     some avg10 ≥ 20%).
 
