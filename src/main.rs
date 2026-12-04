@@ -2176,22 +2176,22 @@ impl Server {
         }
     }
 
-    /// After the queue: admits the waiting leases it left (behind a FIFO head) and tops up running
-    /// ones. Pass 1, in (priority, arrival) order: waiting leases whose share is >= 1, and active
-    /// ones to their share. Pass 2, once every lease has its share: up to what they want.
+    /// After the queue: admits the waiting leases it left (behind a FIFO head, or an older
+    /// `nicely run`'s), then tops up running ones, in (priority, arrival) order: to their share,
+    /// then, once every lease has its share, up to what they want.
     fn grow(&mut self) {
         let ids = self.lease_ids();
+        // Waiting leases first: a running one grows only after every waiting request's turn.
+        for &id in &ids {
+            if !self.leases[&id].active() {
+                self.admit_lease(id);
+            }
+        }
         for beyond_share in [false, true] {
             if beyond_share && self.leases.values().any(|l| l.granted < l.target) {
                 break;
             }
             for id in &ids {
-                if !self.leases[id].active() {
-                    if !beyond_share {
-                        self.admit_lease(*id);
-                    }
-                    continue;
-                }
                 let avail = self.free_for_lease(*id);
                 let l = self.leases.get_mut(id).unwrap();
                 let Some(f) = &mut l.fifo else { continue };
