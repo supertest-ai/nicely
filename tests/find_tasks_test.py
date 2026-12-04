@@ -117,6 +117,13 @@ class Suggest(unittest.TestCase):
         self.assertEqual(ft.suggest("pytest -n auto -x", None),
                          "nicely --cpus 1..8 -- pytest -n {cpus} -x")
         self.assertEqual(ft.suggest("make -j8 all", None), "nicely --cpus 1..8 -- make -j {cpus} all")
+        self.assertEqual(ft.suggest('make -j "$JOBS" all', None),
+                         "nicely --cpus 1..8 -- make -j {cpus} all")
+        self.assertEqual(ft.suggest("make -j all", None), "nicely --cpus 1..8 -- make -j {cpus} all")
+
+    def test_a_prefix_keeps_its_options(self):
+        self.assertEqual(ft.suggest("nohup -- make all", None),
+                         "nohup -- nicely --cpus 1..8 -- make -j {cpus} all")
         self.assertEqual(ft.suggest("jest --maxWorkers=50% --ci", None),
                          "nicely --cpus 1..8 -- jest --maxWorkers={cpus} --ci")
 
