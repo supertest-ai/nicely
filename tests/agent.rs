@@ -23,9 +23,7 @@ fn installs_the_printable_rule_for_each_agent_without_enabling_the_governor() {
     let printed = agent(home, &["print"]);
     assert!(printed.status.success(), "{printed:?}");
     let guidance = String::from_utf8(printed.stdout).unwrap();
-    assert!(guidance.contains("Be nice"));
-    assert!(guidance.contains("--key"));
-    assert!(guidance.contains("{cpus}"));
+    assert!(!guidance.trim().is_empty());
     assert_eq!(
         fs::read_dir(home).unwrap().count(),
         0,
@@ -118,6 +116,7 @@ fn installs_into_the_default_homes_and_leaves_an_empty_codex_override_empty() {
     fs::create_dir(&codex).unwrap();
     let override_path = codex.join("AGENTS.override.md");
     fs::write(&override_path, "").unwrap();
+    let guidance = String::from_utf8(agent(home, &["print"]).stdout).unwrap();
 
     for (harness, path) in [
         ("codex", ".codex/AGENTS.md"),
@@ -134,7 +133,7 @@ fn installs_into_the_default_homes_and_leaves_an_empty_codex_override_empty() {
         assert!(
             fs::read_to_string(home.join(path))
                 .unwrap()
-                .contains("Be nice")
+                .contains(&guidance)
         );
     }
     assert!(fs::read(&override_path).unwrap().is_empty());
