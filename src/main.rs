@@ -1527,7 +1527,16 @@ impl Server {
                 .filter_map(|(c, m, g)| Some((c, m, g?)))
                 .find(|&(_, _, g)| guards.iter().all(|gd| fits(gd, g)));
                 if let Some((c, m, g)) = pick {
-                    let head_at = guards[0].shadow;
+                    // For the record, the head's start as the placement that decided its kind has
+                    // it: the soonest it runs past (None: only past a moment nobody knows), else
+                    // the soonest it ends before.
+                    let runs_past: Vec<_> = guards.iter().filter(|gd| !on_time(gd, g)).collect();
+                    let decided = if runs_past.is_empty() {
+                        guards.iter().collect()
+                    } else {
+                        runs_past
+                    };
+                    let head_at = decided.iter().filter_map(|gd| gd.shadow).min();
                     let mut past = false;
                     for gd in guards.iter_mut().filter(|gd| !on_time(gd, g)) {
                         gd.spare = (gd.spare.0 - g.cpus, gd.spare.1 - g.mem);
@@ -5526,11 +5535,15 @@ pub(crate) mod tests {
         // placement that decided its kind has it: one it ends before, or one it runs past (null:
         // a moment nobody knows).
         for v in out.iter().filter(|v| v["backfill_kind"] != "none") {
-            let end = v["start_ms"].as_u64().unwrap() + v["pred_ms_at_width"].as_u64().unwrap();
+            // Its expected end (None: no duration, so it runs past any moment).
+            let end = v["pred_ms_at_width"]
+                .as_u64()
+                .map(|ms| v["start_ms"].as_u64().unwrap() + ms);
             match (v["backfill_kind"].as_str(), v["head_reserved_ms"].as_u64()) {
-                (Some("ends_before_head"), Some(at)) => assert!(end <= at, "{v}"),
-                (Some("ends_before_head"), None) => panic!("ends before an unknown moment: {v}"),
-                (_, Some(at)) => assert!(end > at, "{v}"),
+                (Some("ends_before_head"), at) => {
+                    assert!(end.zip(at).is_some_and(|(e, at)| e <= at), "{v}")
+                }
+                (_, Some(at)) => assert!(end.is_none_or(|e| e > at), "{v}"),
                 (_, None) => {}
             }
             if let Some(at) = v["head_reserved_ms"].as_u64() {
