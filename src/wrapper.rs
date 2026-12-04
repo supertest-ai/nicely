@@ -1294,6 +1294,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_nested_record_holds_the_request_its_width_was_decided_from() {
+        // A 4-CPU, 256 MB parent; the child asks 1..8 at 1024 MB a worker, which its parent can't
+        // fund, so its wrapper takes it as 1..4 and unmetered.
+        let w = Want {
+            cpu_min: 1,
+            cpu_max: 4,
+            mem_per_worker: 0,
+            mem_fixed: 0,
+        };
+        let ctx = pool::Context {
+            want: w,
+            cap: 4,
+            room_cpus: 4,
+            room_mem: None,
+            budget: None,
+            nominal: None,
+        };
+        let d = Done {
+            grant: pool::fit(&w, 4, usize::MAX / 2, 0).unwrap(),
+            decision: crate::events::Decision {
+                ctx,
+                free: 4,
+                pool: 4,
+                share: Some(4),
+                cap_reason: "none",
+                pred_ms_at_width: None,
+                pred_ms_at_min: None,
+                knee: None,
+                head_reserved_ms: None,
+                backfill_kind: "none",
+            },
+            arrival_ms: 1,
+            peak_mc: None,
+            wait_ms: 0,
+            start_ms: 1,
+            duration_ms: 1,
+            exit: Some(0),
+            oom: false,
+            peak: None,
+            clean: true,
+            cpu: None,
+        };
+        let v = nested_record("WANT 1 8 1024 0 gate 0 g", "p", &d);
+        assert_eq!(
+            (&v["width"], &v["mem_mb"]),
+            (&serde_json::json!(4), &serde_json::json!(0))
+        );
+        // The documented replay, from the record: 4 workers' memory is what it was granted.
+        let n = |k: &str| v[k].as_u64().unwrap() as usize;
+        let want = Want {
+            cpu_min: n("cpus_min"),
+            cpu_max: n("cpus_max"),
+            mem_per_worker: n("mem_per_worker_mb"),
+            mem_fixed: n("mem_fixed_mb"),
+        };
+        assert_eq!(pool::mem_at(&want, n("width"), None, None), 0, "{v}");
+        assert_eq!((n("cpus_min"), n("cpus_max")), (1, 4), "{v}");
+    }
+
+    #[test]
     fn the_reaped_peak_covers_a_child_too_quick_for_the_sampler() {
         // A child that touches 600 MB and exits at once: a 200 ms sampler may or may not see it,
         // the kernel's high-water mark for reaped children always does. (The mark is this whole
