@@ -526,6 +526,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             killed,
             dur_ms,
             cpu_ms: Some(cpu_ms),
+            peak_mc: None,
         },
     );
     rc
@@ -992,6 +993,7 @@ pub(crate) mod history {
         pub killed: bool,
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
+        pub peak_mc: Option<u64>,
     }
 
     /// A line: "workers peak_mb [dur_ms [cpu_ms]] [killed]" (older lines have neither). An older
@@ -1004,6 +1006,7 @@ pub(crate) mod history {
             killed: f.contains(&"killed"),
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
+            peak_mc: None,
         })
     }
 
@@ -1060,6 +1063,10 @@ pub(crate) mod history {
             .map(|r| r.cpu_ms.unwrap() as f64 / r.dur_ms as f64)
             .max_by(f64::total_cmp)
             .map(|c| (c * 1.25 * 10.0).round() / 10.0)
+    }
+
+    pub fn cap(h: &[Run]) -> Option<f64> {
+        cores(h)
     }
 
     pub fn record(key: &str, run: Run) {
@@ -1143,6 +1150,7 @@ mod tests {
     fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
         let run = |workers, mb, killed| history::Run {
             cpu_ms: None,
+            peak_mc: None,
             workers,
             mb,
             killed,
@@ -1169,6 +1177,7 @@ mod tests {
     fn expected_duration_is_the_longest_recent_clean_run() {
         let run = |dur_ms, killed| history::Run {
             cpu_ms: None,
+            peak_mc: None,
             workers: 1,
             mb: 1,
             killed,
@@ -1203,6 +1212,7 @@ mod tests {
             killed,
             dur_ms,
             cpu_ms,
+            peak_mc: None,
         };
         assert_eq!(history::cores(&[]), None);
         // Recorded before CPU time was, or too short to say.
@@ -1221,6 +1231,78 @@ mod tests {
         ];
         assert_eq!(history::cores(&h), Some(1.0));
         assert_eq!(history::cores(&[run(10_000, Some(8_000), true)]), Some(1.0));
+    }
+
+    /// A 10 s run on `workers` that kept at most `peak_mc` milli-cores busy at once.
+    fn peaked(workers: usize, peak_mc: u64) -> history::Run {
+        history::Run {
+            workers,
+            mb: 100,
+            killed: false,
+            dur_ms: 10_000,
+            cpu_ms: Some(peak_mc * 5),
+            peak_mc: Some(peak_mc),
+        }
+    }
+
+    #[test]
+    fn a_run_that_kept_every_worker_busy_at_once_sets_no_cap() {
+        assert_eq!(history::cap(&[]), None);
+        // Started narrow, a suite with serial phases still peaks at its width: no limit known.
+        assert_eq!(history::cap(&[peaked(2, 2000)]), None);
+        assert_eq!(history::cap(&[peaked(2, 1600)]), None); // 1.6 + a quarter reaches 2
+        // Recorded before peaks were.
+        let mut old = peaked(8, 1000);
+        old.peak_mc = None;
+        assert_eq!(history::cap(&[old]), None);
+    }
+
+    #[test]
+    fn a_wider_run_that_stopped_short_of_its_width_sets_the_cap() {
+        assert_eq!(history::cap(&[peaked(8, 4000)]), Some(5.0));
+        assert_eq!(history::cap(&[peaked(2, 2000), peaked(8, 4000)]), Some(5.0));
+        assert_eq!(history::cap(&[peaked(8, 4000), peaked(8, 2000)]), Some(5.0)); // the highest
+    }
+
+    #[test]
+    fn an_idle_or_no_op_run_never_caps_a_busy_one() {
+        // A no-op build at 8 never got past one core: it says nothing about a full build at 2.
+        assert_eq!(history::cap(&[peaked(2, 2000), peaked(8, 800)]), None);
+    }
+
+    #[test]
+    fn history_lines_carry_the_peak_after_the_cpu_time() {
+        let r = history::parse("7 900 10000 20000 3500").unwrap();
+        assert_eq!(
+            (r.cpu_ms, r.peak_mc, r.killed),
+            (Some(20_000), Some(3500), false)
+        );
+        let r = history::parse("7 900 10000 20000 3500 killed").unwrap();
+        assert_eq!((r.peak_mc, r.killed), (Some(3500), true));
+        assert_eq!(history::parse("7 900 10000 20000").unwrap().peak_mc, None);
+        assert_eq!(
+            history::parse("7 900 10000 20000 killed").unwrap().peak_mc,
+            None
+        );
+    }
+
+    #[test]
+    fn duration_is_taken_at_the_cores_the_task_uses() {
+        let run = |workers, dur_ms, cpu_ms| history::Run {
+            workers,
+            mb: 100,
+            killed: false,
+            dur_ms,
+            cpu_ms: Some(cpu_ms),
+            peak_mc: None,
+        };
+        // vitest: 24.6 s at 2, 13.9 s at 8, ~48 CPU-s either way: 4.3 cores with the quarter. At
+        // 2 it had fewer than that, so its run says 11.4 s at 4.3; the run at 8 had them all.
+        let h = [run(2, 24_600, 48_100), run(8, 13_900, 48_100)];
+        assert_eq!(history::duration(&h), 13_900);
+        // Its only run at 2: 2.4 cores, of which it had 2, so 20.5 s at 2.4 (and the server
+        // scales that back to 24.6 s at 2).
+        assert_eq!(history::duration(&h[..1]), 20_500);
     }
 
     #[test]
