@@ -989,7 +989,8 @@ impl Server {
             let free_mem = self.free_mem(avail);
             let w = self.tasks[id].want;
             let share = free_cpu / (ids.len() - n);
-            let (g, need, ctx, share) = match self.clamped(*id) {
+            // A clamp says why itself: its cap is the clamp, whatever held the minimum.
+            let (g, need, ctx, share, clamp) = match self.clamped(*id) {
                 Some(need) => (
                     self.shortfall(*id, need, avail).is_none().then_some(need),
                     need,
@@ -998,6 +999,11 @@ impl Server {
                         ..self.context(*id, need.cpus, free_cpu, free_mem)
                     },
                     None,
+                    Some(if need.cpus < w.cpu_min {
+                        "pool"
+                    } else {
+                        "memory_funded"
+                    }),
                 ),
                 None => (
                     pool::fit(&w, free_cpu, free_mem, ids.len() - n - 1),
@@ -1007,6 +1013,7 @@ impl Server {
                     },
                     self.context(*id, w.cpu_max, share.max(w.cpu_min), free_mem),
                     Some(share),
+                    None,
                 ),
             };
             let Some(g) = g else {
@@ -1021,7 +1028,8 @@ impl Server {
                 }
                 break;
             };
-            let d = self.decision(*id, ctx, g.cpus, share, "none", None);
+            let mut d = self.decision(*id, ctx, g.cpus, share, "none", None);
+            d.cap_reason = clamp.unwrap_or(d.cap_reason);
             self.admit(*id, g, None, d);
         }
     }
@@ -1274,7 +1282,7 @@ impl Server {
             "history_peak"
         } else if ctx.cap == w.cpu_max && w.cpu_max < self.ctl.nominal {
             "declared"
-        } else if ctx.cap < w.cpu_min || (ctx.cap == self.pool && self.pool < self.ctl.nominal) {
+        } else if ctx.cap == self.pool && self.pool < self.ctl.nominal {
             "pool"
         } else {
             "none"
