@@ -1452,6 +1452,7 @@ mod tests {
                 nominal: 24,
                 pool: 13,
                 outside: 11.2,
+                competing: 11.0,
                 used: 19,
                 mem_budget: 9000,
                 mem_reserved: 6100,
@@ -1496,7 +1497,7 @@ mod tests {
         for want in [
             "19/13 granted",     // CPUs granted of the governed share
             "24 cores",          // the machine's cores
-            "outside 11.2",      // the feedback loop's outside load
+            "competing 11.0",    // the outside load the feedback loop sizes the pool by
             "6.1/9.0G",          // memory reserved / budget
             "14.2G free",        //
             "load 12.3",         //

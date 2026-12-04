@@ -3808,12 +3808,11 @@ pub(crate) mod tests {
         assert_eq!(runs, vec!["B", "C"]);
     }
 
-    /// One second of the feedback loop seeing `outside` busy cores that aren't ours.
+    /// One second of the feedback loop seeing `outside` busy cores that aren't ours, all competing.
     fn outside_load(s: &mut Server, outside: f64, secs: usize) {
+        s.feedback = true;
         for _ in 0..secs {
-            if let Some(p) = s.ctl.step(outside, s.pool) {
-                s.resize(p);
-            }
+            s.feed(outside, 0.0, 0.0);
         }
     }
 
@@ -3900,8 +3899,27 @@ pub(crate) mod tests {
         let snap = s.snapshot();
         assert_eq!(snap.pool, 7);
         assert!((snap.outside - 11.0).abs() < 0.5, "{}", snap.outside);
+        assert!((snap.competing - 11.0).abs() < 0.5, "{}", snap.competing);
         let b = snapshot::brief(&snap);
-        assert!(b.contains("outside load 11 cores, governed share 7"), "{b}");
+        assert!(
+            b.contains("competing load 11 cores, governed share 7"),
+            "{b}"
+        );
+    }
+
+    #[test]
+    fn the_snapshot_keeps_outside_load_and_adds_what_of_it_competes() {
+        // 6 busy cores outside, all at background QoS: cpus_outside keeps its meaning (outside busy
+        // cores, smoothed); cpus_competing is what the controller sizes the pool by.
+        let mut s = grouped(14);
+        s.feedback = true;
+        for _ in 0..120 {
+            s.feed(6.0, 0.0, 6.0);
+        }
+        let snap = s.snapshot();
+        assert!((snap.outside - 6.0).abs() < 0.5, "{}", snap.outside);
+        assert!(snap.competing < 0.5, "{}", snap.competing);
+        assert_eq!(snap.pool, 14);
     }
 
     #[test]
