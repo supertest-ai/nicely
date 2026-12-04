@@ -113,13 +113,21 @@ CREATE VIEW ev AS
 SELECT * FROM read_json_auto('~/.local/state/nicely/events-*.jsonl', union_by_name = true,
                             sample_size = -1)
 UNION ALL BY NAME
-SELECT NULL::DOUBLE AS cores_yielding, NULL::VARCHAR AS pool_reason,
-       NULL::DOUBLE AS cores_competing_ema, NULL::BIGINT AS arrival_ms,
-       NULL::BIGINT AS pred_ms_at_width, NULL::BIGINT AS knee, NULL::VARCHAR AS cap_reason,
-       NULL::VARCHAR AS backfill_kind,
-       -- What query 6 reads of each kind, for a log with samples and no tasks yet, or the other way.
-       NULL::BOOLEAN AS ran, NULL::BIGINT AS wait_ms, NULL::BIGINT AS start_ms, NULL::JSON AS wait_by,
-       NULL::BOOLEAN AS mem_backstop, NULL::BIGINT AS cpus_pool, NULL::BIGINT AS cpus_nominal
+SELECT
+  -- Added after 0.4.1: null over logs that predate them.
+  NULL::DOUBLE AS cores_yielding, NULL::VARCHAR AS pool_reason, NULL::DOUBLE AS cores_competing_ema,
+  NULL::BIGINT AS arrival_ms, NULL::BIGINT AS pred_ms_at_width, NULL::BIGINT AS knee,
+  NULL::VARCHAR AS cap_reason, NULL::VARCHAR AS backfill_kind,
+  -- What the queries read of a task, for a log with samples and no tasks yet (a fresh install's).
+  NULL::VARCHAR AS task, NULL::BOOLEAN AS ran, NULL::BIGINT AS width, NULL::BIGINT AS duration_ms,
+  NULL::BIGINT AS exit, NULL::BOOLEAN AS oom, NULL::BIGINT AS peak_mb, NULL::BIGINT AS mem_mb,
+  NULL::BIGINT AS mem_per_worker_mb, NULL::BIGINT AS est_mem_mb, NULL::BIGINT AS cpu_ms,
+  NULL::BIGINT AS wait_ms, NULL::BIGINT AS start_ms, NULL::JSON AS wait_by,
+  -- And of a sample, for a log with tasks and no samples.
+  NULL::BIGINT AS cpus_nominal, NULL::BIGINT AS cpus_pool, NULL::DOUBLE AS cores_ours,
+  NULL::DOUBLE AS cores_outside, NULL::DOUBLE AS load1, NULL::BIGINT AS mem_reserved_mb,
+  NULL::BIGINT AS mem_avail_mb, NULL::VARCHAR AS pressure, NULL::BOOLEAN AS mem_backstop,
+  NULL::BIGINT AS queued
 WHERE false;
 ```
 
@@ -128,8 +136,9 @@ keep the queries working from the first day. `sample_size = -1` reads every line
 columns, not just the first ones, so a field that first appears deep in a month file (after an
 upgrade) is still found. A field added since the oldest logs would be missing altogether over logs
 that predate it; the `UNION ALL BY NAME` declares the ones the queries use (`cores_yielding`, and
-the pool controller's and decision fields, all added after 0.4.1), so they read as null there, and
-the fields query 6 joins on, so it runs over a log with only one kind.
+the pool controller's and decision fields, all added after 0.4.1), so they read as null there. It
+also declares every field the queries read of each kind, so they all run over a log with only one
+kind: a fresh install's first log has samples and no tasks yet.
 
 ### 1. The knee per task: width against duration
 
