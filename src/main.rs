@@ -4415,32 +4415,39 @@ pub(crate) mod tests {
         ]);
         assert_eq!(m.len(), 3);
         let line = format!("WANT 1 4 100 0{}", wrapper::model_key(&m));
-        let v = line
-            .split_whitespace()
-            .find_map(|f| f.strip_prefix("model="));
-        assert_eq!(parse_model(v.unwrap()), m);
+        let key = |k: &str| line.split_whitespace().find_map(|f| f.strip_prefix(k));
+        assert_eq!(parse_model(key("model=").unwrap(), key("widths=")), m);
+        // A server of v0.4.0 reads `model=` as it always did: three fields a run.
+        assert!(key("model=").unwrap().split(',').all(|r| r.split(':').count() == 3));
     }
 
     #[test]
     fn a_model_line_is_read_strictly() {
         assert_eq!(
-            parse_model("10:20:2.5:4,0:5:1:1"),
+            parse_model("10:20:2.5,0:5:1", Some("4,1")),
             vec![(10, 20, 2.5, 4), (0, 5, 1.0, 1)]
         );
-        // From an older wrapper, without the width it ran at: unknown (0).
-        assert_eq!(parse_model("10:20:2.5"), vec![(10, 20, 2.5, 0)]);
-        // A run with a field too many, no width, or that says it takes no time at all, says
-        // nothing.
-        assert_eq!(parse_model("0:0:0:extra"), vec![]);
-        assert_eq!(parse_model("1:2:3:4:extra"), vec![]);
-        assert_eq!(parse_model("1:2:3:extra"), vec![]);
-        assert_eq!(parse_model("1:2:3:0"), vec![]);
-        assert_eq!(parse_model("0:0:4:4"), vec![]);
-        assert_eq!(parse_model("1:2:NaN:2,1:2:inf:2,x:1:1:2,"), vec![]);
+        // Each run's width, from its own key: without it, or not one a run, unknown (0).
+        assert_eq!(parse_model("10:20:2.5", None), vec![(10, 20, 2.5, 0)]);
+        assert_eq!(
+            parse_model("10:20:2.5,0:5:1", Some("4")),
+            vec![(10, 20, 2.5, 0), (0, 5, 1.0, 0)]
+        );
+        assert_eq!(
+            parse_model("10:20:2.5,0:5:1", Some("x,0")),
+            vec![(10, 20, 2.5, 0), (0, 5, 1.0, 0)]
+        );
+        // A run with a field too many, or that says it takes no time at all, says nothing; the
+        // others keep their widths.
+        assert_eq!(parse_model("0:0:0:extra", None), vec![]);
+        assert_eq!(parse_model("1:2:3:extra", None), vec![]);
+        assert_eq!(parse_model("1:2:3:4,5:6:7", Some("2,3")), vec![(5, 6, 7.0, 3)]);
+        assert_eq!(parse_model("0:0:4", None), vec![]);
+        assert_eq!(parse_model("1:2:NaN,1:2:inf,x:1:1,", None), vec![]);
         // As large as a history line can say, without overflowing.
         let max = u64::MAX;
         assert_eq!(
-            parse_model(&format!("{max}:{max}:2:{max}")),
+            parse_model(&format!("{max}:{max}:2"), Some(&usize::MAX.to_string())),
             vec![(max, max, 2.0, usize::MAX)]
         );
     }

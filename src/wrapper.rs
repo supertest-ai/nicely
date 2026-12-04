@@ -1612,9 +1612,10 @@ mod tests {
             vec![]
         );
         assert_eq!(history::duration(&[failed]), 0);
+        // Without CPU time it can't say how it spreads at any width: its width is unknown.
         let mut legacy = run(8, 30_000, 0, 0);
         (legacy.cpu_ms, legacy.peak_mc) = (None, None);
-        assert_eq!(m(&[legacy]), vec![(30_000, 0, 1.0, 8)]);
+        assert_eq!(m(&[legacy]), vec![(30_000, 0, 1.0, 0)]);
     }
 
     #[test]
