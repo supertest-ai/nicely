@@ -104,7 +104,9 @@ the whole machine is doing.
     shrinks by the CPU it uses, but never below half the machine, so governed work keeps an equal
     share under sustained outside load. On macOS, outside work running at background or
     maintenance QoS (Spotlight, Time Machine, Photos analysis and the like) doesn't count: the
-    kernel gives it only CPUs nobody else wants, so it competes with nobody. Only this user's
+    kernel runs it mostly on CPUs nobody else wants. Mostly: so it never starves, the scheduler
+    still gives it an occasional quantum when higher-QoS work is waiting, so on a saturated machine
+    it takes a little CPU from competing work. Only this user's
     processes can be read; root daemons' background work counts as competing, as does a
     background process that starts and ends between two samples. Linux has no such class (`nice`
     still takes a share), so all outside load counts there. This assumes governed work runs at the
@@ -295,9 +297,11 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **Background work isn't held against the pool (macOS).** If competing demand arrives while
   background-QoS work has kept the pool wide, or that work turns competing (a background job brought
   to the foreground), more governed work is already running than if it had counted. Grants can't be
-  taken back, so the excess drains as tasks end. Competing work then fares exactly as on the same
-  machine without the background work. In the simulation that cost 35 more CPU-seconds of competing
-  work starved than counting it (105 against 69) over a 5-minute run that finished 100 s sooner.
+  taken back, so the excess drains as tasks end. In the simulation, which gives background work
+  only spare CPU, competing work then fares exactly as on the same machine without the background
+  work, and that cost 35 more CPU-seconds of competing work starved than counting it (105 against
+  69) over a 5-minute run that finished 100 s sooner. On a real Mac it fares a little worse: the
+  scheduler gives starved background work an occasional quantum even on a saturated machine.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
