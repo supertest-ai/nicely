@@ -736,13 +736,29 @@ fn start(exe: &Path, sock: &Path, log: &Path) -> io::Result<UnixStream> {
             let e = format!("the server it started exited ({st}); see {}", log.display());
             return Err(io::Error::other(e));
         }
-        if t.elapsed() > Duration::from_secs(30) {
-            return Err(io::Error::other(
-                "the server it started isn't listening after 30 s",
-            ));
+        if t.elapsed() > start_timeout() {
+            // Or a hung server keeps the socket's lock from every server after it.
+            let _ = server.kill();
+            let _ = server.wait();
+            return Err(io::Error::other(format!(
+                "the server it started isn't listening after {} s; stopped it",
+                start_timeout().as_secs()
+            )));
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// How long a started server may take to listen. Debug builds take NICELY_TEST_START_MS.
+fn start_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NICELY_TEST_START_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(30)
 }
 
 /// The user's default nicely, if it is newer than this binary: what `mise which nicely` names from
