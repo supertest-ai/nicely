@@ -287,6 +287,12 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.
 - **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.
+- **Background work isn't held against the pool (macOS).** If competing demand arrives while
+  background-QoS work has kept the pool wide, or that work turns competing (a background job brought
+  to the foreground), more governed work is already running than if it had counted. Grants can't be
+  taken back, so the excess drains as tasks end. Competing work then fares exactly as on the same
+  machine without the background work. In the simulation that cost 35 more CPU-seconds of competing
+  work starved than counting it (105 against 69) over a 5-minute run that finished 100 s sooner.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
