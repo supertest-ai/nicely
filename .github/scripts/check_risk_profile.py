@@ -2,7 +2,12 @@
 """Require a filled `risk-profile:v1` block in a pull request body.
 
 Reads the block `.github/pull_request_template.md` emits (`- Risk tier:` and
-friends) and checks that every field is present and filled.
+friends) and checks that every field is present, filled, and given once.
+
+The block is the marker line, an optional heading, and the bullet list right
+after them (blank lines between those are fine); it ends at the first line that
+is neither a bullet nor an indented continuation of one. Fenced code (``` or ~~~) and HTML comments are ignored
+everywhere, so a quoted copy of the block or its fields never counts.
 
 Usage:
     check_risk_profile.py <file>       # a file holding the PR body
@@ -14,6 +19,7 @@ Stdlib only.
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -40,21 +46,82 @@ def _is_placeholder(value: str) -> bool:
     return value.startswith("<") and value.endswith(">")
 
 
+def _visible_lines(body: str) -> list[str]:
+    """The body's lines with fenced code and HTML comments removed.
+
+    A comment that is exactly the open marker becomes the line ``OPEN_MARKER``,
+    so a marker quoted inside another comment or a fence is not one.
+    """
+    lines: list[str] = []
+    fence: re.Pattern[str] | None = None
+    in_comment = False
+    for line in body.splitlines():
+        if fence:
+            if fence.fullmatch(line):
+                fence = None
+            continue
+        if not in_comment and (opening := re.match(r" {0,3}(`{3,}|~{3,})", line)):
+            run = opening.group(1)
+            fence = re.compile(rf" {{0,3}}{re.escape(run[0])}{{{len(run)},}}\s*")
+            continue
+        kept, rest = "", line
+        while rest:
+            if in_comment:
+                end = rest.find("-->")
+                if end == -1:
+                    break
+                rest, in_comment = rest[end + 3 :], False
+            elif (start := rest.find("<!--")) == -1:
+                kept, rest = kept + rest, ""
+            else:
+                kept += rest[:start]
+                end = rest.find("-->", start + 4)
+                if end == -1:
+                    rest, in_comment = "", True
+                else:
+                    if rest[start : end + 3] == OPEN_MARKER:
+                        kept += OPEN_MARKER
+                    rest = rest[end + 3 :]
+        # A line that held only a comment is dropped, like a fenced one; a blank line stays.
+        if kept.strip() or not line.strip():
+            lines.append(kept)
+    return lines
+
+
 def validate_body(body: str) -> dict[str, str]:
-    """Return the block's fields, or raise :class:`ProfileError` explaining why not."""
-    start = body.find(OPEN_MARKER)
-    if start == -1:
+    """Return the block's fields, tier lowercased, or raise :class:`ProfileError` explaining why not."""
+    lines = _visible_lines(body)
+    markers = [i for i, line in enumerate(lines) if line.strip() == OPEN_MARKER]
+    if not markers:
         raise ProfileError(
             "no risk-profile:v1 block in the PR body; copy the block from "
             ".github/pull_request_template.md."
         )
-    region = body[start + len(OPEN_MARKER) :]
+    if len(markers) > 1:
+        raise ProfileError(
+            "more than one risk-profile:v1 block in the PR body; keep one, and fence any quoted copy."
+        )
+
+    rest = iter(lines[markers[0] + 1 :])
+    line = next((line for line in rest if line.strip()), "")
+    if line.lstrip().startswith("#"):
+        line = next((line for line in rest if line.strip()), "")
 
     fields: dict[str, str] = {}
-    for line in region.splitlines():
-        key, sep, value = line.strip().lstrip("-*").strip().partition(":")
-        if sep and (field := REQUIRED_LABELS.get(key.strip().lower())):
-            fields[field] = value.strip()
+    in_list = False
+    while line.strip():
+        if line.lstrip().startswith(("-", "*")):
+            in_list = True
+            key, sep, value = line.strip()[1:].partition(":")
+            if sep and (field := REQUIRED_LABELS.get(key.strip().lower())):
+                if field in fields:
+                    raise ProfileError(
+                        f"risk-profile:v1 block gives {key.strip()!r} more than once; keep one."
+                    )
+                fields[field] = value.strip()
+        elif not (in_list and line[:1].isspace()):  # an indented line continues a bullet
+            break
+        line = next(rest, "")
 
     missing = [
         f for f in REQUIRED_LABELS.values() if not fields.get(f) or _is_placeholder(fields[f])
@@ -65,7 +132,8 @@ def validate_body(body: str) -> dict[str, str]:
             f"{', '.join(sorted(missing))}. Fill every field from "
             f".github/pull_request_template.md."
         )
-    if fields["tier"].lower() not in TIERS:
+    fields["tier"] = fields["tier"].lower()
+    if fields["tier"] not in TIERS:
         raise ProfileError(
             f"risk-profile:v1 tier {fields['tier']!r} is not one of {', '.join(TIERS)}. "
             f"The tier is about the worst credible escaped failure, not diff size."
@@ -81,7 +149,7 @@ def self_test() -> None:
         "- Verification budget: unit tests\n- Scope-growth trigger: touching jobserver token accounting\n"
     )
     assert validate_body(valid) == {
-        "tier": "Low",
+        "tier": "low",
         "worst-failure": "none",
         "blast-radius": "nobody",
         "detection": "CI",
@@ -112,6 +180,40 @@ def self_test() -> None:
         "placeholder: detection.",
     )
     fails(valid.replace("Low", "critical"), "not one of low, medium, high")
+
+    high = valid.replace("Low", "High")
+    fenced_low = "```\n- Risk tier: low\n```\n"
+    # A later field outside the block, fenced, after a blank line or in a comment, never overrides.
+    for later in (
+        "\nMore text.\n- Risk tier: low\n",
+        "\n" + fenced_low,
+        "~~~md\n- Risk tier: low\n~~~\n",
+        "<!--\n- Risk tier: low\n-->\n",
+    ):
+        assert validate_body(high + later)["tier"] == "high", later
+    # A fenced line inside the list is ignored, and the list carries on after it.
+    assert validate_body(high.replace("- Detection", fenced_low + "- Detection"))["tier"] == "high"
+    # A fenced or commented copy of the whole block is not a block.
+    assert validate_body("```\n" + valid.replace("Low", "high") + "```\n" + valid)["tier"] == "low"
+    fails("```\n" + valid + "```\n", "no risk-profile:v1 block")
+    fails("<!--\n" + valid + "-->\n", "no risk-profile:v1 block")
+    fails(valid + "\n" + valid, "more than one risk-profile:v1 block")
+    fails(valid.replace("## Risk profile\n", "## Risk profile\n  indented\n"), "placeholder")
+    assert validate_body(
+        valid.replace("- Blast radius: nobody\n", "- Blast radius: nobody,\n  really\n")
+    )
+    # A field given twice inside the block is rejected.
+    fails(high + "- Risk tier: low\n", "gives 'Risk tier' more than once")
+    # A placeholder in the block still fails when a filled copy follows it.
+    fails(
+        valid.replace("Detection: CI", "Detection: <how>") + "\n- Detection: CI\n",
+        "placeholder: detection.",
+    )
+    fails(
+        valid.replace("Detection: CI", "Detection: <how>")
+        + fenced_low.replace("Risk tier: low", "Detection: CI"),
+        "placeholder: detection.",
+    )
     print("check_risk_profile: self-test ok")
 
 
