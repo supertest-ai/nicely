@@ -5575,6 +5575,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_backfills_head_reservation_is_on_the_wall_clock_of_the_releasing_tasks_end() {
+        // An oversized pool, so the backfill's knee takes a while to work out: the reservation
+        // must still be when the running task is expected to end (10 s after it started), not
+        // that late by the time spent on the record.
+        let n = 400_000;
+        let (mut s, mut p) = (easy(n, 10_000), vec![]);
+        let started_ms = now_ms() as u64;
+        easy_task(&mut s, &mut p, 1, 1, n - 1, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, n, 0, 10, None); // the head: needs every CPU
+        easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, None); // ends long before
+        modelled(&mut s, 3, 5, 0);
+        let t = Instant::now();
+        s.schedule_tasks();
+        let took = t.elapsed();
+        let d = s.tasks[&3].rec.decision.clone().expect("backfilled");
+        assert_eq!(d.backfill_kind, "ends_before_head");
+        let at = d.head_reserved_ms.unwrap() as i64;
+        let want = started_ms as i64 + 10_000;
+        assert!(
+            (at - want).abs() <= 20,
+            "reserved {at}, expected {want} (took {took:?})"
+        );
+    }
+
+    #[test]
     fn the_pool_controller_says_why_it_wants_its_size() {
         let mut c = Ctl::new(24, 0.0);
         let mut pool = 24;
