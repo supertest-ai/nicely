@@ -4282,6 +4282,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn after_the_pool_shrinks_a_backfills_release_counts_when_the_head_needs_it() {
+        // 10 CPUs: holders of 2 (back at 10 s) and 2 (at 30 s), the head needs 7: reserved at
+        // 10 s, and a 1-CPU task due at 20 s backfills into its spare. Then the pool shrinks to 9:
+        // the head now needs that task's CPU too, so it fits at 20 s, not 30.
+        let (mut s, mut p) = (grouped(10), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        group_task(&mut s, &mut p, 1, 1, "A", 2, 10, Some(0));
+        group_task(&mut s, &mut p, 2, 1, "A", 2, 30, Some(0));
+        group_task(&mut s, &mut p, 3, 1, "A", 7, 40, None);
+        group_task(&mut s, &mut p, 4, 1, "A", 1, 20, None);
+        s.schedule_tasks();
+        assert!(running(&s, 4) && !running(&s, 3));
+        s.resize(9);
+        s.schedule_tasks();
+        assert_eq!(
+            s.head.and_then(|h| h.1),
+            Some(t0 + Duration::from_secs(20)),
+            "the head fits when the backfill ends"
+        );
+    }
+
+    #[test]
     fn cpus_released_at_one_moment_count_together() {
         let (mut s, mut p) = (grouped(8), vec![]);
         let at = Instant::now();

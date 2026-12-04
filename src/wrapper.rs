@@ -1356,6 +1356,12 @@ mod tests {
             history::estimate(&[run(2, 1500, false)], 3000, 250, 16),
             Some(704)
         );
+        // Measured wider than it may now run (its range cut to 2..4): at 4, its fixed part may be
+        // all 3000 declared, so each worker may need 12000/16 less 3000/16, not less 3000/4.
+        assert_eq!(
+            history::estimate(&[run(16, 12000, false)], 3000, 250, 4),
+            Some(704)
+        );
     }
 
     #[test]
