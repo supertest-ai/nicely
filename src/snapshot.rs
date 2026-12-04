@@ -206,9 +206,10 @@ pub fn brief(s: &Snapshot) -> String {
         let mine = |t: &&TaskView| t.group == group;
         for t in s.running.iter().filter(mine) {
             out.push_str(&format!(
-                "  running {} {} cpu{} {}/{}\n",
+                "  running {} {} cpu{}{} {}/{}\n",
                 t.task,
                 t.cpus,
+                t.cores.map_or(String::new(), |c| format!(" using {c:.1}")),
                 mem(t.mem),
                 dur(t.elapsed_s),
                 t.est_s.map_or("?".into(), dur)
