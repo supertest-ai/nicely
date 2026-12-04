@@ -12,6 +12,10 @@ with `t` (epoch ms) and `kind`.
 
 ## Record kinds
 
+The OpenTelemetry recipe sends only the fields listed here ([below](#shipping-with-opentelemetry)):
+a new field or kind needs adding to its allowlist in `docs/otel/collector.yaml` and
+`tests/otel/check.py`.
+
 ### `task`: one per task, when it ends
 
 Nested tasks (a `nicely` inside a governed task, such as a gate run's `moon run`) are recorded too.
@@ -170,15 +174,23 @@ the case the CPU-feedback backstop is for: it shrinks the pool to no less than h
 [`docs/otel/collector.yaml`](otel/collector.yaml) is an OpenTelemetry Collector config
 (otelcol-contrib 0.166.0 or later) that tails the event files and sends every line as an OTLP log
 record, with no change to nicely. CI runs it against a pinned otelcol-contrib
-(`tests/otel/check.py`). Each record's timestamp is `t`, and every field becomes an attribute, so
-new fields and kinds pass through, except:
+(`tests/otel/check.py`). It reads `$XDG_STATE_HOME/nicely` (default `~/.local/state/nicely`), and
+each record's timestamp is `t`. The attributes are an allowlist:
 
-- `task`, `run` and `group` are replaced by the SHA-256 of a salt followed by the label, and the
-  resource's `host.name` likewise;
-- `thread` and `parent` are dropped, and so is the body (the raw line).
+- For `task`, `run_start`, `run_finish` and `sample`, the fields listed above, except `thread` and
+  `parent`. `wait_by` becomes `wait_by.cpu`, `wait_by.mem` and so on.
+- For any other kind (`server_start`, or one added later), only `t` and `kind`.
+- `task`, `run` and `group` are replaced by the SHA-256 of a salt followed by the label.
+- Anything else is dropped before it's queued: new fields, anything nested inside an unknown map
+  or list, and the body (the raw line). A new field isn't sent until it's added to the allowlist.
 
-A line that isn't JSON is dropped. File offsets are kept under `~/.local/state/otelcol`, so a
-restart resumes where it stopped.
+The resource has `os.type`, and `host.name` (the OS's name, not looked up in DNS) hashed with the
+same salt. A line that isn't JSON, or has no valid `t`, is dropped without being logged. Don't run
+the Collector with debug logging, which does print such a line.
+
+File offsets and the export queue are kept in `~/.local/state/otelcol/storage`. Each file is
+recognised by its first 16 bytes, which hold only the timestamp, and the queue holds records that
+are already hashed. The directory is created `0700`; if it existed before, `chmod 700` it.
 
 ### The salt
 
@@ -203,8 +215,10 @@ anyone who has it can test guesses against the hashes.
 to keep everything on the machine: it writes OTLP JSON lines to
 `~/.local/state/otelcol/nicely.jsonl` instead, through the same privacy transform.
 
+To run it by hand, in a POSIX shell (`set -a` exports what the file sets):
+
 ```sh
-otelcol-contrib --config=collector.yaml --config=local.yaml
+(set -a; . ~/.config/nicely/otel-env; exec otelcol-contrib --config=collector.yaml --config=local.yaml)
 ```
 
 ### As a user service
