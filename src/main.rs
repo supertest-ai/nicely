@@ -2274,8 +2274,8 @@ fn serve(mut s: Server) -> io::Result<()> {
         .write(true)
         .open(sock.with_extension("lock"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = format!("a server is already running on {}", sock.display());
-        return Err(io::Error::other(e));
+        eprintln!("nicely: a server is already running on {}", sock.display());
+        exit(LOCK_HELD);
     }
     lock.set_len(0)?;
     write!(lock, "{}", std::process::id())?;
@@ -2761,6 +2761,10 @@ fn bench(iters: usize) {
         pct(&mut acq, 1.0)
     );
 }
+
+/// `nicely serve`'s exit code when another server holds the socket's lock: one is starting or
+/// serving, so a wrapper that started this one waits for it instead of giving up.
+pub const LOCK_HELD: i32 = 75;
 
 fn usage() -> ! {
     eprintln!(

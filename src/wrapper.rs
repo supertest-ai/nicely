@@ -706,7 +706,8 @@ fn autostart(sock: &Path, handed: bool) -> io::Result<UnixStream> {
 }
 
 /// Starts `exe serve` on `sock` and connects once it listens (its identity is written by then).
-/// Fails at once if it exits.
+/// Fails at once if it exits, unless it found another server holding the socket's lock (one started
+/// by hand, say): then it connects to that one once it listens.
 fn start(exe: &Path, sock: &Path, log: &Path) -> io::Result<UnixStream> {
     let args = std::env::var("NICELY_SERVE_ARGS").unwrap_or_default();
     // Linux: a scope of its own, or it lives in the caller's cgroup and dies when that unit (a
@@ -737,21 +738,31 @@ fn start(exe: &Path, sock: &Path, log: &Path) -> io::Result<UnixStream> {
     };
     let mut server = c.spawn()?;
     let t = Instant::now();
+    let mut gave_way = false;
     loop {
         if let Ok(s) = UnixStream::connect(sock) {
             return Ok(s);
         }
-        if let Some(st) = server.try_wait()? {
-            let e = format!("the server it started exited ({st}); see {}", log.display());
-            return Err(io::Error::other(e));
+        if !gave_way && let Some(st) = server.try_wait()? {
+            if st.code() != Some(crate::LOCK_HELD) {
+                let e = format!("the server it started exited ({st}); see {}", log.display());
+                return Err(io::Error::other(e));
+            }
+            gave_way = true;
         }
         if t.elapsed() > start_timeout() {
+            let s = start_timeout().as_secs();
+            if gave_way {
+                return Err(io::Error::other(format!(
+                    "the server holding {} isn't listening after {s} s",
+                    sock.with_extension("lock").display()
+                )));
+            }
             // Or a hung server keeps the socket's lock from every server after it.
             let _ = server.kill();
             let _ = server.wait();
             return Err(io::Error::other(format!(
-                "the server it started isn't listening after {} s; stopped it",
-                start_timeout().as_secs()
+                "the server it started isn't listening after {s} s; stopped it"
             )));
         }
         thread::sleep(Duration::from_millis(20));
