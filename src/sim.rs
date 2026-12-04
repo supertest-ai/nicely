@@ -384,9 +384,7 @@ fn want(
             hist_mb,
             hist_cores: history::cores(h),
             hist_cap: history::cap(h),
-            spread: history::spread(h),
-            serial_ms: history::model(h).map(|m| m.0),
-            work_ms: history::model(h).map(|m| m.1),
+            model: history::model(h),
             ..Default::default()
         },
         blocked: None,

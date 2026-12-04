@@ -672,11 +672,9 @@ struct TaskInfo {
     hist_cores: Option<f64>,
     /// The most cores it may use at once, from its history (None: no limit known).
     hist_cap: Option<f64>,
-    /// Its history's model: serial ms, and parallel work in CPU-ms (`history::model`).
-    serial_ms: Option<u64>,
-    /// The most cores its history's work was seen spread over (`history::spread`).
-    spread: Option<f64>,
-    work_ms: Option<u64>,
+    /// Its history's model, per run: serial ms, parallel work in CPU-ms, and the cores that work
+    /// was spread over (`history::model`).
+    model: Vec<(u64, u64, f64)>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
     wait: bool,
 }
@@ -1105,17 +1103,22 @@ impl Server {
     /// older wrapper) its longest recent run, whatever the width.
     fn expected(&self, id: u64, w: usize) -> Option<Duration> {
         let i = &self.tasks[&id].info;
-        let Some((serial, work)) = i.serial_ms.zip(i.work_ms) else {
+        if i.model.is_empty() {
             let est = self.tasks[&id].est_ms;
             return (est > 0).then(|| Duration::from_millis(est));
-        };
+        }
         let limit = i
             .hist_cap
             .map_or(f64::INFINITY, |c| (c / wrapper::history::HEADROOM).max(1.0));
-        // Never spread wider than its history saw it: past that, serial time may be work that
-        // didn't spread wider.
-        let seen = i.spread.map_or(f64::INFINITY, |s| s.max(1.0));
-        let ms = serial as f64 + work as f64 / (w.max(1) as f64).min(limit).min(seen);
+        // The longest any run says, each never spread wider than it was seen to be.
+        let ms = i
+            .model
+            .iter()
+            .map(|&(serial, work, spread)| {
+                let over = (w.max(1) as f64).min(limit).min(spread.max(1.0));
+                serial as f64 + work as f64 / over
+            })
+            .fold(0.0, f64::max);
         Duration::try_from_secs_f64(ms / 1000.0).ok()
     }
 
@@ -1132,7 +1135,8 @@ impl Server {
     /// what the head can't use at all): if it runs on, the head still starts then, narrower by what
     /// it holds, so a task with no duration yet (a first run, or beside one whose end is unknown)
     /// waits only for a rigid head that needs every CPU coming back. Tasks whose end is unknown (no
-    /// history, or overdue) come back one at a time, in arrival order, after every known end. As in
+    /// history, or overdue) come back one at a time: overdue ones first, in the order they were due,
+    /// and those with no history after every known end, in arrival order. As in
     /// EASY, that guarantee is against the timeline: if they end in another order, the head may wait
     /// for the one the timeline expected, never longer.
     ///
@@ -1162,10 +1166,11 @@ impl Server {
                         Some(_) => 1,
                         None => 2,
                     };
-                    Some((order, end.filter(|&e| e > now), id, g))
+                    Some((order, end, id, g))
                 })
                 .collect();
-            // Ties in arrival order, not the map's.
+            // Overdue ones in the order they were due (the one a reservation waits for stays
+            // first), the rest by end; ties in arrival order, not the map's.
             ends.sort_by_key(|&(order, end, id, _)| (order, end, id));
             // CPUs free at each point, signed: what a shrink left owed is repaid first.
             let credit = if self.tasks[&head].rank == 0 {
@@ -1175,6 +1180,7 @@ impl Server {
             };
             let mut points = vec![(Some(now), self.free + credit, self.free_mem(avail))];
             for (_, end, _, g) in ends {
+                let end = end.filter(|&e| e > now); // overdue: when exactly is unknown
                 let n = points.len();
                 let (at, cpus, mem) = points.last_mut().unwrap();
                 // What comes back at one known moment counts together (never into now: that's
@@ -2025,6 +2031,18 @@ impl Server {
     }
 }
 
+/// A WANT line's model: "serial:work:spread" per run, comma-separated; a malformed run is dropped.
+fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
+    v.split(',')
+        .filter_map(|run| {
+            let mut f = run.split(':');
+            let (s, p, w) = (f.next()?, f.next()?, f.next()?);
+            let w: f64 = w.parse().ok().filter(|w: &f64| w.is_finite())?;
+            Some((s.parse().ok()?, p.parse().ok()?, w))
+        })
+        .collect()
+}
+
 fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) {
     let mut live = Some(live);
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -2067,9 +2085,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                         "hist" => info.hist_mb = v.parse().ok(),
                         "cores" => info.hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
                         "cap" => info.hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
-                        "serial" => info.serial_ms = v.parse().ok(),
-                        "work" => info.work_ms = v.parse().ok(),
-                        "spread" => info.spread = v.parse().ok().filter(|w: &f64| w.is_finite()),
+                        "model" => info.model = parse_model(v),
                         "wait" => info.wait = v == "1",
                         _ => {}
                     }
@@ -2581,6 +2597,7 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
             let _ = writeln!(&s, "{line}");
         },
     )
+    .0
 }
 
 /// Runs the command in its own process group, reports it, forwards signals, says DONE at exit.
@@ -2588,7 +2605,7 @@ pub(crate) fn supervise(
     mut c: Command,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
-) -> i32 {
+) -> (i32, bool) {
     let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
         eprintln!("nicely: {:?}: {e}", c.get_program());
         exit(127)
@@ -2599,18 +2616,23 @@ pub(crate) fn supervise(
 
     let mut signals =
         signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
+    // Whether it was told to stop: then it never finished its work, whatever it exits with.
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let told = stopped.clone();
     thread::spawn(move || {
         for sig in signals.forever() {
+            told.store(true, std::sync::atomic::Ordering::Relaxed);
             unsafe { libc::killpg(pgid, sig) };
         }
     });
     let status = child.wait().unwrap();
     report("DONE");
-    match (status.code(), status.signal()) {
+    let rc = match (status.code(), status.signal()) {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
         _ => 1,
-    }
+    };
+    (rc, stopped.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 fn pct(v: &mut [f64], p: f64) -> f64 {
@@ -3880,7 +3902,7 @@ pub(crate) mod tests {
     /// Its history's model: `serial` s alone, then `work` CPU-s spread over its width.
     fn modelled(s: &mut Server, id: u64, serial: u64, work: u64) {
         let i = &mut s.tasks.get_mut(&id).unwrap().info;
-        (i.serial_ms, i.work_ms) = (Some(serial * 1000), Some(work * 1000));
+        i.model = vec![(serial * 1000, work * 1000, f64::INFINITY)];
     }
 
     #[test]
@@ -3900,8 +3922,35 @@ pub(crate) mod tests {
         let (mut s, mut p) = (grouped(8), vec![]);
         elastic(&mut s, &mut p, 1, "A", (2, 8), 11, None);
         modelled(&mut s, 1, 10, 8);
-        s.tasks.get_mut(&1).unwrap().info.spread = Some(2.0); // seen only at 2
+        s.tasks.get_mut(&1).unwrap().info.model = vec![(10_000, 8000, 2.0)]; // seen only at 2
         assert_eq!(s.expected(1, 8), Some(Duration::from_secs(14)));
+    }
+
+    #[test]
+    fn a_task_is_expected_to_take_as_long_as_its_slowest_run_says() {
+        // Both at 4 workers: one spread its 20 CPU-s over 2 cores, the other over 4.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        s.tasks.get_mut(&1).unwrap().info.model = vec![(0, 20_000, 2.0), (0, 20_000, 4.0)];
+        assert_eq!(s.expected(1, 4), Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn overdue_tasks_are_expected_back_in_the_order_they_were_due() {
+        // A (arrived first, 4 CPUs) was due at 20 s, B (3 CPUs) at 10 s: at 21 s both are late.
+        // The head's 4 come back when B ends, as they did at 11 s; nothing takes them meanwhile.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0 + Duration::from_secs(21));
+        group_task(&mut s, &mut p, 1, 1, "A", 4, 20, None);
+        started(&mut s, 1, 4, t0);
+        group_task(&mut s, &mut p, 2, 1, "A", 3, 10, None);
+        started(&mut s, 2, 3, t0);
+        group_task(&mut s, &mut p, 3, 1, "A", 4, 30, None);
+        group_task(&mut s, &mut p, 4, 1, "A", 1, 5, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 3));
+        assert!(!running(&s, 4));
     }
 
     #[test]

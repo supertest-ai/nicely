@@ -383,6 +383,27 @@ fn a_run_that_fails_is_recorded_as_failed() {
 }
 
 #[test]
+fn a_run_stopped_by_a_signal_is_recorded_as_failed_even_if_it_exits_zero() {
+    let e = Env::new("stopped", &["--pool", "2", "--mem-budget", "4000"]);
+    // It traps the TERM the wrapper forwards and exits 0: it still never finished its work.
+    let script = "trap 'exit 0' TERM; touch started; while :; do sleep 0.1; done";
+    let mut c = e
+        .nicely(&["--cpus", "1", "--key", "stopped", "--", "sh", "-c", script])
+        .spawn()
+        .unwrap();
+    until(30, "the task starts", || e.dir.join("started").exists());
+    let kill = Command::new("kill")
+        .args(["-TERM", &c.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    assert!(c.wait().unwrap().success(), "it exits as its command did");
+    e.task("stopped");
+    let line = e.history_line("stopped");
+    assert!(line.ends_with(" failed"), "{line:?}");
+}
+
+#[test]
 fn a_burst_is_recorded_as_its_peak_not_its_average() {
     let e = Env::new("burst", &["--pool", "4", "--mem-budget", "4000"]);
     // Two cores busy for 1.5 s, by the clock, then idle for 3 s: on average under one core, at
