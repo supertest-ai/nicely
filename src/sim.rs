@@ -5,7 +5,7 @@
 //! machine, median of its runs at widths 2, 4, 6, 8, 12, 16 and 24 (interpolated between them).
 //! Runs learn history (duration, memory, cores) as the wrapper does. Scenarios follow the
 //! benchmark's: one run; three at once; four 30 s apart; three at once beside 8 cores of outside
-//! load (the pool at its governed share, 16). `cargo test sim -- --nocapture` prints the table.
+//! load (the pool at its governed share, 16). `cargo test sim_ -- --nocapture` prints the table.
 use super::*;
 use crate::wrapper::history;
 
@@ -78,6 +78,9 @@ enum Model {
     Single(f64, f64),
     /// `moon run sub:test sub:tsc` inside the grant: tsc on one CPU, sub:test (1..4) on the rest.
     Nest,
+    /// Serial s, then parallel CPU-s spread over its workers (Amdahl): busy below its width on
+    /// average, at its width in the parallel phase.
+    Amdahl(f64, f64),
 }
 
 impl Model {
@@ -89,6 +92,18 @@ impl Model {
                 let (wall, cpu, peak) = SUB.at(w.saturating_sub(1).clamp(1, 4));
                 (wall.max(1.6), cpu + 1.6, peak + 613.)
             }
+            Model::Amdahl(serial, work) => (serial + work / w as f64, serial + work, 100.),
+        }
+    }
+
+    /// The most cores it keeps busy at once over a window (`PEAK_WINDOW`) at width `w`. The sweep
+    /// measured averages only, so a tool's is taken as its average, which caps it lower than its
+    /// real bursts would.
+    fn peak(self, w: usize) -> f64 {
+        let (wall, cpu, _) = self.at(w);
+        match self {
+            Model::Amdahl(_, work) if work / w as f64 >= 1.0 => w as f64,
+            _ => cpu / wall,
         }
     }
 }
@@ -194,7 +209,7 @@ pub(crate) fn scenario(
                 killed: false,
                 dur_ms: (wall * 1000.0) as u64,
                 cpu_ms: Some((cpu * 1000.0) as u64),
-                peak_mc: None,
+                peak_mc: Some((spec.model.peak(g.cpus) * 1000.0) as u64),
             });
             let h = hist.get_mut(spec.name).unwrap();
             if h.len() > 10 {
@@ -328,6 +343,7 @@ fn want(
             run: format!("run{run}"),
             hist_mb,
             hist_cores: history::cores(h),
+            hist_cap: history::cap(h),
             ..Default::default()
         },
         blocked: None,
@@ -378,6 +394,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 #[test]
 fn sim_the_benchmark_scenarios_finish_every_task_within_the_machine() {
+    let mut means = HashMap::new();
     for grouped in [true, false] {
         let seeds: Vec<_> = (1..=SEEDS).map(|seed| benchmark(grouped, seed)).collect();
         println!(
@@ -407,6 +424,89 @@ fn sim_the_benchmark_scenarios_finish_every_task_within_the_machine() {
                 let o = &b[i].1;
                 assert!(o.finish.iter().all(|f| f.is_finite() && *f > 0.0), "{o:?}");
             }
+            means.insert((grouped, *name), col(&|o| o.finish.iter().sum::<f64>() / n));
         }
     }
+    // The benchmark's finding, kept: run order finishes runs sooner on average than EASY alone.
+    for (&(grouped, name), group) in means.iter().filter(|((g, _), _)| *g) {
+        let easy = means[&(!grouped, name)];
+        assert!(
+            *group <= easy,
+            "{name}: group's mean {group:.1} s, easy's {easy:.1} s"
+        );
+    }
+}
+
+/// The widths a 2..8 suite runs at on an 8-CPU machine, run after run, learning as it goes: each
+/// run behaves as its model says, alone, or (`true`) beside a 6-CPU task, so it starts at 2.
+fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
+    let blocker = Spec {
+        name: "blocker",
+        model: Model::Single(100., 1.),
+        lo: 6,
+        hi: 6,
+        per: 0,
+        fixed: 0,
+        dep: None,
+    };
+    let mut hist = Histories::new();
+    runs.iter()
+        .map(|&(model, narrow)| {
+            let spec = Spec {
+                name: "suite",
+                model,
+                lo: 2,
+                hi: 8,
+                per: 0,
+                fixed: 0,
+                dep: None,
+            };
+            let mut s = Server::new(8, 0);
+            (s.easy, s.grouped, s.mem_budget) = (true, true, 9000);
+            s.os_avail_mb = || 64_000;
+            let mut peers = vec![];
+            if narrow {
+                want(&mut s, &mut peers, 1, 0, &blocker, &hist);
+                s.schedule_tasks();
+            }
+            want(&mut s, &mut peers, 2, 1, &spec, &hist);
+            s.schedule_tasks();
+            let w = s.tasks[&2].grant.expect("started").cpus;
+            let (wall, cpu, _) = model.at(w);
+            hist.entry("suite").or_default().push(history::Run {
+                workers: w,
+                mb: 100,
+                killed: false,
+                dur_ms: (wall * 1000.0) as u64,
+                cpu_ms: Some((cpu * 1000.0) as u64),
+                peak_mc: Some((model.peak(w) * 1000.0) as u64),
+            });
+            let h = hist.get_mut("suite").unwrap();
+            if h.len() > 10 {
+                h.remove(0);
+            }
+            w
+        })
+        .collect()
+}
+
+/// 3 s serial, 20 CPU-s parallel: 1.8 cores on average at 2, but all 8 in its parallel phase.
+const SUITE: Model = Model::Amdahl(3., 20.);
+
+#[test]
+fn sim_a_suite_with_serial_phases_started_narrow_gets_its_width_back() {
+    let runs: Vec<_> = (0..6).map(|i| (SUITE, i == 0)).collect();
+    assert_eq!(widths_over_runs(&runs), [2, 8, 8, 8, 8, 8]);
+}
+
+#[test]
+fn sim_a_streak_of_no_op_runs_never_holds_a_full_run_narrow() {
+    // Ten no-op builds (0.3 s on one core) leave only themselves in the history; the next real
+    // one starts at its minimum, shows it uses more, and the one after has its width back.
+    let noop = Model::Amdahl(0.3, 0.);
+    let runs: Vec<_> = (0..10)
+        .map(|_| (noop, false))
+        .chain([(SUITE, false); 2])
+        .collect();
+    assert_eq!(widths_over_runs(&runs)[10..], [2, 8]);
 }

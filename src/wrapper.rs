@@ -271,7 +271,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -284,6 +284,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 crate::identity::PROTOCOL,
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
                 history::cores(&hist).map_or_else(String::new, |c| format!(" cores={c}")),
+                history::cap(&hist).map_or_else(String::new, |c| format!(" cap={c}")),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -420,15 +421,19 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let cap = if grant.mem > 0 { cap_mb(grant.mem) } else { 0 };
     let peak = Arc::new(AtomicU64::new(0));
     let cpu_ms = Arc::new(AtomicU64::new(0));
+    let peak_mc = Arc::new(AtomicU64::new(0));
     let over = Arc::new(AtomicBool::new(false));
     let watch = {
-        let (peak, cpu_ms, over) = (peak.clone(), cpu_ms.clone(), over.clone());
+        let (peak, cpu_ms, peak_mc, over) =
+            (peak.clone(), cpu_ms.clone(), peak_mc.clone(), over.clone());
         let uid = unsafe { libc::getuid() };
         let cg = format!(
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope"
         );
         move |pgid: i32| {
             thread::spawn(move || {
+                // CPU time samples back to the latest one at least PEAK_WINDOW old.
+                let mut window = VecDeque::new();
                 loop {
                     let mb = if scoped {
                         let ms = std::fs::read_to_string(format!("{cg}/cpu.stat"))
@@ -452,6 +457,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                         kb.max(own_peak) >> 10
                     };
                     peak.fetch_max(mb, Relaxed);
+                    let (now, total) = (std::time::Instant::now(), cpu_ms.load(Relaxed));
+                    window.push_back((now, total));
+                    while window.len() > 1 && now - window[1].0 >= PEAK_WINDOW {
+                        window.pop_front();
+                    }
+                    let (t0, c0) = window[0];
+                    let ms = (now - t0).as_millis() as u64;
+                    if now - t0 >= PEAK_WINDOW {
+                        peak_mc.fetch_max(total.saturating_sub(c0) * 1000 / ms, Relaxed);
+                    }
                     thread::sleep(Duration::from_millis(200));
                 }
             });
@@ -507,6 +522,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // The kernel's count for the reaped command and the descendants it waited for is exact, and
     // has the last moments the sampler missed; the sampler has descendants nobody waited for.
     let cpu_ms = cpu_ms.load(Relaxed).max(reaped_cpu);
+    // A run shorter than a window is its own: its average.
+    let peak_mc = peak_mc.load(Relaxed).max(cpu_ms * 1000 / dur_ms.max(1));
     // A line an older hop ignores (CONTRIBUTING: versions on one machine).
     up.send(&format!("CPU {cpu_ms}"));
     up.send(&format!("EXIT {rc} {reported_peak}"));
@@ -526,11 +543,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             killed,
             dur_ms,
             cpu_ms: Some(cpu_ms),
-            peak_mc: None,
+            peak_mc: Some(peak_mc),
         },
     );
     rc
 }
+
+/// What a run's peak cores are averaged over: the server's window for the load on the machine, so
+/// a learned limit and the load it is compared with mean the same thing.
+const PEAK_WINDOW: Duration = Duration::from_secs(1);
 
 /// Another binary serves this machine (another version, or another copy of it): that binary's
 /// client speaks the server's protocol, so run this request through it, with the same arguments.
@@ -984,8 +1005,9 @@ pub(crate) mod history {
     }
 
     /// One recorded run: its workers, its peak MB (0: not measured), how long it ran, its tree's
-    /// CPU time (None: recorded before it was), and whether it was killed at its cap (then the peak
-    /// is a guess: twice what was seen).
+    /// CPU time (None: recorded before it was), the most cores it kept busy at once, in thousandths
+    /// (over `PEAK_WINDOW`; None: recorded before it was), and whether it was killed at its cap (then
+    /// the peak is a guess: twice what was seen).
     #[derive(Clone, Copy)]
     pub struct Run {
         pub workers: usize,
@@ -996,8 +1018,8 @@ pub(crate) mod history {
         pub peak_mc: Option<u64>,
     }
 
-    /// A line: "workers peak_mb [dur_ms [cpu_ms]] [killed]" (older lines have neither). An older
-    /// binary reads the first three fields and `killed`, so it ignores the CPU time.
+    /// A line: "workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed]" (older lines have fewer). An
+    /// older binary reads the fields it knows and `killed`, so it ignores the rest.
     pub fn parse(l: &str) -> Option<Run> {
         let f: Vec<&str> = l.split_whitespace().collect();
         Some(Run {
@@ -1006,7 +1028,7 @@ pub(crate) mod history {
             killed: f.contains(&"killed"),
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
-            peak_mc: None,
+            peak_mc: f.get(4).and_then(|v| v.parse().ok()),
         })
     }
 
@@ -1019,12 +1041,20 @@ pub(crate) mod history {
             .collect()
     }
 
-    /// Expected run time (ms) for a scheduler's reservations: the longest recent run that finished
-    /// (a killed run says little about how long it would have taken); 0 = unknown.
+    /// Expected run time (ms) for a scheduler's reservations, at the cores it uses (`cores`): the
+    /// longest recent run that finished (a killed run says little about how long it would have
+    /// taken), a run with fewer workers than those cores scaled to them (its work spread over more:
+    /// the server scales back to the width it grants); 0 = unknown.
     pub fn duration(h: &[Run]) -> u64 {
+        let c = cores(h);
         h.iter()
             .filter(|r| !r.killed)
-            .map(|r| r.dur_ms)
+            .map(|r| match (c, r.cpu_ms) {
+                (Some(c), Some(_)) if (r.workers as f64) < c => {
+                    (r.dur_ms as f64 * r.workers as f64 / c).round() as u64
+                }
+                _ => r.dur_ms,
+            })
             .max()
             .unwrap_or(0)
     }
@@ -1065,8 +1095,34 @@ pub(crate) mod history {
             .map(|c| (c * 1.25 * 10.0).round() / 10.0)
     }
 
+    /// The most cores worth granting it: the most it kept busy at once in a run that had more
+    /// workers than that (plus a quarter, as for memory; one decimal). A run that kept (nearly)
+    /// every worker busy at once, within that quarter, says nothing about how many more it could
+    /// use, unless a wider run got past its width and still stopped short of its own: then None, no
+    /// limit known, until such a run shows one. So a suite with serial phases started narrow isn't
+    /// held there, and a no-op build that never got past one core doesn't cap a full one. Killed
+    /// runs only without a finished one.
     pub fn cap(h: &[Run]) -> Option<f64> {
-        cores(h)
+        let h: Vec<(usize, f64)> = clean(h)
+            .filter_map(|r| Some((r.workers, r.peak_mc? as f64 / 1000.0)))
+            .collect();
+        let (busy, short): (Vec<_>, Vec<_>) = h.iter().partition(|(w, p)| p * 1.25 >= *w as f64);
+        let explained =
+            |&(w, _): &(usize, f64)| short.iter().any(|&(sw, sp)| sw > w && sp >= w as f64);
+        if !busy.iter().all(explained) {
+            return None;
+        }
+        short
+            .iter()
+            .map(|(_, p)| p * 1.25)
+            .max_by(f64::total_cmp)
+            .map(|c| (c * 10.0).round() / 10.0)
+    }
+
+    /// Runs that finished, or every run if none did.
+    fn clean(h: &[Run]) -> impl Iterator<Item = &Run> {
+        let any = h.iter().any(|r| !r.killed);
+        h.iter().filter(move |r| !any || !r.killed)
     }
 
     pub fn record(key: &str, run: Run) {
@@ -1076,11 +1132,14 @@ pub(crate) mod history {
             .iter()
             .map(|r| {
                 format!(
-                    "{} {} {}{}{}\n",
+                    "{} {} {}{}{}{}\n",
                     r.workers,
                     r.mb,
                     r.dur_ms,
                     r.cpu_ms.map_or_else(String::new, |c| format!(" {c}")),
+                    r.cpu_ms
+                        .and(r.peak_mc)
+                        .map_or_else(String::new, |p| format!(" {p}")),
                     if r.killed { " killed" } else { "" }
                 )
             })

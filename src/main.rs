@@ -670,6 +670,7 @@ struct TaskInfo {
     hist_mb: Option<usize>,
     /// The history's average cores (the most a recent run used, plus a quarter).
     hist_cores: Option<f64>,
+    /// The most cores it may use at once, from its history (None: no limit known).
     hist_cap: Option<f64>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
     wait: bool,
@@ -1042,15 +1043,15 @@ impl Server {
 
     /// The widths an easy/group request may run at, lo..=hi: its range, no wider than the machine,
     /// the pool as it is now (a task wider than the governed share starts at the share's width
-    /// rather than wait for outside load to go), or the cores its history says it uses (already
-    /// with a quarter's headroom, rounded up; never below its declared minimum). A rigid request
-    /// (min == max) keeps its one width, clamped like the rest.
+    /// rather than wait for outside load to go), or the limit its history found (the most cores it
+    /// kept busy at once, with a quarter's headroom, rounded up; never below its declared minimum).
+    /// A rigid request (min == max) keeps its one width, clamped like the rest.
     fn widths(&self, id: u64) -> (usize, usize) {
         let t = &self.tasks[&id];
         let w = &t.want;
         let used = t
             .info
-            .hist_cores
+            .hist_cap
             .map_or(w.cpu_max, |c| (c.ceil() as usize).max(w.cpu_min));
         let hi = w
             .cpu_max
@@ -1117,19 +1118,27 @@ impl Server {
                 .tasks
                 .iter()
                 .filter_map(|(&id, t)| {
+                    let g = t.grant?;
                     let end = t
                         .started
-                        .filter(|_| t.est_ms > 0)
-                        .map(|st| (st + Duration::from_millis(t.est_ms)).max(now));
-                    t.grant.map(|g| (end, id, g))
+                        .zip(self.expected(id, g.cpus))
+                        .map(|(st, d)| (st + d).max(now));
+                    Some((end, id, g))
                 })
                 .collect();
             // Ties in arrival order, not the map's.
             ends.sort_by_key(|(end, id, _)| (end.is_none(), *end, *id));
             let mut points = vec![(Some(now), self.free_cpu_for(head), self.free_mem(avail))];
             for (end, _, g) in ends {
-                let &(_, cpus, mem) = points.last().unwrap();
-                points.push((end, cpus + g.cpus, mem + g.mem));
+                let n = points.len();
+                let (at, cpus, mem) = points.last_mut().unwrap();
+                // What comes back at one moment counts together (never into now: that's free).
+                if n > 1 && *at == end {
+                    (*cpus, *mem) = (*cpus + g.cpus, *mem + g.mem);
+                } else {
+                    let p = (end, *cpus + g.cpus, *mem + g.mem);
+                    points.push(p);
+                }
             }
             // The first point where it fits: now, or its reservation.
             let pick = points
@@ -1308,11 +1317,8 @@ impl Server {
             let cpu_ms = t.rec.cpu_ms.or(t.cpu_ms).filter(|_| t.grant.is_some());
             let need = match t.grant {
                 Some(g) => g,
-                // The head waits for its reservation's grant; any other could start at its minimum.
-                None if self.easy => match self.head {
-                    Some((h, _, Some(need))) if h == id => need,
-                    _ => self.grant_at(id, self.widths(id).0),
-                },
+                // Any waiting task, the head too, starts as soon as its minimum fits.
+                None if self.easy => self.grant_at(id, self.widths(id).0),
                 None => self.clamped(id).unwrap_or(pool::Grant {
                     cpus: t.want.cpu_min,
                     mem: t.want.mem_fixed + t.want.cpu_min * t.want.mem_per_worker,
@@ -1992,6 +1998,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                         "enforce" => info.enforce = Some(dec(v)),
                         "hist" => info.hist_mb = v.parse().ok(),
                         "cores" => info.hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
+                        "cap" => info.hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
                         "wait" => info.wait = v == "1",
                         _ => {}
                     }
