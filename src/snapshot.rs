@@ -155,8 +155,9 @@ pub fn mem(mb: usize) -> String {
 }
 
 /// When a waiting task can start: "~42s" (its reservation), "≥42s" (no sooner than the head's),
-/// "unknown" (a running task has no history). A reservation that has come and gone means running
-/// tasks are past their usual time: "now (running work overran)", or "after the head".
+/// "unknown" (a running task has no history, or has overrun it). A reservation that has come and
+/// gone since it was made means running tasks are past their usual time: "now (running work
+/// overran)", or "after the head".
 pub fn start(t: &TaskView) -> String {
     start_text(t.start_in_s, t.start_at_least)
 }

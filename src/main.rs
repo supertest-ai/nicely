@@ -1117,10 +1117,13 @@ impl Server {
     /// CPUs and memory), the first point at which its minimum fits, at the widest width that fits
     /// then. A later task may start now at the widest width that fits if it is then expected to end
     /// by the head's reservation, or else at the widest width that fits in what the head's minimum
-    /// leaves at that time: if it runs on, the head still starts then, narrower by what it holds, so
-    /// a task with no duration yet (a first run, or beside one whose end is unknown) waits only for a
-    /// rigid head that needs every CPU coming back. An overdue task is assumed to end now. So CPUs
-    /// stay idle only while every waiting task would delay the head.
+    /// leaves at that time (only a task of the head's run or an older one; a younger run's takes only
+    /// what the head can't use at all): if it runs on, the head still starts then, narrower by what
+    /// it holds, so a task with no duration yet (a first run, or beside one whose end is unknown)
+    /// waits only for a rigid head that needs every CPU coming back. Tasks whose end is unknown (no
+    /// history, or overdue) come back one at a time, in arrival order, after every known end. As in
+    /// EASY, that guarantee is against the timeline: if they end in another order, the head may wait
+    /// for the one the timeline expected, never longer.
     ///
     /// Starting narrow can't be undone (a worker count is fixed for the run), but waiting for more
     /// CPUs leaves the ones that are free unused. In the benchmark's simulation (src/sim.rs), heads
@@ -1141,7 +1144,7 @@ impl Server {
                         .started
                         .zip(self.expected(id, g.cpus))
                         .and_then(|(st, d)| st.checked_add(d))
-                        .map(|e| e.max(now));
+                        .filter(|&e| e > now); // overdue: when it will end is unknown too
                     Some((end, id, g))
                 })
                 .collect();
@@ -3949,7 +3952,7 @@ pub(crate) mod tests {
         started(&mut s, 2, 2, t0);
         group_task(&mut s, &mut p, 3, 1, "A", 5, 20, None); // 3 free: not its 5
         for id in [4, 5, 6] {
-            group_task(&mut s, &mut p, id, 1, "A", 1, 0, None);
+            group_task(&mut s, &mut p, id, 1, "A", 1, 5, None); // shorter: behind it
         }
         s.schedule_tasks();
         assert!(!running(&s, 3));
