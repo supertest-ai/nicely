@@ -3993,6 +3993,122 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A lease's fifo, opened as its workers would: to take tokens from it, or put them back.
+    fn fifo(s: &Server, id: u64) -> File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&s.leases[&id].path)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_reclaimed_token_goes_to_the_queue_in_order() {
+        let (_g, dir) = rt_dir("t15");
+        for mode in ["fifo", "easy", "group"] {
+            let (mut s, mut p) = (in_mode(mode, 4), vec![]);
+            add_lease(&mut s, &mut p, 1, 1, 4);
+            s.pass();
+            assert_eq!(s.leases[&1].granted, 4); // its 3 fifo tokens sit free
+            easy_task(&mut s, &mut p, 2, 1, 1, 0, 10, None);
+            add_lease(&mut s, &mut p, 3, 1, 1); // younger than the task, same class
+            s.pass();
+            // The token taken back from lease 1 (now over its share) goes to the older task.
+            assert!(
+                running(&s, 2) && !s.leases[&3].active(),
+                "{mode}: the reclaimed token skipped the queue"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_running_lease_grows_only_after_the_queue_has_had_its_turn() {
+        let (_g, dir) = rt_dir("t16");
+        for mode in ["fifo", "easy", "group"] {
+            let (mut s, mut p) = (in_mode(mode, 6), vec![]);
+            s.reserve = 1;
+            add_lease(&mut s, &mut p, 1, 2, 6);
+            s.pass();
+            let mut f = fifo(&s, 1);
+            f.read_exact(&mut [0u8; 5]).unwrap(); // its workers hold all 6
+            add_lease(&mut s, &mut p, 2, 0, 3); // interactive: 1 on credit
+            s.pass();
+            assert_eq!((s.leases[&2].granted, s.free), (1, -1));
+            add_lease(&mut s, &mut p, 3, 2, 1); // background, waiting
+            f.write_all(b"+++").unwrap(); // lease 1 releases 3, over its share now
+            s.pass();
+            assert!(
+                s.leases[&3].active(),
+                "{mode}: a running lease grew before a waiting one had its turn"
+            );
+            assert_eq!(s.leases[&2].granted, 2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_younger_lease_does_not_narrow_an_older_reserved_head() {
+        let (_g, dir) = rt_dir("t17");
+        for mode in ["easy", "group"] {
+            let (mut s, mut p) = (in_mode(mode, 4), vec![]);
+            easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0));
+            let want = pool::Want {
+                cpu_min: 2,
+                cpu_max: 4,
+                mem_per_worker: 0,
+                mem_fixed: 0,
+            };
+            add_task(&mut s, &mut p, 2, 1, want, 30, None); // head: 4 wide when 1 ends
+            add_lease(&mut s, &mut p, 3, 1, 1); // a run of its own, younger
+            s.pass();
+            assert!(
+                !s.leases[&3].active(),
+                "{mode}: the lease narrowed the head"
+            );
+            s.end_task(1);
+            s.pass();
+            assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(4), "{mode}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_group_order_a_task_of_an_older_run_goes_before_an_earlier_lease() {
+        let (_g, dir) = rt_dir("t18");
+        let (mut s, mut p) = (in_mode("group", 2), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 2, 10, Some(0)); // run A, holding the pool
+        add_lease(&mut s, &mut p, 2, 1, 1);
+        group_task(&mut s, &mut p, 3, 1, "A", 2, 10, None); // joins A after the lease asked
+        s.pass();
+        s.tasks.get_mut(&1).unwrap().done = true;
+        s.end_task(1);
+        s.pass();
+        assert!(running(&s, 3) && !s.leases[&2].active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_leases_borrow_only_what_a_reserved_interactive_head_leaves() {
+        let (_g, dir) = rt_dir("t19");
+        for mode in ["easy", "group"] {
+            let (mut s, mut p) = (in_mode(mode, 4), vec![]);
+            s.reserve = 2;
+            easy_task(&mut s, &mut p, 1, 0, 3, 0, 10, Some(0));
+            easy_task(&mut s, &mut p, 2, 0, 4, 0, 30, None); // interactive head: 2 spare
+            s.pass();
+            // One-token interactive leases, one after another, each still running.
+            for id in 10..19 {
+                add_lease(&mut s, &mut p, id, 0, 1);
+                s.pass();
+            }
+            s.end_task(1);
+            s.pass();
+            assert!(running(&s, 2), "{mode}: leases on credit delayed the head");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn after_the_pool_shrinks_a_lease_takes_only_what_the_head_leaves_now() {
         let (_g, dir) = rt_dir("t8");

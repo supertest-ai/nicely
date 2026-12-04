@@ -1511,6 +1511,32 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
 }
 
 #[test]
+fn an_older_nicely_run_inside_a_task_is_granted_within_the_task() {
+    let e = Env::new("runo", &["--pool", "2", "--mem-budget", "4000"]);
+    // What `nicely run -n 1` of v0.4.1 sends: a gate lease request, before any PGID. Inside a
+    // task holding the whole pool it must not wait for the CPUs its own task holds.
+    let old_run = "import os, socket\n\
+                   s = socket.socket(socket.AF_UNIX)\n\
+                   s.connect(os.environ['NICELY_SOCK'])\n\
+                   s.sendall(b'REQ 1 gate\\n')\n\
+                   open('reply', 'w').write(s.makefile().readline())\n";
+    let outer = e
+        .nicely(&["--cpus", "2", "--", "python3", "-c", old_run])
+        .env("MOON_TARGET", "app:outer")
+        .spawn()
+        .unwrap();
+    assert!(finish(outer).success());
+    assert!(
+        e.read("reply").starts_with("GRANT 1 "),
+        "{}",
+        e.read("reply")
+    );
+    // Its grant came out of the task's: the pool has both CPUs back.
+    let after = e.nicely(&["--cpus", "2", "--", "true"]).spawn().unwrap();
+    assert!(finish(after).success());
+}
+
+#[test]
 fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
     let e = Env::new("runc", &["--pool", "2", "--mem-budget", "4000"]);
     // The outer task holds the whole pool, then waits for a lease outside it to be running: an
