@@ -1097,7 +1097,7 @@ pub(crate) mod history {
     /// declared memory per worker (`per`), beside its fixed memory (`fixed`, which stays): one run
     /// can't tell its fixed part from its workers', so taking its real fixed part to be anywhere up
     /// to the declared one, what each worker may need at any width up to its widest (`hi`):
-    /// peak/workers less fixed/hi. None without history. The max, not a p90: over 10
+    /// peak/workers less fixed/max(hi, workers). None without history. The max, not a p90: over 10
     /// runs a p90 is the 9th value, so one spike in ten would be ignored and then OOM-killed the
     /// next time it happens.
     pub fn estimate(h: &[Run], fixed: usize, per: usize, hi: usize) -> Option<usize> {
@@ -1120,8 +1120,9 @@ pub(crate) mod history {
                 if per_worker {
                     // Its real fixed part is somewhere up to the declared one: the most each
                     // worker may then need at any width up to `hi`.
-                    (r.mb as f64 / r.workers.max(1) as f64 - fixed as f64 / hi.max(1) as f64)
-                        .max(0.0)
+                    let w = r.workers.max(1);
+                    // (Below the width it ran at, its fixed part may be all that's declared.)
+                    (r.mb as f64 / w as f64 - fixed as f64 / hi.max(w) as f64).max(0.0)
                 } else {
                     r.mb as f64
                 }
