@@ -614,13 +614,17 @@ fn without_a_home_the_default_isnt_looked_for() {
     }
 }
 
-#[test]
-fn a_client_waiting_to_start_a_server_hands_off_to_one_started_meanwhile() {
-    let mut e = Env::new("waiter");
+/// A client of this build (`handed`: handed off to already) finds no server and waits on the start
+/// lock while another binary, newer, starts one. Gives the client's SHOW output.
+fn waits_while_another_starts(e: &mut Env, handed: bool) -> String {
     // Another client is starting a server: it holds the start lock.
     let lock = fs::File::create(e.dir.join("s.start")).unwrap();
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-    let client = show(&e, Path::new(NICELY))
+    let mut client = show(e, Path::new(NICELY));
+    if handed {
+        client.env("NICELY_HANDOFF", "1");
+    }
+    let client = client
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -639,21 +643,34 @@ fn a_client_waiting_to_start_a_server_hands_off_to_one_started_meanwhile() {
     let mut c = Command::new(&other);
     c.args(["serve", "--pool", "2"]).stderr(Stdio::null());
     e.env(&mut c);
-    as_version(&e, &mut c, "99.0.0");
+    as_version(e, &mut c, "99.0.0");
     e.server = Some(c.spawn().unwrap());
     until("the server", || e.up());
     drop(lock);
     let out = client.wait_with_output().unwrap();
-    let (args, parent) = ok(&out)
-        .split_once('\n')
-        .map(|(a, p)| (a.to_string(), p.to_string()))
-        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    ok(&out).to_string()
+}
+
+#[test]
+fn a_client_waiting_to_start_a_server_hands_off_to_one_started_meanwhile() {
+    let mut e = Env::new("waiter");
+    let out = waits_while_another_starts(&mut e, false);
+    let (args, parent) = out.split_once('\n').unwrap();
     assert_eq!(args, "a b||2|unset|");
     assert!(
-        parent.contains(&*other.display().to_string()),
+        parent.contains(&*e.other.display().to_string()),
         "through its binary: {parent}"
     );
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
+#[test]
+fn a_client_handed_off_already_never_hops_again_after_waiting() {
+    let mut e = Env::new("handed-waiter");
+    let out = waits_while_another_starts(&mut e, true);
+    let (args, parent) = out.split_once('\n').unwrap();
+    assert_eq!(args, "a b||2|unset|");
+    assert!(parent.contains(NICELY), "its own binary: {parent}");
 }
 
 #[test]
