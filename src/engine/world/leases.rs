@@ -476,7 +476,6 @@ impl WorldState {
                                 self.pending_ops.insert(
                                     op,
                                     PendingOp::PutTokens {
-                                        fifo_lease: parent_id,
                                         target: parent_id,
                                         source: TokenSource::PoolRoot(parent_id),
                                         requested: 1,

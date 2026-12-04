@@ -952,7 +952,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 w.pending_ops.insert(
                     put_op,
                     PendingOp::PutTokens {
-                        fifo_lease: child,
                         target: child,
                         source: TokenSource::BorrowedFrom(OwnerId::Lease(owner)),
                         requested: n,
@@ -991,7 +990,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 w.pending_ops.insert(
                     put_op,
                     PendingOp::PutTokens {
-                        fifo_lease: owner,
                         target: owner,
                         source: TokenSource::PoolRoot(owner),
                         requested: n,
@@ -1120,7 +1118,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         w.pending_ops.insert(
             op,
             PendingOp::PutTokens {
-                fifo_lease: put.target,
                 target: put.target,
                 source: put.source,
                 requested: put.n,

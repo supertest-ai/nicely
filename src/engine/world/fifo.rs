@@ -82,7 +82,6 @@ impl WorldState {
                     self.pending_ops.insert(
                         put_op,
                         PendingOp::PutTokens {
-                            fifo_lease: lease,
                             target: lease,
                             source,
                             requested: extra,
@@ -108,7 +107,7 @@ impl WorldState {
     pub(super) fn apply_tokens_put(
         &mut self,
         op: OpId,
-        _lease: LeaseId,
+        lease: LeaseId,
         n: usize,
         delta: &mut WorldDelta,
     ) {
@@ -118,11 +117,18 @@ impl WorldState {
             requested,
             is_initial_setup,
             ..
-        }) = self.pending_ops.remove(&op)
+        }) = self.pending_ops.get(&op)
         else {
             self.dropped_results += 1;
             return;
         };
+        if *target != lease {
+            self.dropped_results += 1;
+            return;
+        }
+        let (target, source, requested, is_initial_setup) =
+            (*target, *source, *requested, *is_initial_setup);
+        self.pending_ops.remove(&op);
         let delivered = n.min(requested);
         let unwritten = requested.saturating_sub(delivered);
 
@@ -224,7 +230,6 @@ impl WorldState {
                         self.pending_ops.insert(
                             put_op,
                             PendingOp::PutTokens {
-                                fifo_lease: owner_lid,
                                 target: owner_lid,
                                 source: TokenSource::PoolRoot(owner_lid),
                                 requested: n,

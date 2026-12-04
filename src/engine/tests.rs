@@ -577,7 +577,6 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
     s.world.pending_ops.insert(
         put_op,
         PendingOp::PutTokens {
-            fifo_lease: LeaseId(2),
             target: LeaseId(2),
             source: TokenSource::BorrowedFrom(OwnerId::Lease(LeaseId(1))),
             requested: 2,

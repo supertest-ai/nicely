@@ -376,9 +376,7 @@ pub enum PendingOp {
         tokens: usize,
     },
     PutTokens {
-        /// Physical FIFO endpoint being written to.
-        fifo_lease: LeaseId,
-        /// Logical target lease (equal to `fifo_lease`).
+        /// Lease whose FIFO is being written to.
         target: LeaseId,
         /// Live accounting destination / source (reparented on splice, rebased on root promotion).
         source: TokenSource,
@@ -1318,7 +1316,6 @@ impl WorldState {
                 self.try_finalize_closing_lease(lease, delta);
             }
             PendingOp::PutTokens {
-                fifo_lease,
                 target,
                 source,
                 requested,
@@ -1328,7 +1325,6 @@ impl WorldState {
                 self.pending_ops.insert(
                     op,
                     PendingOp::PutTokens {
-                        fifo_lease,
                         target,
                         source,
                         requested,
