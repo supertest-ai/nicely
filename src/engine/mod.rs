@@ -8,7 +8,6 @@
 //! - L4 (`effect`): typed `Effect`s, `EventRecord` structs, and `Snapshot` projection.
 //!
 //! No IO, OS calls, or clocks are permitted anywhere in `src/engine/` (enforced by unit test).
-#![allow(dead_code)] // Removed once runtime::serve replaces the legacy server loop.
 
 pub mod effect;
 #[cfg(test)]
@@ -49,6 +48,7 @@ impl EngineState {
 }
 
 /// Steps one single `WirePacket` through Layers 0 -> 1 -> 2 -> 3 -> 3b -> 4.
+#[cfg(test)]
 pub fn step(state: &mut EngineState, pkt: &WirePacket) -> Vec<Effect> {
     step_batch(state, std::slice::from_ref(pkt))
 }

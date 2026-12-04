@@ -231,7 +231,7 @@ pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
 /// Weighted water-filling over active root leases + eligible waiting top-level leases,
 /// respecting unified queue demand (debt + blocked task head + guaranteed 1-token floor for
 /// eligible waiting leases in queue order).
-fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeMap<LeaseId, usize> {
+pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeMap<LeaseId, usize> {
     let mut targets: BTreeMap<LeaseId, usize> = BTreeMap::new();
     // Active/opening root leases + waiting top-level leases participate.
     let mut participants: Vec<(u8, u64, LeaseId, usize, u32, bool)> = Vec::new();
@@ -568,10 +568,18 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             .get(&owner_lid)
             .is_some_and(|ol| ol.is_active() && !ol.done && !ol.cancelled);
         if !owner_live {
-            if let OwnerId::Lease(root_lid) = root_id {
-                plan.routed_takes
-                    .push(RoutedTakeAction::ReturnToPool { root: root_lid, n });
-                sim_free_mc += (n as i64) * 1000;
+            if let OwnerId::Lease(root_lid) = root_id
+                && let Some(rl) = w.leases.get(&root_lid)
+            {
+                let refund_mc = rl.root_charge_mc.min((n as u64) * 1000);
+                let refund_toks = (refund_mc / 1000) as usize;
+                if refund_toks > 0 {
+                    plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
+                        root: root_lid,
+                        n: refund_toks,
+                    });
+                    sim_free_mc += (refund_toks as i64) * 1000;
+                }
             }
             continue;
         }

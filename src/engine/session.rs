@@ -58,6 +58,7 @@ impl SessionState {
             .count()
     }
 
+    #[cfg(test)]
     pub fn role_of(&self, conn: ConnId) -> Option<ConnRole> {
         self.conns.get(&conn).map(|c| c.role)
     }

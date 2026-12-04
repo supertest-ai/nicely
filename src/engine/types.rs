@@ -128,11 +128,11 @@ impl PriorityClass {
         }
     }
 
-    /// Water-filling weight for leases.
+    /// Water-filling weight for leases (matching v0.5.0: interactive 4, gate 2, background 1).
     pub fn weight(self) -> u32 {
         match self {
-            Self::Interactive => 10,
-            Self::Gate => 3,
+            Self::Interactive => 4,
+            Self::Gate => 2,
             Self::Background => 1,
         }
     }
@@ -216,6 +216,8 @@ pub struct EngineConfig {
     pub feedback: bool,
     pub baseline: f64,
     pub mem_budget_mb: usize,
+    #[serde(default)]
+    pub initial_mem_avail_mb: usize,
     pub idle_exit_s: u64,
     pub governed_share_floor: usize,
     pub shrink_dwell: u32,
@@ -237,6 +239,7 @@ impl EngineConfig {
             feedback: true,
             baseline: 0.0,
             mem_budget_mb,
+            initial_mem_avail_mb: mem_budget_mb,
             idle_exit_s: 300,
             governed_share_floor: (cpus_nominal / 2).max(1),
             shrink_dwell: 5,

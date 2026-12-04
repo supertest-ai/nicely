@@ -210,10 +210,6 @@ pub struct TaskState {
 }
 
 impl TaskState {
-    pub fn is_running(&self) -> bool {
-        self.grant.is_some()
-    }
-
     /// Anchored wall timestamp for start (`arrival_ms <= start_ms` even across NTP steps).
     pub fn start_wall_ms(&self) -> Option<u64> {
         let st = self.start_mono_ms?;
@@ -371,14 +367,6 @@ impl LeaseState {
             1 + self.issued_explicit
         }
     }
-
-    pub fn fifo_path(&self) -> Option<&str> {
-        match &self.phase {
-            LeasePhase::SetupPut { path, .. } | LeasePhase::Active { path } => Some(path.as_str()),
-            LeasePhase::Closing(c) => c.fifo_path.as_deref(),
-            _ => None,
-        }
-    }
 }
 
 /// Asynchronous stateful operation tracked by `OpId`.
@@ -500,6 +488,8 @@ pub struct WorldDelta {
     pub immediate_puts: Vec<(OpId, LeaseId, usize)>,
     pub immediate_grants: Vec<(ConnId, LeaseId, usize, String)>,
     pub taken_for_routing: Vec<(LeaseId, TakePurpose, usize)>,
+    pub arrived_tasks: Vec<TaskId>,
+    pub oom_events: Vec<(TaskId, usize, usize, usize)>,
     pub debug_events: Vec<String>,
 }
 
@@ -536,7 +526,12 @@ impl WorldState {
     pub fn new(config: EngineConfig, start_wall_ms: u64) -> Self {
         let ctl = Ctl::from_config(&config);
         let pool_cpus = config.cpus_nominal;
-        let machine = MachineFacts::initial(config.mem_budget_mb);
+        let init_avail = if config.initial_mem_avail_mb > 0 {
+            config.initial_mem_avail_mb
+        } else {
+            config.mem_budget_mb
+        };
+        let machine = MachineFacts::initial(init_avail);
         Self {
             config,
             lifecycle: ServerLifecycle::Running,
@@ -603,14 +598,14 @@ impl WorldState {
     }
 
     /// Free memory available for new grants (MB), respecting memory backstop and OS available RAM.
+    /// Under memory pressure, no new memory is granted while another task holds memory; a lone
+    /// task can still make progress.
     pub fn free_mem_mb(&self) -> usize {
-        if self.machine.mem_pressure {
+        let reserved = self.reserved_mem_mb();
+        if self.machine.mem_pressure && reserved > 0 {
             return 0;
         }
-        let budget_free = self
-            .config
-            .mem_budget_mb
-            .saturating_sub(self.reserved_mem_mb());
+        let budget_free = self.config.mem_budget_mb.saturating_sub(reserved);
         budget_free.min(self.machine.mem_avail_mb)
     }
 
@@ -837,6 +832,7 @@ impl WorldState {
                         local_queue: VecDeque::new(),
                     },
                 );
+                delta.arrived_tasks.push(task);
             }
             DomainFact::TaskPgid {
                 task,
@@ -881,10 +877,16 @@ impl WorldState {
                     self.dropped_results += 1;
                 }
             }
-            DomainFact::TaskOom { task, peak_mb, .. } => {
+            DomainFact::TaskOom {
+                task,
+                grant_mb,
+                cap_mb,
+                peak_mb,
+            } => {
                 if let Some(t) = self.tasks.get_mut(&task) {
                     t.oom = true;
                     t.peak_mb = Some(t.peak_mb.unwrap_or(0).max(peak_mb as u64));
+                    delta.oom_events.push((task, grant_mb, cap_mb, peak_mb));
                 } else {
                     self.dropped_results += 1;
                 }
@@ -1937,13 +1939,24 @@ impl WorldState {
             self.dropped_results += 1;
             return;
         };
-        if let Some(l) = self.leases.get_mut(&lease) {
-            l.issued_explicit = l.issued_explicit.saturating_sub(n);
-            if l.taker_armed == Some(op) {
-                l.taker_armed = None;
+        let active_fifo = match self.leases.get_mut(&lease) {
+            Some(l) if !l.is_closing() => {
+                l.issued_explicit = l.issued_explicit.saturating_sub(n);
+                if l.taker_armed == Some(op) {
+                    l.taker_armed = None;
+                }
+                true
             }
-        }
-        if n == 0 {
+            Some(l) => {
+                // Lease is already closing: teardown (`FifoRemoved`) owns its remaining charge.
+                if l.taker_armed == Some(op) {
+                    l.taker_armed = None;
+                }
+                false
+            }
+            None => false,
+        };
+        if n == 0 || !active_fifo {
             return;
         }
         match purpose {
@@ -2097,6 +2110,56 @@ impl WorldState {
             self.leases.remove(&lease);
             self.repay_debt();
         }
+    }
+
+    /// Checks core engine invariants (conservation, ownership tree integrity, no stranded children).
+    pub fn check_invariants(&self) -> Result<(), String> {
+        // 1. Millicore conservation: free_mc == pool_mc - total_root_charge_mc.
+        let expected_free = self.pool_mc() - self.total_root_charge_mc() as i64;
+        if self.free_mc() != expected_free {
+            return Err(format!(
+                "free_mc mismatch: {} != {expected_free}",
+                self.free_mc()
+            ));
+        }
+        // 2. Ownership tree integrity: every non-root lease has a live owner (task or non-closing lease)
+        //    and no ownership cycles.
+        for (&lid, l) in &self.leases {
+            if let Some(owner) = l.owner {
+                match owner {
+                    OwnerId::Task(tid) => {
+                        if !self.tasks.contains_key(&tid) {
+                            return Err(format!(
+                                "lease {lid:?} stranded under missing task {tid:?}"
+                            ));
+                        }
+                    }
+                    OwnerId::Lease(plid) => {
+                        let Some(pl) = self.leases.get(&plid) else {
+                            return Err(format!(
+                                "lease {lid:?} stranded under missing lease {plid:?}"
+                            ));
+                        };
+                        if !l.is_closing() && pl.is_closing() {
+                            return Err(format!(
+                                "live lease {lid:?} owned by closing lease {plid:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            // Cycle check.
+            let mut cur = l.owner;
+            let mut hops = 0usize;
+            while let Some(OwnerId::Lease(p)) = cur {
+                if p == lid || hops > self.leases.len() {
+                    return Err(format!("ownership cycle involving lease {lid:?}"));
+                }
+                hops += 1;
+                cur = self.leases.get(&p).and_then(|pl| pl.owner);
+            }
+        }
+        Ok(())
     }
 }
 

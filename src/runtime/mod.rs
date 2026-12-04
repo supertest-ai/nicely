@@ -1,0 +1,723 @@
+//! Thin imperative shell around the pure-step engine (ADR 0001 §2, §5, §6).
+//!
+//! Owns OS sockets, `Door`/`Live`, serialized FIFO workers, dedicated OS sampler thread,
+//! per-instance `inputs-*.jsonl` logging, opt-in OTLP-JSON trace export, monthly
+//! `events-YYYY-MM.jsonl` persistence, and signal handling. Contains zero scheduling logic.
+pub mod fifo;
+pub mod replay;
+pub mod sampler;
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::engine::effect::{Effect, EventRecord};
+use crate::engine::types::{
+    ConnId, EngineConfig, LeaseId, OpId, ProcKey, RunId, ServerStartHeader, TRACE_SCHEMA_VERSION,
+    WatcherId,
+};
+use crate::engine::wire::{
+    ClientFrame, LeaveOutcome, SampleRoot, ServerFrame, TermSignal, WireKind, WirePacket,
+    parse_client_line,
+};
+use crate::engine::world::ServerLifecycle;
+use crate::engine::{self, EngineState};
+use crate::{events, identity, snapshot};
+
+use self::fifo::FifoManager;
+use self::replay::{InputLogWriter, OtlpFileSubscriber};
+use self::sampler::Sampler;
+
+const MAX_BATCH: usize = 64;
+const RECENT_EVENTS_CAP: usize = 20;
+
+/// Error returned by `runtime::serve`.
+#[derive(Debug)]
+pub enum ServeError {
+    /// Another server already holds `<sock>.lock` (exit 75).
+    AlreadyRunning(String),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyRunning(msg) => f.write_str(msg),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<io::Error> for ServeError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+enum RuntimeMsg {
+    Opened {
+        conn: ConnId,
+        peer: Option<ProcKey>,
+        stream: UnixStream,
+    },
+    Wire(WireKind),
+}
+
+enum SampleJob {
+    Sample {
+        op: OpId,
+        roots: Vec<SampleRoot>,
+        run_pids: Vec<RunId>,
+        fifo_hints: Vec<(LeaseId, usize)>,
+    },
+}
+
+fn now_wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Runs the nicely server event loop on `sock`.
+pub fn serve(
+    config: EngineConfig,
+    sock: PathBuf,
+    runtime_dir: PathBuf,
+    state_dir: PathBuf,
+    log_path: Option<PathBuf>,
+) -> Result<(), ServeError> {
+    let _ = OtlpFileSubscriber::try_install_from_env();
+
+    std::fs::create_dir_all(&runtime_dir)?;
+    std::fs::set_permissions(&runtime_dir, PermissionsExt::from_mode(0o700))?;
+    if let Some(parent) = sock.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    // One server per socket: exclusive non-blocking flock held for life.
+    let mut lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(sock.with_extension("lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(ServeError::AlreadyRunning(format!(
+            "a server is already running on {}",
+            sock.display()
+        )));
+    }
+    lock.set_len(0)?;
+    write!(lock, "{}", std::process::id())?;
+
+    let _ = std::fs::remove_file(&sock);
+    let door = Door::bind(&sock)?;
+
+    let mut debug_log = log_path
+        .map(|p| OpenOptions::new().create(true).append(true).open(p))
+        .transpose()?;
+
+    let governed_floor = (config.cpus_nominal / 2).max(1);
+    eprintln!(
+        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {})",
+        config.cpus_nominal,
+        sock.display(),
+        config.reserve,
+        config.feedback,
+        governed_floor,
+        config.baseline
+    );
+
+    let start_mono = Instant::now();
+    let start_wall = now_wall_ms();
+    let instance_id = format!("{}-{start_wall}", std::process::id());
+    let header = ServerStartHeader {
+        trace_schema_version: TRACE_SCHEMA_VERSION,
+        scheduler_version: env!("CARGO_PKG_VERSION").to_string(),
+        charge_rule: config.charge_rule,
+        start_wall_ms: start_wall,
+        config: config.clone(),
+    };
+    let mut input_log = InputLogWriter::open(&state_dir, &instance_id, &header);
+
+    let (tx, rx) = mpsc::channel::<RuntimeMsg>();
+
+    // Wire-only bridge for handlers (FIFO, sampler, kill) that only emit `WireKind`.
+    let (wire_tx, wire_rx) = mpsc::channel::<WireKind>();
+    {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            for wk in wire_rx {
+                if tx.send(RuntimeMsg::Wire(wk)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    // Acceptor thread: sends `Opened` BEFORE spawning `client_thread` so connection registration
+    // strictly precedes any client frame on the same `ConnId`.
+    {
+        let tx = tx.clone();
+        let door = door.clone();
+        let wire_tx = wire_tx.clone();
+        thread::spawn(move || {
+            let mut next_conn = 0u64;
+            loop {
+                match door.accept() {
+                    Ok((stream, live)) => {
+                        next_conn += 1;
+                        let conn = ConnId(next_conn);
+                        let peer = sampler::peer_proc_key(&stream);
+                        let Ok(reader_stream) = stream.try_clone() else {
+                            continue;
+                        };
+                        if tx.send(RuntimeMsg::Opened { conn, peer, stream }).is_err() {
+                            return;
+                        }
+                        let wtx = wire_tx.clone();
+                        thread::spawn(move || {
+                            client_reader_thread(conn, reader_stream, peer, wtx, live);
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("nicely: accept: {e}");
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        });
+    }
+
+    // 1 s ticker thread.
+    {
+        let wire_tx = wire_tx.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                if wire_tx.send(WireKind::Tick).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    // Dedicated sampler worker thread.
+    let (sample_tx, sample_rx) = mpsc::channel::<SampleJob>();
+    {
+        let wire_tx = wire_tx.clone();
+        thread::spawn(move || {
+            let mut sampler = Sampler::new();
+            for job in sample_rx {
+                match job {
+                    SampleJob::Sample {
+                        op,
+                        roots,
+                        run_pids,
+                        fifo_hints,
+                    } => {
+                        let sample = sampler.sample(&roots, &run_pids, fifo_hints);
+                        if wire_tx.send(WireKind::Sampled { op, sample }).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Signal thread for SIGTERM / SIGINT / SIGHUP.
+    {
+        let wire_tx = wire_tx.clone();
+        let mut signals =
+            signal_hook::iterator::Signals::new([libc::SIGTERM, libc::SIGINT, libc::SIGHUP])?;
+        thread::spawn(move || {
+            for sig in signals.forever() {
+                let signal = match sig {
+                    libc::SIGINT => TermSignal::SigInt,
+                    _ => TermSignal::SigTerm,
+                };
+                if wire_tx.send(WireKind::Signal { signal }).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    // Write server identity only once listener + acceptor are ready.
+    identity::write(&identity::mine(&sock)?)?;
+
+    let mut fifo_mgr = FifoManager::new(runtime_dir, wire_tx.clone());
+    let mut state = EngineState::new(config, start_wall);
+    let mut conns: HashMap<ConnId, UnixStream> = HashMap::new();
+    let mut watchers: HashMap<WatcherId, mpsc::SyncSender<String>> = HashMap::new();
+    let mut recent_events: VecDeque<String> = VecDeque::with_capacity(RECENT_EVENTS_CAP);
+    let mut seq = 0u64;
+    let mut batch_id = 0u64;
+    // Retained open through process exit on a successful atomic `Leave`.
+    let mut _held_start_lock: Option<File> = None;
+    let mut unlinked_on_signal = false;
+
+    // Emit initial `server_start` record via an empty initial batch or on first step; emitting
+    // `Tick`-less startup ensures `events-YYYY-MM.jsonl` records server_start immediately.
+    loop {
+        let first = match rx.recv() {
+            Ok(msg) => msg,
+            Err(_) => {
+                leave_cleanup(&sock);
+                return Ok(());
+            }
+        };
+
+        batch_id += 1;
+        let mono_ms = start_mono.elapsed().as_millis() as u64;
+        let wall_ms = now_wall_ms();
+        let mut batch: Vec<WirePacket> = Vec::with_capacity(8);
+
+        let mut push_msg = |msg: RuntimeMsg,
+                            conns: &mut HashMap<ConnId, UnixStream>,
+                            batch: &mut Vec<WirePacket>| {
+            let kind = match msg {
+                RuntimeMsg::Opened { conn, peer, stream } => {
+                    conns.insert(conn, stream);
+                    WireKind::ConnOpened { conn, peer }
+                }
+                RuntimeMsg::Wire(wk) => {
+                    if let WireKind::ConnClosed { conn } = &wk {
+                        conns.remove(conn);
+                    }
+                    wk
+                }
+            };
+            seq += 1;
+            batch.push(WirePacket {
+                seq,
+                batch_id,
+                mono_ms,
+                wall_ms,
+                kind,
+            });
+        };
+
+        push_msg(first, &mut conns, &mut batch);
+        while batch.len() < MAX_BATCH {
+            match rx.try_recv() {
+                Ok(msg) => push_msg(msg, &mut conns, &mut batch),
+                Err(_) => break,
+            }
+        }
+
+        // On explicit termination signal, unlink the socket immediately and close open streams
+        // so non-exempt connections drain promptly.
+        let saw_signal = batch
+            .iter()
+            .any(|p| matches!(p.kind, WireKind::Signal { .. }));
+        if saw_signal && !unlinked_on_signal {
+            unlinked_on_signal = true;
+            let _ = std::fs::remove_file(&sock);
+            for stream in conns.values() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+
+        for pkt in &batch {
+            input_log.record_packet(pkt);
+        }
+
+        let effects = engine::step_batch(&mut state, &batch);
+
+        for eff in effects {
+            let eff_span = tracing::info_span!(
+                "runtime.effect",
+                batch_id = batch_id,
+                kind = effect_name(&eff),
+            );
+            let _eff_guard = eff_span.enter();
+            match eff {
+                Effect::Send { conn, frame } => {
+                    if let Some(stream) = conns.get_mut(&conn) {
+                        let _ = stream.write_all(frame.to_wire().as_bytes());
+                    }
+                }
+                Effect::Close { conn } => {
+                    if let Some(stream) = conns.remove(&conn) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                }
+                Effect::Kill {
+                    op,
+                    target,
+                    pgid,
+                    leader,
+                } => {
+                    let wtx = wire_tx.clone();
+                    thread::spawn(move || {
+                        let killed = safe_kill_pgid(pgid, leader);
+                        let _ = wtx.send(WireKind::KillDone { op, target, killed });
+                    });
+                }
+                Effect::MakeFifo { op, lease, .. } => {
+                    fifo_mgr.make_fifo(op, lease);
+                }
+                Effect::PutTokens { op, lease, n } => {
+                    fifo_mgr.put_tokens(op, lease, n);
+                }
+                Effect::TakeTokens { op, lease, max } => {
+                    fifo_mgr.take_tokens(op, lease, max);
+                }
+                Effect::CancelTaker { lease } => {
+                    fifo_mgr.cancel_taker(lease);
+                }
+                Effect::RemoveFifo { op, lease, path } => {
+                    fifo_mgr.remove_fifo(op, lease, path);
+                }
+                Effect::SampleMachine {
+                    op,
+                    snapshot_roots,
+                    run_pids,
+                } => {
+                    let fifo_hints = fifo_mgr.free_hints();
+                    let _ = sample_tx.send(SampleJob::Sample {
+                        op,
+                        roots: snapshot_roots,
+                        run_pids,
+                        fifo_hints,
+                    });
+                }
+                Effect::Record { record } => {
+                    append_event_record(&state_dir, &record);
+                }
+                Effect::DebugLog { line } => {
+                    if let Some(f) = debug_log.as_mut() {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+                Effect::Publish { line } => {
+                    if line.starts_with("{\"event\":") {
+                        if recent_events.len() == RECENT_EVENTS_CAP {
+                            recent_events.pop_front();
+                        }
+                        recent_events.push_back(line.clone());
+                    }
+                    watchers.retain(|_, tx| match tx.try_send(line.clone()) {
+                        Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+                        Err(mpsc::TrySendError::Disconnected(_)) => false,
+                    });
+                }
+                Effect::StartWatch {
+                    watcher,
+                    conn,
+                    initial_snapshot,
+                } => {
+                    if let Some(stream) = conns.get(&conn).and_then(|s| s.try_clone().ok()) {
+                        let (wtx, wrx) = mpsc::sync_channel::<String>(64);
+                        if let Ok(snap_line) =
+                            serde_json::to_string(&snapshot::Line::Snapshot(initial_snapshot))
+                        {
+                            let _ = wtx.try_send(snap_line);
+                        }
+                        for ev in &recent_events {
+                            let _ = wtx.try_send(ev.clone());
+                        }
+                        watchers.insert(watcher, wtx);
+                        thread::spawn(move || {
+                            let mut s = stream;
+                            for line in wrx {
+                                if writeln!(s, "{line}").is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+                Effect::Leave { op, requester } => match try_leave_atomic(&sock, &door) {
+                    LeaveAttempt::Left(held) => {
+                        _held_start_lock = held;
+                        if let Some(conn) = requester
+                            && let Some(stream) = conns.get_mut(&conn)
+                        {
+                            let _ = stream.write_all(ServerFrame::Bye.to_wire().as_bytes());
+                        }
+                        let _ = wire_tx.send(WireKind::LeaveResult {
+                            op,
+                            outcome: LeaveOutcome::Left,
+                        });
+                    }
+                    LeaveAttempt::Busy => {
+                        if let Some(conn) = requester
+                            && let Some(stream) = conns.get_mut(&conn)
+                        {
+                            let _ = stream.write_all(ServerFrame::Busy.to_wire().as_bytes());
+                        }
+                        let _ = wire_tx.send(WireKind::LeaveResult {
+                            op,
+                            outcome: LeaveOutcome::Busy,
+                        });
+                    }
+                    LeaveAttempt::RestoreFailed(error) => {
+                        if let Some(conn) = requester
+                            && let Some(stream) = conns.get_mut(&conn)
+                        {
+                            let _ = stream.write_all(ServerFrame::Busy.to_wire().as_bytes());
+                        }
+                        let _ = wire_tx.send(WireKind::LeaveResult {
+                            op,
+                            outcome: LeaveOutcome::RestoreFailed { error },
+                        });
+                    }
+                },
+            }
+        }
+
+        if state.world.lifecycle == ServerLifecycle::Exited {
+            if _held_start_lock.is_some() {
+                left_identity();
+            } else {
+                leave_cleanup(&sock);
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn effect_name(eff: &Effect) -> &'static str {
+    match eff {
+        Effect::Send { .. } => "send",
+        Effect::Close { .. } => "close",
+        Effect::Kill { .. } => "kill",
+        Effect::MakeFifo { .. } => "make_fifo",
+        Effect::PutTokens { .. } => "put_tokens",
+        Effect::TakeTokens { .. } => "take_tokens",
+        Effect::CancelTaker { .. } => "cancel_taker",
+        Effect::RemoveFifo { .. } => "remove_fifo",
+        Effect::SampleMachine { .. } => "sample_machine",
+        Effect::Record { .. } => "record",
+        Effect::DebugLog { .. } => "debug_log",
+        Effect::Publish { .. } => "publish",
+        Effect::StartWatch { .. } => "start_watch",
+        Effect::Leave { .. } => "leave",
+    }
+}
+
+fn client_reader_thread(
+    conn: ConnId,
+    stream: UnixStream,
+    peer: Option<ProcKey>,
+    wire_tx: mpsc::Sender<WireKind>,
+    live: Live,
+) {
+    let mut live = Some(live);
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+        let frame = parse_client_line(&line, identity::PROTOCOL, |want, class| {
+            let (peer_pgid, ancestors, pgrp_leader_parent) = sampler::observe_req_ancestry(peer);
+            crate::engine::wire::ReqObservation {
+                want,
+                class,
+                peer,
+                peer_pgid,
+                ancestors,
+                pgrp_leader_parent,
+            }
+        });
+        if matches!(frame, ClientFrame::Watch | ClientFrame::ShutdownIfIdle) {
+            // Watchers and SHUTDOWN_IF_IDLE callers do not keep an idle server alive.
+            live.take();
+        }
+        if wire_tx.send(WireKind::Frame { conn, frame }).is_err() {
+            return;
+        }
+        line.clear();
+    }
+    let _ = wire_tx.send(WireKind::ConnClosed { conn });
+}
+
+fn append_event_record(dir: &Path, record: &EventRecord) {
+    let Ok(mut line) = serde_json::to_string(record) else {
+        return;
+    };
+    line.push('\n');
+    let path = events::month_path(dir, record.t_ms());
+    let _ = std::fs::create_dir_all(dir).and_then(|_| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(line.as_bytes())
+    });
+}
+
+/// Safely signals `pgid` with `SIGTERM`, validating `leader` `ProcKey` when known to prevent
+/// killing a recycled PID.
+fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    if let Some(expected) = leader
+        && sampler::proc_key_of(expected.pid).map(|k| k.start_time) != Some(expected.start_time)
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux 6.9+ race-free `pidfd_send_signal(PIDFD_SIGNAL_PROCESS_GROUP)` with fallback.
+        const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 1;
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid as libc::c_int, 0u32) };
+        if pidfd >= 0 {
+            let mut ok = true;
+            if let Some(expected) = leader {
+                ok = sampler::proc_key_of(expected.pid).map(|k| k.start_time)
+                    == Some(expected.start_time);
+            }
+            let sent = if ok {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        pidfd as libc::c_int,
+                        libc::SIGTERM,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        PIDFD_SIGNAL_PROCESS_GROUP,
+                    )
+                };
+                if rc == 0 {
+                    Some(true)
+                } else {
+                    let err = io::Error::last_os_error().raw_os_error();
+                    if matches!(err, Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+                        None // older kernel: fall back to killpg
+                    } else {
+                        Some(false)
+                    }
+                }
+            } else {
+                Some(false)
+            };
+            unsafe { libc::close(pidfd as libc::c_int) };
+            if let Some(res) = sent {
+                return res;
+            }
+        }
+    }
+    unsafe { libc::killpg(pgid, libc::SIGTERM) == 0 }
+}
+
+fn leave_cleanup(sock: &Path) {
+    let _ = std::fs::remove_file(sock);
+    left_identity();
+}
+
+fn left_identity() {
+    identity::remove_if_mine();
+    eprintln!("nicely: server exiting");
+}
+
+/// The server's socket and who is on it. Connections are accepted only under `gate`, so a check
+/// under it sees every client: accepted and not yet closed (`live`), or still in the backlog.
+pub(crate) struct Door {
+    listener: UnixListener,
+    gate: Mutex<()>,
+    live: AtomicUsize,
+}
+
+/// An accepted connection, counted until it's dropped.
+pub(crate) struct Live(Arc<Door>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Door {
+    pub(crate) fn bind(sock: &Path) -> io::Result<Arc<Door>> {
+        let listener = UnixListener::bind(sock)?;
+        // Accepting polls first, so it never blocks while holding the gate.
+        listener.set_nonblocking(true)?;
+        Ok(Arc::new(Door {
+            listener,
+            gate: Mutex::new(()),
+            live: AtomicUsize::new(0),
+        }))
+    }
+
+    /// Whether a connection is waiting in the backlog, within `ms` (-1: until one is).
+    fn waiting(&self, ms: i32) -> bool {
+        let mut p = libc::pollfd {
+            fd: self.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut p, 1, ms) > 0 && p.revents & libc::POLLIN != 0 }
+    }
+
+    /// Waits for a client and accepts it.
+    pub(crate) fn accept(self: &Arc<Self>) -> io::Result<(UnixStream, Live)> {
+        loop {
+            self.waiting(-1);
+            let _g = self.gate.lock().unwrap();
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    // macOS hands the listener's O_NONBLOCK on to the connection.
+                    stream.set_nonblocking(false)?;
+                    self.live.fetch_add(1, Ordering::SeqCst);
+                    return Ok((stream, Live(self.clone())));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// No client connected, and none waiting to be.
+    pub(crate) fn quiet(&self) -> bool {
+        let _g = self.gate.lock().unwrap();
+        self.live.load(Ordering::SeqCst) == 0 && !self.waiting(0)
+    }
+}
+
+pub(crate) enum LeaveAttempt {
+    Left(Option<File>),
+    Busy,
+    RestoreFailed(String),
+}
+
+/// Leaves the socket only if nobody is on it or about to be, moving the socket aside under the
+/// start lock before checking `Door` (ADR 0001 §2, preserving v0.5.0's atomic race-free exit).
+pub(crate) fn try_leave_atomic(sock: &Path, door: &Door) -> LeaveAttempt {
+    let start = File::create(sock.with_extension("start")).ok();
+    if let Some(f) = &start
+        && unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
+    {
+        return LeaveAttempt::Busy;
+    }
+    let aside = sock.with_extension("leaving");
+    match std::fs::rename(sock, &aside) {
+        Ok(()) if !door.quiet() => match std::fs::rename(&aside, sock) {
+            Ok(()) => LeaveAttempt::Busy,
+            Err(e) => LeaveAttempt::RestoreFailed(format!("restore socket: {e}")),
+        },
+        Ok(()) => {
+            let _ = std::fs::remove_file(&aside);
+            LeaveAttempt::Left(start)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if door.quiet() {
+                LeaveAttempt::Left(start)
+            } else {
+                LeaveAttempt::Busy
+            }
+        }
+        Err(_) => LeaveAttempt::Busy,
+    }
+}

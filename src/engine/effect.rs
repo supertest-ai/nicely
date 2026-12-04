@@ -716,6 +716,57 @@ pub fn project_effects(
         });
     }
 
+    // 2b. Task arrival ("want") and OOM ("oom") debug + watch events.
+    for &tid in &delta.arrived_tasks {
+        if let Some(t) = w.tasks.get(&tid) {
+            let group = if t.want.group.is_empty() {
+                format!("#{}", tid.0)
+            } else {
+                t.want.group.clone()
+            };
+            let ev = serde_json::json!({
+                "t": w.now_wall_ms,
+                "ev": "want",
+                "id": tid.0,
+                "class": t.want.class.as_str(),
+                "cpus": format!("{}..{}", t.want.want.cpu_min, t.want.want.cpu_max),
+                "mem_per_worker": t.want.want.mem_per_worker,
+                "mem": t.want.want.mem_fixed,
+                "group": group,
+                "run": t.want.run,
+                "task": t.want.task,
+                "est_ms": t.want.est_ms,
+            });
+            effects.push(Effect::DebugLog {
+                line: ev.to_string(),
+            });
+            let watch_line = serde_json::to_string(&snapshot::Line::Event(ev)).unwrap();
+            effects.push(Effect::Publish { line: watch_line });
+        }
+    }
+    for &(tid, grant_mb, cap_mb, peak_mb) in &delta.oom_events {
+        let (run, task) = w
+            .tasks
+            .get(&tid)
+            .map(|t| (t.want.run.clone(), t.want.task.clone()))
+            .unwrap_or_default();
+        let ev = serde_json::json!({
+            "t": w.now_wall_ms,
+            "ev": "oom",
+            "id": tid.0,
+            "run": run,
+            "task": task,
+            "grant_mb": grant_mb,
+            "cap_mb": cap_mb,
+            "peak_mb": peak_mb,
+        });
+        effects.push(Effect::DebugLog {
+            line: ev.to_string(),
+        });
+        let watch_line = serde_json::to_string(&snapshot::Line::Event(ev)).unwrap();
+        effects.push(Effect::Publish { line: watch_line });
+    }
+
     // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).
     for &(conn, tid, grant, ahead_of) in &commit.granted_tasks {
         effects.push(Effect::Send {

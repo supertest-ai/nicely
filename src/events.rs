@@ -1,11 +1,5 @@
-//! The operational event record: append-only JSON lines in `$XDG_STATE_HOME/nicely`, one file per
-//! month (`events-YYYY-MM.jsonl`, UTC), written only by the server. Kinds: `task` (one per task, at
-//! its end), `run_start`, `run_finish`, and `sample` (the machine, every 10 s). See docs/analysis.md.
-use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write;
+//! Operational event record path helpers (`events-YYYY-MM.jsonl`, UTC).
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 /// The month file for a time (epoch ms, UTC).
 pub fn month_path(dir: &Path, t_ms: u64) -> PathBuf {
@@ -21,90 +15,9 @@ pub fn month_path(dir: &Path, t_ms: u64) -> PathBuf {
     dir.join(format!("events-{y:04}-{m:02}.jsonl"))
 }
 
-/// Appends `{"t": t_ms, "kind": kind, ...fields}` to the month's file. Errors are dropped: the
-/// record must never stop scheduling.
-pub fn append(dir: &Path, t_ms: u64, kind: &str, fields: serde_json::Value) {
-    let mut m = serde_json::Map::new();
-    m.insert("t".into(), t_ms.into());
-    m.insert("kind".into(), kind.into());
-    if let serde_json::Value::Object(o) = fields {
-        for (key, value) in o {
-            m.entry(key).or_insert(value);
-        }
-    }
-    // One write per line, so a reader never sees half a record.
-    let line = format!("{}\n", serde_json::Value::Object(m));
-    let _ = std::fs::create_dir_all(dir).and_then(|_| {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(month_path(dir, t_ms))?
-            .write_all(line.as_bytes())
-    });
-}
-
-/// A task's time in the queue, split by what held it (cpu, mem, reservation, backstop, priority;
-/// `unknown` before the first scheduling pass).
-#[derive(Default, Debug, Clone)]
-pub struct WaitSplit {
-    pub by: BTreeMap<&'static str, u64>,
-    since: Option<Instant>,
-}
-
-impl WaitSplit {
-    /// Charges the time since the last charge to `reason`, the reason that held the task meanwhile.
-    pub fn charge(&mut self, reason: Option<&'static str>, now: Instant) {
-        let Some(since) = self.since else {
-            self.since = Some(now);
-            return;
-        };
-        let ms = now.saturating_duration_since(since).as_millis() as u64;
-        *self.by.entry(reason.unwrap_or("unknown")).or_default() += ms;
-        // Whole ms only: the remainder carries to the next charge, or passes every few ms lose time.
-        self.since = Some(since + std::time::Duration::from_millis(ms));
-    }
-
-    pub fn total(&self) -> u64 {
-        self.by.values().sum()
-    }
-}
-
-/// What the server learns about a task for its record, beyond what scheduling needs.
-#[derive(Default, Debug, Clone)]
-pub struct TaskRecord {
-    pub wait: WaitSplit,
-    /// Epoch ms the task was granted.
-    pub started_ms: u64,
-    /// Started ahead of the head's reservation.
-    pub backfill: bool,
-    /// Backfilled into what this head's minimum leaves when it starts: expected to run on past
-    /// that, so while that head waits, never counted as coming back before it starts.
-    pub past_head: Option<u64>,
-    /// From the wrapper: the command's exit code and its measured peak (MB).
-    pub exit: Option<i32>,
-    pub peak_mb: Option<u64>,
-    pub oom: bool,
-    /// From the wrapper: the task tree's user + system CPU time (ms).
-    pub cpu_ms: Option<u64>,
-}
-
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn a_wait_charged_in_many_short_passes_loses_no_time() {
-        // The server charges waits on every pass, at least every 20 ms; truncating each pass to
-        // whole ms lost up to 1 ms a pass.
-        let t0 = Instant::now();
-        let mut w = WaitSplit::default();
-        w.charge(Some("cpu"), t0);
-        for i in 1..=300 {
-            w.charge(Some("cpu"), t0 + std::time::Duration::from_micros(999 * i));
-        }
-        assert_eq!(w.by["cpu"], 299, "{:?}", w.by);
-    }
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn one_file_per_utc_month() {
@@ -128,43 +41,5 @@ mod tests {
             month_path(d, 1_709_251_200_000),
             d.join("events-2024-03.jsonl")
         );
-    }
-
-    #[test]
-    fn records_are_appended_one_json_object_per_line() {
-        let d = std::env::temp_dir().join(format!("nicely-ev-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        append(&d, 0, "sample", serde_json::json!({"cpus_pool": 4}));
-        append(&d, 1, "task", serde_json::json!({"task": "a:b"}));
-        let body = std::fs::read_to_string(d.join("events-1970-01.jsonl")).unwrap();
-        let lines: Vec<serde_json::Value> = body
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                serde_json::json!({"t": 0, "kind": "sample", "cpus_pool": 4}),
-                serde_json::json!({"t": 1, "kind": "task", "task": "a:b"}),
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn waiting_time_is_charged_to_the_reason_that_held_the_task() {
-        let t0 = Instant::now();
-        let at = |s: u64| t0 + Duration::from_millis(s);
-        let mut w = WaitSplit::default();
-        w.charge(None, at(0)); // arrives: nothing to charge yet
-        w.charge(None, at(20)); // before the first pass: unknown
-        w.charge(Some("cpu"), at(2_020));
-        w.charge(Some("reservation"), at(5_020));
-        w.charge(Some("cpu"), at(6_020));
-        assert_eq!(
-            w.by,
-            BTreeMap::from([("cpu", 3_000), ("reservation", 3_000), ("unknown", 20)])
-        );
-        assert_eq!(w.total(), 6_020);
     }
 }
