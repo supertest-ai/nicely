@@ -11,9 +11,9 @@
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
 //! private fifo of up to N tokens, never more than the task's grant (NICELY_CPUS, else the available
-//! CPUs), because the task's grant and history already cover its process tree. A guardian process
-//! stops the command's group (SIGTERM, then SIGKILL after `STOP_GRACE`) and removes the fifo if
-//! `nicely run` dies first.
+//! CPUs), because the task's grant and history already cover its process tree. The command stays
+//! in the task's process group, so the task's teardown reaches it, and the task removes the fifo
+//! when it ends.
 //!
 //! Priority reserve (`--reserve R`): an implicit token can't be taken back, so an interactive lease
 //! arriving at a full pool would wait for a whole lease to end. Instead it is admitted at once with
@@ -2673,102 +2673,6 @@ fn jobserver_flags(path: &std::path::Path) -> io::Result<(String, File)> {
     ))
 }
 
-/// How long a group told to stop (SIGTERM) has before it's killed (SIGKILL).
-const STOP_GRACE: Duration = Duration::from_secs(2);
-
-/// Stops process group `g`: SIGTERM, then SIGKILL if any of it is left after `STOP_GRACE`.
-/// Returns once it's gone, or another grace has passed (a member stuck in the kernel).
-fn stop_group(g: i32) {
-    let alive = || unsafe { libc::killpg(g, 0) } == 0;
-    unsafe { libc::killpg(g, libc::SIGTERM) };
-    for next in [Some(libc::SIGKILL), None] {
-        let t = Instant::now();
-        while alive() && t.elapsed() < STOP_GRACE {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if let Some(sig) = next.filter(|_| alive()) {
-            unsafe { libc::killpg(g, sig) };
-        }
-    }
-}
-
-/// The cleanup owner of a private jobserver, for when `nicely run` can't clean up itself (SIGKILL,
-/// or a command that can't start): a forked process leading a process group of its own, which the
-/// command joins. Started before the fifo is made, so no moment leaves one without an owner. It
-/// waits on a pipe from `nicely run`. A byte means the command finished: it removes the fifo. End
-/// of file without one means `nicely run` died: it forks a helper into a session of its own, out
-/// of the group whatever became of any other, and exits. The group lives on while the command is
-/// in it, and its id can't be reused meanwhile; the helper stops it (`stop_group`), then removes
-/// the fifo. The guardian ignores the signals `nicely run` forwards to the group. Returns its pid
-/// (the group) and the pipe's write end. If it's killed too, the enclosing task removes the fifo.
-fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
-    use std::os::unix::io::FromRawFd;
-    let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // Neither end leaks into the command: its copy would keep the pipe open after we die.
-    for fd in fds {
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-    // Test-only: after `nicely run` is gone, wait for this file (or its directory to go) before
-    // acting, so a test can let the enclosing task reap `nicely run` first.
-    let hold = std::env::var_os("NICELY_TEST_GUARDIAN_HOLD").map(PathBuf::from);
-    // `nicely run` has no other threads yet, so the child may do anything a process can.
-    match unsafe { libc::fork() } {
-        -1 => Err(io::Error::last_os_error()),
-        0 => unsafe {
-            let me = libc::getpid();
-            libc::setpgid(0, 0);
-            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                libc::signal(sig, libc::SIG_IGN);
-            }
-            libc::close(fds[1]);
-            // Hold none of the caller's pipes open (a `$(nicely run ...)` waits for their end).
-            for fd in 0..3 {
-                libc::close(fd);
-            }
-            let mut b = 0u8;
-            let n = loop {
-                let n = libc::read(fds[0], (&raw mut b).cast(), 1);
-                if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    break n;
-                }
-            };
-            if let Some(h) = hold.filter(|_| n != 1) {
-                while !h.exists() && h.parent().is_some_and(|d| d.exists()) {
-                    thread::sleep(Duration::from_millis(20));
-                }
-            }
-            if n != 1 {
-                match libc::fork() {
-                    // Not a group leader, so it can start a session: its SIGKILL can't take it.
-                    0 => {
-                        libc::setsid();
-                        stop_group(me);
-                    }
-                    // Can't leave: stop what SIGTERM stops.
-                    -1 => {
-                        libc::killpg(me, libc::SIGTERM);
-                    }
-                    _ => libc::_exit(0),
-                }
-            }
-            libc::unlink(path.as_ptr());
-            libc::_exit(0)
-        },
-        pid => {
-            // Both sides set the group, so the command can join it whoever runs first.
-            unsafe {
-                libc::setpgid(pid, pid);
-                libc::close(fds[0]);
-            }
-            Ok((pid, unsafe { File::from_raw_fd(fds[1]) }))
-        }
-    }
-}
-
 // ---------------------------------------------------------------- client
 
 fn connect() -> UnixStream {
@@ -2847,17 +2751,11 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(cpus);
-    // Named after the enclosing task's socket, so that task removes it when it ends, whatever
-    // becomes of us and our guardian.
+    // Named after the enclosing task's socket: that task removes it when it ends, whatever
+    // becomes of us.
     let private = std::env::var_os("NICELY_PARENT").map(|mut p| {
         p.push(format!("-r{}.fifo", std::process::id()));
         PathBuf::from(p)
-    });
-    let guard = private.as_ref().map(|p| {
-        guardian(p).unwrap_or_else(|e| {
-            eprintln!("nicely: cannot start the jobserver's cleanup: {e}");
-            exit(70)
-        })
     });
     let (lease, _private, granted, path) =
         match tokens(n, class, private.as_deref(), bound, request) {
@@ -2876,7 +2774,7 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
             "nicely: cannot open the jobserver at {}: {e}",
             path.display()
         );
-        exit(70) // a guardian sees us go and removes a private fifo
+        exit(70) // a private fifo goes when the enclosing task ends
     });
     let mut c = Command::new(&cmd[0]);
     c.args(&cmd[1..])
@@ -2884,9 +2782,11 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS")
         .env("NICELY_GRANTED", granted.to_string());
+    // Inside a task the command stays in our process group, the task's: the task's own teardown
+    // (the server's stop of its group, the watchdog, its scope) reaches it whatever becomes of us.
     let rc = supervise(
         c,
-        guard.as_ref().map_or(0, |g| g.0),
+        private.is_none(),
         |_| {},
         |line| {
             if let Some(s) = &lease {
@@ -2895,32 +2795,31 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
         },
     )
     .0;
-    if let Some((pid, mut done)) = guard {
-        // Finished: it removes the fifo and leaves the group alone. Waited for, so the fifo is
-        // gone once we return.
-        let _ = done.write_all(b"D");
-        drop(done);
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    if let Some(p) = &private {
+        let _ = std::fs::remove_file(p);
     }
     rc
 }
 
-/// Runs the command in its own process group (or `group`, if not 0), reports it, forwards signals,
-/// says DONE at exit.
+/// Runs the command (in a process group of its own if `own_group`, else in ours), reports it,
+/// forwards signals (to its group, or to it alone), says DONE at exit.
 pub(crate) fn supervise(
     mut c: Command,
-    group: i32,
+    own_group: bool,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
 ) -> (i32, bool) {
     // Caught from before it starts, so a signal while it does is passed on, not lost.
     let mut signals =
         signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
-    let mut child = c.process_group(group).spawn().unwrap_or_else(|e| {
+    if own_group {
+        c.process_group(0);
+    }
+    let mut child = c.spawn().unwrap_or_else(|e| {
         eprintln!("nicely: {:?}: {e}", c.get_program());
         exit(127)
     });
-    let pgid = if group == 0 { child.id() as i32 } else { group };
+    let pgid = child.id() as i32;
     report(&format!("PGID {pgid}"));
     on_spawn(pgid);
 
@@ -2930,7 +2829,11 @@ pub(crate) fn supervise(
     thread::spawn(move || {
         for sig in signals.forever() {
             told.store(true, std::sync::atomic::Ordering::Relaxed);
-            unsafe { libc::killpg(pgid, sig) };
+            if own_group {
+                unsafe { libc::killpg(pgid, sig) };
+            } else {
+                unsafe { libc::kill(pgid, sig) };
+            }
         }
     });
     let status = child.wait().unwrap();
@@ -4393,7 +4296,7 @@ pub(crate) mod tests {
                 c.arg("30");
                 c
             },
-            0,
+            true,
             |_| {},
             |line| {
                 if line.starts_with("PGID ") {
@@ -4414,7 +4317,7 @@ pub(crate) mod tests {
         let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         let (rc, stopped) = supervise(
             Command::new("true"),
-            0,
+            true,
             |_| {},
             |line| {
                 if line == "DONE" {

@@ -472,7 +472,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let reaped_cpu_before = reaped_cpu_ms();
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
-    let (mut rc, stopped) = supervise(c, 0, watch, |line| up.send(line));
+    let (mut rc, stopped) = supervise(c, true, watch, |line| up.send(line));
     let dur_ms = started.elapsed().as_millis() as u64;
     // Before this wrapper reaps any child of its own (systemctl, below).
     let reaped_cpu = reaped_cpu_ms().saturating_sub(reaped_cpu_before);
@@ -547,21 +547,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     rc
 }
 
-/// This wrapper's socket for nested requests: `n<pid>-<token>.sock`, the token telling it from an
-/// earlier wrapper's that had the same pid.
+/// This wrapper's socket for nested requests: `n<pid>.sock`, short so that it fits a Unix socket
+/// path in any runtime dir it fitted before. No other live wrapper has its pid.
 fn nest_sock(dir: &Path) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64);
-    let token = nanos ^ NEXT.fetch_add(1, Relaxed).rotate_right(7);
-    dir.join(format!("n{}-{:x}.sock", std::process::id(), token))
+    dir.join(format!("n{}.sock", std::process::id()))
 }
 
-/// A `nicely run` in the task names its private jobserver `<sub>-r<pid>.fifo`. If it and its
-/// guardian were killed (the macOS watchdog kills the whole tree), the fifo is left: remove it,
-/// once that `nicely run` is gone. Another wrapper's socket has another token, so its fifos are
-/// never touched.
+/// A `nicely run` in the task names its private jobserver `<sub>-r<pid>.fifo`, and removes it when
+/// its command ends. If it was killed first, the fifo is left: the task is ending, so remove every
+/// one. (A pid can't tell a dead launcher from a zombie or a reused pid, so none is consulted. A
+/// `nicely run` that outlives its task loses its fifo's path; what already opened it keeps it.)
 fn sweep_fifos(sub: &Path) {
     let (Some(dir), Some(name)) = (sub.parent(), sub.file_name()) else {
         return;
@@ -569,17 +564,8 @@ fn sweep_fifos(sub: &Path) {
     let prefix = format!("{}-r", name.to_string_lossy());
     for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let n = f.file_name();
-        let pid = n
-            .to_string_lossy()
-            .strip_prefix(&prefix)
-            .and_then(|r| r.strip_suffix(".fifo"))
-            .and_then(|p| p.parse::<i32>().ok());
-        let gone = |p: i32| {
-            p > 0
-                && unsafe { libc::kill(p, 0) } != 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        };
-        if pid.is_some_and(gone) {
+        let n = n.to_string_lossy();
+        if n.starts_with(&prefix) && n.ends_with(".fifo") {
             let _ = std::fs::remove_file(f.path());
         }
     }
