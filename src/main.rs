@@ -3246,37 +3246,68 @@ pub(crate) mod tests {
 
     #[test]
     fn a_background_process_counts_as_yielding_and_a_normal_one_does_not() {
-        // A busy process at the platform's background priority (macOS background QoS; Linux nice
-        // 19), and one at normal priority. Each is read once its CPU reaches 0.5 s, then stopped.
-        let busy = "my $t = time + 30; 1 while time < $t";
+        // One at a time, a process burns 0.3 s of its own CPU and stops itself, at the platform's
+        // background priority (macOS background QoS; Linux nice 19), then at normal priority. It
+        // is read once stopped, so how fast it got there (a loaded machine) doesn't matter.
+        let burn = r#"1 while (times)[0] < 0.3; kill "STOP", $$"#;
         #[cfg(target_os = "macos")]
-        let bg = Command::new("taskpolicy")
-            .args(["-b", "perl", "-e", busy])
-            .spawn()
-            .unwrap();
+        let bg = ["taskpolicy", "-b", "perl", "-e", burn];
         #[cfg(target_os = "linux")]
-        let bg = Command::new("nice")
-            .args(["-n", "19", "perl", "-e", busy])
-            .spawn()
-            .unwrap();
-        let fg = Command::new("perl").args(["-e", busy]).spawn().unwrap();
-        let mut seen = [(0.0, 0.0); 2];
-        for (i, mut child) in [bg, fg].into_iter().enumerate() {
+        let bg = ["nice", "-n", "19", "perl", "-e", burn];
+        let mut seen = vec![];
+        for argv in [&bg[..], &["perl", "-e", burn][..]] {
+            let mut child = Command::new(argv[0]).args(&argv[1..]).spawn().unwrap();
             let pid = child.id() as i32;
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(20) {
-                if let Some(e) = proc_table().get(&pid).filter(|e| e.1 >= 0.5) {
-                    seen[i] = (e.1, e.4);
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+            let mut st = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED) }, pid);
+            assert!(libc::WIFSTOPPED(st), "{argv:?} ended instead of stopping");
+            let table = proc_table();
+            let yields: f64 = yield_counters(&table, &Default::default())
+                .iter()
+                .filter(|(k, _)| k.0 == pid)
+                .map(|(_, (cpu, share))| cpu * share)
+                .sum();
+            seen.push((table[&pid].1, yields));
             child.kill().unwrap();
             child.wait().unwrap();
         }
-        let [(bg_cpu, bg_yield), (fg_cpu, fg_yield)] = seen;
-        assert!(bg_cpu >= 0.5 && bg_yield >= 0.9 * bg_cpu, "{seen:?}");
-        assert!(fg_cpu >= 0.5 && fg_yield <= 0.1 * fg_cpu, "{seen:?}");
+        let [(bg_cpu, bg_yield), (fg_cpu, fg_yield)] = seen[..] else {
+            unreachable!()
+        };
+        assert!(bg_cpu >= 0.3 && bg_yield >= 0.9 * bg_cpu, "{seen:?}");
+        assert!(fg_cpu >= 0.3 && fg_yield <= 0.1 * fg_cpu, "{seen:?}");
+    }
+
+    #[test]
+    fn a_linux_thread_is_read_with_its_own_nice_and_policy() {
+        // /proc/<pid>/task/<tid>/stat: fields after the command; utime 300 and stime 100 ticks.
+        let stat = |nice: i64, policy: u32| {
+            let mut f = vec!["0".to_string(); 50];
+            (f[11], f[12]) = ("300".into(), "100".into());
+            (f[16], f[38]) = (nice.to_string(), policy.to_string());
+            format!("42 (a (b) c) {}", f.join(" "))
+        };
+        assert_eq!(thread_counter(&stat(0, 0), 100.0), Some((4.0, 0.0)));
+        let (cpu, share) = thread_counter(&stat(19, 0), 100.0).unwrap();
+        assert!(cpu == 4.0 && (share - (1.0 - 15.0 / 1024.0)).abs() < 1e-9);
+        assert_eq!(thread_counter(&stat(0, 5), 100.0), Some((4.0, 1.0)));
+        assert_eq!(thread_counter("42 (short) R 1 2", 100.0), None);
+    }
+
+    #[test]
+    fn yielding_is_the_cpu_each_thread_used_in_the_interval_at_its_current_priority() {
+        let y = |v: &[((i32, i32), (f64, f64))]| v.iter().copied().collect::<Yields>();
+        // A nice-19 leader that sleeps, and a nice-0 thread of its that works: nothing yields.
+        let prev = y(&[((7, 7), (100.0, 0.985)), ((7, 8), (50.0, 0.0))]);
+        let cur = y(&[((7, 7), (100.0, 0.985)), ((7, 8), (51.0, 0.0))]);
+        assert_eq!(yielding_rate(&prev, &cur, 1.0), 0.0);
+        // Reniced to idle after 1000 s of CPU: only the last second's use yields, not all of it.
+        let prev = y(&[((9, 9), (1000.0, 0.0))]);
+        let cur = y(&[((9, 9), (1001.0, 1.0))]);
+        assert_eq!(yielding_rate(&prev, &cur, 1.0), 1.0);
+        // A thread seen once has no interval; a counter that went back counts nothing.
+        let cur = y(&[((9, 9), (999.0, 1.0)), ((9, 10), (5.0, 1.0))]);
+        assert_eq!(yielding_rate(&prev, &cur, 1.0), 0.0);
     }
 
     #[test]
