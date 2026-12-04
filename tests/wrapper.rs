@@ -1518,7 +1518,7 @@ fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
         .spawn()
         .unwrap();
     until_listed(&e, "running", "sh");
-    let busy = "dd if=\"${MAKEFLAGS#*fifo:}\" bs=1 count=1 2>/dev/null; touch leased; exec ./hold";
+    let busy = "dd if=\"${MAKEFLAGS#*fifo:}\" of=/dev/null bs=1 count=1 2>/dev/null; touch leased; exec ./hold";
     let other = e
         .nicely(&["run", "-n", "2", "--", "sh", "-c", busy])
         .spawn()
