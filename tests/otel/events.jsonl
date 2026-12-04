@@ -1,0 +1,6 @@
+{"t":1767225600000,"kind":"run_start","group":"4242","run":"feature/paint-the-shed","class":"gate","thread":"thread-aaaa"}
+{"t":1767225601234,"kind":"task","run":"feature/paint-the-shed","task":"widget:lint","thread":"thread-aaaa","group":"4242","class":"gate","ran":true,"width":4,"duration_ms":5100,"exit":0,"oom":false,"wait_by":{"cpu":120}}
+{"t":1767225602345,"kind":"task","run":"feature/paint-the-shed","task":"widget:test","thread":"thread-aaaa","group":"4242","parent":"widget:lint","class":"gate","ran":true,"width":2,"duration_ms":9000,"exit":1,"oom":false,"peak_mb":null}
+{"t":1767225603456,"kind":"run_finish","group":"4242","run":"feature/paint-the-shed","class":"gate","thread":"thread-aaaa","tasks":2,"duration_ms":3456}
+{"t":1767225610000,"kind":"sample","cpus_nominal":8,"cpus_pool":8,"load1":1.5,"pressure":"normal","running":0,"queued":0}
+{"t":1767225611111,"kind":"server_start","version":"9.9.9","future_field":"kept"}
