@@ -2,7 +2,8 @@
 
 It runs the documented configs with HOME set to a temporary directory, over
 tests/otel/events.jsonl, and asserts what the recipe promises: through local.yaml's file exporter,
-and through collector.yaml's own OTLP exporter and its persistent queue.
+and through collector.yaml's own OTLP exporter and its persistent queue. NICELY_OTEL_UTS=1 adds
+a run on a synthetic OS host name (Linux, root or passwordless sudo: CI sets it).
 """
 
 import gzip
@@ -332,10 +333,12 @@ def ship_on_os_host(otelcol, os_host, extra=()):
 def check_os_host(otelcol):
     """The shipped detector's own path for the host name: on a synthetic OS host name no field or
     value contains, nothing the Collector writes holds it plain. And the check has teeth: at info,
-    which logs the plain host name, it fails."""
-    if not sys.platform.startswith("linux"):
-        print("not run: a synthetic OS host name needs a Linux UTS namespace (CI runs it)")
+    which logs the plain host name, it fails. It needs a Linux UTS namespace and root or
+    passwordless sudo, so it runs only when NICELY_OTEL_UTS=1 asks for it (CI sets it)."""
+    if os.environ.get("NICELY_OTEL_UTS") != "1":
+        print("not run: the synthetic OS host name check (set NICELY_OTEL_UTS=1; CI does)")
         return
+    assert sys.platform.startswith("linux"), "NICELY_OTEL_UTS=1 needs Linux: a UTS namespace"
     ship_on_os_host(otelcol, "nicelyos" + secrets.token_hex(8))
     try:
         ship_on_os_host(otelcol, "nicelyos" + secrets.token_hex(8), [INFO])

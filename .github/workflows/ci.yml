@@ -58,3 +58,5 @@ jobs:
           mkdir -p "$RUNNER_TEMP/otelcol"
           tar -xzf "$tarball" -C "$RUNNER_TEMP/otelcol" otelcol-contrib
       - run: python3 tests/otel/check.py "$RUNNER_TEMP/otelcol/otelcol-contrib"
+        env:
+          NICELY_OTEL_UTS: "1" # the runner has passwordless sudo for the UTS namespace check
