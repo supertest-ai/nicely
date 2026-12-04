@@ -3904,6 +3904,16 @@ pub(crate) mod tests {
         assert!(running(&s, 3), "C ends before the head's reservation");
     }
 
+    #[test]
+    fn a_running_task_is_shown_expected_to_take_what_its_width_says() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        // 10 s at 8 by its history; started at 2, it takes 40 s, as its reservation says.
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        modelled(&mut s, 1, 0, 80);
+        started(&mut s, 1, 2, Instant::now());
+        assert_eq!(s.snapshot().running[0].est_s, Some(40.0));
+    }
+
     /// Its history's model: `serial` s alone, then `work` CPU-s spread over its width.
     fn modelled(s: &mut Server, id: u64, serial: u64, work: u64) {
         let i = &mut s.tasks.get_mut(&id).unwrap().info;
@@ -3947,8 +3957,14 @@ pub(crate) mod tests {
             |_| {},
             |line| {
                 if line == "DONE" {
-                    // The wrapper is told to stop only after its command has finished on its own.
+                    // The wrapper is told to stop only after its command has finished on its own:
+                    // once the signal is seen delivered, its forwarder has time to act on it.
+                    let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    signal_hook::flag::register(libc::SIGTERM, seen.clone()).unwrap();
                     unsafe { libc::raise(libc::SIGTERM) };
+                    while !seen.load(std::sync::atomic::Ordering::Relaxed) {
+                        thread::yield_now();
+                    }
                     thread::sleep(Duration::from_millis(200));
                 }
             },
@@ -3990,6 +4006,12 @@ pub(crate) mod tests {
         assert_eq!(parse_model("0:0:0:extra"), vec![]);
         assert_eq!(parse_model("0:0:4"), vec![]);
         assert_eq!(parse_model("1:2:NaN,1:2:inf,x:1:1,"), vec![]);
+        // As large as a history line can say, without overflowing.
+        let max = u64::MAX;
+        assert_eq!(
+            parse_model(&format!("{max}:{max}:2")),
+            vec![(max, max, 2.0)]
+        );
     }
 
     #[test]
