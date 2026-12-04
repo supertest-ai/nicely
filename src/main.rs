@@ -234,12 +234,12 @@ fn yield_counters(table: &HashMap<i32, (i32, f64, u64, i32)>, skip: &HashSet<i32
     }
 }
 
-/// Counters from per-process reads of background + maintenance QoS mach ticks.
+/// Counters from per-process reads of background + maintenance QoS mach ticks. A zero read is
+/// kept: it is where the process's first background interval starts.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn yields_of(reads: impl IntoIterator<Item = ((i32, u64), u64)>, tick: f64) -> Yields {
     reads
         .into_iter()
-        .filter(|&(_, ticks)| ticks > 0)
         .map(|(k, ticks)| (k, ticks as f64 * tick))
         .collect()
 }
