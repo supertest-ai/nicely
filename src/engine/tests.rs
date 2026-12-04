@@ -464,6 +464,77 @@ fn returned_nested_tokens_fund_the_waiting_task_before_refilling_a_fifo() {
 }
 
 #[test]
+fn a_cancelled_lease_cannot_return_fifo_tokens_before_its_kill_settles() {
+    let (mut state, mut seq) = granted_nested_fifo_chain();
+    let conn = ConnId(3);
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn,
+            frame: ClientFrame::Pgid {
+                pgid: 103,
+                leader_start_time: None,
+            },
+        },
+    );
+    let effects = send(&mut state, &mut seq, WireKind::ConnClosed { conn });
+    let kill = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Kill {
+                op,
+                target: OwnerId::Lease(LeaseId(3)),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("the crashed lease has a pending process cancellation");
+    let remove = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::RemoveFifo {
+                op,
+                lease: LeaseId(3),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("the crashed lease closes its FIFO");
+    let returned = |effects: &[Effect]| {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::PutTokens {
+                    lease: LeaseId(2),
+                    n: 2,
+                    ..
+                }
+            )
+        })
+    };
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::FifoRemoved {
+            op: remove,
+            lease: LeaseId(3),
+        },
+    );
+    assert!(!returned(&effects));
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::KillDone {
+            op: kill,
+            target: OwnerId::Lease(LeaseId(3)),
+            killed: true,
+        },
+    );
+    assert!(returned(&effects));
+}
+
+#[test]
 fn reclaiming_a_descendant_token_does_not_charge_the_survivor_for_it() {
     let (mut state, mut seq) = granted_nested_fifo_chain();
     let effects = request(

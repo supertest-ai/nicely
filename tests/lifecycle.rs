@@ -700,6 +700,44 @@ fn a_failed_fifo_request_ends_and_the_next_lease_gets_the_pool() {
 }
 
 #[test]
+fn servers_sharing_a_runtime_directory_keep_their_fifos_separate() {
+    let e = Env::new("fifo-shared", &["--pool", "2"]);
+    let command = e
+        .nicely(&["serve", "--pool", "2"])
+        .env("NICELY_SOCK", e.dir.join("other"))
+        .env_remove("NICELY_LOG")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut other = Env {
+        dir: e.dir.clone(),
+        server: command,
+    };
+    until(5, "the other server's socket", || {
+        e.dir.join("other").exists()
+    });
+    let lease = |socket| {
+        let mut stream = UnixStream::connect(e.dir.join(socket)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(stream, "REQ 2 gate").unwrap();
+        let mut reply = String::new();
+        BufReader::new(&stream).read_line(&mut reply).unwrap();
+        let path = reply.trim().strip_prefix("GRANT 2 ").expect(&reply);
+        (stream, PathBuf::from(path))
+    };
+    let (_a, first) = lease("s");
+    let (b, second) = lease("other");
+    assert_ne!(first, second);
+    writeln!(&b, "DONE").unwrap();
+    until(5, "the second lease's FIFO is removed", || !second.exists());
+    assert!(first.exists(), "the other server's FIFO is still usable");
+    other.server.kill().unwrap();
+    other.server.wait().unwrap();
+}
+
+#[test]
 fn exact_replay_rejects_a_gap_marker_a_missing_first_packet_and_malformed_input() {
     let e = Env::new("replay-gap", &[]);
     assert!(!e.ask("STATUS").is_empty());
