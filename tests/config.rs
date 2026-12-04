@@ -108,10 +108,12 @@ fn govern_true_with_nicely_unset_asks_the_server() {
         "on",
         "govern = true\nlater = 1\n\n[later_table]\nk = \"v\"\n",
     );
-    let _server = d.serve(&["--pool", "2"]);
+    let mut server = d.serve(&["--pool", "2"]);
     let (width, err) = d.width(&mut d.cmd(&[]));
     assert_eq!(width, "2", "granted by the server's pool of 2: {err}");
     assert_eq!(err, "");
+    let _ = server.kill();
+    let _ = server.wait();
 }
 
 #[test]

@@ -11,6 +11,7 @@
 //! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
 use serde::Deserialize;
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -29,19 +30,12 @@ pub enum Source {
     Default,
 }
 
-impl Source {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Source::Env => "env",
-            Source::Config => "config",
-            Source::Default => "default",
-        }
-    }
-}
-
 /// `$XDG_CONFIG_HOME/nicely/config.toml`; a relative or empty XDG_CONFIG_HOME is ignored (XDG).
 fn path_from(xdg: Option<OsString>, home: Option<OsString>) -> PathBuf {
-    todo!("{xdg:?} {home:?}")
+    xdg.map(PathBuf::from)
+        .filter(|d| d.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(home.unwrap_or_default()).join(".config"))
+        .join("nicely/config.toml")
 }
 
 pub fn path() -> PathBuf {
@@ -52,11 +46,22 @@ pub fn path() -> PathBuf {
 }
 
 fn parse(text: &str) -> Result<Config, String> {
-    todo!("{text}")
+    toml::from_str(text).map_err(|e| {
+        let at = e.span().map_or(String::new(), |s| {
+            format!(" (line {})", text[..s.start].matches('\n').count() + 1)
+        });
+        format!("{}{at}", e.message().trim())
+    })
 }
 
 fn read(p: &Path) -> Result<Config, String> {
-    todo!("{p:?}")
+    match std::fs::read_to_string(p) {
+        Ok(text) => parse(&text),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(Config::default())
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The file, read once per process; a malformed one is warned about (once) and counts as absent.
@@ -74,8 +79,10 @@ pub fn load() -> &'static Config {
 /// Whether to govern: NICELY when set (only `1` governs), else the file's `govern`, else off.
 /// `env` is whether NICELY is `1`, `None` when unset; the file is read only if it decides.
 fn governing(env: Option<bool>, file: impl FnOnce() -> Option<bool>) -> (bool, Source) {
-    let _ = (env, file);
-    todo!()
+    match env {
+        Some(on) => (on, Source::Env),
+        None => file().map_or((false, Source::Default), |on| (on, Source::Config)),
+    }
 }
 
 pub fn current() -> (bool, Source) {
