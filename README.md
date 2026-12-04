@@ -329,17 +329,18 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   directory under `/tmp` instead would trade this for a shared directory's ownership and symlink
   checks, and the server's lease fifos would have to move too.)
 - **A killed `nicely run` stops nothing itself.** What it ran inside a task stays the task's, and
-  goes only when the task's own teardown reaches it, as for any process the task leaves running:
-  a task that ends normally doesn't stop what it left behind (stopping it is
-  [#46](https://github.com/supertest-ai/nicely/issues/46)), and the server stops a vanished
-  task's group with SIGTERM only. A CMD that outlives its task loses its fifo, which the task
-  removes when it ends. What a reader that opens it by path after that does depends on the reader:
-  GNU Make says so and runs serially (`-j1`), but Ninja says so and falls back to its default
-  parallelism (unless given its own `-j`), which can exceed the grant. And a `nicely run` that
-  makes its fifo just as its task ends can leave that fifo behind. A nested wrapper under it runs
-  its command in a group of its own, which it stops when the task's teardown signals it. When the task exec'd `nicely run`, a SIGTERM, SIGINT, SIGHUP
-  or SIGQUIT sent to the task's group by something other than nicely reaches CMD, ends
-  `nicely run`, and then reaches CMD again from the wrapper; nicely's own signals reach it once.
+  goes only when the task's own teardown reaches it, as for any process the task leaves running: a
+  task that ends normally doesn't stop what it left behind (stopping it is
+  [#46](https://github.com/supertest-ai/nicely/issues/46)), and the server stops a vanished task's
+  group with SIGTERM only. A CMD that outlives its task loses its fifo, which the task removes when
+  it ends. What a reader that opens it by path after that does depends on the reader: GNU Make says
+  so and runs serially (`-j1`), but Ninja says so and falls back to its default parallelism (unless
+  given its own `-j`), which can exceed the grant. And a `nicely run` that makes its fifo just as
+  its task ends can leave that fifo behind. A nested wrapper under it runs its command in a group of
+  its own, which it stops when the task's teardown signals it. When the task exec'd `nicely run`, a
+  SIGTERM, SIGINT, SIGHUP or SIGQUIT sent to the task's group by something other than nicely reaches
+  CMD, ends `nicely run`, and then reaches CMD again from the wrapper; nicely's own signals reach it
+  once.
 - **A `nicely run` in a process group of its own isn't stopped when its task is cancelled.** A
   job-control shell inside a task starts each job in a new process group. A `nicely run` there
   still gets a private jobserver from the task's grant (asking the server instead would bring back
