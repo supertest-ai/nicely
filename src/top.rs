@@ -434,6 +434,9 @@ fn mem_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
             ],
         ),
     ];
+    if s.pressure.is_empty() {
+        parts.pop();
+    }
     if s.mem_backstop {
         parts.insert(0, (0, vec![backstop_badge()]));
     }
@@ -476,13 +479,15 @@ fn header(s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
             parts.insert(0, (0, vec![backstop_badge()]));
         }
         parts.push((2, vec![Span::raw(format!("load {:.1}", s.load1))]));
-        parts.push((
-            1,
-            vec![
-                Span::raw("mem "),
-                Span::styled(s.pressure.clone(), pressure_style(s)),
-            ],
-        ));
+        if !s.pressure.is_empty() {
+            parts.push((
+                1,
+                vec![
+                    Span::raw("mem "),
+                    Span::styled(s.pressure.clone(), pressure_style(s)),
+                ],
+            ));
+        }
         if s.pool < s.nominal {
             parts.push((
                 3,
@@ -727,7 +732,7 @@ pub fn render(f: &mut Frame, app: &App) {
         let [main, _, ev] = Layout::horizontal([
             Constraint::Fill(1),
             Constraint::Length(2),
-            Constraint::Length((w * 2 / 5).min(100)),
+            Constraint::Length((w / 5 * 2).min(100)),
         ])
         .areas(body);
         (main, Some(ev))
@@ -1736,6 +1741,23 @@ mod tests {
         for (w, h) in SIZES {
             let buf = screen(&app, w, h);
             assert_eq!(style_of(&buf, "BACKSTOP").fg, Some(Color::Red), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn any_size_and_an_idle_server_draw_without_panicking() {
+        let idle = App {
+            snap: Some(Snapshot::default()),
+            ..Default::default()
+        };
+        for (w, h) in [(1, 1), (2, 3), (10, 2), (300, 5), (40000, 3)] {
+            screen(&fixture(), w, h);
+            let s = text_at(&idle, w, h);
+            let head = s.lines().next().unwrap_or("");
+            assert!(
+                !head.ends_with("pressure") && !head.ends_with("mem"),
+                "{w}x{h}: {s}"
+            );
         }
     }
 
