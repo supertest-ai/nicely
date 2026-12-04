@@ -6,9 +6,9 @@
 {"t":"not-a-time","kind":"task","run":"canary-badtime-run","task":"canary-badtime-task","thread":"canary-badtime-thread"}
 this line is not JSON: canary-notjson-1
 {"t":1767225603456,"kind":"run_finish","group":"canary-group-1","run":"canary-run-shed","class":"gate","thread":"canary-thread-1","tasks":2,"start_ms":1767225596134,"finish_ms":1767225603456,"duration_ms":7322}
-{"t":1767225610000,"kind":"sample","cpus_nominal":8,"cpus_pool":8,"cpus_granted":6,"cores_busy":5.5,"cores_ours":4.0,"cores_outside":1.5,"mem_budget_mb":16000,"mem_reserved_mb":1024,"mem_avail_mb":20000,"load1":1.5,"psi_cpu_pct":null,"pressure":"normal","mem_backstop":false,"running":1,"queued":0}
+{"t":1767225610000,"kind":"sample","cpus_nominal":8,"cpus_pool":8,"cpus_granted":6,"cores_busy":5.5,"cores_ours":4.0,"cores_outside":1.5,"cores_yielding":0.9,"mem_budget_mb":16000,"mem_reserved_mb":1024,"mem_avail_mb":20000,"load1":1.5,"psi_cpu_pct":null,"pressure":"normal","mem_backstop":false,"running":1,"queued":0}
 {"t":1767225620000,"kind":"sample","cpus_nominal":8,"load1":0.25,"psi_cpu_pct":3.5,"pressure":"psi 0.25%","mem_backstop":true}
-{"t":1767225630000,"kind":"sample","load1":"canary-load-1","pressure":"canary-pressure-1","mem_backstop":"canary-bool-2","running":{"canary-key-1":1}}
+{"t":1767225630000,"kind":"sample","load1":"canary-load-1","cores_yielding":"canary-yield-1","pressure":"canary-pressure-1","mem_backstop":"canary-bool-2","running":{"canary-key-1":1}}
 {"t":1767225611111,"kind":"server_start","version":"9.9.9","future_field":"canary-server-1"}
 {"t":1767225612222,"kind":"brand_new_kind","note":"canary-newkind-1","nested":{"a":["canary-newkind-2"]}}
 {"t":1767225613333,"kind":{"name":"canary-kind-1"},"task":"canary-kindmap-task"}
