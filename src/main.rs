@@ -837,11 +837,6 @@ impl Server {
         self.free += pool as isize - self.pool as isize;
         let (from, free) = (self.pool, self.free);
         self.pool = pool;
-        // A backfill let in on the grounds that it runs past the head's start was judged against
-        // the pool as it was: now, when it ends may be what the head waits for.
-        for t in self.tasks.values_mut() {
-            t.rec.past_head = None;
-        }
         // The CPU backstop: other load on the machine shrank (or regrew) the pool.
         self.event(serde_json::json!({"ev": "resize", "from": from, "to": pool, "free": free}));
     }
@@ -1169,7 +1164,7 @@ impl Server {
             let now = self.now();
             // Each running task's end, and when it's expected back: overdue ones any moment, but
             // when exactly is unknown; then those within their time; then those with no duration.
-            let mut ends: Vec<(u8, Option<Instant>, u64, pool::Grant)> = self
+            let ends: Vec<(u8, bool, Option<Instant>, u64, pool::Grant)> = self
                 .tasks
                 .iter()
                 .filter_map(|(&id, t)| {
@@ -1183,44 +1178,60 @@ impl Server {
                         Some(_) => 1,
                         None => 2,
                     };
-                    // Started in what this head's minimum leaves: it was let in on the grounds
-                    // that it runs on past the head's start, so it comes back after everything.
-                    let order = if t.rec.past_head == Some(head) {
-                        3
-                    } else {
-                        order
-                    };
-                    Some((order, end, id, g))
+                    Some((order, t.rec.past_head == Some(head), end, id, g))
                 })
                 .collect();
-            // Overdue ones in the order they were due (the one a reservation waits for stays
-            // first), the rest by end; ties in arrival order, not the map's.
-            ends.sort_by_key(|&(order, end, id, _)| (order, end, id));
             // CPUs free at each point, signed: what a shrink left owed is repaid first.
             let credit = if self.tasks[&head].rank == 0 {
                 self.reserve as isize
             } else {
                 0
             };
-            let mut points = vec![(Some(now), self.free + credit, self.free_mem(avail))];
-            for (_, end, _, g) in ends {
-                let end = end.filter(|&e| e > now); // overdue: when exactly is unknown
-                let n = points.len();
-                let (at, cpus, mem) = points.last_mut().unwrap();
-                // What comes back at one known moment counts together (never into now: that's
-                // free). Unknown ends stay apart: they come back one by one, and counting them as
-                // one would let tasks behind take, one at a time, what the head waits for.
-                if n > 1 && end.is_some() && *at == end {
-                    (*cpus, *mem) = (*cpus + g.cpus as isize, *mem + g.mem);
-                } else {
-                    let p = (end, *cpus + g.cpus as isize, *mem + g.mem);
-                    points.push(p);
+            // `honour`: a task started in what this head's minimum leaves was let in on the
+            // grounds that it runs on past the head's start, so it comes back after everything.
+            let timeline = |honour: bool| {
+                let mut ends: Vec<_> = ends
+                    .iter()
+                    .map(|&(order, marked, end, id, g)| {
+                        (if honour && marked { 3 } else { order }, end, id, g)
+                    })
+                    .collect();
+                // Overdue ones in the order they were due (the one a reservation waits for stays
+                // first), the rest by end; ties in arrival order, not the map's.
+                ends.sort_by_key(|&(order, end, id, _)| (order, end, id));
+                let mut points = vec![(Some(now), self.free + credit, self.free_mem(avail))];
+                for (_, end, _, g) in ends {
+                    let end = end.filter(|&e| e > now); // overdue: when exactly is unknown
+                    let n = points.len();
+                    let (at, cpus, mem) = points.last_mut().unwrap();
+                    // What comes back at one known moment counts together (never into now: that's
+                    // free). Unknown ends stay apart: they come back one by one, and counting them
+                    // as one would let tasks behind take, one at a time, what the head waits for.
+                    if n > 1 && end.is_some() && *at == end {
+                        (*cpus, *mem) = (*cpus + g.cpus as isize, *mem + g.mem);
+                    } else {
+                        let p = (end, *cpus + g.cpus as isize, *mem + g.mem);
+                        points.push(p);
+                    }
                 }
-            }
-            // The first point where it fits: now, or its reservation.
-            let pick = points.iter().enumerate().find_map(|(k, &(_, cpus, mem))| {
-                Some((k, self.widest(head, cpus.max(0) as usize, mem)?))
-            });
+                // The first point where it fits: now, or its reservation.
+                let pick = points.iter().enumerate().find_map(|(k, &(_, cpus, mem))| {
+                    Some((k, self.widest(head, cpus.max(0) as usize, mem)?))
+                });
+                let at = pick.map(|(k, _)| points[k].0);
+                (points, pick, at)
+            };
+            // That ground was judged against the pool, memory and ends of then: once the head
+            // would start at a known moment sooner by counting such a task's release when it's
+            // due (the pool shrank, memory fell), it counts.
+            let (honoured, real) = (timeline(true), timeline(false));
+            let sooner = match (honoured.2, real.2) {
+                (None, Some(_)) => true,
+                (Some(None), Some(Some(_))) => true,
+                (Some(Some(h)), Some(Some(r))) => r < h,
+                _ => false,
+            };
+            let (points, pick, _) = if sooner { real } else { honoured };
             let Some((k, need)) = pick else {
                 // Not even when everything running ends (the pool shrank, memory pressure): wait.
                 let need = self.grant_at(head, self.widths(head).0);
