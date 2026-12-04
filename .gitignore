@@ -1,1 +1,4 @@
 target
+# local review-workflow packets and ledger
+.review/
+.reviews/
