@@ -35,7 +35,6 @@ impl WorldState {
         let eof = l.eof;
         let taker_armed = l.taker_armed;
         let root_charge_mc = l.root_charge_mc;
-        let borrowed_from_task = l.borrowed_from_task;
 
         // Cancel any armed taker on this lease.
         if taker_armed.is_some() {
@@ -176,6 +175,8 @@ impl WorldState {
             Some(OwnerId::Task(task_id)) => {
                 // Legacy child of a task closing: hold 1 slot until teardown settles if SelfHeld,
                 // or splice surviving children into the task immediately.
+                let old_source = TokenSource::BorrowedFrom(OwnerId::Lease(lease));
+                let new_source = TokenSource::BorrowedFrom(OwnerId::Task(task_id));
                 if let Some(t) = self.tasks.get_mut(&task_id) {
                     if matches!(implicit, ImplicitSlot::SelfHeld) {
                         holds_own_implicit = true;
@@ -186,16 +187,31 @@ impl WorldState {
                     for &ch in &all_children {
                         if let Some(cl) = self.leases.get_mut(&ch) {
                             cl.owner = Some(OwnerId::Task(task_id));
-                            let ch_tokens = 1 + lent_bytes.get(&ch).copied().unwrap_or(0);
-                            *t.legacy_children.entry(ch).or_default() += ch_tokens;
-                            cl.borrowed_from_task = ch_tokens;
+                            let mut ch_tokens = 1 + lent_bytes.get(&ch).copied().unwrap_or(0);
+                            for op in self.pending_ops.values_mut() {
+                                if let PendingOp::PutTokens {
+                                    target,
+                                    source,
+                                    requested,
+                                    ..
+                                } = op
+                                    && *target == ch
+                                    && *source == old_source
+                                {
+                                    *source = new_source;
+                                    ch_tokens += *requested;
+                                }
+                            }
                             if let LeasePhase::Closing(ref mut ch_cs) = cl.phase {
-                                for (src, _) in &mut ch_cs.teardown_tokens {
-                                    if *src == TokenSource::BorrowedFrom(OwnerId::Lease(lease)) {
-                                        *src = TokenSource::BorrowedFrom(OwnerId::Task(task_id));
+                                for (src, n) in &mut ch_cs.teardown_tokens {
+                                    if *src == old_source {
+                                        *src = new_source;
+                                        ch_tokens += *n;
                                     }
                                 }
                             }
+                            *t.legacy_children.entry(ch).or_default() += ch_tokens;
+                            cl.borrowed_from_task = ch_tokens;
                         }
                     }
                     for w in local_queue {
@@ -205,7 +221,6 @@ impl WorldState {
                         }
                     }
                 }
-                let _ = borrowed_from_task;
             }
             None => {
                 // Root lease closing: promote ALL surviving direct children to roots, transferring
