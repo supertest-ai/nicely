@@ -164,6 +164,8 @@ SELECT date_trunc('hour', make_timestamp(t * 1000)) AS hour,
        round(avg(cores_ours), 1) AS ours,
        round(avg(cores_outside), 1) AS outside,
        round(avg(cores_yielding), 1) AS yielding,
+       -- Per sample: an hour can mix samples from before cores_yielding with samples after.
+       round(avg(cores_outside - least(coalesce(cores_yielding, 0), cores_outside)), 1) AS competing,
        round(max(load1), 1) AS peak_load,
        round(avg(mem_reserved_mb) / 1024, 1) AS reserved_gb,
        round(min(mem_avail_mb) / 1024, 1) AS min_avail_gb,
@@ -173,7 +175,7 @@ FROM ev WHERE kind = 'sample'
 GROUP BY hour ORDER BY hour;
 ```
 
-When `outside` less `yielding` is high and `avg_queued` is high, other work is crowding out
+When `competing` is high and `avg_queued` is high, other work is crowding out
 governed tasks. That's the case the CPU-feedback backstop is for: it shrinks the pool to no less
 than half the machine.
 
