@@ -1781,6 +1781,7 @@ mod tests {
         let s = text_at(&idle, 80, 24);
         let mem = s.lines().find(|l| l.starts_with("MEM")).unwrap();
         assert!(!mem.ends_with("pressure"), "{s}");
+        assert!(!mem.contains("peak"), "nothing running, no peak: {s}");
     }
 
     #[test]
@@ -1822,5 +1823,33 @@ mod tests {
         let s = text(&app);
         assert!(s.contains("no nicely server at /tmp/x/nicely.sock"), "{s}");
         assert!(s.contains("retrying"), "{s}");
+    }
+
+    #[test]
+    fn a_task_that_leaves_takes_its_selection_and_detail_with_it() {
+        let mut app = fixture();
+        (app.selected, app.detail) = (Some(11), true);
+        let mut next = app.snap.clone().unwrap();
+        next.running.retain(|t| t.id != 11);
+        app.set_snapshot(next);
+        assert_eq!((app.selected, app.detail), (None, false));
+        app.step(1);
+        assert!(!app.detail, "the next ↓ selects without popping a detail");
+        // A task that stays (queued → running) keeps its selection and detail.
+        (app.selected, app.detail) = (Some(13), true);
+        let mut next = app.snap.clone().unwrap();
+        let t = next.queue.remove(0);
+        next.running.push(t);
+        app.set_snapshot(next);
+        assert_eq!((app.selected, app.detail), (Some(13), true));
+    }
+
+    #[test]
+    fn the_selected_tasks_section_stays_on_a_short_pane() {
+        let mut app = fixture();
+        assert!(!text_at(&app, 80, 4).contains("api:test"), "the queue is left out");
+        app.selected = Some(14);
+        let s = text_at(&app, 80, 4);
+        assert!(s.contains("web:vitest"), "the selected task is shown:\n{s}");
     }
 }
