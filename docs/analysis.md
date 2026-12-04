@@ -26,6 +26,7 @@ They're scheduled by the wrapper they run under, which sends their record up to 
 | `est_ms`, `est_mem_mb` | The history's estimates when it asked: expected duration (0 = unknown), and memory (per worker if it asked per worker, else for the whole task; null = no history). |
 | `ran` | It was granted and started. False: it gave up (or was killed) while queued. |
 | `width`, `mem_mb` | **The width it actually ran at** (the `{cpus}` it got) and the memory granted. Width varies naturally with the load, so `width` against `duration_ms` is how speedup curves can be learned. |
+| `held` | CPUs its grant took from the pool: `width`, plus the cores its history used beyond its widest width (its own threads). Null in records written before it was counted. |
 | `enforce` | `cgroup` (Linux systemd scope) or `watchdog` (polling; macOS, or nested tasks). |
 | `backfill` | It started ahead of the queue's head (EASY backfill). |
 | `wait_ms`, `wait_by` | Time queued, total and split by what held it: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback shrank the pool, or memory pressure), `priority` (a higher class held the head), `unknown` (before the first scheduling pass, a few ms), `parent` (a nested task, waiting for room in its parent's grant). |

@@ -77,6 +77,11 @@ the whole machine is doing.
   count: one that exited nonzero, died of a signal or was told to stop is recorded as failed, and
   says nothing about how long it takes, what it can use, or that its memory fits (its peak still
   counts as a floor, beside a finished run's or a kill's).
+- **Learned CPU is held.** A task whose history uses more cores than its widest width (a
+  `--cpus 1` compiler or test runner with threads of its own) holds those cores from the pool too,
+  in every mode, as learned memory overrides a declared `--mem`: a "1" that keeps 4 cores busy is
+  counted as 4, so the machine isn't oversubscribed. Its workers (`{cpus}`) stay as declared. It is
+  the nearest whole core of its history's average (with the 25%), capped by the pool.
 - **EASY backfilling** (Lifka 1995). Tasks start in order while each one's minimum fits. When the
   head of the queue's doesn't, it gets a reservation: the earliest time, from running tasks'
   expected ends, by which enough CPUs and memory come back. A later task may start now, at the
@@ -280,6 +285,11 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.
 - **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.
+- **Work done by another process tree isn't the task's.** A Docker build or container does its
+  work in the Docker daemon (on macOS, in its VM), not under the task, so its CPU time and memory
+  are missing from the task's `cpu_ms`, `peak_mb` and history and can't be learned or held. With
+  `--feedback` the pool shrinks by it as outside load; without, declare such tasks' width and
+  memory by hand.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
