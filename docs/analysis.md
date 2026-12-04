@@ -237,7 +237,7 @@ When `competing` is high and `avg_queued` is high, other work is crowding out
 governed tasks. That's the case the CPU-feedback backstop is for: it shrinks the pool to no less
 than half the machine.
 
-### 6. Why the pool was its size while tasks waited on the backstop
+### 6. The pool controller's state while tasks waited, against backstop waiting
 
 Each sample taken while a task waited, by what the pool controller wanted then and whether the
 memory backstop was on, with the pool's actual size, against how much of those tasks' waiting was
@@ -267,19 +267,21 @@ ORDER BY task_samples DESC;
 
 This is an association, not a cause. `task_samples` counts a sample once per task waiting through
 it, and the averages weigh it that way. `backstop_share_of_wait` is each such task's share of its
-whole wait that the backstop held it, given to every sample its wait spans: it doesn't say at which
-moment the backstop held it, or whether for CPU or memory. How to read it:
-- `mem_backstop` true: memory pressure was on, so the backstop's waiting may be memory's, whatever
-  `pool_reason` says.
-- `competing_share` or `floor` with `pool_shrunk_by` above 0 and `mem_backstop` false: those waits
-  went with competing outside load shrinking the pool, the case the CPU backstop is for.
-- `pool_shrunk_by` 0 with any reason: the pool was whole (with feedback off, `server_start`'s
-  `feedback`, it never moves, and `pool_reason` says only what the controller would want), so
-  backstop waiting there went with memory pressure at some point in those waits, not a smaller pool.
+whole wait that the backstop held it, given to every sample its wait spans. So it doesn't say that
+the backstop held anything during the samples in a row, or whether it held for CPU or for memory: a
+task held by the CPU backstop early in its wait, then waiting in a whole pool, gives the same share
+to the samples of both. Compare rows for where backstop waiting goes with which controller state,
+and read each row with its other columns:
+- `mem_backstop`: whether memory pressure was on at those samples.
+- `pool` and `pool_shrunk_by`: the pool's actual size then, and how far below the machine. With
+  feedback off (`server_start`'s `feedback`) the pool never moves, and `pool_reason` says only what
+  the controller would want.
 - `band_hold` with `pool_shrunk_by` above 0: the target sat within the band of a shrunk pool, so the
-  pool stayed smaller than what the outside now leaves.
+  pool stayed smaller than what the outside then left.
 - `nominal` with `pool_shrunk_by` above 0: the pool was still growing back (growth waits its
   dwell).
+
+The record keeps only each task's totals, not when in its wait each reason held it.
 
 To judge a decision rather than its luck, compare `pred_ms_at_width` with `duration_ms`, and
 `width` with `knee`, per `cap_reason` and `backfill_kind`.
