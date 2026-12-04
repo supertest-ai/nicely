@@ -672,6 +672,8 @@ struct TaskInfo {
     hist_cores: Option<f64>,
     /// The most cores it may use at once, from its history (None: no limit known).
     hist_cap: Option<f64>,
+    serial_ms: Option<u64>,
+    work_ms: Option<u64>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
     wait: bool,
 }
@@ -3755,14 +3757,112 @@ pub(crate) mod tests {
     #[test]
     fn a_running_task_is_expected_to_end_as_its_width_says() {
         let (mut s, mut p) = (grouped(8), vec![]);
-        // 10 s at the 8 cores it uses; started at 2, it takes 40 s.
-        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, Some(8.0));
-        started(&mut s, 1, 2, Instant::now());
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        // 80 CPU-s of parallel work: 10 s at 8; started at 2, it takes 40 s.
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        modelled(&mut s, 1, 0, 80);
+        started(&mut s, 1, 2, t0);
         group_task(&mut s, &mut p, 2, 1, "A", 8, 10, None); // head: when A ends, at 40 s
         group_task(&mut s, &mut p, 3, 1, "B", 6, 20, None); // ends at 20 s: before then
         s.schedule_tasks();
         assert!(!running(&s, 2));
         assert!(running(&s, 3), "C ends before the head's reservation");
+    }
+
+    /// Its history's model: `serial` s alone, then `work` CPU-s spread over its width.
+    fn modelled(s: &mut Server, id: u64, serial: u64, work: u64) {
+        let i = &mut s.tasks.get_mut(&id).unwrap().info;
+        (i.serial_ms, i.work_ms) = (Some(serial * 1000), Some(work * 1000));
+    }
+
+    #[test]
+    fn a_task_is_expected_to_take_its_serial_time_plus_its_work_over_its_width() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 11, Some(2.0)); // 2 cores on average
+        modelled(&mut s, 1, 10, 8);
+        assert_eq!(s.expected(1, 8), Some(Duration::from_secs(11)));
+        assert_eq!(s.expected(1, 2), Some(Duration::from_secs(14)));
+        // A limit its history found (4 cores, 5 with the quarter): no faster past it.
+        s.tasks.get_mut(&1).unwrap().info.hist_cap = Some(5.0);
+        assert_eq!(s.expected(1, 8), Some(Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn a_narrow_backfill_judged_by_its_serial_time_doesnt_delay_the_head() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 11, None);
+        started(&mut s, 1, 6, t0); // 2 free; 6 back at 11 s
+        group_task(&mut s, &mut p, 2, 1, "A", 8, 20, None); // head: all 8 at 11 s
+        // 11 s at 8, but 10 s of it serial: at 2 it takes 14 s.
+        elastic(&mut s, &mut p, 3, "B", (2, 8), 11, Some(2.0));
+        modelled(&mut s, 3, 10, 8);
+        s.schedule_tasks();
+        assert!(!running(&s, 3));
+    }
+
+    #[test]
+    fn first_runs_never_starve_a_single_width_head_behind_tasks_whose_end_is_unknown() {
+        let (mut s, mut p) = (grouped(4), vec![]);
+        for id in [1, 2, 3] {
+            group_task(&mut s, &mut p, id, 1, "A", 1, 0, Some(0)); // first runs: no end known
+        }
+        group_task(&mut s, &mut p, 4, 1, "A", 3, 10, None); // head: 3 once two of them end
+        group_task(&mut s, &mut p, 5, 1, "B", 1, 0, None);
+        s.schedule_tasks();
+        assert!(
+            !running(&s, 5),
+            "it would take a CPU the head needs, and so on forever"
+        );
+    }
+
+    #[test]
+    fn a_range_never_gets_more_workers_than_its_memory_funds() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        s.mem_budget = 4000;
+        let want = pool::Want {
+            cpu_min: 2,
+            cpu_max: 8,
+            mem_per_worker: 1000,
+            mem_fixed: 0,
+        };
+        add_task(&mut s, &mut p, 1, 1, want, 10, None);
+        s.join_group(1);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 4, mem: 4000 }));
+    }
+
+    #[test]
+    fn a_history_too_long_to_add_up_never_panics_the_scheduler() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 2), 10, None);
+        modelled(&mut s, 1, u64::MAX / 1000, u64::MAX / 1000);
+        started(&mut s, 1, 2, Instant::now());
+        group_task(&mut s, &mut p, 2, 1, "A", 8, 10, None);
+        elastic(&mut s, &mut p, 3, "B", (2, 2), 10, None);
+        modelled(&mut s, 3, u64::MAX / 1000, u64::MAX / 1000);
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+    }
+
+    #[test]
+    fn a_reservation_counts_cpus_owed_after_the_pool_shrank() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 10, None);
+        started(&mut s, 1, 6, t0);
+        group_task(&mut s, &mut p, 2, 1, "A", 2, 5, None);
+        started(&mut s, 2, 2, t0);
+        s.resize(4); // 4 owed: the 2 back at 5 s still leave it 2 short
+        group_task(&mut s, &mut p, 3, 1, "A", 2, 10, None);
+        s.schedule_tasks();
+        assert_eq!(
+            s.head.map(|h| h.1),
+            Some(Some(t0 + Duration::from_secs(10)))
+        );
     }
 
     #[test]

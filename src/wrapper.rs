@@ -549,6 +549,19 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     rc
 }
 
+/// The most cores a task keeps busy at once over a `PEAK_WINDOW`, from its cumulative CPU time.
+struct PeakWindow;
+
+impl PeakWindow {
+    fn new(_start: std::time::Instant) -> Self {
+        PeakWindow
+    }
+    /// The milli-cores over the latest window ending `now`, at `total` ms of CPU time.
+    fn observe(&mut self, _now: std::time::Instant, _total: u64) -> Option<u64> {
+        None
+    }
+}
+
 /// What a run's peak cores are averaged over: the server's window for the load on the machine, so
 /// a learned limit and the load it is compared with mean the same thing.
 const PEAK_WINDOW: Duration = Duration::from_secs(1);
@@ -1102,6 +1115,10 @@ pub(crate) mod history {
     /// limit known, until such a run shows one. So a suite with serial phases started narrow isn't
     /// held there, and a no-op build that never got past one core doesn't cap a full one. Killed
     /// runs only without a finished one.
+    pub fn model(_h: &[Run]) -> Option<(u64, u64)> {
+        None
+    }
+
     pub fn cap(h: &[Run]) -> Option<f64> {
         let h: Vec<(usize, f64)> = clean(h)
             .filter_map(|r| Some((r.workers, r.peak_mc? as f64 / 1000.0)))
@@ -1343,6 +1360,46 @@ mod tests {
             history::parse("7 900 10000 20000 killed").unwrap().peak_mc,
             None
         );
+    }
+
+    #[test]
+    fn history_splits_runs_into_serial_time_and_parallel_work() {
+        let run = |workers, dur_ms, cpu_ms, peak_mc| history::Run {
+            workers,
+            mb: 100,
+            killed: false,
+            dur_ms,
+            cpu_ms: Some(cpu_ms),
+            peak_mc: Some(peak_mc),
+        };
+        assert_eq!(history::model(&[]), None);
+        // 10 s serial, then 8 CPU-s over its 8 workers: 11 s, 18 CPU-s.
+        assert_eq!(
+            history::model(&[run(8, 11_000, 18_000, 8000)]),
+            Some((10_000, 8000))
+        );
+        // 2 s serial, then 8 CPU-s on the 4 cores it gets to: 4 s at 8, 10 CPU-s.
+        assert_eq!(
+            history::model(&[run(8, 4000, 10_000, 4000)]),
+            Some((2000, 8000))
+        );
+        // Mostly waiting, or one worker: all of it serial.
+        assert_eq!(history::model(&[run(2, 5000, 100, 50)]), Some((5000, 0)));
+        assert_eq!(history::model(&[run(1, 5000, 4000, 1000)]), Some((5000, 0)));
+        // Over several runs, the most of each.
+        let h = [run(8, 11_000, 18_000, 8000), run(8, 4000, 10_000, 4000)];
+        assert_eq!(history::model(&h), Some((10_000, 8000)));
+    }
+
+    #[test]
+    fn a_peak_window_counts_from_the_start() {
+        let t0 = std::time::Instant::now();
+        let ms = |m| t0 + Duration::from_millis(m);
+        let mut w = PeakWindow::new(t0);
+        // Two cores busy from the start; first seen at 300 ms.
+        assert_eq!(w.observe(ms(300), 600), None);
+        assert_eq!(w.observe(ms(1000), 2000), Some(2000));
+        assert_eq!(w.observe(ms(1200), 2000), Some(1700)); // idle since 1 s
     }
 
     #[test]
