@@ -296,4 +296,63 @@ fn malformed_config_warns_once_and_the_command_runs_ungoverned() {
     assert_eq!(warning.lines().count(), 1, "{warning}");
     assert!(warning.contains(path.to_str().unwrap()), "{warning}");
     assert!(warning.contains("line 2"), "{warning}");
+
+    let out = d
+        .task_without_env_overrides()
+        .env("NICELY", "1")
+        .env("NICELY_SERVE_ARGS", "--pool 2")
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"2\n");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn status_reports_this_invocations_governing_setting() {
+    let d = Dir::new("config-status");
+    let path = d.configure("govern = true\n");
+    ok(&d.cmd(&["--", "true"]).output().unwrap());
+    let status = |args: &[&str], nicely| {
+        let mut cmd = d.cmd(args);
+        match nicely {
+            Some(value) => cmd.env("NICELY", value),
+            None => cmd.env_remove("NICELY"),
+        };
+        let out = cmd.output().unwrap();
+        ok(&out);
+        assert!(out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let governing = |nicely| {
+        let out = status(&["status", "--json"], nicely);
+        let snap: serde_json::Value = serde_json::from_str(&out).unwrap();
+        snap["governing"].clone()
+    };
+    assert_eq!(
+        governing(None),
+        serde_json::json!({"on": true, "from": "config"})
+    );
+    assert_eq!(
+        status(&["status"], None).lines().last(),
+        Some(format!("governing: on (govern in {})", path.display()).as_str())
+    );
+    assert_eq!(
+        governing(Some("0")),
+        serde_json::json!({"on": false, "from": "env"})
+    );
+    assert_eq!(
+        governing(Some("1")),
+        serde_json::json!({"on": true, "from": "env"})
+    );
+    fs::write(&path, "govern = false\n").unwrap();
+    assert_eq!(
+        governing(None),
+        serde_json::json!({"on": false, "from": "config"})
+    );
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        governing(None),
+        serde_json::json!({"on": false, "from": "default"})
+    );
 }
