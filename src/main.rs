@@ -1884,7 +1884,7 @@ impl Server {
     fn feed(&mut self, busy: f64, ours: f64, yielding: f64) {
         // Yielding work gives way to ours, so it competes for nothing and its cores count as idle.
         let ambient = (busy - ours - yielding).max(0.0);
-        let idle = (self.ctl.nominal as f64 - busy + yielding).max(0.0);
+        let idle = (self.cores as f64 - busy + yielding).max(0.0);
         if let Some(p) = self.ctl.step(ambient, idle, self.pool)
             && self.feedback
         {
@@ -2915,6 +2915,8 @@ fn main() {
             }
             let mut s = Server::new(pool, reserve.unwrap_or((pool / 8).max(1)));
             s.ctl = Ctl::new(pool, baseline);
+            // Busy time covers every online CPU, whatever `--pool` or the process's affinity says.
+            s.cores = (unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1)) as usize;
             s.feedback = feedback;
             s.easy = easy;
             s.grouped = grouped;
