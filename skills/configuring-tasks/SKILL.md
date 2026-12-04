@@ -27,10 +27,8 @@ nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K
 
 ## One-off commands
 
-Before you run a heavy command yourself (a full build, a test suite, clippy or a type check, an
-install) on a machine with `nicely` on PATH, put nicely in front of it, unless the entrypoint you
-run already does (its line starts with `nicely --`). The line to reach for:
-`nicely --cpus 1..8 --mem-per-worker 500M --key <repo>:<task> -- <command with its knob>`.
+The short shared-machine policy is available with `nicely agent print`. Use the examples and
+worker flags below when deciding how to wrap a heavy command once.
 
 ```sh
 nicely --cpus 1..8 --mem-per-worker 500M --key nicely:test -- cargo test -j {cpus} -- --test-threads={cpus}
@@ -50,7 +48,8 @@ nicely --cpus 1 --mem 1G --key web:typecheck -- tsc --noEmit
 | `tsc`, `webpack`, `vite build`, `npm ci`, `pip install`, `uv sync` | none: `--cpus 1` |
 
 Replace a worker count the command already passes (`-n auto`, `-j8`) with the knob. Light commands
-stay unwrapped: `git`, `rg`, formatters, one test by name, anything done in seconds. Running an
+such as `git`, `rg`, and small formatter runs stay unwrapped. Check for a compile or
+worker fan-out even when running a single test. Running an
 unwrapped entrypoint (`mise run test`) is the same case, but it can only use `{cpus}` if it takes
 a worker count you can pass; otherwise declare the width it spawns on its own, and point out the
 missing wrap rather than editing the entrypoint unasked.
