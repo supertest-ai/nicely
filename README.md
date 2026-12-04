@@ -32,9 +32,11 @@ the whole machine is doing.
 - **The wrapper** (`nicely [flags] -- CMD`) sends the task's request to the server over a Unix
   socket and blocks until it's granted. It then runs CMD with `{cpus}`, `{workers}` and `{mem}`
   replaced, and `NICELY_CPUS`, `NICELY_WORKERS` and `NICELY_MEM_MB` set. When CMD exits, it returns
-  the grant. If CMD was killed by a signal the wrapper didn't pass on, the task was cancelled: the
-  wrapper first sends the rest of the task's process group SIGTERM. If the wrapper is killed, the
-  server notices the socket close, takes the grant back and stops the task's process group.
+  the grant. If CMD was killed by SIGKILL, SIGTERM, SIGINT, SIGHUP or SIGQUIT and the wrapper
+  didn't pass it on, the task was cancelled: the wrapper first sends the rest of the task's process
+  group SIGTERM. Other signals (a SIGPIPE, say) end only CMD, as a normal exit does. If the
+  wrapper is killed, the server notices the socket close, takes the grant back and stops the
+  task's process group.
 - **The server** (`nicely serve`) owns a pool of CPUs (default: all cores) and a memory budget
   (default: 75% of RAM, never more than the OS reports available). The first wrapper that needs it
   starts it, so there's no service to install. On Linux it starts in a systemd user scope of its
@@ -61,14 +63,16 @@ the whole machine is doing.
   enclosing task's grant (`NICELY_CPUS`; without it, the available CPUs). So `-n 8` in a 2-CPU
   task gets 2, and leaving out `-n` gets the fewer of the available CPUs and the grant. The task's
   grant and history already cover its process tree, as with nested wrappers; a lease queued at
-  the server would wait on CPUs its own task holds. (With a `NICELY_PARENT` that no task serves
-  any more, as a process that outlived its task has, it says so and leases from the server.) CMD
-  runs in the task's process group, so if `nicely run` is killed what it ran is the task's to
-  stop, like any process in it: the server stops a vanished task's process group, the macOS memory
-  watchdog kills the task's whole tree, a Linux scope holds it all, and a task whose process was
-  killed by a signal has its group stopped. `nicely run` itself leaves that group once CMD is in
-  it (unless the task exec'd it), so a signal at the task's group reaches CMD once, and one at
-  `nicely run` is passed on. `nicely run` removes its fifo when CMD ends; if it didn't get to, the
+  the server would wait on CPUs its own task holds. It's inside a task when the task's wrapper,
+  whose pid names `NICELY_PARENT` (`n<pid>.sock`), is one of its ancestors, however busy that
+  task's socket. (A process that outlived its task keeps a `NICELY_PARENT` whose wrapper isn't
+  among its ancestors: it says so and leases from the server.) `nicely run` and CMD both stay in
+  the task's process group, and `nicely run` passes no signal on: one at the group (Ctrl-C,
+  Ctrl-Z, the task's teardown) reaches CMD once, from the kernel, and one at `nicely run` alone
+  takes its default action on it while CMD carries on in the task. What it ran is then the task's
+  to stop, like any process in it: the server stops a vanished task's process group, the macOS
+  memory watchdog kills the task's whole tree, a Linux scope holds it all, and a cancelled task
+  has its group stopped. `nicely run` removes its fifo when CMD ends; if it didn't get to, the
   task removes it when it ends. If the task's wrapper is killed too, or is v0.4.1 or older, the
   fifo stays in the runtime dir, as a killed wrapper's nested socket does. `MAKEFLAGS` names the
   jobserver twice, for leases and private jobservers alike: as an inherited descriptor
@@ -324,10 +328,13 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   goes only when the task's own teardown reaches it, as for any process the task leaves running:
   a task that ends normally doesn't stop what it left behind (stopping it is
   [#46](https://github.com/supertest-ai/nicely/issues/46)), and the server stops a vanished
-  task's group with SIGTERM only. A nested wrapper under it runs its command in a group of its
-  own, which it stops when the task's teardown signals it. When the task exec'd `nicely run`, a
-  signal sent to the task's group by something other than nicely reaches CMD, ends `nicely run`,
-  and then reaches CMD again from the wrapper; nicely's own signals reach it once.
+  task's group with SIGTERM only. A CMD that outlives its task loses its fifo, which the task
+  removes when it ends: a make that opens it by path after that can't, and runs as `-j1`, fewer
+  jobs, never more. And a `nicely run` that makes its fifo just as its task ends can leave that
+  fifo behind. A nested wrapper under it runs its command in a group of its own, which it stops
+  when the task's teardown signals it. When the task exec'd `nicely run`, a SIGTERM, SIGINT, SIGHUP
+  or SIGQUIT sent to the task's group by something other than nicely reaches CMD, ends
+  `nicely run`, and then reaches CMD again from the wrapper; nicely's own signals reach it once.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
