@@ -53,6 +53,13 @@ the whole machine is doing.
 - **Nesting.** A wrapper serves its own grant to wrappers started inside it (a `moon run` inside a
   gated task, say). They subdivide the parent's grant instead of waiting on the machine, so nesting
   can't deadlock.
+- **Jobserver mode.** `nicely run [-n N] [--class C] -- CMD` asks the server for a lease of up to
+  N tokens (default: all cores) and runs CMD with a make jobserver holding them (`MAKEFLAGS`,
+  `CARGO_MAKEFLAGS`, and `NICELY_GRANTED` = the tokens). Inside a governed task it asks nobody: CMD
+  gets a private jobserver of N tokens, never more than the enclosing task's grant
+  (`NICELY_CPUS`), so `-n 8` in a 2-CPU task gets 2. The task's grant and history already cover
+  its process tree, as with nested wrappers. A lease queued at the server would wait on CPUs its
+  own task holds.
 
 ### Scheduling
 
@@ -280,6 +287,11 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.
 - **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.
+- **A `nicely run` inside a task spends the task's grant.** Its tokens aren't carved out of the
+  grant, so wrappers nested beside it can take the same CPUs (Linux's `CPUQuota` still caps the
+  task as a whole). What its jobs use counts as the task's, like any process in it, so the first
+  such run gets only what the task declares, and isn't capped by what it uses until the task's
+  history learns it.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
