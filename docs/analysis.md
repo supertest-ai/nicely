@@ -220,8 +220,13 @@ The `umask` creates the file private before the salt is written. If the file alr
 a wider mode, the salt it held may have been read: make a new one.
 
 With a salt per install, the same task hashes differently on each machine. A team that wants to
-compare tasks across machines may opt in to one shared salt, handed out like any other secret;
-anyone who has it can test guesses against the hashes.
+compare tasks across machines may opt in to one shared salt. Anyone who has it can test guesses
+against every installation's hashes, so never write it to disk: keep it in a secret store and
+pass it to the Collector's environment at start, for example with 1Password's
+`op run --env-file` and an `op://` reference in place of the value.
+
+A per-install salt is fine in the `0600` file above: the plain labels it protects already sit in
+the event files, readable by the same user.
 
 ### Where it goes
 
