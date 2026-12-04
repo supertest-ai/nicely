@@ -1889,11 +1889,62 @@ impl Server {
         }
     }
 
-    /// One scheduling pass: tasks, then leases, so a lease is judged against what the head leaves
-    /// now, not before the pool resized or a task ended.
+    /// One scheduling pass: waiting leases ahead of the task queue, then tasks, then the other
+    /// leases, so a lease behind the head is judged against what the head leaves now, not before
+    /// the pool resized or a task ended.
     fn pass(&mut self) {
+        self.admit_leases_ahead();
         self.schedule_tasks();
         self.schedule();
+    }
+
+    /// Admits, from free tokens, each waiting lease ahead of the task queue's head in the queue's
+    /// own order (class, then arrival, which leases and tasks share): it isn't a backfill, so it
+    /// doesn't yield to the head, reserved or not. In group order the head is the one the groups put
+    /// first; a lease, having no run, is still compared by class and arrival.
+    fn admit_leases_ahead(&mut self) {
+        let Some(head) = self.waiting_tasks().first().map(|id| {
+            let t = &self.tasks[id];
+            (t.rank, t.seq)
+        }) else {
+            return;
+        };
+        self.lease_room = None;
+        self.compute_targets();
+        let mut ids: Vec<u64> = self
+            .leases
+            .iter()
+            .filter(|(_, l)| !l.active() && (l.rank, l.seq) < head)
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
+        for id in ids {
+            self.admit_lease(id);
+        }
+    }
+
+    /// Admits a waiting lease with its share, or as much of it as it may take now.
+    fn admit_lease(&mut self, id: u64) {
+        let (target, rank) = (self.leases[&id].target, self.leases[&id].rank);
+        let g = target.min(self.available(rank));
+        if g == 0 {
+            return;
+        }
+        match self.open_fifo(id, g) {
+            Ok(()) => {
+                self.take(g);
+                let l = &self.leases[&id];
+                let (cls, want, waited) = (l.class.clone(), l.want, l.asked.elapsed().as_millis());
+                self.log(format!(
+                    "\"ev\":\"admit\",\"id\":{id},\"class\":\"{cls}\",\"want\":{want},\"granted\":{g},\"waited_ms\":{waited}"
+                ));
+            }
+            Err(e) => {
+                let l = self.leases.get_mut(&id).unwrap();
+                let _ = writeln!(l.stream, "ERR {e}");
+                let _ = l.stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
     }
 
     fn schedule(&mut self) {
@@ -1954,29 +2005,8 @@ impl Server {
             }
             for id in &ids {
                 if !self.leases[id].active() {
-                    let (target, rank) = (self.leases[id].target, self.leases[id].rank);
-                    if beyond_share || target == 0 {
-                        continue;
-                    }
-                    let g = target.min(self.available(rank));
-                    if g == 0 {
-                        continue;
-                    }
-                    match self.open_fifo(*id, g) {
-                        Ok(()) => {
-                            self.take(g);
-                            let l = &self.leases[id];
-                            let (cls, want, waited) =
-                                (l.class.clone(), l.want, l.asked.elapsed().as_millis());
-                            self.log(format!(
-                                "\"ev\":\"admit\",\"id\":{id},\"class\":\"{cls}\",\"want\":{want},\"granted\":{g},\"waited_ms\":{waited}"
-                            ));
-                        }
-                        Err(e) => {
-                            let l = self.leases.get_mut(id).unwrap();
-                            let _ = writeln!(l.stream, "ERR {e}");
-                            let _ = l.stream.shutdown(std::net::Shutdown::Both);
-                        }
+                    if !beyond_share {
+                        self.admit_lease(*id);
                     }
                     continue;
                 }
