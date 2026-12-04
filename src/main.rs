@@ -3171,6 +3171,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fifo_lets_an_interactive_minimum_use_the_reserve_before_clamping_it() {
+        let (mut s, mut p) = (server(8, 2), vec![]);
+        let want = |cpu_min| pool::Want {
+            cpu_min,
+            cpu_max: cpu_min,
+            mem_per_worker: 100,
+            mem_fixed: 0,
+        };
+        add_task(&mut s, &mut p, 1, 0, want(9), 30, None); // within pool + reserve: on credit
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 9, mem: 900 }));
+        s.end_task(1);
+        add_task(&mut s, &mut p, 2, 0, want(12), 30, None); // beyond it: clamped to pool + reserve
+        s.schedule_tasks();
+        assert_eq!(
+            s.tasks[&2].grant,
+            Some(pool::Grant {
+                cpus: 10,
+                mem: 1000
+            })
+        );
+    }
+
+    #[test]
     fn fifo_clamps_to_a_pool_shrunk_by_outside_load() {
         let (mut s, mut p) = (server(8, 0), vec![]);
         s.resize(5);
