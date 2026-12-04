@@ -1954,11 +1954,20 @@ impl Server {
         }
     }
 
-    /// One scheduling pass: the queue of waiting tasks and leases, then the leases' shares and
-    /// growth, against what the head leaves now, not before the pool resized or a task ended.
+    /// One scheduling pass: tokens taken back from leases over their share, then the queue of
+    /// waiting tasks and leases, then running leases' growth, against what the head leaves now,
+    /// not before the pool resized or a task ended. So what comes back goes to the queue in order.
     fn pass(&mut self) {
+        self.reclaim();
         self.schedule_tasks();
-        self.schedule();
+        self.grow();
+    }
+
+    /// Leases in (priority, arrival) order.
+    fn lease_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.leases.keys().copied().collect();
+        ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
+        ids
     }
 
     /// Admits a waiting lease with its share, or as much of it as it may take now.
@@ -1985,10 +1994,10 @@ impl Server {
         }
     }
 
-    fn schedule(&mut self) {
+    /// Takes back free tokens from leases above their share.
+    fn reclaim(&mut self) {
         self.compute_targets();
-        let mut ids: Vec<u64> = self.leases.keys().copied().collect();
-        ids.sort_by_key(|id| (self.leases[id].rank, self.leases[id].seq));
+        let ids = self.lease_ids();
         // A lease is needy while it holds less than its share, whether it waits or runs.
         let needy = self.free < 0
             || ids
@@ -2034,9 +2043,13 @@ impl Server {
                 });
             }
         }
+    }
 
-        // Pass 1, in (priority, arrival) order: admit waiting leases whose share is >= 1 and top up
-        // active ones to their share. Pass 2, once every lease has its share: up to what they want.
+    /// After the queue: admits the waiting leases it left (behind a FIFO head) and tops up running
+    /// ones. Pass 1, in (priority, arrival) order: waiting leases whose share is >= 1, and active
+    /// ones to their share. Pass 2, once every lease has its share: up to what they want.
+    fn grow(&mut self) {
+        let ids = self.lease_ids();
         for beyond_share in [false, true] {
             if beyond_share && self.leases.values().any(|l| l.granted < l.target) {
                 break;
@@ -3447,7 +3460,7 @@ pub(crate) mod tests {
         for reserve in [0, 1, 2] {
             let mut s = server(4, reserve);
             add(&mut s, 1, 2, 1, 4);
-            s.schedule();
+            s.pass();
             assert_eq!((s.leases[&1].granted, s.free), (4, 0));
             // Its workers hold every token: nothing sits free in the fifo.
             let mut f = OpenOptions::new()
@@ -3458,7 +3471,7 @@ pub(crate) mod tests {
             f.read_exact(&mut [0u8; 3]).unwrap();
             add(&mut s, 2, 0, 4, 2);
             add(&mut s, 3, 0, 4, 2);
-            s.schedule();
+            s.pass();
             if reserve == 0 {
                 assert!(!s.leases[&2].active() && !s.leases[&3].active());
                 continue;
@@ -3470,7 +3483,7 @@ pub(crate) mod tests {
             assert_eq!((s.free, total(&s)), (-(reserve as isize), 4 + reserve));
             // A token the background lease releases repays the debt; then the next one can borrow.
             f.write_all(b"+").unwrap();
-            s.schedule();
+            s.pass();
             assert_eq!(s.leases[&1].granted, 3);
             assert!(s.leases[&3].active());
             assert_eq!((s.free, total(&s)), (-(reserve as isize), 4 + reserve));
@@ -3487,7 +3500,7 @@ pub(crate) mod tests {
         let mut l = lease(1, 2, 8, 1);
         l.stream = a;
         s.leases.insert(1, l);
-        s.schedule();
+        s.pass();
         let mut f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -3495,11 +3508,11 @@ pub(crate) mod tests {
             .unwrap();
         f.read_exact(&mut [0u8; 5]).unwrap(); // 6 busy (5 + implicit), 2 free in the fifo
         s.resize(4);
-        s.schedule();
+        s.pass();
         // The 2 free come back at once; the other 2 over the new size are debt until released.
         assert_eq!((s.leases[&1].granted, s.free), (6, -2));
         f.write_all(b"++").unwrap();
-        s.schedule();
+        s.pass();
         assert_eq!((s.leases[&1].granted, s.free), (4, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
