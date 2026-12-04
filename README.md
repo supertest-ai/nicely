@@ -316,7 +316,8 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   checks, and the server's lease fifos would have to move too.)
 - **A killed `nicely run` stops nothing itself.** What it ran inside a task stays the task's, and
   goes only when the task's own teardown reaches it, as for any process the task leaves running:
-  a task that ends normally doesn't stop what it left behind, and the server stops a vanished
+  a task that ends normally doesn't stop what it left behind (stopping it is
+  [#46](https://github.com/supertest-ai/nicely/issues/46)), and the server stops a vanished
   task's group with SIGTERM only. A nested wrapper under it runs its command in a group of its
   own, which it stops when the task's teardown signals it.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
