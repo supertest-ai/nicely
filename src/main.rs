@@ -2730,6 +2730,20 @@ fn connect() -> UnixStream {
     })
 }
 
+/// CPUs a running server has granted, if one answers. `nicely sample` can't see which processes
+/// are governed (the snapshot lists tasks, not jobserver leases), so it warns instead.
+fn granted_by_server() -> Option<usize> {
+    let mut s = UnixStream::connect(sock_path()).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    writeln!(s, "WATCH").ok()?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).ok()?;
+    match serde_json::from_str(&line).ok()? {
+        snapshot::Line::Snapshot(snap) => Some(snap.used),
+        _ => None,
+    }
+}
+
 /// Sends REQ and blocks until GRANT. Returns (granted, fifo path, reader).
 fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     let mut s = connect();
@@ -3022,6 +3036,16 @@ fn main() {
             if secs == 0 {
                 usage();
             }
+            let governed = |when| {
+                let n = granted_by_server().unwrap_or(0);
+                if n > 0 {
+                    eprintln!(
+                        "nicely: {n} CPUs granted {when}: this reading includes governed work; take a baseline while nothing governed runs"
+                    );
+                }
+                n > 0
+            };
+            let warned = governed("at the start");
             let mut v = Vec::with_capacity(secs);
             let mut prev = (Instant::now(), cpu_sample(&[]));
             for _ in 0..secs {
@@ -3043,6 +3067,9 @@ fn main() {
                 pct(&mut v, 0.9),
                 pct(&mut v, 1.0)
             );
+            if !warned {
+                governed("at the end");
+            }
         }
         Some("bench") => bench(args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000)),
         _ => usage(),
