@@ -294,6 +294,14 @@ fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
     );
 
     // The next run of the same task: its CPU time shows while it runs, with what history learned.
+    // It spins until `go` exists, which the guard writes however the test ends.
+    struct Go(PathBuf);
+    impl Drop for Go {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, "");
+        }
+    }
+    let go = Go(e.dir.join("go"));
     let spin = e
         .nicely(&[
             "--cpus",
@@ -315,7 +323,7 @@ fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
             .unwrap_or_default();
         seen["cpu_ms"].as_u64().is_some_and(|ms| ms > 0) && seen["cores"].as_f64().is_some()
     });
-    fs::write(e.dir.join("go"), "").unwrap();
+    drop(go);
     let hist = seen["history_cores"].as_f64();
     assert!(hist.is_some_and(|c| c > 0.0), "{seen}");
     let mut spin = spin;

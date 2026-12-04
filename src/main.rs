@@ -201,7 +201,9 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
         let n =
             unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32) };
         let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        for &pid in &pids[..n.max(0) as usize] {
+        // Oldest first, so a parent is read before its children: one it reaps in between is then
+        // missed (the wrapper's reaped count covers it) rather than counted twice.
+        for &pid in pids[..n.max(0) as usize].iter().rev() {
             let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
             let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
             // Both fail for other users' processes, which can't be in our trees anyway.
