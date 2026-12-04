@@ -57,8 +57,8 @@ grant, so a doubled wrap makes the outer declaration decide the inner task's res
 - **It doesn't**, or more workers don't help: `--cpus 1`. A range on a tool that ignores `{cpus}`
   only holds CPUs it leaves idle. Installs, code generation and migrations mostly wait on disk or
   network: `--cpus 1`.
-- **A single width** (`--cpus 4`) is rigid: it waits until that many are free. Use it only for a
-  command that needs exactly that many and can't be told otherwise.
+- **A single width** (`--cpus 4`) asks for a fixed width up to what the machine can grant. Use it
+  when the command has no useful range, and pass its grant to the worker knob when one exists.
 
 Keep the bottom low: a minimum above what the task can use makes it wait for CPUs it then leaves
 idle.
@@ -104,7 +104,7 @@ run = "nicely --cpus 1..8 --mem-per-worker 300M --key web:test -- vitest run --m
 run = "nicely --cpus 1 --mem 800M --key web:typecheck -- tsc --noEmit"
 ```
 
-A Make target wraps the top-level command, not the recipes inside it:
+Make recipes wrap the heavy commands where they run:
 
 ```make
 build:
@@ -137,11 +137,11 @@ exec nicely --cpus 1..8 --mem-per-worker 600M --key app:build -- cargo build --r
 
 ## Check and re-declare
 
-- Check a new line with governing off: `env -u NICELY nicely … -- echo …` prints CMD as it would
-  run, with the placeholders filled in at the top width.
+- Check a new line with governing off: insert `echo` before CMD and run
+  `env -u NICELY nicely … -- echo CMD …`. Inspect the substituted arguments at the top width.
 - `nicely status --brief` and `nicely top` show running tasks' use against their grant.
 - To re-declare from history, use the queries in nicely's
   [docs/analysis.md](https://github.com/supertest-ai/nicely/blob/main/docs/analysis.md): the
   width-against-duration query for the knee, and the CPU query (`cpu_ms / duration_ms`, cores used
-  on average). A task that averages under one core goes to `--cpus 1`; one whose duration stops
-  falling past some width gets that width as its top.
+  on average). Low average CPU use is a reason to try fewer workers. Compare several runs at
+  different widths under similar load before lowering the ceiling.
