@@ -109,7 +109,9 @@ SELECT task, count(*) AS runs,
        round(median(mem_mb)) AS granted_mb,
        round(median(peak_mb / mem_mb), 2) AS used_of_grant,
        round(max(peak_mb / mem_mb), 2) AS worst,
-       round(median(peak_mb / mem_mb) FILTER (WHERE est_mem_mb IS NOT NULL), 2) AS used_of_estimate,
+       round(median(peak_mb / CASE WHEN mem_per_worker_mb > 0
+                                   THEN est_mem_mb::DOUBLE * width
+                                   ELSE est_mem_mb::DOUBLE END), 2) AS actual_over_estimate,
        count(*) FILTER (WHERE oom) AS oom_kills
 FROM ev
 WHERE kind = 'task' AND ran AND mem_mb > 0
@@ -117,10 +119,7 @@ GROUP BY task
 ORDER BY used_of_grant;
 ```
 
-`used_of_estimate` is `used_of_grant` over the runs whose memory came from history (`est_mem_mb`
-set) rather than from the declaration. Their grant is the estimate at the width they ran (never
-less than their minimum's, up to the budget), so it shows how well the estimates fit. A low
-`used_of_grant` means memory sits reserved and unused, so fewer tasks are admitted. Any
+A low `used_of_grant` means memory sits reserved and unused, so fewer tasks are admitted. Any
 `oom_kills`, or a `worst` near the cap (1.5× the grant, at least 256 MB over it), means the
 history's 25% margin is too thin for that task.
 
