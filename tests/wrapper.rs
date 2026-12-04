@@ -182,6 +182,17 @@ fn blocks_until_its_minimum_fits_and_substitutes_the_grant() {
 }
 
 #[test]
+fn a_minimum_wider_than_the_pool_runs_at_the_pools_width_instead_of_waiting_forever() {
+    let e = Env::new("wide", &["--pool", "2", "--mem-budget", "4000"]);
+    let c = e
+        .nicely(&["--cpus", "4..6", "--", "sh", "-c", "echo {cpus} > w"])
+        .spawn()
+        .unwrap();
+    assert!(finish(c).success());
+    assert_eq!(e.read("w"), "2");
+}
+
+#[test]
 fn memory_bounds_workers() {
     let e = Env::new("mem", &["--pool", "8", "--mem-budget", "1000"]);
     let c = e
