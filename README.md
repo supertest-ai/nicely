@@ -239,8 +239,10 @@ Under `$XDG_STATE_HOME/nicely` (default `~/.local/state/nicely`):
 The server appends one JSON line per finished task, per run start and finish, and a machine sample
 every 10 s, one file per month. Each task line has the width it actually ran at, how long it waited
 and why (cpu, mem, reservation, backstop, priority), its duration, peak memory, the history's
-estimate, its exit code and whether it was OOM-killed. That's enough to learn each task's knee from
-natural variation, and to check memory estimates and where the waiting goes.
+estimate, its exit code and whether it was OOM-killed, and the context its width was decided in
+(enough to replay the decision). A sample says what the pool controller wanted and why, and each
+server start records its version and settings. That's enough to learn each task's knee from natural
+variation, to check memory estimates and where the waiting goes, and to replay a trace.
 [docs/analysis.md](docs/analysis.md) documents every field and has DuckDB queries for those, and
 an OpenTelemetry Collector recipe that ships the record as OTLP logs with its labels hashed.
 

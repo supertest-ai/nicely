@@ -1,6 +1,7 @@
 //! The operational event record: append-only JSON lines in `$XDG_STATE_HOME/nicely`, one file per
 //! month (`events-YYYY-MM.jsonl`, UTC), written only by the server. Kinds: `task` (one per task, at
-//! its end), `run_start`, `run_finish`, and `sample` (the machine, every 10 s). See docs/analysis.md.
+//! its end), `run_start`, `run_finish`, `sample` (the machine, every 10 s) and `server_start` (once
+//! per start). See docs/analysis.md.
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;

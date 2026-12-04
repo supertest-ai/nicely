@@ -39,6 +39,31 @@ They're scheduled by the wrapper they run under, which sends their record up to 
 | `exit` | The command's exit code (128 + signal if a signal killed it); null if the wrapper died without saying. |
 | `oom` | Killed for exceeding its memory cap. |
 | `clean`, `reclaimed` | The wrapper said DONE; or it vanished, and the server took the grant back and stopped the task's process group. |
+| `arrival_ms` | When it asked (epoch ms), on the same clock as `start_ms`. |
+| `peak_mc` | The most milli-cores its tree kept busy at once (over a short window), as the wrapper measured it and its history keeps it. Null if the wrapper didn't report it (an older wrapper, or one that died). |
+| `model`, `hist_cap` | The history the scheduler predicted from: per recent run `[serial_ms, work_cpu_ms, spread]` (the time no parallelism shortens, the CPU time that spreads over workers, and the cores it spread over), and the most cores the task may use at once (its peak plus a quarter). Null without them. |
+
+#### The decision
+
+Every task record has these fields, so a record alone says how its width was chosen, and a
+simulator can replay it. They are null for a task that never ran, and where the scheduler doesn't
+know them (noted below for nested tasks). The width is a pure function of `cpus_min`, `cap`,
+`room_cpus`, `room_mem_mb`, `mem_fixed_mb`, `mem_per_worker_mb`, `mem_budget_mb` and `cpus_nominal`
+(`pool::decide` in the source): the widest from `min(cpus_min, cap)` up to `min(cap, room_cpus)`
+whose memory fits `room_mem_mb`. A width's memory is that many workers' (never fewer than
+`cpus_min`, up to `cpus_nominal`) plus the fixed part, clamped to the budget; only the narrowest
+width may be clamped.
+
+| Field | Meaning |
+|---|---|
+| `free_at_grant`, `pool_at_grant` | The pool's free CPUs (negative: owed after the pool shrank) and its size (after the CPU backstop) when it was granted. A nested task: its parent's free CPUs and grant. |
+| `share` | FIFO's even share of the free CPUs: free over the tasks still waiting, this one included. Also a nested task's (its wrapper shares the same way). Null under `easy` and `group`, which compute no share. |
+| `cap`, `cap_reason` | The widest it could run at, and why that's the limit on its width: `history_peak` (its history's limit, `hist_cap` rounded up, below its declared maximum), `declared` (its declared maximum, below the machine), `pool` (the pool, shrunk by the CPU backstop below the machine; or, under FIFO, a minimum wider than the pool clamped to it), `memory_funded` (the room's memory funded fewer workers than its CPUs and the cap allowed), `none` (only the machine, or a nested task's parent grant). |
+| `room_cpus`, `room_mem_mb` | The CPUs and MB the width was chosen within: what was free (with the reserve for an interactive task); for a backfill that runs past the head's reserved start, what the head leaves then; under FIFO, the share (at least the minimum). `room_mem_mb` is null where memory isn't metered (a nested task under a parent that declared none). |
+| `mem_budget_mb`, `cpus_nominal` | The server's memory budget and machine size. Null for a nested task. |
+| `pred_ms_at_width`, `pred_ms_at_min` | How long the scheduler expected it to take at the width it got and at its minimum (from `model`, else from `est_ms` whatever the width). Null without history, and for a nested task. |
+| `knee` | The narrowest width predicted to take within 10% of its best predicted time on this machine (query 1 finds the same from records). Null without a `model`. |
+| `head_reserved_ms`, `backfill_kind` | For a backfill, when the queue's head was reserved to start (epoch ms; null if unknown), and how it fitted: `ends_before_head` (expected to end by then), `in_head_minimum_spare` (runs on past it, in what the head's minimum leaves: a task of the head's run or an older one), `unusable_by_head` (runs on past it, in what the head can't use even at its widest: a younger run's or a lower class's). `none` for a task that wasn't a backfill. |
 
 ### `run_start`, `run_finish`
 
@@ -56,6 +81,27 @@ pool); `mem_budget_mb`,
 `mem_reserved_mb`, `mem_avail_mb`; `load1`; `psi_cpu_pct` (Linux PSI cpu some avg10, else null);
 `pressure` (the OS memory pressure level); `mem_backstop` (new memory grants are paused);
 `running` and `queued`.
+
+The pool controller's decision (computed with or without `--feedback`; only with it does the pool
+follow):
+- `pool_target`: the size it wants the pool to be. It moves the pool there once the target has
+  stayed beyond the band long enough.
+- `pool_reason`: why. `band_hold`: the target is within the band of the pool (2 to shrink, more
+  than 2 to grow, unless it is the floor or the whole machine), so the pool stays where it is.
+  Otherwise what set the target: `nominal` (no competing load: the whole machine),
+  `competing_share` (nominal minus the competing load), or `floor` (the outside would leave less
+  than the governed share's floor, half the machine).
+- `cores_competing_ema`: the competing outside load (busy, neither ours nor yielding, less
+  `--baseline`), smoothed. The target is `cpus_nominal` minus it, rounded, never under the floor.
+- `pool_dwell`: how many one-second steps the target has stayed beyond the band in one direction
+  (it moves the pool at 5 to shrink, 15 to grow).
+
+### `server_start`: once per start
+
+`version`, `protocol`, `pid`; the settings it serves with: `sched` (`fifo`, `easy` or `group`),
+`feedback`, `reserve`, `baseline`, `mem_budget_mb`, `cpus_nominal`, `governed_share_floor`,
+`idle_exit_s` (null: never); and the controller's constants: `shrink_dwell_s`, `grow_dwell_s`,
+`band`, `ema_alpha`.
 
 ## Queries (DuckDB)
 
@@ -181,6 +227,44 @@ GROUP BY hour ORDER BY hour;
 When `competing` is high and `avg_queued` is high, other work is crowding out
 governed tasks. That's the case the CPU-feedback backstop is for: it shrinks the pool to no less
 than half the machine.
+
+### 6. Why the pool was its size while tasks waited on the backstop
+
+Each sample taken while a task waited, by what the pool controller wanted then, against how much of
+those tasks' waiting was the backstop's:
+
+```sql
+WITH s AS (
+  SELECT t, pool_reason, cpus_nominal - cpus_pool AS shrunk_by,
+         cores_competing_ema::DOUBLE AS competing, cores_yielding::DOUBLE AS yielding
+  FROM ev WHERE kind = 'sample' AND pool_reason IS NOT NULL
+),
+w AS (
+  SELECT arrival_ms::BIGINT AS arrived, start_ms::BIGINT AS started, wait_ms,
+         coalesce(json_extract_string(to_json(wait_by), '$.backstop')::BIGINT, 0) AS backstop_ms
+  FROM ev WHERE kind = 'task' AND ran AND wait_ms > 0 AND arrival_ms IS NOT NULL
+)
+SELECT pool_reason, count(*) AS samples, count(DISTINCT s.t) AS distinct_samples,
+       round(avg(shrunk_by), 1) AS pool_shrunk_by,
+       round(avg(competing), 1) AS competing_cores,
+       round(avg(yielding), 1) AS yielding_cores,
+       round(avg(backstop_ms::DOUBLE / wait_ms), 2) AS backstop_share_of_wait
+FROM s JOIN w ON s.t BETWEEN w.arrived AND w.started
+GROUP BY pool_reason
+ORDER BY samples DESC;
+```
+
+`samples` counts a sample once per task waiting through it. How to read it:
+- `competing_share` or `floor` with a high `backstop_share_of_wait`: competing outside load took
+  the cores, the case the backstop is for.
+- `band_hold` with a high share: the target sat within the band of a shrunk pool, so the pool
+  stayed smaller than what the outside now leaves.
+- `nominal` with backstop waiting and `pool_shrunk_by` 0: memory pressure, not CPU (the backstop
+  covers both); with `pool_shrunk_by` above 0, the pool is still growing back (growth waits its
+  dwell).
+
+To judge a decision rather than its luck, compare `pred_ms_at_width` with `duration_ms`, and
+`width` with `knee`, per `cap_reason` and `backfill_kind`.
 
 ## Shipping with OpenTelemetry
 
