@@ -1677,7 +1677,7 @@ impl Server {
             nominal: self.ctl.nominal,
             pool: self.pool,
             outside: self.outside.ambient,
-            competing: self.ctl.ambient,
+            competing: Some(self.ctl.ambient),
             used: (self.pool as isize - self.free).max(0) as usize,
             mem_budget: self.mem_budget,
             mem_reserved: self.reserved_mb(),
@@ -3889,7 +3889,11 @@ pub(crate) mod tests {
         let snap = s.snapshot();
         assert_eq!(snap.pool, 7);
         assert!((snap.outside - 14.0).abs() < 0.5, "{}", snap.outside);
-        assert!((snap.competing - 11.0).abs() < 0.5, "{}", snap.competing);
+        assert!(
+            (snap.competing() - 11.0).abs() < 0.5,
+            "{}",
+            snap.competing()
+        );
         let b = snapshot::brief(&snap);
         assert!(
             b.contains("competing load 11 cores, governed share 7"),
@@ -3923,7 +3927,7 @@ pub(crate) mod tests {
         }
         let snap = s.snapshot();
         assert!((snap.outside - 6.0).abs() < 0.5, "{}", snap.outside);
-        assert!(snap.competing < 0.5, "{}", snap.competing);
+        assert!(snap.competing() < 0.5, "{}", snap.competing());
         assert_eq!(snap.pool, 14);
     }
 

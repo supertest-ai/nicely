@@ -24,9 +24,10 @@ pub struct Snapshot {
     #[serde(rename = "cpus_outside", default)]
     pub outside: f64,
     /// The part of `cpus_outside` that competes for CPU (smoothed): on macOS, less the outside
-    /// work at background or maintenance QoS. The feedback loop sizes the pool by it.
+    /// work at background or maintenance QoS. The feedback loop sizes the pool by it. Read it
+    /// with `competing()`: absent from an older server, whose pool was sized by all outside load.
     #[serde(rename = "cpus_competing", default)]
-    pub competing: f64,
+    pub competing: Option<f64>,
     #[serde(rename = "cpus_used")]
     pub used: usize,
     /// Memory in MB: budget, reserved by grants, what the OS reports available.
@@ -52,6 +53,13 @@ pub struct Snapshot {
     pub running: Vec<TaskView>,
     /// In admission order.
     pub queue: Vec<TaskView>,
+}
+
+impl Snapshot {
+    /// The outside load the pool is sized by (smoothed): `cpus_competing`, else `cpus_outside`.
+    pub fn competing(&self) -> f64 {
+        self.competing.unwrap_or(self.outside)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -181,7 +189,8 @@ pub fn share(s: &Snapshot) -> String {
     if s.pool < s.nominal {
         format!(
             " · competing load {:.0} cores, governed share {}",
-            s.competing, s.pool
+            s.competing(),
+            s.pool
         )
     } else {
         String::new()

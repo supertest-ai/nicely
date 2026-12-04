@@ -403,7 +403,7 @@ fn cpu_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
         parts.push((
             1,
             vec![Span::styled(
-                format!("competing {:.1}", s.competing),
+                format!("competing {:.1}", s.competing()),
                 Style::new().fg(OUTSIDE),
             )],
         ));
@@ -509,7 +509,7 @@ fn header(s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
             parts.push((
                 3,
                 vec![Span::styled(
-                    format!("comp {:.1}", s.competing),
+                    format!("comp {:.1}", s.competing()),
                     Style::new().fg(OUTSIDE),
                 )],
             ));
@@ -1452,7 +1452,7 @@ mod tests {
                 nominal: 24,
                 pool: 13,
                 outside: 11.2,
-                competing: 11.0,
+                competing: Some(11.0),
                 used: 19,
                 mem_budget: 9000,
                 mem_reserved: 6100,
