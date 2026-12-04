@@ -1313,12 +1313,31 @@ impl Server {
                 }
                 // The first point where it fits: now, or its reservation.
                 // (Now, its share; later, what comes back is the head's.)
-                let pick = points.iter().enumerate().find_map(|(k, &(_, cpus, mem))| {
+                let fits = |k: usize| {
+                    let (_, cpus, mem) = points[k];
                     let upto = if k == 0 { share(head) } else { usize::MAX };
-                    Some((k, self.widest(head, cpus.max(0) as usize, mem, upto)?))
-                });
+                    self.widest(head, cpus.max(0) as usize, mem, upto)
+                };
+                let first = (0..points.len()).find_map(|k| Some((k, fits(k)?)));
+                // Or a later known point, if a wider width there finishes it sooner (Cirne &
+                // Berman's moldable choice; a tie goes to the sooner start): then it waits by
+                // choice.
+                let done = |k: usize, g: pool::Grant| {
+                    let wait = points[k].0?.saturating_duration_since(now).as_secs_f64();
+                    Some(wait * 1000.0 + self.time_at(head, g.cpus)?)
+                };
+                let mut pick = first;
+                if let Some(mut best) = first.and_then(|(k, g)| done(k, g)) {
+                    let from = first.unwrap().0 + 1;
+                    for k in (from..points.len()).take_while(|&k| points[k].0.is_some()) {
+                        let Some(g) = fits(k) else { continue };
+                        if let Some(t) = done(k, g).filter(|&t| t < best) {
+                            (best, pick) = (t, Some((k, g)));
+                        }
+                    }
+                }
                 let at = pick.map(|(k, _)| points[k].0);
-                (points, pick, at)
+                (points, pick, at, pick != first)
             };
             // That ground was judged against the pool, memory and ends of then (the pool may have
             // shrunk, memory fallen since), and a release that's due may come back any moment
@@ -1375,10 +1394,12 @@ impl Server {
             // (It fits there, so the point covers its minimum, and its widest.)
             let mut guards: Vec<Guard> = [shown, other]
                 .into_iter()
-                .map(|(points, pick, _)| {
+                .map(|(points, pick, _, chosen)| {
                     let (k, need) = pick.unwrap();
                     let (shadow, cpus, mem) = points[k];
                     let cpus = cpus as usize;
+                    // A head that waits by choice waits for its width: nothing may narrow it.
+                    let min = if chosen { need } else { min };
                     Guard {
                         shadow,
                         spare: (cpus - min.cpus, mem - min.mem),
@@ -4295,10 +4316,10 @@ pub(crate) mod tests {
 
     #[test]
     fn nothing_narrows_a_head_that_waits_for_its_width() {
-        // A task of its own run with no duration could take what its minimum leaves when it has to
-        // wait; when it waits by choice, that would undo the choice.
+        // A task of its own run that runs past its start could take what its minimum leaves when
+        // it has to wait; when it waits by choice, that would undo the choice.
         let (mut s, mut p) = wide_head_behind(2);
-        elastic(&mut s, &mut p, 3, "B", (1, 2), 0, None);
+        elastic(&mut s, &mut p, 3, "B", (1, 2), 10, None);
         s.schedule_tasks();
         assert!(!running(&s, 2) && !running(&s, 3));
         // Something that ends by then may still start.
