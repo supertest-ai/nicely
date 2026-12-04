@@ -3258,12 +3258,14 @@ pub(crate) mod tests {
 
     #[test]
     fn a_jobserver_is_published_as_inherited_descriptors_and_as_its_fifo_when_it_can_be() {
-        let (_g, dir) = rt_dir("space");
+        // A dir of its own, without whitespace whatever TMPDIR has.
+        let dir = PathBuf::from("/tmp").join(format!("nicely-flags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         // Descriptors always: GNU Make 3.81 (macOS's) reads only --jobserver-fds. The fifo last,
         // where a path can be published (MAKEFLAGS is split on spaces): GNU Make 4.4 and the
         // jobserver crate take the last --jobserver-auth, and Ninja reads only the fifo form.
-        let plain = runtime_dir().join("plain.fifo");
-        let spaced = runtime_dir().join("a b.fifo");
+        let plain = dir.join("plain.fifo");
+        let spaced = dir.join("a b.fifo");
         for path in [&plain, &spaced] {
             let _keep = token_fifo(path, 2).unwrap();
             let (flags, mut fd) = jobserver_flags(path).unwrap();

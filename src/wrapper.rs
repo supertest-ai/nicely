@@ -1288,41 +1288,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_sweep_removes_only_this_tasks_fifos_whose_launcher_is_gone() {
+    fn the_sweep_removes_every_fifo_named_after_this_tasks_socket_and_nothing_else() {
         let dir = std::env::temp_dir().join(format!("nicely-sweep-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // Each wrapper's socket is its own, even with a pid another wrapper had.
-        let (a, b) = (nest_sock(&dir), nest_sock(&dir));
-        assert_ne!(a, b);
-        let prefix = format!("n{}-", std::process::id());
-        assert!(
-            a.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(&prefix)
+        // Short enough for any runtime dir that fits the socket before.
+        assert_eq!(
+            nest_sock(&dir),
+            dir.join(format!("n{}.sock", std::process::id()))
         );
-
-        let dead = {
-            let mut c = Command::new("true").spawn().unwrap();
-            let pid = c.id();
-            c.wait().unwrap();
-            pid
-        };
+        let sub = dir.join("n7.sock");
         let live = std::process::id();
-        let sub = dir.join("n7-a1b2.sock");
-        let gone = dir.join(format!("n7-a1b2.sock-r{dead}.fifo"));
-        // A `nicely run` that outlived its task: its guardian still owns its fifo.
-        let running = dir.join(format!("n7-a1b2.sock-r{live}.fifo"));
-        // Another task's, whose wrapper had the same pid.
-        let other = dir.join(format!("n7-c3d4.sock-r{dead}.fifo"));
-        for f in [&gone, &running, &other] {
+        // Whether its `nicely run` is alive, a zombie not yet reaped, or gone (a pid can't say
+        // which), the task is ending: the fifo goes.
+        let mine = [
+            dir.join(format!("n7.sock-r{live}.fifo")),
+            dir.join("n7.sock-r999999.fifo"),
+        ];
+        // Another task's, and the socket itself.
+        let others = [dir.join("n70.sock-r1.fifo"), dir.join("n7.sock")];
+        for f in mine.iter().chain(&others) {
             std::fs::write(f, "").unwrap();
         }
         sweep_fifos(&sub);
-        assert_eq!(
-            (gone.exists(), running.exists(), other.exists()),
-            (false, true, true)
-        );
+        assert!(mine.iter().all(|f| !f.exists()));
+        assert!(others.iter().all(|f| f.exists()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

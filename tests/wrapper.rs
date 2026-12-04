@@ -1555,27 +1555,44 @@ fn fifos(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn a_killed_nicely_run_inside_a_task_leaves_nothing_running_or_behind() {
-    let e = Env::new("runk", &["--pool", "2", "--mem-budget", "4000"]);
-    // A command that ignores SIGTERM is killed once the grace runs out.
-    let script = format!(
-        "{NICELY} run -n 2 -- sh -c 'trap \"\" TERM; echo $$ > cmd; exec ./hold' & echo $! > run; wait"
-    );
-    let outer = e
-        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
-        .stderr(Stdio::null()) // the shell reports its killed job
-        .spawn()
-        .unwrap();
-    let cmd = e.pid("cmd");
-    // SIGKILL: no cleanup in `nicely run` itself, and no server to notice.
-    unsafe { libc::kill(e.pid("run"), libc::SIGKILL) };
-    assert!(finish(outer).success());
-    until("the command stopped", || {
-        (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
-    });
-    until("its fifo removed", || {
-        fifos(&e.dir).is_empty().then_some(())
-    });
+fn a_killed_nicely_runs_command_stays_in_its_task_and_goes_when_the_task_is_reclaimed() {
+    // Killing `nicely run` stops nothing by itself: what it ran is the enclosing task's, and the
+    // task's own teardown reaches it, run directly or through a nested wrapper.
+    for (tag, inner) in [
+        ("runk", String::new()),
+        ("runkn", format!("{NICELY} --cpus 1 -- ")),
+    ] {
+        let e = Env::new(tag, &["--pool", "2", "--mem-budget", "4000"]);
+        let script = format!(
+            "echo $$ > task; {NICELY} run -n 2 -- {inner}sh -c 'echo $$ > cmd; exec ./hold' & \
+             echo $! > run; wait"
+        );
+        let mut outer = e
+            .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+            .stderr(Stdio::null()) // the shell reports its killed job
+            .spawn()
+            .unwrap();
+        let cmd = e.pid("cmd");
+        let task = e.pid("task");
+        unsafe { libc::kill(e.pid("run"), libc::SIGKILL) };
+        if inner.is_empty() {
+            // In the task's process group, where the server's and the watchdog's kills reach.
+            assert_eq!(unsafe { libc::getpgid(cmd) }, unsafe {
+                libc::getpgid(task)
+            });
+        }
+        assert_eq!(
+            unsafe { libc::kill(cmd, 0) },
+            0,
+            "{tag}: stopped with nicely run"
+        );
+        // The task's wrapper vanishes: the server stops the task's process group.
+        outer.kill().unwrap();
+        outer.wait().unwrap();
+        until("the command stopped", || {
+            (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
+        });
+    }
 }
 
 #[test]
@@ -1583,7 +1600,7 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
     let e = Env::new("runf", &["--pool", "2", "--mem-budget", "4000"]);
     // A missing command, and more tokens than a fifo holds with no enclosing grant to bound them.
     let script = format!(
-        "{NICELY} run -n 2 -- ./missing; echo $? > missing; \
+        "{NICELY} run -n 2 -- ./missing 2> err; echo $? > missing; \
          env -u NICELY_CPUS {NICELY} run -n 1048576 -- sh -c 'echo $NICELY_GRANTED > tokens'; \
          echo $? > huge; \
          env -u NICELY_CPUS NICELY_TEST_MACHINE=cpus=3,mem_avail=16000 \
@@ -1591,10 +1608,13 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
     );
     let outer = e
         .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
-        .stderr(Stdio::null()) // the missing command's error
         .spawn()
         .unwrap();
     assert!(finish(outer).success());
+    assert_eq!(
+        e.read("err"),
+        "nicely: \"./missing\": No such file or directory (os error 2)"
+    );
     assert_eq!(
         (e.read("missing"), e.read("huge")),
         ("127".into(), "0".into())
@@ -1604,8 +1624,8 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
         (e.read("tokens"), e.read("tokens3")),
         ("8".into(), "3".into())
     );
-    // A command that can't start ends `nicely run` at once; its guardian removes the fifo.
-    until("no fifo left", || fifos(&e.dir).is_empty().then_some(()));
+    // A command that can't start ends `nicely run` at once; its task removes the fifo as it ends.
+    assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -1665,13 +1685,9 @@ fn a_lease_from_a_server_whose_runtime_dir_has_a_space_still_runs() {
 }
 
 #[test]
-fn a_private_fifo_is_removed_when_its_task_ends_even_if_nicely_run_and_its_guardian_were_killed() {
-    // As the macOS memory watchdog does: everything under the task is killed at once. The
-    // command's process group is led by the guardian.
+fn a_private_fifo_is_removed_when_its_task_ends_even_if_nicely_run_was_killed() {
     let e = Env::new("runw", &["--pool", "2", "--mem-budget", "4000"]);
-    let script = format!(
-        "{NICELY} run -n 2 -- sh -c 'kill -9 $PPID $(ps -o pgid= -p $$); touch killed'; ./hold killed"
-    );
+    let script = format!("{NICELY} run -n 2 -- sh -c 'kill -9 $PPID; touch killed'; ./hold killed");
     let outer = e
         .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
         .stderr(Stdio::null()) // the shell reports its killed job
@@ -1681,34 +1697,24 @@ fn a_private_fifo_is_removed_when_its_task_ends_even_if_nicely_run_and_its_guard
     assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
 }
 
+/// The longest Unix socket path: `sun_path` less its terminating NUL.
+const SUN_PATH_MAX: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
 #[test]
-fn a_killed_nicely_run_the_task_execs_is_stopped_after_the_task_reaps_it() {
-    // The task execs `nicely run`: it leads its process group alone, and once the wrapper has
-    // reaped it that group is gone. The guardian is held until then.
-    let e = Env::new("runx", &["--pool", "2", "--mem-budget", "4000"]);
+fn a_task_in_a_long_runtime_dir_still_serves_its_nested_requests() {
+    // A runtime dir as long as fits a nested socket for any pid (up to 7 digits): a nested
+    // request is still served from the grant, not run ungoverned at its own width.
+    let e = Env::new("runp", &["--pool", "8", "--mem-budget", "4000"]);
+    let tail = format!("/nicely-{}/n1234567.sock", unsafe { libc::getuid() });
+    let base = e.dir.join("r");
+    let pad = SUN_PATH_MAX - base.as_os_str().len() - tail.len();
+    let runtime = base.join("x".repeat(pad - 1));
+    let script = format!("{NICELY} --cpus 8 -- sh -c 'echo $NICELY_CPUS > c'");
     let outer = e
-        .nicely(&[
-            "--cpus",
-            "2",
-            "--",
-            NICELY,
-            "run",
-            "-n",
-            "2",
-            "--",
-            "sh",
-            "-c",
-            "trap '' TERM; echo $PPID > run; echo $$ > cmd; exec ./hold",
-        ])
-        .env("NICELY_TEST_GUARDIAN_HOLD", e.dir.join("release"))
+        .nicely(&["--cpus", "1", "--", "sh", "-c", &script])
+        .env("XDG_RUNTIME_DIR", &runtime)
         .spawn()
         .unwrap();
-    let cmd = e.pid("cmd");
-    unsafe { libc::kill(e.pid("run"), libc::SIGKILL) };
-    assert!(!finish(outer).success());
-    e.go("release");
-    until("the command stopped", || {
-        (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
-    });
-    assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
+    assert!(finish(outer).success());
+    assert_eq!(e.read("c"), "1");
 }
