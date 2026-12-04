@@ -5618,6 +5618,18 @@ pub(crate) mod tests {
         let d = s.tasks[&3].rec.decision.clone().expect("backfilled");
         assert_eq!(d.backfill_kind, "ends_before_head");
         assert_eq!(d.head_reserved_ms, Some(w + 7_000));
+        // A reservation already past by the time it's recorded (the server descheduled
+        // meanwhile) keeps the instant it was for, not now.
+        let ctx = s.context(3, 1, 1, 10_000);
+        let d = s.decision(
+            3,
+            ctx,
+            1,
+            None,
+            "ends_before_head",
+            Some(t0 - Duration::from_millis(326)),
+        );
+        assert_eq!(d.head_reserved_ms, Some(w - 326));
     }
 
     #[test]
