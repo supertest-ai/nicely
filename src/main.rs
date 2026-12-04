@@ -5593,6 +5593,17 @@ pub(crate) mod tests {
         drive(&mut c, &mut pool, 20.0, 120);
         assert_eq!((pool, c.target(), c.why(pool)), (12, 12, "floor"));
         assert_eq!(c.why(13), "floor");
+        // A floor that binds says so, even when it is the whole machine (one CPU, one competing).
+        let mut one = Ctl::new(1, 0.0);
+        one.ambient = 1.0;
+        assert_eq!((one.target(), one.why(1)), (1, "floor"));
+        // `nominal` is the rounded target being the whole machine: a load that rounds away is
+        // nominal, one that rounds to a core is a competing share.
+        let mut c = Ctl::new(8, 0.0);
+        c.ambient = 0.4;
+        assert_eq!((c.target(), c.why(8)), (8, "nominal"));
+        c.ambient = 0.6;
+        assert_eq!((c.target(), c.why(7)), (7, "competing_share"));
     }
 
     #[test]
