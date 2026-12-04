@@ -271,7 +271,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -285,6 +285,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
                 history::cores(&hist).map_or_else(String::new, |c| format!(" cores={c}")),
                 history::cap(&hist).map_or_else(String::new, |c| format!(" cap={c}")),
+                history::model(&hist)
+                    .map_or_else(String::new, |(s, p)| format!(" serial={s} work={p}")),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -432,8 +434,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         );
         move |pgid: i32| {
             thread::spawn(move || {
-                // CPU time samples back to the latest one at least PEAK_WINDOW old.
-                let mut window = VecDeque::new();
+                let mut window = PeakWindow::new(std::time::Instant::now()); // at spawn
                 loop {
                     let mb = if scoped {
                         let ms = std::fs::read_to_string(format!("{cg}/cpu.stat"))
@@ -457,15 +458,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                         kb.max(own_peak) >> 10
                     };
                     peak.fetch_max(mb, Relaxed);
-                    let (now, total) = (std::time::Instant::now(), cpu_ms.load(Relaxed));
-                    window.push_back((now, total));
-                    while window.len() > 1 && now - window[1].0 >= PEAK_WINDOW {
-                        window.pop_front();
-                    }
-                    let (t0, c0) = window[0];
-                    let ms = (now - t0).as_millis() as u64;
-                    if now - t0 >= PEAK_WINDOW {
-                        peak_mc.fetch_max(total.saturating_sub(c0) * 1000 / ms, Relaxed);
+                    if let Some(mc) =
+                        window.observe(std::time::Instant::now(), cpu_ms.load(Relaxed))
+                    {
+                        peak_mc.fetch_max(mc, Relaxed);
                     }
                     thread::sleep(Duration::from_millis(200));
                 }
@@ -550,15 +546,24 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
 }
 
 /// The most cores a task keeps busy at once over a `PEAK_WINDOW`, from its cumulative CPU time.
-struct PeakWindow;
+struct PeakWindow(VecDeque<(std::time::Instant, u64)>);
 
 impl PeakWindow {
-    fn new(_start: std::time::Instant) -> Self {
-        PeakWindow
+    /// Counting from `start`, with no CPU time yet, so a burst at startup is measured too.
+    fn new(start: std::time::Instant) -> Self {
+        PeakWindow(VecDeque::from([(start, 0)]))
     }
-    /// The milli-cores over the latest window ending `now`, at `total` ms of CPU time.
-    fn observe(&mut self, _now: std::time::Instant, _total: u64) -> Option<u64> {
-        None
+    /// The milli-cores over the latest window ending `now`, at `total` ms of CPU time: from the
+    /// latest sample at least `PEAK_WINDOW` old; None until one is.
+    fn observe(&mut self, now: std::time::Instant, total: u64) -> Option<u64> {
+        let w = &mut self.0;
+        w.push_back((now, total));
+        while w.len() > 1 && now - w[1].0 >= PEAK_WINDOW {
+            w.pop_front();
+        }
+        let (t0, c0) = w[0];
+        let ms = (now - t0).as_millis() as u64;
+        (now - t0 >= PEAK_WINDOW).then(|| total.saturating_sub(c0) * 1000 / ms)
     }
 }
 
@@ -1054,23 +1059,16 @@ pub(crate) mod history {
             .collect()
     }
 
-    /// Expected run time (ms) for a scheduler's reservations, at the cores it uses (`cores`): the
-    /// longest recent run that finished (a killed run says little about how long it would have
-    /// taken), a run with fewer workers than those cores scaled to them (its work spread over more:
-    /// the server scales back to the width it grants); 0 = unknown.
+    /// Expected run time (ms) for a scheduler's reservations when it can't model one: the longest
+    /// recent run that finished (a killed run says little about how long it would have taken); 0 =
+    /// unknown.
     pub fn duration(h: &[Run]) -> u64 {
-        let c = cores(h);
-        h.iter()
-            .filter(|r| !r.killed)
-            .map(|r| match (c, r.cpu_ms) {
-                (Some(c), Some(_)) if (r.workers as f64) < c => {
-                    (r.dur_ms as f64 * r.workers as f64 / c).round() as u64
-                }
-                _ => r.dur_ms,
-            })
-            .max()
-            .unwrap_or(0)
+        clean(h).map(|r| r.dur_ms).max().unwrap_or(0)
     }
+
+    /// The share of a measured value added before acting on it (memory, cores, the cap): a quarter,
+    /// so a run a little heavier than the heaviest seen still fits.
+    pub const HEADROOM: f64 = 1.25;
 
     /// MB to ask for: the highest recorded peak (per worker, or for the whole task) plus 25%, over the
     /// runs that finished if there are any (a measured peak beats a killed run's guess); None without
@@ -1089,7 +1087,7 @@ pub(crate) mod history {
                 }
             })
             .max_by(f64::total_cmp)
-            .map(|m| (m * 1.25).ceil() as usize)
+            .map(|m| (m * HEADROOM).ceil() as usize)
     }
 
     /// Cores to expect it to use: the highest average (CPU time over wall time) of its recent runs,
@@ -1105,7 +1103,27 @@ pub(crate) mod history {
             .filter(|r| !clean || !r.killed)
             .map(|r| r.cpu_ms.unwrap() as f64 / r.dur_ms as f64)
             .max_by(f64::total_cmp)
-            .map(|c| (c * 1.25 * 10.0).round() / 10.0)
+            .map(|c| (c * HEADROOM * 10.0).round() / 10.0)
+    }
+
+    /// How long it takes as (serial ms, parallel CPU-ms), so the server can expect `serial + work /
+    /// width` at the width it grants (Amdahl). From each measured run's wall time T and CPU time C
+    /// at the cores it kept busy at once (w, its workers or its peak if lower): T = s + p/w and C =
+    /// s + p, so p = (C - T)·w/(w - 1). A run on one core, or mostly waiting, is all serial. The
+    /// most of each over its runs, as for the duration; None without a measured run.
+    pub fn model(h: &[Run]) -> Option<(u64, u64)> {
+        clean(h)
+            .filter_map(|r| {
+                let (t, c) = (r.dur_ms as f64, r.cpu_ms? as f64);
+                let peak = r.peak_mc.map_or(r.workers as f64, |m| m as f64 / 1000.0);
+                let w = (r.workers as f64).min(peak);
+                if w <= 1.0 || c <= t {
+                    return Some((r.dur_ms, 0));
+                }
+                let p = (c - t) * w / (w - 1.0);
+                Some(((t - p / w).max(0.0).round() as u64, p.round() as u64))
+            })
+            .reduce(|(s, p), (s2, p2)| (s.max(s2), p.max(p2)))
     }
 
     /// The most cores worth granting it: the most it kept busy at once in a run that had more
@@ -1115,15 +1133,12 @@ pub(crate) mod history {
     /// limit known, until such a run shows one. So a suite with serial phases started narrow isn't
     /// held there, and a no-op build that never got past one core doesn't cap a full one. Killed
     /// runs only without a finished one.
-    pub fn model(_h: &[Run]) -> Option<(u64, u64)> {
-        None
-    }
-
     pub fn cap(h: &[Run]) -> Option<f64> {
         let h: Vec<(usize, f64)> = clean(h)
             .filter_map(|r| Some((r.workers, r.peak_mc? as f64 / 1000.0)))
             .collect();
-        let (busy, short): (Vec<_>, Vec<_>) = h.iter().partition(|(w, p)| p * 1.25 >= *w as f64);
+        let (busy, short): (Vec<_>, Vec<_>) =
+            h.iter().partition(|(w, p)| p * HEADROOM >= *w as f64);
         let explained =
             |&(w, _): &(usize, f64)| short.iter().any(|&(sw, sp)| sw > w && sp >= w as f64);
         if !busy.iter().all(explained) {
@@ -1131,7 +1146,7 @@ pub(crate) mod history {
         }
         short
             .iter()
-            .map(|(_, p)| p * 1.25)
+            .map(|(_, p)| p * HEADROOM)
             .max_by(f64::total_cmp)
             .map(|c| (c * 10.0).round() / 10.0)
     }
@@ -1399,26 +1414,29 @@ mod tests {
         // Two cores busy from the start; first seen at 300 ms.
         assert_eq!(w.observe(ms(300), 600), None);
         assert_eq!(w.observe(ms(1000), 2000), Some(2000));
-        assert_eq!(w.observe(ms(1200), 2000), Some(1700)); // idle since 1 s
+        assert_eq!(w.observe(ms(1200), 2000), Some(1666)); // idle since 1 s
     }
 
     #[test]
-    fn duration_is_taken_at_the_cores_the_task_uses() {
-        let run = |workers, dur_ms, cpu_ms| history::Run {
-            workers,
+    fn duration_is_the_longest_run_that_finished() {
+        let run = |dur_ms, killed| history::Run {
+            workers: 2,
             mb: 100,
-            killed: false,
+            killed,
             dur_ms,
-            cpu_ms: Some(cpu_ms),
+            cpu_ms: Some(dur_ms),
             peak_mc: None,
         };
-        // vitest: 24.6 s at 2, 13.9 s at 8, ~48 CPU-s either way: 4.3 cores with the quarter. At
-        // 2 it had fewer than that, so its run says 11.4 s at 4.3; the run at 8 had them all.
-        let h = [run(2, 24_600, 48_100), run(8, 13_900, 48_100)];
-        assert_eq!(history::duration(&h), 13_900);
-        // Its only run at 2: 2.4 cores, of which it had 2, so 20.5 s at 2.4 (and the server
-        // scales that back to 24.6 s at 2).
-        assert_eq!(history::duration(&h[..1]), 20_500);
+        assert_eq!(history::duration(&[]), 0);
+        assert_eq!(
+            history::duration(&[run(24_600, false), run(13_900, false)]),
+            24_600
+        );
+        assert_eq!(
+            history::duration(&[run(30_000, true), run(13_900, false)]),
+            13_900
+        );
+        assert_eq!(history::duration(&[run(30_000, true)]), 30_000);
     }
 
     #[test]

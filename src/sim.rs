@@ -269,7 +269,10 @@ fn scenario_of(
                 }
             }
         }
+        let before = s.free;
         s.schedule_tasks();
+        // Scheduling never grants CPUs it doesn't have (a shrunk pool may already owe some).
+        assert!(s.free >= before.min(0), "overdrawn: {before} -> {}", s.free);
         let mut started: Vec<u64> = s
             .tasks
             .iter()
@@ -380,6 +383,8 @@ fn want(
             hist_mb,
             hist_cores: history::cores(h),
             hist_cap: history::cap(h),
+            serial_ms: history::model(h).map(|m| m.0),
+            work_ms: history::model(h).map(|m| m.1),
             ..Default::default()
         },
         blocked: None,
