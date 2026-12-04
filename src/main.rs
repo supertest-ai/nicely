@@ -215,8 +215,8 @@ impl Ctl {
 struct CpuSample {
     busy: f64,
     trees: HashMap<i32, (f64, u64)>,
-    /// Per process outside our trees, its own CPU seconds at a yielding priority (`proc_table`).
-    yielding: HashMap<i32, f64>,
+    /// Outside our trees, the yielding counters (`yield_counters`).
+    yielding: Yields,
 }
 
 /// Linux CFS weights for nice 1..=19 against nice 0's 1024 (`sched_prio_to_weight`, kernel/sched/core.c).
@@ -238,13 +238,80 @@ fn yield_share(nice: i64, policy: u32) -> f64 {
     }
 }
 
-/// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group, own CPU seconds at a
-/// priority that gives way to normal work), for the processes this user can read: on macOS their
-/// own, on Linux everyone's. Yielding: macOS background and maintenance QoS (`rusage_info_v4`'s
-/// `ri_cpu_time_qos_*`), which the kernel runs only when normal work leaves room; Linux nice and
-/// SCHED_IDLE, by their scheduling weight.
+/// Thread counters at a priority that gives way to normal work: (pid, tid) -> (CPU seconds so far,
+/// the share of new CPU that yields at the thread's current priority). macOS counts per process
+/// (tid 0): its background and maintenance QoS time (`rusage_info_v4`'s `ri_cpu_time_qos_*`), all
+/// of which yields, since the kernel runs that QoS only when normal work leaves room.
+pub(crate) type Yields = HashMap<(i32, i32), (f64, f64)>;
+
+/// A Linux thread's `/proc/<pid>/task/<tid>/stat`: its own CPU seconds and the share that yields
+/// (`yield_share` of its nice and policy). None if the line is short.
+#[cfg(any(target_os = "linux", test))]
+fn thread_counter(stat: &str, hz: f64) -> Option<(f64, f64)> {
+    // Fields after the parenthesised command: state(0) ... utime(11) stime(12) ... nice(16) ...
+    // policy(38).
+    let f: Vec<&str> = stat[stat.rfind(')')? + 2..].split(' ').collect();
+    let n = |i: usize| f.get(i)?.parse::<f64>().ok();
+    Some((
+        (n(11)? + n(12)?) / hz,
+        yield_share(n(16)? as i64, n(38)? as u32),
+    ))
+}
+
+/// The yielding counters of the readable processes in `table` but not in `skip` (ours).
+#[allow(deprecated)]
+fn yield_counters(
+    table: &HashMap<i32, (i32, f64, u64, i32)>,
+    skip: &std::collections::HashSet<i32>,
+) -> Yields {
+    let pids = table.keys().copied().filter(|p| !skip.contains(p));
+    #[cfg(target_os = "macos")]
+    {
+        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+        unsafe { libc::mach_timebase_info(&mut tb) };
+        let tick = tb.numer as f64 / tb.denom as f64 / 1e9;
+        pids.filter_map(|pid| {
+            let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+            let rc =
+                unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) };
+            let t = ru.ri_cpu_time_qos_background + ru.ri_cpu_time_qos_maintenance;
+            (rc == 0 && t > 0).then_some(((pid, 0), (t as f64 * tick, 1.0)))
+        })
+        .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        let mut y = Yields::new();
+        for pid in pids {
+            let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+            for e in tasks.into_iter().flatten().flatten() {
+                let Ok(tid) = e.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+                if let Some(c) = thread_counter(&stat, hz).filter(|c| c.1 > 0.0) {
+                    y.insert((pid, tid), c);
+                }
+            }
+        }
+        y
+    }
+}
+
+/// Cores of yielding work over an interval of `dt` s: each counter's CPU since `prev`, at its
+/// current share. Counters seen once (new, or yielding only since) have no interval yet.
+fn yielding_rate(prev: &Yields, cur: &Yields, dt: f64) -> f64 {
+    cur.iter()
+        .filter_map(|(k, &(cpu, share))| Some((cpu - prev.get(k)?.0).max(0.0) * share))
+        .sum::<f64>()
+        / dt
+}
+
+/// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group), for this user's
+/// processes.
 #[allow(deprecated)] // libc's mach bindings point at the mach2 crate; not worth a dependency for 3 calls
-pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32, f64)> {
+pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
     let mut t = HashMap::new();
     #[cfg(target_os = "macos")]
     {
@@ -279,8 +346,6 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32, f64)> {
                         ticks as f64 * tick,
                         ru.ri_phys_footprint >> 10,
                         bi.pbi_pgid as i32,
-                        (ru.ri_cpu_time_qos_background + ru.ri_cpu_time_qos_maintenance) as f64
-                            * tick,
                     ),
                 );
             }
@@ -297,16 +362,12 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32, f64)> {
             let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
                 continue;
             };
-            // Fields after the parenthesised command: state ppid ... utime(12) stime cutime cstime
-            // ... nice(16) ... policy(38).
+            // Fields after the parenthesised command: state ppid ... utime(12) stime cutime cstime.
             let f: Vec<&str> = stat[stat.rfind(')').map_or(0, |i| i + 2)..]
                 .split(' ')
                 .collect();
-            if f.len() > 38 {
+            if f.len() > 21 {
                 let n = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
-                // shortcut: nice is per thread on Linux; this reads the main thread's, enough for
-                // daemons started niced. Read /proc/<pid>/task/* if per-thread nice turns up.
-                let yields = yield_share(n(16) as i64, n(38) as u32);
                 t.insert(
                     pid,
                     (
@@ -314,7 +375,6 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32, f64)> {
                         (n(11) + n(12) + n(13) + n(14)) / hz,
                         n(21) as u64 * page_kb,
                         n(2) as i32,
-                        (n(11) + n(12)) / hz * yields,
                     ),
                 );
             }
@@ -545,11 +605,7 @@ fn cpu_sample(roots: &[i32]) -> CpuSample {
             (root, (cpu, kb))
         })
         .collect();
-    let yielding = table
-        .iter()
-        .filter(|(p, e)| e.4 > 0.0 && !ours.contains(*p))
-        .map(|(&p, e)| (p, e.4))
-        .collect();
+    let yielding = yield_counters(&table, &ours);
     CpuSample {
         busy: machine_busy(),
         trees,
@@ -1862,13 +1918,8 @@ impl Server {
                 t.cpu_ms = t.cpu_ms.max(Some((cpu * 1000.0) as u64));
             }
         }
-        // Outside processes seen at both ends (a daemon at background priority lives long).
-        let yielding: f64 = cur
-            .yielding
-            .iter()
-            .filter_map(|(p, y)| Some((y - prev.yielding.get(p)?).max(0.0)))
-            .sum::<f64>()
-            / dt;
+        // Outside threads seen at both ends (a daemon at background priority lives long).
+        let yielding = yielding_rate(&prev.yielding, &cur.yielding, dt);
         self.yielding = yielding;
         self.sample = (busy, ours, self.in_use(), psi_some10());
         let pressured = mem_pressure();
@@ -3296,7 +3347,7 @@ pub(crate) mod tests {
 
     #[test]
     fn yielding_is_the_cpu_each_thread_used_in_the_interval_at_its_current_priority() {
-        let y = |v: &[((i32, i32), (f64, f64))]| v.iter().copied().collect::<Yields>();
+        let y = |v: &[(_, _)]| -> Yields { v.iter().copied().collect() };
         // A nice-19 leader that sleeps, and a nice-0 thread of its that works: nothing yields.
         let prev = y(&[((7, 7), (100.0, 0.985)), ((7, 8), (50.0, 0.0))]);
         let cur = y(&[((7, 7), (100.0, 0.985)), ((7, 8), (51.0, 0.0))]);
