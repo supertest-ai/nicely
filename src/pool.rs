@@ -27,8 +27,10 @@ pub struct Context {
     /// The CPUs and MB the width was chosen within (None: memory not metered).
     pub room_cpus: usize,
     pub room_mem: Option<usize>,
-    /// The memory budget, and the machine's CPUs (None: no limit, as for a nested task).
+    /// The memory budget (None: no limit, as for a nested task).
     pub budget: Option<usize>,
+    /// The most workers whose memory a width below its minimum keeps: the machine's CPUs, plus the
+    /// reserve for an interactive minimum FIFO clamps (None: no limit). The record's `mem_floor_cpus`.
     pub nominal: Option<usize>,
 }
 

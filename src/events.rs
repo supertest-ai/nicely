@@ -101,6 +101,8 @@ pub struct Decision {
     /// CPUs free in the pool (negative: owed after a shrink), and the pool.
     pub free: isize,
     pub pool: usize,
+    /// The machine's CPUs (None: a nested task's).
+    pub nominal: Option<usize>,
     /// FIFO's even share of the free CPUs among those waiting.
     pub share: Option<usize>,
     pub cap_reason: &'static str,
@@ -120,7 +122,8 @@ pub fn add_decision(record: &mut serde_json::Value, d: Option<&Decision>) {
         "share": f(|d| d.share.into()),
         "cap": f(|d| d.ctx.cap.into()), "cap_reason": f(|d| d.cap_reason.into()),
         "room_cpus": f(|d| d.ctx.room_cpus.into()), "room_mem_mb": f(|d| d.ctx.room_mem.into()),
-        "mem_budget_mb": f(|d| d.ctx.budget.into()), "cpus_nominal": f(|d| d.ctx.nominal.into()),
+        "mem_budget_mb": f(|d| d.ctx.budget.into()), "cpus_nominal": f(|d| d.nominal.into()),
+        "mem_floor_cpus": f(|d| d.ctx.nominal.into()),
         "pred_ms_at_width": f(|d| d.pred_ms_at_width.into()),
         "pred_ms_at_min": f(|d| d.pred_ms_at_min.into()), "knee": f(|d| d.knee.into()),
         "head_reserved_ms": f(|d| d.head_reserved_ms.into()),

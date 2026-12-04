@@ -993,7 +993,10 @@ impl Server {
                 Some(need) => (
                     self.shortfall(*id, need, avail).is_none().then_some(need),
                     need,
-                    self.context(*id, need.cpus, free_cpu, free_mem),
+                    pool::Context {
+                        nominal: Some(self.ctl.nominal + self.credit(*id)),
+                        ..self.context(*id, need.cpus, free_cpu, free_mem)
+                    },
                     None,
                 ),
                 None => (
@@ -1030,15 +1033,23 @@ impl Server {
     /// then starts with nothing else holding what it needs. None: `fit` admits it as asked. An
     /// interactive task's pool includes the reserve it may use on credit.
     fn clamped(&self, id: u64) -> Option<pool::Grant> {
-        let t = &self.tasks[&id];
-        let credit = if t.rank == 0 { self.reserve } else { 0 };
-        let w = &t.want;
+        let credit = self.credit(id);
+        let w = &self.tasks[&id].want;
         let declared = w.cpu_min.min(self.ctl.nominal + credit).max(1);
         let mem = w.mem_fixed + declared * w.mem_per_worker;
         (w.cpu_min > self.pool + credit || mem > self.mem_budget).then(|| pool::Grant {
             cpus: declared.min(self.pool + credit),
             mem: mem.min(self.mem_budget),
         })
+    }
+
+    /// The reserve a task may use on credit: all of it for an interactive task, else none.
+    fn credit(&self, id: u64) -> usize {
+        if self.tasks[&id].rank == 0 {
+            self.reserve
+        } else {
+            0
+        }
     }
 
     /// Waiting tasks in admission order: priority class, then arrival.
@@ -1263,7 +1274,7 @@ impl Server {
             "history_peak"
         } else if ctx.cap == w.cpu_max && w.cpu_max < self.ctl.nominal {
             "declared"
-        } else if ctx.cap == self.pool && self.pool < self.ctl.nominal {
+        } else if ctx.cap < w.cpu_min || (ctx.cap == self.pool && self.pool < self.ctl.nominal) {
             "pool"
         } else {
             "none"
@@ -1274,6 +1285,7 @@ impl Server {
             ctx,
             free: self.free,
             pool: self.pool,
+            nominal: Some(self.ctl.nominal),
             share,
             cap_reason,
             pred_ms_at_width: ms(width),

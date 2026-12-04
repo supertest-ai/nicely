@@ -48,10 +48,10 @@ They're scheduled by the wrapper they run under, which sends their record up to 
 Every task record has these fields, so a record alone says how its width was chosen, and a
 simulator can replay it. They are null for a task that never ran, and where the scheduler doesn't
 know them (noted below for nested tasks). The width is a pure function of `cpus_min`, `cap`,
-`room_cpus`, `room_mem_mb`, `mem_fixed_mb`, `mem_per_worker_mb`, `mem_budget_mb` and `cpus_nominal`
-(`pool::decide` in the source): the widest from `min(cpus_min, cap)` up to `min(cap, room_cpus)`
+`room_cpus`, `room_mem_mb`, `mem_fixed_mb`, `mem_per_worker_mb`, `mem_budget_mb` and
+`mem_floor_cpus` (`pool::decide` in the source): the widest from `min(cpus_min, cap)` up to `min(cap, room_cpus)`
 whose memory fits `room_mem_mb`. A width's memory is that many workers' (never fewer than
-`cpus_min`, up to `cpus_nominal`) plus the fixed part, clamped to the budget; only the narrowest
+`cpus_min`, up to `mem_floor_cpus`) plus the fixed part, clamped to the budget; only the narrowest
 width may be clamped.
 
 | Field | Meaning |
@@ -61,6 +61,7 @@ width may be clamped.
 | `cap`, `cap_reason` | The widest it could run at, and why that's the limit on its width: `history_peak` (its history's limit, `hist_cap` rounded up, below its declared maximum), `declared` (its declared maximum, below the machine), `pool` (the pool, shrunk by the CPU backstop below the machine; or, under FIFO, a minimum wider than the pool clamped to it), `memory_funded` (the room's memory funded fewer workers than its CPUs and the cap allowed), `none` (only the machine, or a nested task's parent grant). |
 | `room_cpus`, `room_mem_mb` | The CPUs and MB the width was chosen within: what was free (with the reserve for an interactive task); for a backfill that runs past the head's reserved start, what the head leaves then; under FIFO, the share (at least the minimum). `room_mem_mb` is null where memory isn't metered (a nested task under a parent that declared none). |
 | `mem_budget_mb`, `cpus_nominal` | The server's memory budget and machine size. Null for a nested task. |
+| `mem_floor_cpus` | The most workers whose memory a width below `cpus_min` keeps: `cpus_nominal`, plus the reserve for an interactive task whose minimum FIFO clamped (a command that ignores its width still starts its minimum's workers). Null for a nested task. |
 | `pred_ms_at_width`, `pred_ms_at_min` | How long the scheduler expected it to take at the width it got and at its minimum (from `model`, else from `est_ms` whatever the width). Null without history, and for a nested task. |
 | `knee` | The narrowest width predicted to take within 10% of its best predicted time on this machine (query 1 finds the same from records). Null without a `model`. |
 | `head_reserved_ms`, `backfill_kind` | For a backfill, when the queue's head was reserved to start (epoch ms; null if unknown), and how it fitted: `ends_before_head` (expected to end by then), `in_head_minimum_spare` (runs on past it, in what the head's minimum leaves: a task of the head's run or an older one), `unusable_by_head` (runs on past it, in what the head can't use even at its widest: a younger run's or a lower class's). `none` for a task that wasn't a backfill. |
