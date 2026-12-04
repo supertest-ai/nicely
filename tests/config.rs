@@ -1,0 +1,184 @@
+//! The per-user config file, `$XDG_CONFIG_HOME/nicely/config.toml`: with NICELY unset, `govern =
+//! true` turns governing on, and `serve` gives the arguments of the server a wrapper starts. So a
+//! shell that never loaded NICELY (an agent's) still governs.
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output};
+use std::time::{Duration, Instant};
+
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
+const MACHINE: &str = "cpus=8,mem_avail=16000";
+
+/// A runtime, state and config dir with the given config file and no server. Kills whatever
+/// server a test started there.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(tag: &str, config: &str) -> Dir {
+        let d = PathBuf::from("/tmp").join(format!("nc-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("cfg/nicely")).unwrap();
+        fs::write(d.join("cfg/nicely/config.toml"), config).unwrap();
+        Dir(d)
+    }
+
+    fn config(&self) -> String {
+        self.0.join("cfg/nicely/config.toml").display().to_string()
+    }
+
+    /// nicely as a shell without NICELY or NICELY_SERVE_ARGS runs it.
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(NICELY);
+        c.args(args)
+            .env_remove("NICELY")
+            .env_remove("NICELY_SERVE_ARGS")
+            .env("XDG_CONFIG_HOME", self.0.join("cfg"))
+            .env("NICELY_SOCK", self.0.join("s"))
+            .env("XDG_RUNTIME_DIR", &self.0)
+            .env("XDG_STATE_HOME", &self.0)
+            .env("NICELY_CGROUP", "0")
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_GROUP")
+            .env_remove("NICELY_CLASS")
+            .current_dir(&self.0);
+        c
+    }
+
+    /// A server the test starts itself, listening once this returns.
+    fn serve(&self, args: &[&str]) -> Child {
+        let mut c = self.cmd(&["serve"]);
+        let server = c.args(args).spawn().unwrap();
+        let t = Instant::now();
+        while !self.0.join("s").exists() {
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "hang guard: no socket"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server
+    }
+
+    /// The pid of the server holding this socket's lock, if one started.
+    fn server_pid(&self) -> Option<i32> {
+        fs::read_to_string(self.0.join("s.lock"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// `echo {cpus}` under `--cpus 1..8`: the server's grant when governed, 8 (the machine) when off.
+    fn width(&self, c: &mut Command) -> (String, String) {
+        let out = c
+            .args(["--cpus", "1..8", "--", "sh", "-c", "echo {cpus}"])
+            .output()
+            .unwrap();
+        ok(&out);
+        (
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        if let Some(pid) = self.server_pid() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ok(out: &Output) {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn govern_true_with_nicely_unset_asks_the_server() {
+    // Unknown keys and tables are for later versions: ignored, without a word.
+    let d = Dir::new(
+        "on",
+        "govern = true\nlater = 1\n\n[later_table]\nk = \"v\"\n",
+    );
+    let _server = d.serve(&["--pool", "2"]);
+    let (width, err) = d.width(&mut d.cmd(&[]));
+    assert_eq!(width, "2", "granted by the server's pool of 2: {err}");
+    assert_eq!(err, "");
+}
+
+#[test]
+fn nicely_set_to_anything_but_1_overrides_govern_true() {
+    let d = Dir::new("env-off", "govern = true\n");
+    for v in ["0", ""] {
+        let (width, err) = d.width(d.cmd(&[]).env("NICELY", v));
+        assert_eq!(width, "8", "NICELY={v:?}: off, at the top of the range");
+        assert_eq!(err, "", "NICELY={v:?}: silent");
+    }
+    assert_eq!(d.server_pid(), None, "no server was started");
+}
+
+#[test]
+fn govern_false_or_no_govern_is_off() {
+    for config in ["govern = false\n", "serve = \"--pool 3\"\n", ""] {
+        let d = Dir::new("file-off", config);
+        let (width, err) = d.width(&mut d.cmd(&[]));
+        assert_eq!(width, "8", "{config:?}");
+        assert_eq!(err, "", "{config:?}");
+        assert_eq!(d.server_pid(), None, "{config:?}: no server was started");
+    }
+}
+
+#[test]
+fn a_malformed_file_warns_once_and_runs_ungoverned() {
+    let d = Dir::new("bad", "govern = tru\nserve = \"--pool 3\"\n");
+    let (width, err) = d.width(&mut d.cmd(&[]));
+    assert_eq!(width, "8", "ungoverned: {err}");
+    assert_eq!(err.lines().count(), 1, "one warning: {err}");
+    assert!(err.contains(&d.config()), "names the file: {err}");
+    assert!(err.contains("line 1"), "says where: {err}");
+    assert_eq!(d.server_pid(), None, "no server was started");
+    // With NICELY set the file isn't read, so it isn't warned about.
+    let (width, err) = d.width(d.cmd(&[]).env("NICELY", "0"));
+    assert_eq!((width.as_str(), err.as_str()), ("8", ""));
+}
+
+#[test]
+fn nicely_serve_args_when_set_beats_serve() {
+    let d = Dir::new("serve-env", "govern = true\nserve = \"--pool 3\"\n");
+    let (width, err) = d.width(d.cmd(&[]).env("NICELY_SERVE_ARGS", "--pool 2"));
+    assert_eq!(width, "2", "{err}");
+}
+
+/// End to end, from the file alone: no NICELY, no NICELY_SERVE_ARGS. The wrapper starts a server
+/// with the file's `serve` arguments, the task is granted by it, and the server outlives it.
+#[test]
+fn the_config_file_alone_starts_a_server_with_its_args_and_the_task_is_granted() {
+    let d = Dir::new(
+        "e2e",
+        "govern = true\nserve = \"--pool 3 --sched group --idle-exit 0\"\n",
+    );
+    let (width, err) = d.width(&mut d.cmd(&[]));
+    assert!(!err.contains("ungoverned"), "{err}");
+    assert_eq!(
+        width, "3",
+        "granted by a server whose pool came from `serve`"
+    );
+    let pid = d.server_pid().expect("the wrapper started a server");
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "the server outlived the wrapper"
+    );
+    let st = d.cmd(&["status", "--json"]).output().unwrap();
+    ok(&st);
+    let snap: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(snap["cpus_pool"], 3);
+}

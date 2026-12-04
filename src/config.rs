@@ -1,0 +1,157 @@
+//! The per-user config file, `$XDG_CONFIG_HOME/nicely/config.toml` (default
+//! `~/.config/nicely/config.toml`, on macOS too), so governing doesn't depend on what a shell
+//! loaded into its environment:
+//!
+//! ```toml
+//! govern = true                                     # NICELY, when set, wins
+//! serve = "--sched group --feedback --idle-exit 0"  # NICELY_SERVE_ARGS, when set, wins
+//! ```
+//!
+//! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
+//! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
+use serde::Deserialize;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+#[derive(Debug, Default, PartialEq, Deserialize)]
+pub struct Config {
+    pub govern: Option<bool>,
+    /// Arguments for the server a wrapper starts, split on whitespace like NICELY_SERVE_ARGS.
+    pub serve: Option<String>,
+}
+
+/// What decided whether the wrapper governs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Source {
+    Env,
+    Config,
+    Default,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Env => "env",
+            Source::Config => "config",
+            Source::Default => "default",
+        }
+    }
+}
+
+/// `$XDG_CONFIG_HOME/nicely/config.toml`; a relative or empty XDG_CONFIG_HOME is ignored (XDG).
+fn path_from(xdg: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    todo!("{xdg:?} {home:?}")
+}
+
+pub fn path() -> PathBuf {
+    path_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn parse(text: &str) -> Result<Config, String> {
+    todo!("{text}")
+}
+
+fn read(p: &Path) -> Result<Config, String> {
+    todo!("{p:?}")
+}
+
+/// The file, read once per process; a malformed one is warned about (once) and counts as absent.
+pub fn load() -> &'static Config {
+    static CONFIG: OnceLock<Config> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let p = path();
+        read(&p).unwrap_or_else(|e| {
+            eprintln!("nicely: ignoring {}: {e}", p.display());
+            Config::default()
+        })
+    })
+}
+
+/// Whether to govern: NICELY when set (only `1` governs), else the file's `govern`, else off.
+/// `env` is whether NICELY is `1`, `None` when unset; the file is read only if it decides.
+fn governing(env: Option<bool>, file: impl FnOnce() -> Option<bool>) -> (bool, Source) {
+    let _ = (env, file);
+    todo!()
+}
+
+pub fn current() -> (bool, Source) {
+    governing(std::env::var_os("NICELY").map(|v| v == "1"), || {
+        load().govern
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_file_is_under_xdg_config_home_else_home_dot_config() {
+        let home = Some("/home/u".into());
+        assert_eq!(
+            path_from(Some("/cfg".into()), home.clone()),
+            PathBuf::from("/cfg/nicely/config.toml")
+        );
+        for xdg in [None, Some("".into()), Some("rel".into())] {
+            assert_eq!(
+                path_from(xdg.clone(), home.clone()),
+                PathBuf::from("/home/u/.config/nicely/config.toml"),
+                "{xdg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn it_parses_govern_and_serve_and_ignores_unknown_keys() {
+        assert_eq!(parse(""), Ok(Config::default()));
+        assert_eq!(
+            parse(
+                "govern = true\nserve = \"--sched group --idle-exit 0\"\nlater = 3\n[table]\nk = 1\n"
+            ),
+            Ok(Config {
+                govern: Some(true),
+                serve: Some("--sched group --idle-exit 0".into()),
+            })
+        );
+        assert_eq!(
+            parse("govern = false"),
+            Ok(Config {
+                govern: Some(false),
+                serve: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_malformed_file_is_an_error_naming_the_line() {
+        let e = parse("serve = \"--pool 2\"\ngovern = tru\n").unwrap_err();
+        assert!(e.contains("line 2"), "{e}");
+        assert!(!e.contains('\n'), "one line: {e}");
+        // The right syntax with the wrong type is malformed too.
+        assert!(parse("govern = \"yes\"").is_err());
+        assert!(parse("serve = [\"--pool\", \"2\"]").is_err());
+    }
+
+    #[test]
+    fn a_missing_file_is_empty_and_an_unreadable_one_is_an_error() {
+        let d = std::env::temp_dir().join(format!("nicely-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(read(&d.join("config.toml")), Ok(Config::default()));
+        std::fs::create_dir_all(d.join("dir.toml")).unwrap();
+        assert!(read(&d.join("dir.toml")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nicely_when_set_wins_then_the_file_then_off() {
+        let unread = || -> Option<bool> { panic!("the file decided while NICELY was set") };
+        assert_eq!(governing(Some(true), unread), (true, Source::Env));
+        assert_eq!(governing(Some(false), unread), (false, Source::Env));
+        assert_eq!(governing(None, || Some(true)), (true, Source::Config));
+        assert_eq!(governing(None, || Some(false)), (false, Source::Config));
+        assert_eq!(governing(None, || None), (false, Source::Default));
+    }
+}

@@ -31,6 +31,7 @@
 //! admitted in priority order (interactive > gate > background), then arrival; an interactive task
 //! may start on credit within the reserve. Closing the socket returns the grant (and, unless the
 //! client said DONE, SIGTERMs the task's process group).
+mod config;
 mod events;
 mod identity;
 mod machine;
