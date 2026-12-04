@@ -1072,10 +1072,7 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
         return AutostartOutcome::Failed(e);
     }
     let log = state.join("serve.log");
-    let args = std::env::var("NICELY_SERVE_ARGS")
-        .ok()
-        .or_else(|| crate::config::load().serve.clone())
-        .unwrap_or_default();
+    let args = crate::config::serve_args();
 
     // Try a newer default nicely first (unless already handed off or recently failed).
     if !handed && let Some(cand) = find_default_binary(sock) {
