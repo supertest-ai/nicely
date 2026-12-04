@@ -1094,12 +1094,13 @@ pub(crate) mod history {
     /// runs that finished and the kills no finished run has settled since (a measured peak beats a
     /// killed run's guess, but only one that ran after it, at no more workers), with failed runs'
     /// peaks as a floor; with only failed runs, only above what it declared. Per worker when it
-    /// declared memory per worker (`per`), beyond its fixed memory (`fixed`, which stays): what a
-    /// run used past that, over its workers. None without history. The max, not a p90: over 10
+    /// declared memory per worker (`per`), beside its fixed memory (`fixed`, which stays): one run
+    /// can't tell its fixed part from its workers', so taking its real fixed part to be anywhere up
+    /// to the declared one, what each worker may need at any width up to its widest (`hi`):
+    /// peak/workers less fixed/hi. None without history. The max, not a p90: over 10
     /// runs a p90 is the 9th value, so one spike in ten would be ignored and then OOM-killed the
     /// next time it happens.
     pub fn estimate(h: &[Run], fixed: usize, per: usize, hi: usize) -> Option<usize> {
-        let _ = hi;
         let (per_worker, declared) = if per > 0 { (true, per) } else { (false, fixed) };
         let h: Vec<&Run> = h.iter().filter(|r| r.mb > 0).collect(); // measured runs only
         // Without a finished run or a kill, what failed runs used (they may have stopped early)
@@ -1117,7 +1118,10 @@ pub(crate) mod history {
             .filter(|&(i, r)| !r.killed || !settled(i))
             .map(|(_, r)| {
                 if per_worker {
-                    r.mb.saturating_sub(fixed as u64) as f64 / r.workers.max(1) as f64
+                    // Its real fixed part is somewhere up to the declared one: the most each
+                    // worker may then need at any width up to `hi`.
+                    (r.mb as f64 / r.workers.max(1) as f64 - fixed as f64 / hi.max(1) as f64)
+                        .max(0.0)
                 } else {
                     r.mb as f64
                 }

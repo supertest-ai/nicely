@@ -3923,6 +3923,24 @@ pub(crate) mod tests {
         modelled(&mut s, 1, 0, 80);
         started(&mut s, 1, 2, Instant::now());
         assert_eq!(s.snapshot().running[0].est_s, Some(40.0));
+        // Its run finishes when it does, as its width says.
+        let eta = s.snapshot().runs[0].eta_s.unwrap();
+        assert!((39.0..=40.0).contains(&eta), "{eta}");
+    }
+
+    #[test]
+    fn a_reserved_head_is_shown_expected_to_take_what_its_reserved_width_says() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        group_task(&mut s, &mut p, 1, 1, "A", 8, 10, Some(0)); // all 8, back at 10 s
+        // 10 s at 8 by its history, 40 s at 2: reserved at 10 s for all 8.
+        elastic(&mut s, &mut p, 2, "A", (2, 8), 10, None);
+        modelled(&mut s, 2, 0, 80);
+        s.schedule_tasks();
+        assert!(matches!(s.head, Some((2, Some(_), Some(g))) if g.cpus == 8));
+        let snap = s.snapshot();
+        assert_eq!(snap.queue[0].est_s, Some(10.0));
     }
 
     /// Its history's model: `serial` s alone, then `work` CPU-s spread over its width.
