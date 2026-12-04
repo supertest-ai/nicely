@@ -2734,13 +2734,29 @@ fn connect() -> UnixStream {
 
 /// CPUs a running server has granted, if one answers. `nicely sample` can't see which processes
 /// are governed (the snapshot lists tasks, not jobserver leases), so it warns instead.
+/// One deadline for the whole exchange and a cap on the reply: a server that doesn't answer in
+/// time is unknown (None), and never delays the sample.
 fn granted_by_server() -> Option<usize> {
+    const DEADLINE: Duration = Duration::from_millis(300);
+    const MAX_REPLY: usize = 4 << 20;
+    let deadline = Instant::now() + DEADLINE;
     let mut s = UnixStream::connect(sock_path()).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.set_write_timeout(Some(DEADLINE)).ok()?;
     writeln!(s, "WATCH").ok()?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line).ok()?;
-    match serde_json::from_str(&line).ok()? {
+    let (mut reply, mut chunk) = (Vec::new(), [0u8; 16 << 10]);
+    let end = loop {
+        if let Some(i) = reply.iter().position(|&b| b == b'\n') {
+            break i;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || reply.len() > MAX_REPLY {
+            return None;
+        }
+        s.set_read_timeout(Some(left)).ok()?;
+        let n = s.read(&mut chunk).ok().filter(|&n| n > 0)?;
+        reply.extend_from_slice(&chunk[..n]);
+    };
+    match serde_json::from_slice(&reply[..end]).ok()? {
         snapshot::Line::Snapshot(snap) => Some(snap.used),
         _ => None,
     }
