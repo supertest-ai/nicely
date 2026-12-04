@@ -117,7 +117,8 @@ fn mem_mb() -> (usize, usize) {
     }
 }
 
-/// Pool-size controller fed one ambient-demand sample (busy cores not used by our leases) a second.
+/// Pool-size controller fed, once a second, the competing outside load (busy cores neither ours
+/// nor yielding) and the cores idle (neither busy nor yielding).
 struct Ctl {
     nominal: usize,
     floor: usize,
@@ -125,8 +126,17 @@ struct Ctl {
     /// The last 5 raw samples: their median feeds the average, so 1-2 s bursts don't count.
     recent: std::collections::VecDeque<f64>,
     ambient: f64,
+    /// The last 5 idle samples: the machine is contended while their median is under one core.
+    idle: std::collections::VecDeque<f64>,
     dir: i8,
     dwell: u32,
+}
+
+/// The median of up to 5 samples.
+fn median5(v: &std::collections::VecDeque<f64>) -> f64 {
+    let mut w: Vec<f64> = v.iter().copied().collect();
+    w.sort_by(f64::total_cmp);
+    w[w.len() / 2]
 }
 
 impl Ctl {
@@ -137,27 +147,41 @@ impl Ctl {
             baseline,
             recent: [0.0; 5].into(), // start from idle
             ambient: 0.0,
+            idle: [0.0; 5].into(),
             dir: 0,
             dwell: 0,
         }
     }
 
-    fn target(&self) -> usize {
-        (self.nominal as f64 - self.ambient)
+    /// Under a whole core idle: someone may be waiting for a CPU. With one idle, a governed task
+    /// can use it without taking it from anyone.
+    fn contended(&self) -> bool {
+        median5(&self.idle) < 1.0
+    }
+
+    /// Contended: the governed share, what the outside leaves (never under the floor). Otherwise
+    /// outside load costs nothing: the pool keeps its size, and grows by the whole cores idle.
+    fn target(&self, pool: usize) -> usize {
+        let share = (self.nominal as f64 - self.ambient)
             .round()
-            .clamp(self.floor as f64, self.nominal as f64) as usize
+            .clamp(self.floor as f64, self.nominal as f64) as usize;
+        if self.contended() {
+            share
+        } else {
+            share.max((pool + median5(&self.idle) as usize).min(self.nominal))
+        }
     }
 
     /// Returns a new pool size once the smoothed target has stayed far enough from `pool` long enough.
-    fn step(&mut self, ambient: f64, pool: usize) -> Option<usize> {
+    fn step(&mut self, ambient: f64, idle: f64, pool: usize) -> Option<usize> {
         self.recent.push_back((ambient - self.baseline).max(0.0));
+        self.idle.push_back(idle);
         if self.recent.len() > 5 {
             self.recent.pop_front();
+            self.idle.pop_front();
         }
-        let mut w: Vec<f64> = self.recent.iter().copied().collect();
-        w.sort_by(f64::total_cmp);
-        self.ambient += EMA_ALPHA * (w[w.len() / 2] - self.ambient);
-        let t = self.target();
+        self.ambient += EMA_ALPHA * (median5(&self.recent) - self.ambient);
+        let t = self.target(pool);
         let dir: i8 = if t < pool && (pool - t >= BAND || t == self.floor) {
             -1
         } else if t > pool && (t - pool > BAND || t == self.nominal) {
@@ -187,12 +211,36 @@ impl Ctl {
 struct CpuSample {
     busy: f64,
     trees: HashMap<i32, (f64, u64)>,
+    /// Per process outside our trees, its own CPU seconds at a yielding priority (`proc_table`).
+    yielding: HashMap<i32, f64>,
 }
 
-/// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group), for this user's
-/// processes.
+/// Linux CFS weights for nice 1..=19 against nice 0's 1024 (`sched_prio_to_weight`, kernel/sched/core.c).
+#[cfg(any(target_os = "linux", test))]
+const NICE_WEIGHT: [f64; 19] = [
+    820., 655., 526., 423., 335., 272., 215., 172., 137., 110., 87., 70., 56., 45., 36., 29., 23.,
+    18., 15.,
+];
+
+/// The share of a Linux process's CPU that gives way to nice-0 work: under contention the kernel
+/// runs it at its weight against 1024. SCHED_IDLE (5) yields all; SCHED_BATCH (3) keeps its nice's
+/// weight, so it competes like any other.
+#[cfg(any(target_os = "linux", test))]
+fn yield_share(nice: i64, policy: u32) -> f64 {
+    match (policy, nice) {
+        (5, _) => 1.0,
+        (_, 1..=19) => 1.0 - NICE_WEIGHT[nice as usize - 1] / 1024.0,
+        _ => 0.0,
+    }
+}
+
+/// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group, own CPU seconds at a
+/// priority that gives way to normal work), for the processes this user can read: on macOS their
+/// own, on Linux everyone's. Yielding: macOS background and maintenance QoS (`rusage_info_v4`'s
+/// `ri_cpu_time_qos_*`), which the kernel runs only when normal work leaves room; Linux nice and
+/// SCHED_IDLE, by their scheduling weight.
 #[allow(deprecated)] // libc's mach bindings point at the mach2 crate; not worth a dependency for 3 calls
-pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
+pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32, f64)> {
     let mut t = HashMap::new();
     #[cfg(target_os = "macos")]
     {
@@ -227,6 +275,8 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
                         ticks as f64 * tick,
                         ru.ri_phys_footprint >> 10,
                         bi.pbi_pgid as i32,
+                        (ru.ri_cpu_time_qos_background + ru.ri_cpu_time_qos_maintenance) as f64
+                            * tick,
                     ),
                 );
             }
@@ -243,12 +293,16 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
             let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
                 continue;
             };
-            // Fields after the parenthesised command: state ppid ... utime(12) stime cutime cstime.
+            // Fields after the parenthesised command: state ppid ... utime(12) stime cutime cstime
+            // ... nice(16) ... policy(38).
             let f: Vec<&str> = stat[stat.rfind(')').map_or(0, |i| i + 2)..]
                 .split(' ')
                 .collect();
-            if f.len() > 14 {
+            if f.len() > 38 {
                 let n = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
+                // shortcut: nice is per thread on Linux; this reads the main thread's, enough for
+                // daemons started niced. Read /proc/<pid>/task/* if per-thread nice turns up.
+                let yields = yield_share(n(16) as i64, n(38) as u32);
                 t.insert(
                     pid,
                     (
@@ -256,6 +310,7 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
                         (n(11) + n(12) + n(13) + n(14)) / hz,
                         n(21) as u64 * page_kb,
                         n(2) as i32,
+                        (n(11) + n(12)) / hz * yields,
                     ),
                 );
             }
@@ -470,6 +525,7 @@ fn cpu_sample(roots: &[i32]) -> CpuSample {
     for (&pid, &(ppid, ..)) in &table {
         kids.entry(ppid).or_default().push(pid);
     }
+    let mut ours = std::collections::HashSet::new();
     let trees = roots
         .iter()
         .map(|&root| {
@@ -479,14 +535,21 @@ fn cpu_sample(roots: &[i32]) -> CpuSample {
                     cpu += e.1;
                     kb += e.2;
                 }
+                ours.insert(p);
                 stack.extend(kids.get(&p).into_iter().flatten());
             }
             (root, (cpu, kb))
         })
         .collect();
+    let yielding = table
+        .iter()
+        .filter(|(p, e)| e.4 > 0.0 && !ours.contains(*p))
+        .map(|(&p, e)| (p, e.4))
+        .collect();
     CpuSample {
         busy: machine_busy(),
         trees,
+        yielding,
     }
 }
 
@@ -740,6 +803,8 @@ struct Server {
     os_avail_mb: fn() -> usize,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
+    /// Last tick: outside cores at a yielding priority (`proc_table`).
+    yielding: f64,
     leases: HashMap<u64, Lease>,
     log: Option<File>,
     seq: u64,
@@ -784,6 +849,7 @@ impl Server {
             mem_budget: mem_mb().0 * 3 / 4,
             os_avail_mb: || mem_mb().1,
             sample: (0.0, 0.0, 0, None),
+            yielding: 0.0,
             leases: HashMap::new(),
             log: None,
             seq: 0,
@@ -1687,6 +1753,7 @@ impl Server {
             "cpus_nominal": self.ctl.nominal, "cpus_pool": self.pool,
             "cpus_granted": (self.pool as isize - self.free).max(0),
             "cores_busy": busy, "cores_ours": ours, "cores_outside": (busy - ours).max(0.0),
+            "cores_yielding": self.yielding, "contended": self.ctl.contended(),
             "mem_budget_mb": self.mem_budget, "mem_reserved_mb": self.reserved_mb(),
             "mem_avail_mb": (self.os_avail_mb)(), "load1": load1, "psi_cpu_pct": psi,
             "pressure": pressure, "mem_backstop": self.mem_pressured,
@@ -1788,14 +1855,24 @@ impl Server {
                 t.cpu_ms = t.cpu_ms.max(Some((cpu * 1000.0) as u64));
             }
         }
-        let ambient = (busy - ours).max(0.0);
+        // Outside processes seen at both ends (a daemon at background priority lives long).
+        let yielding: f64 = cur
+            .yielding
+            .iter()
+            .filter_map(|(p, y)| Some((y - prev.yielding.get(p)?).max(0.0)))
+            .sum::<f64>()
+            / dt;
+        // Yielding work gives way to ours, so it competes for nothing and its cores count as idle.
+        let ambient = (busy - ours - yielding).max(0.0);
+        let idle = (self.ctl.nominal as f64 - busy + yielding).max(0.0);
+        self.yielding = yielding;
         self.sample = (busy, ours, self.in_use(), psi_some10());
         let pressured = mem_pressure();
         if pressured != self.mem_pressured {
             self.mem_pressured = pressured;
             self.event(serde_json::json!({"ev": "mem_pressure", "on": pressured}));
         }
-        if let Some(p) = self.ctl.step(ambient, self.pool)
+        if let Some(p) = self.ctl.step(ambient, idle, self.pool)
             && self.feedback
         {
             self.resize(p);
