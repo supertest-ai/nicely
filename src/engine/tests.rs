@@ -115,6 +115,67 @@ fn a_run_counts_only_tasks_that_started() {
 }
 
 #[test]
+fn a_crashed_wrapper_holds_cpu_and_memory_until_cancellation_settles() {
+    for (cpus, memory) in [(1, 0), (2, 512)] {
+        let mut cfg = EngineConfig::new(cpus, 512);
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0;
+        let mut want = want_frame(1, 1, PriorityClass::Gate, None);
+        if let ClientFrame::Want(want) = &mut want {
+            want.want.mem_fixed = memory;
+        }
+        request(&mut s, &mut seq, ConnId(1), None, want.clone());
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Pgid {
+                    pgid: 100,
+                    leader_start_time: None,
+                },
+            },
+        );
+        let waiting = request(&mut s, &mut seq, ConnId(2), None, want);
+        let granted = |effects: &[Effect]| {
+            effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Send {
+                        conn: ConnId(2),
+                        frame: ServerFrame::GrantTask { .. }
+                    }
+                )
+            })
+        };
+        assert!(!granted(&waiting));
+        let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        let (op, target) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Kill { op, target, .. } => Some((*op, *target)),
+                _ => None,
+            })
+            .expect("disconnect starts process group cancellation");
+        assert!(
+            !granted(&effects),
+            "capacity is reserved while cancellation is pending"
+        );
+        let effects = send(
+            &mut s,
+            &mut seq,
+            WireKind::KillDone {
+                op,
+                target,
+                killed: true,
+            },
+        );
+        assert!(granted(&effects), "settled cancellation releases capacity");
+    }
+}
+
+#[test]
 fn an_expired_group_starts_a_new_run_when_it_is_reused() {
     let mut s = EngineState::new(EngineConfig::new(1, 8_000), 1_700_000_000_000);
     let mut seq = 0;
