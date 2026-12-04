@@ -787,8 +787,8 @@ fn outside_scenarios(seed: u64, arm: Arm, quiet: bool) -> Vec<(&'static str, Out
             out(24, 6.0, 6.0),
             false,
         ),
-        // Codex's cases: outside demand rising under a full pool, a steady queue, and jobs that
-        // idle at 0.3 cores per CPU granted, then burst to all of it as the outside rises.
+        // Outside demand rising under a full pool, a steady queue, and jobs that idle at 0.3 cores
+        // per CPU granted, then burst to all of it as the outside rises.
         (
             "14: 5->8 comp, 20x1",
             backlog(&TWENTY, 1, 120.0),
