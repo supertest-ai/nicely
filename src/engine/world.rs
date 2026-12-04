@@ -15,7 +15,7 @@ use crate::engine::types::{
     PriorityClass, ProcKey, QueueId, RunId, TaskId, WatcherId,
 };
 use crate::engine::wire::{LeaveOutcome, MachineSample, RawNested, WantFrame};
-use crate::pool::{CapReason, ChargeRule, Grant, ceil50};
+use crate::pool::{CapReason, ChargeRule, DecideInput, Grant, ceil50};
 
 /// Pool-size feedback controller fed one competing-load sample per accepted interval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,14 +151,9 @@ impl WaitSplitMs {
 /// Immutable admission decision snapshot persisted at grant commit time for `#45` records.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GrantContext {
-    pub pool_at_grant: usize,
-    pub free_at_grant: i64,
-    pub free_mc_at_grant: i64,
-    pub behind: usize,
+    pub decision: DecideInput,
     pub room_cpus: usize,
     pub room_mc: u64,
-    pub mem_room_mb: usize,
-    pub mem_budget_mb: usize,
     pub mem_floor_cpus: usize,
     pub share: Option<usize>,
     pub cap: usize,
@@ -166,9 +161,7 @@ pub struct GrantContext {
     pub backfill: bool,
     pub backfill_kind: Option<BackfillKind>,
     pub head_reserved_ms: Option<i64>,
-    pub hist_peak_mc: Option<u64>,
     pub initial_charge_mc: u64,
-    pub charge_rule: ChargeRule,
     pub pred_ms: Option<u64>,
     pub pred_knee: Option<usize>,
     pub clamped: bool,

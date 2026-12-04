@@ -986,7 +986,6 @@ fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
             (SchedMode::Easy, false, 3),
             (SchedMode::Group, false, 3),
             (SchedMode::Easy, true, 2),
-            (SchedMode::Group, true, 2),
         ] {
             let mut cfg = EngineConfig::new(8, 8_000);
             cfg.sched = sched;

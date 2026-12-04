@@ -30,9 +30,7 @@ pub(super) fn plan_fifo_walk(
                         t,
                         &out,
                         GrantMeta {
-                            free_mc_at_grant: *sim_free_mc,
-                            behind,
-                            mem_room_mb: *sim_free_mem,
+                            decision: inp,
                             backfill_kind: None,
                             head_reserved_mono_ms: None,
                         },
@@ -210,7 +208,7 @@ pub(super) fn plan_easy_walk(
                                 None,
                             );
                             pool::decide_mc(&inp)
-                                .map(|out| (k, out.grant, out.charge_mc, Some(out)))
+                                .map(|out| (k, out.grant, out.charge_mc, Some((inp, out))))
                         }
                         QueueId::Lease(lid) => {
                             let l = &w.leases[&lid];
@@ -319,15 +317,13 @@ pub(super) fn plan_easy_walk(
             match head {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
-                    let out = need_out.unwrap();
+                    let (inp, out) = need_out.unwrap();
                     let ctx = build_grant_ctx(
                         w,
                         t,
                         &out,
                         GrantMeta {
-                            free_mc_at_grant: *sim_free_mc,
-                            behind: 0,
-                            mem_room_mb: *sim_free_mem,
+                            decision: inp,
                             backfill_kind: None,
                             head_reserved_mono_ms: None,
                         },
@@ -476,17 +472,17 @@ pub(super) fn plan_easy_walk(
                             0,
                             Some((lim_mc, lim_mem)),
                         );
-                        pool::decide_mc(&inp_narrow)
+                        pool::decide_mc(&inp_narrow).map(|out| (inp_narrow, out))
                     } else {
                         None
                     };
 
-                    let picked = [Some(widest), narrowed]
+                    let picked = [Some((inp_wide, widest)), narrowed]
                         .into_iter()
                         .flatten()
-                        .find(|out| guards.iter().all(|gd| fits_guard(gd, out)));
+                        .find(|(_, out)| guards.iter().all(|gd| fits_guard(gd, out)));
 
-                    if let Some(out) = picked {
+                    if let Some((inp, out)) = picked {
                         let mut past = false;
                         let mut deciding_shadow = res_mono;
                         for gd in guards.iter_mut() {
@@ -511,9 +507,7 @@ pub(super) fn plan_easy_walk(
                             t,
                             &out,
                             GrantMeta {
-                                free_mc_at_grant: *sim_free_mc,
-                                behind: 0,
-                                mem_room_mb: *sim_free_mem,
+                                decision: inp,
                                 backfill_kind: Some(kind),
                                 head_reserved_mono_ms: deciding_shadow,
                             },

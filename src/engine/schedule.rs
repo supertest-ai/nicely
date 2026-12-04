@@ -424,9 +424,7 @@ fn task_decide_input(
 
 #[derive(Clone, Copy, Debug)]
 struct GrantMeta {
-    free_mc_at_grant: i64,
-    behind: usize,
-    mem_room_mb: usize,
+    decision: DecideInput,
     backfill_kind: Option<BackfillKind>,
     head_reserved_mono_ms: Option<u64>,
 }
@@ -455,14 +453,9 @@ fn build_grant_ctx(
         (start_wall as i128 + offset) as i64
     });
     GrantContext {
-        pool_at_grant: w.pool_cpus,
-        free_at_grant: meta.free_mc_at_grant / 1000,
-        free_mc_at_grant: meta.free_mc_at_grant,
-        behind: meta.behind,
+        decision: meta.decision,
         room_cpus: out.room_cpus,
         room_mc: out.room_mc,
-        mem_room_mb: meta.mem_room_mb,
-        mem_budget_mb: w.config.mem_budget_mb,
         mem_floor_cpus: out.mem_floor_cpus,
         share: out.share,
         cap: out.cap,
@@ -470,9 +463,7 @@ fn build_grant_ctx(
         backfill: meta.backfill_kind.is_some(),
         backfill_kind: meta.backfill_kind,
         head_reserved_ms,
-        hist_peak_mc: t.want.hist_peak_mc,
         initial_charge_mc: out.charge_mc,
-        charge_rule: w.config.charge_rule,
         pred_ms: expected_ms(t, out.grant.cpus),
         pred_knee: predicted_knee(t, out.cap),
         clamped: out.clamped,
