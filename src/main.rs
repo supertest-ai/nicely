@@ -3142,6 +3142,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fifo_keeps_a_clamped_minimums_memory_at_its_declared_width() {
+        // Outside load shrank the pool to 4: a task that must run 8 workers starts at 4 CPUs, but a
+        // command that ignores {cpus} still runs 8, so its memory is that of 8, as `rigid` grants.
+        let (mut s, mut p) = (server(8, 0), vec![]);
+        s.resize(4);
+        let want = pool::Want {
+            cpu_min: 8,
+            cpu_max: 8,
+            mem_per_worker: 1000,
+            mem_fixed: 0,
+        };
+        add_task(&mut s, &mut p, 1, 1, want, 30, None);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 4, mem: 8000 }));
+    }
+
+    #[test]
     fn fifo_clamps_to_a_pool_shrunk_by_outside_load() {
         let (mut s, mut p) = (server(8, 0), vec![]);
         s.resize(5);
