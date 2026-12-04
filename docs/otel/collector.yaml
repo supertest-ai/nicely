@@ -13,12 +13,14 @@ receivers:
     operators:
       - type: json_parser
         parse_ints: true
-        # A line that isn't JSON is dropped, never sent as it is.
-        on_error: drop
+        # A line that isn't JSON, or has no valid t, is dropped, never sent as it is. Quietly:
+        # the error log would print the line.
+        on_error: drop_quiet
         timestamp: {parse_from: attributes.t, layout_type: epoch, layout: ms}
       # The body is the raw line, with the plain labels.
       - type: remove
         field: body
+        on_error: drop_quiet
 
 extensions:
   file_storage:
