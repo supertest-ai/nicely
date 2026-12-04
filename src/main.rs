@@ -5508,6 +5508,20 @@ pub(crate) mod tests {
         );
         assert_eq!(funded[0]["cap_reason"], "memory_funded", "{funded:?}");
         out.extend(funded);
+        // FIFO: a range wider than the machine is capped at what it could run, the pool.
+        let (mut s, mut p) = (server(8, 0), vec![]);
+        add_task(&mut s, &mut p, 1, 1, range(2, 32, 0), 30, None);
+        let wide = decided(s, "wide");
+        assert_eq!(
+            (&wide[0]["cap"], &wide[0]["cap_reason"], &wide[0]["width"]),
+            (
+                &serde_json::json!(8),
+                &serde_json::json!("none"),
+                &serde_json::json!(8)
+            ),
+            "{wide:?}"
+        );
+        out.extend(wide);
         // FIFO: simultaneous arrivals share what is free.
         let (mut s, mut p) = (server(8, 0), vec![]);
         for id in 1..=3 {
