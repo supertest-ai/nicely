@@ -257,6 +257,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
     // The hand-off marker is for this wrapper alone, not for the command. (No threads yet.)
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
+    // A socket no server could bind: refuse, nested or not, rather than run ungoverned.
+    let sun = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
+    let n = target.as_os_str().len();
+    if n >= sun {
+        eprintln!(
+            "nicely: the socket path {} is {n} bytes, but a socket path must be under {sun}: \
+             shorten NICELY_SOCK or XDG_RUNTIME_DIR",
+            target.display()
+        );
+        return 70;
+    }
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
     if !nested
         && !handed
@@ -653,33 +664,42 @@ fn retired(sock: &Path) -> bool {
 /// It is the user's default nicely if that is newer than this one (see `server_binary`); this
 /// request is then handed to it. A lock beside the socket serialises racing wrappers, so the ones
 /// after the first find it up; the server's own lock makes sure only one ever serves a socket.
-/// Fails at once if the server exits. A socket path no server could bind exits instead: the task
-/// must never run ungoverned for want of a server that can't exist.
+/// If the default can't start, this binary serves. Fails at once if the server exits.
 fn autostart(sock: &Path) -> io::Result<UnixStream> {
-    let sun = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
-    let n = sock.as_os_str().len();
-    if n >= sun {
-        eprintln!(
-            "nicely: the socket path {} is {n} bytes, but a socket path must be under {sun}: \
-             shorten NICELY_SOCK or XDG_RUNTIME_DIR",
-            sock.display()
-        );
-        std::process::exit(70);
-    }
     let _ = std::fs::create_dir_all(runtime_dir());
     let lock = File::create(sock.with_extension("start"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
     if let Ok(s) = UnixStream::connect(sock) {
+        // Another wrapper started it meanwhile, maybe from another binary: hand off as to any.
+        if let Some(id) = other_server(sock) {
+            drop((s, lock));
+            std::process::exit(exec_server_binary(&id));
+        }
         return Ok(s);
     }
     let state = crate::state_dir();
     std::fs::create_dir_all(&state)?;
     let log = state.join("serve.log");
+    if let Some(exe) = server_binary()
+        && let Ok(s) = start(&exe, sock, &log)
+    {
+        drop((s, lock));
+        let e = exec_handed_off(&exe);
+        eprintln!(
+            "nicely: the server started from {} but it can't be run: {e}",
+            exe.display()
+        );
+        std::process::exit(70);
+    }
+    start(&std::env::current_exe()?, sock, &log)
+}
+
+/// Starts `exe serve` on `sock` and connects once it listens and has written its identity (so a
+/// wrapper waiting on the start lock knows which binary serves). Fails at once if it exits.
+fn start(exe: &Path, sock: &Path, log: &Path) -> io::Result<UnixStream> {
     let args = std::env::var("NICELY_SERVE_ARGS").unwrap_or_default();
-    let own = std::env::current_exe()?;
-    let exe = server_binary().unwrap_or_else(|| own.clone());
     // Linux: a scope of its own, or it lives in the caller's cgroup and dies when that unit (a
     // gate's service, a terminal's session) is stopped. systemd-run --scope execs it: same pid.
     let mut c = if server_scope() {
@@ -687,18 +707,18 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
         c.args(["--user", "--scope", "-q", "--collect", "--unit"])
             .arg(format!("nicely-serve-{}", std::process::id()))
             .arg("--")
-            .arg(&exe)
+            .arg(exe)
             .env("DBUS_SESSION_BUS_ADDRESS", user_bus());
         c
     } else {
-        Command::new(&exe)
+        Command::new(exe)
     };
     c.arg("serve")
         .args(args.split_whitespace())
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(OpenOptions::new().create(true).append(true).open(&log)?);
+        .stderr(OpenOptions::new().create(true).append(true).open(log)?);
     // Its own session: the terminal's ^C and hangup are for the task, not the machine's server.
     unsafe {
         c.pre_exec(|| {
@@ -709,17 +729,10 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
     let mut server = c.spawn()?;
     let t = Instant::now();
     loop {
-        if let Ok(s) = UnixStream::connect(sock) {
-            if exe == own {
-                return Ok(s);
-            }
-            drop((s, lock));
-            let e = exec_handed_off(&exe);
-            eprintln!(
-                "nicely: the server started from {} but it can't be run: {e}",
-                exe.display()
-            );
-            std::process::exit(70);
+        if let Ok(s) = UnixStream::connect(sock)
+            && crate::identity::live(sock).is_some_and(|id| id.pid == server.id() as i32)
+        {
+            return Ok(s);
         }
         if let Some(st) = server.try_wait()? {
             let e = format!("the server it started exited ({st}); see {}", log.display());
@@ -740,11 +753,12 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
 /// anything but one path, names something not executable, or doesn't answer by the deadline.
 fn server_binary() -> Option<PathBuf> {
     let until = Instant::now() + mise_deadline();
-    let mut c = Command::new(mise()?);
-    c.args(["which", "nicely"]);
-    if let Some(home) = std::env::var_os("HOME") {
-        c.current_dir(home);
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if home.as_os_str().is_empty() || !home.is_dir() {
+        return None;
     }
+    let mut c = Command::new(mise()?);
+    c.args(["which", "nicely"]).current_dir(home);
     // Only where mise keeps itself; everything else would be the task's choice, not the user's.
     const KEEP: &[&str] = &[
         "MISE_DATA_DIR",
@@ -800,10 +814,14 @@ fn mise_deadline() -> Duration {
     Duration::from_secs(5)
 }
 
-/// Runs `c` and gives its stdout if it exits 0 by `until`; else kills it and gives None. Returns
-/// when it exits, even if something it left behind still holds its stdout open.
+/// Runs `c` and gives its stdout if it exits 0 by `until`; else, or past 64 KB of output, kills it
+/// and gives None. Returns when it exits, even if something it left behind still holds its stdout
+/// open.
 fn run_until(mut c: Command, until: Instant) -> Option<Vec<u8>> {
     use std::io::Read;
+    if Instant::now() >= until {
+        return None;
+    }
     let mut child = c
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -814,21 +832,18 @@ fn run_until(mut c: Command, until: Instant) -> Option<Vec<u8>> {
     unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
     let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
     loop {
-        while out.len() < 1 << 16 {
-            match stdout.read(&mut buf) {
-                Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
-                _ => break,
+        let exited = child.try_wait();
+        // Everything written so far, including just before it exited.
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            out.extend_from_slice(&buf[..n]);
+            if out.len() > 1 << 16 {
+                break;
             }
         }
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                // What it wrote just before exiting.
-                while let Ok(n @ 1..) = stdout.read(&mut buf) {
-                    out.extend_from_slice(&buf[..n]);
-                }
-                return st.success().then_some(out);
-            }
-            Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+        let late = Instant::now() >= until || out.len() > 1 << 16;
+        match exited {
+            Ok(Some(st)) => return (st.success() && !late).then_some(out),
+            Ok(None) if !late => thread::sleep(Duration::from_millis(5)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
