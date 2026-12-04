@@ -807,6 +807,20 @@ fn nested_lease_keeps_pending_tokens_reserved_when_its_owners_finish() {
     let effects = send(
         &mut state,
         &mut seq,
+        WireKind::TokensPut {
+            op,
+            lease: LeaseId(1),
+            n: 1,
+        },
+    );
+    assert!(
+        !grants_waiter(&effects),
+        "the retired parent's reply cannot free a slot"
+    );
+
+    let effects = send(
+        &mut state,
+        &mut seq,
         WireKind::TokensPut { op, lease, n: 1 },
     );
     assert!(
