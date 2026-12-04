@@ -754,6 +754,15 @@ fn exact_replay_rejects_a_gap_marker_a_missing_first_packet_and_malformed_input(
         .unwrap();
     let contents = fs::read_to_string(source).unwrap();
     let (header, packets) = contents.split_once('\n').unwrap();
+    let checkpoint: serde_json::Value = serde_json::from_str(header).unwrap();
+    assert_eq!(
+        checkpoint["kind"], "checkpoint",
+        "trace must open with a checkpoint"
+    );
+    assert!(
+        checkpoint["state"].is_object(),
+        "checkpoint state must be JSON"
+    );
     let (_, tail) = packets.split_once('\n').unwrap();
     let tail = tail.lines().collect::<Vec<_>>().join("\n");
     assert!(!tail.is_empty(), "trace should include the status request");
@@ -767,6 +776,16 @@ fn exact_replay_rejects_a_gap_marker_a_missing_first_packet_and_malformed_input(
     fs::write(&fixture, &contents).unwrap();
     let control = replay();
     assert!(control.status.success(), "{control:?}");
+
+    let mut unsupported = checkpoint;
+    unsupported["checkpoint_schema_version"] = u32::MAX.into();
+    fs::write(&fixture, format!("{unsupported}\n{packets}")).unwrap();
+    let output = replay();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unsupported input checkpoint schema"),
+        "{output:?}"
+    );
 
     for damage in [
         "{\"input_log_gap\":\"oversized_packet\",\"seq\":1}\n",

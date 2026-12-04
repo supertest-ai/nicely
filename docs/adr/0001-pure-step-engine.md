@@ -486,16 +486,20 @@ when `Ctl` consumes `competing_mc` (never stalling feedback for a late wrapper f
 
 ### 7. Input log, deterministic replay, #45 decision context, and OTel
 
-- **Per-instance input log:** `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<pid>-<id>.jsonl` (`0600`
-  permissions, 14-day retention, bounded frame/process payload sizes, visible `InputLogGap` notice
-  on write failure). Opens with a versioned `ServerStart` header (`trace_schema_version`,
-  `scheduler_version`, `charge_rule_version`, resolved config, initial machine constants). Long-lived
-  daemons crossing midnight stay in their instance file or emit a self-contained `Checkpoint` line
-  on rotation so retention never orphans live state.
-- **Deterministic replay:** Rebuilds `EngineState` from `ServerStart` (or `Checkpoint`) and steps
-  logged `WirePacket`s grouped by `batch_id`. The replay oracle compares serialized `Vec<Effect>`
-  intents in canonical order (external values like `FifoMade.path` are recorded in the input
-  stream).
+- **Input segments:** `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` files
+  use `0600` permissions. Rotation happens between scheduler batches, after one hour or 64 MiB
+  of input packets, whichever comes first. The active segment is protected from the 14-day
+  cleanup. A failed rotation keeps appending to the previous segment and retries.
+- **Checkpoint header:** The first JSON row contains `kind: "checkpoint"`, checkpoint and packet
+  schema versions, scheduler version, the source revision when supplied by the build, daemon
+  instance, capture time in Unix milliseconds, and the first packet's sequence number. Its
+  `state` object is the engine state immediately before that packet's batch. The state encoding
+  is internal and versioned. It includes pending operation IDs, with their outcomes supplied by
+  subsequent input rows. Live descriptors, worker threads and buffers stay in the runtime.
+- **Deterministic replay:** `nicely replay PATH` can start at any segment and steps logged
+  `WirePacket`s grouped by `batch_id`. It also reads older traces that start with a
+  `ServerStart` header. The replay oracle compares serialized `Vec<Effect>` intents in canonical
+  order. Replay reproduces scheduler decisions offline.
 - **#45 decision context as typed structs:** Monthly `events-YYYY-MM.jsonl` keeps `server_start`,
   `run_start`, `run_finish`, `task` (including nested task records with `parent`—never a new
   `nested` kind), and `sample` as strongly typed structs with explicit `null` for unknown

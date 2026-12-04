@@ -450,6 +450,19 @@ proptest! {
             serde_json::to_string(&replayed_outputs).unwrap(),
             serde_json::to_string(&live_outputs).unwrap()
         );
+
+        let cut = recorded_packets.len() / 2;
+        let (at_cut, _) = replay(&header, &recorded_packets[..cut]);
+        let checkpoint = serde_json::to_string(&at_cut).unwrap();
+        let restored: EngineState = serde_json::from_str(&checkpoint).unwrap();
+        assert_eq!(restored, at_cut);
+        let (resumed_state, resumed_outputs) =
+            super::replay_from_state(restored, &recorded_packets[cut..]);
+        assert_eq!(resumed_state, state);
+        assert_eq!(
+            serde_json::to_vec(&resumed_outputs).unwrap(),
+            serde_json::to_vec(&live_outputs[cut..]).unwrap()
+        );
     }
 }
 
