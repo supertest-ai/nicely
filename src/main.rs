@@ -832,28 +832,25 @@ impl Server {
             .is_some_and(|d| now.saturating_duration_since(since) >= d)
     }
 
-    /// Tokens a waiting lease of this rank may be admitted with: free ones, and for an interactive
-    /// lease credit up to `reserve` beyond the pool. (Running leases grow from free tokens only.)
+    /// Tokens a waiting lease of this rank may be admitted with: for an interactive lease free ones
+    /// and credit up to `reserve` beyond the pool, else `free_for_lease`.
     fn available(&self, rank: u8) -> usize {
         if rank == 0 {
             (self.free + self.reserve as isize).max(0) as usize
         } else {
-            self.free_for_lease(rank)
+            self.free_for_lease()
         }
     }
 
-    /// Free tokens a lease of this rank may take: a non-interactive one only what a reserved head
-    /// leaves.
-    fn free_for_lease(&self, rank: u8) -> usize {
+    /// Free tokens a lease may take behind the task queue's head: only what a reserved head
+    /// leaves. A running lease grows only from these, whatever its class.
+    fn free_for_lease(&self) -> usize {
         let free = self.free.max(0) as usize;
-        match self.lease_room {
-            Some(room) if rank != 0 => free.min(room),
-            _ => free,
-        }
+        self.lease_room.map_or(free, |room| free.min(room))
     }
 
     /// A lease takes `n` tokens. They come off what the head leaves whatever its class: an
-    /// interactive lease isn't limited by it, but leaves the others less.
+    /// interactive lease starting on credit isn't limited by it, but leaves the others less.
     fn take(&mut self, n: usize) {
         self.free -= n as isize;
         if let Some(room) = self.lease_room.as_mut() {
@@ -2010,8 +2007,7 @@ impl Server {
                     }
                     continue;
                 }
-                let rank = self.leases[id].rank;
-                let avail = self.free_for_lease(rank);
+                let avail = self.free_for_lease();
                 let l = self.leases.get_mut(id).unwrap();
                 let Some(f) = &mut l.fifo else { continue };
                 let cap = if beyond_share { l.want } else { l.target };
