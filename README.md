@@ -218,7 +218,8 @@ every 10 s, one file per month. Each task line has the width it actually ran at,
 and why (cpu, mem, reservation, backstop, priority), its duration, peak memory, the history's
 estimate, its exit code and whether it was OOM-killed. That's enough to learn each task's knee from
 natural variation, and to check memory estimates and where the waiting goes.
-[docs/analysis.md](docs/analysis.md) documents every field and has DuckDB queries for those.
+[docs/analysis.md](docs/analysis.md) documents every field and has DuckDB queries for those, and
+an OpenTelemetry Collector recipe that ships the record as OTLP logs with its labels hashed.
 
 ## Compatibility
 

@@ -164,3 +164,87 @@ GROUP BY hour ORDER BY hour;
 
 When `outside` is high and `avg_queued` is high, other work is crowding out governed tasks. That's
 the case the CPU-feedback backstop is for: it shrinks the pool to no less than half the machine.
+
+## Shipping with OpenTelemetry
+
+[`docs/otel/collector.yaml`](otel/collector.yaml) is an OpenTelemetry Collector config
+(otelcol-contrib 0.166.0 or later) that tails the event files and sends every line as an OTLP log
+record, with no change to nicely. CI runs it against a pinned otelcol-contrib
+(`tests/otel/check.py`). Each record's timestamp is `t`, and every field becomes an attribute, so
+new fields and kinds pass through, except:
+
+- `task`, `run` and `group` are replaced by the SHA-256 of a salt followed by the label, and the
+  resource's `host.name` likewise;
+- `thread` and `parent` are dropped, and so is the body (the raw line).
+
+A line that isn't JSON is dropped. File offsets are kept under `~/.local/state/otelcol`, so a
+restart resumes where it stopped.
+
+### The salt
+
+An unsalted hash of a guessable name is reversible, so the salt is mandatory: with `NICELY_SALT`
+unset or empty the Collector refuses to start. Make one per install, as hex (it's placed inside
+OTTL strings, so no `"` or `\`), and keep it in a file of environment variables:
+
+```sh
+mkdir -p ~/.config/nicely
+printf 'NICELY_SALT=%s\n' "$(openssl rand -hex 32)" > ~/.config/nicely/otel-env
+chmod 600 ~/.config/nicely/otel-env
+```
+
+With a salt per install, the same task hashes differently on each machine. A team that wants to
+compare tasks across machines may opt in to one shared salt, handed out like any other secret;
+anyone who has it can test guesses against the hashes.
+
+### Where it goes
+
+`OTEL_EXPORTER_OTLP_ENDPOINT` (in the same file) is the OTLP/HTTP base URL; the default is
+`http://localhost:4318`. With no endpoint, merge [`local.yaml`](otel/local.yaml) over the config
+to keep everything on the machine: it writes OTLP JSON lines to
+`~/.local/state/otelcol/nicely.jsonl` instead, through the same privacy transform.
+
+```sh
+otelcol-contrib --config=collector.yaml --config=local.yaml
+```
+
+### As a user service
+
+Put `otelcol-contrib` in `~/.local/bin` and the two configs in `~/.config/nicely/otel/`. Drop the
+`local.yaml` argument when there's an endpoint.
+
+Linux: `~/.config/systemd/user/nicely-otel.service` (`%h` is the home directory), then
+`systemctl --user enable --now nicely-otel`.
+
+```ini
+[Unit]
+Description=Ship nicely's event record as OTLP logs
+
+[Service]
+EnvironmentFile=%h/.config/nicely/otel-env
+ExecStart=%h/.local/bin/otelcol-contrib --config=%h/.config/nicely/otel/collector.yaml --config=%h/.config/nicely/otel/local.yaml
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+macOS: `~/Library/LaunchAgents/nicely-otel.plist`, then
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/nicely-otel.plist`. launchd doesn't
+expand `$HOME`, so a shell does.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>nicely-otel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>set -a; . "$HOME/.config/nicely/otel-env"; exec "$HOME/.local/bin/otelcol-contrib" --config="$HOME/.config/nicely/otel/collector.yaml" --config="$HOME/.config/nicely/otel/local.yaml"</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict>
+</plist>
+```
