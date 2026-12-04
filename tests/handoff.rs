@@ -437,20 +437,7 @@ fn a_default_nicely_newer_than_the_client_starts_the_server_and_hands_off() {
     let e = Env::new("default-new");
     let home = e.dir.join("home");
     fs::create_dir_all(&home).unwrap();
-    // Wrapper script around `e.other` that reports version 99.0.0 when probed with --version,
-    // and otherwise runs the real `e.other` binary directly (using a real binary for `mise which`).
-    // Actually, pass `e.other` directly with NICELY_TEST_VERSION=99.0.0 on the server/default,
-    // while the client runs with NICELY_TEST_VERSION=0.1.0! Wait: both inherit env unless wrapped.
-    // Use a tiny shell wrapper for fake `mise` that records cwd/args/env and prints `e.other`,
-    // and let `e.other` be our newer default binary (real version >= 0.5.0) while client runs with
-    // NICELY_TEST_VERSION=0.1.0? No, child inherits NICELY_TEST_VERSION too!
-    // Instead, fake `mise` prints a wrapper script? No — for loaded-image verification, let's test
-    // BOTH: fake `mise` pointing to `e.other` with a real compiled binary where client sets
-    // `NICELY_TEST_VERSION=0.0.1` and `e.other` is invoked via a script that unsets `NICELY_TEST_VERSION`!
-    // Wait: if `mise which nicely` returns `cand_script` (exec'ing `e.other` after unsetting
-    // `NICELY_TEST_VERSION`), `e.other` runs as the server and writes `e.other`'s own loaded-image
-    // `(exe_dev, exe_ino)` into `<sock>.identity.json`, so `other_server` sees `e.other` directly
-    // and verified handoff verifies `e.other`'s exact `(exe_dev, exe_ino)`!!
+    // Clear the inherited version override before starting the real candidate binary.
     let cand = e.dir.join("cand-default");
     script(
         &cand,

@@ -960,14 +960,7 @@ enum AutostartOutcome {
     Failed(io::Error),
 }
 
-enum StartResult {
-    Connected(UnixStream),
-    /// Server exited 75 (`AlreadyRunning`); caller should keep waiting for the incumbent.
-    IncumbentWon(UnixStream),
-    Failed(io::Error),
-}
-
-fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> StartResult {
+fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result<UnixStream> {
     let mut c = if server_scope() {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "-q", "--collect", "--unit"])
@@ -979,10 +972,7 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> StartResul
     } else {
         Command::new(exe)
     };
-    let stderr_file = match OpenOptions::new().create(true).append(true).open(log) {
-        Ok(f) => f,
-        Err(e) => return StartResult::Failed(e),
-    };
+    let stderr_file = OpenOptions::new().create(true).append(true).open(log)?;
     c.arg("serve")
         .args(args.split_whitespace())
         .current_dir("/")
@@ -995,20 +985,13 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> StartResul
             Ok(())
         })
     };
-    let mut server = match c.spawn() {
-        Ok(s) => s,
-        Err(e) => return StartResult::Failed(e),
-    };
+    let mut server = c.spawn()?;
     let timeout = start_timeout();
     let t = Instant::now();
     let mut exited_code: Option<i32> = None;
     loop {
         if let Ok(s) = UnixStream::connect(sock) {
-            return if exited_code == Some(75) {
-                StartResult::IncumbentWon(s)
-            } else {
-                StartResult::Connected(s)
-            };
+            return Ok(s);
         }
         if exited_code.is_none() {
             match server.try_wait() {
@@ -1019,14 +1002,14 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> StartResul
                         // Exit 0: daemonized / forked server (43-11) — keep polling for socket.
                         exited_code = code;
                     } else {
-                        return StartResult::Failed(io::Error::other(format!(
+                        return Err(io::Error::other(format!(
                             "the server it started exited ({st}); see {}",
                             log.display()
                         )));
                     }
                 }
                 Ok(None) => {}
-                Err(e) => return StartResult::Failed(e),
+                Err(e) => return Err(e),
             }
         }
         if t.elapsed() > timeout {
@@ -1034,7 +1017,7 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> StartResul
                 let _ = server.kill();
                 let _ = server.wait();
             }
-            return StartResult::Failed(io::Error::other(
+            return Err(io::Error::other(
                 "the server it started isn't listening before timeout",
             ));
         }
@@ -1096,7 +1079,7 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
 
         if !fail_marker_active(sock, &cand_key) {
             match spawn_and_wait(&cand, sock, &log, &args) {
-                StartResult::Connected(s) | StartResult::IncumbentWon(s) => {
+                Ok(s) => {
                     drop(lock);
                     // Hand off to the ACTUAL winning server's identity (ADR §8 #2).
                     if let Some(id) = other_server(sock) {
@@ -1105,7 +1088,7 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
                     }
                     return AutostartOutcome::Connected(s);
                 }
-                StartResult::Failed(_) => {
+                Err(_) => {
                     write_fail_marker(sock, &cand_key);
                 }
             }
@@ -1117,7 +1100,7 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
         Err(e) => return AutostartOutcome::Failed(e),
     };
     match spawn_and_wait(&exe, sock, &log, &args) {
-        StartResult::Connected(s) | StartResult::IncumbentWon(s) => {
+        Ok(s) => {
             drop(lock);
             if !handed && let Some(id) = other_server(sock) {
                 drop(s);
@@ -1125,7 +1108,7 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
             }
             AutostartOutcome::Connected(s)
         }
-        StartResult::Failed(e) => AutostartOutcome::Failed(e),
+        Err(e) => AutostartOutcome::Failed(e),
     }
 }
 
