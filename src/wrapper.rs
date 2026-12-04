@@ -1266,6 +1266,28 @@ mod tests {
     }
 
     #[test]
+    fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
+        let run = |workers, mb, killed| history::Run {
+            cpu_ms: None,
+            peak_mc: None,
+            workers,
+            mb,
+            killed,
+            dur_ms: 0,
+        };
+        // 3000 MB at 8 workers, then killed at 2 (its guess: twice the 1407 MB cap). Per worker,
+        // the run at 8 says nothing about 2: its footprint needn't shrink with its workers.
+        let h = [run(8, 3000, false), run(2, 2814, true)];
+        assert_eq!(history::estimate(&h, true), Some(1759));
+        // A run that finished at 2 afterwards settles it.
+        let h = [run(8, 3000, false), run(2, 2814, true), run(2, 1000, false)];
+        assert_eq!(history::estimate(&h, true), Some(625)); // 500 per worker at 2
+        // A kill after a finished run: it grew. Not ignored until the finished run ages out.
+        let h = [run(1, 200, false), run(1, 600, true)];
+        assert_eq!(history::estimate(&h, false), Some(750));
+    }
+
+    #[test]
     fn expected_duration_is_the_longest_recent_clean_run() {
         let run = |dur_ms, killed| history::Run {
             cpu_ms: None,
@@ -1405,22 +1427,42 @@ mod tests {
             peak_mc: Some(peak_mc),
         };
         assert_eq!(history::model(&[]), None);
-        // 10 s serial, then 8 CPU-s over its 8 workers: 11 s, 18 CPU-s.
+        // 18 CPU-s in 11 s at 8: at most 18 CPU-s of it spreads over workers, and the rest of the
+        // wall time doesn't. At fewer workers that takes longer than any other split would say.
         assert_eq!(
             history::model(&[run(8, 11_000, 18_000, 8000)]),
-            Some((10_000, 8000))
+            Some((8750, 18_000))
         );
-        // 2 s serial, then 8 CPU-s on the 4 cores it gets to: 4 s at 8, 10 CPU-s.
+        // At 8 workers it kept 4 busy: its work spread over 4.
         assert_eq!(
             history::model(&[run(8, 4000, 10_000, 4000)]),
-            Some((2000, 8000))
+            Some((1500, 10_000))
+        );
+        // 8 s waiting, then 8 CPU-s on 4 cores: at 2 it takes 8 + 4 = 12 s, not the 10 it took.
+        assert_eq!(
+            history::model(&[run(8, 10_000, 8000, 4000)]),
+            Some((8000, 8000))
         );
         // Mostly waiting, or one worker: all of it serial.
         assert_eq!(history::model(&[run(2, 5000, 100, 50)]), Some((5000, 0)));
         assert_eq!(history::model(&[run(1, 5000, 4000, 1000)]), Some((5000, 0)));
         // Over several runs, the most of each.
         let h = [run(8, 11_000, 18_000, 8000), run(8, 4000, 10_000, 4000)];
-        assert_eq!(history::model(&h), Some((10_000, 8000)));
+        assert_eq!(history::model(&h), Some((8750, 18_000)));
+        // A killed run says nothing about how long it takes; a run without CPU time is serial.
+        let mut killed = run(8, 60_000, 90_000, 8000);
+        killed.killed = true;
+        assert_eq!(history::model(&[killed]), None);
+        assert_eq!(
+            history::model(&[killed, run(8, 4000, 10_000, 4000)]),
+            Some((1500, 10_000))
+        );
+        let mut legacy = run(8, 30_000, 0, 0);
+        (legacy.cpu_ms, legacy.peak_mc) = (None, None);
+        assert_eq!(
+            history::model(&[legacy, run(8, 11_000, 18_000, 8000)]),
+            Some((30_000, 18_000))
+        );
     }
 
     #[test]
@@ -1453,7 +1495,7 @@ mod tests {
             history::duration(&[run(30_000, true), run(13_900, false)]),
             13_900
         );
-        assert_eq!(history::duration(&[run(30_000, true)]), 30_000);
+        assert_eq!(history::duration(&[run(30_000, true)]), 0); // unknown, as before
     }
 
     #[test]

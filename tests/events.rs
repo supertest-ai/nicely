@@ -376,6 +376,7 @@ fn a_burst_is_recorded_as_its_peak_not_its_average() {
         panic!("history for burst")
     };
     let average = cpu * 1000 / dur.max(1);
+    assert!(average > 0, "no CPU time recorded over {dur} ms");
     assert!(
         peak >= 2 * average,
         "peak {peak} mc against an average of {average} mc over {dur} ms"
