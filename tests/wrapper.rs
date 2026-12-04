@@ -1533,3 +1533,79 @@ fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
     e.go("go");
     assert!(finish(other).success());
 }
+
+/// Jobserver fifos left anywhere under the test's dir.
+fn fifos(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            found.extend(fifos(&p));
+        } else if p.extension().is_some_and(|x| x == "fifo") {
+            found.push(p);
+        }
+    }
+    found
+}
+
+#[test]
+fn a_killed_nicely_run_inside_a_task_leaves_nothing_running_or_behind() {
+    let e = Env::new("runk", &["--pool", "2", "--mem-budget", "4000"]);
+    let script =
+        format!("{NICELY} run -n 2 -- sh -c 'echo $$ > cmd; exec ./hold' & echo $! > run; wait");
+    let outer = e
+        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .spawn()
+        .unwrap();
+    let cmd = e.pid("cmd");
+    // SIGKILL: no cleanup in `nicely run` itself, and no server to notice.
+    unsafe { libc::kill(e.pid("run"), libc::SIGKILL) };
+    assert!(finish(outer).success());
+    until("the command stopped", || {
+        (unsafe { libc::kill(cmd, 0) } != 0).then_some(())
+    });
+    until("its fifo removed", || {
+        fifos(&e.dir).is_empty().then_some(())
+    });
+}
+
+#[test]
+fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
+    let e = Env::new("runf", &["--pool", "2", "--mem-budget", "4000"]);
+    // A missing command, and more tokens than a fifo holds with no enclosing grant to bound them.
+    let script = format!(
+        "{NICELY} run -n 2 -- ./missing; echo $? > missing; \
+         env -u NICELY_CPUS {NICELY} run -n 1048576 -- true; echo $? > huge"
+    );
+    let outer = e
+        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .stderr(Stdio::null()) // the missing command's error
+        .spawn()
+        .unwrap();
+    assert!(finish(outer).success());
+    assert_eq!(
+        (e.read("missing"), e.read("huge")),
+        ("127".into(), "0".into())
+    );
+    assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn nicely_run_under_a_runtime_dir_with_a_space_publishes_a_jobserver_make_can_parse() {
+    // MAKEFLAGS is split on spaces: GNU Make cuts `fifo:PATH` at the first one, and Cargo falls
+    // back to a jobserver of its own, bypassing the width.
+    let e = Env::new("runs", &["--pool", "2", "--mem-budget", "4000"]);
+    let read = "echo \"$MAKEFLAGS\" > mf; fd=${MAKEFLAGS##*--jobserver-auth=}; fd=${fd%%,*}; \
+                dd if=/dev/fd/$fd of=tok bs=1 count=1 2>/dev/null";
+    let script = format!("{NICELY} run -n 2 -- sh -c '{read}'");
+    let outer = e
+        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .env("XDG_RUNTIME_DIR", e.dir.join("run dir"))
+        .spawn()
+        .unwrap();
+    assert!(finish(outer).success());
+    let mf = e.read("mf");
+    assert!(!mf.contains("fifo:"), "{mf}");
+    // Its one token beyond the implicit one, read through the descriptor MAKEFLAGS names.
+    assert_eq!(e.read("tok"), "+", "{mf}");
+}
