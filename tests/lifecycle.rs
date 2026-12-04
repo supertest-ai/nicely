@@ -296,6 +296,34 @@ fn a_request_in_another_protocol_is_refused_loudly() {
 }
 
 #[test]
+fn status_json_leaves_out_cpus_competing_when_an_older_server_does() {
+    let e = Env::new("old-snap", &["--pool", "2"]);
+    // This server's snapshot as one from before cpus_competing, served from a socket of its own.
+    let mut old: serde_json::Value = serde_json::from_str(&e.ask("WATCH")).unwrap();
+    let snap = old["snapshot"].as_object_mut().unwrap();
+    assert!(snap.remove("cpus_competing").is_some(), "{snap:?}");
+    let fake = e.dir.join("f");
+    let l = std::os::unix::net::UnixListener::bind(&fake).unwrap();
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        writeln!(c, "{old}").unwrap();
+    });
+    let out = e
+        .nicely(&["status", "--json"])
+        .env("NICELY_SOCK", &fake)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.get("cpus_outside").is_some(), "{json}");
+    assert!(json.get("cpus_competing").is_none(), "{json}");
+}
+
+#[test]
 fn the_wrapper_says_which_protocol_it_speaks() {
     let e = Env::new("proto-w", &["--pool", "2"]);
     // A stand-in server on a socket of its own, to see the request as sent.
