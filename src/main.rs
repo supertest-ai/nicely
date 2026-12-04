@@ -3730,6 +3730,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_lower_class_never_narrows_a_higher_ones_head() {
+        // An interactive head from run B is reserved for 10 s; a background first run from the
+        // older run A is behind it only because of its class, and goes after it as a younger run's.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 7, 10, Some(0));
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 20, None);
+        s.tasks.get_mut(&2).unwrap().rank = 0;
+        group_task(&mut s, &mut p, 3, 2, "A", 1, 0, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+        assert!(!running(&s, 3));
+    }
+
+    #[test]
     fn a_younger_runs_task_takes_what_the_head_cant_use() {
         // Run A's head is capped at 4 by its history: of the 8 back at 10 s, 4 are spare.
         let (mut s, mut p) = (grouped(8), vec![]);

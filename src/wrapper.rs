@@ -1462,6 +1462,12 @@ mod tests {
             history::model(&[run(8, 10_000, 8000, 4000)]),
             Some((8000, 8000))
         );
+        // More cores busy than its workers (it runs its own threads, whatever its width): its time
+        // doesn't follow its width, so it's all serial.
+        assert_eq!(
+            history::model(&[run(2, 10_000, 60_000, 8000)]),
+            Some((10_000, 0))
+        );
         // Mostly waiting, or one worker: all of it serial.
         assert_eq!(history::model(&[run(2, 5000, 100, 50)]), Some((5000, 0)));
         assert_eq!(history::model(&[run(1, 5000, 4000, 1000)]), Some((5000, 0)));
