@@ -344,6 +344,16 @@ fn fullness(used: f64, of: f64) -> Style {
     }
 }
 
+/// A task's peak against its memory grant. Grants are the history's peak plus 25%, so a usual run
+/// sits near 80%: caution from 90%, danger past the grant (on its way to the kill cap).
+fn peak_style(peak: u64, grant: usize) -> Style {
+    match peak as f64 / (grant as f64).max(f64::MIN_POSITIVE) {
+        r if r > 1.0 => Style::new().fg(BAD).bold(),
+        r if r >= 0.9 => Style::new().fg(WARN),
+        _ => Style::new(),
+    }
+}
+
 fn pressure_style(s: &Snapshot) -> Style {
     let psi = s
         .pressure
@@ -541,30 +551,35 @@ impl Col {
     }
 }
 
-/// Each column's width in `w` cells (a space between columns), None for those dropped: drop by rank
-/// until the minimums fit, then widen each to what it wants, then grow, left to right.
+/// Each column's width in `w` cells (a space between columns), None for those dropped. Columns go
+/// by rank, highest first, until the rest fit. A column shrinks only at its own rank, once
+/// everything less important is gone: a name stays whole while there's decoration to drop. Spare
+/// room widens each kept column to what it wants, then grows them, left to right.
 fn fit(cols: &[Col], w: u16) -> Vec<Option<u16>> {
     let mut keep = vec![true; cols.len()];
-    let total = |keep: &[bool], f: fn(&Col) -> u16| {
-        let n = keep.iter().filter(|k| **k).count() as u16;
-        cols.iter()
-            .zip(keep)
-            .filter(|(_, k)| **k)
-            .map(|(c, _)| f(c))
-            .sum::<u16>()
-            + n.saturating_sub(1)
+    // The highest rank still kept, and the width each kept column takes at that point.
+    let top = |keep: &[bool]| {
+        (0..cols.len())
+            .filter(|&i| keep[i])
+            .map(|i| cols[i].drop)
+            .max()
+            .unwrap_or(0)
     };
-    while total(&keep, |c| c.min) > w {
-        let Some(i) = (0..cols.len())
-            .filter(|&i| keep[i] && cols[i].drop > 0)
-            .max_by_key(|&i| (cols[i].drop, i))
-        else {
-            break;
-        };
+    let base = |keep: &[bool], c: &Col| if c.drop >= top(keep) { c.min } else { c.want };
+    let total = |keep: &[bool]| {
+        let kept = (0..cols.len()).filter(|&i| keep[i]);
+        kept.clone().map(|i| base(keep, &cols[i])).sum::<u16>()
+            + (kept.count() as u16).saturating_sub(1)
+    };
+    while total(&keep) > w && top(&keep) > 0 {
+        let rank = top(&keep);
+        let i = (0..cols.len())
+            .rfind(|&i| keep[i] && cols[i].drop == rank)
+            .unwrap();
         keep[i] = false;
     }
-    let mut ws: Vec<u16> = cols.iter().map(|c| c.min).collect();
-    let mut spare = w.saturating_sub(total(&keep, |c| c.min));
+    let mut ws: Vec<u16> = cols.iter().map(|c| base(&keep, c)).collect();
+    let mut spare = w.saturating_sub(total(&keep));
     for target in [(|c: &Col| c.want) as fn(&Col) -> u16, |c| c.grow] {
         for i in (0..cols.len()).filter(|&i| keep[i]) {
             let add = target(&cols[i]).saturating_sub(ws[i]).min(spare);
@@ -970,7 +985,7 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
     table(&cols, w, header, &items, move |&i, col, cw| {
         let t = &ts[i];
         let left = t.est_s.map(|e| e - t.elapsed_s);
-        let mem_style = fullness(t.peak_mb as f64, t.mem as f64);
+        let mem_style = peak_style(t.peak_mb, t.mem);
         match col {
             0 => Line::styled(clip(&t.task, cw as usize), Style::new().bold()),
             1 => Line::styled(clip(&runs[i], cw as usize), dim()),
@@ -1128,10 +1143,7 @@ fn detail(f: &mut Frame, t: &TaskView) {
             key("granted"),
             Span::raw(format!("{} CPUs, {} MB · ", t.cpus, t.mem)),
             key("peak"),
-            Span::styled(
-                format!("{} MB", t.peak_mb),
-                fullness(t.peak_mb as f64, t.mem as f64),
-            ),
+            Span::styled(format!("{} MB", t.peak_mb), peak_style(t.peak_mb, t.mem)),
         ]),
     ];
     let hist = t
@@ -1624,12 +1636,16 @@ mod tests {
     fn columns_drop_by_rank_as_width_runs_out() {
         let cols = [
             Col::new("task", 20).shrink(8),
-            Col::new("run", 12).drop(2),
+            Col::new("run", 12).shrink(6).drop(2),
             Col::new("cpu", 3),
             Col::new("bar", 10).drop(3).grow(30),
         ];
         assert_eq!(fit(&cols, 80), [Some(20), Some(12), Some(3), Some(30)]);
-        assert_eq!(fit(&cols, 30), [Some(13), Some(12), Some(3), None]);
+        // The bar goes before the run's name shrinks; the name shrinks before it goes.
+        assert_eq!(fit(&cols, 40), [Some(20), Some(12), Some(3), None]);
+        assert_eq!(fit(&cols, 33), [Some(20), Some(8), Some(3), None]);
+        assert_eq!(fit(&cols, 30), [Some(20), None, Some(3), None]);
+        // The task's name shrinks last.
         assert_eq!(fit(&cols, 15), [Some(11), None, Some(3), None]);
     }
 
@@ -1667,11 +1683,20 @@ mod tests {
     #[test]
     fn colour_marks_what_matters() {
         let mut app = fixture();
-        snap(&mut app).running[1].peak_mb = 790; // 790 of 800 MB: close to its grant
+        snap(&mut app).running[1].peak_mb = 840; // past its 800 MB grant
+        snap(&mut app).running[0].peak_mb = 2800; // 2.8 of 3.0 GB: high for its history
         snap(&mut app).running[0].elapsed_s = 230.0; // 10 s of 240 left
+        let mut usual = task(15, "fix-auth", "web:lint");
+        (usual.cpus, usual.mem, usual.peak_mb) = (1, 2000, 1600);
+        snap(&mut app).running.push(usual);
         let buf = screen(&app, 120, 40);
         assert_eq!(style_of(&buf, "OOM").fg, Some(Color::Red));
-        assert_eq!(style_of(&buf, "790/800M").fg, Some(Color::Red));
+        assert_eq!(style_of(&buf, "840/800M").fg, Some(Color::Red));
+        assert_eq!(style_of(&buf, "2.8/3.0G").fg, Some(Color::Yellow));
+        assert!(
+            matches!(style_of(&buf, "1.6/2.0G").fg, None | Some(Color::Reset)),
+            "a usual run (80% of its grant) is plain"
+        );
         assert_eq!(
             style_of(&buf, "10s").fg,
             Some(Color::Green),
