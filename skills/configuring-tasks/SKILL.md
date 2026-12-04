@@ -88,7 +88,8 @@ To make a repository's tasks play nicely, when asked to:
 7. **Edit** the file at the row's line, starting from `suggest`. Keep the file's own form: quotes
    escaped inside a TOML or JSON string, a Make recipe's `@`, `exec` on a script's last command.
 8. **Check** the new line with governing off: insert `echo` before CMD and run
-   `env -u NICELY nicely … -- echo CMD …`. Inspect the substituted arguments at the top width.
+   `NICELY=0 nicely … -- echo CMD …` (`NICELY=0`, not unset, so a `govern = true` config can't
+   turn it on). Inspect the substituted arguments at the top width.
 9. **Run it once governed**, through its entrypoint with `NICELY=1`, and confirm `nicely status
    --brief` lists it under its key while it runs.
 10. **Report** a table of every row: what changed (before and after), and what was left alone and
