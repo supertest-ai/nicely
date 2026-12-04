@@ -672,6 +672,22 @@ fn the_machine_is_sampled_when_the_server_starts() {
 }
 
 #[test]
+fn the_last_sched_flag_sets_the_mode_the_server_runs_and_records() {
+    for (args, want) in [
+        (["--sched", "group", "--sched", "fifo"], "fifo"),
+        (["--sched", "group", "--sched", "easy"], "easy"),
+        (["--sched", "fifo", "--sched", "group"], "group"),
+    ] {
+        let e = Env::new(&format!("sched-{want}"), &args);
+        until(30, "a server_start record", || {
+            !e.records("server_start").is_empty()
+        });
+        let v = &e.records("server_start")[0];
+        assert_eq!(v["sched"], want, "{args:?}: {v}");
+    }
+}
+
+#[test]
 fn a_server_records_its_version_and_settings_once_when_it_starts() {
     let e = Env::new(
         "start",
