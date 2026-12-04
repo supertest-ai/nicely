@@ -15,15 +15,10 @@
 //! debt is repaid from the next tokens other leases release (they are over their share by then).
 //!
 //! Feedback (`--feedback`): every second the server measures busy cores machine-wide and subtracts the
-//! cores its leases' process trees used and the cores outside processes ran at a priority that gives way
-//! to normal work (macOS background/maintenance QoS, Linux nice and SCHED_IDLE by weight); what is left
-//! (minus `--baseline`) is competing ungoverned demand. The machine is contended while, over the last 5 s,
-//! the median of the cores idle (yielding ones counted idle) is under one. The pool's effective size is the
-//! governed share, nominal - ambient (median of the last 5 s, then smoothed over ~10 s); uncontended, it may
-//! be more when governed tasks leave cores idle that they hold: what they hold plus the idle cores at the
-//! cores a held CPU uses (median of the last 5 s), so it never grows into contention. It changes only when at least BAND
-//! away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free tokens;
-//! tokens over the new size are debt until released. Outside load is one more tenant: the pool never
+//! cores its leases' process trees used; what is left (minus `--baseline`) is ungoverned demand. Median of
+//! the last 5 s, then smoothed over ~10 s, it sets the pool's effective size, nominal - ambient, changed only
+//! when at least BAND away for a dwell (5 s to shrink; BAND + 1 and 15 s to grow). Shrinking takes back only free
+//! tokens; tokens over the new size are debt until released. Outside load is one more tenant: the pool never
 //! shrinks below an equal share of the machine (nominal / TENANTS), so governed work keeps progressing however
 //! much the outside wants, and gets everything it can use when the outside is quiet. Only CPU is shared this
 //! way: the memory budget never bends (memory is what fails; CPU contention only slows).
@@ -122,8 +117,7 @@ fn mem_mb() -> (usize, usize) {
     }
 }
 
-/// Pool-size controller fed, once a second, the competing outside load (busy cores neither ours
-/// nor yielding) and the cores idle (neither busy nor yielding).
+/// Pool-size controller fed one ambient-demand sample (busy cores not used by our leases) a second.
 struct Ctl {
     nominal: usize,
     floor: usize,
@@ -131,20 +125,8 @@ struct Ctl {
     /// The last 5 raw samples: their median feeds the average, so 1-2 s bursts don't count.
     recent: std::collections::VecDeque<f64>,
     ambient: f64,
-    /// The last 5 idle samples: the machine is contended while their median is under one core.
-    idle: std::collections::VecDeque<f64>,
-    /// The last 5 samples of cores governed work used, and the CPUs it holds now.
-    ours: std::collections::VecDeque<f64>,
-    held: usize,
     dir: i8,
     dwell: u32,
-}
-
-/// The median of up to 5 samples.
-fn median5(v: &std::collections::VecDeque<f64>) -> f64 {
-    let mut w: Vec<f64> = v.iter().copied().collect();
-    w.sort_by(f64::total_cmp);
-    w[w.len() / 2]
 }
 
 impl Ctl {
@@ -155,63 +137,26 @@ impl Ctl {
             baseline,
             recent: [0.0; 5].into(), // start from idle
             ambient: 0.0,
-            idle: [nominal as f64; 5].into(),
-            ours: [0.0; 5].into(),
-            held: 0,
             dir: 0,
             dwell: 0,
         }
     }
 
-    /// Under a whole core idle. A grant's unit is one CPU: with a whole core idle, the smallest
-    /// grant runs on it without taking CPU from anyone; with less, someone may be waiting.
-    fn contended(&self) -> bool {
-        median5(&self.idle) < 1.0
-    }
-
-    /// The governed share: what the outside's competing load leaves (never under the floor), as
-    /// many CPUs as governed work can keep busy without contending. Contended, that's the target.
-    /// Otherwise, if governed tasks leave cores idle that they hold, CPUs are worth that much less:
-    /// the pool may hold what it holds plus the idle cores at the cores its CPUs use (a CPU not
-    /// yet measured counts as a core), so it never grows into contention.
     fn target(&self) -> usize {
-        let share = (self.nominal as f64 - self.ambient)
+        (self.nominal as f64 - self.ambient)
             .round()
-            .clamp(self.floor as f64, self.nominal as f64) as usize;
-        if self.contended() {
-            return share;
-        }
-        let (idle, ours) = (median5(&self.idle), median5(&self.ours));
-        let per_cpu = if self.held > 0 && ours > 0.0 {
-            ours / self.held as f64
-        } else {
-            1.0
-        };
-        let fits = self.held as f64 + idle / per_cpu;
-        share.max((fits.min(self.nominal as f64)) as usize)
+            .clamp(self.floor as f64, self.nominal as f64) as usize
     }
 
-    /// Returns a new pool size once the smoothed target has stayed far enough from `pool` long
-    /// enough. A sample: competing outside cores, idle cores, cores governed work used, and the
-    /// CPUs it holds.
-    fn step(
-        &mut self,
-        ambient: f64,
-        idle: f64,
-        ours: f64,
-        held: usize,
-        pool: usize,
-    ) -> Option<usize> {
+    /// Returns a new pool size once the smoothed target has stayed far enough from `pool` long enough.
+    fn step(&mut self, ambient: f64, pool: usize) -> Option<usize> {
         self.recent.push_back((ambient - self.baseline).max(0.0));
-        self.idle.push_back(idle);
-        self.ours.push_back(ours);
-        self.held = held;
         if self.recent.len() > 5 {
             self.recent.pop_front();
-            self.idle.pop_front();
-            self.ours.pop_front();
         }
-        self.ambient += EMA_ALPHA * (median5(&self.recent) - self.ambient);
+        let mut w: Vec<f64> = self.recent.iter().copied().collect();
+        w.sort_by(f64::total_cmp);
+        self.ambient += EMA_ALPHA * (w[w.len() / 2] - self.ambient);
         let t = self.target();
         let dir: i8 = if t < pool && (pool - t >= BAND || t == self.floor) {
             -1
@@ -242,97 +187,6 @@ impl Ctl {
 struct CpuSample {
     busy: f64,
     trees: HashMap<i32, (f64, u64)>,
-    /// Outside our trees, the yielding counters (`yield_counters`).
-    yielding: Yields,
-}
-
-/// Linux CFS weights for nice 1..=19 against nice 0's 1024 (`sched_prio_to_weight`, kernel/sched/core.c).
-#[cfg(any(target_os = "linux", test))]
-const NICE_WEIGHT: [f64; 19] = [
-    820., 655., 526., 423., 335., 272., 215., 172., 137., 110., 87., 70., 56., 45., 36., 29., 23.,
-    18., 15.,
-];
-
-/// The share of a Linux process's CPU that gives way to nice-0 work: under contention the kernel
-/// runs it at its weight against 1024. SCHED_IDLE (5) yields all; SCHED_BATCH (3) keeps its nice's
-/// weight, so it competes like any other.
-#[cfg(any(target_os = "linux", test))]
-fn yield_share(nice: i64, policy: u32) -> f64 {
-    match (policy, nice) {
-        (5, _) => 1.0,
-        (_, 1..=19) => 1.0 - NICE_WEIGHT[nice as usize - 1] / 1024.0,
-        _ => 0.0,
-    }
-}
-
-/// Thread counters at a priority that gives way to normal work: (pid, tid) -> (CPU seconds so far,
-/// the share of new CPU that yields at the thread's current priority). macOS counts per process
-/// (tid 0): its background and maintenance QoS time (`rusage_info_v4`'s `ri_cpu_time_qos_*`), all
-/// of which yields, since the kernel runs that QoS only when normal work leaves room.
-pub(crate) type Yields = HashMap<(i32, i32), (f64, f64)>;
-
-/// A Linux thread's `/proc/<pid>/task/<tid>/stat`: its own CPU seconds and the share that yields
-/// (`yield_share` of its nice and policy). None if the line is short.
-#[cfg(any(target_os = "linux", test))]
-fn thread_counter(stat: &str, hz: f64) -> Option<(f64, f64)> {
-    // Fields after the parenthesised command: state(0) ... utime(11) stime(12) ... nice(16) ...
-    // policy(38).
-    let f: Vec<&str> = stat[stat.rfind(')')? + 2..].split(' ').collect();
-    let n = |i: usize| f.get(i)?.parse::<f64>().ok();
-    Some((
-        (n(11)? + n(12)?) / hz,
-        yield_share(n(16)? as i64, n(38)? as u32),
-    ))
-}
-
-/// The yielding counters of the readable processes in `table` but not in `skip` (ours).
-#[allow(deprecated)]
-fn yield_counters(
-    table: &HashMap<i32, (i32, f64, u64, i32)>,
-    skip: &std::collections::HashSet<i32>,
-) -> Yields {
-    let pids = table.keys().copied().filter(|p| !skip.contains(p));
-    #[cfg(target_os = "macos")]
-    {
-        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
-        unsafe { libc::mach_timebase_info(&mut tb) };
-        let tick = tb.numer as f64 / tb.denom as f64 / 1e9;
-        pids.filter_map(|pid| {
-            let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-            let rc =
-                unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) };
-            let t = ru.ri_cpu_time_qos_background + ru.ri_cpu_time_qos_maintenance;
-            (rc == 0 && t > 0).then_some(((pid, 0), (t as f64 * tick, 1.0)))
-        })
-        .collect()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-        let mut y = Yields::new();
-        for pid in pids {
-            let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
-            for e in tasks.into_iter().flatten().flatten() {
-                let Ok(tid) = e.file_name().to_string_lossy().parse::<i32>() else {
-                    continue;
-                };
-                let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
-                if let Some(c) = thread_counter(&stat, hz).filter(|c| c.1 > 0.0) {
-                    y.insert((pid, tid), c);
-                }
-            }
-        }
-        y
-    }
-}
-
-/// Cores of yielding work over an interval of `dt` s: each counter's CPU since `prev`, at its
-/// current share. Counters seen once (new, or yielding only since) have no interval yet.
-fn yielding_rate(prev: &Yields, cur: &Yields, dt: f64) -> f64 {
-    cur.iter()
-        .filter_map(|(k, &(cpu, share))| Some((cpu - prev.get(k)?.0).max(0.0) * share))
-        .sum::<f64>()
-        / dt
 }
 
 /// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group), for this user's
@@ -393,7 +247,7 @@ pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
             let f: Vec<&str> = stat[stat.rfind(')').map_or(0, |i| i + 2)..]
                 .split(' ')
                 .collect();
-            if f.len() > 21 {
+            if f.len() > 14 {
                 let n = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
                 t.insert(
                     pid,
@@ -616,7 +470,6 @@ fn cpu_sample(roots: &[i32]) -> CpuSample {
     for (&pid, &(ppid, ..)) in &table {
         kids.entry(ppid).or_default().push(pid);
     }
-    let mut ours = std::collections::HashSet::new();
     let trees = roots
         .iter()
         .map(|&root| {
@@ -626,17 +479,14 @@ fn cpu_sample(roots: &[i32]) -> CpuSample {
                     cpu += e.1;
                     kb += e.2;
                 }
-                ours.insert(p);
                 stack.extend(kids.get(&p).into_iter().flatten());
             }
             (root, (cpu, kb))
         })
         .collect();
-    let yielding = yield_counters(&table, &ours);
     CpuSample {
         busy: machine_busy(),
         trees,
-        yielding,
     }
 }
 
@@ -890,10 +740,6 @@ struct Server {
     os_avail_mb: fn() -> usize,
     /// Last tick: machine busy cores, our leases' cores, tokens in use, PSI.
     sample: (f64, f64, usize, Option<f64>),
-    /// Last tick: outside cores at a yielding priority (`proc_table`).
-    yielding: f64,
-    /// The machine's online cores, the scope of its busy time (a `--pool` may be fewer).
-    cores: usize,
     leases: HashMap<u64, Lease>,
     log: Option<File>,
     seq: u64,
@@ -938,8 +784,6 @@ impl Server {
             mem_budget: mem_mb().0 * 3 / 4,
             os_avail_mb: || mem_mb().1,
             sample: (0.0, 0.0, 0, None),
-            yielding: 0.0,
-            cores: pool,
             leases: HashMap::new(),
             log: None,
             seq: 0,
@@ -1843,7 +1687,6 @@ impl Server {
             "cpus_nominal": self.ctl.nominal, "cpus_pool": self.pool,
             "cpus_granted": (self.pool as isize - self.free).max(0),
             "cores_busy": busy, "cores_ours": ours, "cores_outside": (busy - ours).max(0.0),
-            "cores_yielding": self.yielding, "contended": self.ctl.contended(),
             "mem_budget_mb": self.mem_budget, "mem_reserved_mb": self.reserved_mb(),
             "mem_avail_mb": (self.os_avail_mb)(), "load1": load1, "psi_cpu_pct": psi,
             "pressure": pressure, "mem_backstop": self.mem_pressured,
@@ -1945,26 +1788,14 @@ impl Server {
                 t.cpu_ms = t.cpu_ms.max(Some((cpu * 1000.0) as u64));
             }
         }
-        // Outside threads seen at both ends (a daemon at background priority lives long).
-        let yielding = yielding_rate(&prev.yielding, &cur.yielding, dt);
-        self.yielding = yielding;
+        let ambient = (busy - ours).max(0.0);
         self.sample = (busy, ours, self.in_use(), psi_some10());
         let pressured = mem_pressure();
         if pressured != self.mem_pressured {
             self.mem_pressured = pressured;
             self.event(serde_json::json!({"ev": "mem_pressure", "on": pressured}));
         }
-        self.feed(busy, ours, yielding);
-    }
-
-    /// One second's sample into the feedback loop: busy cores machine-wide, ours, and outside
-    /// cores at a yielding priority.
-    fn feed(&mut self, busy: f64, ours: f64, yielding: f64) {
-        // Yielding work gives way to ours, so it competes for nothing and its cores count as idle.
-        let ambient = (busy - ours - yielding).max(0.0);
-        let idle = (self.cores as f64 - busy + yielding).max(0.0);
-        let held = (self.pool as isize - self.free).max(0) as usize;
-        if let Some(p) = self.ctl.step(ambient, idle, ours, held, self.pool)
+        if let Some(p) = self.ctl.step(ambient, self.pool)
             && self.feedback
         {
             self.resize(p);
@@ -2994,8 +2825,6 @@ fn main() {
             }
             let mut s = Server::new(pool, reserve.unwrap_or((pool / 8).max(1)));
             s.ctl = Ctl::new(pool, baseline);
-            // Busy time covers every online CPU, whatever `--pool` or the process's affinity says.
-            s.cores = (unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1)) as usize;
             s.feedback = feedback;
             s.easy = easy;
             s.grouped = grouped;
@@ -3175,18 +3004,11 @@ pub(crate) mod tests {
         (g, dir)
     }
 
-    /// Drives the controller with a constant raw ambient (competing outside load) and idle cores
-    /// for `n` one-second samples.
-    fn drive(
-        c: &mut Ctl,
-        pool: &mut usize,
-        ambient: f64,
-        idle: f64,
-        n: usize,
-    ) -> Vec<(usize, usize)> {
+    /// Drives the controller with a constant raw ambient for `n` one-second samples.
+    fn drive(c: &mut Ctl, pool: &mut usize, ambient: f64, n: usize) -> Vec<(usize, usize)> {
         let mut changes = vec![];
         for i in 0..n {
-            if let Some(p) = c.step(ambient, idle, 0.0, 0, *pool) {
+            if let Some(p) = c.step(ambient, *pool) {
                 changes.push((i, p));
                 *pool = p;
             }
@@ -3199,18 +3021,17 @@ pub(crate) mod tests {
         let mut c = Ctl::new(14, 0.0);
         let mut pool = 14;
         // 5 ungoverned busy threads: nothing happens before the shrink dwell, then 14 - 5 = 9.
-        // The machine is contended throughout (no core idle).
-        let ch = drive(&mut c, &mut pool, 5.0, 0.0, 120);
+        let ch = drive(&mut c, &mut pool, 5.0, 120);
         assert!(ch[0].0 + 1 >= SHRINK_DWELL as usize, "{ch:?}");
         assert_eq!(pool, 9);
         // Outside load is one more tenant: two tenants, so governed work keeps half the cores
         // however much the outside wants (10 or 20 busy threads).
-        drive(&mut c, &mut pool, 10.0, 0.0, 120);
+        drive(&mut c, &mut pool, 10.0, 120);
         assert_eq!(pool, 7);
-        assert!(drive(&mut c, &mut pool, 20.0, 0.0, 60).is_empty());
+        assert!(drive(&mut c, &mut pool, 20.0, 60).is_empty());
         assert_eq!(pool, 7);
         // Ambient gone: back to the nominal size, growth slower than shrinking.
-        let ch = drive(&mut c, &mut pool, 0.0, 0.0, 300);
+        let ch = drive(&mut c, &mut pool, 0.0, 300);
         assert_eq!(pool, 14);
         assert!(ch[0].0 + 1 >= GROW_DWELL as usize, "{ch:?}");
     }
@@ -3219,7 +3040,7 @@ pub(crate) mod tests {
     fn without_outside_load_the_pool_is_the_whole_machine() {
         let mut c = Ctl::new(24, 0.0);
         let mut pool = 24;
-        assert!(drive(&mut c, &mut pool, 0.0, 0.0, 300).is_empty());
+        assert!(drive(&mut c, &mut pool, 0.0, 300).is_empty());
         assert_eq!((pool, c.target()), (24, 24));
     }
 
@@ -3232,7 +3053,7 @@ pub(crate) mod tests {
         for i in 0..2000 {
             x = x.wrapping_mul(1103515245).wrapping_add(12345);
             let noise = ((x >> 16) % 31) as f64 / 10.0 - 1.5;
-            if let Some(p) = c.step(3.0 + noise, 0.0, 0.0, 0, pool) {
+            if let Some(p) = c.step(3.0 + noise, pool) {
                 changes.push((i, p));
                 pool = p;
             }
@@ -3256,7 +3077,7 @@ pub(crate) mod tests {
             } else {
                 1.0
             };
-            assert_eq!(c.step(a, 0.0, 0.0, 0, pool), None, "sample {i}");
+            assert_eq!(c.step(a, pool), None, "sample {i}");
         }
         assert_eq!(pool, 14);
     }
@@ -3265,159 +3086,7 @@ pub(crate) mod tests {
     fn baseline_is_not_pressure() {
         let mut c = Ctl::new(14, 2.5);
         let mut pool = 14;
-        assert!(drive(&mut c, &mut pool, 2.5, 0.0, 120).is_empty());
-    }
-
-    /// `drive` with governed work using `ours` cores of the `granted` CPUs it holds.
-    fn drive_held(
-        c: &mut Ctl,
-        pool: &mut usize,
-        (ambient, idle, ours, granted): (f64, f64, f64, usize),
-        n: usize,
-    ) -> Vec<(usize, usize)> {
-        (0..n)
-            .filter_map(|i| {
-                let p = c.step(ambient, idle, ours, granted, *pool)?;
-                *pool = p;
-                Some((i, p))
-            })
-            .collect()
-    }
-
-    #[test]
-    fn outside_load_costs_nothing_while_governed_tasks_leave_cores_idle() {
-        // 14 cores: 5 outside, 10 CPUs granted using 5 cores, 4 idle. No one waits for a CPU, and
-        // the cores the outside uses are ones governed tasks hold but don't use.
-        let mut c = Ctl::new(14, 0.0);
-        assert!(!c.contended(), "a server starts from an idle machine");
-        let mut pool = 14;
-        assert!(drive_held(&mut c, &mut pool, (5.0, 4.0, 5.0, 10), 600).is_empty());
-        assert_eq!(pool, 14);
-        // Under a core idle is contention: then the outside gets what it uses, as before.
-        drive_held(&mut c, &mut pool, (5.0, 0.5, 5.0, 10), 120);
-        assert_eq!(pool, 9);
-    }
-
-    #[test]
-    fn work_that_uses_what_it_holds_gets_the_share_that_the_outside_leaves() {
-        // 14 cores, 5 outside: governed work that keeps its CPUs busy can use 9 without making
-        // anyone wait, idle or not. Nothing held yet counts the same: a CPU granted is a core used.
-        for (ours, granted) in [(0.0, 0), (6.0, 6), (9.0, 9)] {
-            let mut c = Ctl::new(14, 0.0);
-            let mut pool = 14;
-            let idle = 14.0 - 5.0 - ours;
-            drive_held(&mut c, &mut pool, (5.0, idle, ours, granted), 120);
-            assert_eq!(pool, 9, "{ours} of {granted}");
-            // Steady demand: it stays there.
-            let ch = drive_held(&mut c, &mut pool, (5.0, idle, ours, granted), 600);
-            assert!(ch.is_empty(), "{ours} of {granted}: {ch:?}");
-        }
-    }
-
-    #[test]
-    fn a_configured_pool_measures_idle_cores_on_the_whole_machine() {
-        // `--pool 8 --feedback` on 16 cores: busy time is the machine's, so idle is too.
-        let mut s = Server::new(8, 0);
-        (s.cores, s.feedback) = (16, true);
-        for _ in 0..120 {
-            s.feed(8.0, 0.0, 0.0); // 8 outside, 8 idle: no one waits
-        }
-        assert_eq!(s.pool, 8);
-        for _ in 0..120 {
-            s.feed(16.0, 0.0, 0.0); // the machine is full: the outside gets its share
-        }
-        assert_eq!(s.pool, 4);
-    }
-
-    #[test]
-    fn a_shrunk_pool_grows_into_idle_cores_while_the_outside_load_stays() {
-        let mut c = Ctl::new(14, 0.0);
-        let mut pool = 14;
-        drive(&mut c, &mut pool, 5.0, 0.0, 120);
-        assert_eq!(pool, 9);
-        // Governed tasks use 6 cores of the 9 they hold, and 3 go idle: at 2/3 of a core per CPU,
-        // 4.5 more CPUs fit them (no faster than growth's dwell), though the outside keeps its 5.
-        let ch = drive_held(&mut c, &mut pool, (5.0, 3.0, 6.0, 9), 300);
-        assert!(ch[0].0 + 1 >= GROW_DWELL as usize, "{ch:?}");
-        assert_eq!(ch, [(ch[0].0, 13)]);
-    }
-
-    #[test]
-    fn nice_and_idle_scheduling_yield_by_the_kernels_weights() {
-        // Linux CFS: a nice-n task has weight w(n) against nice 0's 1024; SCHED_IDLE next to none.
-        assert_eq!(yield_share(0, 0), 0.0);
-        assert_eq!(yield_share(-5, 0), 0.0);
-        assert_eq!(yield_share(0, 3), 0.0, "SCHED_BATCH keeps nice 0's weight");
-        assert!((yield_share(19, 0) - (1.0 - 15.0 / 1024.0)).abs() < 1e-9);
-        assert!((yield_share(1, 0) - (1.0 - 820.0 / 1024.0)).abs() < 1e-9);
-        assert_eq!(yield_share(0, 5), 1.0);
-        assert_eq!(yield_share(19, 5), 1.0);
-    }
-
-    #[test]
-    fn a_background_process_counts_as_yielding_and_a_normal_one_does_not() {
-        // One at a time, a process burns 0.3 s of its own CPU and stops itself, at the platform's
-        // background priority (macOS background QoS; Linux nice 19), then at normal priority. It
-        // is read once stopped, so how fast it got there (a loaded machine) doesn't matter.
-        let burn = r#"1 while (times)[0] < 0.3; kill "STOP", $$"#;
-        #[cfg(target_os = "macos")]
-        let bg = ["taskpolicy", "-b", "perl", "-e", burn];
-        #[cfg(target_os = "linux")]
-        let bg = ["nice", "-n", "19", "perl", "-e", burn];
-        let mut seen = vec![];
-        for argv in [&bg[..], &["perl", "-e", burn][..]] {
-            let mut child = Command::new(argv[0]).args(&argv[1..]).spawn().unwrap();
-            let pid = child.id() as i32;
-            let mut st = 0;
-            assert_eq!(unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED) }, pid);
-            assert!(libc::WIFSTOPPED(st), "{argv:?} ended instead of stopping");
-            let table = proc_table();
-            let yields: f64 = yield_counters(&table, &Default::default())
-                .iter()
-                .filter(|(k, _)| k.0 == pid)
-                .map(|(_, (cpu, share))| cpu * share)
-                .sum();
-            seen.push((table[&pid].1, yields));
-            child.kill().unwrap();
-            child.wait().unwrap();
-        }
-        let [(bg_cpu, bg_yield), (fg_cpu, fg_yield)] = seen[..] else {
-            unreachable!()
-        };
-        assert!(bg_cpu >= 0.3 && bg_yield >= 0.9 * bg_cpu, "{seen:?}");
-        assert!(fg_cpu >= 0.3 && fg_yield <= 0.1 * fg_cpu, "{seen:?}");
-    }
-
-    #[test]
-    fn a_linux_thread_is_read_with_its_own_nice_and_policy() {
-        // /proc/<pid>/task/<tid>/stat: fields after the command; utime 300 and stime 100 ticks.
-        let stat = |nice: i64, policy: u32| {
-            let mut f = vec!["0".to_string(); 50];
-            (f[11], f[12]) = ("300".into(), "100".into());
-            (f[16], f[38]) = (nice.to_string(), policy.to_string());
-            format!("42 (a (b) c) {}", f.join(" "))
-        };
-        assert_eq!(thread_counter(&stat(0, 0), 100.0), Some((4.0, 0.0)));
-        let (cpu, share) = thread_counter(&stat(19, 0), 100.0).unwrap();
-        assert!(cpu == 4.0 && (share - (1.0 - 15.0 / 1024.0)).abs() < 1e-9);
-        assert_eq!(thread_counter(&stat(0, 5), 100.0), Some((4.0, 1.0)));
-        assert_eq!(thread_counter("42 (short) R 1 2", 100.0), None);
-    }
-
-    #[test]
-    fn yielding_is_the_cpu_each_thread_used_in_the_interval_at_its_current_priority() {
-        let y = |v: &[(_, _)]| -> Yields { v.iter().copied().collect() };
-        // A nice-19 leader that sleeps, and a nice-0 thread of its that works: nothing yields.
-        let prev = y(&[((7, 7), (100.0, 0.985)), ((7, 8), (50.0, 0.0))]);
-        let cur = y(&[((7, 7), (100.0, 0.985)), ((7, 8), (51.0, 0.0))]);
-        assert_eq!(yielding_rate(&prev, &cur, 1.0), 0.0);
-        // Reniced to idle after 1000 s of CPU: only the last second's use yields, not all of it.
-        let prev = y(&[((9, 9), (1000.0, 0.0))]);
-        let cur = y(&[((9, 9), (1001.0, 1.0))]);
-        assert_eq!(yielding_rate(&prev, &cur, 1.0), 1.0);
-        // A thread seen once has no interval; a counter that went back counts nothing.
-        let cur = y(&[((9, 9), (999.0, 1.0)), ((9, 10), (5.0, 1.0))]);
-        assert_eq!(yielding_rate(&prev, &cur, 1.0), 0.0);
+        assert!(drive(&mut c, &mut pool, 2.5, 120).is_empty());
     }
 
     #[test]
@@ -3907,8 +3576,7 @@ pub(crate) mod tests {
     /// One second of the feedback loop seeing `outside` busy cores that aren't ours.
     fn outside_load(s: &mut Server, outside: f64, secs: usize) {
         for _ in 0..secs {
-            // Outside load here contends for the machine: no core is left idle.
-            if let Some(p) = s.ctl.step(outside, 0.0, 0.0, 0, s.pool) {
+            if let Some(p) = s.ctl.step(outside, s.pool) {
                 s.resize(p);
             }
         }
@@ -5071,8 +4739,6 @@ pub(crate) mod tests {
             "cores_busy",
             "cores_ours",
             "cores_outside",
-            "cores_yielding",
-            "contended",
             "mem_reserved_mb",
             "mem_avail_mb",
             "load1",
