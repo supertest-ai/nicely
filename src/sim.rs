@@ -895,3 +895,12 @@ fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machi
         }
     }
 }
+
+#[test]
+fn sim_a_burst_is_busy_from_the_time_it_was_scheduled_at() {
+    // 13.436 + 20 * 1.0695, less 13.436, over 1.0695, is 19.999999999999996: still quiet by that.
+    let (began, f) = (13.436, 1.0695);
+    let m = Model::Burst(20.0, 0.3, 20.0);
+    assert_eq!(m.rate(4, began + 20.0 * f, began, f), 4.0);
+    assert!(m.rate(4, began, began, f) < 2.0);
+}
