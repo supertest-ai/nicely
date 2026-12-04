@@ -73,6 +73,16 @@ impl App {
         self.selected = Some(ids[next]);
     }
 
+    /// A new snapshot. A selected task that has left takes its selection and detail with it, so
+    /// the next key doesn't open another task's detail.
+    pub fn set_snapshot(&mut self, s: Snapshot) {
+        self.snap = Some(s);
+        self.down = None;
+        if self.selected.is_some_and(|id| self.task(id).is_none()) {
+            (self.selected, self.detail) = (None, false);
+        }
+    }
+
     fn task(&self, id: u64) -> Option<&TaskView> {
         let s = self.snap.as_ref()?;
         s.running.iter().chain(&s.queue).find(|t| t.id == id)
@@ -406,42 +416,44 @@ fn cpu_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
 }
 
 fn mem_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
-    let mut parts = vec![
-        (
-            0,
-            vec![
-                Span::styled(
-                    format!(
-                        "{:.1}/{:.1}G",
-                        s.mem_reserved as f64 / 1000.0,
-                        s.mem_budget as f64 / 1000.0
-                    ),
-                    Style::new()
-                        .fg(OURS)
-                        .patch(fullness(s.mem_reserved as f64, s.mem_budget as f64)),
+    let reserved = (
+        0,
+        vec![
+            Span::styled(
+                format!(
+                    "{:.1}/{:.1}G",
+                    s.mem_reserved as f64 / 1000.0,
+                    s.mem_budget as f64 / 1000.0
                 ),
-                Span::raw(" reserved"),
-            ],
-        ),
-        (3, vec![Span::raw(format!("{} peak", size(peaks(s))))]),
-        (
-            1,
-            vec![Span::raw(format!(
-                "{:.1}G free",
-                s.mem_avail as f64 / 1000.0
-            ))],
-        ),
+                Style::new()
+                    .fg(OURS)
+                    .patch(fullness(s.mem_reserved as f64, s.mem_budget as f64)),
+            ),
+            Span::raw(" reserved"),
+        ],
+    );
+    let peak =
+        (!s.running.is_empty()).then(|| (3, vec![Span::raw(format!("{} peak", size(peaks(s))))]));
+    let free = (
+        1,
+        vec![Span::raw(format!(
+            "{:.1}G free",
+            s.mem_avail as f64 / 1000.0
+        ))],
+    );
+    let pressure = (!s.pressure.is_empty()).then(|| {
         (
             2,
             vec![
                 Span::raw("pressure "),
                 Span::styled(s.pressure.clone(), pressure_style(s)),
             ],
-        ),
-    ];
-    if s.pressure.is_empty() {
-        parts.pop();
-    }
+        )
+    });
+    let mut parts: Vec<_> = [Some(reserved), peak, Some(free), pressure]
+        .into_iter()
+        .flatten()
+        .collect();
     if s.mem_backstop {
         parts.insert(0, (0, vec![backstop_badge()]));
     }
@@ -629,7 +641,7 @@ fn table<'a, T>(
 }
 
 fn widest<'a>(items: impl Iterator<Item = &'a str>) -> u16 {
-    items.map(width).max().unwrap_or(0) as u16
+    items.map(width).max().unwrap_or(0).min(u16::MAX as usize) as u16
 }
 
 /// "Running 2 ───── note ─": a section's title, count and note over a rule.
@@ -744,22 +756,31 @@ pub fn render(f: &mut Frame, app: &App) {
     } else {
         (body, None)
     };
-    let rows = |s: Sec| match s {
-        Sec::Runs => snap.runs.len(),
-        Sec::Running => snap.running.len(),
-        Sec::Queue => snap.queue.len(),
-        Sec::Events => app.events.len(),
-    } as u16;
+    let rows = |s: Sec| {
+        match s {
+            Sec::Runs => snap.runs.len(),
+            Sec::Running => snap.running.len(),
+            Sec::Queue => snap.queue.len(),
+            Sec::Events => app.events.len(),
+        }
+        .min(u16::MAX as usize) as u16
+    };
     let col_head = |s: Sec| u16::from(!compact && s != Sec::Events && rows(s) > 0);
     let need = |s: Sec| {
         let base = 1 + col_head(s) + gap;
         (base + rows(s).min(1), base + rows(s))
     };
-    let order: &[Sec] = if beside.is_some() {
-        &[Sec::Running, Sec::Queue, Sec::Runs]
-    } else {
-        &[Sec::Running, Sec::Queue, Sec::Events, Sec::Runs]
-    };
+    let mut order = vec![Sec::Running, Sec::Queue, Sec::Events, Sec::Runs];
+    if beside.is_some() {
+        order.retain(|s| *s != Sec::Events);
+    }
+    // The selected task's section goes first, so a short pane never hides it.
+    if app
+        .selected
+        .is_some_and(|id| snap.queue.iter().any(|t| t.id == id))
+    {
+        order.swap(0, 1);
+    }
     // Events are the one list that never runs out: they take only what the tasks leave.
     let fair: Vec<(u16, u16)> = order
         .iter()
@@ -1233,8 +1254,7 @@ fn once(rx: &mpsc::Receiver<Result<Msg, String>>, mut app: App, w: u16, h: u16) 
     while snapshots < 2 {
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Ok(Msg::Snapshot(s))) => {
-                app.snap = Some(*s);
-                app.down = None;
+                app.set_snapshot(*s);
                 snapshots += 1;
             }
             Ok(Ok(Msg::Event(e))) => app.push_event(&e),
@@ -1297,8 +1317,7 @@ pub fn main() -> i32 {
         while let Ok(m) = rx.try_recv() {
             match m {
                 Ok(Msg::Snapshot(s)) => {
-                    app.snap = Some(*s);
-                    app.down = None;
+                    app.set_snapshot(*s);
                 }
                 Ok(Msg::Event(e)) => app.push_event(&e),
                 Err(why) => app.down = Some(why),
@@ -1847,7 +1866,10 @@ mod tests {
     #[test]
     fn the_selected_tasks_section_stays_on_a_short_pane() {
         let mut app = fixture();
-        assert!(!text_at(&app, 80, 4).contains("api:test"), "the queue is left out");
+        assert!(
+            !text_at(&app, 80, 4).contains("api:test"),
+            "the queue is left out"
+        );
         app.selected = Some(14);
         let s = text_at(&app, 80, 4);
         assert!(s.contains("web:vitest"), "the selected task is shown:\n{s}");
