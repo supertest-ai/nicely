@@ -352,7 +352,7 @@ fn want(
         mem_per_worker: spec.per,
         mem_fixed: spec.fixed,
     };
-    let hist_mb = history::estimate(h, want.mem_fixed, want.mem_per_worker);
+    let hist_mb = history::estimate(h, want.mem_fixed, want.mem_per_worker, want.cpu_max);
     if let Some(mb) = hist_mb {
         if per_worker {
             want.mem_per_worker = mb;

@@ -230,7 +230,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let key = key.or(moon_target).unwrap_or_else(|| cmd.join(" "));
     let hist = history::load(&key);
     let per_worker = want.mem_per_worker > 0;
-    let hist_mb = history::estimate(&hist, want.mem_fixed, want.mem_per_worker);
+    let hist_mb = history::estimate(&hist, want.mem_fixed, want.mem_per_worker, want.cpu_max);
     if let Some(mb) = hist_mb {
         if per_worker {
             want.mem_per_worker = mb;
@@ -1098,7 +1098,8 @@ pub(crate) mod history {
     /// run used past that, over its workers. None without history. The max, not a p90: over 10
     /// runs a p90 is the 9th value, so one spike in ten would be ignored and then OOM-killed the
     /// next time it happens.
-    pub fn estimate(h: &[Run], fixed: usize, per: usize) -> Option<usize> {
+    pub fn estimate(h: &[Run], fixed: usize, per: usize, hi: usize) -> Option<usize> {
+        let _ = hi;
         let (per_worker, declared) = if per > 0 { (true, per) } else { (false, fixed) };
         let h: Vec<&Run> = h.iter().filter(|r| r.mb > 0).collect(); // measured runs only
         // Without a finished run or a kill, what failed runs used (they may have stopped early)
@@ -1306,19 +1307,22 @@ mod tests {
             killed,
             dur_ms: 0,
         };
-        assert_eq!(history::estimate(&[], 0, 1), None);
-        assert_eq!(history::estimate(&[run(4, 800, false)], 0, 1), Some(250));
-        assert_eq!(history::estimate(&[run(1, 800, false)], 0, 0), Some(1000));
+        assert_eq!(history::estimate(&[], 0, 1, 1), None);
+        assert_eq!(history::estimate(&[run(4, 800, false)], 0, 1, 1), Some(250));
+        assert_eq!(
+            history::estimate(&[run(1, 800, false)], 0, 0, 1),
+            Some(1000)
+        );
         // One spike among ten runs still counts.
         let h: Vec<_> = (0..9)
             .map(|_| run(1, 100, false))
             .chain([run(1, 400, false)])
             .collect();
-        assert_eq!(history::estimate(&h, 0, 0), Some(500));
+        assert_eq!(history::estimate(&h, 0, 0, 1), Some(500));
         // A killed run's guess counts only until a run finishes.
-        assert_eq!(history::estimate(&[run(1, 300, true)], 0, 0), Some(375));
+        assert_eq!(history::estimate(&[run(1, 300, true)], 0, 0, 1), Some(375));
         assert_eq!(
-            history::estimate(&[run(1, 300, true), run(1, 200, false)], 0, 0),
+            history::estimate(&[run(1, 300, true), run(1, 200, false)], 0, 0, 1),
             Some(250)
         );
     }
@@ -1337,11 +1341,18 @@ mod tests {
         // `--mem 3000M --mem-per-worker 100M`: a 3500 MB peak at 2 workers is 250 MB each beyond
         // the 3000 fixed, so 313 with the quarter, not 1750 each on top of the 3000 again.
         assert_eq!(
-            history::estimate(&[run(2, 3500, false)], 3000, 100),
+            history::estimate(&[run(2, 3500, false)], 3000, 100, 2),
             Some(313)
         );
         // A failed run within its declaration at its width (3200 MB at 2) raises nothing.
-        assert_eq!(history::estimate(&[run(2, 2500, true)], 3000, 100), None);
+        assert_eq!(history::estimate(&[run(2, 2500, true)], 3000, 100, 2), None);
+        // Its fixed part may be less than declared: 1500 MB at 2 may all be its workers', so at
+        // its widest (16) it may need 750 each, not 0. What's safe at every width it may get:
+        // 1500/2 less the declared 3000 spread over 16 (562.5), plus the quarter.
+        assert_eq!(
+            history::estimate(&[run(2, 1500, false)], 3000, 250, 16),
+            Some(704)
+        );
     }
 
     #[test]
@@ -1358,31 +1369,31 @@ mod tests {
         // 3000 MB at 8 workers, then killed at 2 (its guess: twice the 1407 MB cap). Per worker,
         // the run at 8 says nothing about 2: its footprint needn't shrink with its workers.
         let h = [run(8, 3000, false), run(2, 2814, true)];
-        assert_eq!(history::estimate(&h, 0, 1), Some(1759));
+        assert_eq!(history::estimate(&h, 0, 1, 1), Some(1759));
         // A run that finished at 2 afterwards settles it.
         let h = [run(8, 3000, false), run(2, 2814, true), run(2, 1000, false)];
-        assert_eq!(history::estimate(&h, 0, 1), Some(625)); // 500 per worker at 2
+        assert_eq!(history::estimate(&h, 0, 1, 1), Some(625)); // 500 per worker at 2
         // A run that finished at 8 afterwards doesn't: 8 says nothing per worker about 2.
         let h = [run(2, 2814, true), run(8, 3000, false)];
-        assert_eq!(history::estimate(&h, 0, 1), Some(1759));
+        assert_eq!(history::estimate(&h, 0, 1, 1), Some(1759));
         // Failed runs alone never lower its declaration (they may have stopped early)...
         let mut early = run(1, 46, false);
         early.failed = true;
-        assert_eq!(history::estimate(&[early], 500, 0), None);
+        assert_eq!(history::estimate(&[early], 500, 0, 1), None);
         // ...but what they used is a floor: ten red runs at 2000 MB still need 2000 MB.
         let mut red = run(1, 2000, false);
         red.failed = true;
-        assert_eq!(history::estimate(&[red, early], 500, 0), Some(2500));
+        assert_eq!(history::estimate(&[red, early], 500, 0, 1), Some(2500));
         // Nor does one that failed or was stopped at 2: it never showed the task fits.
         let mut stopped = run(2, 98, false);
         stopped.failed = true;
         assert_eq!(
-            history::estimate(&[run(2, 2814, true), stopped], 0, 1),
+            history::estimate(&[run(2, 2814, true), stopped], 0, 1, 1),
             Some(1759)
         );
         // A kill after a finished run: it grew. Not ignored until the finished run ages out.
         let h = [run(1, 200, false), run(1, 600, true)];
-        assert_eq!(history::estimate(&h, 0, 0), Some(750));
+        assert_eq!(history::estimate(&h, 0, 0, 1), Some(750));
     }
 
     #[test]
