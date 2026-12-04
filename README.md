@@ -58,17 +58,22 @@ the whole machine is doing.
 
 `nicely serve --sched group` is the recommended mode:
 
-- **Rigid requests.** A task asks for its full width (the top of `--cpus`) and waits for it, rather
-  than start narrow because governed work is busy at that moment: a worker count can't change
-  mid-run. The one exception is a task wider than the governed share while outside load has shrunk
-  the pool (`--feedback`): it starts at the share's width instead of waiting for the outside load to
-  go. Its memory grant stays that of its full width, so a command that ignores `{cpus}` runs slower,
-  not killed.
-- **EASY backfilling** (Lifka 1995). Tasks start in order while each one's request fits. When the
-  head of the queue doesn't fit, it gets a reservation: the earliest time, from running tasks'
-  expected ends, by which enough CPUs and memory come back. A later task may start now only if it's
-  expected to end before that time, or fits in what the head won't need. A task with no duration
-  history never jumps the head on time, so the head can't be starved.
+- **Work-conserving.** A task asking for a range (`--cpus 2..8`) starts at the widest width that
+  fits, as soon as its minimum does, rather than leave free CPUs idle waiting for its top. A task
+  asking for one width (`--cpus 4`) is rigid: it waits for all of it. A range's memory follows the
+  width it got, never less than its minimum's; a single width keeps the memory of its declared
+  width even when narrowed (below), so a command that ignores `{cpus}` runs slower, not killed.
+- **Learned widths.** Each run records its CPU time. A grant is capped at the cores the task's
+  history says it uses (CPU time over wall time, the highest of its recent runs, plus 25%, as for
+  memory), never below its minimum: a test suite that only ever keeps 2 cores busy isn't handed
+  10. A run that uses all it was given raises the cap by a quarter next time.
+- **EASY backfilling** (Lifka 1995). Tasks start in order while each one's minimum fits. When the
+  head of the queue's doesn't, it gets a reservation: the earliest time, from running tasks'
+  expected ends, by which enough CPUs and memory come back. A later task may start now, at the
+  widest width that fits, only if it's then expected to end before that time; or at the widest
+  width that fits in what the head won't need. So CPUs stay idle only while every waiting task
+  would delay the head. A task with no duration history never jumps the head on time, so the head
+  can't be starved.
 - **Runs finish in arrival order.** Each `moon run` (or `NICELY_GROUP`) is a run. Runs are ordered
   oldest first, and within a run the longest expected task goes first (Graham's LPT rule). So one
   agent's check isn't stretched by another's small tasks filling every gap.
@@ -78,8 +83,8 @@ the whole machine is doing.
 - **Backstops.**
   - `--feedback` treats work outside nicely as one more tenant: the pool shrinks by the CPU it
     uses, but never below half the machine, so governed work keeps an equal share under sustained
-    outside load. A rigid request wider than the current pool starts at the pool's width rather
-    than waiting for it to regrow; group order still decides who goes first. Memory stays strict.
+    outside load. A request wider than the current pool starts at the pool's width rather than
+    waiting for it to regrow; group order still decides who goes first. Memory stays strict.
   - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
     some avg10 ≥ 20%).
 
@@ -124,7 +129,7 @@ nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K
 
 | Flag | Meaning |
 |---|---|
-| `--cpus 2..6` | The width range. With `--sched easy` or `group` the task waits for the top of the range, so make that the task's knee: the worker count past which it stops getting faster. |
+| `--cpus 2..6` | The width range: the task gets anywhere in it, by what's free and what its history says it uses. Make the top the task's knee (the worker count past which it stops getting faster) and the bottom the narrowest worth starting at. A single width (`--cpus 4`) is rigid. |
 | `--mem-per-worker 450M` | Memory per worker. The grant's workers are min(CPUs, memory ÷ per-worker). |
 | `--mem 2G` | Memory for the whole task (a single-threaded tool, or one with a fixed footprint). |
 | `--class gate` | `interactive`, `gate` or `background` (default, or `NICELY_CLASS`). |
@@ -240,7 +245,11 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   pays off when memory or contention would otherwise fail runs. In our tests that was three
   concurrent full checks on a 24-core, 12 GB budget: ungoverned and simply-gated runs failed
   almost every time with OOM kills, and governed runs failed none, but each one took longer.
-- **Knees are declared by hand** for now. The event record exists so they can be measured.
+- **Knees are declared by hand**, and only capped by measurement: the learned cap is average
+  cores, which understates a task with serial phases and parallel bursts. The event record has
+  width against duration to measure knees with.
+- **Starting narrow is final.** A task that starts at its minimum because that's what's free stays
+  there after more CPUs come back. A range's bottom is what it may be started at.
 - **Backfilling needs duration history.** A task's first run never jumps the head on time.
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.
@@ -258,7 +267,8 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   in scheduling the IBM SP2 with backfilling", IEEE TPDS 12(6), 2001. Why one reservation, and why
   overestimated runtimes are fine.
 - W. Cirne and F. Berman, "Using moldability to improve the performance of supercomputer jobs",
-  JPDC 62(10), 2002. Choosing a job's width at start: the next step after declared knees.
+  JPDC 62(10), 2002. Choosing a job's width at start. Waiting for the width that finishes the head
+  soonest did no better than starting at what's free in our simulation, and left CPUs idle.
 - A. Ghodsi et al., "Dominant Resource Fairness", NSDI 2011. Fair shares over CPU and memory
   together.
 - M. Chowdhury, Y. Zhong and I. Stoica, "Efficient coflow scheduling with Varys", SIGCOMM 2014. A run
