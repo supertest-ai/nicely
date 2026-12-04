@@ -2966,6 +2966,9 @@ fn main() {
             BufReader::new(s).read_line(&mut line).unwrap();
             match serde_json::from_str(&line) {
                 Ok(snapshot::Line::Snapshot(snap)) => {
+                    // This shell's governing beside the server's snapshot.
+                    let mut snap = serde_json::to_value(&snap).unwrap();
+                    snap["governing"] = config::report().0;
                     println!("{}", serde_json::to_string_pretty(&snap).unwrap())
                 }
                 _ => {
@@ -2994,6 +2997,7 @@ fn main() {
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             print!("{out}");
+            println!("{}", config::report().1);
         }
         Some(a) if a.starts_with("--") => exit(wrapper::main(&args, nproc)),
         Some("cpu") => {

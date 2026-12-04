@@ -91,6 +91,21 @@ pub fn current() -> (bool, Source) {
     })
 }
 
+/// For `nicely status`: `{"on", "from"}` for `--json`, and a line of text.
+pub fn report() -> (serde_json::Value, String) {
+    let (on, from) = current();
+    let (from, why) = match from {
+        Source::Env => {
+            let v = std::env::var_os("NICELY").unwrap_or_default();
+            ("env", format!("NICELY={}", v.to_string_lossy()))
+        }
+        Source::Config => ("config", format!("govern in {}", path().display())),
+        Source::Default => ("default", "default".into()),
+    };
+    let line = format!("governing: {} ({why})", if on { "on" } else { "off" });
+    (serde_json::json!({"on": on, "from": from}), line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
