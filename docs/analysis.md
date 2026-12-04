@@ -258,6 +258,8 @@ the backstop's:
 WITH s AS (
   SELECT t, pool_reason, mem_backstop, cpus_pool::DOUBLE AS pool,
          pool_target::DOUBLE AS target, cpus_nominal - cpus_pool AS shrunk_by,
+         CASE WHEN pool_target > cpus_pool THEN 'above' WHEN pool_target < cpus_pool THEN 'below'
+              ELSE 'at' END AS target_vs_pool,
          cores_competing_ema::DOUBLE AS competing, cores_yielding::DOUBLE AS yielding
   FROM ev WHERE kind = 'sample' AND pool_reason IS NOT NULL
 ),
@@ -266,14 +268,15 @@ w AS (
          coalesce(json_extract_string(to_json(wait_by), '$.backstop')::BIGINT, 0) AS backstop_ms
   FROM ev WHERE kind = 'task' AND ran AND wait_ms > 0 AND arrival_ms IS NOT NULL
 )
-SELECT pool_reason, mem_backstop, count(DISTINCT s.t) AS samples, count(*) AS task_samples,
+SELECT pool_reason, target_vs_pool, mem_backstop,
+       count(DISTINCT s.t) AS samples, count(*) AS task_samples,
        round(avg(pool), 1) AS pool, round(avg(target), 1) AS pool_target,
        round(avg(shrunk_by), 1) AS pool_shrunk_by,
        round(avg(competing), 1) AS competing_cores,
        round(avg(yielding), 1) AS yielding_cores,
        round(avg(backstop_ms::DOUBLE / wait_ms), 2) AS backstop_share_of_wait
 FROM s JOIN w ON s.t BETWEEN w.arrived AND w.started
-GROUP BY pool_reason, mem_backstop
+GROUP BY pool_reason, target_vs_pool, mem_backstop
 ORDER BY task_samples DESC;
 ```
 
@@ -285,12 +288,14 @@ task held by the CPU backstop early in its wait, then waiting in a whole pool, g
 to the samples of both. Compare rows for where backstop waiting goes with which controller state,
 and read each row with its other columns:
 - `mem_backstop`: whether memory pressure was on at those samples.
+- `target_vs_pool`: whether the target was `above`, `below` or `at` the pool, so samples on either
+  side of it don't average out into one row.
 - `pool`, `pool_target` and `pool_shrunk_by`: the pool's actual size then, the size the controller
   wanted, and how far below the machine the pool was. With
   feedback off (`server_start`'s `feedback`) the pool never moves, and `pool_reason` says only what
   the controller would want.
-- `band_hold`: the target sat within the band of the pool, above or below it, so the pool didn't
-  move; `pool_target` against `pool` says which way it would have.
+- `band_hold`: the target sat within the band of the pool, so the pool didn't move;
+  `target_vs_pool` says which way it would have.
 - `nominal` with `pool_shrunk_by` above 0: the pool was still growing back (growth waits its
   dwell).
 
