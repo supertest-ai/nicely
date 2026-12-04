@@ -2,7 +2,8 @@
 //! jobserver mode:
 //!
 //! `nicely serve` owns a pool of tokens (default: core count). `nicely run -n N --class C -- cmd`
-//! asks for up to N tokens and runs `cmd` with `MAKEFLAGS=-j --jobserver-auth=fifo:PATH`, where PATH
+//! asks for up to N tokens and runs `cmd` with
+//! `MAKEFLAGS=-j --jobserver-fds=R,W --jobserver-auth=fifo:PATH` (see `jobserver_flags`), where PATH
 //! is a private fifo holding the lease's tokens minus the implicit one. The server rebalances
 //! leases every tick by weight (interactive 4, gate 2, background 1): it tops up leases below their
 //! share from free pool tokens and takes back only *free* tokens (never kills) from leases above it.
@@ -11,7 +12,8 @@
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
 //! private fifo of up to N tokens, never more than the task's grant (NICELY_CPUS, else the available
 //! CPUs), because the task's grant and history already cover its process tree. A guardian process
-//! stops the command's group and removes the fifo if `nicely run` dies first.
+//! stops the command's group (SIGTERM, then SIGKILL after `STOP_GRACE`) and removes the fifo if
+//! `nicely run` dies first.
 //!
 //! Priority reserve (`--reserve R`): an implicit token can't be taken back, so an interactive lease
 //! arriving at a full pool would wait for a whole lease to end. Instead it is admitted at once with

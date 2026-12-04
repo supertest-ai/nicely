@@ -61,9 +61,12 @@ the whole machine is doing.
   task gets 2, and leaving out `-n` gets the fewer of the available CPUs and the grant. The task's
   grant and history already cover its process tree, as with nested wrappers; a lease queued at
   the server would wait on CPUs its own task holds. If `nicely run` is killed or CMD can't start,
-  a guardian process stops CMD's process group (SIGTERM, as the server does for a lease) and
-  removes the fifo. A fifo path with whitespace is passed as an inherited descriptor
-  (`--jobserver-auth=R,W`), because `MAKEFLAGS` is split on spaces.
+  a guardian process stops CMD's process group (SIGTERM, then SIGKILL after 2 s) and removes the
+  fifo once the group is gone; if the guardian is killed too, the enclosing task removes the fifo
+  when it ends. `MAKEFLAGS` names the jobserver twice, for leases and private jobservers alike: as
+  an inherited descriptor (`--jobserver-fds=R,W`, all GNU Make 3.81 reads), then as the fifo
+  (`--jobserver-auth=fifo:PATH`, which GNU Make 4.4, Cargo and Ninja take). `MAKEFLAGS` is split on
+  spaces, so a fifo path with whitespace is named by descriptor there too (`--jobserver-auth=R,W`).
 
 ### Scheduling
 
