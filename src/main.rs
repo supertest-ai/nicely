@@ -171,72 +171,9 @@ fn yielding_rate(prev: &Yields, cur: &Yields, dt: f64) -> f64 {
 
 /// pid -> (ppid, own + reaped children CPU seconds, memory KB, process group), for this user's
 /// processes.
-#[allow(deprecated)]
 pub(crate) fn proc_table() -> HashMap<i32, (i32, f64, u64, i32)> {
-    let mut t = HashMap::new();
-    #[cfg(target_os = "macos")]
-    {
-        let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
-        unsafe { libc::mach_timebase_info(&mut tb) };
-        let tick = tb.numer as f64 / tb.denom as f64 / 1e9;
-        let mut pids = vec![0i32; 8192];
-        let n =
-            unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32) };
-        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        for &pid in pids[..n.max(0) as usize].iter().rev() {
-            let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-            let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-            if unsafe {
-                libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), bsz)
-            } == bsz
-                && unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) }
-                    == 0
-            {
-                let ticks = ru.ri_user_time
-                    + ru.ri_system_time
-                    + ru.ri_child_user_time
-                    + ru.ri_child_system_time;
-                t.insert(
-                    pid,
-                    (
-                        bi.pbi_ppid as i32,
-                        ticks as f64 * tick,
-                        ru.ri_phys_footprint >> 10,
-                        bi.pbi_pgid as i32,
-                    ),
-                );
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-        let page_kb = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024;
-        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let f: Vec<&str> = stat[stat.rfind(')').map_or(0, |i| i + 2)..]
-                .split(' ')
-                .collect();
-            if f.len() > 14 {
-                let n = |i: usize| f[i].parse::<f64>().unwrap_or(0.0);
-                t.insert(
-                    pid,
-                    (
-                        n(1) as i32,
-                        (n(11) + n(12) + n(13) + n(14)) / hz,
-                        n(21) as u64 * page_kb,
-                        n(2) as i32,
-                    ),
-                );
-            }
-        }
-    }
-    t
+    let table = runtime::sampler::full_proc_table();
+    runtime::sampler::process_usage(&table)
 }
 
 /// Request fields are space-separated: whitespace, `%` and control bytes in a label are %XX.

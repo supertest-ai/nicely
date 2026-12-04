@@ -213,6 +213,25 @@ pub fn full_proc_table() -> HashMap<ProcKey, ProcEntry> {
     t
 }
 
+pub(crate) fn process_usage(
+    table: &HashMap<ProcKey, ProcEntry>,
+) -> HashMap<i32, (i32, f64, u64, i32)> {
+    table
+        .values()
+        .map(|entry| {
+            (
+                entry.key.pid,
+                (
+                    entry.ppid,
+                    entry.own_cpu + entry.reaped_cpu,
+                    entry.rss_kb,
+                    entry.pgid,
+                ),
+            )
+        })
+        .collect()
+}
+
 /// Reads the `ProcKey { pid, start_time }` for a single PID (if alive and readable).
 #[allow(deprecated)]
 pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
@@ -374,15 +393,7 @@ impl Sampler {
 
         // Convert `union_cur` pids to skip-set for macOS yielding QoS counters (strictly outside U).
         let skip_pids: HashSet<i32> = union_cur.iter().map(|k| k.pid).collect();
-        let legacy_table: HashMap<i32, (i32, f64, u64, i32)> = cur_table
-            .values()
-            .map(|e| {
-                (
-                    e.key.pid,
-                    (e.ppid, e.own_cpu + e.reaped_cpu, e.rss_kb, e.pgid),
-                )
-            })
-            .collect();
+        let legacy_table = process_usage(&cur_table);
         let cur_yielding = crate::yield_counters(&legacy_table, &skip_pids);
 
         let (dt_ms, busy_mc, ours_mc, yielding_mc, per_root) = match &self.prev {
