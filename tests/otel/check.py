@@ -31,16 +31,27 @@ CANARY = "canary-"  # every plain label in the fixture contains it, and nothing 
 LABELS = {"task", "run", "group"}
 NUMBERS = {
     "t", "cpus_min", "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms", "est_mem_mb",
-    "width", "mem_mb", "wait_ms", "start_ms", "duration_ms", "peak_mb", "cpu_ms", "exit", "tasks",
-    "finish_ms", "cpus_nominal", "cpus_pool", "cpus_granted", "cores_busy", "cores_ours",
-    "cores_outside", "cores_yielding", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1",
-    "psi_cpu_pct", "running", "queued",
+    "width", "mem_mb", "wait_ms", "arrival_ms", "start_ms", "duration_ms", "peak_mb", "cpu_ms",
+    "peak_mc", "exit", "tasks", "finish_ms", "cpus_nominal", "cpus_pool", "cpus_granted",
+    "cores_busy", "cores_ours", "cores_outside", "cores_yielding", "cores_competing_ema",
+    "pool_target", "pool_dwell", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1",
+    "psi_cpu_pct", "running", "queued", "pool_at_grant", "free_at_grant", "free_mc_at_grant",
+    "behind", "room_cpus", "room_mc", "mem_room_mb", "mem_floor_cpus", "share", "cap",
+    "head_reserved_ms", "hist_peak_mc", "initial_charge_mc", "final_charge_mc", "pred_ms",
+    "pred_knee", "protocol", "pid", "reserve", "baseline", "governed_share_floor", "idle_exit_s",
+    "shrink_dwell", "grow_dwell", "band", "ema_alpha",
 }
-BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop"}
+BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop", "clamped", "feedback"}
 ENUMS = {
     "class": r"interactive|gate|background",
     "enforce": r"cgroup|watchdog",
     "pressure": r"normal|warn|critical|unknown|psi [0-9]+(\.[0-9]+)?%",
+    "cap_reason": r"declared|history_peak|memory_funded|pool|none",
+    "backfill_kind": r"on_time|spare|unused",
+    "charge_rule": r"v0_whole|v1_peak",
+    "pool_reason": r"nominal|competing_share|floor|band_hold",
+    "sched": r"fifo|easy|group",
+    "version": r"[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?",
 }
 KINDS = {"task", "run_start", "run_finish", "sample", "server_start"}
 WAIT_REASONS = {"cpu", "mem", "reservation", "backstop", "priority", "unknown", "parent"}
@@ -48,14 +59,24 @@ ALLOW = {
     "task": LABELS | {
         "class", "cpus_min", "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms",
         "est_mem_mb", "enforce", "ran", "width", "mem_mb", "backfill", "wait_ms", "wait_by",
-        "start_ms", "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed",
+        "arrival_ms", "start_ms", "duration_ms", "peak_mb", "cpu_ms", "peak_mc", "exit", "oom",
+        "clean", "reclaimed", "pool_at_grant", "free_at_grant", "free_mc_at_grant", "behind",
+        "room_cpus", "room_mc", "mem_room_mb", "mem_budget_mb", "mem_floor_cpus", "share", "cap",
+        "cap_reason", "backfill_kind", "head_reserved_ms", "hist_peak_mc", "initial_charge_mc",
+        "final_charge_mc", "charge_rule", "pred_ms", "pred_knee", "clamped",
     },
     "run_start": {"group", "run", "class"},
     "run_finish": {"group", "run", "class", "tasks", "start_ms", "finish_ms", "duration_ms"},
     "sample": {
         "cpus_nominal", "cpus_pool", "cpus_granted", "cores_busy", "cores_ours", "cores_outside",
-        "cores_yielding", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct",
-        "pressure", "mem_backstop", "running", "queued",
+        "cores_yielding", "cores_competing_ema", "pool_target", "pool_reason", "pool_dwell",
+        "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct", "pressure",
+        "mem_backstop", "running", "queued",
+    },
+    "server_start": {
+        "version", "protocol", "pid", "sched", "charge_rule", "feedback", "reserve", "baseline",
+        "mem_budget_mb", "cpus_nominal", "cpus_pool", "pool_reason", "governed_share_floor",
+        "idle_exit_s", "shrink_dwell", "grow_dwell", "band", "ema_alpha",
     },
 }
 
