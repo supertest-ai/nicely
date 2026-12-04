@@ -71,7 +71,10 @@ the whole machine is doing.
   many busy and still stopped short (so a run capped at its limit keeps the cap). So a suite with
   serial phases that once started narrow, or a streak of no-op builds, doesn't hold the next full
   run narrow. A task's expected duration at a width is its history's serial time plus its
-  parallel work over that width (Amdahl), both split out of each run's wall and CPU time.
+  parallel work over that width (Amdahl), both split out of each run's wall and CPU time so that
+  a narrower width is never expected faster than it can be, and never spread wider than its runs
+  were seen to. Only runs that finished count: one that failed or was stopped is recorded as such,
+  and says nothing about how long it takes, what it can use, or that its memory fits.
 - **EASY backfilling** (Lifka 1995). Tasks start in order while each one's minimum fits. When the
   head of the queue's doesn't, it gets a reservation: the earliest time, from running tasks'
   expected ends, by which enough CPUs and memory come back. A later task may start now, at the
@@ -82,9 +85,10 @@ the whole machine is doing.
   even at its widest. So a first run, with no duration to judge by, waits only for a head that
   needs every CPU coming back (or, from a younger run, for one that can use them), and the head
   can't be starved. As in EASY, only the head holds a reservation: a task behind it, even an
-  older run's, may still wait for what a backfill holds. Tasks whose end is unknown (no history,
-  or overdue) count as coming back one at a time, in arrival order; if they end in another order,
-  the head may wait for the one the timeline expected, never longer.
+  older run's, may still wait for what a backfill holds. Tasks whose end is unknown count as
+  coming back one at a time, in arrival order: overdue ones first (they're due any moment), then
+  those with no history after every known end. If they end in another order, the head may wait
+  for the one the timeline expected, never longer.
 - **Runs finish in arrival order.** Each `moon run` (or `NICELY_GROUP`) is a run. Runs are ordered
   oldest first, and within a run the longest expected task goes first (Graham's LPT rule). So one
   agent's check isn't stretched by another's small tasks filling every gap.
@@ -274,7 +278,9 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **Undeclared work is only seen** by the CPU feedback and the memory-pressure backstop.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
-  under-declared one is OOM-killed once before its history catches up.
+  under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
+  kept: an OOM kill that ten wider runs never settled ages out, and the next narrow run may be
+  killed once more.
 - **One user.** The server and its socket are per user; several users on one machine each get
   their own pool.
 

@@ -271,7 +271,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -287,6 +287,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 history::cap(&hist).map_or_else(String::new, |c| format!(" cap={c}")),
                 history::model(&hist)
                     .map_or_else(String::new, |(s, p)| format!(" serial={s} work={p}")),
+                history::spread(&hist).map_or_else(String::new, |w| format!(" spread={w:.1}")),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -535,7 +536,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     history::record(
         &key,
         history::Run {
-            failed: false,
+            failed: !killed && rc != 0,
             workers,
             mb,
             killed,
@@ -1049,7 +1050,7 @@ pub(crate) mod history {
             workers: f.first()?.parse().ok()?,
             mb: f.get(1)?.parse().ok()?,
             killed: f.contains(&"killed"),
-            failed: false,
+            failed: f.contains(&"failed"),
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
@@ -1088,7 +1089,7 @@ pub(crate) mod history {
         let settled = |i: usize| {
             h[i + 1..]
                 .iter()
-                .any(|n| !n.killed && (!per_worker || n.workers <= h[i].workers))
+                .any(|n| !n.killed && !n.failed && (!per_worker || n.workers <= h[i].workers))
         };
         h.iter()
             .enumerate()
@@ -1131,22 +1132,27 @@ pub(crate) mod history {
     /// None without a finished run.
     pub fn model(h: &[Run]) -> Option<(u64, u64)> {
         finished(h)
+            .filter(|r| r.dur_ms > 0) // a line from before durations were recorded
             .map(|r| {
-                let Some(c) = r.cpu_ms else {
+                let (t, workers) = (r.dur_ms as f64, r.workers as f64);
+                let Some(c) = r.cpu_ms.map(|c| c as f64) else {
                     return (r.dur_ms, 0);
                 };
-                let peak = r.peak_mc.map_or(r.workers as f64, |m| m as f64 / 1000.0);
-                let w = (r.workers as f64).min(peak);
-                if w <= 1.0 {
-                    return (r.dur_ms, 0);
+                let w = spread_of(r).unwrap_or(workers);
+                if w <= 1.0 || c > t * workers {
+                    return (r.dur_ms, 0); // one core, or its own threads whatever its width
                 }
-                let s = r.dur_ms as f64 - c as f64 / w;
-                if s < 0.0 {
-                    return (r.dur_ms, 0); // busier than its workers: its own threads, not its width
-                }
-                (s.round() as u64, c)
+                // A peak read as its average (a short run, missed workers) rounds a hair low.
+                ((t - c / w).max(0.0).round() as u64, c as u64)
             })
             .reduce(|(s, p), (s2, p2)| (s.max(s2), p.max(p2)))
+    }
+
+    /// The cores a run's work was spread over at once: its workers, or its peak if fewer.
+    fn spread_of(r: &Run) -> Option<f64> {
+        r.cpu_ms?;
+        let peak = r.peak_mc.map_or(r.workers as f64, |m| m as f64 / 1000.0);
+        Some((r.workers as f64).min(peak))
     }
 
     /// The most cores worth granting it: the most it kept busy at once in a run that had more
@@ -1157,9 +1163,14 @@ pub(crate) mod history {
     /// known, until such a run shows one. So a suite with serial phases started narrow isn't
     /// held there, and a no-op build that never got past one core doesn't cap a full one. Killed
     /// runs only without a finished one.
-    /// The most cores its finished runs' work was seen spread over at once. Stub.
-    pub fn spread(_h: &[Run]) -> Option<f64> {
-        None
+    /// The most cores its finished runs' work was seen spread over at once, so the server never
+    /// expects it to go faster than its history showed: past that width, the model's serial time
+    /// may be work that just didn't spread wider. None without a measured run.
+    pub fn spread(h: &[Run]) -> Option<f64> {
+        finished(h)
+            .filter(|r| r.dur_ms > 0)
+            .filter_map(spread_of)
+            .max_by(f64::total_cmp)
     }
 
     pub fn cap(h: &[Run]) -> Option<f64> {
@@ -1182,13 +1193,13 @@ pub(crate) mod history {
 
     /// Runs that finished.
     fn finished(h: &[Run]) -> impl Iterator<Item = &Run> {
-        h.iter().filter(|r| !r.killed)
+        h.iter().filter(|r| !r.killed && !r.failed)
     }
 
     /// Runs that finished, or every run if none did.
     fn clean(h: &[Run]) -> impl Iterator<Item = &Run> {
-        let any = h.iter().any(|r| !r.killed);
-        h.iter().filter(move |r| !any || !r.killed)
+        let any = h.iter().any(|r| !r.killed && !r.failed);
+        h.iter().filter(move |r| !r.failed && (!any || !r.killed))
     }
 
     pub fn record(key: &str, run: Run) {
@@ -1206,7 +1217,13 @@ pub(crate) mod history {
                     r.cpu_ms
                         .and(r.peak_mc)
                         .map_or_else(String::new, |p| format!(" {p}")),
-                    if r.killed { " killed" } else { "" }
+                    if r.killed {
+                        " killed"
+                    } else if r.failed {
+                        " failed"
+                    } else {
+                        ""
+                    }
                 )
             })
             .collect();

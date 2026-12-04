@@ -1112,7 +1112,10 @@ impl Server {
         let limit = i
             .hist_cap
             .map_or(f64::INFINITY, |c| (c / wrapper::history::HEADROOM).max(1.0));
-        let ms = serial as f64 + work as f64 / (w.max(1) as f64).min(limit);
+        // Never spread wider than its history saw it: past that, serial time may be work that
+        // didn't spread wider.
+        let seen = i.spread.map_or(f64::INFINITY, |s| s.max(1.0));
+        let ms = serial as f64 + work as f64 / (w.max(1) as f64).min(limit).min(seen);
         Duration::try_from_secs_f64(ms / 1000.0).ok()
     }
 
@@ -1143,7 +1146,9 @@ impl Server {
         let mut rest = ids.as_slice();
         while let Some((&head, tail)) = rest.split_first() {
             let now = self.now();
-            let mut ends: Vec<(Option<Instant>, u64, pool::Grant)> = self
+            // Each running task's end, and when it's expected back: overdue ones any moment, but
+            // when exactly is unknown; then those within their time; then those with no duration.
+            let mut ends: Vec<(u8, Option<Instant>, u64, pool::Grant)> = self
                 .tasks
                 .iter()
                 .filter_map(|(&id, t)| {
@@ -1151,13 +1156,17 @@ impl Server {
                     let end = t
                         .started
                         .zip(self.expected(id, g.cpus))
-                        .and_then(|(st, d)| st.checked_add(d))
-                        .filter(|&e| e > now); // overdue: when it will end is unknown too
-                    Some((end, id, g))
+                        .and_then(|(st, d)| st.checked_add(d));
+                    let order = match end {
+                        Some(e) if e <= now => 0,
+                        Some(_) => 1,
+                        None => 2,
+                    };
+                    Some((order, end.filter(|&e| e > now), id, g))
                 })
                 .collect();
             // Ties in arrival order, not the map's.
-            ends.sort_by_key(|(end, id, _)| (end.is_none(), *end, *id));
+            ends.sort_by_key(|&(order, end, id, _)| (order, end, id));
             // CPUs free at each point, signed: what a shrink left owed is repaid first.
             let credit = if self.tasks[&head].rank == 0 {
                 self.reserve as isize
@@ -1165,7 +1174,7 @@ impl Server {
                 0
             };
             let mut points = vec![(Some(now), self.free + credit, self.free_mem(avail))];
-            for (end, _, g) in ends {
+            for (_, end, _, g) in ends {
                 let n = points.len();
                 let (at, cpus, mem) = points.last_mut().unwrap();
                 // What comes back at one known moment counts together (never into now: that's
@@ -1255,7 +1264,7 @@ impl Server {
                     format!("and needs more than the {cpu} CPUs / {mem} MB the head leaves")
                 } else {
                     format!(
-                        "and needs more than the {cpu} CPUs / {mem} MB the head can't use (an older run's head)"
+                        "and needs more than the {cpu} CPUs / {mem} MB the head can't use (it goes first by class or run)"
                     )
                 };
                 let why = match (end, shadow) {
@@ -2060,6 +2069,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                         "cap" => info.hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
                         "serial" => info.serial_ms = v.parse().ok(),
                         "work" => info.work_ms = v.parse().ok(),
+                        "spread" => info.spread = v.parse().ok().filter(|w: &f64| w.is_finite()),
                         "wait" => info.wait = v == "1",
                         _ => {}
                     }
@@ -3735,7 +3745,7 @@ pub(crate) mod tests {
         s.schedule_tasks();
         assert!(!running(&s, 4));
         let why = &s.tasks[&4].blocked.as_ref().unwrap().1;
-        assert!(why.contains("older run"), "{why}");
+        assert!(why.contains("goes first by class or run"), "{why}");
     }
 
     #[test]
