@@ -33,8 +33,8 @@ NUMBERS = {
     "t", "cpus_min", "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms", "est_mem_mb",
     "width", "mem_mb", "wait_ms", "start_ms", "duration_ms", "peak_mb", "cpu_ms", "exit", "tasks",
     "finish_ms", "cpus_nominal", "cpus_pool", "cpus_granted", "cores_busy", "cores_ours",
-    "cores_outside", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct",
-    "running", "queued",
+    "cores_outside", "cores_yielding", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1",
+    "psi_cpu_pct", "running", "queued",
 }
 BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop"}
 ENUMS = {
@@ -54,8 +54,8 @@ ALLOW = {
     "run_finish": {"group", "run", "class", "tasks", "start_ms", "finish_ms", "duration_ms"},
     "sample": {
         "cpus_nominal", "cpus_pool", "cpus_granted", "cores_busy", "cores_ours", "cores_outside",
-        "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct", "pressure",
-        "mem_backstop", "running", "queued",
+        "cores_yielding", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct",
+        "pressure", "mem_backstop", "running", "queued",
     },
 }
 
