@@ -512,8 +512,10 @@ when `Ctl` consumes `competing_mc` (never stalling feedback for a late wrapper f
   opt-in export (`NICELY_OTEL_TRACES_FILE`, `0600`, bounded payload) writes OTLP-JSON trace lines to
   a separate file (shipping spans requires adding an OTLP-JSON trace receiver to the Collector).
 - **Replaying v0.4.x / v0.5.0 `events` traces:** Converter builds an approximate `WirePacket`
-  stream explicitly tagged as estimated (missing lease holdings, reconstructed arrivals, 10 s sample
-  cadence) for backtesting models rather than live parity.
+  stream tagged as approximate. Lease holdings are missing, arrivals are reconstructed, samples are
+  ten seconds apart, and task finishes stay fixed at their historical timestamps. Use these traces
+  to inspect admissions and invariants. Comparing policy wait time requires replaying the same
+  workload to completion under each policy.
 
 ### 8. Client-side parked PRs (#41 and #43)
 
