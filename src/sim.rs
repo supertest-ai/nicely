@@ -7,10 +7,7 @@
 //! benchmark's: one run; three at once; four 30 s apart; three at once beside 8 cores of outside
 //! load (the pool at its governed share, 16); and the three at once again as first runs, with no
 //! history, alone and beside the outside load; and first runs as a larger repository declares
-//! them (ranges from 4, a dozen one-CPU setup tasks per run) beside 12 cores of outside load. A second
-//! table sizes the pool with the feedback loop beside steady outside load that yields, competes, or
-//! both (`scenario_fed`), under the backstop as it was up to v0.4.1 and as it is. `cargo test sim_
-//! -- --nocapture` prints both tables.
+//! them (ranges from 4, a dozen one-CPU setup tasks per run) beside 12 cores of outside load. `cargo test sim_ -- --nocapture` prints the table.
 use super::*;
 use crate::wrapper::history;
 
@@ -159,10 +156,6 @@ pub(crate) struct Outcome {
     pub idle_fit: f64,
     pub used: f64,
     pub granted: f64,
-    /// Under `Outside`: competing CPU-seconds the outside asked for and didn't get, and the mean pool.
-    pub starved: f64,
-    pub pool_mean: f64,
-    pub resizes: usize,
 }
 
 /// Recorded runs per task name, as the wrapper keeps them.
@@ -213,58 +206,12 @@ fn scenario_of(
     hist: &mut Histories,
     rng: &mut Rng,
 ) -> Outcome {
-    scenario_fed(specs, starts, pool, grouped, hist, rng, None)
-}
-
-/// How the backstop sizes the pool.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Arm {
-    /// As up to v0.4.1: every outside core shrinks the pool, contended or not, yielding or not.
-    Share,
-    /// Every competing outside core shrinks the pool, contended or not; yielding ones never do.
-    Subtract,
-    /// As it is: competing load shrinks the pool only under contention.
-    Gate,
-}
-
-/// Outside load beside the runs on a machine of `cores`: cores of competing work (at normal
-/// priority), stepping to `step.1` at `step.0` s if given, and of yielding work (background
-/// priority: it runs only on what everything else leaves).
-#[derive(Clone, Copy)]
-pub(crate) struct Outside {
-    pub cores: usize,
-    pub competing: f64,
-    pub step: Option<(f64, f64)>,
-    pub yielding: f64,
-    pub arm: Arm,
-}
-
-/// `scenario_of`, the pool sized by the feedback loop once a second when `outside` is given (the
-/// machine then has its cores, and `pool` is ignored). When the governed tasks' use and the
-/// competing load ask for more than the cores, each gets its proportional part (the kernel's fair
-/// share); yielding load gets what's left. The loop sees each second's averages, as the server's
-/// CPU-time deltas do. A task's time doesn't stretch when the machine is oversubscribed: the cost
-/// lands on the outside, counted as the competing CPU-seconds it didn't get (`starved`).
-fn scenario_fed(
-    specs: Vec<Spec>,
-    starts: &[f64],
-    pool: usize,
-    grouped: bool,
-    hist: &mut Histories,
-    rng: &mut Rng,
-    outside: Option<Outside>,
-) -> Outcome {
-    let (mut next_tick, mut starved, mut pool_s, mut resizes) = (1.0f64, 0.0, 0.0, 0);
-    // This second so far: CPU-seconds of ours, competing and yielding work.
-    let mut acc = (0.0f64, 0.0f64, 0.0f64);
-    let cores = outside.map_or(24, |o| o.cores);
-    let pool = if outside.is_some() { cores } else { pool };
-    let mut s = Server::new(cores, 0);
+    let mut s = Server::new(24, 0);
     s.easy = true;
     s.grouped = grouped;
     s.mem_budget = 9000;
     s.os_avail_mb = || 64_000;
-    if pool != cores {
+    if pool != 24 {
         s.resize(pool);
     }
     let base = Instant::now();
@@ -310,27 +257,6 @@ fn scenario_fed(
             ends.remove(&tid);
             done.insert(tid, end);
         }
-        // The feedback loop's sample of the second that just ended.
-        if let Some(o) = outside.filter(|_| next_tick <= t) {
-            let (ours, competing, yielding) = acc;
-            let busy = ours + competing + yielding;
-            let held = (s.pool as isize - s.free).max(0) as usize;
-            let step = match o.arm {
-                Arm::Share => s.ctl.step(busy - ours, 0.0, ours, held, s.pool),
-                Arm::Subtract => s.ctl.step(competing, 0.0, ours, held, s.pool),
-                Arm::Gate => {
-                    let idle = cores as f64 - busy + yielding;
-                    s.ctl.step(competing, idle, ours, held, s.pool)
-                }
-            };
-            if let Some(p) = step {
-                s.resize(p);
-                resizes += 1;
-            }
-            pool_s += s.pool as f64;
-            next_tick += 1.0;
-            acc = (0.0, 0.0, 0.0);
-        }
         // Runs that have started ask for every task whose dependency is done.
         for (r, &st) in starts.iter().enumerate().filter(|(_, st)| **st <= t) {
             for (i, spec) in specs.iter().enumerate() {
@@ -375,12 +301,8 @@ fn scenario_fed(
             .copied()
             .chain(starts.iter().copied().filter(|&st| st > t))
             .fold(f64::MAX, f64::min);
-        let next = match outside {
-            Some(_) => next.min(next_tick),
-            _ => next,
-        };
         assert!(
-            (next < f64::MAX && t < 3600.0) || done.len() == total,
+            next < f64::MAX || done.len() == total,
             "stuck at {t:.1} s with nothing running: {:?}",
             s.waiting_tasks()
         );
@@ -394,30 +316,6 @@ fn scenario_fed(
         });
         if fits && next < f64::MAX {
             idle_fit += free as f64 * (next - t);
-        }
-        // Until then the running set is fixed (`next` is never past a tick or a step).
-        if let Some(o) = outside {
-            let r: f64 = ends
-                .keys()
-                .map(|id| {
-                    let (wall, cpu, _) = specs[*id as usize % 100]
-                        .model
-                        .at(s.tasks[id].grant.unwrap().cpus);
-                    cpu / wall
-                })
-                .sum();
-            let want = o.step.filter(|st| t >= st.0).map_or(o.competing, |st| st.1);
-            let n = cores as f64;
-            let fair = (n / (r + want)).min(1.0);
-            let (ours, competing) = (r * fair, want * fair);
-            let yielding = o.yielding.min(n - ours - competing).max(0.0);
-            let dt = next - t;
-            acc = (
-                acc.0 + ours * dt,
-                acc.1 + competing * dt,
-                acc.2 + yielding * dt,
-            );
-            starved += (want - competing) * dt;
         }
         t = next;
     }
@@ -434,13 +332,6 @@ fn scenario_fed(
         idle_fit,
         used,
         granted,
-        starved,
-        resizes,
-        pool_mean: if next_tick > 1.0 {
-            pool_s / (next_tick - 1.0)
-        } else {
-            pool as f64
-        },
     }
 }
 
@@ -674,134 +565,4 @@ fn sim_a_streak_of_no_op_runs_never_holds_a_full_run_narrow() {
         .chain([(SUITE, false); 2])
         .collect();
     assert_eq!(widths_over_runs(&runs)[10..], [2, 8]);
-}
-
-/// `n` rigid jobs of `width` CPUs that keep every worker busy for `secs`, all ready at once.
-fn backlog(names: &'static [&'static str], width: usize, secs: f64) -> Vec<Spec> {
-    names
-        .iter()
-        .map(|&name| Spec {
-            name,
-            model: Model::Amdahl(0., secs * width as f64),
-            lo: width,
-            hi: width,
-            per: 0,
-            fixed: 0,
-            dep: None,
-        })
-        .collect()
-}
-
-const TWENTY: [&str; 20] = [
-    "j:a", "j:b", "j:c", "j:d", "j:e", "j:f", "j:g", "j:h", "j:i", "j:j", "j:k", "j:l", "j:m",
-    "j:n", "j:o", "j:p", "j:q", "j:r", "j:s", "j:t",
-];
-
-/// Beside outside load, under one backstop `arm`, one seed's variation:
-/// - on 24 cores, three toy runs at once (warmed history) beside yielding, competing or mixed
-///   load, and three as a larger repository declares them (ranges from 4, setup tasks);
-/// - on 14 cores beside 5 competing cores: twenty 1-CPU jobs of 2 minutes arrive at 60 s, and the
-///   outside steps to 8 cores at 90 s (a demand step after grants are out);
-/// - on 14 cores beside 5 steady competing cores: a backlog of ten 6-CPU jobs of a minute each.
-fn outside_scenarios(arm: Arm, seed: u64) -> Vec<(&'static str, Outcome)> {
-    let mut hist = Histories::new();
-    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
-    for _ in 0..2 {
-        scenario(&[0.0], 24, true, &mut hist, &mut rng);
-    }
-    let out = |cores, competing, step, yielding| {
-        Some(Outside {
-            cores,
-            competing,
-            step,
-            yielding,
-            arm,
-        })
-    };
-    let mut v = vec![];
-    for (name, o) in [
-        ("ii, 8 yielding", out(24, 0.0, None, 8.0)),
-        ("ii, 8 competing", out(24, 8.0, None, 0.0)),
-        ("ii, 4 comp + 8 yield", out(24, 4.0, None, 8.0)),
-        ("ii, 20 competing", out(24, 20.0, None, 0.0)),
-    ] {
-        let mut h = hist.clone();
-        let o = scenario_fed(toy(), &[0.0; 3], 0, true, &mut h, &mut rng, o);
-        v.push((name, o));
-    }
-    let mut h = Histories::new();
-    let o = out(24, 6.0, None, 6.0);
-    let o = scenario_fed(with_setup(), &[0.0; 3], 0, true, &mut h, &mut rng, o);
-    v.push(("vii, 6 comp + 6 yield", o));
-    let o = out(14, 5.0, Some((90.0, 8.0)), 0.0);
-    let jobs = backlog(&TWENTY, 1, 120.0);
-    let o = scenario_fed(jobs, &[60.0], 0, true, &mut Histories::new(), &mut rng, o);
-    v.push(("14: 5 -> 8 comp, 20x1", o));
-    let o = out(14, 5.0, None, 0.0);
-    let jobs = backlog(&TWENTY[..10], 6, 60.0);
-    let o = scenario_fed(jobs, &[30.0], 0, true, &mut Histories::new(), &mut rng, o);
-    v.push(("14: 5 comp, 10x6 queue", o));
-    v
-}
-
-#[test]
-fn sim_outside_load_costs_governed_work_only_under_contention() {
-    let arms = [Arm::Share, Arm::Subtract, Arm::Gate];
-    let runs: Vec<Vec<_>> = arms
-        .iter()
-        .map(|&arm| {
-            (1..=SEEDS)
-                .map(|seed| outside_scenarios(arm, seed))
-                .collect()
-        })
-        .collect();
-    println!(
-        "--sched group --feedback       {:>7} {:>7} {:>7} {:>6} {:>8} {:>7}   (medians of {SEEDS} seeds)",
-        "last s", "first s", "mean s", "pool", "starved", "resizes"
-    );
-    let col = |arm: usize, i: usize, f: &dyn Fn(&Outcome) -> f64| {
-        median(
-            runs[arm]
-                .iter()
-                .map(|b: &Vec<(&str, Outcome)>| f(&b[i].1))
-                .collect(),
-        )
-    };
-    let mean = |o: &Outcome| o.finish.iter().sum::<f64>() / o.finish.len() as f64;
-    let (share, subtract, gate) = (0, 1, 2);
-    for (i, (name, _)) in runs[0][0].iter().enumerate() {
-        for (arm, label) in [(share, "v0.4.1"), (subtract, "subtr"), (gate, "gate")] {
-            println!(
-                "{name:<23} {label:<6} {:>7.1} {:>7.1} {:>7.1} {:>6.1} {:>8.0} {:>7.0}",
-                col(arm, i, &|o| o.finish.iter().copied().fold(0.0, f64::max)),
-                col(arm, i, &|o| o
-                    .finish
-                    .iter()
-                    .copied()
-                    .fold(f64::MAX, f64::min)),
-                col(arm, i, &mean),
-                col(arm, i, &|o| o.pool_mean),
-                col(arm, i, &|o| o.starved),
-                col(arm, i, &|o| o.resizes as f64),
-            );
-        }
-    }
-    // Yielding load costs governed work nothing: the pool stays the whole machine.
-    assert_eq!(col(gate, 0, &|o| o.pool_mean), 24.0);
-    assert!(col(gate, 0, &mean) < col(share, 0, &mean));
-    for (i, (name, _)) in runs[0][0].iter().enumerate() {
-        // Competing outside work gets as much CPU as when every competing core shrinks the pool
-        // (within a CPU-second over a run), and governed runs finish no later than under v0.4.1.
-        let starved = |arm| col(arm, i, &|o| o.starved);
-        assert!(
-            starved(gate) <= starved(subtract) + 1.0,
-            "{name}: starved {} > {}",
-            starved(gate),
-            starved(subtract)
-        );
-        assert!(col(gate, i, &mean) <= col(share, i, &mean), "{name}");
-    }
-    // Under steady demand the pool settles: no more resizes than when competing load always counts.
-    let resizes = |arm| col(arm, 6, &|o| o.resizes as f64);
-    assert!(resizes(gate) <= resizes(subtract), "{}", resizes(gate));
 }
