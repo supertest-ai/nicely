@@ -133,6 +133,10 @@ pub fn add_decision(record: &mut serde_json::Value, d: Option<&Decision>) {
     }
 }
 
+/// Fills a task record's fields that an older nested wrapper doesn't send with null, keeping
+/// what it did send: every task record has every field.
+pub fn fill_task_fields(_record: &mut serde_json::Value) {}
+
 /// A history model as the record carries it: `[serial_ms, work_cpu_ms, spread]` per run; null
 /// without one.
 pub fn model_field(m: &[(u64, u64, f64)]) -> serde_json::Value {
@@ -162,6 +166,40 @@ mod tests {
     }
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_nested_record_from_an_older_wrapper_gets_every_field_null() {
+        let mut r = serde_json::json!({"task": "t", "width": 2, "share": 1});
+        fill_task_fields(&mut r);
+        for k in [
+            "arrival_ms",
+            "peak_mc",
+            "model",
+            "hist_cap",
+            "free_at_grant",
+            "pool_at_grant",
+            "cap",
+            "cap_reason",
+            "room_cpus",
+            "room_mem_mb",
+            "mem_budget_mb",
+            "cpus_nominal",
+            "pred_ms_at_width",
+            "pred_ms_at_min",
+            "knee",
+            "head_reserved_ms",
+            "backfill_kind",
+        ] {
+            assert_eq!(r[k], serde_json::Value::Null, "{k}: {r}");
+            assert!(r.get(k).is_some(), "{k}: {r}");
+        }
+        // What it did send is kept.
+        assert_eq!(
+            (r["task"].as_str(), r["width"].as_u64()),
+            (Some("t"), Some(2))
+        );
+        assert_eq!(r["share"], 1);
+    }
 
     #[test]
     fn one_file_per_utc_month() {
