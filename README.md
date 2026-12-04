@@ -178,8 +178,11 @@ flowchart LR
   stay safe when governing is off. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Per-user threat model.** `nicely` governs one user's own tasks; it is not a security boundary
   against that user. Its safety focus is accident paths (killed wrappers, version mismatches, loaded
-  machines, crashed servers) and keeping runtime sockets, FIFOs, and state files private from other
-  users on the machine.
+  machines, crashed servers) and isolating per-user runtime resources (the `0700` runtime directory
+  for sockets and FIFOs, plus `0600` input traces and OTLP span files). Other state files under
+  `$XDG_STATE_HOME/nicely/` (such as `events-*.jsonl` and `mem/`) inherit your umask; `chmod 700`
+  that directory on multi-user hosts if you want task and branch labels private from other local
+  users.
 
 ## Reviewing a change
 
