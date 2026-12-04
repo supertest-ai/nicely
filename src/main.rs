@@ -2709,7 +2709,10 @@ fn serve(mut s: Server) -> io::Result<()> {
                 s.finish_runs(Instant::now());
                 s.maybe_sample(now_ms() as u64);
             }
-            Ok(Ev::Nested { record }) => s.record("task", record),
+            Ok(Ev::Nested { mut record }) => {
+                events::fill_task_fields(&mut record);
+                s.record("task", record)
+            }
             Ok(Ev::Cpu { id, ms }) => {
                 if let Some(t) = s.tasks.get_mut(&id) {
                     t.rec.cpu_ms = Some(ms);

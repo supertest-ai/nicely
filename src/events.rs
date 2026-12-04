@@ -135,7 +135,16 @@ pub fn add_decision(record: &mut serde_json::Value, d: Option<&Decision>) {
 
 /// Fills a task record's fields that an older nested wrapper doesn't send with null, keeping
 /// what it did send: every task record has every field.
-pub fn fill_task_fields(_record: &mut serde_json::Value) {}
+pub fn fill_task_fields(record: &mut serde_json::Value) {
+    let mut nulls =
+        serde_json::json!({"arrival_ms": null, "peak_mc": null, "model": null, "hist_cap": null});
+    add_decision(&mut nulls, None);
+    if let (Some(r), serde_json::Value::Object(nulls)) = (record.as_object_mut(), nulls) {
+        for (k, v) in nulls {
+            r.entry(k).or_insert(v);
+        }
+    }
+}
 
 /// A history model as the record carries it: `[serial_ms, work_cpu_ms, spread]` per run; null
 /// without one.
