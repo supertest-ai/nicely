@@ -3863,6 +3863,94 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A server of `pool` CPUs scheduling in `mode`: fifo, easy or group.
+    fn in_mode(mode: &str, pool: usize) -> Server {
+        let mut s = if mode == "fifo" {
+            server(pool, 0)
+        } else {
+            easy(pool, 10_000)
+        };
+        s.grouped = mode == "group";
+        s
+    }
+
+    #[test]
+    fn a_younger_interactive_lease_borrows_only_credit_behind_a_reserved_head() {
+        let (_g, dir) = rt_dir("t12");
+        // (reserve, the lease's width, whether it asks before the first task ends)
+        for (reserve, want, early) in [(0, 1, true), (1, 2, false)] {
+            let (mut s, mut p) = (easy(4, 10_000), vec![]);
+            s.reserve = reserve;
+            easy_task(&mut s, &mut p, 1, 0, 2, 0, 10, Some(0));
+            easy_task(&mut s, &mut p, 2, 0, 2, 0, 20, Some(0));
+            easy_task(&mut s, &mut p, 3, 0, 4, 0, 30, None); // interactive head: reserved
+            if early {
+                add_lease(&mut s, &mut p, 4, 0, want);
+            }
+            s.pass();
+            s.end_task(1); // early: 2 free
+            if !early {
+                add_lease(&mut s, &mut p, 4, 0, want);
+            }
+            s.pass();
+            // Behind the head it takes only what the head leaves from free CPUs: 0, then 1 (the
+            // head's own credit).
+            assert_eq!(s.leases[&4].granted, reserve, "reserve {reserve}");
+            s.end_task(2);
+            s.pass();
+            assert!(
+                running(&s, 3),
+                "reserve {reserve}: the lease delayed the head"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lease_goes_before_younger_tasks_behind_the_queue_head() {
+        let (_g, dir) = rt_dir("t13");
+        for mode in ["fifo", "easy", "group"] {
+            let (mut s, mut p) = (in_mode(mode, 3), vec![]);
+            easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0));
+            easy_task(&mut s, &mut p, 2, 1, 1, 0, 10, None);
+            add_lease(&mut s, &mut p, 3, 1, 1);
+            easy_task(&mut s, &mut p, 4, 1, 2, 0, 10, None);
+            s.pass();
+            s.end_task(1);
+            s.pass();
+            assert!(
+                running(&s, 2) && s.leases[&3].active() && !running(&s, 4),
+                "{mode}: a younger task went before the lease"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lease_behind_a_reserved_head_goes_before_younger_backfills() {
+        let (_g, dir) = rt_dir("t14");
+        for mode in ["fifo", "easy", "group"] {
+            let (mut s, mut p) = (in_mode(mode, 4), vec![]);
+            easy_task(&mut s, &mut p, 1, 1, 3, 0, 100, Some(0));
+            easy_task(&mut s, &mut p, 2, 1, 2, 0, 30, None); // head: when 1 ends, 2 spare
+            add_lease(&mut s, &mut p, 3, 1, 1);
+            // Younger 1-CPU tasks that end before the head's reservation, one after another.
+            for id in 10..22 {
+                easy_task(&mut s, &mut p, id, 1, 1, 0, 1, None);
+                s.pass();
+                if s.leases[&3].active() {
+                    break;
+                }
+                s.end_task(id);
+            }
+            assert!(
+                s.leases[&3].active() && !running(&s, 10),
+                "{mode}: younger backfills took the CPU the lease could use"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn after_the_pool_shrinks_a_lease_takes_only_what_the_head_leaves_now() {
         let (_g, dir) = rt_dir("t8");
