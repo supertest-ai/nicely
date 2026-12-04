@@ -389,6 +389,7 @@ fn want(
         },
         blocked: None,
         rec: Default::default(),
+        waits_for: None,
     };
     s.tasks.insert(id, task);
     s.join_group(id);

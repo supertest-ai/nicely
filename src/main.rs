@@ -642,6 +642,8 @@ struct Task {
     blocked: Option<(&'static str, String)>,
     /// For the event record: wait by reason, start, the wrapper's exit and peak.
     rec: events::TaskRecord,
+    /// The width it chose to wait for as the head: once that fits, it gets it, whatever its share.
+    waits_for: Option<usize>,
 }
 
 /// A run: its arrival order, when it last had a task, what its first request called it, and how
@@ -1324,10 +1326,17 @@ impl Server {
                     }
                 }
                 // The first point where it fits: now, or its reservation.
-                // (Now, its share; later, what comes back is the head's.)
+                // (Now, its share, or the width it chose to wait for; later, what comes back is
+                // the head's. Otherwise each release it waited for would find it at its share
+                // again, waiting once more.)
+                let waited = self.tasks[&head].waits_for.unwrap_or(0);
                 let fits = |k: usize| {
                     let (_, cpus, mem) = points[k];
-                    let upto = if k == 0 { share(head) } else { usize::MAX };
+                    let upto = if k == 0 {
+                        share(head).max(waited)
+                    } else {
+                        usize::MAX
+                    };
                     self.widest(head, cpus.max(0) as usize, mem, upto)
                 };
                 let first = (0..points.len()).find_map(|k| Some((k, fits(k)?)));
@@ -1407,6 +1416,9 @@ impl Server {
                 short.unwrap_or(("cpu", "its minimum doesn't fit".into())),
             );
             self.head = Some((head, shown.0[k].0, Some(need)));
+            if shown.3.is_some() {
+                self.tasks.get_mut(&head).unwrap().waits_for = Some(need.cpus);
+            }
             // For each placement, what its minimum leaves then: a task that runs on past it (no
             // duration yet, or a long one) narrows the head, but never delays it. Only a task of
             // the head's class and run, or ahead of them, may take it: a narrowed head runs
@@ -2580,6 +2592,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                     info: *info,
                     blocked: None,
                     rec: Default::default(),
+                    waits_for: None,
                 };
                 s.tasks.insert(id, t);
                 s.join_group(id);
@@ -3401,6 +3414,7 @@ pub(crate) mod tests {
                     info: TaskInfo::default(),
                     blocked: None,
                     rec: Default::default(),
+                    waits_for: None,
                 },
             );
         };
@@ -3491,6 +3505,7 @@ pub(crate) mod tests {
                 info: TaskInfo::default(),
                 blocked: None,
                 rec: Default::default(),
+                waits_for: None,
             },
         );
     }
