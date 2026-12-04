@@ -2038,7 +2038,9 @@ fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
             let mut f = run.split(':');
             let (s, p, w) = (f.next()?, f.next()?, f.next()?);
             let w: f64 = w.parse().ok().filter(|w: &f64| w.is_finite())?;
-            Some((s.parse().ok()?, p.parse().ok()?, w))
+            let (s, p): (u64, u64) = (s.parse().ok()?, p.parse().ok()?);
+            // Exactly three fields, and a run that took some time: anything else is not ours.
+            (f.next().is_none() && s + p > 0).then_some((s, p, w))
         })
         .collect()
 }
@@ -2626,13 +2628,15 @@ pub(crate) fn supervise(
         }
     });
     let status = child.wait().unwrap();
+    // Told before it exited: a signal after that (while it says DONE) came too late to matter.
+    let stopped = stopped.load(std::sync::atomic::Ordering::Relaxed);
     report("DONE");
     let rc = match (status.code(), status.signal()) {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
         _ => 1,
     };
-    (rc, stopped.load(std::sync::atomic::Ordering::Relaxed))
+    (rc, stopped)
 }
 
 fn pct(v: &mut [f64], p: f64) -> f64 {

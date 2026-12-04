@@ -1136,7 +1136,8 @@ pub(crate) mod history {
     /// work was spread over), so the server can expect the longest of `serial + work / width` at the
     /// width it grants (Amdahl), never spread wider than that run was. From a run's wall time T and
     /// CPU time C at the cores it kept busy at once (w, its workers or its peak if lower): its CPU
-    /// time is at most all parallel work, p = C, and the rest of the wall time serial, s = T - C/w.
+    /// time is at most all parallel work, p = C (no more than w cores do in T), and the rest of the
+    /// wall time serial, s = T - p/w.
     /// A serial phase may wait rather than compute, so no other split is safe: at fewer workers
     /// than it had this is the longest it can take, and at its own width it gives back T. A run on
     /// one core, without CPU time, or busier on average than its workers past the quarter (its own
@@ -1158,8 +1159,10 @@ pub(crate) mod history {
                 if w <= 1.0 || c > t * workers * HEADROOM {
                     return (r.dur_ms, 0, 1.0);
                 }
-                // A peak read as its average (a short run, missed workers) rounds a hair low.
-                ((t - c / w).max(0.0).round() as u64, c as u64, w)
+                // Its work spread over w cores fits in its time (more CPU is its own threads, or a
+                // peak read a hair low from its average), so at its own width it takes T, no more.
+                let p = c.min(t * w);
+                ((t - p / w).max(0.0).round() as u64, p.round() as u64, w)
             })
             .collect()
     }
