@@ -2009,17 +2009,22 @@ impl WorldState {
         };
         match pending {
             PendingOp::MakeFifo { lease, .. } => {
-                // MakeFifo rolled back its path before posting OpFailed -> release commitment now.
+                // MakeFifo rolled back its path before posting OpFailed -> cleanly return any
+                // borrowed implicit slot / task slot / explicit funding back to owner, then release!
+                let already_closing = matches!(
+                    self.leases.get(&lease).map(|l| &l.phase),
+                    Some(LeasePhase::Closing(_))
+                );
+                if !already_closing && self.leases.contains_key(&lease) {
+                    self.begin_close_lease(lease, false, delta);
+                }
                 if let Some(l) = self.leases.get_mut(&lease)
                     && let LeasePhase::Closing(ref mut cs) = l.phase
                     && cs.awaiting_make_fifo == Some(op)
                 {
                     cs.awaiting_make_fifo = None;
-                    self.try_finalize_closing_lease(lease, delta);
-                    return;
                 }
-                self.leases.remove(&lease);
-                self.repay_debt();
+                self.try_finalize_closing_lease(lease, delta);
             }
             PendingOp::PutTokens {
                 fifo_lease,

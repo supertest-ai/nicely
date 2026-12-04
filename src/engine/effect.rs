@@ -1,0 +1,1004 @@
+//! Layer 4 — Pure Effect, Typed EventRecord, and Snapshot Projections (ADR 0001 §1, §6, §7).
+//!
+//! Consumes `&WorldState`, `&WorldDelta`, `&CommitDelta`, and `&SchedulePlan`, and produces a
+//! canonical `Vec<Effect>`. Replay compares serialized `Vec<Effect>` intents byte for byte.
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::schedule::{CommitDelta, SchedulePlan, expected_ms};
+use crate::engine::session::SessionState;
+use crate::engine::types::{
+    ConnId, LeaseId, OpId, OwnerId, PriorityClass, ProcKey, QueueId, RunId, SchedMode, TaskId,
+    WatcherId,
+};
+use crate::engine::wire::{RawNested, SampleRoot, ServerFrame};
+use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, WorldState};
+use crate::pool::{self, ChargeRule, DecideInput, Grant, PolicyBounds};
+use crate::snapshot::{self, Head, RunView, Snapshot, TaskView};
+
+/// Exhaustive set of IO intents executed by the thin runtime handlers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "effect", rename_all = "snake_case")]
+pub enum Effect {
+    Send {
+        conn: ConnId,
+        frame: ServerFrame,
+    },
+    Close {
+        conn: ConnId,
+    },
+    Kill {
+        op: OpId,
+        target: OwnerId,
+        pgid: i32,
+        leader: Option<ProcKey>,
+    },
+    MakeFifo {
+        op: OpId,
+        lease: LeaseId,
+        tokens: usize,
+    },
+    PutTokens {
+        op: OpId,
+        lease: LeaseId,
+        n: usize,
+    },
+    TakeTokens {
+        op: OpId,
+        lease: LeaseId,
+        max: usize,
+    },
+    CancelTaker {
+        lease: LeaseId,
+    },
+    RemoveFifo {
+        op: OpId,
+        lease: LeaseId,
+        path: String,
+    },
+    SampleMachine {
+        op: OpId,
+        snapshot_roots: Vec<SampleRoot>,
+        run_pids: Vec<RunId>,
+    },
+    Record {
+        record: Box<EventRecord>,
+    },
+    DebugLog {
+        line: String,
+    },
+    Publish {
+        line: String,
+    },
+    StartWatch {
+        watcher: WatcherId,
+        conn: ConnId,
+        initial_snapshot: Box<Snapshot>,
+    },
+    Leave {
+        op: OpId,
+        requester: Option<ConnId>,
+    },
+}
+
+/// Strongly typed records written to monthly `events-YYYY-MM.jsonl`.
+/// Every `#45` field is always present (explicitly `null` when unknown), enforced by the compiler.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EventRecord {
+    ServerStart(ServerStartRecord),
+    RunStart(RunStartRecord),
+    RunFinish(RunFinishRecord),
+    Sample(SampleRecord),
+    Task(Box<TaskRecord>),
+    /// Normalized nested task record: always serializes with `"kind": "task"` and `"parent"`!
+    #[serde(untagged)]
+    NestedTask(NestedTaskLine),
+}
+
+impl EventRecord {
+    pub fn t_ms(&self) -> u64 {
+        match self {
+            Self::ServerStart(r) => r.t,
+            Self::RunStart(r) => r.t,
+            Self::RunFinish(r) => r.t,
+            Self::Sample(r) => r.t,
+            Self::Task(r) => r.t,
+            Self::NestedTask(r) => r.t,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ServerStartRecord {
+    pub t: u64,
+    pub version: String,
+    pub protocol: u32,
+    pub pid: u32,
+    pub sched: String,
+    pub charge_rule: ChargeRule,
+    pub feedback: bool,
+    pub reserve: usize,
+    pub baseline: f64,
+    pub mem_budget_mb: usize,
+    pub cpus_nominal: usize,
+    pub cpus_pool: usize,
+    pub pool_reason: String,
+    pub governed_share_floor: usize,
+    pub idle_exit_s: u64,
+    pub shrink_dwell: u32,
+    pub grow_dwell: u32,
+    pub band: usize,
+    pub ema_alpha: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunStartRecord {
+    pub t: u64,
+    pub group: String,
+    pub run: String,
+    pub class: String,
+    pub thread: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunFinishRecord {
+    pub t: u64,
+    pub group: String,
+    pub run: String,
+    pub class: String,
+    pub thread: Option<String>,
+    pub tasks: usize,
+    pub start_ms: u64,
+    pub finish_ms: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SampleRecord {
+    pub t: u64,
+    pub cpus_nominal: usize,
+    pub cpus_pool: usize,
+    pub cpus_granted: usize,
+    pub pool_target: usize,
+    pub pool_reason: String,
+    pub pool_dwell: u32,
+    pub cores_busy: f64,
+    pub cores_ours: f64,
+    pub cores_outside: f64,
+    pub cores_yielding: f64,
+    pub cores_competing_ema: f64,
+    pub mem_budget_mb: usize,
+    pub mem_reserved_mb: usize,
+    pub mem_avail_mb: usize,
+    pub load1: f64,
+    pub psi_cpu_pct: Option<f64>,
+    pub pressure: String,
+    pub mem_backstop: bool,
+    pub running: usize,
+    pub queued: usize,
+}
+
+/// Complete typed task record carrying all v0.5.0 fields plus every `#45` decision-context field
+/// (always serialized, `null` when unknown).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub t: u64,
+    pub run: String,
+    pub task: String,
+    pub thread: Option<String>,
+    pub group: String,
+    pub class: String,
+    pub cpus_min: usize,
+    pub cpus_max: usize,
+    pub mem_per_worker_mb: usize,
+    pub mem_fixed_mb: usize,
+    pub est_ms: u64,
+    pub est_mem_mb: Option<usize>,
+    pub enforce: Option<String>,
+    pub ran: bool,
+    pub width: Option<usize>,
+    pub mem_mb: Option<usize>,
+    pub backfill: bool,
+    pub backfill_kind: Option<String>,
+    pub head_reserved_ms: Option<i64>,
+    pub arrival_ms: u64,
+    pub wait_ms: u64,
+    pub wait_by: BTreeMap<String, u64>,
+    pub start_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub peak_mb: u64,
+    pub cpu_ms: Option<u64>,
+    pub peak_mc: Option<u64>,
+    pub exit: Option<i32>,
+    pub oom: bool,
+    pub clean: bool,
+    pub reclaimed: bool,
+    // #45 decision context fields (all explicitly null when unknown / ungranted).
+    pub pool_at_grant: Option<usize>,
+    pub free_at_grant: Option<i64>,
+    pub free_mc_at_grant: Option<i64>,
+    pub behind: Option<usize>,
+    pub room_cpus: Option<usize>,
+    pub room_mc: Option<u64>,
+    pub mem_room_mb: Option<usize>,
+    pub mem_budget_mb: Option<usize>,
+    pub mem_floor_cpus: Option<usize>,
+    pub share: Option<usize>,
+    pub cap: Option<usize>,
+    pub cap_reason: Option<String>,
+    pub hist_peak_mc: Option<u64>,
+    pub charge_mc: Option<u64>,
+    pub charge_rule: Option<ChargeRule>,
+    pub pred_ms: Option<u64>,
+    pub pred_knee: Option<usize>,
+    pub model: Option<Vec<(u64, u64, f64)>>,
+}
+
+/// Nested task record normalized at Layer 4: server-owned `t` and `kind: "task"`, preserving
+/// legacy fields while filling every missing `#45` key with explicit `null` (#45-11).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NestedTaskLine {
+    pub t: u64,
+    pub kind: String,
+    #[serde(flatten)]
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Canonical `#45` keys ensured present (with `null` if omitted by an older wrapper).
+const NESTED_NULL_FILL_KEYS: &[&str] = &[
+    "arrival_ms",
+    "start_ms",
+    "pool_at_grant",
+    "free_at_grant",
+    "free_mc_at_grant",
+    "behind",
+    "room_cpus",
+    "room_mc",
+    "mem_room_mb",
+    "mem_budget_mb",
+    "mem_floor_cpus",
+    "share",
+    "cap",
+    "cap_reason",
+    "backfill_kind",
+    "head_reserved_ms",
+    "hist_peak_mc",
+    "charge_mc",
+    "charge_rule",
+    "peak_mc",
+    "pred_ms",
+    "pred_knee",
+    "model",
+];
+
+pub fn normalize_nested_record(t_ms: u64, raw: RawNested) -> NestedTaskLine {
+    let mut fields = raw.fields;
+    // Server always owns `t` and `kind: "task"` (tests/lifecycle.rs:360).
+    fields.remove("t");
+    fields.remove("kind");
+    for &k in NESTED_NULL_FILL_KEYS {
+        fields
+            .entry(k.to_string())
+            .or_insert(serde_json::Value::Null);
+    }
+    NestedTaskLine {
+        t: t_ms,
+        kind: "task".into(),
+        fields,
+    }
+}
+
+pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
+    let wait_by: BTreeMap<String, u64> = t
+        .wait
+        .by
+        .iter()
+        .map(|(k, &v)| (k.as_str().to_string(), v))
+        .collect();
+    let start_ms = t.start_wall_ms();
+    let duration_ms = t.start_mono_ms.map(|st| w.now_mono_ms.saturating_sub(st));
+    let ctx = t.grant_ctx.as_ref();
+    TaskRecord {
+        t: w.now_wall_ms,
+        run: t.want.run.clone(),
+        task: t.want.task.clone(),
+        thread: t.want.thread.clone(),
+        group: t.want.group.clone(),
+        class: t.want.class.as_str().to_string(),
+        cpus_min: t.want.want.cpu_min,
+        cpus_max: t.want.want.cpu_max,
+        mem_per_worker_mb: t.want.want.mem_per_worker,
+        mem_fixed_mb: t.want.want.mem_fixed,
+        est_ms: t.want.est_ms,
+        est_mem_mb: t.want.hist_mb,
+        enforce: t.want.enforce.clone(),
+        ran: t.grant.is_some(),
+        width: t.grant.map(|g| g.cpus),
+        mem_mb: t.grant.map(|g| g.mem),
+        backfill: ctx.is_some_and(|c| c.backfill),
+        backfill_kind: ctx.and_then(|c| c.backfill_kind.map(|k| k.as_str().to_string())),
+        head_reserved_ms: ctx.and_then(|c| c.head_reserved_ms),
+        arrival_ms: t.arrival_wall_ms,
+        wait_ms: t.wait.total(),
+        wait_by,
+        start_ms,
+        duration_ms,
+        peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
+        cpu_ms: t
+            .final_cpu_ms
+            .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms)),
+        peak_mc: t.reported_peak_mc.or(t.peak_mc_observed),
+        exit: t.exit_rc,
+        oom: t.oom,
+        clean: t.done,
+        reclaimed: t.grant.is_some() && !t.done,
+        pool_at_grant: ctx.map(|c| c.pool_at_grant),
+        free_at_grant: ctx.map(|c| c.free_at_grant),
+        free_mc_at_grant: ctx.map(|c| c.free_mc_at_grant),
+        behind: ctx.map(|c| c.behind),
+        room_cpus: ctx.map(|c| c.room_cpus),
+        room_mc: ctx.map(|c| c.room_mc),
+        mem_room_mb: ctx.map(|c| c.mem_room_mb),
+        mem_budget_mb: ctx.map(|c| c.mem_budget_mb),
+        mem_floor_cpus: ctx.map(|c| c.mem_floor_cpus),
+        share: ctx.and_then(|c| c.share),
+        cap: ctx.map(|c| c.cap),
+        cap_reason: ctx.map(|c| c.cap_reason.as_str().to_string()),
+        hist_peak_mc: ctx.and_then(|c| c.hist_peak_mc),
+        charge_mc: t.grant.map(|_| t.charge_mc),
+        charge_rule: ctx.map(|c| c.charge_rule),
+        pred_ms: ctx.and_then(|c| c.pred_ms),
+        pred_knee: ctx.and_then(|c| c.pred_knee),
+        model: (!t.want.model.is_empty()).then(|| t.want.model.clone()),
+    }
+}
+
+pub fn build_sample_record(w: &WorldState) -> SampleRecord {
+    let running = w.tasks.values().filter(|t| t.grant.is_some()).count();
+    let queued = w.tasks.len().saturating_sub(running);
+    let granted_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    SampleRecord {
+        t: w.now_wall_ms,
+        cpus_nominal: w.config.cpus_nominal,
+        cpus_pool: w.pool_cpus,
+        cpus_granted: granted_cpus,
+        pool_target: w.ctl.target(),
+        pool_reason: w.ctl.classify_reason(w.pool_cpus).as_str().to_string(),
+        pool_dwell: w.ctl.dwell,
+        cores_busy: w.machine.busy_cores,
+        cores_ours: w.machine.ours_cores,
+        cores_outside: (w.machine.busy_cores - w.machine.ours_cores).max(0.0),
+        cores_yielding: w.machine.yielding_cores,
+        cores_competing_ema: w.machine.competing_ema,
+        mem_budget_mb: w.config.mem_budget_mb,
+        mem_reserved_mb: w.reserved_mem_mb(),
+        mem_avail_mb: w.machine.mem_avail_mb,
+        load1: w.machine.load1,
+        psi_cpu_pct: w.machine.psi_cpu_pct,
+        pressure: w.machine.pressure_label.clone(),
+        mem_backstop: w.machine.mem_pressure,
+        running,
+        queued,
+    }
+}
+
+fn enc_wait(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_graphic() && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Projects the current `WorldState` and ephemeral `SchedulePlan` into `snapshot::Snapshot`.
+pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
+    let now = w.now_mono_ms;
+    let queue_tasks: Vec<TaskId> = plan
+        .queue_order
+        .iter()
+        .filter_map(|&q| match q {
+            QueueId::Task(tid) if w.tasks.contains_key(&tid) && w.tasks[&tid].grant.is_none() => {
+                Some(tid)
+            }
+            _ => None,
+        })
+        .collect();
+
+    let head = plan.head.as_ref().and_then(|h| match h.id {
+        QueueId::Task(tid) if queue_tasks.contains(&tid) => Some(Head {
+            id: tid.0,
+            reservation_in_s: h
+                .reservation_mono_ms
+                .map(|r| r.saturating_sub(now) as f64 / 1000.0),
+        }),
+        _ => None,
+    });
+
+    let view = |tid: TaskId| -> TaskView {
+        let t = &w.tasks[&tid];
+        let (cpus, mem) = t.grant.map_or((0, 0), |g| (g.cpus, g.mem));
+        let cpu_ms = t
+            .final_cpu_ms
+            .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms))
+            .filter(|_| t.grant.is_some());
+        let need = match t.grant {
+            Some(g) => g,
+            None => {
+                let policy = match w.config.sched {
+                    SchedMode::Fifo => PolicyBounds::Fifo,
+                    SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
+                };
+                let inp = DecideInput {
+                    want: t.want.want,
+                    policy,
+                    rule: w.config.charge_rule,
+                    nominal: w.config.cpus_nominal,
+                    pool: w.pool_cpus,
+                    credit: if t.want.class == PriorityClass::Interactive {
+                        w.config.reserve
+                    } else {
+                        0
+                    },
+                    free_mc: w.free_mc(),
+                    free_mem_mb: w.free_mem_mb(),
+                    mem_budget_mb: w.config.mem_budget_mb,
+                    behind: 0,
+                    hist_cap: t.want.hist_cap,
+                    hist_peak_mc: t.want.hist_peak_mc,
+                    guard_cpu_mc: None,
+                    guard_mem_mb: None,
+                };
+                match policy {
+                    PolicyBounds::EasyOrGroup => {
+                        let (lo, _, _) = pool::easy_widths(&inp);
+                        pool::easy_grant_at(&t.want.want, lo, w.config.mem_budget_mb)
+                    }
+                    PolicyBounds::Fifo => pool::fifo_clamped(&inp).map_or(
+                        Grant {
+                            cpus: t.want.want.cpu_min,
+                            mem: t.want.want.mem_fixed
+                                + t.want.want.cpu_min * t.want.want.mem_per_worker,
+                        },
+                        |(g, _, _)| g,
+                    ),
+                }
+            }
+        };
+        let (start_in_s, start_at_least) = match &head {
+            Some(h) if t.grant.is_none() => (h.reservation_in_s, h.id != tid.0),
+            _ => (None, false),
+        };
+        let elapsed_ms = now.saturating_sub(t.start_mono_ms.unwrap_or(t.arrival_mono_ms));
+        let shown_w = match (t.grant, &plan.head) {
+            (Some(g), _) => g.cpus,
+            (None, Some(h)) if h.id == QueueId::Task(tid) => h.need_cpus,
+            _ => need.cpus,
+        };
+        TaskView {
+            id: tid.0,
+            group: t.want.group.clone(),
+            run: t.want.run.clone(),
+            task: t.want.task.clone(),
+            class: t.want.class.as_str().to_string(),
+            want_cpus: format!("{}..{}", t.want.want.cpu_min, t.want.want.cpu_max),
+            want_mem: t.want.want.mem_fixed + t.want.want.cpu_min * t.want.want.mem_per_worker,
+            mem_per_worker: t.want.want.mem_per_worker,
+            need_cpus: need.cpus,
+            need_mem: need.mem,
+            cpus,
+            mem,
+            peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
+            cpu_ms,
+            cores: cpu_ms
+                .zip(t.start_mono_ms)
+                .map(|(ms, st)| ms as f64 / now.saturating_sub(st).max(1) as f64),
+            elapsed_s: elapsed_ms as f64 / 1000.0,
+            est_s: expected_ms(t, shown_w).map(|ms| ms as f64 / 1000.0),
+            blocked: t.last_blocked.as_ref().map(|b| b.0.as_str().to_string()),
+            why: t.last_blocked.as_ref().map(|b| b.1.clone()),
+            start_in_s,
+            start_at_least,
+            pid: t.want.pid,
+            pgid: t.pgid,
+            enforce: t.want.enforce.clone(),
+            hist_mb: t.want.hist_mb,
+            hist_cores: t.want.hist_cores,
+            thread: t.want.thread.clone(),
+        }
+    };
+
+    let mut running_ids: Vec<TaskId> = w
+        .tasks
+        .iter()
+        .filter(|(_, t)| t.grant.is_some())
+        .map(|(&id, _)| id)
+        .collect();
+    running_ids.sort_by_key(|id| (w.tasks[id].start_mono_ms, id.0));
+
+    let mut runs_list: Vec<_> = w
+        .runs
+        .values()
+        .filter(|r| {
+            now.saturating_sub(r.last_seen_mono_ms) < 120_000
+                || w.tasks.values().any(|t| {
+                    let g = if t.want.group.is_empty() {
+                        format!("task-{}", t.id.0)
+                    } else {
+                        t.want.group.clone()
+                    };
+                    g == r.id.0
+                })
+        })
+        .collect();
+    runs_list.sort_by_key(|r| r.first_seq);
+
+    let runs = runs_list
+        .into_iter()
+        .map(|r| {
+            let mine: Vec<&TaskState> = w
+                .tasks
+                .values()
+                .filter(|t| {
+                    let g = if t.want.group.is_empty() {
+                        format!("task-{}", t.id.0)
+                    } else {
+                        t.want.group.clone()
+                    };
+                    g == r.id.0
+                })
+                .collect();
+            let running = mine.iter().filter(|t| t.grant.is_some()).count();
+            let queued = mine.len().saturating_sub(running);
+            let eta_s = mine
+                .iter()
+                .filter_map(|t| {
+                    let est = expected_ms(t, t.grant.map_or(t.want.want.cpu_min, |g| g.cpus))?
+                        as f64
+                        / 1000.0;
+                    Some(match t.start_mono_ms {
+                        Some(st) => (est - now.saturating_sub(st) as f64 / 1000.0).max(0.0),
+                        None => {
+                            head.as_ref()
+                                .filter(|h| h.id == t.id.0)
+                                .and_then(|h| h.reservation_in_s)
+                                .unwrap_or(0.0)
+                                + est
+                        }
+                    })
+                })
+                .reduce(f64::max);
+            RunView {
+                group: r.id.0.clone(),
+                label: r.label.clone(),
+                class: r.class.as_str().to_string(),
+                thread: r.thread.clone(),
+                done: r.done_count,
+                running,
+                queued,
+                eta_s,
+            }
+        })
+        .collect();
+
+    let running = running_ids.into_iter().map(&view).collect();
+    let queue = queue_tasks.into_iter().map(&view).collect();
+    let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    Snapshot {
+        schema: 1,
+        t: w.now_wall_ms,
+        sched: w.config.sched.as_str().to_string(),
+        nominal: w.config.cpus_nominal,
+        pool: w.pool_cpus,
+        outside: w.machine.outside_ema,
+        competing: Some(w.machine.competing_ema),
+        used: used_cpus,
+        mem_budget: w.config.mem_budget_mb,
+        mem_reserved: w.reserved_mem_mb(),
+        mem_avail: w.machine.mem_avail_mb,
+        load1: w.machine.load1,
+        psi_cpu: w.machine.psi_cpu_pct,
+        pressure: w.machine.pressure_label.clone(),
+        mem_backstop: w.machine.mem_pressure,
+        head,
+        runs,
+        running,
+        queue,
+    }
+}
+
+/// Formats the plain-text `STATUS` response matching v0.5.0.
+pub fn format_status_text(w: &WorldState) -> String {
+    let free_cpus = w.free_mc() / 1000;
+    let granted_leases: usize = w
+        .leases
+        .values()
+        .filter(|l| l.owner.is_none())
+        .map(|l| (l.root_charge_mc / 1000) as usize)
+        .sum();
+    let active_tasks = w.tasks.values().filter(|t| t.grant.is_some()).count();
+    let waiting_tasks = w.tasks.len().saturating_sub(active_tasks);
+    format!(
+        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}\n",
+        w.pool_cpus,
+        w.config.cpus_nominal,
+        free_cpus,
+        granted_leases,
+        active_tasks,
+        waiting_tasks,
+        w.reserved_mem_mb(),
+        w.config.mem_budget_mb,
+    )
+}
+
+/// Layer 4 projection: converts committed transitions and deltas into canonical `Vec<Effect>`.
+pub fn project_effects(
+    w: &mut WorldState,
+    sessions: &SessionState,
+    delta: &WorldDelta,
+    plan: &SchedulePlan,
+    commit: &CommitDelta,
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+
+    // 0. Emit `server_start` record once (#45-15).
+    if !w.emitted_server_start {
+        w.emitted_server_start = true;
+        effects.push(Effect::Record {
+            record: Box::new(EventRecord::ServerStart(ServerStartRecord {
+                t: w.now_wall_ms,
+                version: w.config.version.clone(),
+                protocol: w.config.protocol,
+                pid: w.config.pid,
+                sched: w.config.sched.as_str().to_string(),
+                charge_rule: w.config.charge_rule,
+                feedback: w.config.feedback,
+                reserve: w.config.reserve,
+                baseline: w.config.baseline,
+                mem_budget_mb: w.config.mem_budget_mb,
+                cpus_nominal: w.config.cpus_nominal,
+                cpus_pool: w.pool_cpus,
+                pool_reason: w.ctl.classify_reason(w.pool_cpus).as_str().to_string(),
+                governed_share_floor: w.config.governed_share_floor,
+                idle_exit_s: w.config.idle_exit_s,
+                shrink_dwell: w.config.shrink_dwell,
+                grow_dwell: w.config.grow_dwell,
+                band: w.config.band,
+                ema_alpha: w.config.ema_alpha,
+            })),
+        });
+    }
+
+    // 1. Protocol errors.
+    for (conn, message) in &delta.protocol_errors {
+        effects.push(Effect::Send {
+            conn: *conn,
+            frame: ServerFrame::Err {
+                message: message.clone(),
+            },
+        });
+    }
+
+    // 2. Immediate teardown/cancellation effects from Layer 2.
+    for &lease in &delta.immediate_cancel_takers {
+        effects.push(Effect::CancelTaker { lease });
+    }
+    for (op, target, pgid, leader) in &delta.immediate_kills {
+        effects.push(Effect::Kill {
+            op: *op,
+            target: *target,
+            pgid: *pgid,
+            leader: *leader,
+        });
+    }
+    for (op, lease, path) in &delta.immediate_remove_fifos {
+        effects.push(Effect::RemoveFifo {
+            op: *op,
+            lease: *lease,
+            path: path.clone(),
+        });
+    }
+    for &(op, lease, n) in &delta.immediate_puts {
+        effects.push(Effect::PutTokens { op, lease, n });
+    }
+    for (conn, _lease, tokens, path) in &delta.immediate_grants {
+        effects.push(Effect::Send {
+            conn: *conn,
+            frame: ServerFrame::GrantLease {
+                tokens: *tokens,
+                fifo_path: path.clone(),
+            },
+        });
+    }
+
+    // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).
+    for &(conn, tid, grant, ahead_of) in &commit.granted_tasks {
+        effects.push(Effect::Send {
+            conn,
+            frame: ServerFrame::GrantTask {
+                cpus: grant.cpus,
+                mem_mb: grant.mem,
+            },
+        });
+        let t = &w.tasks[&tid];
+        let mut ev = serde_json::json!({
+            "t": w.now_wall_ms,
+            "ev": "grant",
+            "id": tid.0,
+            "run": t.want.run,
+            "task": t.want.task,
+            "class": t.want.class.as_str(),
+            "cpus": grant.cpus,
+            "mem": grant.mem,
+            "waited_ms": w.now_mono_ms.saturating_sub(t.arrival_mono_ms),
+            "est_ms": t.want.est_ms,
+            "backfill": ahead_of.is_some(),
+            "free": w.free_mc() / 1000,
+        });
+        if let Some(QueueId::Task(htid)) = ahead_of {
+            ev["ahead_of"] = htid.0.into();
+            if let Some(ht) = w.tasks.get(&htid) {
+                ev["ahead_of_task"] = ht.want.task.clone().into();
+            }
+        }
+        effects.push(Effect::DebugLog {
+            line: ev.to_string(),
+        });
+        let watch_line = serde_json::to_string(&snapshot::Line::Event(ev)).unwrap();
+        effects.push(Effect::Publish { line: watch_line });
+    }
+    for &(op, lease, tokens) in &commit.make_fifos {
+        effects.push(Effect::MakeFifo { op, lease, tokens });
+    }
+    for &(op, lease, max) in &commit.take_tokens {
+        effects.push(Effect::TakeTokens { op, lease, max });
+    }
+    for &(op, lease, n) in &commit.put_tokens {
+        effects.push(Effect::PutTokens { op, lease, n });
+    }
+
+    // 4. Records (runs started/finished, nested records, sealed tasks, pool resize debug log).
+    for r in &delta.started_runs {
+        effects.push(Effect::Record {
+            record: Box::new(EventRecord::RunStart(RunStartRecord {
+                t: w.now_wall_ms,
+                group: r.id.0.clone(),
+                run: r.label.clone(),
+                class: r.class.as_str().to_string(),
+                thread: r.thread.clone(),
+            })),
+        });
+    }
+    for (t_ms, raw) in &delta.nested_records {
+        effects.push(Effect::Record {
+            record: Box::new(EventRecord::NestedTask(normalize_nested_record(
+                *t_ms,
+                raw.clone(),
+            ))),
+        });
+    }
+    for t in &delta.sealed_tasks {
+        effects.push(Effect::Record {
+            record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
+        });
+        if let Some(g) = t.grant {
+            let ev = serde_json::json!({
+                "t": w.now_wall_ms,
+                "ev": "grant_end",
+                "id": t.id.0,
+                "run": t.want.run,
+                "task": t.want.task,
+                "cpus": g.cpus,
+                "mem": g.mem,
+                "peak_mb": t.peak_mb.unwrap_or(t.sampled_rss_mb),
+                "clean": t.done,
+                "reclaimed": !t.done,
+            });
+            effects.push(Effect::DebugLog {
+                line: ev.to_string(),
+            });
+            let watch_line = serde_json::to_string(&snapshot::Line::Event(ev)).unwrap();
+            effects.push(Effect::Publish { line: watch_line });
+        }
+    }
+    for r in &delta.finished_runs {
+        effects.push(Effect::Record {
+            record: Box::new(EventRecord::RunFinish(RunFinishRecord {
+                t: w.now_wall_ms,
+                group: r.id.0.clone(),
+                run: r.label.clone(),
+                class: r.class.as_str().to_string(),
+                thread: r.thread.clone(),
+                tasks: r.done_count,
+                start_ms: r.start_wall_ms,
+                finish_ms: r.last_wall_ms,
+                duration_ms: r.last_wall_ms.saturating_sub(r.start_wall_ms),
+            })),
+        });
+    }
+    if let Some((from, to)) = delta.pool_resized {
+        let ev = serde_json::json!({
+            "t": w.now_wall_ms,
+            "ev": "resize",
+            "from": from,
+            "to": to,
+            "free": w.free_mc() / 1000,
+        });
+        effects.push(Effect::DebugLog {
+            line: ev.to_string(),
+        });
+        let watch_line = serde_json::to_string(&snapshot::Line::Event(ev)).unwrap();
+        effects.push(Effect::Publish { line: watch_line });
+    }
+
+    // 5. Status & new watchers (snapshot-first ordering preserved!).
+    for &conn in &delta.status_requests {
+        effects.push(Effect::Send {
+            conn,
+            frame: ServerFrame::StatusText {
+                body: format_status_text(w),
+            },
+        });
+        effects.push(Effect::Close { conn });
+    }
+    if !delta.new_watchers.is_empty() {
+        let snap = build_snapshot(w, plan);
+        for &(watcher, conn) in &delta.new_watchers {
+            effects.push(Effect::StartWatch {
+                watcher,
+                conn,
+                initial_snapshot: Box::new(snap.clone()),
+            });
+        }
+    }
+
+    // 6. Periodic 10 s sample record (on accepted sample).
+    if delta.accepted_sample {
+        let due = w
+            .last_sample_record_wall_ms
+            .is_none_or(|last| w.now_wall_ms.saturating_sub(last) >= 10_000);
+        if due {
+            w.last_sample_record_wall_ms = Some(w.now_wall_ms);
+            effects.push(Effect::Record {
+                record: Box::new(EventRecord::Sample(build_sample_record(w))),
+            });
+        }
+    }
+
+    // 7. 1 s Tick duties: request machine sample, publish snapshot & WAIT lines, debug state line,
+    //    and check idle-exit timeout.
+    if delta.tick_received {
+        if w.last_sample_op.is_none() {
+            let roots = w.sample_roots();
+            let root_ids: Vec<OwnerId> = roots.iter().map(|r| r.id).collect();
+            let run_pids: Vec<RunId> = w
+                .runs
+                .values()
+                .filter(|r| !r.finished)
+                .map(|r| r.id.clone())
+                .collect();
+            let op = w.alloc_op();
+            w.last_sample_op = Some(op);
+            w.pending_ops
+                .insert(op, PendingOp::SampleMachine { roots: root_ids });
+            effects.push(Effect::SampleMachine {
+                op,
+                snapshot_roots: roots,
+                run_pids,
+            });
+        }
+
+        let has_waiters = w
+            .tasks
+            .values()
+            .any(|t| t.grant.is_none() && t.want.wait_updates);
+        if !w.watchers.is_empty() || has_waiters {
+            let snap = build_snapshot(w, plan);
+            let head_label = snap
+                .head
+                .as_ref()
+                .and_then(|h| snap.queue.iter().find(|t| t.id == h.id))
+                .map_or(String::new(), |h| format!("{} › {}", h.run, h.task));
+            for (pos, v) in snap.queue.iter().enumerate() {
+                if let Some(t) = w.tasks.get(&TaskId(v.id)).filter(|t| t.want.wait_updates) {
+                    let line = format!(
+                        "pos={} cpus={} mem={} reason={} why={} head={} start={} at_least={}",
+                        pos + 1,
+                        v.need_cpus,
+                        v.need_mem,
+                        enc_wait(v.blocked.as_deref().unwrap_or("?")),
+                        enc_wait(v.why.as_deref().unwrap_or("")),
+                        enc_wait(&head_label),
+                        v.start_in_s.map_or("-".into(), |s| format!("{s:.1}")),
+                        v.start_at_least as u8
+                    );
+                    effects.push(Effect::Send {
+                        conn: t.conn,
+                        frame: ServerFrame::Wait { line },
+                    });
+                }
+            }
+            if !w.watchers.is_empty() {
+                let line =
+                    serde_json::to_string(&snapshot::Line::Snapshot(Box::new(snap))).unwrap();
+                effects.push(Effect::Publish { line });
+            }
+        }
+
+        // Preserve `NICELY_LOG` periodic state line with `t` (tests/lifecycle.rs:201).
+        let state_ev = serde_json::json!({
+            "t": w.now_wall_ms,
+            "ev": "state",
+            "pool": w.pool_cpus,
+            "free": w.free_mc() / 1000,
+            "tasks": w.tasks.len(),
+            "leases": w.leases.len(),
+        });
+        effects.push(Effect::DebugLog {
+            line: state_ev.to_string(),
+        });
+
+        // Idle exit check (exempts WATCHers and SHUTDOWN_IF_IDLE requesters!).
+        if w.lifecycle == ServerLifecycle::Running
+            && w.is_idle()
+            && sessions.non_exempt_count() == 0
+        {
+            let since = *w.idle_since_mono_ms.get_or_insert(w.now_mono_ms);
+            let idle_ms = w.config.idle_exit_s.saturating_mul(1000);
+            if idle_ms > 0
+                && w.now_mono_ms.saturating_sub(since) >= idle_ms
+                && w.leave_in_flight.is_none()
+            {
+                let op = w.alloc_op();
+                w.leave_in_flight = Some(op);
+                w.pending_ops
+                    .insert(op, PendingOp::Leave { requester: None });
+                effects.push(Effect::Leave {
+                    op,
+                    requester: None,
+                });
+            }
+        } else {
+            w.idle_since_mono_ms = None;
+        }
+    }
+
+    // 8. Explicit `SHUTDOWN_IF_IDLE` requests (atomic Leave tied to OpId + requester).
+    for &req_conn in &delta.leave_requests {
+        if w.is_idle() && sessions.non_exempt_count() == 0 && w.leave_in_flight.is_none() {
+            let op = w.alloc_op();
+            w.leave_in_flight = Some(op);
+            w.pending_ops.insert(
+                op,
+                PendingOp::Leave {
+                    requester: req_conn,
+                },
+            );
+            effects.push(Effect::Leave {
+                op,
+                requester: req_conn,
+            });
+        } else if let Some(conn) = req_conn {
+            effects.push(Effect::Send {
+                conn,
+                frame: ServerFrame::Busy,
+            });
+        }
+    }
+
+    // 9. Draining completion (after signal or failed socket restore): exit once all work drains.
+    if w.lifecycle == ServerLifecycle::Draining
+        && w.is_idle()
+        && sessions.non_exempt_count() == 0
+        && w.pending_ops.is_empty()
+    {
+        w.lifecycle = ServerLifecycle::Exited;
+    }
+
+    effects
+}
