@@ -14,7 +14,7 @@ use crate::engine::wire::{
 };
 use crate::engine::world::{ImplicitSlot, LeasePhase, PendingOp, TokenSource};
 use crate::engine::{EngineState, replay, step};
-use crate::pool::{self, ChargeRule, DecideInput, PolicyBounds, Want};
+use crate::pool::{self, ChargeRule, DecideInput, Want};
 
 /// Asserts every step-level safety invariant from ADR 0001 §9 on `state`.
 pub fn assert_safety_invariants(
@@ -980,112 +980,97 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
 
 #[test]
 fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
-    // #45-3: Rebuild DecideInput from the emitted TaskRecord JSON alone and assert pool::decide_mc
-    // reproduces the recorded width across BOTH V0Whole and V1Peak!
     for rule in [ChargeRule::V0Whole, ChargeRule::V1Peak] {
-        for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        for (sched, guarded, width) in [
+            (SchedMode::Fifo, false, 6),
+            (SchedMode::Easy, false, 3),
+            (SchedMode::Group, false, 3),
+            (SchedMode::Easy, true, 2),
+            (SchedMode::Group, true, 2),
+        ] {
             let mut cfg = EngineConfig::new(8, 8_000);
             cfg.sched = sched;
             cfg.charge_rule = rule;
-            let mut s = EngineState::new(cfg, 1_700_000_000_000);
-
-            step(
-                &mut s,
-                &WirePacket {
-                    seq: 1,
-                    batch_id: 1,
-                    mono_ms: 10,
-                    wall_ms: 1_700_000_000_010,
-                    kind: WireKind::ConnOpened {
-                        conn: ConnId(1),
-                        peer: None,
+            let mut state = EngineState::new(cfg, 1_700_000_000_000);
+            let mut seq = 0;
+            let mut send = |state: &mut EngineState, kind| {
+                seq += 1;
+                step(
+                    state,
+                    &WirePacket {
+                        seq,
+                        batch_id: seq,
+                        mono_ms: seq * 10,
+                        wall_ms: 1_700_000_000_000 + seq * 10,
+                        kind,
                     },
-                },
-            );
-            step(
-                &mut s,
-                &WirePacket {
-                    seq: 2,
-                    batch_id: 2,
-                    mono_ms: 20,
-                    wall_ms: 1_700_000_000_020,
-                    kind: WireKind::Frame {
-                        conn: ConnId(1),
+                )
+            };
+            let mut request = |state: &mut EngineState, conn, min, max, est_ms, history: bool| {
+                send(state, WireKind::ConnOpened { conn, peer: None });
+                send(
+                    state,
+                    WireKind::Frame {
+                        conn,
                         frame: ClientFrame::Want(Box::new(WantFrame {
                             want: Want {
-                                cpu_min: 1,
-                                cpu_max: 6,
-                                mem_per_worker: 500,
+                                cpu_min: min,
+                                cpu_max: max,
+                                mem_per_worker: 100,
                                 mem_fixed: 200,
                             },
                             class: PriorityClass::Gate,
-                            est_ms: 5_000,
-                            group: "g".into(),
-                            task: "t".into(),
-                            run: "r".into(),
+                            est_ms,
+                            group: "group".into(),
+                            task: format!("task-{}", conn.0),
+                            run: "run".into(),
                             thread: None,
                             pid: None,
                             enforce: None,
                             hist_mb: None,
                             hist_cores: None,
-                            hist_cap: None,
-                            hist_peak_mc: Some(350),
+                            hist_cap: history.then_some(2.2),
+                            hist_peak_mc: history.then_some(350),
                             model: vec![],
                             wait_updates: false,
                         })),
                     },
-                },
-            );
-            let eff = step(
-                &mut s,
-                &WirePacket {
-                    seq: 3,
-                    batch_id: 3,
-                    mono_ms: 120,
-                    wall_ms: 1_700_000_000_120,
-                    kind: WireKind::ConnClosed { conn: ConnId(1) },
-                },
-            );
-            let rec = eff
+                )
+            };
+            if guarded {
+                request(&mut state, ConnId(1), 3, 3, 100, false);
+                request(&mut state, ConnId(2), 6, 6, 100, false);
+            }
+            let conn = ConnId(3);
+            let granted = request(&mut state, conn, 1, 6, 5_000, !guarded);
+            let grant = granted
                 .iter()
-                .find_map(|ef| match ef {
-                    Effect::Record { record } => match record.as_ref() {
-                        EventRecord::Task(tr) => Some(tr.as_ref()),
-                        _ => None,
-                    },
+                .find_map(|effect| match effect {
+                    Effect::Send {
+                        conn: target,
+                        frame: ServerFrame::GrantTask { cpus, mem_mb, .. },
+                    } if *target == conn => Some((*cpus, *mem_mb)),
                     _ => None,
                 })
-                .unwrap();
+                .expect("the task was granted");
+            assert_eq!(grant.0, width, "{sched:?}, {rule:?}, guarded={guarded}");
 
-            let inp = DecideInput {
-                want: Want {
-                    cpu_min: rec.cpus_min,
-                    cpu_max: rec.cpus_max,
-                    mem_per_worker: rec.mem_per_worker_mb,
-                    mem_fixed: rec.mem_fixed_mb,
-                },
-                policy: if sched == SchedMode::Fifo {
-                    PolicyBounds::Fifo
-                } else {
-                    PolicyBounds::EasyOrGroup
-                },
-                rule: rec.charge_rule.unwrap(),
-                nominal: 8,
-                pool: rec.pool_at_grant.unwrap(),
-                credit: if rec.class == "interactive" { 1 } else { 0 },
-                free_mc: rec.free_mc_at_grant.unwrap(),
-                free_mem_mb: rec.mem_room_mb.unwrap(),
-                mem_budget_mb: rec.mem_budget_mb.unwrap(),
-                behind: rec.behind.unwrap(),
-                hist_cap: None,
-                hist_peak_mc: rec.hist_peak_mc,
-                guard_cpu_mc: None,
-                guard_mem_mb: None,
-            };
+            let finished = send(&mut state, WireKind::ConnClosed { conn });
+            let record = finished
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Record { record }
+                        if matches!(record.as_ref(), EventRecord::Task(_)) =>
+                    {
+                        Some(serde_json::to_value(record).unwrap())
+                    }
+                    _ => None,
+                })
+                .expect("the task was recorded");
+            let inp: DecideInput = serde_json::from_value(record["decision"].clone())
+                .expect("the task record contains the inputs used at admission");
             let replayed = pool::decide_mc(&inp).unwrap();
-            assert_eq!(Some(replayed.grant.cpus), rec.width);
-            assert_eq!(Some(replayed.grant.mem), rec.mem_mb);
-            assert!(rec.arrival_ms <= rec.start_ms.unwrap());
+            assert_eq!((replayed.grant.cpus, replayed.grant.mem), grant);
         }
     }
 }
