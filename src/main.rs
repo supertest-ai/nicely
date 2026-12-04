@@ -1158,8 +1158,9 @@ impl Server {
     /// Expected run time (ms) at width `w`, for comparing widths (None: no model yet, or one
     /// without each run's width, from an older wrapper). A run says how long narrower widths
     /// take: its serial time plus its work over the width, or over the cores it kept busy if fewer
-    /// (Amdahl's, as `expected`). Wider than it ran, it says nothing faster unless it kept every
-    /// worker busy (within the quarter), as the cap does. So at each width it takes the longest
+    /// (Amdahl's, as `expected`). Wider than it ran, it says no faster, unless it kept every worker
+    /// busy (within the quarter), as the cap lifts: then its work spreads wider too, or, with none
+    /// split out (one worker), it can't say (None). So at each width it takes the longest
     /// any run at least that wide says (past every run's width, the widest runs'), never the
     /// slower runs of narrower widths, which would make every width look as slow as the
     /// narrowest. `expected` stays the longest any run says: a reservation counts on it.
@@ -1170,20 +1171,27 @@ impl Server {
         }
         let w = w.max(1);
         let seen = model.iter().map(|r| r.3).max().unwrap();
-        let ms = model
+        let busy = |&(_, _, spread, workers): &(u64, u64, f64, usize)| {
+            spread.max(1.0) * wrapper::history::HEADROOM >= workers as f64
+        };
+        let runs: Vec<_> = model
             .iter()
             .filter(|r| if w <= seen { r.3 >= w } else { r.3 == seen })
-            .map(|&(serial, work, spread, workers)| {
-                let spread = spread.max(1.0);
-                let busy = spread * wrapper::history::HEADROOM >= workers as f64;
-                let over = if w <= workers {
-                    (w as f64).min(spread)
-                } else if busy {
-                    w as f64
+            .collect();
+        // Past every width it ran at, a run that kept every worker busy without its work split
+        // out (one worker: all of it counts as serial) can't say: unknown.
+        if w > seen && runs.iter().any(|r| busy(r) && r.1 == 0) {
+            return None;
+        }
+        let ms = runs
+            .into_iter()
+            .map(|r| {
+                let over = if w <= r.3 || !busy(r) {
+                    (w as f64).min(r.2.max(1.0))
                 } else {
-                    spread
+                    w as f64
                 };
-                serial as f64 + work as f64 / over
+                r.0 as f64 + r.1 as f64 / over
             })
             .fold(0.0, f64::max);
         Some(ms)
@@ -4249,9 +4257,12 @@ pub(crate) mod tests {
         // Past every run's width, the widest runs say: no faster, if they stopped short of it.
         let s = ranged(vec![(0, 30_000, 2.0, 2), (0, 12_000, 2.0, 4)]);
         assert_eq!(s.time_at(1, 6), Some(6000.0));
-        // Unknown, if one kept every worker busy: it may be faster.
+        // Faster, if one kept every worker busy: its work spreads wider too.
         let s = ranged(vec![(0, 30_000, 2.0, 2), (0, 12_000, 4.0, 4)]);
-        assert_eq!(s.time_at(1, 6), None);
+        assert_eq!(s.time_at(1, 6), Some(2000.0));
+        // Unknown, if that run's work wasn't split out (one worker: all serial).
+        let s = ranged(vec![(30_000, 0, 1.0, 1)]);
+        assert_eq!(s.time_at(1, 2), None);
     }
 
     #[test]
