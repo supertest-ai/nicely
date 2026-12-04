@@ -58,8 +58,7 @@ processors:
             "reclaimed", "pool_at_grant", "free_at_grant", "free_mc_at_grant", "behind",
             "room_cpus", "room_mc", "mem_room_mb", "mem_budget_mb", "mem_floor_cpus", "share",
             "cap", "cap_reason", "backfill_kind", "head_reserved_ms", "hist_peak_mc",
-            "initial_charge_mc", "final_charge_mc", "charge_rule", "pred_ms", "pred_knee",
-            "clamped"])
+            "charge_mc", "charge_rule", "pred_ms", "pred_knee"])
             where log.attributes["kind"] == "task"
           - >-
             keep_keys(log.attributes, ["t", "kind", "group", "run", "class"])
@@ -134,8 +133,7 @@ processors:
           - delete_key(log.attributes, "cap") where not (IsInt(log.attributes["cap"]) or IsDouble(log.attributes["cap"]))
           - delete_key(log.attributes, "head_reserved_ms") where not (IsInt(log.attributes["head_reserved_ms"]) or IsDouble(log.attributes["head_reserved_ms"]))
           - delete_key(log.attributes, "hist_peak_mc") where not (IsInt(log.attributes["hist_peak_mc"]) or IsDouble(log.attributes["hist_peak_mc"]))
-          - delete_key(log.attributes, "initial_charge_mc") where not (IsInt(log.attributes["initial_charge_mc"]) or IsDouble(log.attributes["initial_charge_mc"]))
-          - delete_key(log.attributes, "final_charge_mc") where not (IsInt(log.attributes["final_charge_mc"]) or IsDouble(log.attributes["final_charge_mc"]))
+          - delete_key(log.attributes, "charge_mc") where not (IsInt(log.attributes["charge_mc"]) or IsDouble(log.attributes["charge_mc"]))
           - delete_key(log.attributes, "pred_ms") where not (IsInt(log.attributes["pred_ms"]) or IsDouble(log.attributes["pred_ms"]))
           - delete_key(log.attributes, "pred_knee") where not (IsInt(log.attributes["pred_knee"]) or IsDouble(log.attributes["pred_knee"]))
           - delete_key(log.attributes, "protocol") where not (IsInt(log.attributes["protocol"]) or IsDouble(log.attributes["protocol"]))
@@ -154,7 +152,6 @@ processors:
           - delete_key(log.attributes, "clean") where not IsBool(log.attributes["clean"])
           - delete_key(log.attributes, "reclaimed") where not IsBool(log.attributes["reclaimed"])
           - delete_key(log.attributes, "mem_backstop") where not IsBool(log.attributes["mem_backstop"])
-          - delete_key(log.attributes, "clamped") where not IsBool(log.attributes["clamped"])
           - delete_key(log.attributes, "feedback") where not IsBool(log.attributes["feedback"])
           - delete_key(log.attributes, "class") where not IsMatch(log.attributes["class"], "^(interactive|gate|background)$")
           - delete_key(log.attributes, "enforce") where not IsMatch(log.attributes["enforce"], "^(cgroup|watchdog)$")
