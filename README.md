@@ -105,6 +105,20 @@ To adopt an existing repository's tasks (mise, Make, moon, `package.json`, or sh
 pick flags consistently, see the bundled agent skill
 [skills/configuring-tasks](skills/configuring-tasks/SKILL.md).
 
+## Use Nicely with coding agents
+
+On a machine where you've enabled governing, install the shared **Be nice** guidance for
+the agent you use:
+
+```sh
+nicely agent install codex
+nicely agent install claude
+```
+
+Start a new session after installing. For other agents, use `nicely agent print` and copy
+the Markdown into their instructions. See the [agent commands](docs/reference.md#agent-guidance)
+for installation paths and updates.
+
 ## See what is queued or running
 
 Use these commands any time to inspect the shared pool, active runs, and queue:

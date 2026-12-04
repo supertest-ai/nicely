@@ -197,6 +197,21 @@ Key behavioral details:
   group without contacting the server. If `NICELY_PARENT` is stale, it logs a notice, clears
   `NICELY_PARENT`/`NICELY_PARENT_START`, and asks the server instead.
 
+## Agent guidance
+
+`nicely agent install codex` adds a marked block to the active user-level `AGENTS.md` or
+`AGENTS.override.md` under `CODEX_HOME` (default `~/.codex`).
+`nicely agent install claude` adds it to `rules/nicely-agent-guidance.md` under
+`CLAUDE_CONFIG_DIR` (default `~/.claude`). Each command preserves other instructions.
+Run it again to refresh the block after an upgrade. To remove the guidance, remove the
+block between the two Nicely markers.
+
+Installing the guidance leaves your Nicely governing configuration alone. It applies to new
+sessions that load user instructions from the selected location. If you manage those files through
+dotfiles, add the guidance to their source so your next apply retains it. For any agent,
+`nicely agent print` prints the same [one-off command guidance](agent-guidance.md) for you to
+copy into its prompt, without writing any files.
+
 ## Diagnostics and offline tools
 
 | Command | Purpose |

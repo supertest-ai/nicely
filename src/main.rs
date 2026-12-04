@@ -6,6 +6,7 @@
 //! conserved millicore pool. See `docs/adr/0001-pure-step-engine.md`.
 //!
 //! The per-user config file supplies governing and autostart defaults.
+mod agent;
 mod cli;
 mod config;
 mod engine;
@@ -712,7 +713,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }
@@ -721,6 +722,23 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
     match args.first().map(String::as_str) {
+        Some("agent") => {
+            let result = match args[1..]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["print"] => io::stdout().write_all(agent::GUIDANCE.as_bytes()),
+                ["install", "codex"] => agent::install(agent::Harness::Codex),
+                ["install", "claude"] => agent::install(agent::Harness::Claude),
+                _ => usage(),
+            };
+            if let Err(err) = result {
+                eprintln!("nicely agent: {err}");
+                exit(1);
+            }
+        }
         Some("serve") => {
             let nproc = match machine::from_env() {
                 Ok(m) => m.map_or(nproc, |m| m.cpus),

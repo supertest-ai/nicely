@@ -109,3 +109,33 @@ fn claude_install_keeps_existing_user_instructions_and_refuses_a_broken_managed_
     assert!(!result.status.success(), "{result:?}");
     assert_eq!(fs::read(managed).unwrap(), before);
 }
+
+#[test]
+fn installs_into_the_default_homes_and_leaves_an_empty_codex_override_empty() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let codex = home.join(".codex");
+    fs::create_dir(&codex).unwrap();
+    let override_path = codex.join("AGENTS.override.md");
+    fs::write(&override_path, "").unwrap();
+
+    for (harness, path) in [
+        ("codex", ".codex/AGENTS.md"),
+        ("claude", ".claude/rules/nicely-agent-guidance.md"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_nicely"))
+            .args(["agent", "install", harness])
+            .env("HOME", home)
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            fs::read_to_string(home.join(path))
+                .unwrap()
+                .contains("Be nice")
+        );
+    }
+    assert!(fs::read(&override_path).unwrap().is_empty());
+}
