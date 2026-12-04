@@ -34,9 +34,11 @@ the whole machine is doing.
   replaced, and `NICELY_CPUS`, `NICELY_WORKERS` and `NICELY_MEM_MB` set. When CMD exits, it returns
   the grant. If CMD was killed by SIGKILL, SIGTERM, SIGINT, SIGHUP or SIGQUIT and the wrapper
   didn't pass it on, the task was cancelled: the wrapper first sends the rest of the task's process
-  group SIGTERM. Other signals (a SIGPIPE, say) end only CMD, as a normal exit does. If the
-  wrapper is killed, the server notices the socket close, takes the grant back and stops the
-  task's process group.
+  group SIGTERM, and returns the grant without waiting for it to work: a process that ignores or
+  handles SIGTERM outlives the grant (a stronger teardown is
+  [#46](https://github.com/supertest-ai/nicely/issues/46)). Other signals (a SIGPIPE, say) end only
+  CMD, as a normal exit does. If the wrapper is killed, the server notices the socket close, takes
+  the grant back and stops the task's process group.
 - **The server** (`nicely serve`) owns a pool of CPUs (default: all cores) and a memory budget
   (default: 75% of RAM, never more than the OS reports available). The first wrapper that needs it
   starts it, so there's no service to install. On Linux it starts in a systemd user scope of its
@@ -64,9 +66,11 @@ the whole machine is doing.
   task gets 2, and leaving out `-n` gets the fewer of the available CPUs and the grant. The task's
   grant and history already cover its process tree, as with nested wrappers; a lease queued at
   the server would wait on CPUs its own task holds. It's inside a task when the task's wrapper,
-  whose pid names `NICELY_PARENT` (`n<pid>.sock`), is one of its ancestors, however busy that
-  task's socket. (A process that outlived its task keeps a `NICELY_PARENT` whose wrapper isn't
-  among its ancestors: it says so and leases from the server.) `nicely run` and CMD both stay in
+  whose pid names `NICELY_PARENT` (`n<pid>.sock`), is one of its ancestors, or, for a process
+  reparented away from the task (double-forked), when it's still in the task's process group and
+  that group's leader is the wrapper's child; however busy that task's socket. (A process that
+  outlived its task keeps a `NICELY_PARENT` that neither holds for: it says so and leases from the
+  server.) `nicely run` and CMD both stay in
   the task's process group, and `nicely run` passes no signal on: one at the group (Ctrl-C,
   Ctrl-Z, the task's teardown) reaches CMD once, from the kernel, and one at `nicely run` alone
   takes its default action on it while CMD carries on in the task. What it ran is then the task's
@@ -329,12 +333,16 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   a task that ends normally doesn't stop what it left behind (stopping it is
   [#46](https://github.com/supertest-ai/nicely/issues/46)), and the server stops a vanished
   task's group with SIGTERM only. A CMD that outlives its task loses its fifo, which the task
-  removes when it ends: a make that opens it by path after that can't, and runs as `-j1`, fewer
-  jobs, never more. And a `nicely run` that makes its fifo just as its task ends can leave that
+  removes when it ends. What a reader that opens it by path after that does depends on the reader:
+  GNU Make says so and runs serially (`-j1`), but Ninja says so and runs every job at once unless
+  given its own `-j`. And a `nicely run` that makes its fifo just as its task ends can leave that
   fifo behind. A nested wrapper under it runs its command in a group of its own, which it stops
   when the task's teardown signals it. When the task exec'd `nicely run`, a SIGTERM, SIGINT, SIGHUP
   or SIGQUIT sent to the task's group by something other than nicely reaches CMD, ends
   `nicely run`, and then reaches CMD again from the wrapper; nicely's own signals reach it once.
+- **`sudo nicely run` inside a task goes to the server.** A default sudo policy resets the
+  environment, so `NICELY_PARENT` doesn't reach it, and it asks the server for a lease like a
+  top-level client.
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
