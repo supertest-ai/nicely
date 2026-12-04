@@ -185,13 +185,14 @@ pub(crate) struct Outcome {
 }
 
 /// Outside load beside the runs, on a machine of `cores` with the controller on: `competing` cores
-/// (`step`: `after` from `at` s), plus `yielding` cores of background-QoS work, which gets only
-/// what nobody else wants. The kernel shares the rest fairly between governed and competing work.
+/// plus `yielding` cores of background-QoS work, which gets only what nobody else wants (`step`:
+/// from `at` s, `competing` and `yielding` cores). The kernel shares the rest fairly between
+/// governed and competing work.
 #[derive(Clone, Copy)]
 struct Outside {
     cores: usize,
     competing: f64,
-    step: Option<(f64, f64)>,
+    step: Option<(f64, f64, f64)>,
     yielding: f64,
     arm: Arm,
 }
@@ -390,7 +391,7 @@ fn scenario_fed(
             .values()
             .copied()
             .chain(starts.iter().copied())
-            .chain(outside.and_then(|o| o.step).map(|(at, _)| at))
+            .chain(outside.and_then(|o| o.step).map(|(at, ..)| at))
             .chain(outside.map(|_| next_tick))
             .chain(bursts)
             .filter(|&x| x > t)
@@ -427,13 +428,13 @@ fn scenario_fed(
                         .rate(w, (t - began[id]) / noise[id])
                 })
                 .sum();
-            let want = match o.step {
-                Some((at, after)) if t >= at => after,
-                _ => o.competing,
+            let (want, yielding) = match o.step {
+                Some((at, c, y)) if t >= at => (c, y),
+                _ => (o.competing, o.yielding),
             };
             let n = o.cores as f64;
             let fair = (n / (ours + want)).min(1.0);
-            let y = o.yielding.min(n - (ours + want) * fair).max(0.0);
+            let y = yielding.min(n - (ours + want) * fair).max(0.0);
             acc.0 += ours * fair * dt;
             acc.1 += want * fair * dt;
             acc.2 += y * dt;
@@ -721,8 +722,13 @@ fn backlog(names: &[&'static str], width: usize, secs: f64) -> Vec<Spec> {
 /// A scenario beside outside load: name, tasks, run starts, the outside, warmed history.
 type Case = (&'static str, Vec<Spec>, Vec<f64>, Outside, bool);
 
-/// Each scenario beside outside load, one seed, with the controller fed `arm`: (name, outcome).
-fn outside_scenarios(seed: u64, arm: Arm) -> Vec<(&'static str, Outcome)> {
+/// Scenarios where background work holds the pool wide, then competing demand arrives: (b) has
+/// granted the cores v0.4.1 kept back for it, so competing work loses more there.
+const COSTLY: [&str; 2] = ["14: 6 yield, +6 comp", "14: 6 yield -> comp"];
+
+/// Each scenario beside outside load, one seed, with the controller fed `arm`; with `quiet`, on a
+/// machine without the background work: (name, outcome).
+fn outside_scenarios(seed: u64, arm: Arm, quiet: bool) -> Vec<(&'static str, Outcome)> {
     let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
     let mut hist = Histories::new();
     for _ in 0..2 {
@@ -736,7 +742,11 @@ fn outside_scenarios(seed: u64, arm: Arm) -> Vec<(&'static str, Outcome)> {
         arm,
     };
     let step = |o: Outside, at, after| Outside {
-        step: Some((at, after)),
+        step: Some((at, after, o.yielding)),
+        ..o
+    };
+    let shift = |o: Outside, at, competing, yielding| Outside {
+        step: Some((at, competing, yielding)),
         ..o
     };
     let cases: Vec<Case> = vec![
@@ -798,10 +808,31 @@ fn outside_scenarios(seed: u64, arm: Arm) -> Vec<(&'static str, Outcome)> {
             step(out(14, 3.0, 0.0), 50.0, 9.0),
             false,
         ),
+        // Background work holds the pool wide while twenty 2-minute 1-CPU jobs are granted; at
+        // 90 s, 6 cores of competing demand arrive beside it, or it turns competing itself (a
+        // background job brought to the foreground).
+        (
+            COSTLY[0],
+            backlog(&TWENTY, 1, 120.0),
+            vec![30.0],
+            shift(out(14, 0.0, 6.0), 90.0, 6.0, 6.0),
+            false,
+        ),
+        (
+            COSTLY[1],
+            backlog(&TWENTY, 1, 120.0),
+            vec![30.0],
+            shift(out(14, 0.0, 6.0), 90.0, 6.0, 0.0),
+            false,
+        ),
     ];
     cases
         .into_iter()
-        .map(|(name, specs, starts, o, warm)| {
+        .map(|(name, specs, starts, mut o, warm)| {
+            if quiet {
+                o.yielding = 0.0;
+                o.step = o.step.map(|(at, c, _)| (at, c, 0.0));
+            }
             let mut h = if warm { hist.clone() } else { Histories::new() };
             let r = scenario_fed(specs, &starts, o.cores, true, &mut h, &mut rng, Some(o));
             (name, r)
@@ -810,13 +841,14 @@ fn outside_scenarios(seed: u64, arm: Arm) -> Vec<(&'static str, Outcome)> {
 }
 
 #[test]
-fn sim_discounting_yielding_outside_load_starves_competing_work_no_more_than_v041() {
-    let runs = |arm| -> Vec<_> {
+fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machine_would() {
+    let runs = |arm, quiet| -> Vec<_> {
         (1..=SEEDS)
-            .map(|seed| outside_scenarios(seed, arm))
+            .map(|seed| outside_scenarios(seed, arm, quiet))
             .collect()
     };
-    let (share, sub) = (runs(Arm::Share), runs(Arm::Subtract));
+    let (share, sub) = (runs(Arm::Share, false), runs(Arm::Subtract, false));
+    let quiet = runs(Arm::Share, true);
     println!(
         "{:<24} {:<7} {:>7} {:>7} {:>7} {:>6} {:>8} {:>7}   (medians of {SEEDS} seeds)",
         "outside", "fed", "last s", "first s", "mean s", "pool", "starved", "resizes"
@@ -836,9 +868,20 @@ fn sim_discounting_yielding_outside_load_starves_competing_work_no_more_than_v04
                 col(&|o| o.resizes as f64),
             );
         }
-        for (a, b) in share.iter().zip(&sub) {
-            let (v041, b) = (&a[i].1, &b[i].1);
-            // Seed by seed, discounting yielding work takes no CPU from competing work.
+        for ((a, b), q) in share.iter().zip(&sub).zip(&quiet) {
+            let (v041, b, q) = (&a[i].1, &b[i].1, &q[i].1);
+            // The bound: background work gets only CPU nobody else wants, so competing work fares
+            // under (b) exactly as under v0.4.1 on the same machine without the background work.
+            assert!(
+                (b.starved - q.starved).abs() < 1e-6 && b.finish == q.finish,
+                "{name}: (b) starved {:.1} CPU-s, v0.4.1 without background work {:.1}",
+                b.starved,
+                q.starved
+            );
+            if COSTLY.contains(name) {
+                continue;
+            }
+            // Elsewhere, discounting yielding work takes no CPU from competing work.
             assert!(
                 b.starved <= v041.starved + 1.0,
                 "{name}: (b) starved {:.1} CPU-s, v0.4.1 {:.1}",
