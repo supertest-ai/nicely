@@ -3444,14 +3444,15 @@ pub(crate) mod tests {
         // process is gone (an assertion failed first). Whatever the machine's load, the tree
         // measured from outside must match that.
         let out = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
+        // The path goes in as $1, so nothing in TMPDIR is expanded.
         let script = format!(
-            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y 2>/dev/null; times > \"{o}.tmp\"; mv \"{o}.tmp\" \"{o}\"; \
-             while [ ! -e \"{o}.go\" ] && kill -0 {me} 2>/dev/null; do sleep 0.02; done",
-            o = out.display(),
+            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y 2>/dev/null; times > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; \
+             while [ ! -e \"$1.go\" ] && kill -0 {me} 2>/dev/null; do sleep 0.02; done",
             me = std::process::id()
         );
         let mut child = Command::new("sh")
-            .args(["-c", &script])
+            .args(["-c", &script, "sh"])
+            .arg(&out)
             .process_group(0)
             .spawn()
             .unwrap();
