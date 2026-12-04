@@ -1687,15 +1687,10 @@ impl Server {
         let running: Vec<_> = running.into_iter().map(view).collect();
         let queue: Vec<_> = queue.iter().copied().map(view).collect();
         let (load1, pressure) = load_and_pressure();
-        let sched = match (self.grouped, self.easy) {
-            (true, _) => "group",
-            (_, true) => "easy",
-            _ => "fifo",
-        };
         snapshot::Snapshot {
             schema: 1,
             t: now_ms() as u64,
-            sched: sched.into(),
+            sched: self.sched().into(),
             nominal: self.ctl.nominal,
             pool: self.pool,
             outside: self.outside.ambient,
@@ -1784,6 +1779,28 @@ impl Server {
     fn record(&self, kind: &str, v: serde_json::Value) {
         if let Some(d) = &self.events {
             events::append(d, now_ms() as u64, kind, v);
+        }
+    }
+
+    /// The `server_start` record: this binary and every setting it serves with.
+    fn settings(&self) -> serde_json::Value {
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"), "protocol": identity::PROTOCOL,
+            "pid": std::process::id(), "sched": self.sched(), "feedback": self.feedback,
+            "reserve": self.reserve, "baseline": self.ctl.baseline,
+            "mem_budget_mb": self.mem_budget, "cpus_nominal": self.ctl.nominal,
+            "governed_share_floor": self.ctl.floor,
+            "idle_exit_s": self.idle_exit.map(|d| d.as_secs_f64()),
+            "shrink_dwell_s": SHRINK_DWELL, "grow_dwell_s": GROW_DWELL, "band": BAND,
+            "ema_alpha": EMA_ALPHA,
+        })
+    }
+
+    fn sched(&self) -> &'static str {
+        match (self.grouped, self.easy) {
+            (true, _) => "group",
+            (_, true) => "easy",
+            _ => "fifo",
         }
     }
 
@@ -2444,6 +2461,7 @@ fn serve(mut s: Server) -> io::Result<()> {
     }
     s.log = log;
     s.events = Some(state_dir());
+    s.record("server_start", s.settings());
     s.tx = Some(tx.clone());
     identity::write(&identity::mine(&sock)?)?;
     // SIGTERM / SIGINT / SIGHUP: a clean exit, like going idle.
