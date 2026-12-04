@@ -740,6 +740,10 @@ struct Server {
     /// The task at the head of the queue and its reservation, from the last scheduling pass.
     /// The head waits for that grant (easy/group; None: its minimum, or it can't fit).
     head: Option<(u64, Option<Instant>, Option<pool::Grant>)>,
+    /// What a reserved head's minimum leaves at its reservation, from the last scheduling pass, less
+    /// what leases have taken since: all a non-interactive lease may take (it has no known end, so
+    /// it may never delay the head). None: no reserved head.
+    lease_room: Option<usize>,
     mem_budget: usize,
     /// The memory the OS reports available, MB: the machine, read when scheduling. Tests fix it, so
     /// their verdicts never depend on the host they run on.
@@ -787,6 +791,7 @@ impl Server {
             grouped: false,
             groups: HashMap::new(),
             head: None,
+            lease_room: None,
             mem_budget: mem_mb().0 * 3 / 4,
             os_avail_mb: || mem_mb().1,
             sample: (0.0, 0.0, 0, None),
@@ -824,19 +829,32 @@ impl Server {
             .is_some_and(|d| now.saturating_duration_since(since) >= d)
     }
 
-    fn granted(&self) -> usize {
-        self.leases.values().map(|l| l.granted).sum()
-    }
-
     /// Tokens a waiting lease of this rank may be admitted with: free ones, and for an interactive
     /// lease credit up to `reserve` beyond the pool. (Running leases grow from free tokens only.)
     fn available(&self, rank: u8) -> usize {
-        let limit = if rank == 0 {
-            self.pool + self.reserve
+        if rank == 0 {
+            (self.free + self.reserve as isize).max(0) as usize
         } else {
-            self.pool
-        };
-        limit.saturating_sub(self.granted())
+            self.free_for_lease(rank)
+        }
+    }
+
+    /// Free tokens a lease of this rank may take: a non-interactive one only what a reserved head
+    /// leaves.
+    fn free_for_lease(&self, rank: u8) -> usize {
+        let free = self.free.max(0) as usize;
+        match self.lease_room {
+            Some(room) if rank != 0 => free.min(room),
+            _ => free,
+        }
+    }
+
+    /// A lease of this rank takes `n` tokens.
+    fn take(&mut self, rank: u8, n: usize) {
+        self.free -= n as isize;
+        if let Some(room) = self.lease_room.as_mut().filter(|_| rank != 0) {
+            *room -= n;
+        }
     }
 
     fn in_use(&self) -> usize {
@@ -868,6 +886,7 @@ impl Server {
     fn schedule_tasks(&mut self) {
         self.charge_waits(self.now());
         self.head = None;
+        self.lease_room = None;
         if self.easy {
             return self.schedule_easy();
         }
@@ -1368,6 +1387,7 @@ impl Server {
                 let b = self.held(head, id, why);
                 self.set_blocked(id, b);
             }
+            self.lease_room = guards.iter().map(|gd| gd.spare.0).min();
             return;
         }
     }
@@ -1933,7 +1953,7 @@ impl Server {
                     }
                     match self.open_fifo(*id, g) {
                         Ok(()) => {
-                            self.free -= g as isize;
+                            self.take(rank, g);
                             let l = &self.leases[id];
                             let (cls, want, waited) =
                                 (l.class.clone(), l.want, l.asked.elapsed().as_millis());
@@ -1949,7 +1969,8 @@ impl Server {
                     }
                     continue;
                 }
-                let avail = self.free.max(0) as usize;
+                let rank = self.leases[id].rank;
+                let avail = self.free_for_lease(rank);
                 let l = self.leases.get_mut(id).unwrap();
                 let Some(f) = &mut l.fifo else { continue };
                 let cap = if beyond_share { l.want } else { l.target };
@@ -1959,8 +1980,8 @@ impl Server {
                 }
                 if f.write_all(&vec![b'+'; add]).is_ok() {
                     l.granted += add;
-                    self.free -= add as isize;
                     let g = l.granted;
+                    self.take(rank, add);
                     self.log(format!(
                         "\"ev\":\"grow\",\"id\":{id},\"n\":{add},\"granted\":{g}"
                     ));
