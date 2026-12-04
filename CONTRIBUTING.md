@@ -67,5 +67,8 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
   sim_ -- --nocapture` prints its table, before and after the change. The outside-load scenarios
   run over 3 seeds by default, to keep the suite fast; their full 21-seed sweep is an ignored test,
   run with `cargo test sim_ -- --ignored --nocapture`.
+- The macOS background-QoS probe (`a_background_qos_process_counts_as_yielding`) checks what the
+  host's scheduler and counters report, so a loaded machine can fail it: it's ignored by default,
+  and the macOS CI job runs it alone with `--ignored`. Scheduling verdicts are on injected counters.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
   tag on `main`, which publishes binaries for mise's github backend.
