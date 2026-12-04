@@ -116,7 +116,8 @@ SELECT * FROM read_json_auto('~/.local/state/nicely/events-*.jsonl', union_by_na
 UNION ALL BY NAME
 SELECT
   -- Added after 0.4.1: null over logs that predate them.
-  NULL::DOUBLE AS cores_yielding, NULL::VARCHAR AS pool_reason, NULL::DOUBLE AS cores_competing_ema,
+  NULL::DOUBLE AS cores_yielding, NULL::BIGINT AS pool_target, NULL::VARCHAR AS pool_reason,
+  NULL::DOUBLE AS cores_competing_ema,
   NULL::BIGINT AS arrival_ms, NULL::BIGINT AS pred_ms_at_width, NULL::BIGINT AS knee,
   NULL::VARCHAR AS cap_reason, NULL::VARCHAR AS backfill_kind,
   -- What the queries read of a task, for a log with samples and no tasks yet (a fresh install's).
@@ -256,7 +257,7 @@ the backstop's:
 ```sql
 WITH s AS (
   SELECT t, pool_reason, mem_backstop, cpus_pool::DOUBLE AS pool,
-         cpus_nominal - cpus_pool AS shrunk_by,
+         pool_target::DOUBLE AS target, cpus_nominal - cpus_pool AS shrunk_by,
          cores_competing_ema::DOUBLE AS competing, cores_yielding::DOUBLE AS yielding
   FROM ev WHERE kind = 'sample' AND pool_reason IS NOT NULL
 ),
@@ -266,7 +267,8 @@ w AS (
   FROM ev WHERE kind = 'task' AND ran AND wait_ms > 0 AND arrival_ms IS NOT NULL
 )
 SELECT pool_reason, mem_backstop, count(DISTINCT s.t) AS samples, count(*) AS task_samples,
-       round(avg(pool), 1) AS pool, round(avg(shrunk_by), 1) AS pool_shrunk_by,
+       round(avg(pool), 1) AS pool, round(avg(target), 1) AS pool_target,
+       round(avg(shrunk_by), 1) AS pool_shrunk_by,
        round(avg(competing), 1) AS competing_cores,
        round(avg(yielding), 1) AS yielding_cores,
        round(avg(backstop_ms::DOUBLE / wait_ms), 2) AS backstop_share_of_wait
@@ -283,11 +285,12 @@ task held by the CPU backstop early in its wait, then waiting in a whole pool, g
 to the samples of both. Compare rows for where backstop waiting goes with which controller state,
 and read each row with its other columns:
 - `mem_backstop`: whether memory pressure was on at those samples.
-- `pool` and `pool_shrunk_by`: the pool's actual size then, and how far below the machine. With
+- `pool`, `pool_target` and `pool_shrunk_by`: the pool's actual size then, the size the controller
+  wanted, and how far below the machine the pool was. With
   feedback off (`server_start`'s `feedback`) the pool never moves, and `pool_reason` says only what
   the controller would want.
-- `band_hold` with `pool_shrunk_by` above 0: the target sat within the band of a shrunk pool, so the
-  pool stayed smaller than what the outside then left.
+- `band_hold`: the target sat within the band of the pool, above or below it, so the pool didn't
+  move; `pool_target` against `pool` says which way it would have.
 - `nominal` with `pool_shrunk_by` above 0: the pool was still growing back (growth waits its
   dwell).
 
