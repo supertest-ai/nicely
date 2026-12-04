@@ -451,6 +451,12 @@ mod tests {
     }
 
     #[test]
+    fn labels_decode_utf8_and_leave_invalid_percent_escapes_intact() {
+        assert_eq!(dec_wire("caf%C3%A9"), "café");
+        assert_eq!(dec_wire("job%xé"), "job%xé");
+    }
+
+    #[test]
     fn model_keeps_only_the_latest_ten_valid_runs() {
         let raw: Vec<String> = (1..=4000).map(|i| format!("{i}:100:2.0")).collect();
         let parsed = parse_model(&raw.join(","));
