@@ -150,7 +150,7 @@ nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K
 |---|---|
 | `--cpus 2..6` | The width range: the task gets anywhere in it, by what's free and what its history says it uses. Make the top the task's knee (the worker count past which it stops getting faster) and the bottom the narrowest worth starting at. A single width (`--cpus 4`) is rigid. |
 | `--mem-per-worker 450M` | Memory per worker. The grant's workers are min(CPUs, memory ÷ per-worker). |
-| `--mem 2G` | Memory for the whole task (a single-threaded tool, or one with a fixed footprint). |
+| `--mem 2G` | Memory for the whole task (a single-threaded tool, or one with a fixed footprint). With `--mem-per-worker` too, it's the fixed part, and history learns only what each worker uses beyond it. |
 | `--class gate` | `interactive`, `gate` or `background` (default, or `NICELY_CLASS`). |
 | `--key K` | The history key, when `MOON_TARGET` isn't set. |
 

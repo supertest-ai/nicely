@@ -1426,7 +1426,8 @@ impl Server {
                     .map(|(ms, st)| ms as f64 / st.elapsed().as_millis().max(1) as f64),
                 hist_cores: t.info.hist_cores,
                 elapsed_s: t.started.unwrap_or(t.asked).elapsed().as_secs_f64(),
-                est_s: (t.est_ms > 0).then(|| t.est_ms as f64 / 1000.0),
+                // At the width it runs at, or would start at: as its reservation counts it.
+                est_s: self.expected(id, need.cpus).map(|d| d.as_secs_f64()),
                 blocked: t.blocked.as_ref().map(|b| b.0.to_string()),
                 why: t.blocked.as_ref().map(|b| b.1.clone()),
                 pid: t.info.pid,
@@ -2040,7 +2041,7 @@ fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
             let w: f64 = w.parse().ok().filter(|w: &f64| w.is_finite())?;
             let (s, p): (u64, u64) = (s.parse().ok()?, p.parse().ok()?);
             // Exactly three fields, and a run that took some time: anything else is not ours.
-            (f.next().is_none() && s + p > 0).then_some((s, p, w))
+            (f.next().is_none() && (s, p) != (0, 0)).then_some((s, p, w))
         })
         .collect()
 }
