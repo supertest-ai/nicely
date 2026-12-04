@@ -2751,9 +2751,21 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(cpus);
+    // A process that outlived its task still has NICELY_PARENT: lease from the server instead, and
+    // say so. (The task's nested server takes a connection that sends nothing as a bad request.)
+    let parent = std::env::var_os("NICELY_PARENT");
+    let stale = parent
+        .as_ref()
+        .is_some_and(|p| UnixStream::connect(p).is_err());
+    if stale {
+        eprintln!(
+            "nicely: no task serves NICELY_PARENT={}: asking the server instead",
+            std::path::Path::new(parent.as_ref().unwrap()).display()
+        );
+    }
     // Named after the enclosing task's socket: that task removes it when it ends, whatever
     // becomes of us.
-    let private = std::env::var_os("NICELY_PARENT").map(|mut p| {
+    let private = parent.filter(|_| !stale).map(|mut p| {
         p.push(format!("-r{}.fifo", std::process::id()));
         PathBuf::from(p)
     });
@@ -2782,6 +2794,9 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS")
         .env("NICELY_GRANTED", granted.to_string());
+    if stale {
+        c.env_remove("NICELY_PARENT"); // so wrappers under it ask the server too
+    }
     // Inside a task the command stays in our process group, the task's: the task's own teardown
     // (the server's stop of its group, the watchdog, its scope) reaches it whatever becomes of us.
     let rc = supervise(
@@ -2801,17 +2816,28 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
     rc
 }
 
-/// Runs the command (in a process group of its own if `own_group`, else in ours), reports it,
-/// forwards signals (to its group, or to it alone), says DONE at exit.
+/// Runs the command, reports it, passes signals on, says DONE at exit.
+///
+/// With `own_group`, the command leads a process group of its own, and the signals we get go to
+/// that group. If the command dies by a signal we didn't pass on, it was cancelled: the rest of
+/// its group is sent SIGTERM before DONE, so nothing it started outlives its grant.
+///
+/// Without, the command joins our group (an enclosing task's), where the task's own signals reach
+/// it, so we mustn't pass those on again. If we lead the group we can't leave it: we catch nothing,
+/// and a signal at us alone ends us, so the wrapper above, seeing its task's process killed by a
+/// signal it didn't send, stops the group. Otherwise we leave the group once the command is in it,
+/// and pass on to the command what still reaches us, which is then only what's sent to us.
 pub(crate) fn supervise(
     mut c: Command,
     own_group: bool,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
 ) -> (i32, bool) {
+    let lead = unsafe { libc::getpgrp() == libc::getpid() };
     // Caught from before it starts, so a signal while it does is passed on, not lost.
-    let mut signals =
-        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
+    let mut signals = (own_group || !lead).then(|| {
+        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap()
+    });
     if own_group {
         c.process_group(0);
     }
@@ -2819,6 +2845,9 @@ pub(crate) fn supervise(
         eprintln!("nicely: {:?}: {e}", c.get_program());
         exit(127)
     });
+    if !own_group && !lead {
+        unsafe { libc::setpgid(0, 0) };
+    }
     let pgid = child.id() as i32;
     report(&format!("PGID {pgid}"));
     on_spawn(pgid);
@@ -2827,7 +2856,7 @@ pub(crate) fn supervise(
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let told = stopped.clone();
     thread::spawn(move || {
-        for sig in signals.forever() {
+        for sig in signals.iter_mut().flat_map(|s| s.forever()) {
             told.store(true, std::sync::atomic::Ordering::Relaxed);
             if own_group {
                 unsafe { libc::killpg(pgid, sig) };
@@ -2839,6 +2868,9 @@ pub(crate) fn supervise(
     let status = child.wait().unwrap();
     // Told before it exited: a signal after that (while it says DONE) came too late to matter.
     let stopped = stopped.load(std::sync::atomic::Ordering::Relaxed);
+    if own_group && status.signal().is_some() && !stopped {
+        unsafe { libc::killpg(pgid, libc::SIGTERM) };
+    }
     report("DONE");
     let rc = match (status.code(), status.signal()) {
         (Some(c), _) => c,
