@@ -455,6 +455,11 @@ impl WorldState {
             if let Some(closed) = self.leases.remove(&lease)
                 && let LeasePhase::Closing(cs) = closed.phase
             {
+                for (source, n) in cs.teardown_tokens {
+                    if matches!(source, TokenSource::BorrowedFrom(_)) {
+                        self.return_tokens_to_source(source, n, delta);
+                    }
+                }
                 match closed.owner {
                     Some(OwnerId::Lease(parent_id)) if cs.holds_own_implicit => {
                         let parent_held_implicit = self

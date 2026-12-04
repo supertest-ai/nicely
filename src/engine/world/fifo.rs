@@ -373,24 +373,17 @@ impl WorldState {
     }
 
     pub(super) fn apply_fifo_removed(&mut self, op: OpId, lease: LeaseId, delta: &mut WorldDelta) {
-        if self.pending_ops.remove(&op).is_none() {
+        if !matches!(self.pending_ops.get(&op), Some(PendingOp::RemoveFifo { lease: target, .. }) if *target == lease)
+        {
             self.dropped_results += 1;
             return;
         }
-        let teardown = if let Some(l) = self.leases.get_mut(&lease)
+        self.pending_ops.remove(&op);
+        if let Some(l) = self.leases.get_mut(&lease)
             && let LeasePhase::Closing(ref mut cs) = l.phase
             && cs.awaiting_remove_fifo == Some(op)
         {
             cs.awaiting_remove_fifo = None;
-            std::mem::take(&mut cs.teardown_tokens)
-        } else {
-            return;
-        };
-        for (src, n) in teardown {
-            // Only return borrowed tokens back to a live parent (root charge releases on finalization).
-            if matches!(src, TokenSource::BorrowedFrom(_)) {
-                self.return_tokens_to_source(src, n, delta);
-            }
         }
         self.try_finalize_closing_lease(lease, delta);
     }
