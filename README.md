@@ -106,13 +106,15 @@ the whole machine is doing.
     maintenance QoS (Spotlight, Time Machine, Photos analysis and the like) doesn't count: the
     kernel runs it mostly on CPUs nobody else wants. Mostly: so it never starves, the scheduler
     still gives it an occasional quantum when higher-QoS work is waiting, so on a saturated machine
-    it takes a little CPU from competing work. Only this user's
-    processes can be read; root daemons' background work counts as competing, as does a
-    background process that starts and ends between two samples. Linux has no such class (`nice`
-    still takes a share), so all outside load counts there. This assumes governed work runs at the
-    default QoS, as nicely starts it; run under `taskpolicy -b`, it would be discounted too. A
-    request wider than the current pool starts at the pool's width rather than waiting for it to
-    regrow; group order still decides who goes first. Memory stays strict.
+    it takes a little CPU from competing work. Only this user's processes can be read; root
+    daemons' background work counts as competing, as does a background process that starts and
+    ends between two samples. Linux has no such class (`nice` still takes a share), so all outside
+    load counts there. Governed tasks' own trees are never counted as yielding, but run governed
+    work at the default QoS, as nicely starts it: started under `taskpolicy -b`, it would share
+    the background band with outside background work, which then competes with it on equal terms
+    while the pool still doesn't count it. A request wider than the current pool starts at the
+    pool's width rather than waiting for it to regrow; group order still decides who goes first.
+    Memory stays strict.
   - `--baseline B` ignores B cores of competing outside load, the machine's own idle noise.
     Measure it with `nicely sample [SECS]` while nothing governed runs: it reports competing cores
     each second, as feedback counts them, then the median and p90. A baseline measured with 0.4.1
