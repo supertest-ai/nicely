@@ -277,7 +277,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -291,6 +291,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
                 history::cores(&hist).map_or_else(String::new, |c| format!(" cores={c}")),
                 history::cap(&hist).map_or_else(String::new, |c| format!(" cap={c}")),
+                history::peak_mc(&hist).map_or_else(String::new, |mc| format!(" peak_mc={mc}")),
                 model_key(&history::model(&hist)),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
@@ -358,6 +359,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let _ = std::fs::create_dir_all(&dir);
     let sub = dir.join(format!("n{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sub);
+    sweep_private_fifos(&sub);
     let nest = Arc::new((
         Mutex::new(Nested {
             free_cpu: grant.cpus,
@@ -417,6 +419,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         .env("NICELY_MEM_MB", &mem)
         .env("NICELY_PARENT", &sub)
         .env("NICELY_GROUP", &group);
+    if let Some(pk) = crate::runtime::sampler::proc_key_of(std::process::id() as i32) {
+        c.env("NICELY_PARENT_START", pk.start_time.to_string());
+    } else {
+        c.env_remove("NICELY_PARENT_START");
+    }
     if scoped {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
     }
@@ -490,6 +497,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             n.open > 0
         });
     let _ = std::fs::remove_file(&sub);
+    sweep_private_fifos(&sub);
     // Linux without a scope: the sampler can miss a short peak on a busy machine; the kernel's
     // high-water mark for the reaped tree can't. It's the largest single process, a floor under the
     // tree's peak, and it survives exec, so it counts only if it rose during the task. In a scope,
@@ -526,8 +534,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let cpu_ms = cpu_ms.load(Relaxed).max(reaped_cpu);
     // A run shorter than a window is its own: its average.
     let peak_mc = peak_mc.load(Relaxed).max(cpu_ms * 1000 / dur_ms.max(1));
-    // A line an older hop ignores (CONTRIBUTING: versions on one machine).
+    // Additive lines older hops ignore (CONTRIBUTING: versions on one machine).
     up.send(&format!("CPU {cpu_ms}"));
+    up.send(&format!("PEAK_MC {peak_mc}"));
     up.send(&format!("EXIT {rc} {reported_peak}"));
     // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
     // cap) so the next run fits, instead of creeping up 25% per kill.
@@ -856,10 +865,38 @@ struct Up {
     parent: String,
 }
 
+/// Removes every private jobserver FIFO (`<sock>-r*.fifo`) created under this task's nested
+/// socket without consulting any PID (safe against PID reuse; keeps the socket and other tasks'
+/// FIFOs untouched).
+pub(crate) fn sweep_private_fifos(sock: &Path) {
+    let Some(parent) = sock.parent() else {
+        return;
+    };
+    let Some(base) = sock.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{base}-r");
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with(&prefix) && s.ends_with(".fifo") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl Up {
     fn send(&self, line: &str) {
-        if let Some(s) = self.stream.lock().unwrap().as_mut() {
-            let _ = s.write_all(format!("{}\n", line.trim_end()).as_bytes());
+        let mut guard = self.stream.lock().unwrap();
+        let Some(s) = guard.as_mut() else {
+            return;
+        };
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        if s.write_all(format!("{}\n", line.trim_end()).as_bytes())
+            .is_err()
+        {
+            // Drop stalled/broken upward connection so a paused peer can never hold up reaping.
+            *guard = None;
         }
     }
 }
@@ -915,21 +952,24 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     let id = g.next;
     g.next += 1;
     g.queue.push_back(id);
-    let grant = loop {
+    let (grant, free_at_grant, mem_room_mb, behind) = loop {
         if g.queue.front() == Some(&id) {
             let free_mem = if unmetered {
                 usize::MAX / 2
             } else {
                 g.free_mem
             };
-            if let Some(x) = pool::fit(&w, g.free_cpu, free_mem, g.queue.len() - 1) {
+            let behind = g.queue.len().saturating_sub(1);
+            if let Some(x) = pool::fit(&w, g.free_cpu, free_mem, behind) {
+                let free_before = g.free_cpu;
+                let mem_before = if unmetered { None } else { Some(g.free_mem) };
                 g.free_cpu -= x.cpus;
                 if !unmetered {
                     g.free_mem -= x.mem;
                 }
                 g.queue.pop_front();
                 cv.notify_all();
-                break x;
+                break (x, free_before, mem_before, behind);
             }
         }
         g = cv.wait(g).unwrap();
@@ -937,9 +977,12 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     drop(g);
     let started = Instant::now();
     let start_ms = now_ms() as u64;
+    let wait_ms = started.duration_since(asked).as_millis() as u64;
+    let arrival_ms = start_ms.saturating_sub(wait_ms);
     let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
     let want_line = std::mem::take(&mut line);
-    let (mut exit, mut oom, mut peak, mut clean, mut cpu) = (None, false, None, false, None);
+    let (mut exit, mut oom, mut peak, mut clean, mut cpu, mut peak_mc) =
+        (None, false, None, false, None, None);
     while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
         // PGID / DONE: the nested task is in our process tree anyway.
         if line.starts_with("NESTED ") {
@@ -950,13 +993,18 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
             ["OOM", _, _, p] => (oom, peak) = (true, p.parse::<u64>().ok()),
             ["DONE"] => clean = true,
             ["CPU", ms] => cpu = ms.parse::<u64>().ok(),
+            ["PEAK_MC", mc] => peak_mc = mc.parse::<u64>().ok(),
             _ => {}
         }
         line.clear();
     }
+    let share = (free_at_grant / (behind + 1)).max(w.cpu_min);
+    let cap = w.cpu_max;
+    let cap_reason = if cap < total.cpus { "declared" } else { "none" };
     let rec = Done {
         grant,
-        wait_ms: started.duration_since(asked).as_millis() as u64,
+        arrival_ms,
+        wait_ms,
         start_ms,
         duration_ms: started.elapsed().as_millis() as u64,
         exit,
@@ -964,6 +1012,14 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
         peak,
         clean,
         cpu,
+        peak_mc,
+        pool_at_grant: total.cpus,
+        free_at_grant,
+        behind,
+        mem_room_mb,
+        share,
+        cap,
+        cap_reason,
     };
     up.send(&format!(
         "NESTED {}",
@@ -980,6 +1036,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
 /// How a nested task went, as the wrapper that scheduled it saw.
 struct Done {
     grant: Grant,
+    arrival_ms: u64,
     wait_ms: u64,
     start_ms: u64,
     duration_ms: u64,
@@ -988,6 +1045,14 @@ struct Done {
     peak: Option<u64>,
     clean: bool,
     cpu: Option<u64>,
+    peak_mc: Option<u64>,
+    pool_at_grant: usize,
+    free_at_grant: usize,
+    behind: usize,
+    mem_room_mb: Option<usize>,
+    share: usize,
+    cap: usize,
+    cap_reason: &'static str,
 }
 
 /// A nested task's line in the event record, the same fields as the server writes for its own
@@ -1009,10 +1074,14 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
         "est_ms": num(6), "est_mem_mb": kv("hist").and_then(|v| v.parse::<u64>().ok()),
         "enforce": kv("enforce"),
         "ran": true, "width": d.grant.cpus, "mem_mb": d.grant.mem, "backfill": false,
+        "arrival_ms": d.arrival_ms,
         "wait_ms": d.wait_ms, "wait_by": {"parent": d.wait_ms},
         "start_ms": d.start_ms, "duration_ms": d.duration_ms,
-        "peak_mb": d.peak.filter(|&mb| mb > 0), "cpu_ms": d.cpu, "exit": d.exit, "oom": d.oom, "clean": d.clean,
-        "reclaimed": false,
+        "peak_mb": d.peak.filter(|&mb| mb > 0), "cpu_ms": d.cpu, "peak_mc": d.peak_mc,
+        "exit": d.exit, "oom": d.oom, "clean": d.clean, "reclaimed": false,
+        "pool_at_grant": d.pool_at_grant, "free_at_grant": d.free_at_grant,
+        "behind": d.behind, "room_cpus": d.free_at_grant, "mem_room_mb": d.mem_room_mb,
+        "share": d.share, "cap": d.cap, "cap_reason": d.cap_reason,
     })
 }
 
@@ -1140,6 +1209,12 @@ pub(crate) mod history {
             .max_by(f64::total_cmp)
             .map(|m| (m * HEADROOM).ceil() as usize)
             .filter(|&m| !floor_only || m > declared)
+    }
+
+    /// Raw highest 1 s peak (millicores) across recent clean runs (no extra headroom margin;
+    /// ADR 0001 §4). Killed runs only without a finished one.
+    pub fn peak_mc(h: &[Run]) -> Option<u64> {
+        clean(h).filter_map(|r| r.peak_mc).max()
     }
 
     /// Cores to expect it to use: the highest average (CPU time over wall time) of its recent runs,
@@ -1746,5 +1821,54 @@ mod tests {
         assert_eq!(cpu_range("3"), Some((3, 3)));
         assert_eq!(cpu_range("8..2"), None);
         assert_eq!(cpu_range("0"), None);
+    }
+
+    #[test]
+    fn the_sweep_removes_every_fifo_named_after_this_tasks_socket_and_nothing_else() {
+        let d = std::env::temp_dir().join(format!("nicely-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("n100.sock");
+        let own1 = d.join("n100.sock-r1.fifo");
+        let own2 = d.join("n100.sock-r999999.fifo");
+        let other = d.join("n200.sock-r1.fifo");
+        let other_ext = d.join("n100.sock-r1.tmp");
+        for p in [&sock, &own1, &own2, &other, &other_ext] {
+            std::fs::write(p, b"").unwrap();
+        }
+        sweep_private_fifos(&sock);
+        assert!(!own1.exists());
+        assert!(!own2.exists());
+        assert!(sock.exists(), "socket itself must stay");
+        assert!(other.exists(), "other task's fifo must stay");
+        assert!(other_ext.exists(), "non-fifo file must stay");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_paused_peer_cant_hold_up_the_reap() {
+        // Fill the socket buffer so write_all hits the 2 s timeout and drops the connection.
+        let (a, _b) = UnixStream::pair().unwrap();
+        let up = Up {
+            stream: Arc::new(Mutex::new(Some(a))),
+            parent: "p".into(),
+        };
+        let chunk = "x".repeat(65_536);
+        let t0 = Instant::now();
+        for _ in 0..64 {
+            up.send(&chunk);
+            if up.stream.lock().unwrap().is_none() {
+                break;
+            }
+        }
+        assert!(
+            up.stream.lock().unwrap().is_none(),
+            "stalled upward stream should be closed after timeout"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "timeout took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }

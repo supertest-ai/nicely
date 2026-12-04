@@ -20,11 +20,17 @@ mod top;
 mod wrapper;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -441,6 +447,18 @@ fn connect() -> UnixStream {
     })
 }
 
+/// Parses `GRANT <tokens> <fifo path>` taking the path as the rest of the line (spaces included).
+pub(crate) fn parse_grant_line(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let rest = trimmed.strip_prefix("GRANT ")?;
+    let (g_str, path) = rest.split_once(' ')?;
+    let g = g_str.parse::<usize>().ok()?;
+    if g == 0 || path.is_empty() {
+        return None;
+    }
+    Some((g, path.to_string()))
+}
+
 /// Sends REQ and blocks until GRANT. Returns (stream, granted, fifo path).
 fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     let mut s = connect();
@@ -449,18 +467,254 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut line)
         .unwrap();
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    if let Some(rest) = trimmed.strip_prefix("GRANT ")
-        && let Some((g_str, path)) = rest.split_once(' ')
-        && let Ok(g) = g_str.parse::<usize>()
-    {
-        return (s, g, path.to_string());
+    if let Some((g, path)) = parse_grant_line(&line) {
+        return (s, g, path);
     }
     eprintln!("nicely: server refused: {}", line.trim());
     exit(70)
 }
 
-fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
+/// Creates a private jobserver FIFO at `path`, pre-filled with `tokens` bytes.
+/// Unlinks `path` on any failure (including partial write when `tokens` exceeds pipe capacity).
+pub(crate) fn token_fifo(path: &Path, tokens: usize) -> io::Result<File> {
+    let _ = std::fs::remove_file(path);
+    let cpath = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let open_and_fill = || -> io::Result<File> {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        if tokens > 0 {
+            let buf = vec![b'+'; tokens];
+            let mut written = 0;
+            while written < tokens {
+                match f.write(&buf[written..]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "short write filling jobserver fifo",
+                        ));
+                    }
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(f)
+    };
+    match open_and_fill() {
+        Ok(f) => Ok(f),
+        Err(e) => {
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        }
+    }
+}
+
+/// Opens two blocking O_RDWR descriptors on a jobserver FIFO for `--jobserver-fds=R,W`.
+pub(crate) fn open_jobserver_fds(path: &Path) -> io::Result<(File, File)> {
+    let r = OpenOptions::new().read(true).write(true).open(path)?;
+    let w = OpenOptions::new().read(true).write(true).open(path)?;
+    Ok((r, w))
+}
+
+/// Builds dual jobserver flags (`--jobserver-fds=R,W` + `--jobserver-auth=...`).
+/// Under a path containing whitespace, uses descriptor-only auth so GNU Make can parse it.
+pub(crate) fn jobserver_flags(r_fd: i32, w_fd: i32, path: &Path) -> String {
+    let p = path.to_string_lossy();
+    if p.chars().any(char::is_whitespace) {
+        format!("-j --jobserver-fds={r_fd},{w_fd} --jobserver-auth={r_fd},{w_fd}")
+    } else {
+        format!("-j --jobserver-fds={r_fd},{w_fd} --jobserver-auth=fifo:{p}")
+    }
+}
+
+/// Extracts `<pid>` from a `NICELY_PARENT` socket path named `n<pid>.sock`.
+pub(crate) fn parent_socket_pid(path: &Path) -> Option<i32> {
+    let name = path.file_name()?.to_str()?;
+    let pid_str = name.strip_prefix('n')?.strip_suffix(".sock")?;
+    pid_str.parse::<i32>().ok().filter(|&p| p > 0)
+}
+
+/// Pure ancestry check over a `pid -> (ppid, pgid)` table: true iff `parent_pid` is a strict
+/// ancestor of `my_pid` (including PID 1) OR `my_pid`'s process-group leader is a child of
+/// `parent_pid` (recognising double-forked reparented children still in the task's process group).
+pub(crate) fn is_served_by_parent(
+    my_pid: i32,
+    parent_pid: i32,
+    table: &HashMap<i32, (i32, i32)>,
+) -> bool {
+    if my_pid <= 0 || parent_pid <= 0 || my_pid == parent_pid {
+        return false;
+    }
+    // Check strict ancestor chain (cycle-guarded, through PID 1).
+    let mut cur = my_pid;
+    let mut seen = HashSet::new();
+    seen.insert(cur);
+    while let Some(&(ppid, _)) = table.get(&cur) {
+        if ppid == parent_pid {
+            return true;
+        }
+        if ppid <= 0 || !seen.insert(ppid) {
+            break;
+        }
+        cur = ppid;
+    }
+    // Check whether our process-group leader is a direct child of `parent_pid`.
+    if let Some(&(_, pgid)) = table.get(&my_pid)
+        && pgid > 0
+        && let Some(&(leader_ppid, _)) = table.get(&pgid)
+        && leader_ppid == parent_pid
+    {
+        return true;
+    }
+    false
+}
+
+/// Validates whether `NICELY_PARENT` names a live enclosing task wrapper (non-blocking, safe
+/// against PID reuse via `NICELY_PARENT_START` or socket lstat/uid/age checks for older wrappers).
+fn parent_is_live(path: &Path, expected_start: Option<u64>) -> bool {
+    let Some(parent_pid) = parent_socket_pid(path) else {
+        return false;
+    };
+    let my_pid = std::process::id() as i32;
+    let full = runtime::sampler::full_proc_table();
+    let table: HashMap<i32, (i32, i32)> = full
+        .values()
+        .map(|e| (e.key.pid, (e.ppid, e.pgid)))
+        .collect();
+    if !is_served_by_parent(my_pid, parent_pid, &table) {
+        return false;
+    }
+    let Some(actual_key) = runtime::sampler::proc_key_of(parent_pid) else {
+        return false;
+    };
+    if let Some(exp) = expected_start {
+        return actual_key.start_time == exp;
+    }
+    // Legacy wrapper without `NICELY_PARENT_START`: non-blocking socket file check (lstat + uid).
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    use std::os::unix::fs::FileTypeExt;
+    if !meta.file_type().is_socket() || meta.uid() != uid() {
+        return false;
+    }
+    // Verify parent predates the socket file where possible (ADR §3).
+    #[cfg(target_os = "macos")]
+    {
+        let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        if unsafe {
+            libc::proc_pidinfo(
+                parent_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut bi).cast(),
+                bsz,
+            )
+        } == bsz
+        {
+            let proc_start_sec = bi.pbi_start_tvsec as i64;
+            let ctime_sec = meta.ctime();
+            if proc_start_sec > ctime_sec + 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+struct UnlinkOnDrop(PathBuf);
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn attach_jobserver(c: &mut Command, path: &Path) -> io::Result<(File, File)> {
+    let (r_file, w_file) = open_jobserver_fds(path)?;
+    let (r_fd, w_fd) = (r_file.as_raw_fd(), w_file.as_raw_fd());
+    let flags = jobserver_flags(r_fd, w_fd, path);
+    c.env("MAKEFLAGS", &flags)
+        .env("CARGO_MAKEFLAGS", &flags)
+        .env_remove("MFLAGS");
+    // Clear FD_CLOEXEC only in the forked child before exec (race-free in multi-threaded callers).
+    unsafe {
+        c.pre_exec(move || {
+            libc::fcntl(r_fd, libc::F_SETFD, 0);
+            libc::fcntl(w_fd, libc::F_SETFD, 0);
+            Ok(())
+        });
+    }
+    Ok((r_file, w_file))
+}
+
+fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
+    let mut clear_stale_parent = false;
+    if let Some(parent_os) = std::env::var_os("NICELY_PARENT") {
+        let parent_path = PathBuf::from(&parent_os);
+        let expected_start = std::env::var("NICELY_PARENT_START")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        if parent_is_live(&parent_path, expected_start) {
+            let bound = std::env::var("NICELY_CPUS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&c| c >= 1)
+                .unwrap_or(machine_cpus);
+            let granted = n.min(bound).max(1);
+            let fifo_path = PathBuf::from(format!(
+                "{}-r{}.fifo",
+                parent_path.display(),
+                std::process::id()
+            ));
+            let _keeper = match token_fifo(&fifo_path, granted.saturating_sub(1)) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("nicely: cannot create private jobserver fifo: {e}");
+                    return 70;
+                }
+            };
+            let _unlink = UnlinkOnDrop(fifo_path.clone());
+            let mut c = Command::new(&cmd[0]);
+            c.args(&cmd[1..]).env("NICELY_GRANTED", granted.to_string());
+            let _fds = match attach_jobserver(&mut c, &fifo_path) {
+                Ok(fds) => fds,
+                Err(e) => {
+                    eprintln!("nicely: cannot open private jobserver fifo: {e}");
+                    return 70;
+                }
+            };
+            // Inside a live task: stay in the task's process group and leave signals to the kernel.
+            let mut child = match c.spawn() {
+                Ok(ch) => ch,
+                Err(e) => {
+                    eprintln!("nicely: {:?}: {e}", c.get_program());
+                    return 127;
+                }
+            };
+            drop(_fds);
+            let status = child.wait().unwrap();
+            return match (status.code(), status.signal()) {
+                (Some(code), _) => code,
+                (None, Some(sig)) => 128 + sig,
+                _ => 1,
+            };
+        }
+        eprintln!(
+            "nicely: no task serves NICELY_PARENT={}: asking the server instead",
+            parent_path.display()
+        );
+        clear_stale_parent = true;
+    }
+
     let t0 = Instant::now();
     let (s, granted, path) = request(n, class);
     if std::env::var_os("NICELY_VERBOSE").is_some() {
@@ -469,28 +723,104 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
             t0.elapsed()
         );
     }
-    let flags = format!("-j --jobserver-auth=fifo:{path}");
+    let fifo_path = PathBuf::from(&path);
     let mut c = Command::new(&cmd[0]);
-    c.args(&cmd[1..])
-        .env("MAKEFLAGS", &flags)
-        .env("CARGO_MAKEFLAGS", &flags)
-        .env_remove("MFLAGS")
-        .env("NICELY_GRANTED", granted.to_string());
-    supervise(
+    c.args(&cmd[1..]).env("NICELY_GRANTED", granted.to_string());
+    if clear_stale_parent {
+        c.env_remove("NICELY_PARENT")
+            .env_remove("NICELY_PARENT_START");
+    }
+    let _fds = match attach_jobserver(&mut c, &fifo_path) {
+        Ok(fds) => Some(fds),
+        Err(_) => {
+            // Fallback if path cannot be opened directly.
+            let flags = format!("-j --jobserver-auth=fifo:{path}");
+            c.env("MAKEFLAGS", &flags)
+                .env("CARGO_MAKEFLAGS", &flags)
+                .env_remove("MFLAGS");
+            None
+        }
+    };
+    let rc = supervise(
         c,
         |_| {},
         |line| {
             let _ = writeln!(&s, "{line}");
         },
     )
-    .0
+    .0;
+    drop(_fds);
+    rc
 }
 
-/// Runs the command in its own process group, reports it, forwards signals, says DONE at exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitNoWait {
+    Exited,
+    Signaled(i32),
+}
+
+fn is_cancellation_signal(sig: i32) -> bool {
+    matches!(
+        sig,
+        libc::SIGKILL | libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGQUIT
+    )
+}
+
+fn wait_exited_nowait_with(
+    pid: i32,
+    mut wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
+) -> Result<WaitNoWait, i32> {
+    loop {
+        match wait_fn(pid) {
+            Err(e) if e == libc::EINTR => continue,
+            other => return other,
+        }
+    }
+}
+
+fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
+    let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut si,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL));
+    }
+    let code = si.si_code;
+    if code == libc::CLD_KILLED || code == libc::CLD_DUMPED {
+        #[cfg(target_os = "macos")]
+        let sig = si.si_status;
+        #[cfg(target_os = "linux")]
+        let sig = unsafe { si.si_status() };
+        Ok(WaitNoWait::Signaled(sig))
+    } else {
+        Ok(WaitNoWait::Exited)
+    }
+}
+
+/// Runs the command in its own process group, reports `PGID`, forwards signals, stops any
+/// surviving group members on external cancellation before reaping (`waitid(WNOWAIT)`), and
+/// sends `DONE` before reaping the leader.
 pub(crate) fn supervise(
+    c: Command,
+    on_spawn: impl FnOnce(i32),
+    report: impl FnMut(&str),
+) -> (i32, bool) {
+    supervise_with_waiter(c, on_spawn, report, os_waitid_nowait)
+}
+
+fn supervise_with_waiter(
     mut c: Command,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
+    wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
 ) -> (i32, bool) {
     // Caught from before it starts, so a signal while it does is passed on, not lost.
     let mut signals =
@@ -500,28 +830,56 @@ pub(crate) fn supervise(
         exit(127)
     });
     let pgid = child.id() as i32;
-    report(&format!("PGID {pgid}"));
+    if let Some(pk) = runtime::sampler::proc_key_of(pgid) {
+        report(&format!("PGID {pgid} {}", pk.start_time));
+    } else {
+        report(&format!("PGID {pgid}"));
+    }
     on_spawn(pgid);
 
-    // Whether it was told to stop: then it never finished its work, whatever it exits with.
-    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Track whether the wrapper itself forwarded a signal, and which signal it forwarded.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let forwarded_sig = Arc::new(AtomicI32::new(0));
     let told = stopped.clone();
+    let fwd = forwarded_sig.clone();
     thread::spawn(move || {
         for sig in signals.forever() {
-            told.store(true, std::sync::atomic::Ordering::Relaxed);
+            told.store(true, Ordering::Relaxed);
+            fwd.store(sig, Ordering::Relaxed);
             unsafe { libc::killpg(pgid, sig) };
         }
     });
-    let status = child.wait().unwrap();
-    // Told before it exited: a signal after that (while it says DONE) came too late to matter.
-    let stopped = stopped.load(std::sync::atomic::Ordering::Relaxed);
-    report("DONE");
+
+    let mut was_stopped = false;
+    let status = match wait_exited_nowait_with(pgid, wait_fn) {
+        Ok(res) => {
+            if let WaitNoWait::Signaled(sig) = res
+                && is_cancellation_signal(sig)
+                && forwarded_sig.load(Ordering::Relaxed) != sig
+            {
+                // Leader died from an external cancellation signal: stop the rest of the group
+                // while the leader is still an unreaped zombie (no PID reuse race!).
+                unsafe { libc::killpg(pgid, libc::SIGTERM) };
+                was_stopped = true;
+            }
+            was_stopped |= stopped.load(Ordering::Relaxed);
+            report("DONE");
+            child.wait().unwrap()
+        }
+        Err(_) => {
+            // Fallback: reap first so DONE never precedes command exit.
+            let st = child.wait().unwrap();
+            was_stopped = stopped.load(Ordering::Relaxed);
+            report("DONE");
+            st
+        }
+    };
     let rc = match (status.code(), status.signal()) {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
         _ => 1,
     };
-    (rc, stopped)
+    (rc, was_stopped)
 }
 
 fn pct(v: &mut [f64], p: f64) -> f64 {
@@ -706,7 +1064,8 @@ fn main() {
             }
         }
         Some("run") => {
-            let (mut n, mut cls) = (nproc, "gate".to_string());
+            let machine_cpus = machine::from_env().ok().flatten().map_or(nproc, |m| m.cpus);
+            let (mut n, mut cls) = (machine_cpus, "gate".to_string());
             let mut i = 1;
             while i < args.len() && args[i] != "--" {
                 match args[i].as_str() {
@@ -724,7 +1083,7 @@ fn main() {
             if class(&cls).is_none() || n == 0 || i + 1 >= args.len() {
                 usage()
             }
-            exit(run(n, &cls, &args[i + 1..]))
+            exit(run(n, &cls, machine_cpus, &args[i + 1..]))
         }
         // The server's own binary reads its state: it speaks that server's protocol.
         Some("status" | "top")
@@ -2049,5 +2408,143 @@ pub(crate) mod tests {
             ],
         );
         assert_eq!(t.iter().sum::<usize>(), 14);
+    }
+
+    // ---------------- #41 client unit tests ----------------
+
+    #[test]
+    fn a_grant_names_its_fifo_with_the_rest_of_the_line() {
+        assert_eq!(
+            parse_grant_line("GRANT 4 /tmp/my runtime dir/l1.fifo\n"),
+            Some((4, "/tmp/my runtime dir/l1.fifo".into()))
+        );
+        assert_eq!(parse_grant_line("GRANT x /run/l1.fifo\n"), None);
+        assert_eq!(parse_grant_line("GRANT 0 /run/l1.fifo\n"), None);
+        assert_eq!(parse_grant_line("ERR bad request\n"), None);
+    }
+
+    #[test]
+    fn a_jobserver_is_published_as_inherited_descriptors_and_as_its_fifo_when_it_can_be() {
+        let normal = Path::new("/tmp/nicely-1/l1.fifo");
+        assert_eq!(
+            jobserver_flags(3, 4, normal),
+            "-j --jobserver-fds=3,4 --jobserver-auth=fifo:/tmp/nicely-1/l1.fifo"
+        );
+        let spaced = Path::new("/tmp/my dir/l1.fifo");
+        assert_eq!(
+            jobserver_flags(3, 4, spaced),
+            "-j --jobserver-fds=3,4 --jobserver-auth=3,4"
+        );
+    }
+
+    #[test]
+    fn a_token_fifo_that_cannot_be_filled_is_removed() {
+        let p = std::env::temp_dir().join(format!("nicely-huge-fifo-{}.fifo", std::process::id()));
+        let res = token_fifo(&p, 1 << 20);
+        assert!(
+            res.is_err(),
+            "1 MiB of tokens must overflow nonblocking pipe"
+        );
+        assert!(!p.exists(), "unfillable fifo must be unlinked");
+    }
+
+    #[test]
+    fn a_task_is_served_only_while_its_wrapper_is_an_ancestor() {
+        // pid -> (ppid, pgid)
+        let table: HashMap<i32, (i32, i32)> = [
+            (1, (0, 1)),
+            (10, (1, 10)),  // grandparent wrapper
+            (20, (10, 20)), // parent / pgrp leader
+            (30, (20, 20)), // caller inside tree
+            (40, (1, 20)),  // double-forked orphan reparented to 1, still in pgrp 20
+            (50, (1, 50)),  // unrelated process
+            (99, (99, 99)), // cycle
+        ]
+        .into();
+        assert!(is_served_by_parent(30, 20, &table));
+        assert!(is_served_by_parent(30, 10, &table));
+        assert!(is_served_by_parent(30, 1, &table));
+        assert!(is_served_by_parent(40, 10, &table)); // via pgrp leader 20 whose ppid is 10
+        assert!(!is_served_by_parent(30, 30, &table)); // self
+        assert!(!is_served_by_parent(30, 50, &table)); // unrelated
+        assert!(!is_served_by_parent(99, 10, &table)); // cycle terminates
+        assert_eq!(parent_socket_pid(Path::new("/tmp/n42.sock")), Some(42));
+        assert_eq!(parent_socket_pid(Path::new("/tmp/not-a-pid.sock")), None);
+    }
+
+    #[test]
+    fn done_is_said_only_once_the_command_has_really_exited() {
+        let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut calls = 0;
+        let mut saw_done = false;
+        let (rc, stopped) = supervise_with_waiter(
+            {
+                let mut c = Command::new("sh");
+                c.args(["-c", "sleep 0.05; exit 7"]);
+                c
+            },
+            |_| {},
+            |line| {
+                if line == "DONE" {
+                    saw_done = true;
+                }
+            },
+            |_pid| {
+                calls += 1;
+                if calls == 1 {
+                    Err(libc::EINTR) // retried
+                } else {
+                    Err(libc::EINVAL) // falls back to child.wait() before DONE
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert!(saw_done);
+        assert_eq!((rc, stopped), (7, false));
+    }
+
+    #[test]
+    fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
+        let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+        let flag = std::env::temp_dir().join(format!("nicely-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_file(&flag);
+        // Leader spawns a background sleeper in the same pgrp, touches flag, then sleeps until SIGKILL.
+        let script = format!("sleep 30 & touch {}; sleep 30", flag.display());
+        let flag_for_thread = flag.clone();
+        let leader_pid = Arc::new(AtomicI32::new(0));
+        let leader_pid_spawn = leader_pid.clone();
+        let mut alive_at_done = false;
+        let (rc, stopped) = supervise(
+            {
+                let mut c = Command::new("sh");
+                c.args(["-c", &script]);
+                c
+            },
+            |pgid| {
+                leader_pid_spawn.store(pgid, Ordering::Relaxed);
+                let f = flag_for_thread.clone();
+                thread::spawn(move || {
+                    let t = Instant::now();
+                    while !f.exists() && t.elapsed() < Duration::from_secs(10) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    unsafe { libc::kill(pgid, libc::SIGKILL) };
+                });
+            },
+            |line| {
+                let lp = leader_pid.load(Ordering::Relaxed);
+                if line == "DONE" && lp > 0 {
+                    // Leader must still exist as an unreaped zombie when DONE is sent!
+                    alive_at_done = unsafe { libc::kill(lp, 0) } == 0;
+                }
+            },
+        );
+        let _ = std::fs::remove_file(&flag);
+        assert_eq!(rc, 128 + libc::SIGKILL);
+        assert!(stopped);
+        assert!(
+            alive_at_done,
+            "leader must still be unreaped zombie at DONE"
+        );
     }
 }
