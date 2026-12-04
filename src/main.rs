@@ -7,8 +7,9 @@
 //! is a private fifo holding the lease's tokens minus the implicit one. The server rebalances
 //! leases every tick by weight (interactive 4, gate 2, background 1): it tops up leases below their
 //! share from free pool tokens and takes back only *free* tokens (never kills) from leases above it.
-//! Behind a task head reserved under `--sched easy|group`, a non-interactive lease (no known end)
-//! takes only what the head's minimum leaves at its reservation, so it never delays the head.
+//! Each pass schedules tasks, then leases. Behind a task head reserved under `--sched easy|group`,
+//! a non-interactive lease (no known end) takes only what the head's minimum leaves at its
+//! reservation, less what other leases took in that pass, so it never delays the head.
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
@@ -1888,6 +1889,13 @@ impl Server {
         }
     }
 
+    /// One scheduling pass: tasks, then leases, so a lease is judged against what the head leaves
+    /// now, not before the pool resized or a task ended.
+    fn pass(&mut self) {
+        self.schedule_tasks();
+        self.schedule();
+    }
+
     fn schedule(&mut self) {
         self.compute_targets();
         let mut ids: Vec<u64> = self.leases.keys().copied().collect();
@@ -2524,8 +2532,7 @@ fn serve(mut s: Server) -> io::Result<()> {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
-        s.schedule();
-        s.schedule_tasks();
+        s.pass();
         if last_state.elapsed() >= Duration::from_secs(1) {
             last_state = Instant::now();
             if s.log.is_some() {
@@ -3643,27 +3650,21 @@ pub(crate) mod tests {
         s.leases.insert(id, l);
     }
 
-    /// One pass of the serve loop: leases, then tasks.
-    fn pass(s: &mut Server) {
-        s.schedule();
-        s.schedule_tasks();
-    }
-
     #[test]
     fn a_lease_behind_a_reserved_head_waits_for_it() {
         let (_g, dir) = rt_dir("t3");
         let (mut s, mut p) = (easy(4, 10_000), vec![]);
         easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0)); // holds all 4
         easy_task(&mut s, &mut p, 2, 1, 4, 0, 30, None); // head: reserved for when 1 ends
-        pass(&mut s);
+        s.pass();
         add_lease(&mut s, &mut p, 3, 1, 1); // `nicely run -n 1`
-        pass(&mut s);
+        s.pass();
         assert!(
             !s.leases[&3].active(),
             "a lease took a CPU the running task holds"
         );
         s.end_task(1);
-        pass(&mut s);
+        s.pass();
         assert!(
             running(&s, 2),
             "the head didn't start when its CPUs came back"
@@ -3680,16 +3681,16 @@ pub(crate) mod tests {
         easy_task(&mut s, &mut p, 1, 1, 2, 0, 10, Some(0));
         easy_task(&mut s, &mut p, 2, 1, 2, 0, 0, Some(0)); // no known end
         easy_task(&mut s, &mut p, 3, 1, 3, 0, 30, None); // head: 3 of the 4 when both end
-        pass(&mut s);
+        s.pass();
         add_lease(&mut s, &mut p, 4, 2, 2);
-        pass(&mut s);
+        s.pass();
         assert!(!s.leases[&4].active(), "nothing is free yet");
         s.end_task(1); // 2 free now, but the head leaves only 1 at its reservation
-        pass(&mut s);
+        s.pass();
         assert_eq!(s.leases[&4].granted, 1);
         assert!(!running(&s, 3));
         s.end_task(2);
-        pass(&mut s);
+        s.pass();
         assert!(running(&s, 3), "the lease delayed the head");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3700,13 +3701,13 @@ pub(crate) mod tests {
         let (mut s, mut p) = (easy(4, 10_000), vec![]);
         easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0));
         add_lease(&mut s, &mut p, 2, 2, 4); // its share is 4; 1 is free
-        pass(&mut s);
+        s.pass();
         assert_eq!(s.leases[&2].granted, 1);
         easy_task(&mut s, &mut p, 3, 1, 3, 0, 30, None); // head: the 3 task 1 holds
-        pass(&mut s);
+        s.pass();
         assert!(!running(&s, 3));
         s.end_task(1);
-        pass(&mut s);
+        s.pass();
         assert!(running(&s, 3), "the lease grew into the head's CPUs");
         assert_eq!((s.leases[&2].granted, s.free), (1, 0));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3719,9 +3720,9 @@ pub(crate) mod tests {
         s.reserve = 1;
         easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0));
         easy_task(&mut s, &mut p, 2, 1, 4, 0, 30, None);
-        pass(&mut s);
+        s.pass();
         add_lease(&mut s, &mut p, 3, 0, 1);
-        pass(&mut s);
+        s.pass();
         assert_eq!((s.leases[&3].granted, s.free), (1, -1));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3734,21 +3735,21 @@ pub(crate) mod tests {
         easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0));
         easy_task(&mut s, &mut p, 2, 1, 4, 0, 20, Some(0));
         add_lease(&mut s, &mut p, 3, 0, 2); // interactive: 1 on credit
-        pass(&mut s);
+        s.pass();
         assert_eq!((s.leases[&3].granted, s.free), (1, -1));
         easy_task(&mut s, &mut p, 4, 1, 6, 0, 30, None); // head: 7 back when 2 ends, 1 spare
         add_lease(&mut s, &mut p, 5, 2, 1);
-        pass(&mut s);
+        s.pass();
         assert!(!running(&s, 4) && !s.leases[&5].active());
         s.end_task(1); // 3 free: the interactive lease grows by 1, which leaves the head no spare
-        pass(&mut s);
+        s.pass();
         assert_eq!(s.leases[&3].granted, 2);
         assert!(
             !s.leases[&5].active(),
             "a lease took the spare the interactive one used"
         );
         s.end_task(2);
-        pass(&mut s);
+        s.pass();
         assert!(
             running(&s, 4),
             "the head didn't start when its CPUs came back"
@@ -3764,18 +3765,18 @@ pub(crate) mod tests {
             easy_task(&mut s, &mut p, id, 1, cpus, 0, est, Some(0));
         }
         easy_task(&mut s, &mut p, 5, 1, 4, 0, 30, None); // head: reserved for when 2 ends
-        pass(&mut s);
+        s.pass();
         s.end_task(3); // early: the head fits when 1 ends, with 2 spare
-        pass(&mut s);
+        s.pass();
         add_lease(&mut s, &mut p, 6, 2, 1);
         s.resize(8); // 1 free, and the head now fits with none spare when 1 ends
-        pass(&mut s);
+        s.pass();
         assert!(
             !s.leases[&6].active(),
             "a lease took spare from the old pool"
         );
         s.end_task(1);
-        pass(&mut s);
+        s.pass();
         assert!(
             running(&s, 5),
             "the head didn't start when its CPUs came back"
