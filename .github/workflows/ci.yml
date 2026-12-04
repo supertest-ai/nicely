@@ -35,3 +35,20 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  otel-recipe:
+    name: otel recipe
+    runs-on: ubuntu-24.04
+    env:
+      OTELCOL_VERSION: 0.166.0
+      OTELCOL_SHA256: 928cb39c115d428c53211818b7e33cd8b26810b8896dc74e0bd13b8d1457c391
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install otelcol-contrib
+        run: |
+          tarball="otelcol-contrib_${OTELCOL_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${OTELCOL_VERSION}/${tarball}"
+          echo "${OTELCOL_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/otelcol"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/otelcol" otelcol-contrib
+      - run: python3 tests/otel/check.py "$RUNNER_TEMP/otelcol/otelcol-contrib"
