@@ -3951,8 +3951,37 @@ pub(crate) mod tests {
         assert_eq!(s.expected(1, 4), Some(Duration::from_secs(10)));
     }
 
+    /// Signals raised in tests reach every supervisor in the process: one test at a time.
+    static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_signal_as_the_command_starts_is_passed_on() {
+        let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
+        let t = Instant::now();
+        let (rc, stopped) = supervise(
+            {
+                let mut c = Command::new("sleep");
+                c.arg("30");
+                c
+            },
+            |_| {},
+            |line| {
+                if line.starts_with("PGID ") {
+                    // Told to stop the moment it has started: it stops, and is marked stopped.
+                    unsafe { libc::raise(libc::SIGTERM) };
+                }
+            },
+        );
+        assert_eq!((rc, stopped), (128 + libc::SIGTERM, true));
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "it was stopped, not left to finish"
+        );
+    }
+
     #[test]
     fn a_signal_after_the_command_exits_does_not_mark_it_stopped() {
+        let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         let (rc, stopped) = supervise(
             Command::new("true"),
             |_| {},
@@ -4005,6 +4034,7 @@ pub(crate) mod tests {
         );
         // A run with a field too many, or that says it takes no time at all, says nothing.
         assert_eq!(parse_model("0:0:0:extra"), vec![]);
+        assert_eq!(parse_model("1:2:3:extra"), vec![]);
         assert_eq!(parse_model("0:0:4"), vec![]);
         assert_eq!(parse_model("1:2:NaN,1:2:inf,x:1:1,"), vec![]);
         // As large as a history line can say, without overflowing.
