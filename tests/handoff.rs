@@ -156,6 +156,39 @@ fn a_wrapper_hands_its_request_to_the_servers_own_binary() {
 }
 
 #[test]
+fn a_wrapper_governing_by_its_config_file_hands_off_with_nicely_1() {
+    // An older server binary doesn't read the config file: NICELY=1 is what it understands.
+    let mut e = Env::new("cfg");
+    let other = e.other.clone();
+    e.serve(&other);
+    fs::create_dir_all(e.dir.join("cfg/nicely")).unwrap();
+    fs::write(e.dir.join("cfg/nicely/config.toml"), "govern = true\n").unwrap();
+    let out = e
+        .nicely(
+            Path::new(NICELY),
+            &[
+                "--cpus",
+                "1..2",
+                "--",
+                "sh",
+                "-c",
+                "echo \"${NICELY-unset}\" {cpus}; ps -o args= -p $PPID",
+            ],
+        )
+        .env_remove("NICELY")
+        .env("XDG_CONFIG_HOME", e.dir.join("cfg"))
+        .output()
+        .unwrap();
+    let out = ok(&out);
+    let (first, parent) = out.split_once('\n').unwrap();
+    assert_eq!(first, "1 2", "governed, and told so: {out}");
+    assert!(
+        parent.contains(&*other.display().to_string()),
+        "the server's binary ran the wrapper: {out}"
+    );
+}
+
+#[test]
 fn a_wrapper_already_handed_off_never_hands_off_again() {
     let mut e = Env::new("loop");
     let other = e.other.clone();
