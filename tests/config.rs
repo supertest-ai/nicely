@@ -184,3 +184,48 @@ fn the_config_file_alone_starts_a_server_with_its_args_and_the_task_is_granted()
     let snap: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
     assert_eq!(snap["cpus_pool"], 3);
 }
+
+/// `nicely status` says whether this shell's wrappers govern, and what decided it.
+#[test]
+fn status_reports_where_governing_comes_from() {
+    let d = Dir::new("status", "govern = true\n");
+    let mut server = d.serve(&["--pool", "2"]);
+    let path = d.config();
+    let run = |nicely: Option<&str>, args: &[&str]| {
+        let mut c = d.cmd(args);
+        if let Some(v) = nicely {
+            c.env("NICELY", v);
+        }
+        let out = c.output().unwrap();
+        ok(&out);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for (nicely, on, from, line) in [
+        (
+            None,
+            true,
+            "config",
+            format!("governing: on (govern in {path})"),
+        ),
+        (Some("0"), false, "env", "governing: off (NICELY=0)".into()),
+        (Some("1"), true, "env", "governing: on (NICELY=1)".into()),
+    ] {
+        let snap: serde_json::Value =
+            serde_json::from_str(&run(nicely, &["status", "--json"])).unwrap();
+        assert_eq!(
+            snap["governing"],
+            serde_json::json!({"on": on, "from": from}),
+            "NICELY={nicely:?}"
+        );
+        let text = run(nicely, &["status"]);
+        assert!(text.lines().any(|l| l == line), "{line:?} in:\n{text}");
+    }
+    fs::remove_file(&path).unwrap();
+    let text = run(None, &["status"]);
+    assert!(
+        text.lines().any(|l| l == "governing: off (default)"),
+        "{text}"
+    );
+    let _ = server.kill();
+    let _ = server.wait();
+}
