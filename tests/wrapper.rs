@@ -908,7 +908,7 @@ fn requests_carry_the_expected_duration_from_history() {
 }
 
 #[test]
-fn easy_mode_waits_for_the_whole_request_and_still_reclaims_after_a_crash() {
+fn easy_mode_waits_for_a_minimum_that_does_not_fit_and_still_reclaims_after_a_crash() {
     let e = Env::new(
         "easy",
         &[
@@ -934,7 +934,7 @@ fn easy_mode_waits_for_the_whole_request_and_still_reclaims_after_a_crash() {
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("pid"));
-    // A range is taken whole in EASY mode: 2..4 waits for 4, not starting with the 1 free.
+    // 2..4 can't start on the 1 free CPU; it's reserved for all 4 when `a` gives its 3 back.
     let b = e
         .nicely(&[
             "--cpus",
@@ -950,14 +950,98 @@ fn easy_mode_waits_for_the_whole_request_and_still_reclaims_after_a_crash() {
         .unwrap();
     let q = until_listed(&e, "queue", "b");
     assert_eq!(q["need_cpus"], 4, "{q}");
-    assert!(
-        !e.dir.join("b").exists(),
-        "started without its whole request"
-    );
+    assert!(!e.dir.join("b").exists(), "started below its minimum");
     a.kill().unwrap();
     a.wait().unwrap();
     assert!(finish(b).success());
     assert_eq!(e.read("b"), "4");
+}
+
+#[test]
+fn group_mode_starts_a_range_at_what_is_free_and_a_single_width_waits_for_all_of_it() {
+    let e = Env::new(
+        "group",
+        &[
+            "--pool",
+            "4",
+            "--mem-budget",
+            "4000",
+            "--reserve",
+            "0",
+            "--sched",
+            "group",
+        ],
+    );
+    let a = e
+        .nicely(&["--cpus", "2", "--key", "a", "--", &e.hold()])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "a");
+    // 2 of the 4 are free: a range from 2 starts on them rather than wait for its top.
+    let b = e
+        .nicely(&[
+            "--cpus",
+            "2..4",
+            "--key",
+            "b",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} > b",
+        ])
+        .spawn()
+        .unwrap();
+    assert!(finish(b).success());
+    assert_eq!(e.read("b"), "2");
+    // A single width waits for all of it.
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "3",
+            "--key",
+            "c",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} > c",
+        ])
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "c");
+    assert_eq!(q["need_cpus"], 3, "{q}");
+    e.go("go");
+    assert!(finish(a).success());
+    assert!(finish(c).success());
+    assert_eq!(e.read("c"), "3");
+}
+
+#[test]
+fn a_grant_is_capped_at_the_cores_the_task_has_used() {
+    let e = Env::new(
+        "cap",
+        &["--pool", "8", "--mem-budget", "4000", "--sched", "group"],
+    );
+    let run = |f: &str| {
+        let c = e
+            .nicely(&[
+                "--cpus",
+                "2..8",
+                "--key",
+                "idle",
+                "--",
+                "sh",
+                "-c",
+                &format!("echo {{cpus}} > {f}; sleep 0.3"),
+            ])
+            .spawn()
+            .unwrap();
+        assert!(finish(c).success());
+        e.read(f)
+    };
+    // The first run gets the whole range; it sleeps, using next to no CPU, so the next run is
+    // capped at the bottom of its range.
+    assert_eq!(run("first"), "8");
+    assert_eq!(run("second"), "2");
 }
 
 #[cfg(target_os = "linux")]
