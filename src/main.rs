@@ -835,12 +835,19 @@ impl Server {
         for (n, id) in ids.iter().enumerate() {
             let free_cpu = self.free_cpu_for(*id);
             let free_mem = self.free_mem(avail);
-            let (w, need) = self.floor(*id);
-            let g = if need.mem < w.mem_fixed + w.cpu_min * w.mem_per_worker {
-                // Its minimum's memory is over the budget: it starts alone, at the budget.
-                self.shortfall(*id, need, avail).is_none().then_some(need)
-            } else {
-                pool::fit(&w, free_cpu, free_mem, ids.len() - n - 1)
+            let w = self.tasks[id].want;
+            let (g, need) = match self.clamped(*id) {
+                Some(need) => (
+                    self.shortfall(*id, need, avail).is_none().then_some(need),
+                    need,
+                ),
+                None => (
+                    pool::fit(&w, free_cpu, free_mem, ids.len() - n - 1),
+                    pool::Grant {
+                        cpus: w.cpu_min,
+                        mem: w.mem_fixed + w.cpu_min * w.mem_per_worker,
+                    },
+                ),
             };
             let Some(g) = g else {
                 let b = self
@@ -858,17 +865,19 @@ impl Server {
         }
     }
 
-    /// A FIFO request as the machine can ever meet it, and its smallest grant: its minimum no wider
-    /// than the pool is now, and that minimum's memory no more than the budget, as `rigid` clamps
-    /// the maximum. Otherwise a request bigger than the machine would block the queue forever.
-    fn floor(&self, id: u64) -> (pool::Want, pool::Grant) {
-        let mut w = self.tasks[&id].want;
-        w.cpu_min = w.cpu_min.min(self.pool).max(1);
-        let need = pool::Grant {
-            cpus: w.cpu_min,
-            mem: (w.mem_fixed + w.cpu_min * w.mem_per_worker).min(self.mem_budget),
-        };
-        (w, need)
+    /// The grant a FIFO request gets if its minimum can't fit the pool as it is now, or that
+    /// minimum's memory the budget: otherwise it would block the queue forever. As `rigid` clamps
+    /// the maximum, its CPUs are clamped to the pool and its memory stays that of its declared
+    /// minimum, up to the budget: a command that ignores {cpus} still runs that many workers. It
+    /// then starts with nothing else holding what it needs. None: `fit` admits it as asked.
+    fn clamped(&self, id: u64) -> Option<pool::Grant> {
+        let w = &self.tasks[&id].want;
+        let declared = w.cpu_min.min(self.ctl.nominal).max(1);
+        let mem = w.mem_fixed + declared * w.mem_per_worker;
+        (w.cpu_min > self.pool || mem > self.mem_budget).then(|| pool::Grant {
+            cpus: declared.min(self.pool),
+            mem: mem.min(self.mem_budget),
+        })
     }
 
     /// Waiting tasks in admission order: priority class, then arrival.
@@ -1211,7 +1220,10 @@ impl Server {
             let need = match t.grant {
                 Some(g) => g,
                 None if self.easy => self.rigid(id),
-                None => self.floor(id).1,
+                None => self.clamped(id).unwrap_or(pool::Grant {
+                    cpus: t.want.cpu_min,
+                    mem: t.want.mem_fixed + t.want.cpu_min * t.want.mem_per_worker,
+                }),
             };
             // The head starts at its reservation; nothing behind it starts sooner than that unless
             // it backfills, which it would already have done.

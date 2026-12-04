@@ -84,8 +84,9 @@ the whole machine is doing.
 
 `--sched easy` is the same without run ordering. `--sched fifo` (the default) admits tasks at
 whatever width fits between their minimum and maximum. A minimum wider than the pool, or whose
-memory is over the budget, is clamped to them, so a request bigger than the machine runs alone
-rather than block the queue forever.
+memory is over the budget, is clamped to them as `easy` and `group` clamp the maximum (memory stays
+that of the declared minimum, up to the budget), so a request bigger than the machine waits for
+the machine to be free of other tasks, not for a pool or budget it can never have.
 
 ## Install
 
