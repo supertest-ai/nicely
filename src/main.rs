@@ -244,6 +244,27 @@ fn yields_of(reads: impl IntoIterator<Item = ((i32, u64), u64)>, tick: f64) -> Y
         .collect()
 }
 
+/// Cores over the `dt` seconds between two samples: busy machine-wide, ours (only trees seen at
+/// both ends: a lease that just started or ended has no interval) and yielding.
+fn rates(prev: &CpuSample, cur: &CpuSample, dt: f64) -> (f64, f64, f64) {
+    let ours: f64 = cur
+        .trees
+        .iter()
+        .filter_map(|(r, c)| Some((c.0 - prev.trees.get(r)?.0).max(0.0)))
+        .sum();
+    (
+        (cur.busy - prev.busy) / dt,
+        ours / dt,
+        yielding_rate(&prev.yielding, &cur.yielding, dt),
+    )
+}
+
+/// Outside load that competes for CPU: busy, less ours, less what yields. Feedback sizes the pool
+/// by it, and `nicely sample` measures it for `--baseline`.
+fn competing(busy: f64, ours: f64, yielding: f64) -> f64 {
+    (busy - ours - yielding).max(0.0)
+}
+
 /// Cores of yielding work over `dt` seconds: only processes seen at both ends, never negative.
 fn yielding_rate(prev: &Yields, cur: &Yields, dt: f64) -> f64 {
     cur.iter()
@@ -1844,21 +1865,14 @@ impl Server {
         };
         let (t1, cur) = self.last_cpu.as_ref().unwrap();
         let dt = t1.duration_since(t0).as_secs_f64();
-        let busy = (cur.busy - prev.busy) / dt;
-        // Only trees seen at both ends: a lease that just started or ended has no interval.
-        let ours: f64 = cur
-            .trees
-            .iter()
-            .filter_map(|(r, c)| Some((c.0 - prev.trees.get(r)?.0).max(0.0)))
-            .sum::<f64>()
-            / dt;
+        let (busy, ours, yielding) = rates(&prev, cur, dt);
         for t in self.tasks.values_mut() {
             if let Some(&(cpu, kb)) = t.pgid.and_then(|p| cur.trees.get(&p)) {
                 t.peak_kb = t.peak_kb.max(kb);
                 t.cpu_ms = t.cpu_ms.max(Some((cpu * 1000.0) as u64));
             }
         }
-        self.yielding = yielding_rate(&prev.yielding, &cur.yielding, dt);
+        self.yielding = yielding;
         self.sample = (busy, ours, self.in_use(), psi_some10());
         let pressured = mem_pressure();
         if pressured != self.mem_pressured {
@@ -1870,7 +1884,7 @@ impl Server {
 
     /// One controller sample: outside load that competes for CPU (busy, less ours, less what yields).
     fn feed(&mut self, busy: f64, ours: f64, yielding: f64) {
-        if let Some(p) = self.ctl.step((busy - ours - yielding).max(0.0), self.pool)
+        if let Some(p) = self.ctl.step(competing(busy, ours, yielding), self.pool)
             && self.feedback
         {
             self.resize(p);
@@ -3002,15 +3016,23 @@ fn main() {
             }
         }
         Some("sample") => {
-            // Busy cores machine-wide once a second: run it on an idle machine for --baseline.
+            // Competing cores once a second, as feedback measures them: run it with nothing
+            // governed running for --baseline.
             let secs: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30);
             let mut v = Vec::with_capacity(secs);
+            let mut prev = (Instant::now(), cpu_sample(&[]));
             for _ in 0..secs {
-                let b0 = machine_busy();
                 thread::sleep(Duration::from_secs(1));
-                let r = machine_busy() - b0;
-                println!("busy_cores {r:.2} psi_some10 {:?}", psi_some10());
+                let cur = (Instant::now(), cpu_sample(&[]));
+                let dt = cur.0.duration_since(prev.0).as_secs_f64();
+                let (busy, ours, yielding) = rates(&prev.1, &cur.1, dt);
+                let r = competing(busy, ours, yielding);
+                println!(
+                    "competing_cores {r:.2} busy_cores {busy:.2} yielding_cores {yielding:.2} psi_some10 {:?}",
+                    psi_some10()
+                );
                 v.push(r);
+                prev = cur;
             }
             println!(
                 "median {} p90 {} max {}",
