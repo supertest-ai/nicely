@@ -53,8 +53,12 @@ processors:
           - >-
             keep_keys(log.attributes, ["t", "kind", "task", "run", "group", "class", "cpus_min",
             "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms", "est_mem_mb", "ran",
-            "width", "mem_mb", "enforce", "backfill", "wait_ms", "wait_by", "start_ms",
-            "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed"])
+            "width", "mem_mb", "enforce", "backfill", "wait_ms", "wait_by", "arrival_ms",
+            "start_ms", "duration_ms", "peak_mb", "cpu_ms", "peak_mc", "exit", "oom", "clean",
+            "reclaimed", "pool_at_grant", "free_at_grant", "free_mc_at_grant", "behind",
+            "room_cpus", "room_mc", "mem_room_mb", "mem_budget_mb", "mem_floor_cpus", "share",
+            "cap", "cap_reason", "backfill_kind", "head_reserved_ms", "hist_peak_mc",
+            "charge_mc", "charge_rule", "pred_ms", "pred_knee"])
             where log.attributes["kind"] == "task"
           - >-
             keep_keys(log.attributes, ["t", "kind", "group", "run", "class"])
@@ -65,12 +69,18 @@ processors:
             where log.attributes["kind"] == "run_finish"
           - >-
             keep_keys(log.attributes, ["t", "kind", "cpus_nominal", "cpus_pool", "cpus_granted",
-            "cores_busy", "cores_ours", "cores_outside", "cores_yielding", "mem_budget_mb",
-            "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct", "pressure", "mem_backstop",
-            "running", "queued"])
+            "cores_busy", "cores_ours", "cores_outside", "cores_yielding", "cores_competing_ema",
+            "pool_target", "pool_reason", "pool_dwell", "mem_budget_mb", "mem_reserved_mb",
+            "mem_avail_mb", "load1", "psi_cpu_pct", "pressure", "mem_backstop", "running",
+            "queued"])
             where log.attributes["kind"] == "sample"
-          # server_start and any other kind: just t and kind.
-          - keep_keys(log.attributes, ["t", "kind"]) where log.attributes["kind"] == "server_start" or log.attributes["kind"] == "other"
+          - >-
+            keep_keys(log.attributes, ["t", "kind", "version", "protocol", "pid", "sched",
+            "charge_rule", "feedback", "reserve", "baseline", "mem_budget_mb", "cpus_nominal",
+            "cpus_pool", "pool_reason", "governed_share_floor", "idle_exit_s", "shrink_dwell",
+            "grow_dwell", "band", "ema_alpha"])
+            where log.attributes["kind"] == "server_start"
+          - keep_keys(log.attributes, ["t", "kind"]) where log.attributes["kind"] == "other"
           # A value of any other type or value goes too, so no field can carry a label.
           - delete_key(log.attributes, "task") where not IsString(log.attributes["task"])
           - delete_key(log.attributes, "run") where not IsString(log.attributes["run"])
@@ -85,10 +95,12 @@ processors:
           - delete_key(log.attributes, "width") where not (IsInt(log.attributes["width"]) or IsDouble(log.attributes["width"]))
           - delete_key(log.attributes, "mem_mb") where not (IsInt(log.attributes["mem_mb"]) or IsDouble(log.attributes["mem_mb"]))
           - delete_key(log.attributes, "wait_ms") where not (IsInt(log.attributes["wait_ms"]) or IsDouble(log.attributes["wait_ms"]))
+          - delete_key(log.attributes, "arrival_ms") where not (IsInt(log.attributes["arrival_ms"]) or IsDouble(log.attributes["arrival_ms"]))
           - delete_key(log.attributes, "start_ms") where not (IsInt(log.attributes["start_ms"]) or IsDouble(log.attributes["start_ms"]))
           - delete_key(log.attributes, "duration_ms") where not (IsInt(log.attributes["duration_ms"]) or IsDouble(log.attributes["duration_ms"]))
           - delete_key(log.attributes, "peak_mb") where not (IsInt(log.attributes["peak_mb"]) or IsDouble(log.attributes["peak_mb"]))
           - delete_key(log.attributes, "cpu_ms") where not (IsInt(log.attributes["cpu_ms"]) or IsDouble(log.attributes["cpu_ms"]))
+          - delete_key(log.attributes, "peak_mc") where not (IsInt(log.attributes["peak_mc"]) or IsDouble(log.attributes["peak_mc"]))
           - delete_key(log.attributes, "exit") where not (IsInt(log.attributes["exit"]) or IsDouble(log.attributes["exit"]))
           - delete_key(log.attributes, "tasks") where not (IsInt(log.attributes["tasks"]) or IsDouble(log.attributes["tasks"]))
           - delete_key(log.attributes, "finish_ms") where not (IsInt(log.attributes["finish_ms"]) or IsDouble(log.attributes["finish_ms"]))
@@ -99,6 +111,9 @@ processors:
           - delete_key(log.attributes, "cores_ours") where not (IsInt(log.attributes["cores_ours"]) or IsDouble(log.attributes["cores_ours"]))
           - delete_key(log.attributes, "cores_outside") where not (IsInt(log.attributes["cores_outside"]) or IsDouble(log.attributes["cores_outside"]))
           - delete_key(log.attributes, "cores_yielding") where not (IsInt(log.attributes["cores_yielding"]) or IsDouble(log.attributes["cores_yielding"]))
+          - delete_key(log.attributes, "cores_competing_ema") where not (IsInt(log.attributes["cores_competing_ema"]) or IsDouble(log.attributes["cores_competing_ema"]))
+          - delete_key(log.attributes, "pool_target") where not (IsInt(log.attributes["pool_target"]) or IsDouble(log.attributes["pool_target"]))
+          - delete_key(log.attributes, "pool_dwell") where not (IsInt(log.attributes["pool_dwell"]) or IsDouble(log.attributes["pool_dwell"]))
           - delete_key(log.attributes, "mem_budget_mb") where not (IsInt(log.attributes["mem_budget_mb"]) or IsDouble(log.attributes["mem_budget_mb"]))
           - delete_key(log.attributes, "mem_reserved_mb") where not (IsInt(log.attributes["mem_reserved_mb"]) or IsDouble(log.attributes["mem_reserved_mb"]))
           - delete_key(log.attributes, "mem_avail_mb") where not (IsInt(log.attributes["mem_avail_mb"]) or IsDouble(log.attributes["mem_avail_mb"]))
@@ -106,15 +121,47 @@ processors:
           - delete_key(log.attributes, "psi_cpu_pct") where not (IsInt(log.attributes["psi_cpu_pct"]) or IsDouble(log.attributes["psi_cpu_pct"]))
           - delete_key(log.attributes, "running") where not (IsInt(log.attributes["running"]) or IsDouble(log.attributes["running"]))
           - delete_key(log.attributes, "queued") where not (IsInt(log.attributes["queued"]) or IsDouble(log.attributes["queued"]))
+          - delete_key(log.attributes, "pool_at_grant") where not (IsInt(log.attributes["pool_at_grant"]) or IsDouble(log.attributes["pool_at_grant"]))
+          - delete_key(log.attributes, "free_at_grant") where not (IsInt(log.attributes["free_at_grant"]) or IsDouble(log.attributes["free_at_grant"]))
+          - delete_key(log.attributes, "free_mc_at_grant") where not (IsInt(log.attributes["free_mc_at_grant"]) or IsDouble(log.attributes["free_mc_at_grant"]))
+          - delete_key(log.attributes, "behind") where not (IsInt(log.attributes["behind"]) or IsDouble(log.attributes["behind"]))
+          - delete_key(log.attributes, "room_cpus") where not (IsInt(log.attributes["room_cpus"]) or IsDouble(log.attributes["room_cpus"]))
+          - delete_key(log.attributes, "room_mc") where not (IsInt(log.attributes["room_mc"]) or IsDouble(log.attributes["room_mc"]))
+          - delete_key(log.attributes, "mem_room_mb") where not (IsInt(log.attributes["mem_room_mb"]) or IsDouble(log.attributes["mem_room_mb"]))
+          - delete_key(log.attributes, "mem_floor_cpus") where not (IsInt(log.attributes["mem_floor_cpus"]) or IsDouble(log.attributes["mem_floor_cpus"]))
+          - delete_key(log.attributes, "share") where not (IsInt(log.attributes["share"]) or IsDouble(log.attributes["share"]))
+          - delete_key(log.attributes, "cap") where not (IsInt(log.attributes["cap"]) or IsDouble(log.attributes["cap"]))
+          - delete_key(log.attributes, "head_reserved_ms") where not (IsInt(log.attributes["head_reserved_ms"]) or IsDouble(log.attributes["head_reserved_ms"]))
+          - delete_key(log.attributes, "hist_peak_mc") where not (IsInt(log.attributes["hist_peak_mc"]) or IsDouble(log.attributes["hist_peak_mc"]))
+          - delete_key(log.attributes, "charge_mc") where not (IsInt(log.attributes["charge_mc"]) or IsDouble(log.attributes["charge_mc"]))
+          - delete_key(log.attributes, "pred_ms") where not (IsInt(log.attributes["pred_ms"]) or IsDouble(log.attributes["pred_ms"]))
+          - delete_key(log.attributes, "pred_knee") where not (IsInt(log.attributes["pred_knee"]) or IsDouble(log.attributes["pred_knee"]))
+          - delete_key(log.attributes, "protocol") where not (IsInt(log.attributes["protocol"]) or IsDouble(log.attributes["protocol"]))
+          - delete_key(log.attributes, "pid") where not (IsInt(log.attributes["pid"]) or IsDouble(log.attributes["pid"]))
+          - delete_key(log.attributes, "reserve") where not (IsInt(log.attributes["reserve"]) or IsDouble(log.attributes["reserve"]))
+          - delete_key(log.attributes, "baseline") where not (IsInt(log.attributes["baseline"]) or IsDouble(log.attributes["baseline"]))
+          - delete_key(log.attributes, "governed_share_floor") where not (IsInt(log.attributes["governed_share_floor"]) or IsDouble(log.attributes["governed_share_floor"]))
+          - delete_key(log.attributes, "idle_exit_s") where not (IsInt(log.attributes["idle_exit_s"]) or IsDouble(log.attributes["idle_exit_s"]))
+          - delete_key(log.attributes, "shrink_dwell") where not (IsInt(log.attributes["shrink_dwell"]) or IsDouble(log.attributes["shrink_dwell"]))
+          - delete_key(log.attributes, "grow_dwell") where not (IsInt(log.attributes["grow_dwell"]) or IsDouble(log.attributes["grow_dwell"]))
+          - delete_key(log.attributes, "band") where not (IsInt(log.attributes["band"]) or IsDouble(log.attributes["band"]))
+          - delete_key(log.attributes, "ema_alpha") where not (IsInt(log.attributes["ema_alpha"]) or IsDouble(log.attributes["ema_alpha"]))
           - delete_key(log.attributes, "ran") where not IsBool(log.attributes["ran"])
           - delete_key(log.attributes, "backfill") where not IsBool(log.attributes["backfill"])
           - delete_key(log.attributes, "oom") where not IsBool(log.attributes["oom"])
           - delete_key(log.attributes, "clean") where not IsBool(log.attributes["clean"])
           - delete_key(log.attributes, "reclaimed") where not IsBool(log.attributes["reclaimed"])
           - delete_key(log.attributes, "mem_backstop") where not IsBool(log.attributes["mem_backstop"])
+          - delete_key(log.attributes, "feedback") where not IsBool(log.attributes["feedback"])
           - delete_key(log.attributes, "class") where not IsMatch(log.attributes["class"], "^(interactive|gate|background)$")
           - delete_key(log.attributes, "enforce") where not IsMatch(log.attributes["enforce"], "^(cgroup|watchdog)$")
           - delete_key(log.attributes, "pressure") where not IsMatch(log.attributes["pressure"], "^(normal|warn|critical|unknown|psi [0-9]+(\\.[0-9]+)?%)$")
+          - delete_key(log.attributes, "cap_reason") where not IsMatch(log.attributes["cap_reason"], "^(declared|history_peak|memory_funded|pool|none)$")
+          - delete_key(log.attributes, "backfill_kind") where not IsMatch(log.attributes["backfill_kind"], "^(on_time|spare|unused)$")
+          - delete_key(log.attributes, "charge_rule") where not IsMatch(log.attributes["charge_rule"], "^(v0_whole|v1_peak)$")
+          - delete_key(log.attributes, "pool_reason") where not IsMatch(log.attributes["pool_reason"], "^(nominal|competing_share|floor|band_hold)$")
+          - delete_key(log.attributes, "sched") where not IsMatch(log.attributes["sched"], "^(fifo|easy|group)$")
+          - delete_key(log.attributes, "version") where not IsMatch(log.attributes["version"], "^[0-9]+\\.[0-9]+\\.[0-9]+(-(alpha|beta|rc)\\.[0-9]+)?$")
           - delete_key(log.attributes, "wait_by") where not IsMap(log.attributes["wait_by"])
           - keep_keys(log.attributes["wait_by"], ["cpu", "mem", "reservation", "backstop", "priority", "unknown", "parent"]) where IsMap(log.attributes["wait_by"])
           - delete_key(log.attributes["wait_by"], "cpu") where IsMap(log.attributes["wait_by"]) and not (IsInt(log.attributes["wait_by"]["cpu"]) or IsDouble(log.attributes["wait_by"]["cpu"]))

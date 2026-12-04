@@ -1,0 +1,1595 @@
+use super::*;
+use crate::engine::effect::EventRecord;
+use crate::engine::types::{
+    ConnId, LeaseId, OwnerId, PriorityClass, ProcKey, SchedMode, TRACE_SCHEMA_VERSION, TaskId,
+};
+use crate::engine::wire::{
+    ClientFrame, RawNested, ReqObservation, ServerFrame, WantFrame, WireKind,
+};
+use crate::engine::world::{ImplicitSlot, LeasePhase, PendingOp, TokenSource};
+use crate::pool::{ChargeRule, Want};
+
+fn make_pkt(seq: u64, mono_ms: u64, kind: WireKind) -> WirePacket {
+    WirePacket {
+        seq,
+        batch_id: seq,
+        mono_ms,
+        wall_ms: 1_700_000_000_000 + mono_ms,
+        kind,
+    }
+}
+
+fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>) -> ClientFrame {
+    ClientFrame::Want(Box::new(WantFrame {
+        want: Want {
+            cpu_min: min,
+            cpu_max: max,
+            mem_per_worker: 0,
+            mem_fixed: 0,
+        },
+        class,
+        est_ms: 10_000,
+        group: "g".into(),
+        task: "t".into(),
+        run: "r".into(),
+        thread: None,
+        pid: None,
+        enforce: None,
+        hist_mb: None,
+        hist_cores: None,
+        hist_cap: None,
+        hist_peak_mc: peak_mc,
+        model: vec![],
+        wait_updates: false,
+    }))
+}
+
+fn req_frame(
+    want: usize,
+    class: PriorityClass,
+    peer: ProcKey,
+    ancestors: Vec<ProcKey>,
+) -> ClientFrame {
+    ClientFrame::Req(ReqObservation {
+        want,
+        class,
+        peer: Some(peer),
+        peer_pgid: Some(peer.pid),
+        ancestors,
+        pgrp_leader_parent: None,
+    })
+}
+
+fn send(state: &mut EngineState, seq: &mut u64, kind: WireKind) -> Vec<Effect> {
+    *seq += 1;
+    step(state, &make_pkt(*seq, *seq * 10, kind))
+}
+
+fn request(
+    state: &mut EngineState,
+    seq: &mut u64,
+    conn: ConnId,
+    peer: Option<ProcKey>,
+    frame: ClientFrame,
+) -> Vec<Effect> {
+    send(state, seq, WireKind::ConnOpened { conn, peer });
+    send(state, seq, WireKind::Frame { conn, frame })
+}
+
+#[test]
+fn a_run_counts_only_tasks_that_started() {
+    let mut cfg = EngineConfig::new(1, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    for conn in [ConnId(1), ConnId(2)] {
+        request(
+            &mut s,
+            &mut seq,
+            conn,
+            None,
+            want_frame(1, 1, PriorityClass::Gate, None),
+        );
+    }
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let effects = request(&mut s, &mut seq, ConnId(3), None, ClientFrame::Watch);
+    let snapshot = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartWatch {
+                initial_snapshot, ..
+            } => Some(initial_snapshot),
+            _ => None,
+        })
+        .expect("watch returns the completed count");
+    assert_eq!(snapshot.runs[0].done, 1);
+}
+
+#[test]
+fn a_crashed_wrapper_holds_cpu_and_memory_until_cancellation_settles() {
+    for (cpus, memory) in [(1, 0), (2, 512)] {
+        let mut cfg = EngineConfig::new(cpus, 512);
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0;
+        let mut want = want_frame(1, 1, PriorityClass::Gate, None);
+        if let ClientFrame::Want(want) = &mut want {
+            want.want.mem_fixed = memory;
+        }
+        request(&mut s, &mut seq, ConnId(1), None, want.clone());
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Pgid {
+                    pgid: 100,
+                    leader_start_time: None,
+                },
+            },
+        );
+        let waiting = request(&mut s, &mut seq, ConnId(2), None, want);
+        let granted = |effects: &[Effect]| {
+            effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Send {
+                        conn: ConnId(2),
+                        frame: ServerFrame::GrantTask { .. }
+                    }
+                )
+            })
+        };
+        assert!(!granted(&waiting));
+        let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        let (op, target) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Kill { op, target, .. } => Some((*op, *target)),
+                _ => None,
+            })
+            .expect("disconnect starts process group cancellation");
+        assert!(
+            !granted(&effects),
+            "capacity is reserved while cancellation is pending"
+        );
+        let effects = send(
+            &mut s,
+            &mut seq,
+            WireKind::KillDone {
+                op,
+                target,
+                killed: true,
+            },
+        );
+        assert!(granted(&effects), "settled cancellation releases capacity");
+    }
+}
+
+#[test]
+fn an_expired_group_starts_a_new_run_when_it_is_reused() {
+    let mut s = EngineState::new(EngineConfig::new(1, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let want = want_frame(1, 1, PriorityClass::Gate, None);
+    request(&mut s, &mut seq, ConnId(1), None, want.clone());
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let tick = step(&mut s, &make_pkt(5, 601_000, WireKind::Tick));
+    let op = tick
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("idle runs are checked with a machine sample");
+    step(
+        &mut s,
+        &make_pkt(
+            6,
+            601_000,
+            WireKind::Sampled {
+                op,
+                sample: crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 0,
+                    ours_mc: 0,
+                    yielding_mc: 0,
+                    per_root: vec![],
+                    mem_avail_mb: 8_000,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 0.0,
+                    psi_cpu_pct: None,
+                    run_liveness: vec![],
+                },
+            },
+        ),
+    );
+    seq = 6;
+    let effects = request(&mut s, &mut seq, ConnId(2), None, want);
+    assert!(effects.iter().any(|effect| matches!(
+        effect, Effect::Record { record } if matches!(record.as_ref(), EventRecord::RunStart(_))
+    )));
+}
+
+#[test]
+fn a_closing_task_owned_lease_keeps_its_slots_until_fifo_setup_settles() {
+    let mut cfg = EngineConfig::new(3, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let first = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let waiting = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some(task),
+        want_frame(3, 3, PriorityClass::Gate, None),
+    );
+    let setup = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(first),
+        req_frame(3, PriorityClass::Gate, first, vec![task]),
+    );
+    let op = setup
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::MakeFifo { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("the first lease has its FIFO setup in flight");
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    let effects = request(
+        &mut s,
+        &mut seq,
+        ConnId(3),
+        Some(waiting),
+        req_frame(3, PriorityClass::Gate, waiting, vec![task]),
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::MakeFifo { .. }))
+    );
+    let effects = send(
+        &mut s,
+        &mut seq,
+        WireKind::OpFailed {
+            op,
+            error: "FIFO setup rolled back".into(),
+        },
+    );
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Send {
+            conn: ConnId(3),
+            frame: ServerFrame::GrantLease { tokens: 3, .. }
+        }
+    )));
+}
+
+/// Drives MakeFifo / PutTokens / RemoveFifo effects synchronously in unit tests.
+fn drive_fifo_effects(state: &mut EngineState, seq: &mut u64, effects: Vec<Effect>) -> Vec<Effect> {
+    let mut all = effects.clone();
+    let mut queue = effects;
+    while !queue.is_empty() {
+        let mut next = Vec::new();
+        for eff in queue {
+            match eff {
+                Effect::MakeFifo { op, lease, .. } => {
+                    *seq += 1;
+                    let p = make_pkt(
+                        *seq,
+                        *seq * 10,
+                        WireKind::FifoMade {
+                            op,
+                            lease,
+                            path: format!("/tmp/l{}.fifo", lease.0),
+                        },
+                    );
+                    next.extend(step(state, &p));
+                }
+                Effect::PutTokens { op, lease, n } => {
+                    *seq += 1;
+                    let p = make_pkt(*seq, *seq * 10, WireKind::TokensPut { op, lease, n });
+                    next.extend(step(state, &p));
+                }
+                Effect::RemoveFifo { op, lease, .. } => {
+                    *seq += 1;
+                    let p = make_pkt(*seq, *seq * 10, WireKind::FifoRemoved { op, lease });
+                    next.extend(step(state, &p));
+                }
+                _ => {}
+            }
+        }
+        all.extend(next.clone());
+        queue = next;
+    }
+    all
+}
+
+fn granted_nested_fifo_chain() -> (EngineState, u64) {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.reserve = 0;
+    let mut state = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let mut ancestors = Vec::new();
+    for (id, width) in [(1, 4), (2, 3), (3, 3)] {
+        let peer = ProcKey {
+            pid: 10 + id as i32,
+            start_time: id,
+        };
+        let effects = request(
+            &mut state,
+            &mut seq,
+            ConnId(id),
+            Some(peer),
+            req_frame(width, PriorityClass::Gate, peer, ancestors.clone()),
+        );
+        ancestors.insert(0, peer);
+        let effects = drive_fifo_effects(&mut state, &mut seq, effects);
+        if id > 1 {
+            let (op, lease, max) = effects
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::TakeTokens { op, lease, max } if *lease == LeaseId(id - 1) => {
+                        Some((*op, *lease, *max))
+                    }
+                    _ => None,
+                })
+                .expect("the parent lends its FIFO tokens");
+            let effects = send(
+                &mut state,
+                &mut seq,
+                WireKind::TokensTaken { op, lease, n: max },
+            );
+            drive_fifo_effects(&mut state, &mut seq, effects);
+        }
+    }
+    (state, seq)
+}
+
+fn remove_lease_fifo(state: &mut EngineState, seq: &mut u64, owner: ConnId) -> Vec<Effect> {
+    let effects = send(
+        state,
+        seq,
+        WireKind::Frame {
+            conn: owner,
+            frame: ClientFrame::Done,
+        },
+    );
+    let (op, lease) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::RemoveFifo { op, lease, .. } => Some((*op, *lease)),
+            _ => None,
+        })
+        .expect("the lease closes its FIFO");
+    send(state, seq, WireKind::FifoRemoved { op, lease })
+}
+
+#[test]
+fn returned_nested_tokens_reach_the_live_ancestor_when_the_intermediate_closes() {
+    let (mut state, mut seq) = granted_nested_fifo_chain();
+    let effects = remove_lease_fifo(&mut state, &mut seq, ConnId(3));
+    let op = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::PutTokens {
+                op,
+                lease: LeaseId(2),
+                n: 2,
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("the grandchild returns both explicit tokens");
+    let closing = send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::TokensPut {
+            op,
+            lease: LeaseId(2),
+            n: 0,
+        },
+    );
+    let effects = drive_fifo_effects(&mut state, &mut seq, closing);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::PutTokens {
+            lease: LeaseId(1),
+            n: 2,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn returned_nested_tokens_fund_the_waiting_task_before_refilling_a_fifo() {
+    let (mut state, mut seq) = granted_nested_fifo_chain();
+    let task = ConnId(4);
+    let waiting = request(
+        &mut state,
+        &mut seq,
+        task,
+        None,
+        want_frame(1, 1, PriorityClass::Gate, None),
+    );
+    let granted =
+        |effects: &[Effect]| {
+            effects.iter().any(|effect| matches!(
+        effect, Effect::Send { conn, frame: ServerFrame::GrantTask { .. } } if *conn == task
+    ))
+        };
+    assert!(!granted(&waiting));
+    let effects = remove_lease_fifo(&mut state, &mut seq, ConnId(3));
+    assert!(granted(&effects), "{effects:?}");
+}
+
+#[test]
+fn a_cancelled_lease_cannot_return_fifo_tokens_before_its_kill_settles() {
+    let (mut state, mut seq) = granted_nested_fifo_chain();
+    let conn = ConnId(3);
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn,
+            frame: ClientFrame::Pgid {
+                pgid: 103,
+                leader_start_time: None,
+            },
+        },
+    );
+    let effects = send(&mut state, &mut seq, WireKind::ConnClosed { conn });
+    let kill = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Kill {
+                op,
+                target: OwnerId::Lease(LeaseId(3)),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("the crashed lease has a pending process cancellation");
+    let remove = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::RemoveFifo {
+                op,
+                lease: LeaseId(3),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("the crashed lease closes its FIFO");
+    let returned = |effects: &[Effect]| {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::PutTokens {
+                    lease: LeaseId(2),
+                    n: 2,
+                    ..
+                }
+            )
+        })
+    };
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::FifoRemoved {
+            op: remove,
+            lease: LeaseId(3),
+        },
+    );
+    assert!(!returned(&effects));
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::KillDone {
+            op: kill,
+            target: OwnerId::Lease(LeaseId(3)),
+            killed: true,
+        },
+    );
+    assert!(returned(&effects));
+}
+
+#[test]
+fn reclaiming_a_descendant_token_does_not_charge_the_survivor_for_it() {
+    let (mut state, mut seq) = granted_nested_fifo_chain();
+    let effects = request(
+        &mut state,
+        &mut seq,
+        ConnId(4),
+        None,
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    let (op, lease) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::TakeTokens {
+                op,
+                lease: LeaseId(3),
+                ..
+            } => Some((*op, LeaseId(3))),
+            _ => None,
+        })
+        .expect("the waiting task causes a reclaim from the grandchild");
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::TokensTaken { op, lease, n: 1 },
+    );
+    let effects = remove_lease_fifo(&mut state, &mut seq, ConnId(1));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Send {
+            conn: ConnId(4),
+            frame: ServerFrame::GrantTask { cpus: 2, .. }
+        }
+    )));
+}
+
+#[test]
+fn a_batch_with_two_available_slots_opens_a_waiting_child_once() {
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let parent = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    for (id, peer, width, ancestors) in [
+        (1, parent, 2, vec![]),
+        (
+            2,
+            ProcKey {
+                pid: 11,
+                start_time: 2,
+            },
+            1,
+            vec![parent],
+        ),
+    ] {
+        let effects = request(
+            &mut s,
+            &mut seq,
+            ConnId(id),
+            Some(peer),
+            req_frame(width, PriorityClass::Gate, peer, ancestors),
+        );
+        drive_fifo_effects(&mut s, &mut seq, effects);
+    }
+    let child = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    let waiting = request(
+        &mut s,
+        &mut seq,
+        ConnId(3),
+        Some(child),
+        req_frame(1, PriorityClass::Gate, child, vec![parent]),
+    );
+    let take = waiting
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::TakeTokens {
+                op,
+                lease: LeaseId(1),
+                max: 1,
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("a byte is in flight to fund the waiting child");
+    let closing = send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    let remove = closing
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::RemoveFifo {
+                op,
+                lease: LeaseId(2),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("the first child's FIFO is being removed");
+    let first = make_pkt(
+        seq + 1,
+        seq * 10 + 10,
+        WireKind::FifoRemoved {
+            op: remove,
+            lease: LeaseId(2),
+        },
+    );
+    let mut second = make_pkt(
+        seq + 2,
+        first.mono_ms,
+        WireKind::TokensTaken {
+            op: take,
+            lease: LeaseId(1),
+            n: 1,
+        },
+    );
+    second.batch_id = first.batch_id;
+    let effects = step_batch(&mut s, &[first, second]);
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::MakeFifo { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
+    // 39-U1: 1-token pool, P(1) -> C(1) -> G(1), then intermediate C closes (splicing G into P).
+    let mut cfg = EngineConfig::new(1, 8_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let p_key = ProcKey {
+        pid: 1,
+        start_time: 10,
+    }; // PID 1 container root (39-U2!)
+    let c_key = ProcKey {
+        pid: 2,
+        start_time: 20,
+    };
+    let g_key = ProcKey {
+        pid: 3,
+        start_time: 30,
+    };
+
+    // P arrives & gets 1 token.
+    seq += 1;
+    let _ = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            10,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: Some(p_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            20,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: req_frame(1, PriorityClass::Gate, p_key, vec![]),
+            },
+        ),
+    );
+    let all = drive_fifo_effects(&mut s, &mut seq, e);
+    assert!(all.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(1),
+            frame: ServerFrame::GrantLease { tokens: 1, .. }
+        }
+    )));
+    assert_eq!(s.world.total_root_charge_mc(), 1_000);
+
+    // C arrives inside P (on 1-token pool with 0 free!) -> borrows P's implicit slot immediately.
+    seq += 1;
+    let _ = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            30,
+            WireKind::ConnOpened {
+                conn: ConnId(2),
+                peer: Some(c_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            40,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: req_frame(1, PriorityClass::Gate, c_key, vec![p_key]),
+            },
+        ),
+    );
+    let all = drive_fifo_effects(&mut s, &mut seq, e);
+    assert!(all.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(2),
+            frame: ServerFrame::GrantLease { tokens: 1, .. }
+        }
+    )));
+    assert_eq!(s.world.total_root_charge_mc(), 1_000); // 0 extra charge!
+    assert_eq!(
+        s.world.leases[&LeaseId(1)].implicit,
+        ImplicitSlot::LentTo(LeaseId(2))
+    );
+
+    // G arrives inside C -> borrows C's implicit slot immediately!
+    seq += 1;
+    let _ = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            50,
+            WireKind::ConnOpened {
+                conn: ConnId(3),
+                peer: Some(g_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            60,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: req_frame(1, PriorityClass::Gate, g_key, vec![c_key, p_key]),
+            },
+        ),
+    );
+    let all = drive_fifo_effects(&mut s, &mut seq, e);
+    assert!(all.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(3),
+            frame: ServerFrame::GrantLease { tokens: 1, .. }
+        }
+    )));
+    assert_eq!(s.world.total_root_charge_mc(), 1_000);
+
+    // Intermediate C closes cleanly -> G splices into P.implicit (P.implicit is NOT freed!).
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            70,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::Done,
+            },
+        ),
+    );
+    let _ = drive_fifo_effects(&mut s, &mut seq, e);
+    assert_eq!(
+        s.world.leases[&LeaseId(1)].implicit,
+        ImplicitSlot::LentTo(LeaseId(3))
+    );
+    assert_eq!(
+        s.world.leases[&LeaseId(3)].owner,
+        Some(OwnerId::Lease(LeaseId(1)))
+    );
+    assert_eq!(s.world.total_root_charge_mc(), 1_000);
+
+    // G finishes -> P.implicit returns to SelfHeld (and NO PutTokens into P's 1-token FIFO!).
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            80,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: ClientFrame::Done,
+            },
+        ),
+    );
+    assert!(!e.iter().any(|ef| matches!(
+        ef,
+        Effect::PutTokens {
+            lease: LeaseId(1),
+            ..
+        }
+    )));
+    let _ = drive_fifo_effects(&mut s, &mut seq, e);
+    assert_eq!(s.world.leases[&LeaseId(1)].implicit, ImplicitSlot::SelfHeld);
+}
+
+#[test]
+fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
+    // 39-U3: Pool 3, 1-token parent P, 2-CPU gate arrives, P spawns two -n1 children.
+    // Child 1 borrows P's 1 token; free stays 2 so the 2-CPU gate starts immediately!
+    let mut cfg = EngineConfig::new(3, 8_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let p_key = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let c1_key = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let c2_key = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            10,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: Some(p_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            20,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: req_frame(1, PriorityClass::Gate, p_key, vec![]),
+            },
+        ),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e);
+
+    // Child 1 & Child 2 arrive under 1-token P.
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            30,
+            WireKind::ConnOpened {
+                conn: ConnId(2),
+                peer: Some(c1_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            40,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: req_frame(1, PriorityClass::Gate, c1_key, vec![p_key]),
+            },
+        ),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e);
+
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            50,
+            WireKind::ConnOpened {
+                conn: ConnId(3),
+                peer: Some(c2_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            60,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: req_frame(1, PriorityClass::Gate, c2_key, vec![p_key]),
+            },
+        ),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e);
+    // Child 2 waits in P's owner-local queue; global pool still has 2000 mc free!
+    assert_eq!(s.world.free_mc(), 2_000);
+
+    // 2-CPU gate task arrives and starts IMMEDIATELY!
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            70,
+            WireKind::ConnOpened {
+                conn: ConnId(4),
+                peer: None,
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            80,
+            WireKind::Frame {
+                conn: ConnId(4),
+                frame: want_frame(2, 2, PriorityClass::Gate, None),
+            },
+        ),
+    );
+    assert!(e.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(4),
+            frame: ServerFrame::GrantTask { cpus: 2, .. }
+        }
+    )));
+}
+
+#[test]
+fn orphan_promotion_from_fractional_task_backs_charge_at_lend_time_and_never_inflates_on_exit() {
+    // ADR §3 P1 #4: 50 mc learned-peak task of width 2 lends 2 slots to a legacy child.
+    // Charge upgrades at lend time; when parent exits, promotion preserves or reduces charge!
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.charge_rule = ChargeRule::V1Peak;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let t_key = ProcKey {
+        pid: 100,
+        start_time: 5,
+    };
+    let l_key = ProcKey {
+        pid: 101,
+        start_time: 6,
+    };
+
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            10,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: Some(t_key),
+            },
+        ),
+    );
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            20,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: want_frame(2, 2, PriorityClass::Gate, Some(50)),
+            },
+        ),
+    );
+    assert_eq!(s.world.tasks[&TaskId(1)].charge_mc, 50);
+
+    // Legacy child borrows 2 slots from task -> task charge upgrades to 2000 mc at lend time.
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            30,
+            WireKind::ConnOpened {
+                conn: ConnId(2),
+                peer: Some(l_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            40,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: req_frame(2, PriorityClass::Gate, l_key, vec![t_key]),
+            },
+        ),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e);
+    let charge_before_exit = s.world.total_root_charge_mc();
+    assert_eq!(charge_before_exit, 2_000);
+
+    // Parent task exits while legacy child survives -> promoted child carries 2000 mc; delta <= 0!
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(seq, 50, WireKind::ConnClosed { conn: ConnId(1) }),
+    );
+    let charge_after_exit = s.world.total_root_charge_mc();
+    assert!(charge_after_exit <= charge_before_exit);
+    assert_eq!(charge_after_exit, 2_000);
+    assert_eq!(s.world.leases[&LeaseId(1)].owner, None);
+}
+
+#[test]
+fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte() {
+    // ADR §3 P1 #2 (round 8): Root P has PendingPut(target: G, BorrowedFrom(P), 2), closes
+    // and promotes G, then partial TokensPut(1) arrives -> G keeps 1, pool gets 1 back!
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let p_key = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let g_key = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            10,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: Some(p_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            20,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: req_frame(3, PriorityClass::Gate, p_key, vec![]),
+            },
+        ),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e);
+
+    // Admit child G under P (1 implicit + 2 pending transfer).
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            30,
+            WireKind::ConnOpened {
+                conn: ConnId(2),
+                peer: Some(g_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            40,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: req_frame(3, PriorityClass::Gate, g_key, vec![p_key]),
+            },
+        ),
+    );
+    // Complete MakeFifo for G so G is Active, and simulate a 2-byte PendingPut(BorrowedFrom(P)).
+    let _ = drive_fifo_effects(&mut s, &mut seq, e);
+    let put_op = s.world.alloc_op();
+    s.world.pending_ops.insert(
+        put_op,
+        PendingOp::PutTokens {
+            target: LeaseId(2),
+            source: TokenSource::BorrowedFrom(OwnerId::Lease(LeaseId(1))),
+            requested: 2,
+            is_initial_setup: false,
+        },
+    );
+    // Root P closes -> promotes G to root (3000 mc) and rebases put_op to PoolRoot(G).
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            50,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        ),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e);
+    assert_eq!(s.world.leases[&LeaseId(2)].owner, None);
+    assert_eq!(s.world.leases[&LeaseId(2)].root_charge_mc, 3_000);
+    assert!(matches!(
+        s.world.pending_ops.get(&put_op),
+        Some(PendingOp::PutTokens {
+            source: TokenSource::PoolRoot(LeaseId(2)),
+            ..
+        })
+    ));
+
+    // Partial TokensPut(1) arrives -> G gets 1 issued_explicit (2000 mc root charge), 1 returns to pool!
+    seq += 1;
+    // Fill remaining 1 CPU of the 4-CPU pool and queue a 1-CPU task so the unwritten byte
+    // released by TokensPut(1) goes straight to the queued task instead of re-growing G.
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            55,
+            WireKind::ConnOpened {
+                conn: ConnId(3),
+                peer: None,
+            },
+        ),
+    );
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            56,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: want_frame(1, 1, PriorityClass::Gate, None),
+            },
+        ),
+    );
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            57,
+            WireKind::ConnOpened {
+                conn: ConnId(4),
+                peer: None,
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            58,
+            WireKind::Frame {
+                conn: ConnId(4),
+                frame: want_frame(1, 1, PriorityClass::Gate, None),
+            },
+        ),
+    );
+    assert!(!e.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(4),
+            frame: ServerFrame::GrantTask { .. }
+        }
+    )));
+
+    // Partial TokensPut(1) arrives -> G gets 1 issued_explicit (2000 mc), 1 returns to pool
+    // and immediately grants queued task 4!
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            60,
+            WireKind::TokensPut {
+                op: put_op,
+                lease: LeaseId(2),
+                n: 1,
+            },
+        ),
+    );
+    assert_eq!(s.world.leases[&LeaseId(2)].issued_explicit, 1);
+    assert_eq!(s.world.leases[&LeaseId(2)].root_charge_mc, 2_000);
+    assert!(e.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(4),
+            frame: ServerFrame::GrantTask { cpus: 1, .. }
+        }
+    )));
+}
+
+#[test]
+fn nested_lease_keeps_pending_tokens_reserved_when_its_owners_finish() {
+    let mut cfg = EngineConfig::new(3, 8_000);
+    cfg.sched = SchedMode::Fifo;
+    let mut state = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let parent = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let child = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    let send = |state: &mut EngineState, seq: &mut u64, kind| {
+        *seq += 1;
+        step(state, &make_pkt(*seq, *seq * 10, kind))
+    };
+    let connect = |state: &mut EngineState, seq: &mut u64, conn, peer, frame| {
+        send(state, seq, WireKind::ConnOpened { conn, peer });
+        send(state, seq, WireKind::Frame { conn, frame })
+    };
+    connect(
+        &mut state,
+        &mut seq,
+        ConnId(1),
+        Some(task),
+        want_frame(3, 3, PriorityClass::Gate, None),
+    );
+    let effects = connect(
+        &mut state,
+        &mut seq,
+        ConnId(2),
+        Some(parent),
+        req_frame(3, PriorityClass::Gate, parent, vec![task]),
+    );
+    drive_fifo_effects(&mut state, &mut seq, effects);
+    let effects = connect(
+        &mut state,
+        &mut seq,
+        ConnId(3),
+        Some(child),
+        req_frame(3, PriorityClass::Gate, child, vec![parent, task]),
+    );
+    drive_fifo_effects(&mut state, &mut seq, effects.clone());
+    let (op, lease, n) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::TakeTokens { op, lease, max } => Some((*op, *lease, *max)),
+            _ => None,
+        })
+        .expect("parent lends tokens to the child");
+    let effects = send(&mut state, &mut seq, WireKind::TokensTaken { op, lease, n });
+    let (op, lease) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::PutTokens { op, lease, n: 2 } => Some((*op, *lease)),
+            _ => None,
+        })
+        .expect("child has two FIFO tokens in flight");
+
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    drive_fifo_effects(&mut state, &mut seq, effects);
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    );
+    let effects = connect(
+        &mut state,
+        &mut seq,
+        ConnId(4),
+        None,
+        want_frame(1, 1, PriorityClass::Gate, None),
+    );
+    let grants_waiter = |effects: &[Effect]| {
+        effects.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Send {
+                    conn: ConnId(4),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )
+        })
+    };
+    assert!(
+        !grants_waiter(&effects),
+        "in-flight tokens still reserve both slots"
+    );
+
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::TokensPut {
+            op,
+            lease: LeaseId(1),
+            n: 1,
+        },
+    );
+    assert!(
+        !grants_waiter(&effects),
+        "the retired parent's reply cannot free a slot"
+    );
+
+    let effects = send(
+        &mut state,
+        &mut seq,
+        WireKind::TokensPut { op, lease, n: 1 },
+    );
+    assert!(
+        grants_waiter(&effects),
+        "the unwritten token frees one slot"
+    );
+}
+
+#[test]
+fn eof_after_fifo_made_before_grant_suppresses_grant_and_holds_through_put_failed_and_remove() {
+    // ADR §3 Rule 3: multi-token lease gets FifoMade, initial PutTokens is in flight, client
+    // hits EOF -> GRANT suppressed, OpFailed(n=0) + FifoRemoved releases commitment cleanly.
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.sched = SchedMode::Fifo;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    step(
+        &mut s,
+        &make_pkt(
+            1,
+            10,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: None,
+            },
+        ),
+    );
+    let e1 = step(
+        &mut s,
+        &make_pkt(
+            2,
+            20,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: req_frame(
+                    2,
+                    PriorityClass::Gate,
+                    ProcKey {
+                        pid: 5,
+                        start_time: 1,
+                    },
+                    vec![],
+                ),
+            },
+        ),
+    );
+    let mk_op = e1
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::MakeFifo { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    let e2 = step(
+        &mut s,
+        &make_pkt(
+            3,
+            30,
+            WireKind::FifoMade {
+                op: mk_op,
+                lease: LeaseId(1),
+                path: "/tmp/l1".into(),
+            },
+        ),
+    );
+    let put_op = e2
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::PutTokens { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        s.world.leases[&LeaseId(1)].phase,
+        LeasePhase::SetupPut { .. }
+    ));
+
+    // Client closes before PutTokens finishes -> RemoveFifo emitted, charge held!
+    let e3 = step(
+        &mut s,
+        &make_pkt(4, 40, WireKind::ConnClosed { conn: ConnId(1) }),
+    );
+    assert!(!e3.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            frame: ServerFrame::GrantLease { .. },
+            ..
+        }
+    )));
+    let rm_op = e3
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::RemoveFifo { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(s.world.total_root_charge_mc(), 2_000);
+
+    // Initial PutTokens fails (n = 0) -> still held until FifoRemoved!
+    let e4 = step(
+        &mut s,
+        &make_pkt(
+            5,
+            50,
+            WireKind::OpFailed {
+                op: put_op,
+                error: "EPIPE".into(),
+            },
+        ),
+    );
+    assert!(!e4.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            frame: ServerFrame::GrantLease { .. },
+            ..
+        }
+    )));
+    assert_eq!(s.world.total_root_charge_mc(), 2_000);
+
+    // FifoRemoved settles -> commitment released cleanly!
+    step(
+        &mut s,
+        &make_pkt(
+            6,
+            60,
+            WireKind::FifoRemoved {
+                op: rm_op,
+                lease: LeaseId(1),
+            },
+        ),
+    );
+    assert!(s.world.leases.is_empty());
+    assert_eq!(s.world.total_root_charge_mc(), 0);
+}
+
+#[test]
+fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_byte_for_byte() {
+    let cfg = EngineConfig::new(4, 8_000);
+    let header = ServerStartHeader {
+        trace_schema_version: TRACE_SCHEMA_VERSION,
+        scheduler_version: cfg.version.clone(),
+        charge_rule: cfg.charge_rule,
+        start_wall_ms: 1_700_000_000_000,
+        config: cfg,
+    };
+    let mut fields = serde_json::Map::new();
+    fields.insert("task".into(), "inner".into());
+    fields.insert("parent".into(), "outer".into());
+    fields.insert("t".into(), 0.into());
+    fields.insert("kind".into(), "sample".into());
+
+    let packets = vec![
+        make_pkt(
+            1,
+            10,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: None,
+            },
+        ),
+        make_pkt(
+            2,
+            20,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Nested {
+                    record: RawNested { fields },
+                },
+            },
+        ),
+        make_pkt(
+            3,
+            30,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: want_frame(1, 2, PriorityClass::Gate, None),
+            },
+        ),
+        make_pkt(4, 40, WireKind::ConnClosed { conn: ConnId(1) }),
+    ];
+
+    let (_s1, out1) = replay(&header, &packets);
+    let (_s2, out2) = replay(&header, &packets);
+    assert_eq!(
+        serde_json::to_string(&out1).unwrap(),
+        serde_json::to_string(&out2).unwrap()
+    );
+
+    // Check nested record JSON has server-owned `kind: "task"`, `t`, and explicit `null` for missing #45 fields.
+    let nested_json = out1[1]
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } if matches!(record.as_ref(), EventRecord::NestedTask(_)) => {
+                Some(serde_json::to_value(record).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(nested_json["kind"], "task");
+    assert_eq!(nested_json["t"], 1_700_000_000_020u64);
+    assert_eq!(nested_json["parent"], "outer");
+    assert!(nested_json.as_object().unwrap().contains_key("cap_reason"));
+    assert!(nested_json["cap_reason"].is_null());
+}

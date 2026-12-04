@@ -72,7 +72,7 @@ impl Env {
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("NICELY_CGROUP", "0")
-            .env("XDG_STATE_HOME", &self.dir) // memory history per test, not the user's
+            .env("XDG_STATE_HOME", &self.dir)
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
@@ -226,11 +226,14 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
             "--",
             "sh",
             "-c",
-            "echo $$ > pid; exec sleep 300",
+            r#"sh -c 'trap "touch worker-stopped; exit 0" TERM; touch worker-ready;
+                while [ -f worker-ready ]; do sleep 0.02; done' & echo $$ > pid; wait"#,
         ])
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("pid"));
+    wait_for(&e.dir.join("worker-ready"));
     let b = e
         .nicely(&["--cpus", "1", "--key", "b", "--", "true"])
         .spawn()
@@ -238,13 +241,14 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     until_listed(&e, "queue", "b");
     a.kill().unwrap(); // SIGKILL: no DONE, no cleanup in the wrapper
     a.wait().unwrap();
-    // `a`'s command would hold its grant for 300 s: b runs only if the server reclaims it.
+    // The command waits indefinitely unless the server reclaims its grant and stops it.
     assert!(finish(b).success());
     // The orphaned command was stopped too.
     let pid = e.pid("pid");
     until("orphaned command stopped", || {
         (unsafe { libc::kill(pid, 0) } != 0).then_some(())
     });
+    wait_for(&e.dir.join("worker-stopped"));
 }
 
 #[test]
@@ -1165,6 +1169,7 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
 fn status_json(e: &Env) -> serde_json::Value {
     let out = Command::new(NICELY)
         .args(["status", "--json"])
+        .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_SOCK", e.dir.join("s"))
         .env("XDG_RUNTIME_DIR", &e.dir)
         .output()
@@ -1480,4 +1485,263 @@ fn status_brief_is_one_line_per_run_and_task() {
     for c in [x, y] {
         assert!(finish(c).success());
     }
+}
+
+fn descriptor_probe(dir: &Path) -> PathBuf {
+    let script = dir.join("descriptor_probe.py");
+    fs::write(
+        &script,
+        r#"
+import os
+import select
+
+flags = os.environ["MAKEFLAGS"].split()
+auth = next(flag.split("=", 1)[1] for flag in flags if flag.startswith("--jobserver-fds="))
+read_fd, write_fd = map(int, auth.split(","))
+assert select.select([read_fd], [], [], 5)[0], "jobserver never supplied a token"
+token = os.read(read_fd, 1)
+assert token, "jobserver closed without supplying a token"
+assert os.write(write_fd, token) == 1
+print(os.environ["NICELY_GRANTED"])
+"#,
+    )
+    .unwrap();
+    script
+}
+
+#[test]
+fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
+    let e = Env::new("priv-js", &["--pool", "2", "--mem-budget", "4000"]);
+    let probe = descriptor_probe(&e.dir);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            r#""$1" run -n 2 -- python3 "$2" && "$1" run -n 8 -- python3 "$2""#,
+            "sh",
+            NICELY,
+            probe.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n2\n");
+}
+
+#[test]
+fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
+    let e = Env::new("priv-miss", &["--pool", "4", "--mem-budget", "4000"]);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            r#"unset NICELY_CPUS; "$1" run -n 1048576 -- ./missing"#,
+            "sh",
+            NICELY,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("./missing"), "{stderr}");
+    // No leftover private fifos in runtime dir.
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    let leftover: Vec<_> = fs::read_dir(&rt)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|ent| ent.file_name().to_string_lossy().ends_with(".fifo"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover fifos: {leftover:?}");
+}
+
+#[test]
+fn nicely_run_with_a_parent_that_is_gone_leases_from_the_server_and_says_so() {
+    let e = Env::new("stale-par", &["--pool", "4", "--mem-budget", "4000"]);
+    let stale = e.dir.join("n999999.sock");
+    let out = Command::new(NICELY)
+        .args([
+            "run",
+            "-n",
+            "4",
+            "--",
+            "sh",
+            "-c",
+            r#"printf "%s|%s\n" "$NICELY_GRANTED" "${NICELY_PARENT:-unset}""#,
+        ])
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("NICELY_PARENT", &stale)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let expected = format!(
+        "nicely: no task serves NICELY_PARENT={}: asking the server instead",
+        stale.display()
+    );
+    assert!(stderr.contains(&expected), "stderr: {stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4|unset");
+}
+
+#[test]
+fn nicely_run_under_a_runtime_dir_with_a_space_publishes_descriptor_jobserver() {
+    let base = PathBuf::from("/tmp").join(format!("nw space-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let e = Env::new("space-js", &["--pool", "2", "--mem-budget", "4000"]);
+    let probe = descriptor_probe(&e.dir);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            r#""$1" run -n 2 -- python3 "$2""#,
+            "sh",
+            NICELY,
+            probe.to_str().unwrap(),
+        ])
+        .env("XDG_RUNTIME_DIR", &base)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
+    for mode in ["easy", "group"] {
+        let e = Env::new(
+            &format!("i34-{mode}"),
+            &["--pool", "4", "--reserve", "0", "--sched", mode],
+        );
+        let holder = e
+            .nicely(&["--cpus", "4", "--", &e.hold()])
+            .env("MOON_TARGET", "app:holder")
+            .spawn()
+            .unwrap();
+        until_listed(&e, "running", "app:holder");
+
+        let head = e
+            .nicely(&[
+                "--cpus",
+                "4",
+                "--",
+                "sh",
+                "-c",
+                "touch head_started; while [ ! -e head_go ]; do sleep 0.02; done",
+            ])
+            .env("MOON_TARGET", "app:head")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        until_listed(&e, "queue", "app:head");
+
+        let lease = Command::new(NICELY)
+            .args([
+                "run",
+                "-n",
+                "1",
+                "--class",
+                "background",
+                "--",
+                "sh",
+                "-c",
+                "touch lease_started",
+            ])
+            .env("NICELY_SOCK", e.dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &e.dir)
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_PARENT_START")
+            .current_dir(&e.dir)
+            .spawn()
+            .unwrap();
+
+        until("the server receives the younger lease", || {
+            fs::read_dir(e.dir.join("nicely"))
+                .ok()?
+                .flatten()
+                .find_map(|entry| {
+                    if !entry.file_name().to_string_lossy().starts_with("inputs-") {
+                        return None;
+                    }
+                    let trace = fs::read_to_string(entry.path()).ok()?;
+                    trace
+                        .lines()
+                        .any(|line| {
+                            let Ok(packet) = serde_json::from_str::<serde_json::Value>(line) else {
+                                return false;
+                            };
+                            packet["kind"]["frame"]["cmd"] == "req"
+                                && packet["kind"]["frame"]["class"] == "background"
+                        })
+                        .then_some(())
+                })
+        });
+        assert!(
+            !e.dir.join("lease_started").exists(),
+            "{mode}: younger lease started while 4-CPU holder ran"
+        );
+        // Release holder: 4-CPU head MUST start ahead of the younger lease!
+        e.go("go");
+        assert!(finish(holder).success());
+        until("head started", || {
+            e.dir.join("head_started").exists().then_some(())
+        });
+        assert!(
+            !e.dir.join("lease_started").exists(),
+            "{mode}: younger lease overtook 4-CPU head!"
+        );
+        e.go("head_go");
+        assert!(finish(head).success());
+        assert!(finish(lease).success());
+        assert!(e.dir.join("lease_started").exists());
+    }
+}
+
+#[test]
+fn a_task_killed_by_sigkill_stops_its_group_while_sigpipe_leaves_helpers() {
+    let e = Env::new("sig-cancel", &["--pool", "2", "--mem-budget", "4000"]);
+    // 1. SIGKILL to command leader -> wrapper cancels the rest of the process group.
+    let kill_script = "sleep 30 & echo $! > helper.pid; echo $$ > leader.pid; sleep 30";
+    let child = e
+        .nicely(&["--cpus", "1", "--", "sh", "-c", kill_script])
+        .spawn()
+        .unwrap();
+    until("leader pid", || {
+        e.dir.join("leader.pid").exists().then_some(())
+    });
+    let lpid: i32 = e.read("leader.pid").parse().unwrap();
+    let hpid: i32 = e.read("helper.pid").parse().unwrap();
+    unsafe { libc::kill(lpid, libc::SIGKILL) };
+    let st = finish(child);
+    assert_eq!(st.code(), Some(137));
+    until("helper stopped by wrapper SIGTERM", || {
+        (unsafe { libc::kill(hpid, 0) != 0 }).then_some(())
+    });
+
+    // 2. SIGPIPE to command leader -> NOT cancellation, helper stays alive until we stop it.
+    let pipe_script = "sleep 30 & echo $! > pipe_helper.pid; kill -PIPE $$";
+    let child2 = e
+        .nicely(&["--cpus", "1", "--", "sh", "-c", pipe_script])
+        .spawn()
+        .unwrap();
+    let st2 = finish(child2);
+    assert_eq!(st2.code(), Some(128 + libc::SIGPIPE));
+    let phpid: i32 = e.read("pipe_helper.pid").parse().unwrap();
+    assert_eq!(
+        unsafe { libc::kill(phpid, 0) },
+        0,
+        "SIGPIPE must not cancel helper"
+    );
+    unsafe { libc::kill(phpid, libc::SIGKILL) };
 }

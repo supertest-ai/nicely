@@ -1,6 +1,6 @@
-//! Which server is running: `$XDG_STATE_HOME/nicely/server.json`, written atomically by
-//! `nicely serve` when it starts and removed when it exits cleanly. Clients read it to find the
-//! server's own binary, which does the client work for it (see the README's "Versions").
+//! Which server is running: authoritative per-socket `<sock>.identity.json` (carrying loaded
+//! main-image `(exe_dev, exe_ino)`) plus legacy `$XDG_STATE_HOME/nicely/server.json` for older
+//! clients. Written atomically by `nicely serve` when it starts and removed when it exits cleanly.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -17,65 +17,262 @@ pub struct Identity {
     pub exe: String,
     /// The socket it serves.
     pub sock: String,
+    /// Loaded main executable image device & inode (captured without reopening the pathname).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_ino: Option<u64>,
 }
 
+/// Legacy single-file identity path (kept updated for older clients).
 pub fn path() -> PathBuf {
     crate::state_dir().join("server.json")
 }
 
+/// Authoritative per-socket identity path (`<sock>.identity.json`).
+pub fn socket_path(sock: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.identity.json", sock.display()))
+}
+
+/// Effective version of this binary (overridable via `NICELY_TEST_VERSION` in debug builds only).
+pub fn current_version() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("NICELY_TEST_VERSION")
+        && !v.is_empty()
+    {
+        return v;
+    }
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Captures the `(st_dev, st_ino)` of process `pid`'s loaded main executable image without
+/// reopening its pathname.
+pub fn loaded_image_id(pid: i32) -> Option<(u64, u64)> {
+    if pid <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let p = if pid == std::process::id() as i32 {
+            "/proc/self/exe".to_string()
+        } else {
+            format!("/proc/{pid}/exe")
+        };
+        let meta = std::fs::File::open(p).ok()?.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
+
+        #[repr(C)]
+        struct ProcRegionInfo {
+            pri_protection: u32,
+            pri_max_protection: u32,
+            pri_inheritance: u32,
+            pri_flags: u32,
+            pri_offset: u64,
+            pri_behavior: u32,
+            pri_user_wired_count: u32,
+            pri_user_tag: u32,
+            pri_pages_resident: u32,
+            pri_pages_shared_now_private: u32,
+            pri_pages_swapped_out: u32,
+            pri_pages_dirtied: u32,
+            pri_ref_count: u32,
+            pri_shadow_depth: u32,
+            pri_share_mode: u32,
+            pri_private_pages_resident: u32,
+            pri_shared_pages_resident: u32,
+            pri_obj_id: u32,
+            pri_depth: u32,
+            pri_address: u64,
+            pri_size: u64,
+        }
+
+        #[repr(C)]
+        struct ProcRegionWithPathInfo {
+            prp_prinfo: ProcRegionInfo,
+            prp_vip: libc::vnode_info_path,
+        }
+
+        // Inspect the process's mapped regions via PROC_PIDREGIONPATHINFO to read the loaded
+        // main executable vnode's `(vst_dev, vst_ino)` directly from the kernel.
+        let mut main_path_buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let plen = unsafe {
+            libc::proc_pidpath(
+                pid,
+                main_path_buf.as_mut_ptr().cast(),
+                main_path_buf.len() as u32,
+            )
+        };
+        let main_path: Option<Vec<u8>> = if plen > 0 {
+            Some(main_path_buf[..plen as usize].to_vec())
+        } else {
+            None
+        };
+
+        let mut addr: u64 = 0;
+        let sz = std::mem::size_of::<ProcRegionWithPathInfo>() as i32;
+        let mut first_exec: Option<(u64, u64)> = None;
+        for _ in 0..4096 {
+            let mut rpi: ProcRegionWithPathInfo = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, addr, (&raw mut rpi).cast(), sz)
+            };
+            if rc != sz {
+                break;
+            }
+            let prot = rpi.prp_prinfo.pri_protection as i32;
+            let dev = rpi.prp_vip.vip_vi.vi_stat.vst_dev as u64;
+            let ino = rpi.prp_vip.vip_vi.vi_stat.vst_ino;
+            if (prot & libc::PROT_EXEC) != 0 && ino != 0 {
+                let path_bytes = unsafe {
+                    std::ffi::CStr::from_ptr(rpi.prp_vip.vip_path.as_ptr().cast()).to_bytes()
+                };
+                if !path_bytes.is_empty() {
+                    if first_exec.is_none() {
+                        first_exec = Some((dev, ino));
+                    }
+                    if let Some(ref mp) = main_path
+                        && path_bytes == mp.as_slice()
+                    {
+                        return Some((dev, ino));
+                    }
+                }
+            }
+            let next = rpi
+                .prp_prinfo
+                .pri_address
+                .saturating_add(rpi.prp_prinfo.pri_size);
+            if next <= addr {
+                break;
+            }
+            addr = next;
+        }
+        first_exec
+    }
+}
+
 /// This process's identity as the server on `sock`.
 pub fn mine(sock: &Path) -> std::io::Result<Identity> {
+    let pid = std::process::id() as i32;
+    let img = loaded_image_id(pid);
     Ok(Identity {
-        pid: std::process::id() as i32,
-        version: env!("CARGO_PKG_VERSION").into(),
+        pid,
+        version: current_version(),
         protocol: PROTOCOL,
         exe: std::env::current_exe()?
             .canonicalize()?
             .display()
             .to_string(),
         sock: sock.display().to_string(),
+        exe_dev: img.map(|(d, _)| d),
+        exe_ino: img.map(|(_, i)| i),
     })
 }
 
-/// Writes it atomically (a temporary file renamed over the old one).
-pub fn write(id: &Identity) -> std::io::Result<()> {
-    let p = path();
-    std::fs::create_dir_all(p.parent().unwrap())?;
-    let tmp = p.with_extension(format!("json.{}", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(id)?)?;
-    std::fs::rename(tmp, p)
+fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = PathBuf::from(format!("{}.tmp.{}", target.display(), std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, target)
 }
 
-/// Removes the file if it is this process's.
-pub fn remove_if_mine() {
-    let p = path();
-    let ours = std::fs::read(&p)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
-        .is_some_and(|id| id.pid == std::process::id() as i32);
-    if ours {
-        let _ = std::fs::remove_file(p);
+/// Writes authoritative per-socket `<sock>.identity.json` (with loaded-image dev/ino) first,
+/// then writes legacy `server.json` (without dev/ino for backward compatibility with older
+/// clients) so that once `server.json` is visible, `<sock>.identity.json` is already in place.
+pub fn write(id: &Identity) -> std::io::Result<()> {
+    let sock_id_path = socket_path(Path::new(&id.sock));
+    write_atomic(&sock_id_path, &serde_json::to_vec_pretty(id)?)?;
+
+    let legacy = Identity {
+        exe_dev: None,
+        exe_ino: None,
+        ..id.clone()
+    };
+    write_atomic(&path(), &serde_json::to_vec_pretty(&legacy)?)
+}
+
+/// Removes both `<sock>.identity.json` and legacy `server.json` if owned by this process.
+pub fn remove_if_mine(sock: &Path) {
+    let me = std::process::id() as i32;
+    for p in [socket_path(sock), path()] {
+        let ours = std::fs::read(&p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
+            .is_some_and(|id| id.pid == me);
+        if ours {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
-/// The live server on `sock`: None when there is no file, it can't be read, its pid is gone, or it
-/// is another socket's server.
-pub fn live(sock: &Path) -> Option<Identity> {
-    let id: Identity = serde_json::from_slice(&std::fs::read(path()).ok()?).ok()?;
+fn read_live_at(p: &Path, sock: &Path) -> Option<(Identity, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(p).ok();
+    let mtime = meta.and_then(|m| m.modified().ok());
+    let id: Identity = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
     let alive = id.pid > 0
         && (unsafe { libc::kill(id.pid, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
-    (alive && Path::new(&id.sock) == sock).then_some(id)
+    (alive && Path::new(&id.sock) == sock).then_some((id, mtime))
 }
 
-/// `a` is a newer semver than `b` (pre-release and build suffixes are ignored).
-pub fn newer(a: &str, b: &str) -> bool {
-    fn parse(v: &str) -> Option<(u64, u64, u64)> {
-        let core = v.split(['-', '+']).next()?;
-        let mut it = core.split('.').map(|n| n.parse::<u64>().ok());
-        Some((it.next()??, it.next()??, it.next()??))
+/// The live server on `sock`: reads authoritative `<sock>.identity.json` first, falling back to
+/// legacy `server.json` (and respecting a more recently rewritten `server.json` for the same live
+/// pid on `sock`, preserving legacy compatibility).
+pub fn live(sock: &Path) -> Option<Identity> {
+    let per_sock = read_live_at(&socket_path(sock), sock);
+    let legacy = read_live_at(&path(), sock);
+    match (per_sock, legacy) {
+        (Some((sid, smt)), Some((lid, lmt))) => {
+            if sid.pid == lid.pid
+                && (lid.version != sid.version || lid.exe != sid.exe)
+                && let (Some(st), Some(lt)) = (smt, lmt)
+                && lt >= st
+            {
+                Some(lid)
+            } else {
+                Some(sid)
+            }
+        }
+        (Some((sid, _)), None) => Some(sid),
+        (None, Some((lid, _))) => Some(lid),
+        (None, None) => None,
     }
-    match (parse(a), parse(b)) {
+}
+
+/// Strictly parses a single-line semver core `MAJOR.MINOR.PATCH` with optional `-pre` / `+build`.
+/// Rejects any `\n` or `\r` anywhere (including after `-`/`+`), leading `+`, whitespace, or
+/// non-3-component cores (43-7, 43-U3).
+pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    if v.is_empty() || v.bytes().any(|b| b == b'\n' || b == b'\r') {
+        return None;
+    }
+    let core = v.split(['-', '+']).next()?;
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut nums = [0u64; 3];
+    for (idx, p) in parts.iter().enumerate() {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums[idx] = p.parse::<u64>().ok()?;
+    }
+    Some((nums[0], nums[1], nums[2]))
+}
+
+/// `a` is a newer semver than `b` (pre-release and build suffixes are ignored after strict
+/// single-line validation).
+pub fn newer(a: &str, b: &str) -> bool {
+    match (parse_version(a), parse_version(b)) {
         (Some(a), Some(b)) => a > b,
         (Some(_), None) => true,
         _ => false,
@@ -97,6 +294,24 @@ mod tests {
         assert!(!newer("0.1.0-rc1", "0.1.0"));
         assert!(!newer("garbage", "0.1.0"), "unparsable is never newer");
         assert!(newer("0.1.0", "garbage"), "anything beats unparsable");
+        // #43-7 & #43-U3 strict rejection cases:
+        for bad in [
+            "99.0.0.1",
+            "99.0",
+            "+99.0.0",
+            "99.0.0 ",
+            " 99.0.0",
+            "99.0.0\nx",
+            "99.0.0-rc\nfoo",
+            "99.0.0+build\rbar",
+            "99..0",
+            "",
+        ] {
+            assert!(
+                !newer(bad, "0.1.0"),
+                "must reject malformed version {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -112,6 +327,10 @@ mod tests {
         assert_eq!(me.pid, std::process::id() as i32);
         assert_eq!(me.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(me.protocol, PROTOCOL);
+        assert!(
+            me.exe_dev.is_some() && me.exe_ino.is_some(),
+            "loaded image id captured"
+        );
         assert_eq!(
             Path::new(&me.exe),
             std::env::current_exe().unwrap().canonicalize().unwrap()
@@ -119,6 +338,13 @@ mod tests {
         write(&me).unwrap();
         assert_eq!(live(&sock), Some(me.clone()));
         assert_eq!(live(&d.join("other")), None, "another socket's server");
+
+        // Two sockets sharing the same state dir keep independent per-socket identities (#43-12).
+        let sock2 = d.join("s2");
+        let me2 = mine(&sock2).unwrap();
+        write(&me2).unwrap();
+        assert_eq!(live(&sock), Some(me.clone()));
+        assert_eq!(live(&sock2), Some(me2.clone()));
 
         // A dead pid: a server that crashed without cleaning up.
         let mut gone = std::process::Command::new("true").spawn().unwrap();
@@ -130,15 +356,17 @@ mod tests {
         .unwrap();
         assert_eq!(live(&sock), None, "stale");
 
+        std::fs::write(socket_path(&sock), "{not json").unwrap();
         std::fs::write(path(), "{not json").unwrap();
         assert_eq!(live(&sock), None, "unreadable");
 
         write(&me).unwrap();
-        remove_if_mine();
+        remove_if_mine(&sock);
+        assert!(!socket_path(&sock).exists());
         assert!(!path().exists());
         write(&Identity { pid: 1, ..me }).unwrap();
-        remove_if_mine();
-        assert!(path().exists(), "another server's file stays");
+        remove_if_mine(&sock);
+        assert!(socket_path(&sock).exists(), "another server's file stays");
         let _ = std::fs::remove_dir_all(&d);
         unsafe { std::env::remove_var("XDG_STATE_HOME") };
     }

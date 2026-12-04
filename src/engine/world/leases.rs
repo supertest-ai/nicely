@@ -1,0 +1,501 @@
+//! Lease closure, ownership transfer, and release of CPU reservations.
+use super::*;
+
+impl WorldState {
+    /// Initiates closing a lease following ADR §3's mutually exclusive splicing, root promotion,
+    /// recursive cancellation, and 6 terminal charge-release rules.
+    pub fn begin_close_lease(&mut self, lease: LeaseId, cancelled: bool, delta: &mut WorldDelta) {
+        let Some(l) = self.leases.get(&lease) else {
+            return;
+        };
+        if l.is_closing() {
+            if cancelled && !l.cancelled {
+                self.propagate_cancel_to_closing(lease, delta);
+            }
+            return;
+        }
+
+        // Clear any `past_head` pointing at this lease.
+        for other in self.tasks.values_mut() {
+            if other.past_head == Some(QueueId::Lease(lease)) {
+                other.past_head = None;
+            }
+        }
+
+        // Snapshot fields we need before mutating.
+        let old_phase = l.phase.clone();
+        let owner = l.owner;
+        let implicit = l.implicit;
+        let issued_explicit = l.issued_explicit;
+        let lent_bytes = l.lent_bytes.clone();
+        let lent_implicit_from_explicit = l.lent_implicit_from_explicit.clone();
+        let local_queue: Vec<LeaseId> = l.local_queue.iter().copied().collect();
+        let pgid = l.pgid;
+        let leader_start = l.leader_start_time;
+        let eof = l.eof;
+        let taker_armed = l.taker_armed;
+        let root_charge_mc = l.root_charge_mc;
+
+        // Cancel any armed taker on this lease.
+        if taker_armed.is_some() {
+            delta.immediate_cancel_takers.push(lease);
+        }
+
+        // Case 1: Never granted with no in-flight MakeFifo -> remove immediately.
+        if matches!(old_phase, LeasePhase::Waiting) {
+            if let Some(owner_id) = owner {
+                match owner_id {
+                    OwnerId::Lease(plid) => {
+                        if let Some(pl) = self.leases.get_mut(&plid) {
+                            pl.local_queue.retain(|&id| id != lease);
+                        }
+                    }
+                    OwnerId::Task(ptid) => {
+                        if let Some(pt) = self.tasks.get_mut(&ptid) {
+                            pt.local_queue.retain(|&id| id != lease);
+                        }
+                    }
+                }
+            }
+            self.leases.remove(&lease);
+            self.repay_debt();
+            return;
+        }
+
+        // Determine surviving direct children of `lease`.
+        let mut all_children: BTreeSet<LeaseId> = BTreeSet::new();
+        if let ImplicitSlot::LentTo(g) = implicit {
+            all_children.insert(g);
+        }
+        all_children.extend(lent_implicit_from_explicit.iter().copied());
+        all_children.extend(lent_bytes.keys().copied());
+
+        // Handle ownership tree transition (splicing vs. root promotion vs. deferring implicit
+        // slot release until teardown settles).
+        let mut holds_own_implicit = false;
+        match owner {
+            Some(OwnerId::Lease(parent_id)) => {
+                let parent_held_implicit = self
+                    .leases
+                    .get(&parent_id)
+                    .is_some_and(|p| p.implicit == ImplicitSlot::LentTo(lease));
+                let parent_funded_explicit = self
+                    .leases
+                    .get(&parent_id)
+                    .is_some_and(|p| p.lent_implicit_from_explicit.contains(&lease));
+
+                // Mutually exclusive implicit-slot transition preserving `lease`'s exact backing.
+                match implicit {
+                    ImplicitSlot::SelfHeld => {
+                        // Keep `parent_id`'s implicit (or explicit-funded implicit) slot held until
+                        // this closing lease's teardown (`KillDone` + `FifoRemoved`) settles so no
+                        // waiting sibling can start before cancellation/teardown completes!
+                        holds_own_implicit = parent_held_implicit || parent_funded_explicit;
+                    }
+                    ImplicitSlot::LentTo(g) => {
+                        // Splice G into P using C's exact backing (never freeing P.implicit!).
+                        if let Some(p) = self.leases.get_mut(&parent_id) {
+                            if parent_held_implicit {
+                                p.implicit = ImplicitSlot::LentTo(g);
+                            } else if parent_funded_explicit {
+                                p.lent_implicit_from_explicit.remove(&lease);
+                                p.lent_implicit_from_explicit.insert(g);
+                            }
+                        }
+                        if let Some(gl) = self.leases.get_mut(&g) {
+                            gl.owner = Some(OwnerId::Lease(parent_id));
+                        }
+                    }
+                }
+
+                // Reparent ALL surviving direct children (including G if G also held explicit bytes,
+                // and any closing child still holding an implicit slot or teardown tokens).
+                for &ch in &all_children {
+                    if let Some(cl) = self.leases.get_mut(&ch) {
+                        cl.owner = Some(OwnerId::Lease(parent_id));
+                        if let LeasePhase::Closing(ref mut ch_cs) = cl.phase {
+                            for (src, _) in &mut ch_cs.teardown_tokens {
+                                if *src == TokenSource::BorrowedFrom(OwnerId::Lease(lease)) {
+                                    *src = TokenSource::BorrowedFrom(OwnerId::Lease(parent_id));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = self.leases.get_mut(&parent_id) {
+                    // Merge explicit backing of ALL surviving direct children into P.
+                    for (&ch, &bytes) in &lent_bytes {
+                        *p.lent_bytes.entry(ch).or_default() += bytes;
+                    }
+                    for &ch in &lent_implicit_from_explicit {
+                        p.lent_implicit_from_explicit.insert(ch);
+                    }
+                    // Retire P's old explicit-byte backing for C (C's teardown ledger owns returning
+                    // them on FifoRemoved). Preserve P's implicit/explicit-implicit entry if C still
+                    // holds its own implicit slot through teardown.
+                    p.lent_bytes.remove(&lease);
+                    if !holds_own_implicit {
+                        p.lent_implicit_from_explicit.remove(&lease);
+                    }
+                    // Move local queue waiters up to P.
+                    for w in local_queue {
+                        p.local_queue.push_back(w);
+                    }
+                }
+                for w in &self
+                    .leases
+                    .get(&parent_id)
+                    .map(|p| p.local_queue.clone())
+                    .unwrap_or_default()
+                {
+                    if let Some(wl) = self.leases.get_mut(w)
+                        && wl.owner == Some(OwnerId::Lease(lease))
+                    {
+                        wl.owner = Some(OwnerId::Lease(parent_id));
+                    }
+                }
+                // Reparent accounting destination of unsettled PendingOps to P while preserving
+                // original OpId and physical FIFO endpoint.
+                for op in self.pending_ops.values_mut() {
+                    match op {
+                        PendingOp::PutTokens { source, .. }
+                            if *source == TokenSource::BorrowedFrom(OwnerId::Lease(lease)) =>
+                        {
+                            *source = TokenSource::BorrowedFrom(OwnerId::Lease(parent_id));
+                        }
+                        PendingOp::TakeTokens {
+                            accounting_owner, ..
+                        } if *accounting_owner == lease => {
+                            *accounting_owner = parent_id;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(OwnerId::Task(task_id)) => {
+                // Legacy child of a task closing: hold 1 slot until teardown settles if SelfHeld,
+                // or splice surviving children into the task immediately.
+                let old_source = TokenSource::BorrowedFrom(OwnerId::Lease(lease));
+                let new_source = TokenSource::BorrowedFrom(OwnerId::Task(task_id));
+                if let Some(t) = self.tasks.get_mut(&task_id) {
+                    holds_own_implicit = matches!(implicit, ImplicitSlot::SelfHeld);
+                    let reserved = t.legacy_children.remove(&lease).unwrap_or(0);
+                    let mut transferred = 0;
+                    for &ch in &all_children {
+                        if let Some(cl) = self.leases.get_mut(&ch) {
+                            cl.owner = Some(OwnerId::Task(task_id));
+                            let mut ch_tokens = 1 + lent_bytes.get(&ch).copied().unwrap_or(0);
+                            for op in self.pending_ops.values_mut() {
+                                if let PendingOp::PutTokens {
+                                    target,
+                                    source,
+                                    requested,
+                                    ..
+                                } = op
+                                    && *target == ch
+                                    && *source == old_source
+                                {
+                                    *source = new_source;
+                                    ch_tokens += *requested;
+                                }
+                            }
+                            if let LeasePhase::Closing(ref mut ch_cs) = cl.phase {
+                                for (src, n) in &mut ch_cs.teardown_tokens {
+                                    if *src == old_source {
+                                        *src = new_source;
+                                        ch_tokens += *n;
+                                    }
+                                }
+                            }
+                            *t.legacy_children.entry(ch).or_default() += ch_tokens;
+                            transferred += ch_tokens;
+                        }
+                    }
+                    let retiring = reserved.saturating_sub(transferred);
+                    if retiring > 0 {
+                        t.legacy_children.insert(lease, retiring);
+                    }
+                    for w in local_queue {
+                        t.local_queue.push_back(w);
+                        if let Some(wl) = self.leases.get_mut(&w) {
+                            wl.owner = Some(OwnerId::Task(task_id));
+                        }
+                    }
+                }
+            }
+            None => {
+                // Root lease closing: promote ALL surviving direct children to roots, transferring
+                // P's already-backed committed charge exactly once (sum_after <= sum_before), and
+                // rebase any PendingPut { target: child, source: BorrowedFrom(P) } to PoolRoot(child).
+                let mut remaining_charge = root_charge_mc;
+                for &ch in &all_children {
+                    let ch_explicit = lent_bytes.get(&ch).copied().unwrap_or(0);
+                    let ch_teardown_tokens: usize = self
+                        .leases
+                        .get(&ch)
+                        .and_then(|cl| match &cl.phase {
+                            LeasePhase::Closing(cs) => Some(
+                                cs.teardown_tokens
+                                    .iter()
+                                    .filter(|(s, _)| {
+                                        *s == TokenSource::BorrowedFrom(OwnerId::Lease(lease))
+                                    })
+                                    .map(|(_, n)| *n)
+                                    .sum::<usize>(),
+                            ),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let ch_pending_puts: usize = self
+                        .pending_ops
+                        .values()
+                        .filter_map(|op| match op {
+                            PendingOp::PutTokens {
+                                target,
+                                source,
+                                requested,
+                                ..
+                            } if *target == ch
+                                && *source == TokenSource::BorrowedFrom(OwnerId::Lease(lease)) =>
+                            {
+                                Some(*requested)
+                            }
+                            _ => None,
+                        })
+                        .sum();
+                    let ch_tokens = 1 + ch_explicit + ch_teardown_tokens + ch_pending_puts;
+                    let transfer = ((ch_tokens as u64) * 1000).min(remaining_charge);
+                    remaining_charge = remaining_charge.saturating_sub(transfer);
+                    if let Some(cl) = self.leases.get_mut(&ch) {
+                        cl.owner = None;
+                        cl.root_charge_mc = cl.root_charge_mc.saturating_add(transfer);
+                        if let LeasePhase::Closing(ref mut ch_cs) = cl.phase {
+                            for (src, _) in &mut ch_cs.teardown_tokens {
+                                if *src == TokenSource::BorrowedFrom(OwnerId::Lease(lease)) {
+                                    *src = TokenSource::PoolRoot(ch);
+                                }
+                            }
+                        }
+                    }
+                    for op in self.pending_ops.values_mut() {
+                        if let PendingOp::PutTokens { target, source, .. } = op
+                            && *target == ch
+                            && *source == TokenSource::BorrowedFrom(OwnerId::Lease(lease))
+                        {
+                            *source = TokenSource::PoolRoot(ch);
+                        }
+                    }
+                }
+                // Keep only remaining_charge on this closing root until its own teardown settles.
+                if let Some(l) = self.leases.get_mut(&lease) {
+                    l.root_charge_mc = remaining_charge;
+                }
+                // Release local queue waiters to become top-level waiting leases.
+                for w in local_queue {
+                    if let Some(wl) = self.leases.get_mut(&w) {
+                        wl.owner = None;
+                    }
+                }
+            }
+        }
+
+        // Collect all in-flight PutTokens targeting this closing lease.
+        let awaiting_puts: BTreeSet<OpId> = self
+            .pending_ops
+            .iter()
+            .filter_map(|(&op_id, op)| match op {
+                PendingOp::PutTokens { target, .. } if *target == lease => Some(op_id),
+                _ => None,
+            })
+            .collect();
+
+        // Build exact ClosingState per the 6 terminal rules.
+        let mut cs = ClosingState {
+            fifo_path: None,
+            awaiting_make_fifo: None,
+            awaiting_puts,
+            awaiting_remove_fifo: None,
+            awaiting_kill: None,
+            awaiting_eof: false,
+            teardown_tokens: Vec::new(),
+            holds_own_implicit,
+        };
+
+        // Explicit bytes already delivered into this lease's FIFO return on FifoRemoved.
+        if issued_explicit > 0 {
+            let src = match owner {
+                Some(o) => TokenSource::BorrowedFrom(o),
+                None => TokenSource::PoolRoot(lease),
+            };
+            cs.teardown_tokens.push((src, issued_explicit));
+        }
+
+        match old_phase {
+            LeasePhase::Opening { op, .. } => {
+                // Rule 2: unresolved MakeFifo -> wait for OpFailed rollback or FifoMade -> RemoveFifo.
+                cs.awaiting_make_fifo = Some(op);
+            }
+            LeasePhase::SetupPut { path, .. } | LeasePhase::Active { path } => {
+                // Rule 3/4/5/6: FIFO exists -> enqueue RemoveFifo (serialized behind any in-flight Put).
+                cs.fifo_path = Some(path.clone());
+                let rm_op = self.alloc_op();
+                self.pending_ops.insert(
+                    rm_op,
+                    PendingOp::RemoveFifo {
+                        lease,
+                        path: path.clone(),
+                    },
+                );
+                cs.awaiting_remove_fifo = Some(rm_op);
+                delta.immediate_remove_fifos.push((rm_op, lease, path));
+            }
+            LeasePhase::Waiting | LeasePhase::Closing(_) => unreachable!(),
+        }
+
+        if cancelled {
+            if let Some(pg) = pgid {
+                // Rule 5: cancelled with registered pgid -> emit Kill and await KillDone.
+                let leader = leader_start.map(|st| ProcKey {
+                    pid: pg,
+                    start_time: st,
+                });
+                let kill_op = self.alloc_op();
+                self.pending_ops.insert(
+                    kill_op,
+                    PendingOp::Kill {
+                        target: OwnerId::Lease(lease),
+                        pgid: pg,
+                        charge_mc: 0,
+                        mem_mb: 0,
+                    },
+                );
+                cs.awaiting_kill = Some(kill_op);
+                delta
+                    .immediate_kills
+                    .push((kill_op, OwnerId::Lease(lease), pg, leader));
+            } else if self.leases[&lease].grant_sent && !eof {
+                // Rule 6: cancelled after GRANT before PGID arrived -> hold through EOF (and kill if PGID arrives).
+                cs.awaiting_eof = true;
+            }
+        }
+
+        if let Some(l) = self.leases.get_mut(&lease) {
+            l.cancelled = l.cancelled || cancelled;
+            l.issued_explicit = 0;
+            l.lent_bytes.clear();
+            l.lent_implicit_from_explicit.clear();
+            l.local_queue.clear();
+            l.implicit = ImplicitSlot::SelfHeld;
+            l.taker_armed = None;
+            l.phase = LeasePhase::Closing(cs);
+        }
+
+        // Propagate cancellation recursively to all promoted/spliced surviving children.
+        if cancelled {
+            for ch in all_children {
+                self.begin_close_lease(ch, true, delta);
+            }
+        }
+
+        self.try_finalize_closing_lease(lease, delta);
+    }
+
+    pub(super) fn propagate_cancel_to_closing(&mut self, lease: LeaseId, delta: &mut WorldDelta) {
+        let (pgid, leader_start, grant_sent, eof) = {
+            let Some(l) = self.leases.get_mut(&lease) else {
+                return;
+            };
+            l.cancelled = true;
+            (l.pgid, l.leader_start_time, l.grant_sent, l.eof)
+        };
+        if let Some(pg) = pgid {
+            let already = matches!(
+                self.leases.get(&lease).map(|l| &l.phase),
+                Some(LeasePhase::Closing(cs)) if cs.awaiting_kill.is_some()
+            );
+            if !already {
+                let leader = leader_start.map(|st| ProcKey {
+                    pid: pg,
+                    start_time: st,
+                });
+                let kill_op = self.alloc_op();
+                self.pending_ops.insert(
+                    kill_op,
+                    PendingOp::Kill {
+                        target: OwnerId::Lease(lease),
+                        pgid: pg,
+                        charge_mc: 0,
+                        mem_mb: 0,
+                    },
+                );
+                if let Some(l) = self.leases.get_mut(&lease)
+                    && let LeasePhase::Closing(ref mut cs) = l.phase
+                {
+                    cs.awaiting_kill = Some(kill_op);
+                }
+                delta
+                    .immediate_kills
+                    .push((kill_op, OwnerId::Lease(lease), pg, leader));
+            }
+        } else if grant_sent
+            && !eof
+            && let Some(l) = self.leases.get_mut(&lease)
+            && let LeasePhase::Closing(ref mut cs) = l.phase
+        {
+            cs.awaiting_eof = true;
+        }
+    }
+
+    pub(super) fn try_finalize_closing_lease(&mut self, lease: LeaseId, delta: &mut WorldDelta) {
+        let ready = matches!(
+            self.leases.get(&lease).map(|l| &l.phase),
+            Some(LeasePhase::Closing(cs)) if cs.is_settled()
+        );
+        if ready {
+            if let Some(closed) = self.leases.remove(&lease)
+                && let LeasePhase::Closing(cs) = closed.phase
+            {
+                for (source, n) in cs.teardown_tokens {
+                    if matches!(source, TokenSource::BorrowedFrom(_)) {
+                        self.return_tokens_to_source(source, n, delta);
+                    }
+                }
+                match closed.owner {
+                    Some(OwnerId::Lease(parent_id)) if cs.holds_own_implicit => {
+                        let parent_held_implicit = self
+                            .leases
+                            .get(&parent_id)
+                            .is_some_and(|p| p.implicit == ImplicitSlot::LentTo(lease));
+                        let parent_funded_explicit = self
+                            .leases
+                            .get(&parent_id)
+                            .is_some_and(|p| p.lent_implicit_from_explicit.contains(&lease));
+                        if parent_held_implicit {
+                            if let Some(p) = self.leases.get_mut(&parent_id) {
+                                p.implicit = ImplicitSlot::SelfHeld;
+                            }
+                        } else if parent_funded_explicit {
+                            if let Some(parent) = self.leases.get_mut(&parent_id) {
+                                parent.lent_implicit_from_explicit.remove(&lease);
+                            }
+                            self.return_tokens_to_source(
+                                TokenSource::BorrowedFrom(OwnerId::Lease(parent_id)),
+                                1,
+                                delta,
+                            );
+                        }
+                    }
+                    Some(OwnerId::Task(task_id)) => {
+                        if let Some(t) = self.tasks.get_mut(&task_id) {
+                            t.legacy_children.remove(&lease);
+                        }
+                    }
+                    _ => {
+                        // Removing a closed root releases its remaining charge.
+                    }
+                }
+            }
+            self.repay_debt();
+        }
+    }
+}

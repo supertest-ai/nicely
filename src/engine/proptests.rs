@@ -1,0 +1,1202 @@
+//! Property-based safety invariants (`proptest`) and bounded deterministic progress scenarios
+//! (ADR 0001 §9).
+use std::collections::BTreeMap;
+
+use proptest::prelude::*;
+
+use crate::engine::effect::{Effect, EventRecord};
+use crate::engine::types::{
+    ConnId, EngineConfig, LeaseId, OpId, OwnerId, PriorityClass, ProcKey, QueueId, SchedMode,
+    ServerStartHeader, TRACE_SCHEMA_VERSION, TaskId,
+};
+use crate::engine::wire::{
+    ClientFrame, MachineSample, ReqObservation, ServerFrame, WantFrame, WireKind, WirePacket,
+};
+use crate::engine::world::{ImplicitSlot, LeasePhase, PendingOp, TokenSource};
+use crate::engine::{EngineState, replay, step};
+use crate::pool::{self, ChargeRule, DecideInput, Want};
+
+/// Asserts every step-level safety invariant from ADR 0001 §9 on `state`.
+pub fn assert_safety_invariants(
+    state: &EngineState,
+    grants_seen: &mut BTreeMap<ConnId, usize>,
+    effects: &[Effect],
+) {
+    let w = &state.world;
+
+    // 1. Conservation: total root charge <= pool_mc + reserve_mc + debt_mc, and memory <= budget.
+    let total_mc = w.total_root_charge_mc();
+    let max_allowed_mc = (w.pool_mc().max(0) as u64)
+        .saturating_add(w.reserve_mc().max(0) as u64)
+        .saturating_add(w.debt_mc);
+    assert!(
+        total_mc <= max_allowed_mc,
+        "conservation violated: total_root_charge_mc={total_mc} > pool+reserve+debt={max_allowed_mc} (pool={}, reserve={}, debt={})",
+        w.pool_cpus,
+        w.config.reserve,
+        w.debt_mc
+    );
+    assert!(
+        w.reserved_mem_mb() <= w.config.mem_budget_mb,
+        "memory conservation violated: reserved={} > budget={}",
+        w.reserved_mem_mb(),
+        w.config.mem_budget_mb
+    );
+
+    // 2. Ownership tree integrity: no stranded children, no double-lent implicit slots, no retired
+    //    backing entries.
+    for (&lid, l) in &w.leases {
+        if let Some(OwnerId::Lease(plid)) = l.owner
+            && !l.is_closing()
+        {
+            let parent = w.leases.get(&plid).unwrap_or_else(|| {
+                panic!(
+                    "stranded active/waiting child lease {lid:?} points at missing parent {plid:?}"
+                )
+            });
+            assert!(
+                !parent.is_closing(),
+                "stranded child lease {lid:?} points at closing parent {plid:?}"
+            );
+        }
+        if let Some(OwnerId::Task(ptid)) = l.owner
+            && !l.is_closing()
+        {
+            assert!(
+                w.tasks.contains_key(&ptid),
+                "stranded child lease {lid:?} points at missing task {ptid:?}"
+            );
+        }
+        if let ImplicitSlot::LentTo(child) = l.implicit {
+            assert!(
+                !l.is_closing(),
+                "closing lease {lid:?} still holds ImplicitSlot::LentTo({child:?})"
+            );
+            let cl = w.leases.get(&child).unwrap_or_else(|| {
+                panic!("lease {lid:?} lends implicit slot to missing child {child:?}")
+            });
+            assert!(
+                cl.owner == Some(OwnerId::Lease(lid))
+                    && (!cl.is_closing()
+                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_own_implicit)),
+                "lease {lid:?} lends its implicit slot without a live or settling child {child:?}"
+            );
+            assert!(
+                !l.lent_implicit_from_explicit.contains(&child),
+                "child {child:?} holds both implicit slot AND lent_implicit_from_explicit on {lid:?}"
+            );
+        }
+        for &ch in &l.lent_implicit_from_explicit {
+            let cl = w.leases.get(&ch).unwrap_or_else(|| {
+                panic!("lease {lid:?} has missing child {ch:?} in lent_implicit_from_explicit")
+            });
+            assert!(
+                cl.owner == Some(OwnerId::Lease(lid))
+                    && (!cl.is_closing()
+                        || matches!(&cl.phase, LeasePhase::Closing(c) if c.holds_own_implicit)),
+                "lease {lid:?} lends an explicit token without a live or settling child {ch:?}"
+            );
+        }
+        for (&ch, &bytes) in &l.lent_bytes {
+            assert!(
+                bytes > 0,
+                "zero-byte lent_bytes entry for {ch:?} on {lid:?}"
+            );
+            let cl = w
+                .leases
+                .get(&ch)
+                .unwrap_or_else(|| panic!("lease {lid:?} has missing child {ch:?} in lent_bytes"));
+            assert!(
+                !cl.is_closing(),
+                "lease {lid:?} has closing child {ch:?} in lent_bytes"
+            );
+        }
+        if let LeasePhase::Closing(cs) = &l.phase {
+            assert!(
+                !cs.is_settled(),
+                "closing lease {lid:?} is fully settled yet was not finalized/removed"
+            );
+        }
+    }
+
+    // 3. PendingOp accounting targets must never point at retired/missing lease owners.
+    for (&op, pending) in &w.pending_ops {
+        if let PendingOp::PutTokens {
+            source: TokenSource::BorrowedFrom(OwnerId::Lease(plid)),
+            target,
+            ..
+        } = pending
+            && w.leases.get(target).is_some_and(|t| !t.is_closing())
+        {
+            assert!(
+                w.leases.get(plid).is_some_and(|p| !p.is_closing()),
+                "active PendingPut {op:?} for {target:?} references missing/closing parent {plid:?}"
+            );
+        }
+    }
+
+    // 4. At-most-once GRANT per connection across the whole trace.
+    for ef in effects {
+        if let Effect::Send {
+            conn,
+            frame: ServerFrame::GrantTask { .. } | ServerFrame::GrantLease { .. },
+        } = ef
+        {
+            let count = grants_seen.entry(*conn).or_default();
+            *count += 1;
+            assert!(
+                *count <= 1,
+                "connection {conn:?} received more than one GRANT ({count})"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Action {
+    OpenTask {
+        min: usize,
+        max: usize,
+        mem_per: usize,
+        class: PriorityClass,
+        peak_mc: Option<u64>,
+    },
+    OpenLease {
+        want: usize,
+        class: PriorityClass,
+        nest_under_idx: Option<usize>,
+    },
+    SendDone {
+        conn_idx: usize,
+    },
+    CloseConn {
+        conn_idx: usize,
+    },
+    SettlePendingOp {
+        op_idx: usize,
+        partial: bool,
+        fail: bool,
+    },
+    Tick {
+        busy_mc: u64,
+        mem_pressure: bool,
+    },
+    BogusOpResult,
+}
+
+fn class_strategy() -> impl Strategy<Value = PriorityClass> {
+    prop_oneof![
+        Just(PriorityClass::Interactive),
+        Just(PriorityClass::Gate),
+        Just(PriorityClass::Background),
+    ]
+}
+
+fn action_strategy() -> impl Strategy<Value = Action> {
+    prop_oneof![
+        4 => (1usize..=4, 1usize..=4, 0usize..=2, class_strategy(), prop::option::of(50u64..=1500))
+            .prop_map(|(a, b, m, class, peak_mc)| Action::OpenTask {
+                min: a.min(b),
+                max: a.max(b),
+                mem_per: m * 500,
+                class,
+                peak_mc,
+            }),
+        4 => (1usize..=4, class_strategy(), prop::option::of(0usize..8))
+            .prop_map(|(want, class, nest_under_idx)| Action::OpenLease { want, class, nest_under_idx }),
+        2 => (0usize..12).prop_map(|conn_idx| Action::SendDone { conn_idx }),
+        3 => (0usize..12).prop_map(|conn_idx| Action::CloseConn { conn_idx }),
+        6 => (0usize..8, any::<bool>(), prop::bool::weighted(0.15))
+            .prop_map(|(op_idx, partial, fail)| Action::SettlePendingOp { op_idx, partial, fail }),
+        2 => (0u64..=8_000, prop::bool::weighted(0.1))
+            .prop_map(|(busy_mc, mem_pressure)| Action::Tick { busy_mc, mem_pressure }),
+        1 => Just(Action::BogusOpResult),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    #[test]
+    fn random_traces_preserve_all_safety_invariants_and_exact_replay(
+        sched_idx in 0usize..3,
+        pool in 1usize..=6,
+        reserve in 0usize..=2,
+        fractional in any::<bool>(),
+        actions in prop::collection::vec(action_strategy(), 10..60),
+    ) {
+        let sched = [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group][sched_idx];
+        let mut cfg = EngineConfig::new(pool, 4_000);
+        cfg.sched = sched;
+        cfg.reserve = reserve;
+        cfg.charge_rule = if fractional { ChargeRule::V1Peak } else { ChargeRule::V0Whole };
+        cfg.idle_exit_s = 0; // disable idle exit during fuzzing
+        let start_wall = 1_700_000_000_000u64;
+        let header = ServerStartHeader {
+            trace_schema_version: TRACE_SCHEMA_VERSION,
+            scheduler_version: cfg.version.clone(),
+            charge_rule: cfg.charge_rule,
+            start_wall_ms: start_wall,
+            config: cfg,
+        };
+
+        let mut state = EngineState::from_header(&header);
+        let mut grants_seen: BTreeMap<ConnId, usize> = BTreeMap::new();
+        let mut live_conns: Vec<ConnId> = Vec::new();
+        let mut peer_keys: BTreeMap<ConnId, ProcKey> = BTreeMap::new();
+        let mut next_conn = 1u64;
+        let mut seq = 0u64;
+        let mut mono_ms = 0u64;
+        let mut recorded_packets: Vec<WirePacket> = Vec::new();
+        let mut live_outputs: Vec<Vec<Effect>> = Vec::new();
+
+        let mut push_step = |state: &mut EngineState, kind: WireKind, dt: u64| {
+            seq += 1;
+            mono_ms += dt;
+            let pkt = WirePacket {
+                seq,
+                batch_id: seq,
+                mono_ms,
+                wall_ms: start_wall + mono_ms,
+                kind,
+            };
+            let eff = step(state, &pkt);
+            assert_safety_invariants(state, &mut grants_seen, &eff);
+            recorded_packets.push(pkt);
+            live_outputs.push(eff);
+        };
+
+        for act in actions {
+            match act {
+                Action::OpenTask { min, max, mem_per, class, peak_mc } => {
+                    let conn = ConnId(next_conn);
+                    next_conn += 1;
+                    let pk = ProcKey { pid: conn.0 as i32 + 100, start_time: conn.0 * 17 };
+                    live_conns.push(conn);
+                    peer_keys.insert(conn, pk);
+                    push_step(&mut state, WireKind::ConnOpened { conn, peer: Some(pk) }, 5);
+                    push_step(&mut state, WireKind::Frame {
+                        conn,
+                        frame: ClientFrame::Want(Box::new(WantFrame {
+                            want: Want { cpu_min: min, cpu_max: max, mem_per_worker: mem_per, mem_fixed: 0 },
+                            class,
+                            est_ms: 5_000,
+                            group: format!("g{}", conn.0 % 3),
+                            task: format!("t{}", conn.0),
+                            run: "r".into(),
+                            thread: None,
+                            pid: Some(pk.pid),
+                            enforce: None,
+                            hist_mb: None,
+                            hist_cores: None,
+                            hist_cap: None,
+                            hist_peak_mc: peak_mc,
+                            model: vec![],
+                            wait_updates: false,
+                        })),
+                    }, 5);
+                }
+                Action::OpenLease { want, class, nest_under_idx } => {
+                    let conn = ConnId(next_conn);
+                    next_conn += 1;
+                    let pk = ProcKey { pid: conn.0 as i32 + 100, start_time: conn.0 * 17 };
+                    let mut ancestors = Vec::new();
+                    if let Some(idx) = nest_under_idx
+                        && !live_conns.is_empty()
+                    {
+                        let parent_conn = live_conns[idx % live_conns.len()];
+                        if let Some(&ppk) = peer_keys.get(&parent_conn) {
+                            ancestors.push(ppk);
+                        }
+                    }
+                    live_conns.push(conn);
+                    peer_keys.insert(conn, pk);
+                    push_step(&mut state, WireKind::ConnOpened { conn, peer: Some(pk) }, 5);
+                    push_step(&mut state, WireKind::Frame {
+                        conn,
+                        frame: ClientFrame::Req(ReqObservation {
+                            want,
+                            class,
+                            peer: Some(pk),
+                            peer_pgid: Some(pk.pid),
+                            ancestors,
+                            pgrp_leader_parent: None,
+                        }),
+                    }, 5);
+                }
+                Action::SendDone { conn_idx } => {
+                    if !live_conns.is_empty() {
+                        let conn = live_conns[conn_idx % live_conns.len()];
+                        push_step(&mut state, WireKind::Frame { conn, frame: ClientFrame::Done }, 5);
+                    }
+                }
+                Action::CloseConn { conn_idx } => {
+                    if !live_conns.is_empty() {
+                        let idx = conn_idx % live_conns.len();
+                        let conn = live_conns.remove(idx);
+                        push_step(&mut state, WireKind::ConnClosed { conn }, 5);
+                    }
+                }
+                Action::SettlePendingOp { op_idx, partial, fail } => {
+                    let ops: Vec<(OpId, PendingOp)> = state
+                        .world
+                        .pending_ops
+                        .iter()
+                        .map(|(&k, v)| (k, v.clone()))
+                        .collect();
+                    if !ops.is_empty() {
+                        let (op, pending) = &ops[op_idx % ops.len()];
+                        let kind = if fail {
+                            WireKind::OpFailed { op: *op, error: "injected".into() }
+                        } else {
+                            match pending {
+                                PendingOp::MakeFifo { lease, .. } => WireKind::FifoMade {
+                                    op: *op,
+                                    lease: *lease,
+                                    path: format!("/tmp/p{}.fifo", lease.0),
+                                },
+                                PendingOp::PutTokens { target, requested, .. } => {
+                                    let n = if partial && *requested > 1 { requested - 1 } else { *requested };
+                                    WireKind::TokensPut { op: *op, lease: *target, n }
+                                }
+                                PendingOp::TakeTokens { fifo_lease, max, .. } => {
+                                    let n = if partial && *max > 1 { 1 } else { *max };
+                                    WireKind::TokensTaken { op: *op, lease: *fifo_lease, n }
+                                }
+                                PendingOp::RemoveFifo { lease, .. } => WireKind::FifoRemoved {
+                                    op: *op,
+                                    lease: *lease,
+                                },
+                                PendingOp::Kill { target, .. } => WireKind::KillDone {
+                                    op: *op,
+                                    target: *target,
+                                    killed: true,
+                                },
+                                PendingOp::SampleMachine { .. } => WireKind::Sampled {
+                                    op: *op,
+                                    sample: MachineSample {
+                                        dt_ms: 1_000,
+                                        busy_mc: 1_000,
+                                        ours_mc: 500,
+                                        yielding_mc: 0,
+                                        per_root: vec![],
+                                        mem_avail_mb: 4_000,
+                                        mem_pressure: false,
+                                        pressure_label: "normal".into(),
+                                        load1: 0.5,
+                                        psi_cpu_pct: None,
+                                        run_liveness: vec![],
+                                    },
+                                },
+                                PendingOp::Leave { .. } => WireKind::LeaveResult {
+                                    op: *op,
+                                    outcome: crate::engine::wire::LeaveOutcome::Busy,
+                                },
+                            }
+                        };
+                        push_step(&mut state, kind, 10);
+                    }
+                }
+                Action::Tick { busy_mc, mem_pressure } => {
+                    push_step(&mut state, WireKind::Tick, 1_000);
+                    if let Some(op) = state.world.last_sample_op {
+                        let ours_mc = state.world.total_root_charge_mc().min(busy_mc);
+                        push_step(
+                            &mut state,
+                            WireKind::Sampled {
+                                op,
+                                sample: MachineSample {
+                                    dt_ms: 1_000,
+                                    busy_mc,
+                                    ours_mc,
+                                    yielding_mc: 0,
+                                    per_root: vec![],
+                                    mem_avail_mb: if mem_pressure { 0 } else { 4_000 },
+                                    mem_pressure,
+                                    pressure_label: if mem_pressure {
+                                        "warn".into()
+                                    } else {
+                                        "normal".into()
+                                    },
+                                    load1: busy_mc as f64 / 1000.0,
+                                    psi_cpu_pct: None,
+                                    run_liveness: vec![],
+                                },
+                            },
+                            10,
+                        );
+                    }
+                }
+                Action::BogusOpResult => {
+                    let before_tasks = state.world.tasks.clone();
+                    let before_leases = state.world.leases.clone();
+                    let before_dropped = state.world.dropped_results;
+                    push_step(&mut state, WireKind::TokensTaken {
+                        op: OpId(999_999),
+                        lease: LeaseId(999_999),
+                        n: 2,
+                    }, 0);
+                    assert_eq!(state.world.dropped_results, before_dropped + 1);
+                    assert_eq!(state.world.tasks, before_tasks);
+                    assert_eq!(state.world.leases, before_leases);
+                }
+            }
+        }
+
+        // Exact byte-for-byte replay equivalence!
+        let (replayed_state, replayed_outputs) = replay(&header, &recorded_packets);
+        assert_eq!(replayed_state, state);
+        assert_eq!(
+            serde_json::to_string(&replayed_outputs).unwrap(),
+            serde_json::to_string(&live_outputs).unwrap()
+        );
+    }
+}
+
+#[test]
+fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_head() {
+    // ADR §3 P1 #3: 3-token parent P lends implicit to C and arms TakeTokens(2, TransferToChild).
+    // Before take settles, a 2-CPU gate queues. On TokensTaken(2), projected subtree total is 3
+    // against target 1, so both taken bytes route to the pool and admit the 2-CPU gate!
+    let mut cfg = EngineConfig::new(3, 8_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let mut grants = BTreeMap::new();
+    let p_key = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let c_key = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+
+    let mut run = |s: &mut EngineState, kind: WireKind| -> Vec<Effect> {
+        seq += 1;
+        let pkt = WirePacket {
+            seq,
+            batch_id: seq,
+            mono_ms: seq * 10,
+            wall_ms: 1_700_000_000_000 + seq * 10,
+            kind,
+        };
+        let eff = step(s, &pkt);
+        assert_safety_invariants(s, &mut grants, &eff);
+        eff
+    };
+
+    // P gets 3 tokens (1 implicit + 2 explicit).
+    run(
+        &mut s,
+        WireKind::ConnOpened {
+            conn: ConnId(1),
+            peer: Some(p_key),
+        },
+    );
+    let e = run(
+        &mut s,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Req(ReqObservation {
+                want: 3,
+                class: PriorityClass::Background,
+                peer: Some(p_key),
+                peer_pgid: Some(10),
+                ancestors: vec![],
+                pgrp_leader_parent: None,
+            }),
+        },
+    );
+    let mk_op = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::MakeFifo { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    let e = run(
+        &mut s,
+        WireKind::FifoMade {
+            op: mk_op,
+            lease: LeaseId(1),
+            path: "/tmp/p".into(),
+        },
+    );
+    let put_op = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::PutTokens { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    run(
+        &mut s,
+        WireKind::TokensPut {
+            op: put_op,
+            lease: LeaseId(1),
+            n: 2,
+        },
+    );
+
+    // C arrives inside P wanting 3 -> borrows P.implicit and arms TakeTokens(2, TransferToChild).
+    run(
+        &mut s,
+        WireKind::ConnOpened {
+            conn: ConnId(2),
+            peer: Some(c_key),
+        },
+    );
+    let e = run(
+        &mut s,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Req(ReqObservation {
+                want: 3,
+                class: PriorityClass::Background,
+                peer: Some(c_key),
+                peer_pgid: Some(11),
+                ancestors: vec![p_key],
+                pgrp_leader_parent: None,
+            }),
+        },
+    );
+    let c_mk = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::MakeFifo {
+                op,
+                lease: LeaseId(2),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    let take_op = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::TakeTokens {
+                op,
+                lease: LeaseId(1),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    run(
+        &mut s,
+        WireKind::FifoMade {
+            op: c_mk,
+            lease: LeaseId(2),
+            path: "/tmp/c".into(),
+        },
+    );
+
+    // 2-CPU gate task queues while TakeTokens(2) is in flight!
+    run(
+        &mut s,
+        WireKind::ConnOpened {
+            conn: ConnId(3),
+            peer: None,
+        },
+    );
+    let e = run(
+        &mut s,
+        WireKind::Frame {
+            conn: ConnId(3),
+            frame: ClientFrame::Want(Box::new(WantFrame {
+                want: Want {
+                    cpu_min: 2,
+                    cpu_max: 2,
+                    mem_per_worker: 0,
+                    mem_fixed: 0,
+                },
+                class: PriorityClass::Gate,
+                est_ms: 5_000,
+                group: "gate".into(),
+                task: "g".into(),
+                run: "r".into(),
+                thread: None,
+                pid: None,
+                enforce: None,
+                hist_mb: None,
+                hist_cores: None,
+                hist_cap: None,
+                hist_peak_mc: None,
+                model: vec![],
+                wait_updates: false,
+            })),
+        },
+    );
+    assert!(!e.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(3),
+            frame: ServerFrame::GrantTask { .. }
+        }
+    )));
+
+    // TakeTokens(2) settles -> queue-first routing sees projected subtree total 3 > target 1,
+    // routes BOTH bytes to the pool, and immediately grants the 2-CPU gate task!
+    let e = run(
+        &mut s,
+        WireKind::TokensTaken {
+            op: take_op,
+            lease: LeaseId(1),
+            n: 2,
+        },
+    );
+    assert!(
+        e.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(3),
+                frame: ServerFrame::GrantTask { cpus: 2, .. }
+            }
+        )),
+        "expected 2-CPU gate head to be granted from reclaimed bytes, got {e:?}"
+    );
+    assert!(!e.iter().any(|ef| matches!(
+        ef,
+        Effect::PutTokens {
+            lease: LeaseId(2),
+            ..
+        }
+    )));
+}
+
+#[test]
+fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_siblings() {
+    // ADR §3 P1 #2 (rounds 3-5): P(3) lends implicit to C(2) + 1 explicit byte to C.
+    // C lends its implicit to G and funds sibling H from C's explicit byte.
+    // Closing C splices G into P.implicit AND reparents H onto P in one commit!
+    let mut cfg = EngineConfig::new(3, 8_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let mut grants = BTreeMap::new();
+    let p_key = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let c_key = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let g_key = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    let h_key = ProcKey {
+        pid: 13,
+        start_time: 4,
+    };
+
+    let mut run = |s: &mut EngineState, kind: WireKind| -> Vec<Effect> {
+        seq += 1;
+        let pkt = WirePacket {
+            seq,
+            batch_id: seq,
+            mono_ms: seq * 10,
+            wall_ms: 1_700_000_000_000 + seq * 10,
+            kind,
+        };
+        let eff = step(s, &pkt);
+        assert_safety_invariants(s, &mut grants, &eff);
+        eff
+    };
+
+    // P gets 3 tokens.
+    run(
+        &mut s,
+        WireKind::ConnOpened {
+            conn: ConnId(1),
+            peer: Some(p_key),
+        },
+    );
+    let e = run(
+        &mut s,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Req(ReqObservation {
+                want: 3,
+                class: PriorityClass::Gate,
+                peer: Some(p_key),
+                peer_pgid: Some(10),
+                ancestors: vec![],
+                pgrp_leader_parent: None,
+            }),
+        },
+    );
+    let op = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::MakeFifo { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    let e = run(
+        &mut s,
+        WireKind::FifoMade {
+            op,
+            lease: LeaseId(1),
+            path: "/tmp/p".into(),
+        },
+    );
+    let op = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::PutTokens { op, .. } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    run(
+        &mut s,
+        WireKind::TokensPut {
+            op,
+            lease: LeaseId(1),
+            n: 2,
+        },
+    );
+
+    // C wants 2 under P -> borrows P.implicit + transfers 1 explicit byte from P's FIFO.
+    run(
+        &mut s,
+        WireKind::ConnOpened {
+            conn: ConnId(2),
+            peer: Some(c_key),
+        },
+    );
+    let e = run(
+        &mut s,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Req(ReqObservation {
+                want: 2,
+                class: PriorityClass::Gate,
+                peer: Some(c_key),
+                peer_pgid: Some(11),
+                ancestors: vec![p_key],
+                pgrp_leader_parent: None,
+            }),
+        },
+    );
+    let c_mk = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::MakeFifo {
+                op,
+                lease: LeaseId(2),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    let p_tk = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::TakeTokens {
+                op,
+                lease: LeaseId(1),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    run(
+        &mut s,
+        WireKind::FifoMade {
+            op: c_mk,
+            lease: LeaseId(2),
+            path: "/tmp/c".into(),
+        },
+    );
+    let e = run(
+        &mut s,
+        WireKind::TokensTaken {
+            op: p_tk,
+            lease: LeaseId(1),
+            n: 1,
+        },
+    );
+    let c_put = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::PutTokens {
+                op,
+                lease: LeaseId(2),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    run(
+        &mut s,
+        WireKind::TokensPut {
+            op: c_put,
+            lease: LeaseId(2),
+            n: 1,
+        },
+    );
+
+    // G arrives under C -> takes C.implicit.
+    run(
+        &mut s,
+        WireKind::ConnOpened {
+            conn: ConnId(3),
+            peer: Some(g_key),
+        },
+    );
+    let e = run(
+        &mut s,
+        WireKind::Frame {
+            conn: ConnId(3),
+            frame: ClientFrame::Req(ReqObservation {
+                want: 1,
+                class: PriorityClass::Gate,
+                peer: Some(g_key),
+                peer_pgid: Some(12),
+                ancestors: vec![c_key, p_key],
+                pgrp_leader_parent: None,
+            }),
+        },
+    );
+    let g_mk = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::MakeFifo {
+                op,
+                lease: LeaseId(3),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    run(
+        &mut s,
+        WireKind::FifoMade {
+            op: g_mk,
+            lease: LeaseId(3),
+            path: "/tmp/g".into(),
+        },
+    );
+
+    // Sibling H arrives under C -> funded via FundChildImplicit from C's explicit FIFO byte!
+    run(
+        &mut s,
+        WireKind::ConnOpened {
+            conn: ConnId(4),
+            peer: Some(h_key),
+        },
+    );
+    let e = run(
+        &mut s,
+        WireKind::Frame {
+            conn: ConnId(4),
+            frame: ClientFrame::Req(ReqObservation {
+                want: 1,
+                class: PriorityClass::Gate,
+                peer: Some(h_key),
+                peer_pgid: Some(13),
+                ancestors: vec![c_key, p_key],
+                pgrp_leader_parent: None,
+            }),
+        },
+    );
+    let c_tk = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::TakeTokens {
+                op,
+                lease: LeaseId(2),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    let e = run(
+        &mut s,
+        WireKind::TokensTaken {
+            op: c_tk,
+            lease: LeaseId(2),
+            n: 1,
+        },
+    );
+    let h_mk = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::MakeFifo {
+                op,
+                lease: LeaseId(4),
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .unwrap();
+    run(
+        &mut s,
+        WireKind::FifoMade {
+            op: h_mk,
+            lease: LeaseId(4),
+            path: "/tmp/h".into(),
+        },
+    );
+
+    // Close intermediate C -> BOTH G and H reparent onto P in the same commit!
+    run(
+        &mut s,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    assert_eq!(
+        s.world.leases[&LeaseId(1)].implicit,
+        ImplicitSlot::LentTo(LeaseId(3))
+    );
+    assert!(
+        s.world.leases[&LeaseId(1)]
+            .lent_implicit_from_explicit
+            .contains(&LeaseId(4))
+    );
+    assert_eq!(
+        s.world.leases[&LeaseId(3)].owner,
+        Some(OwnerId::Lease(LeaseId(1)))
+    );
+    assert_eq!(
+        s.world.leases[&LeaseId(4)].owner,
+        Some(OwnerId::Lease(LeaseId(1)))
+    );
+    assert!(
+        !s.world.leases[&LeaseId(1)]
+            .lent_bytes
+            .contains_key(&LeaseId(2))
+    );
+}
+
+#[test]
+fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
+    for rule in [ChargeRule::V0Whole, ChargeRule::V1Peak] {
+        for (sched, guarded, width) in [
+            (SchedMode::Fifo, false, 6),
+            (SchedMode::Easy, false, 3),
+            (SchedMode::Group, false, 3),
+            (SchedMode::Easy, true, 2),
+        ] {
+            let mut cfg = EngineConfig::new(8, 8_000);
+            cfg.sched = sched;
+            cfg.charge_rule = rule;
+            let mut state = EngineState::new(cfg, 1_700_000_000_000);
+            let mut seq = 0;
+            let mut send = |state: &mut EngineState, kind| {
+                seq += 1;
+                step(
+                    state,
+                    &WirePacket {
+                        seq,
+                        batch_id: seq,
+                        mono_ms: seq * 10,
+                        wall_ms: 1_700_000_000_000 + seq * 10,
+                        kind,
+                    },
+                )
+            };
+            let mut request = |state: &mut EngineState, conn, min, max, est_ms, history: bool| {
+                send(state, WireKind::ConnOpened { conn, peer: None });
+                send(
+                    state,
+                    WireKind::Frame {
+                        conn,
+                        frame: ClientFrame::Want(Box::new(WantFrame {
+                            want: Want {
+                                cpu_min: min,
+                                cpu_max: max,
+                                mem_per_worker: 100,
+                                mem_fixed: 200,
+                            },
+                            class: PriorityClass::Gate,
+                            est_ms,
+                            group: "group".into(),
+                            task: format!("task-{}", conn.0),
+                            run: "run".into(),
+                            thread: None,
+                            pid: None,
+                            enforce: None,
+                            hist_mb: None,
+                            hist_cores: None,
+                            hist_cap: history.then_some(2.2),
+                            hist_peak_mc: history.then_some(350),
+                            model: vec![],
+                            wait_updates: false,
+                        })),
+                    },
+                )
+            };
+            if guarded {
+                request(&mut state, ConnId(1), 3, 3, 100, false);
+                request(&mut state, ConnId(2), 6, 6, 100, false);
+            }
+            let conn = ConnId(3);
+            let granted = request(&mut state, conn, 1, 6, 5_000, !guarded);
+            let grant = granted
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Send {
+                        conn: target,
+                        frame: ServerFrame::GrantTask { cpus, mem_mb, .. },
+                    } if *target == conn => Some((*cpus, *mem_mb)),
+                    _ => None,
+                })
+                .expect("the task was granted");
+            assert_eq!(grant.0, width, "{sched:?}, {rule:?}, guarded={guarded}");
+
+            let finished = send(&mut state, WireKind::ConnClosed { conn });
+            let record = finished
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Record { record }
+                        if matches!(record.as_ref(), EventRecord::Task(_)) =>
+                    {
+                        Some(serde_json::to_value(record).unwrap())
+                    }
+                    _ => None,
+                })
+                .expect("the task was recorded");
+            let inp: DecideInput = serde_json::from_value(record["decision"].clone())
+                .expect("the task record contains the inputs used at admission");
+            let replayed = pool::decide_mc(&inp).unwrap();
+            assert_eq!((replayed.grant.cpus, replayed.grant.mem), grant);
+        }
+    }
+}
+
+#[test]
+fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
+    // ADR §2: past_head is retained on a running backfill across temporary displacement by a
+    // higher-class interactive task, and cleared only once the original head leaves the queue.
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.reserve = 1;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let mut mk = |kind: WireKind| {
+        seq += 1;
+        WirePacket {
+            seq,
+            batch_id: seq,
+            mono_ms: seq * 100,
+            wall_ms: 1_700_000_000_000 + seq * 100,
+            kind,
+        }
+    };
+    let w = |min, max, class, est_ms| {
+        ClientFrame::Want(Box::new(WantFrame {
+            want: Want {
+                cpu_min: min,
+                cpu_max: max,
+                mem_per_worker: 0,
+                mem_fixed: 0,
+            },
+            class,
+            est_ms,
+            group: "g".into(),
+            task: "t".into(),
+            run: "r".into(),
+            thread: None,
+            pid: None,
+            enforce: None,
+            hist_mb: None,
+            hist_cores: None,
+            hist_cap: None,
+            hist_peak_mc: None,
+            model: vec![],
+            wait_updates: false,
+        }))
+    };
+
+    // T1 (2 CPUs) runs.
+    step(
+        &mut s,
+        &mk(WireKind::ConnOpened {
+            conn: ConnId(1),
+            peer: None,
+        }),
+    );
+    step(
+        &mut s,
+        &mk(WireKind::Frame {
+            conn: ConnId(1),
+            frame: w(2, 2, PriorityClass::Gate, 5_000),
+        }),
+    );
+    // T2 (3 CPUs, Gate) becomes head with 1 spare CPU when T1 ends.
+    step(
+        &mut s,
+        &mk(WireKind::ConnOpened {
+            conn: ConnId(2),
+            peer: None,
+        }),
+    );
+    step(
+        &mut s,
+        &mk(WireKind::Frame {
+            conn: ConnId(2),
+            frame: w(3, 3, PriorityClass::Gate, 5_000),
+        }),
+    );
+    // T3 (1 CPU, unknown duration, Gate) backfills into T2's 1 spare -> past_head = Some(Task(2)).
+    step(
+        &mut s,
+        &mk(WireKind::ConnOpened {
+            conn: ConnId(3),
+            peer: None,
+        }),
+    );
+    step(
+        &mut s,
+        &mk(WireKind::Frame {
+            conn: ConnId(3),
+            frame: w(1, 1, PriorityClass::Gate, 0),
+        }),
+    );
+    assert_eq!(
+        s.world.tasks[&TaskId(3)].past_head,
+        Some(QueueId::Task(TaskId(2)))
+    );
+
+    // T4 (2 CPUs, Interactive) arrives, temporarily displacing T2 as head (only 1+1=2 CPUs? Wait:
+    // 1 free + 1 reserve = 2 -> T4 fits immediately, or 3 CPUs -> T4 queues ahead of T2!).
+    step(
+        &mut s,
+        &mk(WireKind::ConnOpened {
+            conn: ConnId(4),
+            peer: None,
+        }),
+    );
+    step(
+        &mut s,
+        &mk(WireKind::Frame {
+            conn: ConnId(4),
+            frame: w(3, 3, PriorityClass::Interactive, 5_000),
+        }),
+    );
+    // T2 is still queued behind T4 -> T3's past_head MUST remain Some(Task(2))!
+    assert_eq!(
+        s.world.tasks[&TaskId(3)].past_head,
+        Some(QueueId::Task(TaskId(2)))
+    );
+
+    // T4 leaves without starting -> T2 is restored as head, and T3's past_head is still intact!
+    step(&mut s, &mk(WireKind::ConnClosed { conn: ConnId(4) }));
+    assert_eq!(
+        s.world.tasks[&TaskId(3)].past_head,
+        Some(QueueId::Task(TaskId(2)))
+    );
+
+    // T1 ends -> T2 starts -> T3's past_head is cleared!
+    step(&mut s, &mk(WireKind::ConnClosed { conn: ConnId(1) }));
+    assert!(s.world.tasks[&TaskId(2)].grant.is_some());
+    assert_eq!(s.world.tasks[&TaskId(3)].past_head, None);
+}

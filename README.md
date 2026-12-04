@@ -224,7 +224,9 @@ nicely: granted 6 cpu / 2.7G after 1m52s
   width runs out, a small pane gets a one-line header, and a wide one puts events alongside.
   ↑/↓ select a task, enter shows its detail, q quits.
 - `nicely status --brief`: one line per run and task, compact enough for an agent's context.
+- `nicely status`: the server's current state followed by this invocation's governing setting.
 - `nicely status --json`: one snapshot with stable field names (`schema` is versioned).
+  `governing.on` says whether this invocation governs. `governing.from` is `env`, `config`, or `default`.
   `cpus_outside` is all busy cores outside governed work; `cpus_competing` is the part of it that
   competes for CPU (on macOS, less background-QoS work), which the feedback loop sizes the pool by.
   Both are smoothed and less `--baseline`: 5 competing outside cores with `--baseline 2` settle
@@ -298,7 +300,7 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   old task. A server never leaves under a client that has connected or is connecting: a wrapper that
   arrives as it leaves waits for it to be gone and starts the next one. A watcher (`nicely top`)
   doesn't count; it reconnects to the next server. A server whose socket was removed leaves once
-  idle, so the next wrapper can start one.
+  idle, even with `--idle-exit 0`, so the next wrapper can start one.
 - **The protocol is versioned.** A request in a protocol the server doesn't speak is refused with an
   error naming both, rather than misread.
 

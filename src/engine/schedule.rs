@@ -1,0 +1,1131 @@
+//! Layer 3 — Pure Scheduling & Policy Projection + Commit (ADR 0001 §1, §3, §4).
+//!
+//! `project_schedule` takes `&WorldState` (immutable!) and computes a fresh `SchedulePlan`
+//! on every step. Nothing derived (`head`, `reservation`, `guards`, `spares`, `waits_for`)
+//! is ever carried in `WorldState`. Immediately after projection, `commit_plan` applies the
+//! plan's commitments (grants, pending `OpId`s, `past_head`, `GrantContext`, `wait_by`)
+//! synchronously inside `step_batch` before Layer 4 emits effects.
+mod policies;
+
+use self::policies::{plan_easy_walk, plan_fifo_walk};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::engine::types::{
+    BackfillKind, BlockReason, ConnId, LeaseId, OpId, OwnerId, PriorityClass, QueueId, RunId,
+    SchedMode, TaskId,
+};
+use crate::engine::world::{
+    GrantContext, ImplicitSlot, LeasePhase, LeaseState, PendingOp, TakePurpose, TaskState,
+    TokenSource, WorldDelta, WorldState,
+};
+use crate::pool::{self, DecideInput, DecideOutput, Grant, PolicyBounds};
+
+const HISTORY_HEADROOM: f64 = 1.25;
+
+/// Predicted task duration in ms at `width` workers (ported verbatim from v0.5.0 `Server::expected`).
+pub fn expected_ms(t: &TaskState, width: usize) -> Option<u64> {
+    if t.want.model.is_empty() {
+        return (t.want.est_ms > 0).then_some(t.want.est_ms);
+    }
+    let limit = t
+        .want
+        .hist_cap
+        .map_or(f64::INFINITY, |c| (c / HISTORY_HEADROOM).max(1.0));
+    let ms = t
+        .want
+        .model
+        .iter()
+        .map(|&(serial, work, spread)| {
+            let over = (width.max(1) as f64).min(limit).min(spread.max(1.0));
+            serial as f64 + work as f64 / over
+        })
+        .fold(0.0, f64::max);
+    if ms.is_finite() && ms > 0.0 {
+        Some(ms.round() as u64)
+    } else {
+        None
+    }
+}
+
+/// Predicted knee width from the task's history model (first width within 10% of max speedup), for `#45`.
+pub fn predicted_knee(t: &TaskState, max_w: usize) -> Option<usize> {
+    if t.want.model.is_empty() || max_w <= 1 {
+        return None;
+    }
+    let best = expected_ms(t, max_w)?;
+    (1..=max_w).find(|&w| expected_ms(t, w).is_some_and(|d| d * 10 <= best * 11))
+}
+
+/// Ephemeral head reservation summary projected by Layer 3 (never stored in `WorldState`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadView {
+    pub id: QueueId,
+    pub reservation_mono_ms: Option<u64>,
+    pub need_cpus: usize,
+    pub need_mem: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedTaskAdmit {
+    pub task: TaskId,
+    pub grant: Grant,
+    pub charge_mc: u64,
+    pub ctx: GrantContext,
+    pub ahead_of: Option<QueueId>,
+    pub past_head: Option<QueueId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseAdmitKind {
+    /// Root lease charged to the global pool (`tokens * 1000 mc`).
+    Root { tokens: usize },
+    /// Child lease borrowing its lease owner's implicit slot (1 token, 0 extra pool charge).
+    BorrowLeaseImplicit { parent: LeaseId },
+    /// Legacy child lease borrowing `tokens` slots from a task owner (backed at lending time).
+    BorrowTaskSlots { parent: TaskId, tokens: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedLeaseAdmit {
+    pub lease: LeaseId,
+    pub kind: LeaseAdmitKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedTake {
+    pub fifo_lease: LeaseId,
+    pub accounting_owner: LeaseId,
+    pub purpose: TakePurpose,
+    pub max: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedPut {
+    pub target: LeaseId,
+    pub source: TokenSource,
+    pub n: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoutedTakeAction {
+    /// Route `n` bytes directly back to the pool / unified queue (reducing root charge).
+    ReturnToPool { from: LeaseId, n: usize },
+    /// Forward `n` bytes into an active child lease's FIFO.
+    PutToChild {
+        owner: LeaseId,
+        child: LeaseId,
+        n: usize,
+    },
+    /// Fund a waiting 2nd+ child's implicit slot from a real explicit byte taken from `owner`.
+    FundChildImplicit { owner: LeaseId, child: LeaseId },
+    /// Return `n` bytes back into `owner`'s own FIFO (child closed while take was in flight).
+    ReturnToOwner { owner: LeaseId, n: usize },
+}
+
+/// Complete ephemeral scheduling decision projected purely from `&WorldState`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SchedulePlan {
+    pub queue_order: Vec<QueueId>,
+    pub head: Option<HeadView>,
+    pub routed_takes: Vec<RoutedTakeAction>,
+    pub task_admits: Vec<PlannedTaskAdmit>,
+    pub lease_admits: Vec<PlannedLeaseAdmit>,
+    pub takes: Vec<PlannedTake>,
+    pub puts: Vec<PlannedPut>,
+    pub blocked: BTreeMap<TaskId, (BlockReason, String)>,
+}
+
+/// Committed transitions produced by `commit_plan`, consumed by Layer 4 to emit effects.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommitDelta {
+    pub granted_tasks: Vec<(ConnId, TaskId, Grant, Option<QueueId>)>,
+    pub make_fifos: Vec<(OpId, LeaseId, usize)>,
+    pub take_tokens: Vec<(OpId, LeaseId, usize)>,
+    pub put_tokens: Vec<(OpId, LeaseId, usize)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Guard {
+    shadow_mono_ms: Option<u64>,
+    spare_mc: u64,
+    spare_mem: usize,
+    unused_mc: u64,
+    unused_mem: usize,
+}
+
+fn task_run_id(t: &TaskState) -> RunId {
+    RunId(if t.want.group.is_empty() {
+        format!("task-{}", t.id.0)
+    } else {
+        t.want.group.clone()
+    })
+}
+
+fn task_run_arrival(w: &WorldState, t: &TaskState) -> u64 {
+    w.runs.get(&task_run_id(t)).map_or(t.seq, |r| r.first_seq)
+}
+
+fn queue_class_and_run(w: &WorldState, q: QueueId) -> (u8, u64) {
+    match q {
+        QueueId::Task(tid) => {
+            let t = &w.tasks[&tid];
+            (t.want.class.rank(), task_run_arrival(w, t))
+        }
+        QueueId::Lease(lid) => {
+            let l = &w.leases[&lid];
+            (l.class.rank(), l.seq)
+        }
+    }
+}
+
+/// Builds the unified priority queue of waiting tasks and top-level waiting leases.
+pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
+    let mut items: Vec<QueueId> = Vec::new();
+    for (&tid, t) in &w.tasks {
+        if t.grant.is_none() {
+            items.push(QueueId::Task(tid));
+        }
+    }
+    for (&lid, l) in &w.leases {
+        if l.is_waiting() && l.owner.is_none() {
+            items.push(QueueId::Lease(lid));
+        }
+    }
+    match w.config.sched {
+        SchedMode::Group => {
+            items.sort_by_key(|&q| match q {
+                QueueId::Task(tid) => {
+                    let t = &w.tasks[&tid];
+                    let est = if t.want.est_ms == 0 {
+                        u64::MAX
+                    } else {
+                        t.want.est_ms
+                    };
+                    (
+                        t.want.class.rank(),
+                        task_run_arrival(w, t),
+                        Reverse(est),
+                        t.seq,
+                    )
+                }
+                QueueId::Lease(lid) => {
+                    let l = &w.leases[&lid];
+                    (l.class.rank(), l.seq, Reverse(u64::MAX), l.seq)
+                }
+            });
+        }
+        SchedMode::Fifo | SchedMode::Easy => {
+            items.sort_by_key(|&q| match q {
+                QueueId::Task(tid) => {
+                    let t = &w.tasks[&tid];
+                    (t.want.class.rank(), t.seq)
+                }
+                QueueId::Lease(lid) => {
+                    let l = &w.leases[&lid];
+                    (l.class.rank(), l.seq)
+                }
+            });
+        }
+    }
+    items
+}
+
+/// Weighted water-filling over active root leases + eligible waiting top-level leases,
+/// respecting unified queue demand (debt + blocked task head + guaranteed 1-token floor for
+/// eligible waiting leases in queue order).
+pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeMap<LeaseId, usize> {
+    let mut targets: BTreeMap<LeaseId, usize> = BTreeMap::new();
+    // Active/opening root leases + waiting top-level leases participate.
+    let mut participants: Vec<(u8, u64, LeaseId, usize, u32, bool)> = Vec::new();
+    for (&lid, l) in &w.leases {
+        if l.owner.is_some() || l.is_closing() {
+            continue;
+        }
+        participants.push((
+            l.class.rank(),
+            l.seq,
+            lid,
+            l.want,
+            l.class.weight(),
+            l.is_waiting(),
+        ));
+        targets.insert(lid, 0);
+    }
+    if participants.is_empty() {
+        return targets;
+    }
+    participants.sort_by_key(|&(rank, seq, _, _, _, _)| (rank, seq));
+
+    // Capacity currently held by running tasks + involuntary debt + blocked task head demand.
+    let task_mc: u64 = w
+        .tasks
+        .values()
+        .filter(|t| t.grant.is_some())
+        .map(|t| t.charge_mc)
+        .sum();
+    let task_tokens = (task_mc.div_ceil(1000)) as usize;
+    let debt_tokens = (w.debt_mc.div_ceil(1000)) as usize;
+
+    // If the queue head is a waiting task (or tasks ahead of leases need tokens), reserve their
+    // minimum from the lease budget so idle explicit FIFO bytes get reclaimed for the task queue!
+    let mut task_head_demand = 0usize;
+    if let Some(&QueueId::Task(head_tid)) = queue.first() {
+        let t = &w.tasks[&head_tid];
+        let min_w = t.want.want.cpu_min.min(w.pool_cpus).max(1);
+        task_head_demand = min_w;
+    }
+
+    let active_count = participants.iter().filter(|p| !p.5).count();
+    let lease_budget = w
+        .pool_cpus
+        .saturating_sub(task_tokens)
+        .saturating_sub(debt_tokens)
+        .saturating_sub(task_head_demand)
+        .max(active_count);
+
+    let mut remaining = lease_budget;
+
+    // Step 1: Every already-active root lease keeps its 1 implicit token (never reclaimed below 1).
+    for &(_, _, lid, _, _, is_waiting) in &participants {
+        if !is_waiting && remaining > 0 {
+            *targets.get_mut(&lid).unwrap() = 1;
+            remaining -= 1;
+        }
+    }
+
+    // Step 2: Guaranteed 1-token admission floor for eligible waiting leases in queue order
+    // (prevents 39-U4 weighted-target starvation!).
+    for &(_, _, lid, _, _, is_waiting) in &participants {
+        if is_waiting && remaining > 0 {
+            *targets.get_mut(&lid).unwrap() = 1;
+            remaining -= 1;
+        }
+    }
+
+    // Step 3: Weighted water-filling of remaining tokens up to each lease's `want`.
+    let mut open: Vec<(LeaseId, usize, u32)> = participants
+        .iter()
+        .filter_map(|&(_, _, lid, want, weight, _)| {
+            let cur = targets[&lid];
+            (cur < want).then_some((lid, want - cur, weight))
+        })
+        .collect();
+
+    while remaining > 0 && !open.is_empty() {
+        let wsum: u64 = open.iter().map(|&(_, _, wt)| wt as u64).sum();
+        if wsum == 0 {
+            break;
+        }
+        let capped: Vec<LeaseId> = open
+            .iter()
+            .filter(|&&(_, need, wt)| (need as u64) * wsum <= (remaining as u64) * (wt as u64))
+            .map(|&(lid, _, _)| lid)
+            .collect();
+        if capped.is_empty() {
+            let mut left = remaining;
+            for &(lid, need, wt) in &open {
+                let add = ((remaining as u64 * wt as u64 / wsum) as usize).min(need);
+                *targets.get_mut(&lid).unwrap() += add;
+                left -= add;
+            }
+            for &(lid, _, _) in &open {
+                if left == 0 {
+                    break;
+                }
+                let want = w.leases[&lid].want;
+                let cur = targets.get_mut(&lid).unwrap();
+                if *cur < want {
+                    *cur += 1;
+                    left -= 1;
+                }
+            }
+            break;
+        }
+        for lid in capped {
+            if let Some(pos) = open.iter().position(|x| x.0 == lid) {
+                let (_, need, _) = open.remove(pos);
+                *targets.get_mut(&lid).unwrap() += need;
+                remaining = remaining.saturating_sub(need);
+            }
+        }
+    }
+    targets
+}
+
+/// Counts how many explicit FIFO bytes are currently in-flight in `PendingOp::TakeTokens` for `lid`.
+fn in_flight_takes_for(w: &WorldState, lid: LeaseId) -> usize {
+    w.pending_ops
+        .values()
+        .filter_map(|op| match op {
+            PendingOp::TakeTokens {
+                fifo_lease, max, ..
+            } if *fifo_lease == lid => Some(*max),
+            _ => None,
+        })
+        .sum()
+}
+
+/// Physically recoverable explicit bytes on a single lease (never implicit, never in-flight takes).
+fn recoverable_explicit(w: &WorldState, l: &LeaseState) -> usize {
+    if !l.is_active() {
+        return 0;
+    }
+    l.issued_explicit
+        .saturating_sub(in_flight_takes_for(w, l.id))
+}
+
+/// Collects all active leases belonging to `root`'s ownership subtree (children first, then root).
+fn subtree_holders(w: &WorldState, root: LeaseId) -> Vec<LeaseId> {
+    let mut holders = Vec::new();
+    for (&lid, l) in &w.leases {
+        if lid != root
+            && l.is_active()
+            && w.root_owner_of(OwnerId::Lease(lid)) == OwnerId::Lease(root)
+        {
+            holders.push(lid);
+        }
+    }
+    holders.push(root);
+    holders
+}
+
+fn task_decide_input(
+    w: &WorldState,
+    t: &TaskState,
+    policy: PolicyBounds,
+    free_mc: i64,
+    free_mem_mb: usize,
+    behind: usize,
+    guard: Option<(u64, usize)>,
+) -> DecideInput {
+    let credit = if t.want.class == PriorityClass::Interactive {
+        w.config.reserve
+    } else {
+        0
+    };
+    DecideInput {
+        want: t.want.want,
+        policy,
+        rule: w.config.charge_rule,
+        nominal: w.config.cpus_nominal,
+        pool: w.pool_cpus,
+        credit,
+        free_mc,
+        free_mem_mb,
+        mem_budget_mb: w.config.mem_budget_mb,
+        behind,
+        hist_cap: t.want.hist_cap,
+        hist_peak_mc: t.want.hist_peak_mc,
+        guard_cpu_mc: guard.map(|g| g.0),
+        guard_mem_mb: guard.map(|g| g.1),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GrantMeta {
+    decision: DecideInput,
+    backfill_kind: Option<BackfillKind>,
+    head_reserved_mono_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RunningEnd {
+    order: u8,
+    past_head: Option<QueueId>,
+    end_mono_ms: Option<u64>,
+    id: u64,
+    charge_mc: u64,
+    mem_mb: usize,
+}
+
+fn build_grant_ctx(
+    w: &WorldState,
+    t: &TaskState,
+    out: &DecideOutput,
+    meta: GrantMeta,
+) -> GrantContext {
+    let start_wall = t
+        .arrival_wall_ms
+        .saturating_add(w.now_mono_ms.saturating_sub(t.arrival_mono_ms));
+    let head_reserved_ms = meta.head_reserved_mono_ms.map(|res_mono| {
+        let offset = (res_mono as i128) - (w.now_mono_ms as i128);
+        (start_wall as i128 + offset) as i64
+    });
+    GrantContext {
+        decision: meta.decision,
+        room_cpus: out.room_cpus,
+        room_mc: out.room_mc,
+        mem_floor_cpus: out.mem_floor_cpus,
+        share: out.share,
+        cap: out.cap,
+        cap_reason: out.cap_reason,
+        backfill: meta.backfill_kind.is_some(),
+        backfill_kind: meta.backfill_kind,
+        head_reserved_ms,
+        pred_ms: expected_ms(t, out.grant.cpus),
+        pred_knee: predicted_knee(t, out.cap),
+    }
+}
+
+fn shortfall_for_task(
+    w: &WorldState,
+    t: &TaskState,
+    need: Grant,
+    free_mc: i64,
+    free_mem_mb: usize,
+) -> Option<(BlockReason, String)> {
+    let credit_mc = if t.want.class == PriorityClass::Interactive {
+        w.reserve_mc()
+    } else {
+        0
+    };
+    let avail_mc = (free_mc + credit_mc).max(0) as u64;
+    let need_mc = pool::charge_mc(need.cpus, t.want.hist_peak_mc, w.config.charge_rule);
+    if need_mc > avail_mc {
+        let free_cpus = (avail_mc / 1000) as usize;
+        let shrunk = w.config.cpus_nominal.saturating_sub(w.pool_cpus);
+        let shrunk_mc = (shrunk as u64) * 1000;
+        return Some(if shrunk > 0 && need_mc <= avail_mc + shrunk_mc {
+            (
+                BlockReason::Backstop,
+                format!(
+                    "needs {} CPUs, {free_cpus} free: CPU feedback shrank the pool {} -> {}",
+                    need.cpus, w.config.cpus_nominal, w.pool_cpus
+                ),
+            )
+        } else {
+            (
+                BlockReason::Cpu,
+                format!("needs {} CPUs, {free_cpus} free", need.cpus),
+            )
+        });
+    }
+    if need.mem > free_mem_mb {
+        return Some(if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
+            (
+                BlockReason::Backstop,
+                format!(
+                    "needs {} MB: memory pressure, no new memory grants",
+                    need.mem
+                ),
+            )
+        } else {
+            (
+                BlockReason::Mem,
+                format!("needs {} MB, {free_mem_mb} free", need.mem),
+            )
+        });
+    }
+    None
+}
+
+fn held_reason(w: &WorldState, head: QueueId, task: TaskId, why: String) -> (BlockReason, String) {
+    let head_rank = queue_class_and_run(w, head).0;
+    let task_rank = w.tasks[&task].want.class.rank();
+    if head_rank < task_rank {
+        (
+            BlockReason::Priority,
+            format!("a higher class holds the head; {why}"),
+        )
+    } else {
+        (BlockReason::Reservation, why)
+    }
+}
+
+/// Pure Layer 3 projection: computes a fresh `SchedulePlan` from immutable `&WorldState`.
+pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
+    let mut plan = SchedulePlan::default();
+    if w.lifecycle != crate::engine::world::ServerLifecycle::Running {
+        return plan;
+    }
+
+    let queue = unified_queue(w);
+    plan.queue_order = queue.clone();
+    let targets = compute_lease_targets(w, &queue);
+
+    // Track simulated free capacity as we plan admissions within this step.
+    let mut sim_free_mc = w.free_mc();
+    let mut sim_free_mem = w.free_mem_mb();
+
+    // ------------------------------------------------------------------
+    // Sub-pass 0a: Queue-first settlement of taken bytes (ADR §3 P1 #3).
+    // ------------------------------------------------------------------
+    // Remember the tokens in transit are still charged to the root (`root_charge_mc`), so
+    // `subtree_tokens(root)` already reflects `current_held + in_transit_n`!
+    let mut planned_child_puts: BTreeMap<LeaseId, usize> = BTreeMap::new();
+    let mut funded_children = BTreeSet::new();
+    for &(owner_lid, purpose, n) in &delta.taken_for_routing {
+        let root_id = w.root_owner_of(OwnerId::Lease(owner_lid));
+        let owner_live = w
+            .leases
+            .get(&owner_lid)
+            .is_some_and(|ol| ol.is_active() && !ol.done && !ol.cancelled);
+        if !owner_live {
+            if let OwnerId::Lease(root_lid) = root_id
+                && let Some(rl) = w.leases.get(&root_lid)
+            {
+                let refund_mc = rl.root_charge_mc.min((n as u64) * 1000);
+                let refund_toks = (refund_mc / 1000) as usize;
+                if refund_toks > 0 {
+                    plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
+                        from: owner_lid,
+                        n: refund_toks,
+                    });
+                    sim_free_mc += (refund_toks as i64) * 1000;
+                }
+            }
+            continue;
+        }
+        let mut to_child = n;
+        if let OwnerId::Lease(root_lid) = root_id {
+            let projected_total = w.subtree_tokens(root_lid);
+            let target = targets.get(&root_lid).copied().unwrap_or(1).max(1);
+            if projected_total > target {
+                let excess = (projected_total - target).min(n);
+                if excess > 0 {
+                    plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
+                        from: owner_lid,
+                        n: excess,
+                    });
+                    sim_free_mc += (excess as i64) * 1000;
+                    to_child -= excess;
+                }
+            }
+        }
+        if to_child > 0 {
+            match purpose {
+                TakePurpose::TransferToChild { child } => {
+                    if let Some(cl) = w.leases.get(&child)
+                        && cl.is_active()
+                    {
+                        let cur = w.committed_tokens_for(child)
+                            + planned_child_puts.get(&child).copied().unwrap_or(0);
+                        let send = to_child.min(cl.want.saturating_sub(cur));
+                        if send > 0 {
+                            plan.routed_takes.push(RoutedTakeAction::PutToChild {
+                                owner: owner_lid,
+                                child,
+                                n: send,
+                            });
+                            *planned_child_puts.entry(child).or_default() += send;
+                        }
+                        let rem = to_child.saturating_sub(send);
+                        if rem > 0 {
+                            if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
+                                plan.routed_takes.push(RoutedTakeAction::ReturnToOwner {
+                                    owner: owner_lid,
+                                    n: rem,
+                                });
+                            } else if matches!(root_id, OwnerId::Lease(_)) {
+                                plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
+                                    from: owner_lid,
+                                    n: rem,
+                                });
+                                sim_free_mc += (rem as i64) * 1000;
+                            }
+                        }
+                    } else if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
+                        plan.routed_takes.push(RoutedTakeAction::ReturnToOwner {
+                            owner: owner_lid,
+                            n: to_child,
+                        });
+                    } else if matches!(root_id, OwnerId::Lease(_)) {
+                        plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
+                            from: owner_lid,
+                            n: to_child,
+                        });
+                        sim_free_mc += (to_child as i64) * 1000;
+                    }
+                }
+                TakePurpose::FundChildImplicit { child } => {
+                    if w.leases.get(&child).is_some_and(|cl| cl.is_waiting())
+                        && funded_children.insert(child)
+                    {
+                        plan.routed_takes.push(RoutedTakeAction::FundChildImplicit {
+                            owner: owner_lid,
+                            child,
+                        });
+                        let rem = to_child.saturating_sub(1);
+                        if rem > 0 {
+                            if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
+                                plan.routed_takes.push(RoutedTakeAction::ReturnToOwner {
+                                    owner: owner_lid,
+                                    n: rem,
+                                });
+                            } else if matches!(root_id, OwnerId::Lease(_)) {
+                                plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
+                                    from: owner_lid,
+                                    n: rem,
+                                });
+                                sim_free_mc += (rem as i64) * 1000;
+                            }
+                        }
+                    } else if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
+                        plan.routed_takes.push(RoutedTakeAction::ReturnToOwner {
+                            owner: owner_lid,
+                            n: to_child,
+                        });
+                    } else if matches!(root_id, OwnerId::Lease(_)) {
+                        plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
+                            from: owner_lid,
+                            n: to_child,
+                        });
+                        sim_free_mc += (to_child as i64) * 1000;
+                    }
+                }
+                TakePurpose::RestoreToOwner => {
+                    plan.routed_takes.push(RoutedTakeAction::ReturnToOwner {
+                        owner: owner_lid,
+                        n: to_child,
+                    });
+                }
+                TakePurpose::ReclaimToPool => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sub-pass 0b: Nested owner-local admissions (implicit lending + legacy task borrow).
+    // ------------------------------------------------------------------
+    for (&plid, pl) in &w.leases {
+        if !pl.is_eligible_owner() {
+            continue;
+        }
+        let mut implicit_free = pl.implicit == ImplicitSlot::SelfHeld;
+        let mut avail_explicit = recoverable_explicit(w, pl);
+        let mut armed = pl.taker_armed.is_some();
+
+        for &clid in &pl.local_queue {
+            let Some(cl) = w.leases.get(&clid) else {
+                continue;
+            };
+            if !cl.is_waiting() || funded_children.contains(&clid) {
+                continue;
+            }
+            if implicit_free {
+                plan.lease_admits.push(PlannedLeaseAdmit {
+                    lease: clid,
+                    kind: LeaseAdmitKind::BorrowLeaseImplicit { parent: plid },
+                });
+                implicit_free = false;
+                if cl.want > 1 && avail_explicit > 0 && !armed {
+                    let want_extra = (cl.want - 1).min(avail_explicit);
+                    plan.takes.push(PlannedTake {
+                        fifo_lease: plid,
+                        accounting_owner: plid,
+                        purpose: TakePurpose::TransferToChild { child: clid },
+                        max: want_extra,
+                    });
+                    avail_explicit -= want_extra;
+                    armed = true;
+                }
+            } else if avail_explicit > 0 && !armed {
+                // Multi-token owner funds a 2nd child's implicit slot from an explicit FIFO byte.
+                plan.takes.push(PlannedTake {
+                    fifo_lease: plid,
+                    accounting_owner: plid,
+                    purpose: TakePurpose::FundChildImplicit { child: clid },
+                    max: 1,
+                });
+                avail_explicit -= 1;
+                armed = true;
+            }
+        }
+
+        // Also arm TransferToChild for an already-active child that still wants more tokens from pl.
+        if !armed && avail_explicit > 0 {
+            for (&clid, cl) in &w.leases {
+                if cl.owner == Some(OwnerId::Lease(plid)) && cl.is_active() {
+                    let cur = w.committed_tokens_for(clid)
+                        + planned_child_puts.get(&clid).copied().unwrap_or(0);
+                    if cur < cl.want {
+                        let need = (cl.want - cur).min(avail_explicit);
+                        plan.takes.push(PlannedTake {
+                            fifo_lease: plid,
+                            accounting_owner: plid,
+                            purpose: TakePurpose::TransferToChild { child: clid },
+                            max: need,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Legacy v0.4.1 `nicely run` inside a governed task owner: back integer commitment at lend time.
+    for (&ptid, pt) in &w.tasks {
+        let Some(grant) = pt.grant else { continue };
+        if !pt.is_eligible_owner() {
+            continue;
+        }
+        let mut remaining_slots = grant.cpus.saturating_sub(pt.legacy_lent_total());
+        let mut simulated_task_charge = pt.charge_mc;
+        for &clid in &pt.local_queue {
+            if remaining_slots == 0 {
+                break;
+            }
+            let Some(cl) = w.leases.get(&clid) else {
+                continue;
+            };
+            if !cl.is_waiting() {
+                continue;
+            }
+            let give = cl.want.min(remaining_slots).max(1);
+            if give > remaining_slots {
+                break;
+            }
+            let new_lent_total = (grant.cpus - remaining_slots) + give;
+            let needed_charge = ((new_lent_total as u64) * 1000).min((grant.cpus as u64) * 1000);
+            if needed_charge > simulated_task_charge {
+                sim_free_mc -= (needed_charge - simulated_task_charge) as i64;
+                simulated_task_charge = needed_charge;
+            }
+            remaining_slots -= give;
+            plan.lease_admits.push(PlannedLeaseAdmit {
+                lease: clid,
+                kind: LeaseAdmitKind::BorrowTaskSlots {
+                    parent: ptid,
+                    tokens: give,
+                },
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sub-pass 1: Unified Reclaim (across parents AND nested children).
+    // ------------------------------------------------------------------
+    let queue_needy = w.debt_mc > 0
+        || !queue.is_empty()
+        || w.leases.values().any(|l| {
+            l.owner.is_none()
+                && !l.is_closing()
+                && w.subtree_tokens(l.id) < targets.get(&l.id).copied().unwrap_or(0)
+        });
+    if queue_needy {
+        for (&root_lid, &target) in &targets {
+            let Some(root_l) = w.leases.get(&root_lid) else {
+                continue;
+            };
+            if root_l.owner.is_some() || !root_l.is_active() {
+                continue;
+            }
+            let held = w.subtree_tokens(root_lid);
+            let floor_target = target.max(1);
+            if held <= floor_target {
+                continue;
+            }
+            let mut need_reclaim = held - floor_target;
+            for holder_id in subtree_holders(w, root_lid) {
+                if need_reclaim == 0 {
+                    break;
+                }
+                let h = &w.leases[&holder_id];
+                // Do not double-arm a holder that already got a take planned above.
+                let already_planned = plan.takes.iter().any(|tk| tk.fifo_lease == holder_id);
+                if already_planned || h.taker_armed.is_some() {
+                    continue;
+                }
+                let rec = recoverable_explicit(w, h);
+                if rec > 0 {
+                    let take_n = rec.min(need_reclaim);
+                    plan.takes.push(PlannedTake {
+                        fifo_lease: holder_id,
+                        accounting_owner: holder_id,
+                        purpose: TakePurpose::ReclaimToPool,
+                        max: take_n,
+                    });
+                    need_reclaim -= take_n;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sub-pass 2: Unified Queue Walk (FIFO vs. EASY / group).
+    // ------------------------------------------------------------------
+    let mut grow_cap_mc: Option<u64> = None; // None = unlimited (no blocked head); Some(c) = cap.
+    match w.config.sched {
+        SchedMode::Fifo => {
+            plan_fifo_walk(
+                w,
+                &queue,
+                &targets,
+                &mut sim_free_mc,
+                &mut sim_free_mem,
+                &mut plan,
+                &mut grow_cap_mc,
+            );
+        }
+        SchedMode::Easy | SchedMode::Group => {
+            plan_easy_walk(
+                w,
+                &queue,
+                &targets,
+                &mut sim_free_mc,
+                &mut sim_free_mem,
+                &mut plan,
+                &mut grow_cap_mc,
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Sub-pass 3: Grow (already-running root leases only, after queue walk, respecting head cap).
+    // ------------------------------------------------------------------
+    let mut grow_room_mc = sim_free_mc.max(0) as u64;
+    if let Some(cap) = grow_cap_mc {
+        grow_room_mc = grow_room_mc.min(cap);
+    }
+    let mut grow_tokens = (grow_room_mc / 1000) as usize;
+    if grow_tokens > 0 {
+        let mut active_roots: Vec<(u8, u64, LeaseId)> = w
+            .leases
+            .values()
+            .filter(|l| l.owner.is_none() && l.is_active())
+            .map(|l| (l.class.rank(), l.seq, l.id))
+            .collect();
+        active_roots.sort_unstable();
+
+        // Pass 1: bring active roots up to their fair target; Pass 2: beyond share up to `want`.
+        for beyond_share in [false, true] {
+            if grow_tokens == 0 {
+                break;
+            }
+            if beyond_share
+                && active_roots.iter().any(|&(_, _, lid)| {
+                    w.subtree_tokens(lid) < targets.get(&lid).copied().unwrap_or(0)
+                })
+            {
+                break;
+            }
+            for &(_, _, lid) in &active_roots {
+                if grow_tokens == 0 {
+                    break;
+                }
+                let l = &w.leases[&lid];
+                let cur = w.subtree_tokens(lid);
+                let goal = if beyond_share {
+                    l.want
+                } else {
+                    targets.get(&lid).copied().unwrap_or(l.want).min(l.want)
+                };
+                if cur < goal {
+                    let add = (goal - cur).min(grow_tokens);
+                    plan.puts.push(PlannedPut {
+                        target: lid,
+                        source: TokenSource::PoolRoot(lid),
+                        n: add,
+                    });
+                    grow_tokens -= add;
+                }
+            }
+        }
+    }
+
+    plan
+}
+
+/// Layer 3b — Explicit Commit: synchronously applies `SchedulePlan` commitments into `WorldState`
+/// before Layer 4 dispatches effects (ADR §1 P1 #1).
+pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
+    let mut cdelta = CommitDelta::default();
+    let now = w.now_mono_ms;
+
+    // 1. Charge wait_by for all currently waiting tasks before updating grants/blocks.
+    for t in w.tasks.values_mut() {
+        if t.grant.is_none() {
+            let prev_reason = t.last_blocked.as_ref().map(|b| b.0);
+            t.wait.charge(prev_reason, now);
+        }
+    }
+
+    // 2. Commit routed takes.
+    for action in &plan.routed_takes {
+        match *action {
+            RoutedTakeAction::ReturnToPool { from, n } => {
+                w.reclaim_lease_tokens(from, n);
+            }
+            RoutedTakeAction::PutToChild { owner, child, n } => {
+                let put_op = w.alloc_op();
+                w.pending_ops.insert(
+                    put_op,
+                    PendingOp::PutTokens {
+                        target: child,
+                        source: TokenSource::BorrowedFrom(OwnerId::Lease(owner)),
+                        requested: n,
+                        is_initial_setup: false,
+                    },
+                );
+                cdelta.put_tokens.push((put_op, child, n));
+            }
+            RoutedTakeAction::FundChildImplicit { owner, child } => {
+                if let Some(ol) = w.leases.get_mut(&owner) {
+                    ol.lent_implicit_from_explicit.insert(child);
+                    ol.local_queue.retain(|&id| id != child);
+                }
+                let mk_op = w.alloc_op();
+                w.pending_ops.insert(
+                    mk_op,
+                    PendingOp::MakeFifo {
+                        lease: child,
+                        tokens: 1,
+                    },
+                );
+                if let Some(cl) = w.leases.get_mut(&child) {
+                    cl.phase = LeasePhase::Opening {
+                        op: mk_op,
+                        target_tokens: 1,
+                    };
+                }
+                cdelta.make_fifos.push((mk_op, child, 1));
+            }
+            RoutedTakeAction::ReturnToOwner { owner, n } => {
+                let put_op = w.restore_fifo_tokens(owner, n);
+                cdelta.put_tokens.push((put_op, owner, n));
+            }
+        }
+    }
+
+    // 3. Commit task admissions.
+    for adm in &plan.task_admits {
+        if let Some(t) = w.tasks.get_mut(&adm.task) {
+            t.grant = Some(adm.grant);
+            t.charge_mc = adm.charge_mc;
+            t.start_mono_ms = Some(now);
+            t.grant_ctx = Some(adm.ctx.clone());
+            t.last_blocked = None;
+            t.past_head = adm.past_head;
+            let conn = t.conn;
+            cdelta
+                .granted_tasks
+                .push((conn, adm.task, adm.grant, adm.ahead_of));
+        }
+        // Clear any `past_head` on other running tasks that referenced this newly started task.
+        for other in w.tasks.values_mut() {
+            if other.past_head == Some(QueueId::Task(adm.task)) {
+                other.past_head = None;
+            }
+        }
+    }
+
+    // 4. Commit lease admissions (with pending capacity claims & OpIds before dispatch!).
+    for ladm in &plan.lease_admits {
+        let tokens = match ladm.kind {
+            LeaseAdmitKind::Root { tokens } => tokens,
+            LeaseAdmitKind::BorrowLeaseImplicit { .. } => 1,
+            LeaseAdmitKind::BorrowTaskSlots { tokens, .. } => tokens,
+        };
+        let mk_op = w.alloc_op();
+        w.pending_ops.insert(
+            mk_op,
+            PendingOp::MakeFifo {
+                lease: ladm.lease,
+                tokens,
+            },
+        );
+        match ladm.kind {
+            LeaseAdmitKind::Root { tokens } => {
+                if let Some(l) = w.leases.get_mut(&ladm.lease) {
+                    l.root_charge_mc = (tokens as u64) * 1000;
+                    l.phase = LeasePhase::Opening {
+                        op: mk_op,
+                        target_tokens: tokens,
+                    };
+                }
+            }
+            LeaseAdmitKind::BorrowLeaseImplicit { parent } => {
+                if let Some(pl) = w.leases.get_mut(&parent) {
+                    pl.implicit = ImplicitSlot::LentTo(ladm.lease);
+                    pl.local_queue.retain(|&id| id != ladm.lease);
+                }
+                if let Some(l) = w.leases.get_mut(&ladm.lease) {
+                    l.root_charge_mc = 0;
+                    l.phase = LeasePhase::Opening {
+                        op: mk_op,
+                        target_tokens: 1,
+                    };
+                }
+            }
+            LeaseAdmitKind::BorrowTaskSlots { parent, tokens } => {
+                if let Some(pt) = w.tasks.get_mut(&parent) {
+                    *pt.legacy_children.entry(ladm.lease).or_default() += tokens;
+                    pt.local_queue.retain(|&id| id != ladm.lease);
+                    // Conservation: back integer commitment at lending time!
+                    if let Some(g) = pt.grant {
+                        let lent = pt.legacy_lent_total();
+                        let needed = ((lent as u64) * 1000).min((g.cpus as u64) * 1000);
+                        if needed > pt.charge_mc {
+                            pt.charge_mc = needed;
+                        }
+                    }
+                }
+                if let Some(l) = w.leases.get_mut(&ladm.lease) {
+                    l.root_charge_mc = 0;
+                    l.phase = LeasePhase::Opening {
+                        op: mk_op,
+                        target_tokens: tokens,
+                    };
+                }
+                w.sync_debt_after_involuntary();
+            }
+        }
+        // Clear any `past_head` on running tasks that referenced this newly started lease.
+        for other in w.tasks.values_mut() {
+            if other.past_head == Some(QueueId::Lease(ladm.lease)) {
+                other.past_head = None;
+            }
+        }
+        cdelta.make_fifos.push((mk_op, ladm.lease, tokens));
+    }
+
+    // 5. Commit TakeTokens (reclaim & transfer) with OpIds.
+    for tk in &plan.takes {
+        let op = w.alloc_op();
+        w.pending_ops.insert(
+            op,
+            PendingOp::TakeTokens {
+                fifo_lease: tk.fifo_lease,
+                accounting_owner: tk.accounting_owner,
+                purpose: tk.purpose,
+                max: tk.max,
+            },
+        );
+        if let Some(l) = w.leases.get_mut(&tk.fifo_lease) {
+            l.taker_armed = Some(op);
+        }
+        cdelta.take_tokens.push((op, tk.fifo_lease, tk.max));
+    }
+
+    // 6. Commit Grow PutTokens with OpIds and immediate root charge commitment!
+    for put in &plan.puts {
+        let op = w.alloc_op();
+        w.pending_ops.insert(
+            op,
+            PendingOp::PutTokens {
+                target: put.target,
+                source: put.source,
+                requested: put.n,
+                is_initial_setup: false,
+            },
+        );
+        if let TokenSource::PoolRoot(root_lid) = put.source
+            && let Some(rl) = w.leases.get_mut(&root_lid)
+        {
+            rl.root_charge_mc = rl.root_charge_mc.saturating_add((put.n as u64) * 1000);
+        }
+        cdelta.put_tokens.push((op, put.target, put.n));
+    }
+
+    // 7. Update blocked reasons for waiting tasks.
+    for (&tid, reason) in &plan.blocked {
+        if let Some(t) = w.tasks.get_mut(&tid)
+            && t.grant.is_none()
+        {
+            t.last_blocked = Some(reason.clone());
+        }
+    }
+
+    cdelta
+}

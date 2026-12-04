@@ -36,11 +36,16 @@
 //! Group: the run a task belongs to, for `nicely serve --sched group` (oldest run first). It is
 //! NICELY_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
 //! exports it to CMD, so everything under one run shares it.
+mod handoff;
+use handoff::hand_off;
+pub use handoff::{exec_server_binary, other_server};
+
 use crate::pool::{self, Grant, Want};
 use crate::{
     class, dec, enc, now_ms, parent_and_name, runtime_dir, snapshot, sock_path, supervise,
     task_usage,
 };
+use clap::Parser;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -179,41 +184,46 @@ fn on_path(exe: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(exe).is_file()))
 }
 
+#[derive(Parser)]
+#[command(
+    no_binary_name = true,
+    args_override_self = true,
+    disable_help_flag = true
+)]
+struct TaskOptions {
+    #[arg(long, value_parser = |v: &str| cpu_range(v).ok_or("expected N or MIN..MAX"))]
+    cpus: Option<(usize, usize)>,
+    #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
+    mem_per_worker: Option<usize>,
+    #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
+    mem_fixed: Option<usize>,
+    #[arg(long = "class", allow_hyphen_values = true)]
+    class: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    key: Option<String>,
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
 pub fn main(args: &[String], nproc: usize) -> i32 {
-    let mut want = Want {
-        cpu_min: 1,
-        cpu_max: 1,
-        mem_per_worker: 0,
-        mem_fixed: 0,
+    let Ok(options) = TaskOptions::try_parse_from(args) else {
+        return usage();
     };
-    let mut cls = std::env::var("NICELY_CLASS").unwrap_or_else(|_| "background".into());
-    let mut key = None;
-    let mut i = 0;
-    while i < args.len() && args[i] != "--" {
-        let v = args.get(i + 1).map(String::as_str).unwrap_or("");
-        match args[i].as_str() {
-            "--cpus" => match cpu_range(v) {
-                Some((a, b)) => (want.cpu_min, want.cpu_max) = (a, b),
-                None => return usage(),
-            },
-            "--mem-per-worker" => match size_mb(v) {
-                Some(m) => want.mem_per_worker = m,
-                None => return usage(),
-            },
-            "--mem" => match size_mb(v) {
-                Some(m) => want.mem_fixed = m,
-                None => return usage(),
-            },
-            "--class" => cls = v.to_string(),
-            "--key" => key = Some(v.to_string()),
-            _ => return usage(),
-        }
-        i += 2;
-    }
-    if class(&cls).is_none() || i + 1 >= args.len() {
+    let cls = options
+        .class
+        .unwrap_or_else(|| std::env::var("NICELY_CLASS").unwrap_or_else(|_| "background".into()));
+    if class(&cls).is_none() {
         return usage();
     }
-    let cmd = &args[i + 1..];
+    let (cpu_min, cpu_max) = options.cpus.unwrap_or((1, 1));
+    let mut want = Want {
+        cpu_min,
+        cpu_max,
+        mem_per_worker: options.mem_per_worker.unwrap_or(0),
+        mem_fixed: options.mem_fixed.unwrap_or(0),
+    };
+    let key = options.key;
+    let cmd = &options.command;
     if !crate::config::current().0 {
         // A stale test fixture must not stop an ungoverned command.
         let nproc = crate::machine::from_env()
@@ -261,6 +271,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
 
     // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
+    // Fail closed if the target socket or our nested socket exceeds `sun_path` or `NAME_MAX` (43-16).
+    let dir = runtime_dir();
+    let sub = dir.join(format!("n{}.sock", std::process::id()));
+    for sock_check in [&target, &sub] {
+        if let Err(msg) = check_socket_path(sock_check) {
+            eprintln!("nicely: {msg}");
+            return 70;
+        }
+    }
     // The hand-off marker is for this wrapper alone, not for the command. (No threads yet.)
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
@@ -270,14 +289,29 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     {
         return rc;
     }
-    let conn =
-        UnixStream::connect(&target).or_else(|e| if nested { Err(e) } else { autostart(&target) });
+    let conn = match UnixStream::connect(&target) {
+        Ok(s) if !nested && !handed => {
+            // A server may have started after the lookup above.
+            if let Some(id) = other_server(&target) {
+                drop(s);
+                return exec_server_binary(&id);
+            }
+            Ok(s)
+        }
+        Ok(s) => Ok(s),
+        Err(e) if nested => Err(e),
+        Err(_) => match autostart(&target, handed) {
+            AutostartOutcome::Connected(s) => Ok(s),
+            AutostartOutcome::HandOff(rc) => return rc,
+            AutostartOutcome::Failed(e) => Err(e),
+        },
+    };
     let (stream, grant) = match conn {
         Ok(mut s) => {
             let w = &want;
             let _ = writeln!(
                 s,
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -291,6 +325,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
                 history::cores(&hist).map_or_else(String::new, |c| format!(" cores={c}")),
                 history::cap(&hist).map_or_else(String::new, |c| format!(" cap={c}")),
+                history::peak_mc(&hist).map_or_else(String::new, |mc| format!(" peak_mc={mc}")),
                 model_key(&history::model(&hist)),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
@@ -354,10 +389,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
 
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
-    let dir = runtime_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let sub = dir.join(format!("n{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sub);
+    sweep_private_fifos(&sub);
     let nest = Arc::new((
         Mutex::new(Nested {
             free_cpu: grant.cpus,
@@ -417,6 +451,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         .env("NICELY_MEM_MB", &mem)
         .env("NICELY_PARENT", &sub)
         .env("NICELY_GROUP", &group);
+    if let Some(pk) = crate::runtime::sampler::proc_key_of(std::process::id() as i32) {
+        c.env("NICELY_PARENT_START", pk.start_time.to_string());
+    } else {
+        c.env_remove("NICELY_PARENT_START");
+    }
     if scoped {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
     }
@@ -490,6 +529,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             n.open > 0
         });
     let _ = std::fs::remove_file(&sub);
+    sweep_private_fifos(&sub);
     // Linux without a scope: the sampler can miss a short peak on a busy machine; the kernel's
     // high-water mark for the reaped tree can't. It's the largest single process, a floor under the
     // tree's peak, and it survives exec, so it counts only if it rose during the task. In a scope,
@@ -526,8 +566,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let cpu_ms = cpu_ms.load(Relaxed).max(reaped_cpu);
     // A run shorter than a window is its own: its average.
     let peak_mc = peak_mc.load(Relaxed).max(cpu_ms * 1000 / dur_ms.max(1));
-    // A line an older hop ignores (CONTRIBUTING: versions on one machine).
+    // Additive lines older hops ignore (CONTRIBUTING: versions on one machine).
     up.send(&format!("CPU {cpu_ms}"));
+    up.send(&format!("PEAK_MC {peak_mc}"));
     up.send(&format!("EXIT {rc} {reported_peak}"));
     // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
     // cap) so the next run fits, instead of creeping up 25% per kill.
@@ -588,40 +629,33 @@ impl PeakWindow {
 /// a learned limit and the load it is compared with mean the same thing.
 const PEAK_WINDOW: Duration = Duration::from_secs(1);
 
-/// Another binary serves this machine (another version, or another copy of it): that binary's
-/// client speaks the server's protocol, so run this request through it, with the same arguments.
-/// A newer wrapper replaces an idle older server instead; a busy one is never restarted. Returns
-/// the exit code when the hand-off failed: never run ungoverned behind a server's back.
-fn hand_off(sock: &Path) -> Option<i32> {
-    let id = other_server(sock)?;
-    if crate::identity::newer(env!("CARGO_PKG_VERSION"), &id.version) && retired(sock) {
-        return None;
+/// Validates a Unix domain socket path against `sizeof(sockaddr_un.sun_path)` and `NAME_MAX`
+/// before connecting or creating anything (43-16).
+pub(crate) fn check_socket_path(path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let sun_limit = {
+        let dummy: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        std::mem::size_of_val(&dummy.sun_path)
+    };
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= sun_limit {
+        return Err(format!(
+            "socket path {} is {} bytes (limit is {} bytes)",
+            path.display(),
+            bytes.len(),
+            sun_limit - 1
+        ));
     }
-    Some(exec_server_binary(&id))
-}
-
-/// The live server on `sock`, if it runs another executable than this one.
-pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
-    let id = crate::identity::live(sock)?;
-    let me = std::env::current_exe()
-        .and_then(|e| e.canonicalize())
-        .ok()?;
-    (Path::new(&id.exe) != me).then_some(id)
-}
-
-/// Replaces this process with the server's binary, same arguments, marked as handed off. Returns
-/// only if that fails: then says so, and gives the exit code.
-pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
-    let e = Command::new(&id.exe)
-        .args(std::env::args_os().skip(1))
-        .env("NICELY_HANDOFF", "1")
-        .exec();
-    eprintln!(
-        "nicely: this machine's server (pid {}, nicely {}) runs {}, which can't be run: {e}; \
-         stop that server (kill {}) or restore its binary",
-        id.pid, id.version, id.exe, id.pid
-    );
-    70
+    for comp in path.components() {
+        let clen = comp.as_os_str().as_bytes().len();
+        if clen > 255 {
+            return Err(format!(
+                "socket path {} has a component of {clen} bytes (limit is 255 bytes)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it
@@ -649,47 +683,310 @@ fn retired(sock: &Path) -> bool {
     true
 }
 
-/// No server: start `nicely serve` (with NICELY_SERVE_ARGS, else the config file's `serve`) detached,
-/// and connect once it listens.
-/// A lock beside the socket serialises racing wrappers, so the ones after the first find it up; the
-/// server's own lock makes sure only one ever serves a socket. Fails at once if the server exits.
-fn autostart(sock: &Path) -> io::Result<UnixStream> {
-    let _ = std::fs::create_dir_all(runtime_dir());
-    let lock = File::create(sock.with_extension("start"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if let Ok(s) = UnixStream::connect(sock) {
-        return Ok(s);
-    }
-    let state = crate::state_dir();
-    std::fs::create_dir_all(&state)?;
-    let log = state.join("serve.log");
-    let args = std::env::var("NICELY_SERVE_ARGS")
+const PROBE_MAX_BYTES: usize = 64 * 1024;
+const FAIL_MARKER_TTL_SECS: u64 = 15;
+
+fn probe_deadline() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NICELY_TEST_DEADLINE_MS")
         .ok()
-        .or_else(|| crate::config::load().serve.clone())
-        .unwrap_or_default();
-    let exe = std::env::current_exe()?;
-    // Linux: a scope of its own, or it lives in the caller's cgroup and dies when that unit (a
-    // gate's service, a terminal's session) is stopped. systemd-run --scope execs it: same pid.
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(5)
+}
+
+fn start_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NICELY_TEST_START_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(30)
+}
+
+/// Runs a probe command in its own process group with a strict wall deadline and 64 KiB output
+/// cap; does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
+pub(crate) fn run_bounded_probe(
+    mut cmd: Command,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let pgid = child.id() as i32;
+    let stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut overflow = false;
+
+    let drain_nonblock = |fd: i32, out: &mut Vec<u8>, buf: &mut [u8], overflow: &mut bool| {
+        loop {
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let n = n as usize;
+                if out.len().saturating_add(n) > max_bytes {
+                    *overflow = true;
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            } else {
+                break;
+            }
+        }
+    };
+
+    let status = loop {
+        drain_nonblock(fd, &mut out, &mut buf, &mut overflow);
+        if overflow || Instant::now() >= deadline {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                // One final non-blocking drain of bytes written before exit (ignoring lingering helpers).
+                drain_nonblock(fd, &mut out, &mut buf, &mut overflow);
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                break st;
+            }
+            Ok(None) => {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20));
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut pfd, 1, rem.as_millis() as i32) };
+            }
+            Err(_) => {
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    if overflow || !status.success() || Instant::now() > deadline {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn mise_env_fingerprint(home: &Path) -> String {
+    let mut parts = vec![format!("HOME={}", home.display())];
+    for key in [
+        "MISE_DATA_DIR",
+        "MISE_CONFIG_DIR",
+        "MISE_CACHE_DIR",
+        "MISE_STATE_DIR",
+        "MISE_GLOBAL_CONFIG_FILE",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            parts.push(format!("{key}={v}"));
+        }
+    }
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("NICELY_TEST_MISE") {
+        parts.push(format!("TEST_MISE={v}"));
+    }
+    // Include mtimes of common global mise config paths so config edits recover immediately.
+    let cfg_dir = std::env::var_os("MISE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config/mise"));
+    for candidate in [
+        cfg_dir.join("config.toml"),
+        home.join(".tool-versions"),
+        std::env::var_os("MISE_GLOBAL_CONFIG_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    ] {
+        if !candidate.as_os_str().is_empty()
+            && let Ok(m) = std::fs::metadata(&candidate)
+            && let Ok(mt) = m.modified()
+            && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+        {
+            parts.push(format!("mt:{}={}", candidate.display(), dur.as_nanos()));
+        }
+    }
+    format!("{:016x}", fnv1a_hash(&parts.join("|")))
+}
+
+fn fail_marker_path(sock: &Path, key: &str) -> PathBuf {
+    let h = fnv1a_hash(&format!("{}|{key}", sock.display()));
+    crate::state_dir().join(format!("autostart-fail-{h:016x}.marker"))
+}
+
+fn fail_marker_active(sock: &Path, key: &str) -> bool {
+    let p = fail_marker_path(sock, key);
+    let Ok(m) = std::fs::metadata(&p) else {
+        return false;
+    };
+    let Ok(mt) = m.modified() else {
+        return false;
+    };
+    mt.elapsed()
+        .is_ok_and(|age| age < Duration::from_secs(FAIL_MARKER_TTL_SECS))
+}
+
+fn write_fail_marker(sock: &Path, key: &str) {
+    let p = fail_marker_path(sock, key);
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&p, key.as_bytes());
+}
+
+/// Probes `mise which nicely` from `$HOME` with sanitized `MISE_*` env and verifies the returned
+/// single absolute executable path reports a newer `nicely X.Y.Z` version (43-1..43-7).
+fn find_default_binary(sock: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    if home.as_os_str().is_empty() || !home.is_dir() {
+        return None;
+    }
+
+    let lookup_key = format!("lookup_failed:{}", mise_env_fingerprint(&home));
+    if fail_marker_active(sock, &lookup_key) {
+        return None;
+    }
+
+    let deadline = Instant::now() + probe_deadline();
+    let mise_bin = {
+        #[cfg(debug_assertions)]
+        let test_mise = std::env::var("NICELY_TEST_MISE")
+            .ok()
+            .filter(|v| !v.is_empty());
+        #[cfg(not(debug_assertions))]
+        let test_mise: Option<String> = None;
+        test_mise.unwrap_or_else(|| "mise".to_string())
+    };
+
+    let mut c = Command::new(&mise_bin);
+    c.args(["which", "nicely"]).current_dir(&home);
+    // Clear every MISE_* except the five data/config/cache/state vars, and disable auto-install.
+    for (k, _) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        if ks.starts_with("MISE_")
+            && !matches!(
+                ks.as_ref(),
+                "MISE_DATA_DIR"
+                    | "MISE_CONFIG_DIR"
+                    | "MISE_CACHE_DIR"
+                    | "MISE_STATE_DIR"
+                    | "MISE_GLOBAL_CONFIG_FILE"
+            )
+        {
+            c.env_remove(&k);
+        }
+    }
+    c.env("MISE_AUTO_INSTALL", "0");
+
+    let Some(which_out) = run_bounded_probe(c, deadline, PROBE_MAX_BYTES) else {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    };
+    let trimmed = which_out.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    }
+    let cand = PathBuf::from(trimmed);
+    if !cand.is_absolute() {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    }
+    let Ok(meta) = std::fs::metadata(&cand) else {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    }
+    let cand_canon = cand.canonicalize().ok()?;
+    let me_canon = std::env::current_exe().ok()?.canonicalize().ok()?;
+    if cand_canon == me_canon {
+        return None;
+    }
+
+    // Probe `<candidate> --version` within the same 5 s deadline.
+    let mut vc = Command::new(&cand_canon);
+    vc.arg("--version");
+    let Some(ver_out) = run_bounded_probe(vc, deadline, PROBE_MAX_BYTES) else {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    };
+    let ver_line = ver_out.trim_end_matches(['\r', '\n']);
+    if ver_line.contains('\n') || ver_line.contains('\r') {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    }
+    let Some(cand_ver) = ver_line.strip_prefix("nicely ") else {
+        write_fail_marker(sock, &lookup_key);
+        return None;
+    };
+    let my_ver = crate::identity::current_version();
+    if !crate::identity::newer(cand_ver, &my_ver) {
+        return None;
+    }
+    Some(cand_canon)
+}
+
+enum AutostartOutcome {
+    Connected(UnixStream),
+    HandOff(i32),
+    Failed(io::Error),
+}
+
+fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result<UnixStream> {
     let mut c = if server_scope() {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "-q", "--collect", "--unit"])
             .arg(format!("nicely-serve-{}", std::process::id()))
             .arg("--")
-            .arg(&exe)
+            .arg(exe)
             .env("DBUS_SESSION_BUS_ADDRESS", user_bus());
         c
     } else {
-        Command::new(&exe)
+        Command::new(exe)
     };
+    let stderr_file = OpenOptions::new().create(true).append(true).open(log)?;
     c.arg("serve")
         .args(args.split_whitespace())
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(OpenOptions::new().create(true).append(true).open(&log)?);
-    // Its own session: the terminal's ^C and hangup are for the task, not the machine's server.
+        .stderr(stderr_file);
     unsafe {
         c.pre_exec(|| {
             libc::setsid();
@@ -697,21 +994,129 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
         })
     };
     let mut server = c.spawn()?;
+    let timeout = start_timeout();
     let t = Instant::now();
+    let mut exited_code: Option<i32> = None;
     loop {
         if let Ok(s) = UnixStream::connect(sock) {
             return Ok(s);
         }
-        if let Some(st) = server.try_wait()? {
-            let e = format!("the server it started exited ({st}); see {}", log.display());
-            return Err(io::Error::other(e));
+        if exited_code.is_none() {
+            match server.try_wait() {
+                Ok(Some(st)) => {
+                    let code = st.code();
+                    if code == Some(75) || code == Some(0) {
+                        // Exit 75: another server holds the lock — keep polling for incumbent (43-15).
+                        // Exit 0: daemonized / forked server (43-11) — keep polling for socket.
+                        exited_code = code;
+                    } else {
+                        return Err(io::Error::other(format!(
+                            "the server it started exited ({st}); see {}",
+                            log.display()
+                        )));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e),
+            }
         }
-        if t.elapsed() > Duration::from_secs(30) {
+        if t.elapsed() > timeout {
+            if exited_code.is_none() {
+                let _ = server.kill();
+                let _ = server.wait();
+            }
             return Err(io::Error::other(
-                "the server it started isn't listening after 30 s",
+                "the server it started isn't listening before timeout",
             ));
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// No server: start the user's newer default `nicely` (if any) or our own binary detached, and
+/// connect once it listens. Serializes racing wrappers under `<sock>.start` and hands off to the
+/// actual winning incumbent when another binary serves the socket (43-1..43-15).
+fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
+    use std::os::unix::fs::MetadataExt;
+
+    let _ = std::fs::create_dir_all(runtime_dir());
+    let lock = match File::create(sock.with_extension("start")) {
+        Ok(f) => f,
+        Err(e) => return AutostartOutcome::Failed(e),
+    };
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return AutostartOutcome::Failed(io::Error::last_os_error());
+    }
+    // Always check for a live socket first (43-13, 43-14): if another wrapper started a server
+    // while we waited on the lock, hand off to it unless we were already handed off.
+    if let Ok(s) = UnixStream::connect(sock) {
+        drop(lock);
+        if !handed && let Some(id) = other_server(sock) {
+            drop(s);
+            return AutostartOutcome::HandOff(exec_server_binary(&id));
+        }
+        return AutostartOutcome::Connected(s);
+    }
+
+    let state = crate::state_dir();
+    if let Err(e) = std::fs::create_dir_all(&state) {
+        return AutostartOutcome::Failed(e);
+    }
+    let log = state.join("serve.log");
+    let args = crate::config::serve_args();
+
+    // Try a newer default nicely first (unless already handed off or recently failed).
+    if !handed && let Some(cand) = find_default_binary(sock) {
+        let cand_key = std::fs::metadata(&cand)
+            .ok()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!(
+                    "cand:{}:{}:{}:{mt}:{:016x}",
+                    cand.display(),
+                    m.dev(),
+                    m.ino(),
+                    fnv1a_hash(&args)
+                )
+            })
+            .unwrap_or_else(|| format!("cand:{}", cand.display()));
+
+        if !fail_marker_active(sock, &cand_key) {
+            match spawn_and_wait(&cand, sock, &log, &args) {
+                Ok(s) => {
+                    drop(lock);
+                    // Hand off to the ACTUAL winning server's identity (ADR §8 #2).
+                    if let Some(id) = other_server(sock) {
+                        drop(s);
+                        return AutostartOutcome::HandOff(exec_server_binary(&id));
+                    }
+                    return AutostartOutcome::Connected(s);
+                }
+                Err(_) => {
+                    write_fail_marker(sock, &cand_key);
+                }
+            }
+        }
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return AutostartOutcome::Failed(e),
+    };
+    match spawn_and_wait(&exe, sock, &log, &args) {
+        Ok(s) => {
+            drop(lock);
+            if !handed && let Some(id) = other_server(sock) {
+                drop(s);
+                return AutostartOutcome::HandOff(exec_server_binary(&id));
+            }
+            AutostartOutcome::Connected(s)
+        }
+        Err(e) => AutostartOutcome::Failed(e),
     }
 }
 
@@ -856,10 +1261,38 @@ struct Up {
     parent: String,
 }
 
+/// Removes every private jobserver FIFO (`<sock>-r*.fifo`) created under this task's nested
+/// socket without consulting any PID (safe against PID reuse; keeps the socket and other tasks'
+/// FIFOs untouched).
+pub(crate) fn sweep_private_fifos(sock: &Path) {
+    let Some(parent) = sock.parent() else {
+        return;
+    };
+    let Some(base) = sock.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!("{base}-r");
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with(&prefix) && s.ends_with(".fifo") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl Up {
     fn send(&self, line: &str) {
-        if let Some(s) = self.stream.lock().unwrap().as_mut() {
-            let _ = s.write_all(format!("{}\n", line.trim_end()).as_bytes());
+        let mut guard = self.stream.lock().unwrap();
+        let Some(s) = guard.as_mut() else {
+            return;
+        };
+        let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+        if s.write_all(format!("{}\n", line.trim_end()).as_bytes())
+            .is_err()
+        {
+            // Drop stalled/broken upward connection so a paused peer can never hold up reaping.
+            *guard = None;
         }
     }
 }
@@ -915,21 +1348,24 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     let id = g.next;
     g.next += 1;
     g.queue.push_back(id);
-    let grant = loop {
+    let (grant, free_at_grant, mem_room_mb, behind) = loop {
         if g.queue.front() == Some(&id) {
             let free_mem = if unmetered {
                 usize::MAX / 2
             } else {
                 g.free_mem
             };
-            if let Some(x) = pool::fit(&w, g.free_cpu, free_mem, g.queue.len() - 1) {
+            let behind = g.queue.len().saturating_sub(1);
+            if let Some(x) = pool::fit(&w, g.free_cpu, free_mem, behind) {
+                let free_before = g.free_cpu;
+                let mem_before = if unmetered { None } else { Some(g.free_mem) };
                 g.free_cpu -= x.cpus;
                 if !unmetered {
                     g.free_mem -= x.mem;
                 }
                 g.queue.pop_front();
                 cv.notify_all();
-                break x;
+                break (x, free_before, mem_before, behind);
             }
         }
         g = cv.wait(g).unwrap();
@@ -937,9 +1373,12 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     drop(g);
     let started = Instant::now();
     let start_ms = now_ms() as u64;
+    let wait_ms = started.duration_since(asked).as_millis() as u64;
+    let arrival_ms = start_ms.saturating_sub(wait_ms);
     let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
     let want_line = std::mem::take(&mut line);
-    let (mut exit, mut oom, mut peak, mut clean, mut cpu) = (None, false, None, false, None);
+    let (mut exit, mut oom, mut peak, mut clean, mut cpu, mut peak_mc) =
+        (None, false, None, false, None, None);
     while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
         // PGID / DONE: the nested task is in our process tree anyway.
         if line.starts_with("NESTED ") {
@@ -950,13 +1389,18 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
             ["OOM", _, _, p] => (oom, peak) = (true, p.parse::<u64>().ok()),
             ["DONE"] => clean = true,
             ["CPU", ms] => cpu = ms.parse::<u64>().ok(),
+            ["PEAK_MC", mc] => peak_mc = mc.parse::<u64>().ok(),
             _ => {}
         }
         line.clear();
     }
+    let share = (free_at_grant / (behind + 1)).max(w.cpu_min);
+    let cap = w.cpu_max;
+    let cap_reason = if cap < total.cpus { "declared" } else { "none" };
     let rec = Done {
         grant,
-        wait_ms: started.duration_since(asked).as_millis() as u64,
+        arrival_ms,
+        wait_ms,
         start_ms,
         duration_ms: started.elapsed().as_millis() as u64,
         exit,
@@ -964,6 +1408,14 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
         peak,
         clean,
         cpu,
+        peak_mc,
+        pool_at_grant: total.cpus,
+        free_at_grant,
+        behind,
+        mem_room_mb,
+        share,
+        cap,
+        cap_reason,
     };
     up.send(&format!(
         "NESTED {}",
@@ -980,6 +1432,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
 /// How a nested task went, as the wrapper that scheduled it saw.
 struct Done {
     grant: Grant,
+    arrival_ms: u64,
     wait_ms: u64,
     start_ms: u64,
     duration_ms: u64,
@@ -988,6 +1441,14 @@ struct Done {
     peak: Option<u64>,
     clean: bool,
     cpu: Option<u64>,
+    peak_mc: Option<u64>,
+    pool_at_grant: usize,
+    free_at_grant: usize,
+    behind: usize,
+    mem_room_mb: Option<usize>,
+    share: usize,
+    cap: usize,
+    cap_reason: &'static str,
 }
 
 /// A nested task's line in the event record, the same fields as the server writes for its own
@@ -1009,10 +1470,14 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
         "est_ms": num(6), "est_mem_mb": kv("hist").and_then(|v| v.parse::<u64>().ok()),
         "enforce": kv("enforce"),
         "ran": true, "width": d.grant.cpus, "mem_mb": d.grant.mem, "backfill": false,
+        "arrival_ms": d.arrival_ms,
         "wait_ms": d.wait_ms, "wait_by": {"parent": d.wait_ms},
         "start_ms": d.start_ms, "duration_ms": d.duration_ms,
-        "peak_mb": d.peak.filter(|&mb| mb > 0), "cpu_ms": d.cpu, "exit": d.exit, "oom": d.oom, "clean": d.clean,
-        "reclaimed": false,
+        "peak_mb": d.peak.filter(|&mb| mb > 0), "cpu_ms": d.cpu, "peak_mc": d.peak_mc,
+        "exit": d.exit, "oom": d.oom, "clean": d.clean, "reclaimed": false,
+        "pool_at_grant": d.pool_at_grant, "free_at_grant": d.free_at_grant,
+        "behind": d.behind, "room_cpus": d.free_at_grant, "mem_room_mb": d.mem_room_mb,
+        "share": d.share, "cap": d.cap, "cap_reason": d.cap_reason,
     })
 }
 
@@ -1142,6 +1607,12 @@ pub(crate) mod history {
             .filter(|&m| !floor_only || m > declared)
     }
 
+    /// Raw highest 1 s peak (millicores) across recent clean runs (no extra headroom margin;
+    /// ADR 0001 §4). Killed runs only without a finished one.
+    pub fn peak_mc(h: &[Run]) -> Option<u64> {
+        clean(h).filter_map(|r| r.peak_mc).max()
+    }
+
     /// Cores to expect it to use: the highest average (CPU time over wall time) of its recent runs,
     /// plus a quarter, as for memory; killed runs only without a finished one. None without a
     /// measured run. One decimal.
@@ -1255,496 +1726,4 @@ pub(crate) mod history {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_reaped_peak_covers_a_child_too_quick_for_the_sampler() {
-        // A child that touches 600 MB and exits at once: a 200 ms sampler may or may not see it,
-        // the kernel's high-water mark for reaped children always does. (The mark is this whole
-        // test process's: 600 MB is more than any other test here has a child use.)
-        let before = reaped_peak_mb();
-        assert!(before < 600, "a child already peaked at {before} MB");
-        let ok = Command::new("python3")
-            .args([
-                "-c",
-                "b = bytearray(600 << 20); b[::4096] = b'x' * len(b[::4096])",
-            ])
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
-        let after = reaped_peak_mb();
-        assert!(after >= 600, "{after} MB");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_processs_own_peak_outlasts_the_memory_it_freed() {
-        // A child touches 300 MB, frees it, says so and waits: its footprint now is small, but its
-        // own high-water mark, which the sampler reads, still has the 300 MB.
-        let d = std::env::temp_dir().join(format!("nicely-own-peak-{}", std::process::id()));
-        let _ = std::fs::remove_file(&d);
-        let mut child = Command::new("python3")
-            .args([
-                "-c",
-                "import mmap, os, sys, time\nm = mmap.mmap(-1, 300 << 20); m[::4096] = b'x' * len(m[::4096]); m.close()\nopen(sys.argv[1], 'w').close()\nwhile os.path.exists(sys.argv[1]): time.sleep(0.02)",
-                &d.display().to_string(),
-            ])
-            .spawn()
-            .unwrap();
-        let t = std::time::Instant::now();
-        while !d.exists() {
-            assert!(
-                t.elapsed() < Duration::from_secs(30),
-                "hang guard: never freed"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-        let pid = child.id() as i32;
-        let (now_kb, _, _) = task_usage(pid);
-        let own = largest_peak_kb(&[pid]);
-        let _ = std::fs::remove_file(&d);
-        child.wait().unwrap();
-        assert!(now_kb >> 10 < 100, "footprint now {} MB", now_kb >> 10);
-        assert!(own >> 10 >= 300, "own peak {} MB", own >> 10);
-    }
-
-    #[test]
-    fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
-        let run = |workers, mb, killed| history::Run {
-            failed: false,
-            cpu_ms: None,
-            peak_mc: None,
-            workers,
-            mb,
-            killed,
-            dur_ms: 0,
-        };
-        assert_eq!(history::estimate(&[], 0, 1, 1), None);
-        assert_eq!(history::estimate(&[run(4, 800, false)], 0, 1, 1), Some(250));
-        assert_eq!(
-            history::estimate(&[run(1, 800, false)], 0, 0, 1),
-            Some(1000)
-        );
-        // One spike among ten runs still counts.
-        let h: Vec<_> = (0..9)
-            .map(|_| run(1, 100, false))
-            .chain([run(1, 400, false)])
-            .collect();
-        assert_eq!(history::estimate(&h, 0, 0, 1), Some(500));
-        // A killed run's guess counts only until a run finishes.
-        assert_eq!(history::estimate(&[run(1, 300, true)], 0, 0, 1), Some(375));
-        assert_eq!(
-            history::estimate(&[run(1, 300, true), run(1, 200, false)], 0, 0, 1),
-            Some(250)
-        );
-    }
-
-    #[test]
-    fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
-        let run = |workers, mb, failed| history::Run {
-            failed,
-            cpu_ms: None,
-            peak_mc: None,
-            workers,
-            mb,
-            killed: false,
-            dur_ms: 0,
-        };
-        // `--mem 3000M --mem-per-worker 100M`: a 3500 MB peak at 2 workers is 250 MB each beyond
-        // the 3000 fixed, so 313 with the quarter, not 1750 each on top of the 3000 again.
-        assert_eq!(
-            history::estimate(&[run(2, 3500, false)], 3000, 100, 2),
-            Some(313)
-        );
-        // A failed run within its declaration at its width (3200 MB at 2) raises nothing.
-        assert_eq!(history::estimate(&[run(2, 2500, true)], 3000, 100, 2), None);
-        // Its fixed part may be less than declared: 1500 MB at 2 may all be its workers', so at
-        // its widest (16) it may need 750 each, not 0. What's safe at every width it may get:
-        // 1500/2 less the declared 3000 spread over 16 (562.5), plus the quarter.
-        assert_eq!(
-            history::estimate(&[run(2, 1500, false)], 3000, 250, 16),
-            Some(704)
-        );
-        // Measured wider than it may now run (its range cut to 2..4): at 4, its fixed part may be
-        // all 3000 declared, so each worker may need 12000/16 less 3000/16, not less 3000/4.
-        assert_eq!(
-            history::estimate(&[run(16, 12000, false)], 3000, 250, 4),
-            Some(704)
-        );
-    }
-
-    #[test]
-    fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
-        let run = |workers, mb, killed| history::Run {
-            failed: false,
-            cpu_ms: None,
-            peak_mc: None,
-            workers,
-            mb,
-            killed,
-            dur_ms: 0,
-        };
-        // 3000 MB at 8 workers, then killed at 2 (its guess: twice the 1407 MB cap). Per worker,
-        // the run at 8 says nothing about 2: its footprint needn't shrink with its workers.
-        let h = [run(8, 3000, false), run(2, 2814, true)];
-        assert_eq!(history::estimate(&h, 0, 1, 1), Some(1759));
-        // A run that finished at 2 afterwards settles it.
-        let h = [run(8, 3000, false), run(2, 2814, true), run(2, 1000, false)];
-        assert_eq!(history::estimate(&h, 0, 1, 1), Some(625)); // 500 per worker at 2
-        // A run that finished at 8 afterwards doesn't: 8 says nothing per worker about 2.
-        let h = [run(2, 2814, true), run(8, 3000, false)];
-        assert_eq!(history::estimate(&h, 0, 1, 1), Some(1759));
-        // Failed runs alone never lower its declaration (they may have stopped early)...
-        let mut early = run(1, 46, false);
-        early.failed = true;
-        assert_eq!(history::estimate(&[early], 500, 0, 1), None);
-        // ...but what they used is a floor: ten red runs at 2000 MB still need 2000 MB.
-        let mut red = run(1, 2000, false);
-        red.failed = true;
-        assert_eq!(history::estimate(&[red, early], 500, 0, 1), Some(2500));
-        // Nor does one that failed or was stopped at 2: it never showed the task fits.
-        let mut stopped = run(2, 98, false);
-        stopped.failed = true;
-        assert_eq!(
-            history::estimate(&[run(2, 2814, true), stopped], 0, 1, 1),
-            Some(1759)
-        );
-        // A kill after a finished run: it grew. Not ignored until the finished run ages out.
-        let h = [run(1, 200, false), run(1, 600, true)];
-        assert_eq!(history::estimate(&h, 0, 0, 1), Some(750));
-    }
-
-    #[test]
-    fn expected_duration_is_the_longest_recent_clean_run() {
-        let run = |dur_ms, killed| history::Run {
-            failed: false,
-            cpu_ms: None,
-            peak_mc: None,
-            workers: 1,
-            mb: 1,
-            killed,
-            dur_ms,
-        };
-        assert_eq!(history::duration(&[]), 0); // unknown
-        assert_eq!(history::duration(&[run(0, false)]), 0); // recorded before durations were
-        assert_eq!(
-            history::duration(&[run(5000, false), run(9000, false), run(7000, false)]),
-            9000
-        );
-        assert_eq!(
-            history::duration(&[run(2000, true), run(4000, false)]),
-            4000
-        ); // a killed run's time says little
-        // Older lines ("workers mb [killed]") still load.
-        assert_eq!(
-            history::parse("2 300 killed").map(|r| (r.workers, r.mb, r.killed, r.dur_ms)),
-            Some((2, 300, true, 0))
-        );
-        assert_eq!(
-            history::parse("2 300 4500").map(|r| (r.dur_ms, r.killed)),
-            Some((4500, false))
-        );
-    }
-
-    #[test]
-    fn history_learns_average_cores_as_cpu_time_over_wall_time_plus_a_quarter() {
-        let run = |dur_ms, cpu_ms, killed| history::Run {
-            failed: false,
-            workers: 7,
-            mb: 100,
-            killed,
-            dur_ms,
-            cpu_ms,
-            peak_mc: None,
-        };
-        assert_eq!(history::cores(&[]), None);
-        // Recorded before CPU time was, or too short to say.
-        assert_eq!(history::cores(&[run(10_000, None, false)]), None);
-        assert_eq!(history::cores(&[run(0, Some(5), false)]), None);
-        // 2 and 1.6 cores on average: the highest, plus a quarter.
-        let h = [
-            run(10_000, Some(20_000), false),
-            run(10_000, Some(16_000), false),
-        ];
-        assert_eq!(history::cores(&h), Some(2.5));
-        // A killed run's CPU time counts only without a clean one.
-        let h = [
-            run(10_000, Some(70_000), true),
-            run(10_000, Some(8_000), false),
-        ];
-        assert_eq!(history::cores(&h), Some(1.0));
-        assert_eq!(history::cores(&[run(10_000, Some(8_000), true)]), Some(1.0));
-        // A failed run's never counts: it may have stopped before using what it could.
-        let mut failed = run(10_000, Some(70_000), false);
-        failed.failed = true;
-        assert_eq!(
-            history::cores(&[failed, run(10_000, Some(8_000), false)]),
-            Some(1.0)
-        );
-        assert_eq!(history::cores(&[failed]), None);
-    }
-
-    /// A 10 s run on `workers` that kept at most `peak_mc` milli-cores busy at once.
-    fn peaked(workers: usize, peak_mc: u64) -> history::Run {
-        history::Run {
-            failed: false,
-            workers,
-            mb: 100,
-            killed: false,
-            dur_ms: 10_000,
-            cpu_ms: Some(peak_mc * 5),
-            peak_mc: Some(peak_mc),
-        }
-    }
-
-    #[test]
-    fn a_run_that_kept_every_worker_busy_at_once_sets_no_cap() {
-        assert_eq!(history::cap(&[]), None);
-        // Started narrow, a suite with serial phases still peaks at its width: no limit known.
-        assert_eq!(history::cap(&[peaked(2, 2000)]), None);
-        assert_eq!(history::cap(&[peaked(2, 1600)]), None); // 1.6 + a quarter reaches 2
-        // Recorded before peaks were.
-        let mut old = peaked(8, 1000);
-        old.peak_mc = None;
-        assert_eq!(history::cap(&[old]), None);
-    }
-
-    #[test]
-    fn a_wider_run_that_stopped_short_of_its_width_sets_the_cap() {
-        assert_eq!(history::cap(&[peaked(8, 4000)]), Some(5.0));
-        assert_eq!(history::cap(&[peaked(2, 2000), peaked(8, 4000)]), Some(5.0));
-        assert_eq!(history::cap(&[peaked(8, 4000), peaked(8, 2000)]), Some(5.0)); // the highest
-    }
-
-    #[test]
-    fn a_run_capped_at_its_limit_keeps_the_cap() {
-        // Peaked at 4 of 8, so capped at 5; at 5 it peaks at 4 again (busy within the quarter) and
-        // the cap stays. Run after run: not just once in every ten.
-        assert_eq!(history::cap(&[peaked(8, 4000), peaked(5, 4000)]), Some(5.0));
-        let h = [
-            peaked(8, 4000),
-            peaked(5, 4000),
-            peaked(5, 3900),
-            peaked(5, 4000),
-        ];
-        assert_eq!(history::cap(&h), Some(5.0));
-        // Past the most the wider run kept busy: it may use more, so no limit is known.
-        assert_eq!(history::cap(&[peaked(8, 4000), peaked(5, 4800)]), None);
-    }
-
-    #[test]
-    fn an_idle_or_no_op_run_never_caps_a_busy_one() {
-        // A no-op build at 8 never got past one core: it says nothing about a full build at 2.
-        assert_eq!(history::cap(&[peaked(2, 2000), peaked(8, 800)]), None);
-    }
-
-    #[test]
-    fn history_lines_carry_the_peak_after_the_cpu_time() {
-        let r = history::parse("7 900 10000 20000 3500").unwrap();
-        assert_eq!(
-            (r.cpu_ms, r.peak_mc, r.killed),
-            (Some(20_000), Some(3500), false)
-        );
-        let r = history::parse("7 900 10000 20000 3500 killed").unwrap();
-        assert_eq!((r.peak_mc, r.killed), (Some(3500), true));
-        assert_eq!(history::parse("7 900 10000 20000").unwrap().peak_mc, None);
-        assert_eq!(
-            history::parse("7 900 10000 20000 killed").unwrap().peak_mc,
-            None
-        );
-    }
-
-    #[test]
-    fn history_splits_each_run_into_serial_time_parallel_work_and_spread() {
-        let run = |workers, dur_ms, cpu_ms, peak_mc| history::Run {
-            failed: false,
-            workers,
-            mb: 100,
-            killed: false,
-            dur_ms,
-            cpu_ms: Some(cpu_ms),
-            peak_mc: Some(peak_mc),
-        };
-        let m = |h: &[history::Run]| history::model(h);
-        assert_eq!(m(&[]), vec![]);
-        // 18 CPU-s in 11 s at 8: at most 18 CPU-s of it spreads over workers, and the rest of the
-        // wall time doesn't. At fewer workers that takes longer than any other split would say.
-        assert_eq!(
-            m(&[run(8, 11_000, 18_000, 8000)]),
-            vec![(8750, 18_000, 8.0)]
-        );
-        // At 8 workers it kept 4 busy: its work spread over 4, and never wider.
-        assert_eq!(m(&[run(8, 4000, 10_000, 4000)]), vec![(1500, 10_000, 4.0)]);
-        // 8 s waiting, then 8 CPU-s on 4 cores: at 2 it takes 8 + 4 = 12 s, not the 10 it took.
-        assert_eq!(m(&[run(8, 10_000, 8000, 4000)]), vec![(8000, 8000, 4.0)]);
-        // Its peak only as high as its average (a short run, or workers the sampler missed), or its
-        // wall time rounded down: its work spread over its 8 the whole time, none of it serial.
-        // Its work is at most what spread over them in its time: at its own width, its own time.
-        assert_eq!(m(&[run(8, 10_007, 80_000, 7994)]), vec![(0, 79_996, 7.994)]);
-        assert_eq!(m(&[run(8, 1000, 8001, 8000)]), vec![(0, 8000, 8.0)]);
-        // Busier than its 2 workers, within the quarter: still 10 s at 2, not 12.
-        assert_eq!(m(&[run(2, 10_000, 24_000, 2400)]), vec![(0, 20_000, 2.0)]);
-        // Busier than its workers, past the quarter (its own threads, whatever its width), on
-        // one core, or mostly waiting: all of it serial.
-        assert_eq!(m(&[run(2, 10_000, 60_000, 8000)]), vec![(10_000, 0, 1.0)]);
-        assert_eq!(m(&[run(2, 5000, 100, 50)]), vec![(5000, 0, 1.0)]);
-        assert_eq!(m(&[run(1, 5000, 4000, 1000)]), vec![(5000, 0, 1.0)]);
-        // Each run on its own: the server takes the longest of them at the width it grants.
-        let h = [run(4, 10_000, 20_000, 2000), run(4, 5000, 20_000, 4000)];
-        assert_eq!(m(&h), vec![(0, 20_000, 2.0), (0, 20_000, 4.0)]);
-        // A killed or failed run says nothing about how long it takes, nor does one with no
-        // duration (a line from before durations were recorded); one without CPU time is serial.
-        let mut killed = run(8, 60_000, 90_000, 8000);
-        killed.killed = true;
-        let mut failed = run(8, 1000, 8000, 8000);
-        failed.failed = true;
-        assert_eq!(
-            m(&[killed, failed, history::parse("1 500").unwrap()]),
-            vec![]
-        );
-        assert_eq!(history::duration(&[failed]), 0);
-        let mut legacy = run(8, 30_000, 0, 0);
-        (legacy.cpu_ms, legacy.peak_mc) = (None, None);
-        assert_eq!(m(&[legacy]), vec![(30_000, 0, 1.0)]);
-    }
-
-    #[test]
-    fn a_run_that_failed_is_recorded_as_such() {
-        // It leads the line, so an older binary, which reads its fields by position, skips it
-        // rather than read it as a run that finished.
-        let r = history::parse("failed 8 100 5000 4000 3000").unwrap();
-        assert!(r.failed && !r.killed);
-        assert_eq!(
-            (r.workers, r.mb, r.dur_ms, r.peak_mc),
-            (8, 100, 5000, Some(3000))
-        );
-        assert!(!history::parse("8 100 5000 4000 3000").unwrap().failed);
-        // Nor does it cap: it may have stopped before using what it could.
-        let mut f = peaked(8, 1000);
-        f.failed = true;
-        assert_eq!(history::cap(&[f]), None);
-    }
-
-    #[test]
-    fn a_peak_window_counts_from_the_start() {
-        let t0 = std::time::Instant::now();
-        let ms = |m| t0 + Duration::from_millis(m);
-        let mut w = PeakWindow::new(t0);
-        // Two cores busy from the start; first seen at 300 ms.
-        assert_eq!(w.observe(ms(300), 600), None);
-        assert_eq!(w.observe(ms(1000), 2000), Some(2000));
-        assert_eq!(w.observe(ms(1200), 2000), Some(1666)); // idle since 1 s
-    }
-
-    #[test]
-    fn duration_is_the_longest_run_that_finished() {
-        let run = |dur_ms, killed| history::Run {
-            failed: false,
-            workers: 2,
-            mb: 100,
-            killed,
-            dur_ms,
-            cpu_ms: Some(dur_ms),
-            peak_mc: None,
-        };
-        assert_eq!(history::duration(&[]), 0);
-        assert_eq!(
-            history::duration(&[run(24_600, false), run(13_900, false)]),
-            24_600
-        );
-        assert_eq!(
-            history::duration(&[run(30_000, true), run(13_900, false)]),
-            13_900
-        );
-        assert_eq!(history::duration(&[run(30_000, true)]), 0); // unknown, as before
-    }
-
-    #[test]
-    fn a_scopes_cpu_time_is_its_usage() {
-        let stat = "usage_usec 2534000\nuser_usec 2000000\nsystem_usec 534000\nnr_periods 0\n";
-        assert_eq!(cpu_stat_ms(stat), Some(2534));
-        assert_eq!(cpu_stat_ms("nr_periods 0\n"), None);
-    }
-
-    #[test]
-    fn history_lines_carry_cpu_time_and_older_lines_still_parse() {
-        let r = history::parse("7 900 10000 20000").unwrap();
-        assert_eq!(
-            (r.dur_ms, r.cpu_ms, r.killed),
-            (10_000, Some(20_000), false)
-        );
-        let r = history::parse("7 900 10000 20000 killed").unwrap();
-        assert_eq!((r.cpu_ms, r.killed), (Some(20_000), true));
-        let r = history::parse("2 300 4500 killed").unwrap();
-        assert_eq!((r.dur_ms, r.cpu_ms, r.killed), (4_500, None, true));
-        assert_eq!(history::parse("2 300 4500").unwrap().cpu_ms, None);
-    }
-
-    #[test]
-    fn task_label_is_moon_target_else_key_else_the_commands_basename() {
-        use labels::task_label;
-        let cmd = ["/usr/local/bin/vitest".to_string(), "run".into()];
-        assert_eq!(task_label(Some("web:e2e"), Some("k"), &cmd), "web:e2e");
-        assert_eq!(task_label(None, Some("k"), &cmd), "k");
-        assert_eq!(task_label(Some(""), None, &cmd), "vitest");
-    }
-
-    #[test]
-    fn run_label_is_nicely_label_else_branch_else_the_worktrees_name() {
-        use labels::run_label;
-        let d = std::env::temp_dir().join(format!("nicely-labels-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        // A checkout on a branch, asked from a subdirectory.
-        let repo = d.join("myrepo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(repo.join("apps/web")).unwrap();
-        std::fs::write(
-            repo.join(".git/HEAD"),
-            "ref: refs/heads/me/fix-login-redirect\n",
-        )
-        .unwrap();
-        assert_eq!(
-            run_label(None, &repo.join("apps/web")),
-            "me/fix-login-redirect"
-        );
-        // A worktree: .git is a file pointing at its git dir.
-        let gd = repo.join(".git/worktrees/w2");
-        std::fs::create_dir_all(&gd).unwrap();
-        std::fs::write(gd.join("HEAD"), "ref: refs/heads/feat-x\n").unwrap();
-        let wt = d.join("wt/w2");
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
-        assert_eq!(run_label(None, &wt), "feat-x");
-        // Detached HEAD: the worktree's name.
-        std::fs::write(
-            gd.join("HEAD"),
-            "0123456789abcdef0123456789abcdef01234567\n",
-        )
-        .unwrap();
-        assert_eq!(run_label(None, &wt), "w2");
-        // Not in git: the directory's name. NICELY_LABEL beats everything.
-        let plain = d.join("scratch-dir");
-        std::fs::create_dir_all(&plain).unwrap();
-        assert_eq!(run_label(None, &plain), "scratch-dir");
-        assert_eq!(
-            run_label(Some("adhoc perf check"), &repo),
-            "adhoc perf check"
-        );
-        assert_eq!(run_label(Some(""), &plain), "scratch-dir");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn parses_sizes_and_ranges() {
-        assert_eq!(size_mb("1.5G"), Some(1536));
-        assert_eq!(size_mb("300M"), Some(300));
-        assert_eq!(size_mb("512"), Some(512));
-        assert_eq!(size_mb("x"), None);
-        assert_eq!(cpu_range("2..8"), Some((2, 8)));
-        assert_eq!(cpu_range("3"), Some((3, 3)));
-        assert_eq!(cpu_range("8..2"), None);
-        assert_eq!(cpu_range("0"), None);
-    }
-}
+mod tests;

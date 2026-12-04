@@ -1,0 +1,263 @@
+//! Strongly typed identifiers, configuration, and value objects for the pure engine.
+//! No IO, OS calls, or wall/monotonic clock sources may appear anywhere in `src/engine/`.
+use serde::{Deserialize, Serialize};
+
+use crate::pool::ChargeRule;
+
+macro_rules! id_type {
+    ($name:ident, $doc:expr) => {
+        #[doc = $doc]
+        #[derive(
+            Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub u64);
+    };
+}
+
+id_type!(
+    ConnId,
+    "Monotonic connection identifier issued by the acceptor."
+);
+id_type!(
+    TaskId,
+    "Monotonic task identifier bound to a WANT connection."
+);
+id_type!(
+    LeaseId,
+    "Monotonic lease identifier bound to a REQ connection."
+);
+id_type!(
+    WatcherId,
+    "Monotonic watcher identifier bound to a WATCH connection."
+);
+id_type!(
+    OpId,
+    "Monotonic identifier for an asynchronous stateful effect."
+);
+
+/// Logical run identifier (usually the parent group string from `WANT`, or a synthetic lease run).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RunId(pub String);
+
+/// Process identity resistant to PID reuse: `(pid, start_time_ticks)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProcKey {
+    pub pid: i32,
+    pub start_time: u64,
+}
+
+/// An active owner of pool capacity in the token-ownership tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerId {
+    Task(TaskId),
+    Lease(LeaseId),
+}
+
+/// An entry in the unified priority queue (either a waiting task or a waiting top-level lease).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueId {
+    Task(TaskId),
+    Lease(LeaseId),
+}
+
+impl From<QueueId> for OwnerId {
+    fn from(q: QueueId) -> Self {
+        match q {
+            QueueId::Task(t) => OwnerId::Task(t),
+            QueueId::Lease(l) => OwnerId::Lease(l),
+        }
+    }
+}
+
+/// Scheduling policy chosen by `--sched`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedMode {
+    Fifo,
+    Easy,
+    Group,
+}
+
+impl SchedMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fifo => "fifo",
+            Self::Easy => "easy",
+            Self::Group => "group",
+        }
+    }
+}
+
+/// Priority class name and weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorityClass {
+    Interactive,
+    Gate,
+    Background,
+}
+
+impl PriorityClass {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "interactive" => Some(Self::Interactive),
+            "gate" => Some(Self::Gate),
+            "background" => Some(Self::Background),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Gate => "gate",
+            Self::Background => "background",
+        }
+    }
+
+    /// Lower rank goes first (0 = interactive, 1 = gate, 2 = background).
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Interactive => 0,
+            Self::Gate => 1,
+            Self::Background => 2,
+        }
+    }
+
+    /// Water-filling weight for leases (matching v0.5.0: interactive 4, gate 2, background 1).
+    pub fn weight(self) -> u32 {
+        match self {
+            Self::Interactive => 4,
+            Self::Gate => 2,
+            Self::Background => 1,
+        }
+    }
+}
+
+/// Why the feedback pool controller chose its current target (#45-14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolReason {
+    Nominal,
+    CompetingShare,
+    Floor,
+    BandHold,
+}
+
+impl PoolReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nominal => "nominal",
+            Self::CompetingShare => "competing_share",
+            Self::Floor => "floor",
+            Self::BandHold => "band_hold",
+        }
+    }
+}
+
+/// How an EASY / group backfill was admitted behind a reserved head (#45).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackfillKind {
+    OnTime,
+    Spare,
+    Unused,
+}
+
+impl BackfillKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OnTime => "on_time",
+            Self::Spare => "spare",
+            Self::Unused => "unused",
+        }
+    }
+}
+
+/// Why a waiting task is blocked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReason {
+    Cpu,
+    Mem,
+    Reservation,
+    Backstop,
+    Priority,
+    Unknown,
+}
+
+impl BlockReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Mem => "mem",
+            Self::Reservation => "reservation",
+            Self::Backstop => "backstop",
+            Self::Priority => "priority",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Engine configuration frozen at server start (recorded in `ServerStartHeader` and `server_start`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EngineConfig {
+    pub version: String,
+    pub protocol: u32,
+    pub pid: u32,
+    pub sched: SchedMode,
+    pub charge_rule: ChargeRule,
+    pub cpus_nominal: usize,
+    pub reserve: usize,
+    pub feedback: bool,
+    pub baseline: f64,
+    pub mem_budget_mb: usize,
+    #[serde(default)]
+    pub initial_mem_avail_mb: usize,
+    pub idle_exit_s: u64,
+    pub governed_share_floor: usize,
+    pub shrink_dwell: u32,
+    pub grow_dwell: u32,
+    pub band: usize,
+    pub ema_alpha: f64,
+}
+
+impl EngineConfig {
+    pub fn new(cpus_nominal: usize, mem_budget_mb: usize) -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol: crate::identity::PROTOCOL,
+            pid: 0,
+            sched: SchedMode::Group,
+            charge_rule: ChargeRule::V1Peak,
+            cpus_nominal: cpus_nominal.max(1),
+            reserve: 1,
+            feedback: true,
+            baseline: 0.0,
+            mem_budget_mb,
+            initial_mem_avail_mb: mem_budget_mb,
+            idle_exit_s: 300,
+            governed_share_floor: (cpus_nominal / 2).max(1),
+            shrink_dwell: 5,
+            grow_dwell: 15,
+            band: 2,
+            ema_alpha: 0.095,
+        }
+    }
+}
+
+/// Versioned header opening every per-instance `inputs-*.jsonl` stream for replay.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ServerStartHeader {
+    pub trace_schema_version: u32,
+    pub scheduler_version: String,
+    pub charge_rule: ChargeRule,
+    pub start_wall_ms: u64,
+    pub config: EngineConfig,
+}
+
+pub const TRACE_SCHEMA_VERSION: u32 = 1;

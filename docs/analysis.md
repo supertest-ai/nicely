@@ -30,12 +30,15 @@ They're scheduled by the wrapper they run under, which sends their record up to 
 | `est_ms`, `est_mem_mb` | The history's estimates when it asked: expected duration (0 = unknown), and memory (per worker if it asked per worker, else for the whole task; null = no history). |
 | `ran` | It was granted and started. False: it gave up (or was killed) while queued. |
 | `width`, `mem_mb` | **The width it actually ran at** (the `{cpus}` it got) and the memory granted. Width varies naturally with the load, so `width` against `duration_ms` is how speedup curves can be learned. |
+| `charge_mc`, `charge_rule` | Millicores charged against the CPU pool (`1000` = 1 core) and the rule used (`v0_whole` or `v1_peak`). Under `v1_peak` (default), a task with learned CPU peak is charged `clamp(ceil_50(peak_mc), 50, width * 1000)` and ratcheted upward if a live burst exceeds its charge; otherwise it is charged `width * 1000`. `null` for nested or unrun tasks. |
+| `pool_at_grant`, `free_at_grant`, `free_mc_at_grant`, `behind`, `room_cpus`, `room_mc`, `mem_room_mb`, `mem_budget_mb`, `mem_floor_cpus`, `share`, `cap`, `cap_reason`, `backfill_kind`, `head_reserved_ms`, `hist_peak_mc`, `pred_ms`, `pred_knee` | Scheduling decision context at grant time (`cap_reason` in `declared`, `history_peak`, `memory_funded`, `pool`, `none`; `backfill_kind` in `on_time`, `spare`, `unused`). `null` for nested or unrun tasks. |
+| `decision` | Exact CPU and memory inputs to admission, including the history cap and backfill limits. This field stays in the local event log and reproduces the granted width and memory. It is null for nested and unrun tasks. |
 | `enforce` | `cgroup` (Linux systemd scope) or `watchdog` (polling; macOS, or nested tasks). |
 | `backfill` | It started ahead of the queue's head (EASY backfill). |
-| `wait_ms`, `wait_by` | Time queued, total and split by what held it: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback shrank the pool, or memory pressure), `priority` (a higher class held the head), `unknown` (before the first scheduling pass, a few ms), `parent` (a nested task, waiting for room in its parent's grant). |
+| `arrival_ms`, `wait_ms`, `wait_by` | Arrival timestamp (epoch ms) and time queued, total and split by what held it: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback shrank the pool, or memory pressure), `priority` (a higher class held the head), `unknown` (before the first scheduling pass, a few ms), `parent` (a nested task, waiting for room in its parent's grant). |
 | `start_ms`, `duration_ms` | When it was granted (epoch ms) and how long it held the grant. |
 | `peak_mb` | Measured peak memory: the scope's `memory.peak` on Linux, else the process tree's footprint. A nested task without a reported positive whole-MB peak records `null`. |
-| `cpu_ms` | The task tree's user + system CPU time: the scope's `cpu.stat` on Linux, else the process tree (own time plus reaped children's), never less than the kernel's count for the reaped command and the descendants it waited for. `cpu_ms / duration_ms` is the cores it used on average. Null in records written before it was measured, or for a nested task whose wrapper didn't report it. |
+| `cpu_ms`, `peak_mc` | The task tree's user + system CPU time (`cpu.stat` on Linux, else the process tree including reaped children), and its measured peak CPU utilization in millicores (`peak_mc`). `cpu_ms / duration_ms` is the cores it used on average. Null when not measured. |
 | `exit` | The command's exit code (128 + signal if a signal killed it); null if the wrapper died without saying. |
 | `oom` | Killed for exceeding its memory cap. |
 | `clean`, `reclaimed` | The wrapper said DONE; or it vanished, and the server took the grant back and stopped the task's process group. |
@@ -49,13 +52,28 @@ running and either its `moon` has exited or it has been idle for 10 minutes.
 
 ### `sample`: the machine, every 10 seconds
 
-`cpus_nominal`, `cpus_pool` (after the CPU-feedback backstop), `cpus_granted`; `cores_busy`
-(machine-wide), `cores_ours` (our tasks' trees) and `cores_outside`; `cores_yielding` (the
+`cpus_nominal`, `cpus_pool` (after the CPU-feedback backstop), `cpus_granted`, `pool_target`,
+`pool_reason` (`nominal`, `competing_share`, `floor`, `band_hold`), `pool_dwell`; `cores_busy`
+(machine-wide), `cores_ours` (our tasks' trees), `cores_outside`, `cores_yielding` (the
 part of the outside that ran at background or maintenance QoS, macOS only, not counted against the
-pool); `mem_budget_mb`,
+pool), and `cores_competing_ema`; `mem_budget_mb`,
 `mem_reserved_mb`, `mem_avail_mb`; `load1`; `psi_cpu_pct` (Linux PSI cpu some avg10, else null);
 `pressure` (the OS memory pressure level); `mem_backstop` (new memory grants are paused);
 `running` and `queued`.
+
+### `server_start`: once when the server starts
+
+`version`, `protocol`, `pid`, `sched` (`easy`, `fifo`, `group`), `charge_rule` (`v0_whole` or
+`v1_peak`), `feedback`, `reserve`, `baseline`, `mem_budget_mb`, `cpus_nominal`, `cpus_pool`,
+`pool_reason`, `governed_share_floor`, `idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and
+`ema_alpha`.
+
+### Replaying historical records
+
+`nicely replay FILE --events` reconstructs an approximate input stream from monthly event records. It
+uses the original finish timestamps, so policy changes can grant a different set of tasks. Use it
+to inspect grants and invariants. Comparing wait time requires a simulation that finishes the same
+work under each policy.
 
 ## Queries (DuckDB)
 
@@ -196,8 +214,9 @@ wrong type is dropped too, so no field can carry a label:
   `parent`. Numbers are kept only as numbers and booleans only as booleans. `class`, `enforce` and
   `pressure` are kept only with their documented values. `wait_by` keeps only the reasons listed,
   with numeric values. A null field is left out.
-- `kind` is kept for those kinds and `server_start`, which is sent as `t` and `kind` alone. Any
-  other kind is sent as `kind: other` with only `t`.
+- `kind` is kept for those kinds and `server_start` (which keeps its version, scheduler,
+  charge rule, pool/memory settings, and idle timeout, while dropping free-form fields like
+  `model`). Any other kind is sent as `kind: other` with only `t`.
 - `task`, `run` and `group` are kept only as strings, replaced by the SHA-256 of a salt followed by
   the label.
 - Anything else is dropped before it's queued: new fields, nested maps and lists, and the body

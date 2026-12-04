@@ -118,6 +118,7 @@ impl Env {
     fn status(&self) -> serde_json::Value {
         let out = Command::new(NICELY)
             .args(["status", "--json"])
+            .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
             .output()
             .unwrap();
@@ -498,6 +499,8 @@ raise SystemExit(7)
     let mut done = false;
     let mut exit = None;
     let mut cpu = None;
+    let mut peak_mc = None;
+    let mut order: Vec<&'static str> = Vec::new();
     for line in reader.lines() {
         let line = line.unwrap();
         if let Some(json) = line.strip_prefix("NESTED ") {
@@ -509,13 +512,19 @@ raise SystemExit(7)
             }
         } else if line == "DONE" {
             done = true;
+            order.push("DONE");
         } else if let Some(ms) = line.strip_prefix("CPU ") {
             cpu = ms.parse::<u64>().ok();
+            order.push("CPU");
+        } else if let Some(mc) = line.strip_prefix("PEAK_MC ") {
+            peak_mc = mc.parse::<u64>().ok();
+            order.push("PEAK_MC");
         } else if let Some(code) = line.strip_prefix("EXIT ") {
             exit = code
                 .split_whitespace()
                 .next()
                 .and_then(|code| code.parse::<i32>().ok());
+            order.push("EXIT");
         } else {
             panic!(
                 "unexpected upstream frame: {}",
@@ -526,6 +535,8 @@ raise SystemExit(7)
     assert_eq!(child.wait_with_output().unwrap().status.code(), Some(7));
     assert_eq!((frames, relayed, done, exit), (6, 3, true, Some(7)));
     assert!(cpu.is_some(), "the wrapper reports its task's CPU time");
+    assert!(peak_mc.is_some(), "the wrapper reports its task's peak_mc");
+    assert_eq!(order, vec!["DONE", "CPU", "PEAK_MC", "EXIT"]);
 }
 
 #[test]
@@ -588,4 +599,40 @@ fn the_machine_is_sampled_when_the_server_starts() {
     let s = &e.records("sample")[0];
     assert_eq!(s["cpus_pool"], 3);
     assert!(s["load1"].as_f64().is_some());
+    // #45-14 decision context fields on sample records:
+    assert_eq!(s["pool_target"], 3, "{s}");
+    assert_eq!(s["pool_reason"], "nominal", "{s}");
+    assert!(s.get("cores_competing_ema").is_some(), "{s}");
+    assert!(s.get("pool_dwell").is_some(), "{s}");
+}
+
+#[test]
+fn a_server_records_its_version_and_settings_once_when_it_starts() {
+    let e = Env::new(
+        "sstart",
+        &["--pool", "4", "--reserve", "2", "--sched", "group"],
+    );
+    until(30, "server_start", || !e.records("server_start").is_empty());
+    let starts = e.records("server_start");
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let s = &starts[0];
+    assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(s["protocol"], 1);
+    assert_eq!(s["sched"], "group");
+    assert_eq!(s["cpus_nominal"], 4);
+    assert_eq!(s["cpus_pool"], 4);
+    assert_eq!(s["reserve"], 2);
+    assert_eq!(s["pool_reason"], "nominal");
+    assert_eq!(s["governed_share_floor"], 2);
+}
+
+#[test]
+fn the_last_sched_flag_sets_the_mode_the_server_runs_and_records() {
+    let e = Env::new(
+        "last-sched",
+        &["--pool", "4", "--sched", "group", "--sched", "fifo"],
+    );
+    until(30, "server_start", || !e.records("server_start").is_empty());
+    let s = &e.records("server_start")[0];
+    assert_eq!(s["sched"], "fifo", "{s}");
 }

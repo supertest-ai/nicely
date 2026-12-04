@@ -49,7 +49,14 @@ pub fn path() -> PathBuf {
 fn parse(text: &str) -> Result<Config, String> {
     toml::from_str(text).map_err(|e| {
         let at = e.span().map_or(String::new(), |s| {
-            format!(" (line {})", text[..s.start].matches('\n').count() + 1)
+            format!(
+                " (line {})",
+                text.as_bytes()[..s.start.min(text.len())]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1
+            )
         });
         format!("{}{at}", e.message().trim())
     })
@@ -75,6 +82,13 @@ pub fn load() -> &'static Config {
             Config::default()
         })
     })
+}
+
+pub fn serve_args() -> String {
+    match std::env::var_os("NICELY_SERVE_ARGS") {
+        Some(args) => args.into_string().unwrap_or_default(),
+        None => load().serve.clone().unwrap_or_default(),
+    }
 }
 
 /// Whether to govern: NICELY when set (only `1` governs), else the file's `govern`, else off.

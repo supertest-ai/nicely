@@ -3,7 +3,7 @@
 //! shell that never loaded NICELY (an agent's) still governs.
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
@@ -34,6 +34,7 @@ impl Dir {
             .env_remove("NICELY")
             .env_remove("NICELY_SERVE_ARGS")
             .env("XDG_CONFIG_HOME", self.0.join("cfg"))
+            .env("HOME", &self.0)
             .env("NICELY_SOCK", self.0.join("s"))
             .env("XDG_RUNTIME_DIR", &self.0)
             .env("XDG_STATE_HOME", &self.0)
@@ -49,9 +50,16 @@ impl Dir {
     /// A server the test starts itself, listening once this returns.
     fn serve(&self, args: &[&str]) -> Child {
         let mut c = self.cmd(&["serve"]);
-        let server = c.args(args).spawn().unwrap();
+        let mut server = c.args(args).stderr(Stdio::piped()).spawn().unwrap();
         let t = Instant::now();
         while !self.0.join("s").exists() {
+            if server.try_wait().unwrap().is_some() {
+                let out = server.wait_with_output().unwrap();
+                panic!(
+                    "server exited before listening: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
             assert!(
                 t.elapsed() < Duration::from_secs(30),
                 "hang guard: no socket"
@@ -119,7 +127,7 @@ fn govern_true_with_nicely_unset_asks_the_server() {
 #[test]
 fn nicely_set_to_anything_but_1_overrides_govern_true() {
     let d = Dir::new("env-off", "govern = true\n");
-    for v in ["0", ""] {
+    for v in ["0", "", "yes"] {
         let (width, err) = d.width(d.cmd(&[]).env("NICELY", v));
         assert_eq!(width, "8", "NICELY={v:?}: off, at the top of the range");
         assert_eq!(err, "", "NICELY={v:?}: silent");
@@ -140,23 +148,38 @@ fn govern_false_or_no_govern_is_off() {
 
 #[test]
 fn a_malformed_file_warns_once_and_runs_ungoverned() {
-    let d = Dir::new("bad", "govern = tru\nserve = \"--pool 3\"\n");
-    let (width, err) = d.width(&mut d.cmd(&[]));
-    assert_eq!(width, "8", "ungoverned: {err}");
-    assert_eq!(err.lines().count(), 1, "one warning: {err}");
-    assert!(err.contains(&d.config()), "names the file: {err}");
-    assert!(err.contains("line 1"), "says where: {err}");
-    assert_eq!(d.server_pid(), None, "no server was started");
-    // With NICELY set the file isn't read, so it isn't warned about.
-    let (width, err) = d.width(d.cmd(&[]).env("NICELY", "0"));
-    assert_eq!((width.as_str(), err.as_str()), ("8", ""));
+    for (config, line) in [
+        ("govern = tru\nserve = \"--pool 3\"\n", "line 1"),
+        ("govern = true\nserve = [\"--pool\", \"2\"]\n", "line 2"),
+    ] {
+        let d = Dir::new("bad", config);
+        let (width, err) = d.width(&mut d.cmd(&[]));
+        assert_eq!(width, "8", "ungoverned: {err}");
+        assert_eq!(err.lines().count(), 1, "one warning: {err}");
+        assert!(err.contains(&d.config()), "names the file: {err}");
+        assert!(err.contains(line), "says where: {err}");
+        assert_eq!(d.server_pid(), None, "no server was started");
+
+        let (width, err) = d.width(d.cmd(&[]).env("NICELY", "0"));
+        assert_eq!((width.as_str(), err.as_str()), ("8", ""));
+        let (width, err) = d.width(
+            d.cmd(&[])
+                .env("NICELY", "1")
+                .env("NICELY_SERVE_ARGS", "--pool 2"),
+        );
+        assert_eq!((width.as_str(), err.as_str()), ("2", ""));
+    }
 }
 
 #[test]
 fn nicely_serve_args_when_set_beats_serve() {
-    let d = Dir::new("serve-env", "govern = true\nserve = \"--pool 3\"\n");
-    let (width, err) = d.width(d.cmd(&[]).env("NICELY_SERVE_ARGS", "--pool 2"));
-    assert_eq!(width, "2", "{err}");
+    for (args, width) in [("--pool 2", "2"), ("", "8")] {
+        let d = Dir::new("serve-env", "govern = true\nserve = \"--pool 3\"\n");
+        let (granted, err) = d.width(d.cmd(&[]).env("NICELY_SERVE_ARGS", args));
+        assert_eq!(granted, width, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert!(d.server_pid().is_some(), "the wrapper was governed");
+    }
 }
 
 /// End to end, from the file alone: no NICELY, no NICELY_SERVE_ARGS. The wrapper starts a server
@@ -218,9 +241,23 @@ fn status_reports_where_governing_comes_from() {
             "NICELY={nicely:?}"
         );
         let text = run(nicely, &["status"]);
-        assert!(text.lines().any(|l| l == line), "{line:?} in:\n{text}");
+        assert_eq!(text.lines().last(), Some(line.as_str()), "{text}");
     }
+    let governing = || {
+        let snap: serde_json::Value =
+            serde_json::from_str(&run(None, &["status", "--json"])).unwrap();
+        snap["governing"].clone()
+    };
+    fs::write(&path, "govern = false\n").unwrap();
+    assert_eq!(
+        governing(),
+        serde_json::json!({"on": false, "from": "config"})
+    );
     fs::remove_file(&path).unwrap();
+    assert_eq!(
+        governing(),
+        serde_json::json!({"on": false, "from": "default"})
+    );
     let text = run(None, &["status"]);
     assert!(
         text.lines().any(|l| l == "governing: off (default)"),
