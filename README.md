@@ -63,10 +63,14 @@ the whole machine is doing.
   asking for one width (`--cpus 4`) is rigid: it waits for all of it. A range's memory follows the
   width it got, never less than its minimum's; a single width keeps the memory of its declared
   width even when narrowed (below), so a command that ignores `{cpus}` runs slower, not killed.
-- **Learned widths.** Each run records its CPU time. A grant is capped at the cores the task's
-  history says it uses (CPU time over wall time, the highest of its recent runs, plus 25%, as for
-  memory), never below its minimum: a test suite that only ever keeps 2 cores busy isn't handed
-  10. A run that uses all it was given raises the cap by a quarter next time.
+- **Learned widths.** Each run records its CPU time and the most cores it kept busy at once (over
+  1 s windows, as the feedback loop measures load). A grant is capped at that peak plus 25%, as
+  for memory, from a run that had more workers than it used; never below its minimum: a test
+  suite that never keeps more than 2 cores busy isn't handed 10. A run that kept every worker busy
+  says nothing about how many more it could use, so it lifts the cap, unless a wider run got past
+  its width and stopped short. So a suite with serial phases that once started narrow, or a
+  streak of no-op builds, doesn't hold the next full run narrow. Expected durations are taken at
+  the cores a task uses on average, and scaled to the width it gets.
 - **EASY backfilling** (Lifka 1995). Tasks start in order while each one's minimum fits. When the
   head of the queue's doesn't, it gets a reservation: the earliest time, from running tasks'
   expected ends, by which enough CPUs and memory come back. A later task may start now, at the
@@ -245,11 +249,13 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   pays off when memory or contention would otherwise fail runs. In our tests that was three
   concurrent full checks on a 24-core, 12 GB budget: ungoverned and simply-gated runs failed
   almost every time with OOM kills, and governed runs failed none, but each one took longer.
-- **Knees are declared by hand**, and only capped by measurement: the learned cap is average
-  cores, which understates a task with serial phases and parallel bursts. The event record has
-  width against duration to measure knees with.
-- **Starting narrow is final.** A task that starts at its minimum because that's what's free stays
-  there after more CPUs come back. A range's bottom is what it may be started at.
+- **Knees are declared by hand**, and only capped by measurement: the learned cap is the peak
+  over 1 s windows, so a burst shorter than that is missed. On macOS without a cgroup, CPU time of
+  processes that exited without being waited for leaves the sum, so peaks of short-lived workers
+  read low. The event record has width against duration to measure knees with.
+- **Starting narrow is final for that run.** A task that starts at its minimum because that's what's
+  free stays there after more CPUs come back (its next run gets its width back). A range's bottom
+  is what it may be started at.
 - **Backfilling needs duration history.** A task's first run never jumps the head on time.
 - **macOS memory enforcement is polling:** overshoot ≤ allocation rate × ~200 ms, at about 1.4% of
   a core per task.
