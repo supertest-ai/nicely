@@ -3726,6 +3726,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_an_interactive_lease_takes_comes_off_what_the_head_leaves() {
+        let (_g, dir) = rt_dir("t7");
+        let (mut s, mut p) = (easy(8, 10_000), vec![]);
+        s.reserve = 1;
+        easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 4, 0, 20, Some(0));
+        add_lease(&mut s, &mut p, 3, 0, 2); // interactive: 1 on credit
+        pass(&mut s);
+        assert_eq!((s.leases[&3].granted, s.free), (1, -1));
+        easy_task(&mut s, &mut p, 4, 1, 6, 0, 30, None); // head: 7 back when 2 ends, 1 spare
+        add_lease(&mut s, &mut p, 5, 2, 1);
+        pass(&mut s);
+        assert!(!running(&s, 4) && !s.leases[&5].active());
+        s.end_task(1); // 3 free: the interactive lease grows by 1, which leaves the head no spare
+        pass(&mut s);
+        assert_eq!(s.leases[&3].granted, 2);
+        assert!(
+            !s.leases[&5].active(),
+            "a lease took the spare the interactive one used"
+        );
+        s.end_task(2);
+        pass(&mut s);
+        assert!(
+            running(&s, 4),
+            "the head didn't start when its CPUs came back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_the_pool_shrinks_a_lease_takes_only_what_the_head_leaves_now() {
+        let (_g, dir) = rt_dir("t8");
+        let (mut s, mut p) = (easy(10, 10_000), vec![]);
+        for (id, cpus, est) in [(1, 3, 10), (2, 1, 20), (3, 3, 30), (4, 3, 40)] {
+            easy_task(&mut s, &mut p, id, 1, cpus, 0, est, Some(0));
+        }
+        easy_task(&mut s, &mut p, 5, 1, 4, 0, 30, None); // head: reserved for when 2 ends
+        pass(&mut s);
+        s.end_task(3); // early: the head fits when 1 ends, with 2 spare
+        pass(&mut s);
+        add_lease(&mut s, &mut p, 6, 2, 1);
+        s.resize(8); // 1 free, and the head now fits with none spare when 1 ends
+        pass(&mut s);
+        assert!(
+            !s.leases[&6].active(),
+            "a lease took spare from the old pool"
+        );
+        s.end_task(1);
+        pass(&mut s);
+        assert!(
+            running(&s, 5),
+            "the head didn't start when its CPUs came back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn easy_lets_any_task_use_what_the_head_will_not_need() {
         let (mut s, mut p) = (easy(6, 10_000), vec![]);
         easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0));
