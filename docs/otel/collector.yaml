@@ -7,6 +7,9 @@ receivers:
     include: ["${env:HOME}/.local/state/nicely/events-*.jsonl"]
     start_at: beginning
     storage: file_storage
+    # The offsets in storage keep each file's first bytes to recognise it. Every line starts
+    # {"t":<13 digits>, so the minimum, 16 bytes, holds no label.
+    fingerprint_size: 16
     operators:
       - type: json_parser
         parse_ints: true
@@ -21,6 +24,7 @@ extensions:
   file_storage:
     directory: ${env:HOME}/.local/state/otelcol/storage
     create_directory: true
+    directory_permissions: "0700"
 
 processors:
   resource_detection:
