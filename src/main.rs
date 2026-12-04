@@ -4310,6 +4310,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn when_memory_falls_a_backfills_release_counts_when_the_head_needs_it() {
+        // 10 CPUs, 1100 MB free: holders of 100 MB (back at 10 s) and 300 MB (at 30 s); the head
+        // needs 1000 MB: reserved at 10 s, and a 200 MB task due at 20 s backfills into its spare.
+        // Then outside load takes 150 MB: the head now needs that task's memory too, so it fits at
+        // 20 s, not 30, and a task due at 25 s waits rather than delay it.
+        let (mut s, mut p) = (easy(10, 10_000), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        s.os_avail_mb = || 1100;
+        easy_task(&mut s, &mut p, 1, 1, 2, 100, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 2, 300, 30, Some(0));
+        easy_task(&mut s, &mut p, 3, 1, 7, 1000, 40, None);
+        easy_task(&mut s, &mut p, 4, 1, 1, 200, 20, None);
+        s.schedule_tasks();
+        assert!(running(&s, 4) && !running(&s, 3));
+        s.os_avail_mb = || 750; // its 200 MB in use, and 150 MB more outside
+        easy_task(&mut s, &mut p, 5, 1, 1, 100, 25, None);
+        s.schedule_tasks();
+        assert_eq!(
+            s.head.and_then(|h| h.1),
+            Some(t0 + Duration::from_secs(20)),
+            "the head fits when the backfill ends"
+        );
+        assert!(!running(&s, 5), "it would end after the head's start");
+    }
+
+    #[test]
     fn cpus_released_at_one_moment_count_together() {
         let (mut s, mut p) = (grouped(8), vec![]);
         let at = Instant::now();
