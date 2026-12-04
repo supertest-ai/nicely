@@ -3158,7 +3158,7 @@ pub(crate) mod tests {
     ) -> Vec<(usize, usize)> {
         let mut changes = vec![];
         for i in 0..n {
-            if let Some(p) = c.step(ambient, idle, *pool) {
+            if let Some(p) = c.step(ambient, idle, 0.0, 0, *pool) {
                 changes.push((i, p));
                 *pool = p;
             }
@@ -3204,7 +3204,7 @@ pub(crate) mod tests {
         for i in 0..2000 {
             x = x.wrapping_mul(1103515245).wrapping_add(12345);
             let noise = ((x >> 16) % 31) as f64 / 10.0 - 1.5;
-            if let Some(p) = c.step(3.0 + noise, 0.0, pool) {
+            if let Some(p) = c.step(3.0 + noise, 0.0, 0.0, 0, pool) {
                 changes.push((i, p));
                 pool = p;
             }
@@ -3228,7 +3228,7 @@ pub(crate) mod tests {
             } else {
                 1.0
             };
-            assert_eq!(c.step(a, 0.0, pool), None, "sample {i}");
+            assert_eq!(c.step(a, 0.0, 0.0, 0, pool), None, "sample {i}");
         }
         assert_eq!(pool, 14);
     }
@@ -3240,18 +3240,50 @@ pub(crate) mod tests {
         assert!(drive(&mut c, &mut pool, 2.5, 0.0, 120).is_empty());
     }
 
+    /// `drive` with governed work using `ours` cores of the `granted` CPUs it holds.
+    fn drive_held(
+        c: &mut Ctl,
+        pool: &mut usize,
+        (ambient, idle, ours, granted): (f64, f64, f64, usize),
+        n: usize,
+    ) -> Vec<(usize, usize)> {
+        (0..n)
+            .filter_map(|i| {
+                let p = c.step(ambient, idle, ours, granted, *pool)?;
+                *pool = p;
+                Some((i, p))
+            })
+            .collect()
+    }
+
     #[test]
-    fn outside_load_on_a_machine_with_idle_cores_never_shrinks_the_pool() {
-        // 5 cores of outside load, 4 cores idle: no one waits for a CPU, so the outside's use costs
-        // governed work nothing, however long it lasts.
+    fn outside_load_costs_nothing_while_governed_tasks_leave_cores_idle() {
+        // 14 cores: 5 outside, 10 CPUs granted using 5 cores, 4 idle. No one waits for a CPU, and
+        // the cores the outside uses are ones governed tasks hold but don't use.
         let mut c = Ctl::new(14, 0.0);
         assert!(!c.contended(), "a server starts from an idle machine");
         let mut pool = 14;
-        assert!(drive(&mut c, &mut pool, 5.0, 4.0, 600).is_empty());
+        assert!(drive_held(&mut c, &mut pool, (5.0, 4.0, 5.0, 10), 600).is_empty());
         assert_eq!(pool, 14);
         // Under a core idle is contention: then the outside gets what it uses, as before.
-        drive(&mut c, &mut pool, 5.0, 0.5, 120);
+        drive_held(&mut c, &mut pool, (5.0, 0.5, 5.0, 10), 120);
         assert_eq!(pool, 9);
+    }
+
+    #[test]
+    fn work_that_uses_what_it_holds_gets_the_share_that_the_outside_leaves() {
+        // 14 cores, 5 outside: governed work that keeps its CPUs busy can use 9 without making
+        // anyone wait, idle or not. Nothing held yet counts the same: a CPU granted is a core used.
+        for (ours, granted) in [(0.0, 0), (6.0, 6), (9.0, 9)] {
+            let mut c = Ctl::new(14, 0.0);
+            let mut pool = 14;
+            let idle = 14.0 - 5.0 - ours;
+            drive_held(&mut c, &mut pool, (5.0, idle, ours, granted), 120);
+            assert_eq!(pool, 9, "{ours} of {granted}");
+            // Steady demand: it stays there.
+            let ch = drive_held(&mut c, &mut pool, (5.0, idle, ours, granted), 600);
+            assert!(ch.is_empty(), "{ours} of {granted}: {ch:?}");
+        }
     }
 
     #[test]
@@ -3275,12 +3307,11 @@ pub(crate) mod tests {
         let mut pool = 14;
         drive(&mut c, &mut pool, 5.0, 0.0, 120);
         assert_eq!(pool, 9);
-        // Governed tasks use less than they hold, and 3 cores go idle: the pool grows by what is
-        // idle (no faster than growth's dwell), though the outside still uses its 5.
-        let ch = drive(&mut c, &mut pool, 5.0, 3.0, 300);
+        // Governed tasks use 6 cores of the 9 they hold, and 3 go idle: at 2/3 of a core per CPU,
+        // 4.5 more CPUs fit them (no faster than growth's dwell), though the outside keeps its 5.
+        let ch = drive_held(&mut c, &mut pool, (5.0, 3.0, 6.0, 9), 300);
         assert!(ch[0].0 + 1 >= GROW_DWELL as usize, "{ch:?}");
-        assert_eq!(ch[0].1, 12, "{ch:?}");
-        assert_eq!(pool, 14);
+        assert_eq!(ch, [(ch[0].0, 13)]);
     }
 
     #[test]
@@ -3849,7 +3880,7 @@ pub(crate) mod tests {
     fn outside_load(s: &mut Server, outside: f64, secs: usize) {
         for _ in 0..secs {
             // Outside load here contends for the machine: no core is left idle.
-            if let Some(p) = s.ctl.step(outside, 0.0, s.pool) {
+            if let Some(p) = s.ctl.step(outside, 0.0, 0.0, 0, s.pool) {
                 s.resize(p);
             }
         }

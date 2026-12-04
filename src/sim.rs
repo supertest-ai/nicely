@@ -314,12 +314,14 @@ fn scenario_fed(
         if let Some(o) = outside.filter(|_| next_tick <= t) {
             let (ours, competing, yielding) = acc;
             let busy = ours + competing + yielding;
+            let held = (s.pool as isize - s.free).max(0) as usize;
             let step = match o.arm {
-                Arm::Share => s.ctl.step(busy - ours, 0.0, s.pool),
-                Arm::Subtract => s.ctl.step(competing, 0.0, s.pool),
-                Arm::Gate => s
-                    .ctl
-                    .step(competing, cores as f64 - busy + yielding, s.pool),
+                Arm::Share => s.ctl.step(busy - ours, 0.0, ours, held, s.pool),
+                Arm::Subtract => s.ctl.step(competing, 0.0, ours, held, s.pool),
+                Arm::Gate => {
+                    let idle = cores as f64 - busy + yielding;
+                    s.ctl.step(competing, idle, ours, held, s.pool)
+                }
             };
             if let Some(p) = step {
                 s.resize(p);
