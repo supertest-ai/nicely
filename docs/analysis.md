@@ -175,22 +175,33 @@ the case the CPU-feedback backstop is for: it shrinks the pool to no less than h
 (otelcol-contrib 0.166.0 or later) that tails the event files and sends every line as an OTLP log
 record, with no change to nicely. CI runs it against a pinned otelcol-contrib
 (`tests/otel/check.py`). It reads `$XDG_STATE_HOME/nicely` (default `~/.local/state/nicely`), and
-each record's timestamp is `t`. The attributes are an allowlist:
+each record's timestamp is `t`. The attributes are an allowlist of exact keys, and a value of the
+wrong type is dropped too, so no field can carry a label:
 
 - For `task`, `run_start`, `run_finish` and `sample`, the fields listed above, except `thread` and
-  `parent`. `wait_by` becomes `wait_by.cpu`, `wait_by.mem` and so on.
-- For any other kind (`server_start`, or one added later), only `t` and `kind`.
-- `task`, `run` and `group` are replaced by the SHA-256 of a salt followed by the label.
-- Anything else is dropped before it's queued: new fields, anything nested inside an unknown map
-  or list, and the body (the raw line). A new field isn't sent until it's added to the allowlist.
+  `parent`. Numbers are kept only as numbers and booleans only as booleans. `class`, `enforce` and
+  `pressure` are kept only with their documented values. `wait_by` keeps only the reasons listed,
+  with numeric values. A null field is left out.
+- `kind` is kept for those kinds and `server_start`, which is sent as `t` and `kind` alone. Any
+  other kind is sent as `kind: other` with only `t`.
+- `task`, `run` and `group` are kept only as strings, replaced by the SHA-256 of a salt followed by
+  the label.
+- Anything else is dropped before it's queued: new fields, nested maps and lists, and the body
+  (the raw line). A new field, value or kind isn't sent until it's added to the allowlist.
 
 The resource has `os.type`, and `host.name` (the OS's name, not looked up in DNS) hashed with the
-same salt. A line that isn't JSON, or has no valid `t`, is dropped without being logged. Don't run
-the Collector with debug logging, which does print such a line.
+same salt. A line that isn't JSON, or has no valid `t`, is dropped without being logged.
 
-File offsets and the export queue are kept in `~/.local/state/otelcol/storage`. Each file is
-recognised by its first 16 bytes, which hold only the timestamp, and the queue holds records that
-are already hashed. The directory is created `0700`; if it existed before, `chmod 700` it.
+The Collector logs at `warn`: at `info`, resource detection logs the plain host name. **Never run
+it at `debug`**, which logs the host name, raw lines with their labels, and the OTTL statements
+with the salt expanded. A salt that has appeared in a debug log must be replaced. If it's a shared
+salt, every installation using it is exposed, and they all need the new one.
+
+File offsets and the export queue are kept in `~/.local/state/otelcol/storage`. The queue holds
+records that are already hashed. Each file is recognised by its first 16 bytes. nicely's server
+always starts a line with `{"t":` and the timestamp, so for files it writes those bytes hold no
+label. A file whose first line was written by something else could leave up to 16 bytes of that
+line there. The directory is created `0700`; if it existed before, `chmod 700` it.
 
 ### The salt
 
