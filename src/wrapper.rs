@@ -290,6 +290,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         return rc;
     }
     let conn = match UnixStream::connect(&target) {
+        Ok(s) if !nested && !handed => {
+            // A server may have started after the lookup above.
+            if let Some(id) = other_server(&target) {
+                drop(s);
+                return exec_server_binary(&id);
+            }
+            Ok(s)
+        }
         Ok(s) => Ok(s),
         Err(e) if nested => Err(e),
         Err(_) => match autostart(&target, handed) {
