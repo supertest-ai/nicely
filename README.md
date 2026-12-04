@@ -58,8 +58,12 @@ the whole machine is doing.
 
 `nicely serve --sched group` is the recommended mode:
 
-- **Work-conserving.** A task asking for a range (`--cpus 2..8`) starts at the widest width that
-  fits, as soon as its minimum does, rather than leave free CPUs idle waiting for its top. A task
+- **Shares.** A task asking for a range (`--cpus 2..8`) starts as soon as its minimum fits, rather
+  than wait for its top. What's free is shared run by run, in the queue's order (oldest run
+  first): each of a run's waiting tasks whose minimum fits gets it, then the CPUs left go one at a
+  time to the narrowest of them until each is at its knee (below), then to the next run. Speedup is
+  sublinear, so CPUs spread over a run's tasks finish it sooner than one task taking them all, and
+  an older run's tasks still take theirs first. Under `--sched easy` the queue shares as one. A task
   asking for one width (`--cpus 4`) is rigid: it waits for all of it. A range's memory follows the
   width it got, never less than its minimum's; a single width keeps the memory of its declared
   width even when narrowed (below), so a command that ignores `{cpus}` runs slower, not killed.
@@ -73,12 +77,19 @@ the whole machine is doing.
   run narrow. A task's expected duration at a width is its history's serial time plus its
   parallel work over that width (Amdahl), both split out of each run's wall and CPU time so that
   a narrower width is never expected faster than it can be, and never spread wider than its runs
-  were seen to; each run is judged on its own, and the longest wins. Only runs that finished
+  were seen to; each run is judged on its own, and the longest wins. To compare widths, each run
+  also says how long narrower widths than its own take, and wider ones only if it kept every
+  worker busy; a width is judged by the runs at least that wide. A range is granted no wider than
+  its knee: the narrowest width its history says is as fast as its widest, so the CPUs past it go to
+  other tasks. Only runs that finished
   count: one that exited nonzero, died of a signal or was told to stop is recorded as failed, and
   says nothing about how long it takes, what it can use, or that its memory fits (its peak still
   counts as a floor, beside a finished run's or a kill's).
-- **EASY backfilling** (Lifka 1995). Tasks start in order while each one's minimum fits. When the
-  head of the queue's doesn't, it gets a reservation: the earliest time, from running tasks'
+- **EASY backfilling** (Lifka 1995). Tasks start in order while each one's minimum fits. A head
+  whose history says a wider width coming back later finishes it sooner than its share now waits for
+  that width (Cirne & Berman's moldable choice), and nothing behind it may narrow it meanwhile;
+  only tasks that end by then fill the CPUs it leaves. When the head of the queue's minimum doesn't
+  fit, it gets a reservation: the earliest time, from running tasks'
   expected ends, by which enough CPUs and memory come back. A later task may start now, at the
   widest width that fits, only if it's then expected to end before that time; or at the widest
   width that fits in what the head's minimum leaves then: if it runs on, the head still starts on
@@ -264,13 +275,19 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   pays off when memory or contention would otherwise fail runs. In our tests that was three
   concurrent full checks on a 24-core, 12 GB budget: ungoverned and simply-gated runs failed
   almost every time with OOM kills, and governed runs failed none, but each one took longer.
-- **Knees are declared by hand**, and only capped by measurement: the learned cap is the peak
-  over 1 s windows, so a burst shorter than that is missed. On macOS without a cgroup, CPU time of
+- **Knees are learned from the widths a task has run at.** Until its runs have been at several
+  widths, its knee is as coarse as they are, and a task whose runs never kept every worker busy is
+  never tried wider than its widest run. The learned cap is the peak over 1 s windows, so a burst
+  shorter than that is missed. On macOS without a cgroup, CPU time of
   processes that exited without being waited for leaves the sum, so peaks of short-lived workers
   read low. The event record has width against duration to measure knees with.
-- **Starting narrow is final for that run.** A task that starts at its minimum because that's what's
+- **Starting narrow is final for that run.** A task that starts at its share because that's what's
   free stays there after more CPUs come back (its next run gets its width back). A range's bottom
   is what it may be started at.
+- **Not strictly work-conserving.** A head that waits for a wider width leaves the CPUs free now
+  idle, except to tasks that end by then, and a share can leave CPUs a later arrival of the run
+  could have used taken by an earlier one. Both are judged by expected durations: a first run, with
+  none, gets its share at once.
 - **Backfilling on time needs duration history.** A first run only fills what the head's minimum
   leaves, so behind a single-width head that needs every returning CPU it waits; from a younger
   run than the head's, it fills only what the head can't use, so CPUs the head could use but
@@ -298,8 +315,12 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   in scheduling the IBM SP2 with backfilling", IEEE TPDS 12(6), 2001. Why one reservation, and why
   overestimated runtimes are fine.
 - W. Cirne and F. Berman, "Using moldability to improve the performance of supercomputer jobs",
-  JPDC 62(10), 2002. Choosing a job's width at start. Waiting for the width that finishes the head
-  soonest did no better than starting at what's free in our simulation, and left CPUs idle.
+  JPDC 62(10), 2002. Choosing a job's width at start: the head waits for the width that finishes
+  it soonest. On its own it did no better than starting at what's free in our simulation; with
+  shares and learned knees it finishes runs sooner.
+- C. McCann, R. Vaswani and J. Zahorjan, "A dynamic processor allocation policy for
+  multiprogrammed shared-memory multiprocessors", ACM TOCS 11(2), 1993. Equipartition: sharing
+  processors evenly among jobs whose speedup is sublinear.
 - A. Ghodsi et al., "Dominant Resource Fairness", NSDI 2011. Fair shares over CPU and memory
   together.
 - M. Chowdhury, Y. Zhong and I. Stoica, "Efficient coflow scheduling with Varys", SIGCOMM 2014. A run

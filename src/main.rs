@@ -1227,11 +1227,12 @@ impl Server {
         shares
     }
 
-    /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. Work-conserving: a
-    /// task never waits while CPUs it could use sit idle, unless starting it would delay the head,
-    /// or, for a task of a younger run or lower class, narrow it.
+    /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. A task waits while
+    /// CPUs it could use sit idle only if starting it would delay the head, or narrow it (for a
+    /// task of a younger run or lower class, or behind a head that waits by choice).
     ///
-    /// The head starts now, at the widest width that fits, whenever its minimum fits. Otherwise it
+    /// The head starts now, at the widest width within its share that fits, whenever its minimum
+    /// fits, unless it chooses to wait (below). Otherwise it
     /// gets a reservation: from a timeline of what comes back as running tasks end (Slurm-style, over
     /// CPUs and memory), the first point at which its minimum fits, at the widest width that fits
     /// then. A later task may start now at the widest width that fits if it is then expected to end
@@ -1248,9 +1249,12 @@ impl Server {
     /// waits, it counts as coming back after everything, so later passes never spend it again.
     ///
     /// Starting narrow can't be undone (a worker count is fixed for the run), but waiting for more
-    /// CPUs leaves the ones that are free unused. In the benchmark's simulation (src/sim.rs), heads
-    /// that waited when waiting would finish them sooner (Cirne & Berman's moldable choice) did no
-    /// better overall than this, and left CPUs idle.
+    /// CPUs leaves the ones that are free unused. So each task starts at most at its share of
+    /// what's free (`shares`), and a head whose history says a wider width at a later point of the
+    /// timeline finishes it sooner than now waits for it (Cirne & Berman's moldable choice). Then
+    /// nothing behind it may narrow it, only fill what it leaves if it ends by then. In the
+    /// benchmark's simulation (src/sim.rs) the choice alone did no better than starting at what's
+    /// free; with shares and learned knees it finishes runs sooner.
     fn schedule_easy(&mut self) {
         let avail = (self.os_avail_mb)();
         let ids = self.waiting_tasks();
