@@ -203,8 +203,15 @@ impl WorldState {
                     self.return_tokens_to_source(source, unwritten, delta);
                 }
             }
-            TokenSource::BorrowedFrom(OwnerId::Task(_)) => {
-                // Task width slots stay accounted under task.legacy_children.
+            TokenSource::BorrowedFrom(OwnerId::Task(task)) => {
+                if unwritten > 0
+                    && let Some(slots) = self
+                        .tasks
+                        .get_mut(&task)
+                        .and_then(|t| t.legacy_children.get_mut(&target))
+                {
+                    *slots = slots.saturating_sub(unwritten);
+                }
             }
             TokenSource::PoolRoot(root_lid) => {
                 if unwritten > 0 {
@@ -218,38 +225,97 @@ impl WorldState {
         }
     }
 
-    fn return_tokens_to_source(&mut self, source: TokenSource, n: usize, delta: &mut WorldDelta) {
+    fn debit_lease_lend(&mut self, owner: OwnerId, child: LeaseId, n: usize) {
+        if let OwnerId::Lease(parent) = owner
+            && let Some(parent) = self.leases.get_mut(&parent)
+            && let Some(bytes) = parent.lent_bytes.get_mut(&child)
+        {
+            *bytes = bytes.saturating_sub(n);
+            if *bytes == 0 {
+                parent.lent_bytes.remove(&child);
+            }
+        }
+    }
+
+    pub(crate) fn reclaim_lease_tokens(&mut self, mut lease: LeaseId, n: usize) {
+        while let Some(owner) = self.leases.get(&lease).and_then(|l| l.owner) {
+            match owner {
+                OwnerId::Lease(parent) => {
+                    self.debit_lease_lend(owner, lease, n);
+                    lease = parent;
+                }
+                OwnerId::Task(task) => {
+                    if let Some(slots) = self
+                        .tasks
+                        .get_mut(&task)
+                        .and_then(|t| t.legacy_children.get_mut(&lease))
+                    {
+                        *slots = slots.saturating_sub(n);
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(root) = self.leases.get_mut(&lease) {
+            root.root_charge_mc = root.root_charge_mc.saturating_sub((n as u64) * 1000);
+        }
+        self.repay_debt();
+    }
+
+    pub(crate) fn restore_fifo_tokens(&mut self, lease: LeaseId, n: usize) -> OpId {
+        let source = self.leases[&lease]
+            .owner
+            .map_or(TokenSource::PoolRoot(lease), |owner| {
+                // These tokens were already counted as delivered to this subtree. Move that
+                // reservation back into the write so only the delivered bytes are credited again.
+                self.debit_lease_lend(owner, lease, n);
+                TokenSource::BorrowedFrom(owner)
+            });
+        let op = self.alloc_op();
+        self.pending_ops.insert(
+            op,
+            PendingOp::PutTokens {
+                target: lease,
+                source,
+                requested: n,
+                is_initial_setup: false,
+            },
+        );
+        op
+    }
+
+    pub(super) fn return_tokens_to_source(
+        &mut self,
+        mut source: TokenSource,
+        n: usize,
+        delta: &mut WorldDelta,
+    ) {
         if n == 0 {
             return;
         }
-        match source {
-            TokenSource::BorrowedFrom(OwnerId::Lease(owner_lid)) => {
-                if let Some(owner) = self.leases.get_mut(&owner_lid) {
+        loop {
+            match source {
+                TokenSource::BorrowedFrom(OwnerId::Lease(lease)) => {
+                    let Some(owner) = self.leases.get(&lease) else {
+                        return;
+                    };
                     if owner.is_active() && !owner.done && !owner.cancelled {
-                        let put_op = self.alloc_op();
-                        self.pending_ops.insert(
-                            put_op,
-                            PendingOp::PutTokens {
-                                target: owner_lid,
-                                source: TokenSource::PoolRoot(owner_lid),
-                                requested: n,
-                                is_initial_setup: false,
-                            },
-                        );
-                        delta.immediate_puts.push((put_op, owner_lid, n));
+                        let op = self.restore_fifo_tokens(lease, n);
+                        delta.immediate_puts.push((op, lease, n));
+                        return;
+                    }
+                    if let Some(parent) = owner.owner {
+                        self.debit_lease_lend(parent, lease, n);
+                        source = TokenSource::BorrowedFrom(parent);
                     } else {
-                        owner.root_charge_mc =
-                            owner.root_charge_mc.saturating_sub((n as u64) * 1000);
-                        self.repay_debt();
+                        source = TokenSource::PoolRoot(lease);
                     }
                 }
-            }
-            TokenSource::BorrowedFrom(OwnerId::Task(_)) => {}
-            TokenSource::PoolRoot(root_lid) => {
-                if let Some(l) = self.leases.get_mut(&root_lid) {
-                    l.root_charge_mc = l.root_charge_mc.saturating_sub((n as u64) * 1000);
+                TokenSource::BorrowedFrom(OwnerId::Task(_)) => return,
+                TokenSource::PoolRoot(lease) => {
+                    self.reclaim_lease_tokens(lease, n);
+                    return;
                 }
-                self.repay_debt();
             }
         }
     }
@@ -292,24 +358,7 @@ impl WorldState {
         }
         match purpose {
             TakePurpose::ReclaimToPool => {
-                // Deduct reclaimed bytes from the root owner's pool charge immediately.
-                let root = self.root_owner_of(OwnerId::Lease(accounting_owner));
-                if let OwnerId::Lease(root_lid) = root
-                    && let Some(rl) = self.leases.get_mut(&root_lid)
-                {
-                    rl.root_charge_mc = rl.root_charge_mc.saturating_sub((n as u64) * 1000);
-                }
-                // Also decrement parent's lent_bytes if bytes were reclaimed directly from a child.
-                if let Some(OwnerId::Lease(plid)) = self.leases.get(&lease).and_then(|l| l.owner)
-                    && let Some(pl) = self.leases.get_mut(&plid)
-                    && let Some(b) = pl.lent_bytes.get_mut(&lease)
-                {
-                    *b = b.saturating_sub(n);
-                    if *b == 0 {
-                        pl.lent_bytes.remove(&lease);
-                    }
-                }
-                self.repay_debt();
+                self.reclaim_lease_tokens(lease, n);
             }
             TakePurpose::TransferToChild { .. } | TakePurpose::FundChildImplicit { .. } => {
                 // Keep `n` bytes charged as unassigned in-transit tokens so Layer 3 evaluates

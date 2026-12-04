@@ -466,26 +466,14 @@ impl WorldState {
                                 p.implicit = ImplicitSlot::SelfHeld;
                             }
                         } else if parent_funded_explicit {
-                            let return_to_active =
-                                self.leases.get_mut(&parent_id).is_some_and(|p| {
-                                    p.lent_implicit_from_explicit.remove(&lease);
-                                    p.is_active() && !p.done && !p.cancelled
-                                });
-                            if return_to_active {
-                                let op = self.alloc_op();
-                                self.pending_ops.insert(
-                                    op,
-                                    PendingOp::PutTokens {
-                                        target: parent_id,
-                                        source: TokenSource::PoolRoot(parent_id),
-                                        requested: 1,
-                                        is_initial_setup: false,
-                                    },
-                                );
-                                delta.immediate_puts.push((op, parent_id, 1));
-                            } else if let Some(p) = self.leases.get_mut(&parent_id) {
-                                p.root_charge_mc = p.root_charge_mc.saturating_sub(1000);
+                            if let Some(parent) = self.leases.get_mut(&parent_id) {
+                                parent.lent_implicit_from_explicit.remove(&lease);
                             }
+                            self.return_tokens_to_source(
+                                TokenSource::BorrowedFrom(OwnerId::Lease(parent_id)),
+                                1,
+                                delta,
+                            );
                         }
                     }
                     Some(OwnerId::Task(task_id)) => {

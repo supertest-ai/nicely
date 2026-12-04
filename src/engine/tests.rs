@@ -330,34 +330,6 @@ fn returned_nested_tokens_reach_the_live_ancestor_when_the_intermediate_closes()
 #[test]
 fn reclaiming_a_descendant_token_does_not_charge_the_survivor_for_it() {
     let (mut state, mut seq) = granted_nested_fifo_chain();
-    let op = state.world.alloc_op();
-    state.world.pending_ops.insert(
-        op,
-        PendingOp::TakeTokens {
-            fifo_lease: LeaseId(3),
-            accounting_owner: LeaseId(3),
-            purpose: crate::engine::world::TakePurpose::ReclaimToPool,
-            max: 1,
-        },
-    );
-    send(
-        &mut state,
-        &mut seq,
-        WireKind::TokensTaken {
-            op,
-            lease: LeaseId(3),
-            n: 1,
-        },
-    );
-    let effects = send(
-        &mut state,
-        &mut seq,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::Done,
-        },
-    );
-    drive_fifo_effects(&mut state, &mut seq, effects);
     let effects = request(
         &mut state,
         &mut seq,
@@ -365,6 +337,23 @@ fn reclaiming_a_descendant_token_does_not_charge_the_survivor_for_it() {
         None,
         want_frame(2, 2, PriorityClass::Gate, None),
     );
+    let (op, lease) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::TakeTokens {
+                op,
+                lease: LeaseId(3),
+                ..
+            } => Some((*op, LeaseId(3))),
+            _ => None,
+        })
+        .expect("the waiting task causes a reclaim from the grandchild");
+    send(
+        &mut state,
+        &mut seq,
+        WireKind::TokensTaken { op, lease, n: 1 },
+    );
+    let effects = remove_lease_fifo(&mut state, &mut seq, ConnId(1));
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Send {

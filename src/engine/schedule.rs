@@ -110,7 +110,7 @@ pub struct PlannedPut {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoutedTakeAction {
     /// Route `n` bytes directly back to the pool / unified queue (reducing root charge).
-    ReturnToPool { root: LeaseId, n: usize },
+    ReturnToPool { from: LeaseId, n: usize },
     /// Forward `n` bytes into an active child lease's FIFO.
     PutToChild {
         owner: LeaseId,
@@ -568,7 +568,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                 let refund_toks = (refund_mc / 1000) as usize;
                 if refund_toks > 0 {
                     plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
-                        root: root_lid,
+                        from: owner_lid,
                         n: refund_toks,
                     });
                     sim_free_mc += (refund_toks as i64) * 1000;
@@ -584,7 +584,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                 let excess = (projected_total - target).min(n);
                 if excess > 0 {
                     plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
-                        root: root_lid,
+                        from: owner_lid,
                         n: excess,
                     });
                     sim_free_mc += (excess as i64) * 1000;
@@ -616,9 +616,9 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                                     owner: owner_lid,
                                     n: rem,
                                 });
-                            } else if let OwnerId::Lease(root_lid) = root_id {
+                            } else if matches!(root_id, OwnerId::Lease(_)) {
                                 plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
-                                    root: root_lid,
+                                    from: owner_lid,
                                     n: rem,
                                 });
                                 sim_free_mc += (rem as i64) * 1000;
@@ -629,9 +629,9 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                             owner: owner_lid,
                             n: to_child,
                         });
-                    } else if let OwnerId::Lease(root_lid) = root_id {
+                    } else if matches!(root_id, OwnerId::Lease(_)) {
                         plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
-                            root: root_lid,
+                            from: owner_lid,
                             n: to_child,
                         });
                         sim_free_mc += (to_child as i64) * 1000;
@@ -650,9 +650,9 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                                     owner: owner_lid,
                                     n: rem,
                                 });
-                            } else if let OwnerId::Lease(root_lid) = root_id {
+                            } else if matches!(root_id, OwnerId::Lease(_)) {
                                 plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
-                                    root: root_lid,
+                                    from: owner_lid,
                                     n: rem,
                                 });
                                 sim_free_mc += (rem as i64) * 1000;
@@ -663,9 +663,9 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                             owner: owner_lid,
                             n: to_child,
                         });
-                    } else if let OwnerId::Lease(root_lid) = root_id {
+                    } else if matches!(root_id, OwnerId::Lease(_)) {
                         plan.routed_takes.push(RoutedTakeAction::ReturnToPool {
-                            root: root_lid,
+                            from: owner_lid,
                             n: to_child,
                         });
                         sim_free_mc += (to_child as i64) * 1000;
@@ -935,11 +935,8 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
     // 2. Commit routed takes.
     for action in &plan.routed_takes {
         match *action {
-            RoutedTakeAction::ReturnToPool { root, n } => {
-                if let Some(rl) = w.leases.get_mut(&root) {
-                    rl.root_charge_mc = rl.root_charge_mc.saturating_sub((n as u64) * 1000);
-                }
-                w.repay_debt();
+            RoutedTakeAction::ReturnToPool { from, n } => {
+                w.reclaim_lease_tokens(from, n);
             }
             RoutedTakeAction::PutToChild { owner, child, n } => {
                 let put_op = w.alloc_op();
@@ -976,16 +973,7 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 cdelta.make_fifos.push((mk_op, child, 1));
             }
             RoutedTakeAction::ReturnToOwner { owner, n } => {
-                let put_op = w.alloc_op();
-                w.pending_ops.insert(
-                    put_op,
-                    PendingOp::PutTokens {
-                        target: owner,
-                        source: TokenSource::PoolRoot(owner),
-                        requested: n,
-                        is_initial_setup: false,
-                    },
-                );
+                let put_op = w.restore_fifo_tokens(owner, n);
                 cdelta.put_tokens.push((put_op, owner, n));
             }
         }
