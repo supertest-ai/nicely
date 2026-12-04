@@ -13,9 +13,9 @@
 //! end), credit included, takes only what the head leaves at its reservation to a run of its age
 //! (`Room`), less what earlier leases took, so it never delays or narrows the head. Each pass takes
 //! back tokens from leases over their share before the queue, and running leases grow toward
-//! their share after it, into the same room. A request from inside a running task (found by
-//! process ancestry) is an older `nicely run`'s: it is admitted as v0.4.1 admitted every lease
-//! (`Lease::inside`).
+//! their share after it, into the same room. A request from inside running work (a running task
+//! or lease, found by process ancestry) is one that work waits on: it never waits behind the
+//! queue, and is admitted first, as v0.4.1 admitted every lease (`Lease::nested`).
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
@@ -758,10 +758,13 @@ struct Lease {
     asked: Instant,
     /// A thread is blocked reading this fifo, queued for the next released token.
     taker: bool,
-    /// The task an older `nicely run` runs inside (see `request`). Such a lease is admitted as
-    /// v0.4.1 admitted every lease: beside the tasks, from the pool less what other leases hold,
-    /// never queued behind its own task, and charged like any other.
-    inside: Option<u64>,
+    /// Its requester descends from running work, a running task or lease (see `request`), which
+    /// waits on it. So it never waits behind the queue: it is admitted before the queue, with at
+    /// least one token, as v0.4.1 admitted every lease (beside the tasks, from the pool less what
+    /// other leases hold), and charged like any other.
+    nested: bool,
+    /// The requester's pid, from its socket: a request from below it, while it runs, is nested.
+    client: Option<i32>,
 }
 
 impl Lease {
@@ -925,7 +928,7 @@ impl Server {
     /// What a reserved head leaves this lease (None: no limit).
     fn room_for(&self, id: u64) -> Option<usize> {
         let l = &self.leases[&id];
-        let r = self.lease_room.filter(|_| l.inside.is_none())?;
+        let r = self.lease_room.filter(|_| !l.nested)?;
         Some(if (l.rank, l.seq) <= r.run {
             r.spare
         } else {
@@ -942,7 +945,7 @@ impl Server {
         } else {
             0
         };
-        if self.leases[&id].inside.is_some() {
+        if self.leases[&id].nested {
             let held: usize = self.leases.values().map(|l| l.granted).sum();
             return (self.pool + credit as usize).saturating_sub(held);
         }
@@ -1076,10 +1079,7 @@ impl Server {
     /// (unknown counts as long); a lease is a run of its own, arriving when it asked.
     fn queue(&self) -> Vec<Waiter> {
         let tasks = self.tasks.iter().filter(|(_, t)| t.grant.is_none());
-        let leases = self
-            .leases
-            .iter()
-            .filter(|(_, l)| !l.active() && l.inside.is_none());
+        let leases = self.leases.iter().filter(|(_, l)| !l.active() && !l.nested);
         let mut q: Vec<_> = tasks
             .map(|(&id, t)| {
                 let est = if t.est_ms == 0 { u64::MAX } else { t.est_ms };
@@ -2056,17 +2056,24 @@ impl Server {
     /// not before the pool resized or a task ended. So what comes back goes to the queue in order.
     fn pass(&mut self) {
         self.reclaim();
+        self.compute_targets();
+        for id in self.lease_ids() {
+            if self.leases[&id].nested && !self.leases[&id].active() {
+                self.admit_lease(id);
+            }
+        }
         self.schedule_tasks();
         self.grow();
     }
 
-    /// A `nicely run` lease request (REQ). One from inside a running task can only be from an older
-    /// `nicely run` (a newer one there runs on a private jobserver and asks nothing): queued, it
-    /// would wait for CPUs its own task holds, forever if the task holds the pool. So it is
-    /// admitted as v0.4.1 admitted it (`Lease::inside`).
+    /// A `nicely run` lease request (REQ). One from inside running work, a running task (an older
+    /// `nicely run`: a newer one there runs on a private jobserver and asks nothing) or a running
+    /// lease, is one that work waits on: queued behind work that waits for it, it would wait
+    /// forever. So it is admitted first (`Lease::nested`).
     fn request(&mut self, id: u64, want: usize, c: String, stream: UnixStream) {
         let (rank, weight) = class(&c).unwrap();
-        let inside = peer_pid(&stream).and_then(|p| self.enclosing_task(p));
+        let client = peer_pid(&stream);
+        let nested = client.is_some_and(|p| self.inside_running_work(p));
         self.seq += 1;
         self.leases.insert(
             id,
@@ -2086,25 +2093,24 @@ impl Server {
                 seq: self.seq,
                 asked: Instant::now(),
                 taker: false,
-                inside,
+                nested,
+                client,
             },
         );
-        let inside = inside.map_or("null".into(), |t| t.to_string());
         self.log(format!(
-            "\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want},\"inside\":{inside}"
+            "\"ev\":\"request\",\"id\":{id},\"class\":\"{c}\",\"want\":{want},\"nested\":{nested}"
         ));
     }
 
-    /// The running task whose wrapper `pid` descends from, if any.
-    fn enclosing_task(&self, pid: i32) -> Option<u64> {
-        let wrapper = |p: i32| {
-            self.tasks
-                .iter()
-                .find(|(_, t)| t.grant.is_some() && t.client == Some(p))
-                .map(|(&id, _)| id)
+    /// Whether `pid` descends from running work: a running task's wrapper or a running lease's
+    /// requester.
+    fn inside_running_work(&self, pid: i32) -> bool {
+        let holder = |p: i32| {
+            let task = |t: &Task| t.grant.is_some() && t.client == Some(p);
+            let lease = |l: &Lease| l.active() && l.client == Some(p);
+            self.tasks.values().any(task) || self.leases.values().any(lease)
         };
-        let p = ancestor(&proc_table(), pid, |p| wrapper(p).is_some())?;
-        wrapper(p)
+        ancestor(&proc_table(), pid, holder).is_some()
     }
 
     /// Leases in (priority, arrival) order.
@@ -2116,7 +2122,10 @@ impl Server {
 
     /// Admits a waiting lease with its share, or as much of it as it may take now.
     fn admit_lease(&mut self, id: u64) {
-        let g = self.leases[&id].target.min(self.available(id));
+        let l = &self.leases[&id];
+        // Nested: its share may be 0 beside older waiters, but running work waits on it.
+        let share = if l.nested { l.target.max(1) } else { l.target };
+        let g = share.min(self.available(id));
         if g == 0 {
             return;
         }
@@ -3367,7 +3376,8 @@ pub(crate) mod tests {
             seq,
             asked: Instant::now(),
             taker: false,
-            inside: None,
+            nested: false,
+            client: None,
         }
     }
 
