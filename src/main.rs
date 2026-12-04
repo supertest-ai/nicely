@@ -963,6 +963,16 @@ impl Server {
         }
     }
 
+    /// The width a task's expected time is shown at, as the scheduler counts it: its grant's while
+    /// it runs, its reservation's for the head, else `waiting` (what it would start at).
+    fn shown_width(&self, id: u64, waiting: usize) -> usize {
+        match (self.tasks[&id].grant, self.head) {
+            (Some(g), _) => g.cpus,
+            (None, Some((h, _, Some(g)))) if h == id => g.cpus,
+            _ => waiting,
+        }
+    }
+
     /// Starts a task; `ahead_of`: the head whose reservation it backfilled ahead of.
     fn admit(&mut self, id: u64, g: pool::Grant, ahead_of: Option<u64>) {
         let ahead_task = ahead_of.map(|h| self.tasks[&h].info.task.clone());
@@ -1436,8 +1446,9 @@ impl Server {
                     .map(|(ms, st)| ms as f64 / st.elapsed().as_millis().max(1) as f64),
                 hist_cores: t.info.hist_cores,
                 elapsed_s: t.started.unwrap_or(t.asked).elapsed().as_secs_f64(),
-                // At the width it runs at, or would start at: as its reservation counts it.
-                est_s: self.expected(id, need.cpus).map(|d| d.as_secs_f64()),
+                est_s: self
+                    .expected(id, self.shown_width(id, need.cpus))
+                    .map(|d| d.as_secs_f64()),
                 blocked: t.blocked.as_ref().map(|b| b.0.to_string()),
                 why: t.blocked.as_ref().map(|b| b.1.clone()),
                 pid: t.info.pid,
@@ -1459,10 +1470,13 @@ impl Server {
         let eta = |g: &str| {
             self.tasks
                 .iter()
-                .filter(|(_, t)| t.group == g && t.est_ms > 0)
-                .map(|(id, t)| {
-                    let est = t.est_ms as f64 / 1000.0;
-                    match t.started {
+                .filter(|(_, t)| t.group == g)
+                .filter_map(|(id, t)| {
+                    let min = self.widths(*id).0;
+                    let est = self
+                        .expected(*id, self.shown_width(*id, min))?
+                        .as_secs_f64();
+                    Some(match t.started {
                         Some(st) => (est - st.elapsed().as_secs_f64()).max(0.0),
                         None => {
                             head.as_ref()
@@ -1471,7 +1485,7 @@ impl Server {
                                 .unwrap_or(0.0)
                                 + est
                         }
-                    }
+                    })
                 })
                 .reduce(f64::max)
         };
@@ -4015,14 +4029,11 @@ pub(crate) mod tests {
             |_| {},
             |line| {
                 if line == "DONE" {
-                    // The wrapper is told to stop only after its command has finished on its own:
-                    // once the signal is seen delivered, its forwarder has time to act on it.
-                    let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    signal_hook::flag::register(libc::SIGTERM, seen.clone()).unwrap();
+                    // The wrapper is told to stop only after its command has finished on its own.
+                    // `raise` delivers it before returning; its forwarder thread then needs a
+                    // moment to act (the flag is read by then, so a slow one can only hide a
+                    // regression, never fail correct code).
                     unsafe { libc::raise(libc::SIGTERM) };
-                    while !seen.load(std::sync::atomic::Ordering::Relaxed) {
-                        thread::yield_now();
-                    }
                     thread::sleep(Duration::from_millis(200));
                 }
             },
