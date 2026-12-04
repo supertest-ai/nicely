@@ -5,7 +5,9 @@
 //! machine, median of its runs at widths 2, 4, 6, 8, 12, 16 and 24 (interpolated between them).
 //! Runs learn history (duration, memory, cores) as the wrapper does. Scenarios follow the
 //! benchmark's: one run; three at once; four 30 s apart; three at once beside 8 cores of outside
-//! load (the pool at its governed share, 16). `cargo test sim_ -- --nocapture` prints the table.
+//! load (the pool at its governed share, 16); and the three at once again as first runs, with no
+//! history, alone and beside the outside load; and first runs as a larger repository declares
+//! them (ranges from 4, a dozen one-CPU setup tasks per run) beside 12 cores of outside load. `cargo test sim_ -- --nocapture` prints the table.
 use super::*;
 use crate::wrapper::history;
 
@@ -169,6 +171,41 @@ pub(crate) fn scenario(
     hist: &mut Histories,
     rng: &mut Rng,
 ) -> Outcome {
+    scenario_of(toy(), starts, pool, grouped, hist, rng)
+}
+
+/// The toy as a larger repository declares it once most of its tasks are governed: ranges from 4
+/// (`--cpus 4..N`), and a dozen one-CPU setup tasks besides (dependency installs, code
+/// generation), 1.5 s each, single-threaded.
+fn with_setup() -> Vec<Spec> {
+    const NAMES: [&str; 12] = [
+        "s:a", "s:b", "s:c", "s:d", "s:e", "s:f", "s:g", "s:h", "s:i", "s:j", "s:k", "s:l",
+    ];
+    let mut v = toy();
+    for s in v.iter_mut().filter(|s| s.hi > s.lo) {
+        s.lo = 4;
+    }
+    v.extend(NAMES.map(|name| Spec {
+        name,
+        model: Model::Single(1.5, 50.),
+        lo: 1,
+        hi: 1,
+        per: 0,
+        fixed: 100,
+        dep: None,
+    }));
+    v
+}
+
+/// `scenario` with other tasks than the toy's.
+fn scenario_of(
+    specs: Vec<Spec>,
+    starts: &[f64],
+    pool: usize,
+    grouped: bool,
+    hist: &mut Histories,
+    rng: &mut Rng,
+) -> Outcome {
     let mut s = Server::new(24, 0);
     s.easy = true;
     s.grouped = grouped;
@@ -178,7 +215,6 @@ pub(crate) fn scenario(
         s.resize(pool);
     }
     let base = Instant::now();
-    let specs = toy();
     let mut peers = vec![];
     // (run, spec index) -> state; ids are run * 100 + index.
     let mut asked = std::collections::HashSet::new();
@@ -376,12 +412,26 @@ pub(crate) fn benchmark(grouped: bool, seed: u64) -> Vec<(&'static str, Outcome)
     for _ in 0..2 {
         run(&[0.0], 24);
     }
-    vec![
+    let mut v = vec![
         ("i: one run", run(&[0.0], 24)),
         ("ii: three at once", run(&[0.0; 3], 24)),
         ("iii: four, 30 s apart", run(&[0.0, 30.0, 60.0, 90.0], 24)),
         ("iv: three, outside 8", run(&[0.0; 3], 16)),
-    ]
+    ];
+    // First runs: no task has a duration, so none can backfill on time.
+    let mut first = |pool| scenario(&[0.0; 3], pool, grouped, &mut Histories::new(), &mut rng);
+    v.push(("v: three, first runs", first(24)));
+    v.push(("vi: v, outside 8", first(16)));
+    let o = scenario_of(
+        with_setup(),
+        &[0.0; 3],
+        12,
+        grouped,
+        &mut Histories::new(),
+        &mut rng,
+    );
+    v.push(("vii: 4.., setup, out 12", o));
+    v
 }
 
 /// Seeds the table's medians are over.
