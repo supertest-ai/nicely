@@ -60,6 +60,130 @@ fn req_frame(
     })
 }
 
+fn send(state: &mut EngineState, seq: &mut u64, kind: WireKind) -> Vec<Effect> {
+    *seq += 1;
+    step(state, &make_pkt(*seq, *seq * 10, kind))
+}
+
+fn request(
+    state: &mut EngineState,
+    seq: &mut u64,
+    conn: ConnId,
+    peer: Option<ProcKey>,
+    frame: ClientFrame,
+) -> Vec<Effect> {
+    send(state, seq, WireKind::ConnOpened { conn, peer });
+    send(state, seq, WireKind::Frame { conn, frame })
+}
+
+#[test]
+fn a_run_counts_only_tasks_that_started() {
+    let mut cfg = EngineConfig::new(1, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    for conn in [ConnId(1), ConnId(2)] {
+        request(
+            &mut s,
+            &mut seq,
+            conn,
+            None,
+            want_frame(1, 1, PriorityClass::Gate, None),
+        );
+    }
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let effects = request(&mut s, &mut seq, ConnId(3), None, ClientFrame::Watch);
+    let snapshot = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::StartWatch {
+                initial_snapshot, ..
+            } => Some(initial_snapshot),
+            _ => None,
+        })
+        .expect("watch returns the completed count");
+    assert_eq!(snapshot.runs[0].done, 1);
+}
+
+#[test]
+fn a_closing_task_owned_lease_keeps_its_slots_until_fifo_setup_settles() {
+    let mut cfg = EngineConfig::new(3, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let first = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let waiting = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some(task),
+        want_frame(3, 3, PriorityClass::Gate, None),
+    );
+    let setup = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(first),
+        req_frame(3, PriorityClass::Gate, first, vec![task]),
+    );
+    let op = setup
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::MakeFifo { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("the first lease has its FIFO setup in flight");
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    let effects = request(
+        &mut s,
+        &mut seq,
+        ConnId(3),
+        Some(waiting),
+        req_frame(3, PriorityClass::Gate, waiting, vec![task]),
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::MakeFifo { .. }))
+    );
+    let effects = send(
+        &mut s,
+        &mut seq,
+        WireKind::OpFailed {
+            op,
+            error: "FIFO setup rolled back".into(),
+        },
+    );
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Send {
+            conn: ConnId(3),
+            frame: ServerFrame::GrantLease { tokens: 3, .. }
+        }
+    )));
+}
+
 /// Drives MakeFifo / PutTokens / RemoveFifo effects synchronously in unit tests.
 fn drive_fifo_effects(state: &mut EngineState, seq: &mut u64, effects: Vec<Effect>) -> Vec<Effect> {
     let mut all = effects.clone();
