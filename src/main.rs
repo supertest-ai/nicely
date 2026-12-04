@@ -150,6 +150,35 @@ impl Ctl {
             .clamp(self.floor as f64, self.nominal as f64) as usize
     }
 
+    /// Which way `pool` moves toward target `t`: none within the band (unless `t` is the floor or
+    /// the whole machine).
+    fn dir(&self, t: usize, pool: usize) -> i8 {
+        if t < pool && (pool - t >= BAND || t == self.floor) {
+            -1
+        } else if t > pool && (t - pool > BAND || t == self.nominal) {
+            // One more token of margin to grow than to shrink: noise can't walk the pool back and forth.
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Why the controller wants the pool where it is going: `band_hold` (its target is within the
+    /// band, so `pool` stays), else what set the target: `nominal` (no competing load),
+    /// `floor` (the outside would leave less than the governed share's floor), `competing_share`.
+    fn why(&self, pool: usize) -> &'static str {
+        let t = self.target();
+        if t != pool && self.dir(t, pool) == 0 {
+            "band_hold"
+        } else if t == self.nominal {
+            "nominal"
+        } else if (self.nominal as f64 - self.ambient).round() < self.floor as f64 {
+            "floor"
+        } else {
+            "competing_share"
+        }
+    }
+
     /// Returns a new pool size once the smoothed target has stayed far enough from `pool` long enough.
     fn step(&mut self, ambient: f64, pool: usize) -> Option<usize> {
         self.recent.push_back((ambient - self.baseline).max(0.0));
@@ -160,14 +189,7 @@ impl Ctl {
         w.sort_by(f64::total_cmp);
         self.ambient += EMA_ALPHA * (w[w.len() / 2] - self.ambient);
         let t = self.target();
-        let dir: i8 = if t < pool && (pool - t >= BAND || t == self.floor) {
-            -1
-        } else if t > pool && (t - pool > BAND || t == self.nominal) {
-            // One more token of margin to grow than to shrink: noise can't walk the pool back and forth.
-            1
-        } else {
-            0
-        };
+        let dir = self.dir(t, pool);
         if dir != self.dir {
             self.dir = dir;
             self.dwell = 0;
@@ -1783,6 +1805,8 @@ impl Server {
             "mem_avail_mb": (self.os_avail_mb)(), "load1": load1, "psi_cpu_pct": psi,
             "pressure": pressure, "mem_backstop": self.mem_pressured,
             "running": running, "queued": self.tasks.len() - running,
+            "pool_target": self.ctl.target(), "pool_reason": self.ctl.why(self.pool),
+            "cores_competing_ema": self.ctl.ambient, "pool_dwell": self.ctl.dwell,
         });
         events::append(self.events.as_ref().unwrap(), now_ms, "sample", v);
     }
