@@ -132,6 +132,9 @@ struct Ctl {
     ambient: f64,
     /// The last 5 idle samples: the machine is contended while their median is under one core.
     idle: std::collections::VecDeque<f64>,
+    /// The last 5 samples of cores governed work used, and the CPUs it holds now.
+    ours: std::collections::VecDeque<f64>,
+    held: usize,
     dir: i8,
     dwell: u32,
 }
@@ -152,40 +155,63 @@ impl Ctl {
             recent: [0.0; 5].into(), // start from idle
             ambient: 0.0,
             idle: [nominal as f64; 5].into(),
+            ours: [0.0; 5].into(),
+            held: 0,
             dir: 0,
             dwell: 0,
         }
     }
 
-    /// Under a whole core idle: someone may be waiting for a CPU. With one idle, a governed task
-    /// can use it without taking it from anyone.
+    /// Under a whole core idle. A grant's unit is one CPU: with a whole core idle, the smallest
+    /// grant runs on it without taking CPU from anyone; with less, someone may be waiting.
     fn contended(&self) -> bool {
         median5(&self.idle) < 1.0
     }
 
-    /// Contended: the governed share, what the outside leaves (never under the floor). Otherwise
-    /// outside load costs nothing: the pool keeps its size, and grows by the whole cores idle.
-    fn target(&self, pool: usize) -> usize {
+    /// The governed share: what the outside's competing load leaves (never under the floor), as
+    /// many CPUs as governed work can keep busy without contending. Contended, that's the target.
+    /// Otherwise, if governed tasks leave cores idle that they hold, CPUs are worth that much less:
+    /// the pool may hold what it holds plus the idle cores at the cores its CPUs use (a CPU not
+    /// yet measured counts as a core), so it never grows into contention.
+    fn target(&self) -> usize {
         let share = (self.nominal as f64 - self.ambient)
             .round()
             .clamp(self.floor as f64, self.nominal as f64) as usize;
         if self.contended() {
-            share
-        } else {
-            share.max((pool + median5(&self.idle) as usize).min(self.nominal))
+            return share;
         }
+        let (idle, ours) = (median5(&self.idle), median5(&self.ours));
+        let per_cpu = if self.held > 0 && ours > 0.0 {
+            ours / self.held as f64
+        } else {
+            1.0
+        };
+        let fits = self.held as f64 + idle / per_cpu;
+        share.max((fits.min(self.nominal as f64)) as usize)
     }
 
-    /// Returns a new pool size once the smoothed target has stayed far enough from `pool` long enough.
-    fn step(&mut self, ambient: f64, idle: f64, pool: usize) -> Option<usize> {
+    /// Returns a new pool size once the smoothed target has stayed far enough from `pool` long
+    /// enough. A sample: competing outside cores, idle cores, cores governed work used, and the
+    /// CPUs it holds.
+    fn step(
+        &mut self,
+        ambient: f64,
+        idle: f64,
+        ours: f64,
+        held: usize,
+        pool: usize,
+    ) -> Option<usize> {
         self.recent.push_back((ambient - self.baseline).max(0.0));
         self.idle.push_back(idle);
+        self.ours.push_back(ours);
+        self.held = held;
         if self.recent.len() > 5 {
             self.recent.pop_front();
             self.idle.pop_front();
+            self.ours.pop_front();
         }
         self.ambient += EMA_ALPHA * (median5(&self.recent) - self.ambient);
-        let t = self.target(pool);
+        let t = self.target();
         let dir: i8 = if t < pool && (pool - t >= BAND || t == self.floor) {
             -1
         } else if t > pool && (t - pool > BAND || t == self.nominal) {
@@ -1936,7 +1962,8 @@ impl Server {
         // Yielding work gives way to ours, so it competes for nothing and its cores count as idle.
         let ambient = (busy - ours - yielding).max(0.0);
         let idle = (self.cores as f64 - busy + yielding).max(0.0);
-        if let Some(p) = self.ctl.step(ambient, idle, self.pool)
+        let held = (self.pool as isize - self.free).max(0) as usize;
+        if let Some(p) = self.ctl.step(ambient, idle, ours, held, self.pool)
             && self.feedback
         {
             self.resize(p);
@@ -3192,7 +3219,7 @@ pub(crate) mod tests {
         let mut c = Ctl::new(24, 0.0);
         let mut pool = 24;
         assert!(drive(&mut c, &mut pool, 0.0, 0.0, 300).is_empty());
-        assert_eq!((pool, c.target(pool)), (24, 24));
+        assert_eq!((pool, c.target()), (24, 24));
     }
 
     #[test]
