@@ -4565,6 +4565,12 @@ pub(crate) mod tests {
             parse_model(&format!("{max}:{max}:2")),
             vec![(max, max, 2.0)]
         );
+        // No more runs than a history keeps (the latest), whatever a WANT line says: the record
+        // and the prediction use the same model, and neither grows with the line.
+        let long: Vec<String> = (1..=4000).map(|i| format!("{i}:1:1")).collect();
+        let m = parse_model(&long.join(","));
+        assert_eq!(m.len(), 10);
+        assert_eq!((m[0].0, m[9].0), (3991, 4000));
     }
 
     #[test]
