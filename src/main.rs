@@ -2851,10 +2851,21 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
 /// the group reaches it once, from the kernel, and one at us alone takes its default action on us
 /// while the command carries on inside the task, whose teardown owns it.
 pub(crate) fn supervise(
+    c: Command,
+    own_group: bool,
+    on_spawn: impl FnOnce(i32),
+    report: impl FnMut(&str),
+) -> (i32, bool) {
+    supervise_with(c, own_group, on_spawn, report, wait_unreaped)
+}
+
+/// `supervise`, waiting for the command's exit with `wait_nowait` (`wait_unreaped`).
+fn supervise_with(
     mut c: Command,
     own_group: bool,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
+    wait_nowait: impl FnMut(i32, &mut libc::siginfo_t) -> io::Result<()>,
 ) -> (i32, bool) {
     // Caught from before it starts, so a signal while it does is passed on, not lost.
     let mut signals = own_group.then(|| {
@@ -2871,28 +2882,38 @@ pub(crate) fn supervise(
     report(&format!("PGID {pgid}"));
     on_spawn(pgid);
 
-    // Whether it was told to stop: then it never finished its work, whatever it exits with.
-    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let told = stopped.clone();
+    // The signals passed on to the group, one bit each.
+    let passed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let told = passed.clone();
     thread::spawn(move || {
         for sig in signals.iter_mut().flat_map(|s| s.forever()) {
-            told.store(true, std::sync::atomic::Ordering::Relaxed);
+            told.fetch_or(1 << sig, std::sync::atomic::Ordering::Relaxed);
             unsafe { libc::killpg(pgid, sig) };
         }
     });
-    // Unreaped, so its pid, the group's id, stays reserved until the group has been signalled.
-    let killed_by = exit_signal(pgid);
-    // Told before it exited: a signal after that (while it says DONE) came too late to matter.
-    let stopped = stopped.load(std::sync::atomic::Ordering::Relaxed);
+    // Seen exiting but unreaped, so its pid, the group's id, stays reserved until the group has
+    // been signalled. If that can't be waited for, reap it: DONE only ever follows an exit.
+    let (killed_by, reaped) = match exit_signal(pgid, wait_nowait) {
+        Ok(sig) => (sig, None),
+        Err(_) => {
+            let status = child.wait().unwrap();
+            (status.signal(), Some(status))
+        }
+    };
+    // Told before it exited: then it never finished its work, whatever it exits with. A signal
+    // after that (while it says DONE) came too late to matter.
+    let passed = passed.load(std::sync::atomic::Ordering::Relaxed);
+    let stopped = passed != 0;
+    // Cancelled by what ended it, if that wasn't something the group already had from us.
     let cancelled = matches!(
         killed_by,
         Some(libc::SIGKILL | libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGQUIT)
-    );
-    if own_group && cancelled && !stopped {
+    ) && killed_by.is_some_and(|s| passed & (1 << s) == 0);
+    if own_group && cancelled {
         unsafe { libc::killpg(pgid, libc::SIGTERM) };
     }
     report("DONE");
-    let status = child.wait().unwrap();
+    let status = reaped.unwrap_or_else(|| child.wait().unwrap());
     let rc = match (status.code(), status.signal()) {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
@@ -2901,20 +2922,32 @@ pub(crate) fn supervise(
     (rc, stopped)
 }
 
-/// Waits for child `pid` to exit without reaping it; the signal that killed it, if one did.
-fn exit_signal(pid: i32) -> Option<i32> {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+/// Waits for child `pid` to exit, leaving it unreaped.
+fn wait_unreaped(pid: i32, info: &mut libc::siginfo_t) -> io::Result<()> {
     let flags = libc::WEXITED | libc::WNOWAIT;
-    while unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) } != 0 {
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return None;
+    match unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, info, flags) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Waits (with `wait_nowait`) for child `pid` to exit without reaping it; the signal that killed
+/// it, if one did. An error means no exit was seen.
+fn exit_signal(
+    pid: i32,
+    mut wait_nowait: impl FnMut(i32, &mut libc::siginfo_t) -> io::Result<()>,
+) -> io::Result<Option<i32>> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    while let Err(e) = wait_nowait(pid, &mut info) {
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
         }
     }
     #[cfg(target_os = "linux")]
     let status = unsafe { info.si_status() };
     #[cfg(not(target_os = "linux"))]
     let status = info.si_status;
-    matches!(info.si_code, libc::CLD_KILLED | libc::CLD_DUMPED).then_some(status)
+    Ok(matches!(info.si_code, libc::CLD_KILLED | libc::CLD_DUMPED).then_some(status))
 }
 
 fn pct(v: &mut [f64], p: f64) -> f64 {
