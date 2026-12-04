@@ -3898,6 +3898,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_older_server_s_snapshot_shows_its_outside_load_as_competing() {
+        // A server from before cpus_competing sized the pool by all outside load.
+        let mut s = grouped(14);
+        s.feedback = true;
+        for _ in 0..120 {
+            s.feed(9.0, 0.0, 0.0);
+        }
+        let mut v = serde_json::to_value(s.snapshot()).unwrap();
+        v.as_object_mut().unwrap().remove("cpus_competing");
+        let snap: snapshot::Snapshot = serde_json::from_value(v).unwrap();
+        let b = snapshot::brief(&snap);
+        assert!(b.contains("competing load 9 cores"), "{b}");
+    }
+
+    #[test]
     fn the_snapshot_keeps_outside_load_and_adds_what_of_it_competes() {
         // 6 busy cores outside, all at background QoS: cpus_outside keeps its meaning (outside busy
         // cores, smoothed); cpus_competing is what the controller sizes the pool by.
