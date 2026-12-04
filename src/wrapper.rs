@@ -522,6 +522,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let peak_mc = peak_mc.load(Relaxed).max(cpu_ms * 1000 / dur_ms.max(1));
     // A line an older hop ignores (CONTRIBUTING: versions on one machine).
     up.send(&format!("CPU {cpu_ms}"));
+    up.send(&format!("PEAK_MC {peak_mc}"));
     up.send(&format!("EXIT {rc} {reported_peak}"));
     // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
     // cap) so the next run fits, instead of creeping up 25% per kill.
@@ -891,7 +892,8 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     // Never more than the parent holds: a request that can't ever fit is cut down, not left waiting.
     w.cpu_max = w.cpu_max.min(total.cpus);
     w.cpu_min = w.cpu_min.min(w.cpu_max);
-    let unmetered = total.mem == 0; // the parent declared no memory: don't count it here either
+    let mut unmetered = total.mem == 0; // the parent declared no memory: don't count it here either
+    let declared_max = w.cpu_max;
     if !unmetered && pool::fit(&w, total.cpus, total.mem, 0).is_none() {
         eprintln!(
             "nicely: nested request needs more memory than its parent's {} MB; not metered",
@@ -899,13 +901,14 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
         );
         w.mem_per_worker = 0;
         w.mem_fixed = 0;
+        unmetered = true;
     }
     let (lock, cv) = st;
     let mut g = lock.lock().unwrap();
     let id = g.next;
     g.next += 1;
     g.queue.push_back(id);
-    let grant = loop {
+    let (grant, decision) = loop {
         if g.queue.front() == Some(&id) {
             let free_mem = if unmetered {
                 usize::MAX / 2
@@ -913,13 +916,42 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
                 g.free_mem
             };
             if let Some(x) = pool::fit(&w, g.free_cpu, free_mem, g.queue.len() - 1) {
+                let share = g.free_cpu / g.queue.len();
+                let ctx = pool::Context {
+                    want: w,
+                    cap: w.cpu_max,
+                    room_cpus: share.max(w.cpu_min),
+                    room_mem: (!unmetered).then_some(g.free_mem),
+                    budget: None,
+                    nominal: None,
+                };
+                // Its parent's grant is its machine: no history, reservation or backfill here.
+                let cap_reason = if x.cpus < ctx.cap.min(ctx.room_cpus) {
+                    "memory_funded"
+                } else if declared_max < total.cpus {
+                    "declared"
+                } else {
+                    "none"
+                };
+                let d = crate::events::Decision {
+                    ctx,
+                    free: g.free_cpu as isize,
+                    pool: total.cpus,
+                    share: Some(share),
+                    cap_reason,
+                    pred_ms_at_width: None,
+                    pred_ms_at_min: None,
+                    knee: None,
+                    head_reserved_ms: None,
+                    backfill_kind: "none",
+                };
                 g.free_cpu -= x.cpus;
                 if !unmetered {
                     g.free_mem -= x.mem;
                 }
                 g.queue.pop_front();
                 cv.notify_all();
-                break x;
+                break (x, d);
             }
         }
         g = cv.wait(g).unwrap();
@@ -930,6 +962,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
     let want_line = std::mem::take(&mut line);
     let (mut exit, mut oom, mut peak, mut clean, mut cpu) = (None, false, None, false, None);
+    let mut peak_mc = None;
     while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
         // PGID / DONE: the nested task is in our process tree anyway.
         if line.starts_with("NESTED ") {
@@ -940,12 +973,16 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
             ["OOM", _, _, p] => (oom, peak) = (true, p.parse::<u64>().ok()),
             ["DONE"] => clean = true,
             ["CPU", ms] => cpu = ms.parse::<u64>().ok(),
+            ["PEAK_MC", mc] => peak_mc = mc.parse::<u64>().ok(),
             _ => {}
         }
         line.clear();
     }
     let rec = Done {
         grant,
+        decision,
+        arrival_ms: start_ms.saturating_sub(started.duration_since(asked).as_millis() as u64),
+        peak_mc,
         wait_ms: started.duration_since(asked).as_millis() as u64,
         start_ms,
         duration_ms: started.elapsed().as_millis() as u64,
@@ -970,6 +1007,9 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
 /// How a nested task went, as the wrapper that scheduled it saw.
 struct Done {
     grant: Grant,
+    decision: crate::events::Decision,
+    arrival_ms: u64,
+    peak_mc: Option<u64>,
     wait_ms: u64,
     start_ms: u64,
     duration_ms: u64,
@@ -991,7 +1031,7 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
             .find_map(|x| x.strip_prefix(k)?.strip_prefix('='))
             .map(dec)
     };
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "run": kv("run").unwrap_or_default(), "task": kv("task").unwrap_or_default(),
         "thread": kv("thread"), "group": f.get(7), "class": f.get(5), "parent": parent,
         "cpus_min": num(1), "cpus_max": num(2),
@@ -1003,7 +1043,12 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
         "start_ms": d.start_ms, "duration_ms": d.duration_ms,
         "peak_mb": d.peak.filter(|&mb| mb > 0), "cpu_ms": d.cpu, "exit": d.exit, "oom": d.oom, "clean": d.clean,
         "reclaimed": false,
-    })
+        "arrival_ms": d.arrival_ms, "peak_mc": d.peak_mc,
+        "model": crate::events::model_field(&kv("model").map_or_else(Vec::new, |m| crate::parse_model(&m))),
+        "hist_cap": kv("cap").and_then(|c| c.parse::<f64>().ok()).filter(|c| c.is_finite()),
+    });
+    crate::events::add_decision(&mut v, Some(&d.decision));
+    v
 }
 
 /// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last

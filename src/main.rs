@@ -715,6 +715,11 @@ enum Ev {
         id: u64,
         ms: u64,
     },
+    /// The wrapper's measure of the most milli-cores its task tree kept busy at once.
+    PeakMc {
+        id: u64,
+        mc: u64,
+    },
     /// The wrapper's command exited: its exit code and measured peak (MB).
     Exit {
         id: u64,
@@ -983,10 +988,13 @@ impl Server {
             let free_cpu = self.free_cpu_for(*id);
             let free_mem = self.free_mem(avail);
             let w = self.tasks[id].want;
-            let (g, need) = match self.clamped(*id) {
+            let share = free_cpu / (ids.len() - n);
+            let (g, need, ctx, share) = match self.clamped(*id) {
                 Some(need) => (
                     self.shortfall(*id, need, avail).is_none().then_some(need),
                     need,
+                    self.context(*id, need.cpus, free_cpu, free_mem),
+                    None,
                 ),
                 None => (
                     pool::fit(&w, free_cpu, free_mem, ids.len() - n - 1),
@@ -994,6 +1002,8 @@ impl Server {
                         cpus: w.cpu_min,
                         mem: w.mem_fixed + w.cpu_min * w.mem_per_worker,
                     },
+                    self.context(*id, w.cpu_max, share.max(w.cpu_min), free_mem),
+                    Some(share),
                 ),
             };
             let Some(g) = g else {
@@ -1008,7 +1018,8 @@ impl Server {
                 }
                 break;
             };
-            self.admit(*id, g, None);
+            let d = self.decision(*id, ctx, g.cpus, share, "none", None);
+            self.admit(*id, g, None, d);
         }
     }
 
@@ -1093,8 +1104,9 @@ impl Server {
         }
     }
 
-    /// Starts a task; `ahead_of`: the head whose reservation it backfilled ahead of.
-    fn admit(&mut self, id: u64, g: pool::Grant, ahead_of: Option<u64>) {
+    /// Starts a task; `ahead_of`: the head whose reservation it backfilled ahead of; `d`: how its
+    /// width was decided.
+    fn admit(&mut self, id: u64, g: pool::Grant, ahead_of: Option<u64>, d: events::Decision) {
         let ahead_task = ahead_of.map(|h| self.tasks[&h].info.task.clone());
         let now = self.now();
         let t = self.tasks.get_mut(&id).unwrap();
@@ -1102,6 +1114,7 @@ impl Server {
         t.started = Some(now);
         t.rec.started_ms = now_ms() as u64;
         t.rec.backfill = ahead_of.is_some();
+        t.rec.decision = Some(d);
         t.blocked = None;
         let _ = writeln!(t.stream, "GRANT {} {}", g.cpus, g.mem);
         self.free -= g.cpus as isize;
@@ -1185,46 +1198,107 @@ impl Server {
     /// kept busy at once, with a quarter's headroom, rounded up; never below its declared minimum).
     /// A rigid request (min == max) keeps its one width, clamped like the rest.
     fn widths(&self, id: u64) -> (usize, usize) {
-        let t = &self.tasks[&id];
-        let w = &t.want;
-        let used = t
-            .info
-            .hist_cap
-            .map_or(w.cpu_max, |c| (c.ceil() as usize).max(w.cpu_min));
+        let w = &self.tasks[&id].want;
         let hi = w
             .cpu_max
-            .min(used)
+            .min(self.used(id))
             .min(self.ctl.nominal)
             .min(self.pool)
             .max(1);
         (w.cpu_min.min(hi), hi)
     }
 
-    /// The grant at width `w`: memory for `w` workers, but never less than for its declared minimum
-    /// (up to the machine), clamped to the budget. A command that ignores {cpus} still runs its
-    /// minimum's workers, so a request narrowed below it (by a shrunk pool) mustn't be killed.
+    /// The limit a task's history found, as `widths` applies it (its maximum without one).
+    fn used(&self, id: u64) -> usize {
+        let t = &self.tasks[&id];
+        t.info
+            .hist_cap
+            .map_or(t.want.cpu_max, |c| (c.ceil() as usize).max(t.want.cpu_min))
+    }
+
+    /// The grant at width `w`, with memory as `pool::mem_at` says: a request narrowed below its
+    /// minimum (by a shrunk pool) keeps its minimum's memory, so it mustn't be killed.
     fn grant_at(&self, id: u64, w: usize) -> pool::Grant {
         let want = &self.tasks[&id].want;
-        let floor = want.cpu_min.min(self.ctl.nominal);
         pool::Grant {
             cpus: w,
-            mem: (want.mem_fixed + w.max(floor) * want.mem_per_worker).min(self.mem_budget),
+            mem: pool::mem_at(want, w, Some(self.ctl.nominal), Some(self.mem_budget)),
         }
     }
 
-    /// The widest grant within its widths that fits `cpus` and `mem`. Only its minimum may have
-    /// its memory clamped to the budget (a request bigger than the machine runs alone): a wider
-    /// width whose workers' memory the budget can't fund is no grant.
+    /// The widest grant within its widths that fits `cpus` and `mem` (`pool::decide`).
     fn widest(&self, id: u64, cpus: usize, mem: usize) -> Option<pool::Grant> {
-        let (lo, hi) = self.widths(id);
-        let want = &self.tasks[&id].want;
-        (lo..=hi.min(cpus))
-            .rev()
-            .map(|w| self.grant_at(id, w))
-            .find(|g| {
-                g.mem <= mem
-                    && (g.cpus == lo || want.mem_fixed + g.cpus * want.mem_per_worker <= g.mem)
-            })
+        let ctx = self.context(id, self.widths(id).1, cpus, mem);
+        pool::decide(&ctx).map(|w| self.grant_at(id, w))
+    }
+
+    /// The width choice's inputs: up to `cap`, within `cpus` and `mem`.
+    fn context(&self, id: u64, cap: usize, cpus: usize, mem: usize) -> pool::Context {
+        pool::Context {
+            want: self.tasks[&id].want,
+            cap,
+            room_cpus: cpus,
+            room_mem: Some(mem),
+            budget: Some(self.mem_budget),
+            nominal: Some(self.ctl.nominal),
+        }
+    }
+
+    /// For the record: a grant of `width` decided in `ctx`; `head_at`: when the head it went ahead
+    /// of was reserved to start.
+    fn decision(
+        &self,
+        id: u64,
+        ctx: pool::Context,
+        width: usize,
+        share: Option<usize>,
+        backfill_kind: &'static str,
+        head_at: Option<Instant>,
+    ) -> events::Decision {
+        let w = &self.tasks[&id].want;
+        let used = self.used(id);
+        let cap_reason = if width < ctx.cap.min(ctx.room_cpus) {
+            "memory_funded"
+        } else if used < w.cpu_max && ctx.cap == used {
+            "history_peak"
+        } else if ctx.cap == w.cpu_max && w.cpu_max < self.ctl.nominal {
+            "declared"
+        } else if ctx.cap == self.pool && self.pool < self.ctl.nominal {
+            "pool"
+        } else {
+            "none"
+        };
+        let ms = |w: usize| self.expected(id, w).map(|d| d.as_millis() as u64);
+        let now = self.now();
+        events::Decision {
+            ctx,
+            free: self.free,
+            pool: self.pool,
+            share,
+            cap_reason,
+            pred_ms_at_width: ms(width),
+            pred_ms_at_min: ms(w.cpu_min.min(ctx.cap)),
+            knee: self.knee(id),
+            head_reserved_ms: head_at
+                .map(|at| now_ms() as u64 + at.saturating_duration_since(now).as_millis() as u64),
+            backfill_kind,
+        }
+    }
+
+    /// The narrowest width predicted within 10% of the task's best time on this machine (as
+    /// docs/analysis.md's query 1 finds it from records). None without a model: a duration alone
+    /// says nothing about width.
+    fn knee(&self, id: u64) -> Option<usize> {
+        if self.tasks[&id].info.model.is_empty() {
+            return None;
+        }
+        let pred: Vec<Duration> = (1..=self.ctl.nominal)
+            .map(|w| self.expected(id, w))
+            .collect::<Option<_>>()?;
+        let best = *pred.iter().min()?;
+        pred.iter()
+            .position(|&d| d.as_secs_f64() <= best.as_secs_f64() * 1.1)
+            .map(|i| i + 1)
     }
 
     /// Expected run time at width `w`, from history (None: no duration yet). With its history's
@@ -1376,7 +1450,10 @@ impl Server {
                 return;
             };
             if k == 0 {
-                self.admit(head, need, None);
+                let room = (self.free_cpu_for(head), self.free_mem(avail));
+                let ctx = self.context(head, self.widths(head).1, room.0, room.1);
+                let d = self.decision(head, ctx, need.cpus, None, "none", None);
+                self.admit(head, need, None, d);
                 rest = tail;
                 continue;
             }
@@ -1430,11 +1507,15 @@ impl Server {
                     .fold((free_cpu, free_mem), |(c, m), gd| {
                         (c.min(cap(gd).0), m.min(cap(gd).1))
                     });
-                let pick = [Some(widest), self.widest(id, c, m)]
-                    .into_iter()
-                    .flatten()
-                    .find(|&g| guards.iter().all(|gd| fits(gd, g)));
-                if let Some(g) = pick {
+                let pick = [
+                    (free_cpu, free_mem, Some(widest)),
+                    (c, m, self.widest(id, c, m)),
+                ]
+                .into_iter()
+                .filter_map(|(c, m, g)| Some((c, m, g?)))
+                .find(|&(_, _, g)| guards.iter().all(|gd| fits(gd, g)));
+                if let Some((c, m, g)) = pick {
+                    let head_at = guards[0].shadow;
                     let mut past = false;
                     for gd in guards.iter_mut().filter(|gd| !on_time(gd, g)) {
                         gd.spare = (gd.spare.0 - g.cpus, gd.spare.1 - g.mem);
@@ -1444,7 +1525,14 @@ impl Server {
                         );
                         past = true;
                     }
-                    self.admit(id, g, Some(head));
+                    let kind = match (past, older) {
+                        (false, _) => "ends_before_head",
+                        (true, true) => "in_head_minimum_spare",
+                        (true, false) => "unusable_by_head",
+                    };
+                    let ctx = self.context(id, self.widths(id).1, c, m);
+                    let d = self.decision(id, ctx, g.cpus, None, kind, head_at);
+                    self.admit(id, g, Some(head), d);
                     if past {
                         self.tasks.get_mut(&id).unwrap().rec.past_head = Some(head);
                     }
@@ -1843,7 +1931,7 @@ impl Server {
             wait.charge(t.blocked.as_ref().map(|b| b.0), self.now());
         }
         let w = &t.want;
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "run": t.info.run, "task": t.info.task, "thread": t.info.thread, "group": t.group,
             "class": t.class,
             "cpus_min": w.cpu_min, "cpus_max": w.cpu_max,
@@ -1859,7 +1947,15 @@ impl Server {
             "cpu_ms": t.rec.cpu_ms.or(t.cpu_ms),
             "exit": t.rec.exit, "oom": t.rec.oom, "clean": t.done,
             "reclaimed": t.grant.is_some() && !t.done,
+            // On the start's clock, so it never comes after it.
+            "arrival_ms": match t.started {
+                Some(st) => t.rec.started_ms.saturating_sub(st.saturating_duration_since(t.asked).as_millis() as u64),
+                None => (now_ms() as u64).saturating_sub(t.asked.elapsed().as_millis() as u64),
+            },
+            "peak_mc": t.rec.peak_mc, "model": events::model_field(&t.info.model),
+            "hist_cap": t.info.hist_cap,
         });
+        events::add_decision(&mut v, t.rec.decision.as_ref());
         self.record("task", v);
     }
 
@@ -2354,6 +2450,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
             }
             ["DONE"] => Some(Ev::Done { id }),
             ["CPU", ms] => ms.parse().ok().map(|ms| Ev::Cpu { id, ms }),
+            ["PEAK_MC", mc] => mc.parse().ok().map(|mc| Ev::PeakMc { id, mc }),
             ["EXIT", rc, peak] => match (rc.parse(), peak.parse()) {
                 (Ok(rc), Ok(peak_mb)) => Some(Ev::Exit { id, rc, peak_mb }),
                 _ => None,
@@ -2612,6 +2709,11 @@ fn serve(mut s: Server) -> io::Result<()> {
             Ok(Ev::Cpu { id, ms }) => {
                 if let Some(t) = s.tasks.get_mut(&id) {
                     t.rec.cpu_ms = Some(ms);
+                }
+            }
+            Ok(Ev::PeakMc { id, mc }) => {
+                if let Some(t) = s.tasks.get_mut(&id) {
+                    t.rec.peak_mc = Some(mc);
                 }
             }
             Ok(Ev::Exit { id, rc, peak_mb }) => {

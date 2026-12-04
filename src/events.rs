@@ -86,6 +86,62 @@ pub struct TaskRecord {
     pub oom: bool,
     /// From the wrapper: the task tree's user + system CPU time (ms).
     pub cpu_ms: Option<u64>,
+    /// From the wrapper: the most milli-cores its tree kept busy at once.
+    pub peak_mc: Option<u64>,
+    /// How its grant was decided (None: never granted).
+    pub decision: Option<Decision>,
+}
+
+/// What a grant was decided from, for the record: enough to replay the width choice
+/// (`pool::decide` of `ctx`) and to judge it against what happened.
+#[derive(Debug, Clone)]
+pub struct Decision {
+    pub ctx: crate::pool::Context,
+    /// CPUs free in the pool (negative: owed after a shrink), and the pool.
+    pub free: isize,
+    pub pool: usize,
+    /// FIFO's even share of the free CPUs among those waiting.
+    pub share: Option<usize>,
+    pub cap_reason: &'static str,
+    pub pred_ms_at_width: Option<u64>,
+    pub pred_ms_at_min: Option<u64>,
+    pub knee: Option<usize>,
+    /// Epoch ms the head it went ahead of was reserved to start (a backfill).
+    pub head_reserved_ms: Option<u64>,
+    pub backfill_kind: &'static str,
+}
+
+/// Adds a task record's decision fields, every one of them null without a decision.
+pub fn add_decision(record: &mut serde_json::Value, d: Option<&Decision>) {
+    let f = |get: fn(&Decision) -> serde_json::Value| d.map_or(serde_json::Value::Null, get);
+    let serde_json::Value::Object(fields) = serde_json::json!({
+        "free_at_grant": f(|d| d.free.into()), "pool_at_grant": f(|d| d.pool.into()),
+        "share": f(|d| d.share.into()),
+        "cap": f(|d| d.ctx.cap.into()), "cap_reason": f(|d| d.cap_reason.into()),
+        "room_cpus": f(|d| d.ctx.room_cpus.into()), "room_mem_mb": f(|d| d.ctx.room_mem.into()),
+        "mem_budget_mb": f(|d| d.ctx.budget.into()), "cpus_nominal": f(|d| d.ctx.nominal.into()),
+        "pred_ms_at_width": f(|d| d.pred_ms_at_width.into()),
+        "pred_ms_at_min": f(|d| d.pred_ms_at_min.into()), "knee": f(|d| d.knee.into()),
+        "head_reserved_ms": f(|d| d.head_reserved_ms.into()),
+        "backfill_kind": f(|d| d.backfill_kind.into()),
+    }) else {
+        unreachable!()
+    };
+    if let Some(r) = record.as_object_mut() {
+        r.extend(fields);
+    }
+}
+
+/// A history model as the record carries it: `[serial_ms, work_cpu_ms, spread]` per run; null
+/// without one.
+pub fn model_field(m: &[(u64, u64, f64)]) -> serde_json::Value {
+    if m.is_empty() {
+        serde_json::Value::Null
+    } else {
+        m.iter()
+            .map(|&(s, w, sp)| serde_json::json!([s, w, sp]))
+            .collect()
+    }
 }
 
 #[cfg(test)]

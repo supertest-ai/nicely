@@ -18,6 +18,39 @@ pub struct Grant {
     pub mem: usize,
 }
 
+/// What a width choice depends on, all of it in the task's record (`decide`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Context {
+    pub want: Want,
+    /// The widest it may run at (its range, history, the machine and pool; see the record's `cap`).
+    pub cap: usize,
+    /// The CPUs and MB the width was chosen within (None: memory not metered).
+    pub room_cpus: usize,
+    pub room_mem: Option<usize>,
+    /// The memory budget, and the machine's CPUs (None: no limit, as for a nested task).
+    pub budget: Option<usize>,
+    pub nominal: Option<usize>,
+}
+
+/// Memory at width `w`: for `w` workers, but never less than for its declared minimum (up to the
+/// machine), clamped to the budget. A command that ignores {cpus} still runs its minimum's workers.
+pub fn mem_at(want: &Want, w: usize, nominal: Option<usize>, budget: Option<usize>) -> usize {
+    let floor = want.cpu_min.min(nominal.unwrap_or(usize::MAX));
+    (want.mem_fixed + w.max(floor) * want.mem_per_worker).min(budget.unwrap_or(usize::MAX))
+}
+
+/// The width granted from a context: the widest from its minimum (no wider than its cap) up to
+/// its cap and the room's CPUs whose memory fits the room. Only the minimum may have its memory
+/// clamped to the budget: a wider width whose workers' memory the budget can't fund is no grant.
+pub fn decide(c: &Context) -> Option<usize> {
+    let lo = c.want.cpu_min.min(c.cap);
+    (lo..=c.cap.min(c.room_cpus)).rev().find(|&w| {
+        let mem = mem_at(&c.want, w, c.nominal, c.budget);
+        c.room_mem.is_none_or(|room| mem <= room)
+            && (w == lo || c.want.mem_fixed + w * c.want.mem_per_worker <= mem)
+    })
+}
+
 /// The grant `w` can have now from `free_cpu` / `free_mem`, sharing free CPUs evenly with the
 /// `behind` requests still waiting after it; None while its minimum doesn't fit.
 pub fn fit(w: &Want, free_cpu: usize, free_mem: usize, behind: usize) -> Option<Grant> {
