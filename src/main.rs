@@ -2969,10 +2969,34 @@ pub(crate) mod tests {
         est: u64,
         ran: Option<u64>,
     ) {
+        let want = pool::Want {
+            cpu_min: cpus,
+            cpu_max: cpus,
+            mem_per_worker: 0,
+            mem_fixed: mem,
+        };
+        add_task(s, peers, id, rank, want, est, ran);
+    }
+
+    /// A task asking for `want`, expected to take `est` s; `ran` as `easy_task` (granted its
+    /// minimum).
+    fn add_task(
+        s: &mut Server,
+        peers: &mut Vec<UnixStream>,
+        id: u64,
+        rank: u8,
+        want: pool::Want,
+        est: u64,
+        ran: Option<u64>,
+    ) {
         let (a, b) = UnixStream::pair().unwrap();
         peers.push(b);
         s.seq += 1;
         let now = Instant::now();
+        let (cpus, mem) = (
+            want.cpu_min,
+            want.mem_fixed + want.cpu_min * want.mem_per_worker,
+        );
         let grant = ran.map(|_| pool::Grant { cpus, mem });
         if grant.is_some() {
             s.free -= cpus as isize;
@@ -2980,12 +3004,7 @@ pub(crate) mod tests {
         s.tasks.insert(
             id,
             Task {
-                want: pool::Want {
-                    cpu_min: cpus,
-                    cpu_max: cpus,
-                    mem_per_worker: 0,
-                    mem_fixed: mem,
-                },
+                want,
                 rank,
                 class: "gate".into(),
                 grant,
@@ -3075,6 +3094,54 @@ pub(crate) mod tests {
         easy_task(&mut s, &mut p, 1, 1, 64, 5000, 30, None);
         s.schedule_tasks();
         assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 8, mem: 1000 }));
+    }
+
+    #[test]
+    fn fifo_clamps_a_minimum_wider_than_the_pool_so_it_can_run_alone() {
+        let (mut s, mut p) = (server(4, 0), vec![]);
+        let want = |cpu_min, cpu_max| pool::Want {
+            cpu_min,
+            cpu_max,
+            mem_per_worker: 0,
+            mem_fixed: 0,
+        };
+        add_task(&mut s, &mut p, 1, 1, want(1, 1), 30, Some(0));
+        add_task(&mut s, &mut p, 2, 1, want(6, 8), 30, None); // wider than the whole pool
+        s.schedule_tasks();
+        assert!(!running(&s, 2), "started while another task holds a CPU");
+        s.end_task(1);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 4, mem: 0 }));
+    }
+
+    #[test]
+    fn fifo_clamps_a_minimums_memory_to_the_budget_so_it_can_run_alone() {
+        let (mut s, mut p) = (server(8, 0), vec![]);
+        s.mem_budget = 1000;
+        let want = pool::Want {
+            cpu_min: 2,
+            cpu_max: 4,
+            mem_per_worker: 600,
+            mem_fixed: 0,
+        };
+        add_task(&mut s, &mut p, 1, 1, want, 30, None); // 2 workers need 1200 MB of a 1000 budget
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 2, mem: 1000 }));
+    }
+
+    #[test]
+    fn fifo_clamps_to_a_pool_shrunk_by_outside_load() {
+        let (mut s, mut p) = (server(8, 0), vec![]);
+        s.resize(5);
+        let want = pool::Want {
+            cpu_min: 6,
+            cpu_max: 8,
+            mem_per_worker: 0,
+            mem_fixed: 0,
+        };
+        add_task(&mut s, &mut p, 1, 1, want, 30, None);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 5, mem: 0 }));
     }
 
     /// A group-ordered EASY server.
