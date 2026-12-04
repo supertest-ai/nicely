@@ -397,8 +397,10 @@ impl Env {
     /// The client of this build, running SHOW, with `mise` as the user's mise and a home of its own.
     fn with_mise(&self, mise: &Path) -> Command {
         let mut c = show(self, Path::new(NICELY));
+        // A copied binary's first run can take seconds on macOS (it is scanned): not what's tested.
         c.env("NICELY_TEST_MISE", mise)
-            .env("HOME", self.dir.join("home"));
+            .env("HOME", self.dir.join("home"))
+            .env("NICELY_TEST_DEADLINE_MS", "30000");
         c
     }
 
