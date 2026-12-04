@@ -934,7 +934,8 @@ fn easy_mode_waits_for_a_minimum_that_does_not_fit_and_still_reclaims_after_a_cr
         .spawn()
         .unwrap();
     wait_for(&e.dir.join("pid"));
-    // 2..4 can't start on the 1 free CPU; it's reserved for all 4 when `a` gives its 3 back.
+    // 2..4 can't start on the 1 free CPU: it waits for its minimum, reserved for all 4 when `a`
+    // gives its 3 back.
     let b = e
         .nicely(&[
             "--cpus",
@@ -949,7 +950,7 @@ fn easy_mode_waits_for_a_minimum_that_does_not_fit_and_still_reclaims_after_a_cr
         .spawn()
         .unwrap();
     let q = until_listed(&e, "queue", "b");
-    assert_eq!(q["need_cpus"], 4, "{q}");
+    assert_eq!(q["need_cpus"], 2, "{q}");
     assert!(!e.dir.join("b").exists(), "started below its minimum");
     a.kill().unwrap();
     a.wait().unwrap();
