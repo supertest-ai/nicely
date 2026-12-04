@@ -1,0 +1,59 @@
+# Ships nicely's event record as OTLP logs. See docs/analysis.md, "Shipping with OpenTelemetry".
+# For otelcol-contrib 0.166.0 or later. Needs NICELY_SALT; OTEL_EXPORTER_OTLP_ENDPOINT defaults to
+# http://localhost:4318.
+
+receivers:
+  file_log/nicely:
+    include: ["${env:HOME}/.local/state/nicely/events-*.jsonl"]
+    start_at: beginning
+    storage: file_storage
+    operators:
+      - type: json_parser
+        parse_ints: true
+        # A line that isn't JSON is dropped, never sent as it is.
+        on_error: drop
+        timestamp: {parse_from: attributes.t, layout_type: epoch, layout: ms}
+      # The body is the raw line, with the plain labels.
+      - type: remove
+        field: body
+
+extensions:
+  file_storage:
+    directory: ${env:HOME}/.local/state/otelcol/storage
+    create_directory: true
+
+processors:
+  resource_detection:
+    detectors: [system]
+  # Fails closed: with NICELY_SALT unset or empty, this action has no value and the Collector
+  # refuses to start. It updates a key no resource has, so it never writes the salt anywhere.
+  resource/salt_check:
+    attributes:
+      - {key: nicely.salt_is_required, action: update, value: "${env:NICELY_SALT}"}
+  transform/privacy:
+    # A statement that fails drops the batch, rather than send a label unhashed.
+    error_mode: propagate
+    log_statements:
+      - statements:
+          - set(resource.attributes["host.name"], SHA256(Concat(["${env:NICELY_SALT}", resource.attributes["host.name"]], ""))) where resource.attributes["host.name"] != nil
+      - statements:
+          - set(log.attributes["task"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["task"]], ""))) where log.attributes["task"] != nil
+          - set(log.attributes["run"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["run"]], ""))) where log.attributes["run"] != nil
+          - set(log.attributes["group"], SHA256(Concat(["${env:NICELY_SALT}", log.attributes["group"]], ""))) where log.attributes["group"] != nil
+          - delete_key(log.attributes, "thread")
+          - delete_key(log.attributes, "parent")
+
+exporters:
+  otlp_http:
+    endpoint: ${env:OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4318}
+    sending_queue:
+      storage: file_storage
+      batch: {}
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs:
+      receivers: [file_log/nicely]
+      processors: [resource/salt_check, resource_detection, transform/privacy]
+      exporters: [otlp_http]

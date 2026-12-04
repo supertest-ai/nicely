@@ -1,0 +1,12 @@
+# Local only: merged over collector.yaml, it writes OTLP JSON lines to a file instead of sending.
+#   otelcol-contrib --config=collector.yaml --config=local.yaml
+
+exporters:
+  file/nicely:
+    path: ${env:HOME}/.local/state/otelcol/nicely.jsonl
+    create_directory: true
+
+service:
+  pipelines:
+    logs:
+      exporters: [file/nicely]
