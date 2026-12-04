@@ -1563,27 +1563,28 @@ mod tests {
         // wall time doesn't. At fewer workers that takes longer than any other split would say.
         assert_eq!(
             m(&[run(8, 11_000, 18_000, 8000)]),
-            vec![(8750, 18_000, 8.0)]
+            vec![(8750, 18_000, 8.0, 8)]
         );
         // At 8 workers it kept 4 busy: its work spread over 4, and never wider.
-        assert_eq!(m(&[run(8, 4000, 10_000, 4000)]), vec![(1500, 10_000, 4.0)]);
+        assert_eq!(m(&[run(8, 4000, 10_000, 4000)]), vec![(1500, 10_000, 4.0, 8)]);
         // 8 s waiting, then 8 CPU-s on 4 cores: at 2 it takes 8 + 4 = 12 s, not the 10 it took.
-        assert_eq!(m(&[run(8, 10_000, 8000, 4000)]), vec![(8000, 8000, 4.0)]);
+        assert_eq!(m(&[run(8, 10_000, 8000, 4000)]), vec![(8000, 8000, 4.0, 8)]);
         // Its peak only as high as its average (a short run, or workers the sampler missed), or its
         // wall time rounded down: its work spread over its 8 the whole time, none of it serial.
         // Its work is at most what spread over them in its time: at its own width, its own time.
-        assert_eq!(m(&[run(8, 10_007, 80_000, 7994)]), vec![(0, 79_996, 7.994)]);
-        assert_eq!(m(&[run(8, 1000, 8001, 8000)]), vec![(0, 8000, 8.0)]);
+        assert_eq!(m(&[run(8, 10_007, 80_000, 7994)]), vec![(0, 79_996, 7.994, 8)]);
+        assert_eq!(m(&[run(8, 1000, 8001, 8000)]), vec![(0, 8000, 8.0, 8)]);
         // Busier than its 2 workers, within the quarter: still 10 s at 2, not 12.
-        assert_eq!(m(&[run(2, 10_000, 24_000, 2400)]), vec![(0, 20_000, 2.0)]);
+        assert_eq!(m(&[run(2, 10_000, 24_000, 2400)]), vec![(0, 20_000, 2.0, 2)]);
         // Busier than its workers, past the quarter (its own threads, whatever its width), on
         // one core, or mostly waiting: all of it serial.
-        assert_eq!(m(&[run(2, 10_000, 60_000, 8000)]), vec![(10_000, 0, 1.0)]);
-        assert_eq!(m(&[run(2, 5000, 100, 50)]), vec![(5000, 0, 1.0)]);
-        assert_eq!(m(&[run(1, 5000, 4000, 1000)]), vec![(5000, 0, 1.0)]);
-        // Each run on its own: the server takes the longest of them at the width it grants.
+        assert_eq!(m(&[run(2, 10_000, 60_000, 8000)]), vec![(10_000, 0, 1.0, 2)]);
+        assert_eq!(m(&[run(2, 5000, 100, 50)]), vec![(5000, 0, 1.0, 2)]);
+        assert_eq!(m(&[run(1, 5000, 4000, 1000)]), vec![(5000, 0, 1.0, 1)]);
+        // Each run on its own, with the width it ran at: the server takes the longest of them at
+        // the width it grants, and compares widths by the runs at least that wide.
         let h = [run(4, 10_000, 20_000, 2000), run(4, 5000, 20_000, 4000)];
-        assert_eq!(m(&h), vec![(0, 20_000, 2.0), (0, 20_000, 4.0)]);
+        assert_eq!(m(&h), vec![(0, 20_000, 2.0, 4), (0, 20_000, 4.0, 4)]);
         // A killed or failed run says nothing about how long it takes, nor does one with no
         // duration (a line from before durations were recorded); one without CPU time is serial.
         let mut killed = run(8, 60_000, 90_000, 8000);
@@ -1597,7 +1598,7 @@ mod tests {
         assert_eq!(history::duration(&[failed]), 0);
         let mut legacy = run(8, 30_000, 0, 0);
         (legacy.cpu_ms, legacy.peak_mc) = (None, None);
-        assert_eq!(m(&[legacy]), vec![(30_000, 0, 1.0)]);
+        assert_eq!(m(&[legacy]), vec![(30_000, 0, 1.0, 8)]);
     }
 
     #[test]

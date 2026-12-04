@@ -4037,7 +4037,7 @@ pub(crate) mod tests {
     /// Its history's model: `serial` s alone, then `work` CPU-s spread over its width.
     fn modelled(s: &mut Server, id: u64, serial: u64, work: u64) {
         let i = &mut s.tasks.get_mut(&id).unwrap().info;
-        i.model = vec![(serial * 1000, work * 1000, f64::INFINITY)];
+        i.model = vec![(serial * 1000, work * 1000, f64::INFINITY, 0)];
     }
 
     #[test]
@@ -4057,7 +4057,7 @@ pub(crate) mod tests {
         let (mut s, mut p) = (grouped(8), vec![]);
         elastic(&mut s, &mut p, 1, "A", (2, 8), 11, None);
         modelled(&mut s, 1, 10, 8);
-        s.tasks.get_mut(&1).unwrap().info.model = vec![(10_000, 8000, 2.0)]; // seen only at 2
+        s.tasks.get_mut(&1).unwrap().info.model = vec![(10_000, 8000, 2.0, 2)]; // seen only at 2
         assert_eq!(s.expected(1, 8), Some(Duration::from_secs(14)));
     }
 
@@ -4066,7 +4066,7 @@ pub(crate) mod tests {
         // Both at 4 workers: one spread its 20 CPU-s over 2 cores, the other over 4.
         let (mut s, mut p) = (grouped(8), vec![]);
         elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
-        s.tasks.get_mut(&1).unwrap().info.model = vec![(0, 20_000, 2.0), (0, 20_000, 4.0)];
+        s.tasks.get_mut(&1).unwrap().info.model = vec![(0, 20_000, 2.0, 4), (0, 20_000, 4.0, 4)];
         assert_eq!(s.expected(1, 4), Some(Duration::from_secs(10)));
     }
 
@@ -4145,19 +4145,24 @@ pub(crate) mod tests {
     #[test]
     fn a_model_line_is_read_strictly() {
         assert_eq!(
-            parse_model("10:20:2.5,0:5:1"),
-            vec![(10, 20, 2.5), (0, 5, 1.0)]
+            parse_model("10:20:2.5:4,0:5:1:1"),
+            vec![(10, 20, 2.5, 4), (0, 5, 1.0, 1)]
         );
-        // A run with a field too many, or that says it takes no time at all, says nothing.
+        // From an older wrapper, without the width it ran at: unknown (0).
+        assert_eq!(parse_model("10:20:2.5"), vec![(10, 20, 2.5, 0)]);
+        // A run with a field too many, no width, or that says it takes no time at all, says
+        // nothing.
         assert_eq!(parse_model("0:0:0:extra"), vec![]);
+        assert_eq!(parse_model("1:2:3:4:extra"), vec![]);
         assert_eq!(parse_model("1:2:3:extra"), vec![]);
-        assert_eq!(parse_model("0:0:4"), vec![]);
-        assert_eq!(parse_model("1:2:NaN,1:2:inf,x:1:1,"), vec![]);
+        assert_eq!(parse_model("1:2:3:0"), vec![]);
+        assert_eq!(parse_model("0:0:4:4"), vec![]);
+        assert_eq!(parse_model("1:2:NaN:2,1:2:inf:2,x:1:1:2,"), vec![]);
         // As large as a history line can say, without overflowing.
         let max = u64::MAX;
         assert_eq!(
-            parse_model(&format!("{max}:{max}:2")),
-            vec![(max, max, 2.0)]
+            parse_model(&format!("{max}:{max}:2:{max}")),
+            vec![(max, max, 2.0, usize::MAX)]
         );
     }
 
