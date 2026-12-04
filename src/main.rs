@@ -4266,6 +4266,48 @@ pub(crate) mod tests {
         assert_eq!(cpus(&s, 1..=4), [Some(4), Some(4), Some(4), None]);
     }
 
+    /// An 8-CPU machine with 6 CPUs held for `secs` more, and a waiting 2..8 head that kept all
+    /// 8 busy: 20 s at 2, 5 s at 8.
+    fn wide_head_behind(secs: u64) -> (Server, Vec<UnixStream>) {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, secs, Some(0));
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 20, None);
+        s.tasks.get_mut(&2).unwrap().info.model = vec![(0, 40_000, 8.0, 8)];
+        (s, p)
+    }
+
+    #[test]
+    fn a_head_waits_for_a_wider_width_when_that_finishes_it_sooner() {
+        // Now at 2, done in 20 s; at 8 in 2 s, done in 7: it waits, reserved for 8.
+        let (mut s, _p) = wide_head_behind(2);
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+        assert!(matches!(s.head, Some((2, Some(_), Some(g))) if g.cpus == 8));
+    }
+
+    #[test]
+    fn a_head_starts_now_when_waiting_is_no_sooner() {
+        // At 8 in 30 s is done in 35: now, at 2, is done in 20.
+        let (mut s, _p) = wide_head_behind(30);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(2));
+    }
+
+    #[test]
+    fn nothing_narrows_a_head_that_waits_for_its_width() {
+        // A task of its own run with no duration could take what its minimum leaves when it has to
+        // wait; when it waits by choice, that would undo the choice.
+        let (mut s, mut p) = wide_head_behind(2);
+        elastic(&mut s, &mut p, 3, "B", (1, 2), 0, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && !running(&s, 3));
+        // Something that ends by then may still start.
+        let (mut s, mut p) = wide_head_behind(2);
+        elastic(&mut s, &mut p, 3, "B", (1, 2), 1, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && running(&s, 3));
+    }
+
     /// Signals raised in tests reach every supervisor in the process: one test at a time.
     static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
