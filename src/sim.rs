@@ -156,6 +156,9 @@ pub(crate) struct Outcome {
     pub idle_fit: f64,
     pub used: f64,
     pub granted: f64,
+    /// Under `Outside`: competing CPU-seconds the outside asked for and didn't get, and the mean pool.
+    pub starved: f64,
+    pub pool_mean: f64,
 }
 
 /// Recorded runs per task name, as the wrapper keeps them.
@@ -206,6 +209,34 @@ fn scenario_of(
     hist: &mut Histories,
     rng: &mut Rng,
 ) -> Outcome {
+    scenario_fed(specs, starts, pool, grouped, hist, rng, None)
+}
+
+/// Outside load beside the runs, steady: cores of competing work (at normal priority), and of
+/// yielding work (background priority: it runs only on what everything else leaves).
+#[derive(Clone, Copy)]
+pub(crate) struct Outside {
+    pub competing: f64,
+    pub yielding: f64,
+    /// The backstop as it was up to v0.4.1: every outside core shrinks the pool, contended or not.
+    pub share_only: bool,
+}
+
+/// `scenario_of`, the pool sized by the feedback loop once a second when `outside` is given. The
+/// machine shares its 24 cores: when the governed tasks' use and the competing load ask for more,
+/// each gets its proportional part (the kernel's fair share); yielding load gets what's left. A
+/// task's time doesn't stretch when the machine is oversubscribed: the cost lands on the outside,
+/// counted as the competing CPU-seconds it didn't get (`starved`).
+fn scenario_fed(
+    specs: Vec<Spec>,
+    starts: &[f64],
+    pool: usize,
+    grouped: bool,
+    hist: &mut Histories,
+    rng: &mut Rng,
+    outside: Option<Outside>,
+) -> Outcome {
+    let (mut next_tick, mut starved, mut pool_s) = (1.0f64, 0.0, 0.0);
     let mut s = Server::new(24, 0);
     s.easy = true;
     s.grouped = grouped;
@@ -257,6 +288,33 @@ fn scenario_of(
             ends.remove(&tid);
             done.insert(tid, end);
         }
+        // The feedback loop's samples, one per second up to now.
+        while let Some(o) = outside.filter(|_| next_tick <= t) {
+            let r: f64 = ends
+                .keys()
+                .map(|id| {
+                    let (wall, cpu, _) = specs[*id as usize % 100]
+                        .model
+                        .at(s.tasks[id].grant.unwrap().cpus);
+                    cpu / wall
+                })
+                .sum();
+            let fair = (24.0 / (r + o.competing)).min(1.0);
+            let (ours, competing) = (r * fair, o.competing * fair);
+            let yielding = o.yielding.min(24.0 - ours - competing).max(0.0);
+            let busy = ours + competing + yielding;
+            let step = if o.share_only {
+                s.ctl.step(busy - ours, 0.0, s.pool)
+            } else {
+                s.ctl.step(competing, 24.0 - busy + yielding, s.pool)
+            };
+            if let Some(p) = step {
+                s.resize(p);
+            }
+            starved += o.competing - competing;
+            pool_s += s.pool as f64;
+            next_tick += 1.0;
+        }
         // Runs that have started ask for every task whose dependency is done.
         for (r, &st) in starts.iter().enumerate().filter(|(_, st)| **st <= t) {
             for (i, spec) in specs.iter().enumerate() {
@@ -301,8 +359,12 @@ fn scenario_of(
             .copied()
             .chain(starts.iter().copied().filter(|&st| st > t))
             .fold(f64::MAX, f64::min);
+        let next = match outside {
+            Some(_) => next.min(next_tick),
+            _ => next,
+        };
         assert!(
-            next < f64::MAX || done.len() == total,
+            (next < f64::MAX && t < 3600.0) || done.len() == total,
             "stuck at {t:.1} s with nothing running: {:?}",
             s.waiting_tasks()
         );
@@ -332,6 +394,12 @@ fn scenario_of(
         idle_fit,
         used,
         granted,
+        starved,
+        pool_mean: if next_tick > 1.0 {
+            pool_s / (next_tick - 1.0)
+        } else {
+            pool as f64
+        },
     }
 }
 
@@ -565,4 +633,103 @@ fn sim_a_streak_of_no_op_runs_never_holds_a_full_run_narrow() {
         .chain([(SUITE, false); 2])
         .collect();
     assert_eq!(widths_over_runs(&runs)[10..], [2, 8]);
+}
+
+/// Three toy runs at once (warmed history), then three as a larger repository declares them
+/// (ranges from 4, setup tasks), beside steady outside load; under the backstop as it was up to
+/// v0.4.1 (`share_only`) or as it is. One seed's variation.
+fn outside_scenarios(share_only: bool, seed: u64) -> Vec<(&'static str, Outcome)> {
+    let mut hist = Histories::new();
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+    for _ in 0..2 {
+        scenario(&[0.0], 24, true, &mut hist, &mut rng);
+    }
+    let out = |competing, yielding| {
+        Some(Outside {
+            competing,
+            yielding,
+            share_only,
+        })
+    };
+    let mut v = vec![];
+    for (name, o) in [
+        ("ii, 8 yielding", out(0.0, 8.0)),
+        ("ii, 8 competing", out(8.0, 0.0)),
+        ("ii, 4 comp + 8 yield", out(4.0, 8.0)),
+        ("ii, 20 competing", out(20.0, 0.0)),
+    ] {
+        let mut h = hist.clone();
+        v.push((
+            name,
+            scenario_fed(toy(), &[0.0; 3], 24, true, &mut h, &mut rng, o),
+        ));
+    }
+    let mut h = Histories::new();
+    let o = scenario_fed(
+        with_setup(),
+        &[0.0; 3],
+        24,
+        true,
+        &mut h,
+        &mut rng,
+        out(6.0, 6.0),
+    );
+    v.push(("vii, 6 comp + 6 yield", o));
+    v
+}
+
+#[test]
+fn sim_outside_load_costs_governed_work_only_under_contention() {
+    let arms: Vec<Vec<_>> = [true, false]
+        .iter()
+        .map(|&share_only| {
+            (1..=SEEDS)
+                .map(|seed| outside_scenarios(share_only, seed))
+                .collect()
+        })
+        .collect();
+    println!(
+        "--sched group --feedback    {:>7} {:>7} {:>7} {:>6} {:>8}   (medians of {SEEDS} seeds)",
+        "last s", "first s", "mean s", "pool", "starved"
+    );
+    let col = |arm: usize, i: usize, f: &dyn Fn(&Outcome) -> f64| {
+        median(
+            arms[arm]
+                .iter()
+                .map(|b: &Vec<(&str, Outcome)>| f(&b[i].1))
+                .collect(),
+        )
+    };
+    let mean = |o: &Outcome| o.finish.iter().sum::<f64>() / o.finish.len() as f64;
+    for (i, (name, _)) in arms[0][0].iter().enumerate() {
+        for (arm, label) in [(0, "v0.4.1"), (1, "now")] {
+            println!(
+                "{name:<21} {label:<6} {:>7.1} {:>7.1} {:>7.1} {:>6.1} {:>8.0}",
+                col(arm, i, &|o| o.finish.iter().copied().fold(0.0, f64::max)),
+                col(arm, i, &|o| o
+                    .finish
+                    .iter()
+                    .copied()
+                    .fold(f64::MAX, f64::min)),
+                col(arm, i, &mean),
+                col(arm, i, &|o| o.pool_mean),
+                col(arm, i, &|o| o.starved),
+            );
+        }
+    }
+    // Yielding load costs governed work nothing: the pool stays the whole machine.
+    assert_eq!(col(1, 0, &|o| o.pool_mean), 24.0);
+    assert!(col(1, 0, &mean) < col(0, 0, &mean));
+    // Competing outside work gets as much CPU as it did (within a CPU-second over a run), and
+    // governed runs never finish later.
+    for (i, (name, _)) in arms[0][0].iter().enumerate() {
+        let starved = |arm| col(arm, i, &|o| o.starved);
+        assert!(
+            starved(1) <= starved(0) + 1.0,
+            "{name}: {} > {}",
+            starved(1),
+            starved(0)
+        );
+        assert!(col(1, i, &mean) <= col(0, i, &mean), "{name}");
+    }
 }
