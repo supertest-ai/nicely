@@ -33,6 +33,8 @@ mod events;
 mod identity;
 mod machine;
 mod pool;
+#[cfg(test)]
+mod sim;
 mod snapshot;
 mod top;
 mod wrapper;
