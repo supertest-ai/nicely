@@ -23,6 +23,10 @@ pub struct Snapshot {
     /// share: nominal - outside, never below half the machine.
     #[serde(rename = "cpus_outside", default)]
     pub outside: f64,
+    /// The part of `cpus_outside` that competes for CPU (smoothed): on macOS, less the outside
+    /// work at background or maintenance QoS. The feedback loop sizes the pool by it.
+    #[serde(rename = "cpus_competing", default)]
+    pub competing: f64,
     #[serde(rename = "cpus_used")]
     pub used: usize,
     /// Memory in MB: budget, reserved by grants, what the OS reports available.
@@ -172,12 +176,12 @@ pub fn start_text(start_in_s: Option<f64>, at_least: bool) -> String {
     }
 }
 
-/// " · outside load 11 cores, governed share 13" while the feedback loop has shrunk the pool.
+/// " · competing load 11 cores, governed share 13" while the feedback loop has shrunk the pool.
 pub fn share(s: &Snapshot) -> String {
     if s.pool < s.nominal {
         format!(
-            " · outside load {:.0} cores, governed share {}",
-            s.outside, s.pool
+            " · competing load {:.0} cores, governed share {}",
+            s.competing, s.pool
         )
     } else {
         String::new()

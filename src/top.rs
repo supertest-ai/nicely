@@ -403,7 +403,7 @@ fn cpu_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
         parts.push((
             1,
             vec![Span::styled(
-                format!("outside {:.1}", s.outside),
+                format!("competing {:.1}", s.competing),
                 Style::new().fg(OUTSIDE),
             )],
         ));
@@ -509,7 +509,7 @@ fn header(s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
             parts.push((
                 3,
                 vec![Span::styled(
-                    format!("outside {:.1}", s.outside),
+                    format!("competing {:.1}", s.competing),
                     Style::new().fg(OUTSIDE),
                 )],
             ));
