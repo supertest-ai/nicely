@@ -1,0 +1,358 @@
+//! A deterministic simulation of the scheduler (the real `Server`, in virtual time) on the toy
+//! workload of the scheduling benchmark: each moon run of the toy asks for its tasks as their
+//! dependencies finish, with the ranges its moon.yml declares. A task's wall time, CPU time and peak
+//! memory at a width come from the benchmark's sweep: each tool alone, unloaded, on a 24-vCPU Linux
+//! machine, median of its runs at widths 2, 4, 6, 8, 12, 16 and 24 (interpolated between them).
+//! Runs learn history (duration, memory, cores) as the wrapper does. Scenarios follow the
+//! benchmark's: one run; three at once; four 30 s apart; three at once beside 8 cores of outside
+//! load (the pool at its governed share, 16). `cargo test sim -- --nocapture` prints the table.
+use super::*;
+use crate::wrapper::history;
+
+/// Widths the sweep measured.
+const WIDTHS: [usize; 7] = [2, 4, 6, 8, 12, 16, 24];
+
+/// A tool's medians at WIDTHS: wall s, CPU s, peak MB.
+struct Curve {
+    wall: [f64; 7],
+    cpu: [f64; 7],
+    peak: [f64; 7],
+}
+
+const VT: Curve = Curve {
+    wall: [24.6, 16.9, 15.4, 13.9, 12.6, 13.3, 12.5],
+    cpu: [48.1, 47.9, 48.0, 48.1, 48.7, 49.7, 50.6],
+    peak: [553., 969., 1391., 1786., 2607., 3406., 4216.],
+};
+const NINJA: Curve = Curve {
+    wall: [20.3, 10.7, 8.8, 8.8, 8.8, 8.8, 8.8],
+    cpu: [40.1; 7],
+    peak: [4., 5., 6., 8., 9., 11., 14.],
+};
+const PW: Curve = Curve {
+    wall: [23.7, 17.2, 16.2, 16.7, 18.2, 20.8, 26.4],
+    cpu: [56.1, 61.0, 68.3, 74.7, 85.7, 99.7, 127.8],
+    peak: [664., 1104., 1490., 1923., 2713., 3543., 5075.],
+};
+const BUNDLE: Curve = Curve {
+    wall: [6.3, 3.5, 3.0, 3.0, 3.0, 3.0, 3.0],
+    cpu: [12.2, 12.3, 12.4, 12.5, 12.7, 13.1, 13.8],
+    peak: [434., 455., 474., 495., 539., 577., 661.],
+};
+const PY: Curve = Curve {
+    wall: [13.5, 8.6, 8.1, 7.8, 9.8, 14.2, 27.3],
+    cpu: [25.8, 27.1, 29.1, 30.6, 35.1, 41.6, 62.8],
+    peak: [95., 142., 197., 237., 331., 425., 614.],
+};
+const SUB: Curve = Curve {
+    wall: [7.4, 5.9, 4.3, 4.3, 4.4, 4.4, 4.4],
+    cpu: [14.3, 14.4, 14.4, 14.3, 14.3, 14.4, 14.4],
+    peak: [546., 970., 1373., 1381., 1400., 1380., 1372.],
+};
+const MAKE: Curve = Curve {
+    wall: [10.2, 5.6, 4.8, 4.8, 4.8, 4.8, 4.8],
+    cpu: [20.1; 7],
+    peak: [4., 4., 6., 7., 8., 10., 12.],
+};
+
+impl Curve {
+    /// (wall s, CPU s, peak MB) at width `w`: linear between measured widths. One worker does the
+    /// two-worker CPU time alone, with one worker's share of the memory above the base.
+    fn at(&self, w: usize) -> (f64, f64, f64) {
+        if w <= 1 {
+            let per = (self.peak[1] - self.peak[0]) / 2.0;
+            return (self.cpu[0], self.cpu[0], self.peak[0] - per);
+        }
+        let i = WIDTHS.iter().rposition(|&x| x <= w).unwrap().min(5);
+        let f = (w.min(24) - WIDTHS[i]) as f64 / (WIDTHS[i + 1] - WIDTHS[i]) as f64;
+        let lerp = |v: &[f64; 7]| v[i] + f * (v[i + 1] - v[i]);
+        (lerp(&self.wall), lerp(&self.cpu), lerp(&self.peak))
+    }
+}
+
+/// How a task behaves at a width.
+#[derive(Clone, Copy)]
+enum Model {
+    Tool(&'static Curve),
+    /// Single-threaded: wall = CPU s, peak MB.
+    Single(f64, f64),
+    /// `moon run sub:test sub:tsc` inside the grant: tsc on one CPU, sub:test (1..4) on the rest.
+    Nest,
+}
+
+impl Model {
+    fn at(self, w: usize) -> (f64, f64, f64) {
+        match self {
+            Model::Tool(c) => c.at(w),
+            Model::Single(s, mb) => (s, s, mb),
+            Model::Nest => {
+                let (wall, cpu, peak) = SUB.at(w.saturating_sub(1).clamp(1, 4));
+                (wall.max(1.6), cpu + 1.6, peak + 613.)
+            }
+        }
+    }
+}
+
+/// A task of the toy's moon.yml: name, model, --cpus lo..hi, --mem-per-worker, --mem, deps.
+struct Spec {
+    name: &'static str,
+    model: Model,
+    lo: usize,
+    hi: usize,
+    per: usize,
+    fixed: usize,
+    dep: Option<&'static str>,
+}
+
+fn toy() -> Vec<Spec> {
+    let t = |name, model, lo, hi, per, fixed, dep| Spec {
+        name,
+        model,
+        lo,
+        hi,
+        per,
+        fixed,
+        dep,
+    };
+    vec![
+        t("e2e:build", Model::Single(0.5, 97.), 1, 1, 0, 300, None),
+        t("e2e:e2e", Model::Tool(&PW), 2, 8, 500, 0, Some("e2e:build")),
+        t("unit:test", Model::Tool(&VT), 2, 8, 300, 0, None),
+        t("py:test", Model::Tool(&PY), 2, 8, 100, 0, None),
+        t("native:ninja", Model::Tool(&NINJA), 2, 8, 0, 0, None),
+        t("native:make", Model::Tool(&MAKE), 2, 8, 0, 0, None),
+        t("bundle:build", Model::Tool(&BUNDLE), 2, 8, 0, 600, None),
+        t("types:tsc-a", Model::Single(2.8, 613.), 1, 1, 0, 800, None),
+        t("types:tsc-b", Model::Single(2.8, 613.), 1, 1, 0, 800, None),
+        t("types:lint", Model::Single(2.8, 613.), 1, 1, 0, 800, None),
+        t("nest:run", Model::Nest, 2, 6, 0, 3072, None),
+    ]
+}
+
+/// What a scenario came to: each run's finish (s from the start), and over its time the CPU-seconds
+/// left idle while a waiting task's minimum fitted, and CPU-seconds used against granted (the row
+/// also gives them against the pool over the makespan: the machine's utilisation).
+#[derive(Debug)]
+pub(crate) struct Outcome {
+    pub pool: usize,
+    pub finish: Vec<f64>,
+    pub idle_fit: f64,
+    pub used: f64,
+    pub granted: f64,
+}
+
+impl Outcome {
+    pub fn row(&self, name: &str) -> String {
+        let n = self.finish.len() as f64;
+        let mean = self.finish.iter().sum::<f64>() / n;
+        let (first, last) = (
+            self.finish.iter().copied().fold(f64::MAX, f64::min),
+            self.finish.iter().copied().fold(0.0, f64::max),
+        );
+        format!(
+            "{name:<22} {last:>7.1} {first:>7.1} {mean:>7.1} {:>11.0} {:>9.2} {:>6.2}",
+            self.idle_fit,
+            self.used / self.granted,
+            self.used / (self.pool as f64 * last)
+        )
+    }
+}
+
+/// Recorded runs per task name, as the wrapper keeps them.
+pub(crate) type Histories = HashMap<&'static str, Vec<history::Run>>;
+
+/// Runs `starts.len()` toy runs, the i-th starting at `starts[i]` s, on a 24-CPU machine with a
+/// 9000 MB budget, the pool at `pool`, `--sched group`. Learns into `hist`.
+pub(crate) fn scenario(starts: &[f64], pool: usize, hist: &mut Histories) -> Outcome {
+    let mut s = Server::new(24, 0);
+    s.easy = true;
+    s.grouped = true;
+    s.mem_budget = 9000;
+    s.os_avail_mb = || 64_000;
+    if pool != 24 {
+        s.resize(pool);
+    }
+    let base = Instant::now();
+    let specs = toy();
+    let mut peers = vec![];
+    // (run, spec index) -> state; ids are run * 100 + index.
+    let mut asked = std::collections::HashSet::new();
+    let mut ends: HashMap<u64, f64> = HashMap::new(); // running: id -> end (s)
+    let mut done: HashMap<u64, f64> = HashMap::new(); // finished: id -> end (s)
+    let id = |r: usize, i: usize| (r * 100 + i) as u64;
+    let total = starts.len() * specs.len();
+    let (mut t, mut idle_fit, mut used, mut granted) = (0.0f64, 0.0, 0.0, 0.0);
+    while done.len() < total {
+        s.clock = Some(base + Duration::from_secs_f64(t));
+        // Finished tasks give their grants back and record their history.
+        for (&tid, &end) in ends.clone().iter().filter(|(_, e)| **e <= t) {
+            let spec = &specs[tid as usize % 100];
+            let g = s.tasks[&tid].grant.unwrap();
+            let (wall, cpu, peak) = spec.model.at(g.cpus);
+            hist.entry(spec.name).or_default().push(history::Run {
+                workers: g.cpus,
+                mb: peak as u64,
+                killed: false,
+                dur_ms: (wall * 1000.0) as u64,
+                cpu_ms: Some((cpu * 1000.0) as u64),
+            });
+            let h = hist.get_mut(spec.name).unwrap();
+            if h.len() > 10 {
+                h.remove(0);
+            }
+            s.tasks.get_mut(&tid).unwrap().done = true;
+            s.end_task(tid);
+            ends.remove(&tid);
+            done.insert(tid, end);
+        }
+        // Runs that have started ask for every task whose dependency is done.
+        for (r, &st) in starts.iter().enumerate().filter(|(_, st)| **st <= t) {
+            for (i, spec) in specs.iter().enumerate() {
+                let ready = spec.dep.is_none_or(|d| {
+                    let j = specs.iter().position(|x| x.name == d).unwrap();
+                    done.contains_key(&id(r, j))
+                });
+                if ready && asked.insert(id(r, i)) {
+                    let _ = st;
+                    want(&mut s, &mut peers, id(r, i), r, spec, hist);
+                }
+            }
+        }
+        s.schedule_tasks();
+        for (&tid, task) in &s.tasks {
+            if let (Some(g), false) = (task.grant, ends.contains_key(&tid)) {
+                let spec = &specs[tid as usize % 100];
+                assert!(g.cpus >= 1 && g.cpus <= s.pool, "{} got {g:?}", spec.name);
+                let (wall, cpu, _) = spec.model.at(g.cpus);
+                ends.insert(tid, t + wall);
+                used += cpu;
+                granted += wall * g.cpus as f64;
+            }
+        }
+        assert!(s.reserved_mb() <= s.mem_budget, "memory over the budget");
+        let next = ends
+            .values()
+            .copied()
+            .chain(starts.iter().copied().filter(|&st| st > t))
+            .fold(f64::MAX, f64::min);
+        assert!(
+            next < f64::MAX || done.len() == total,
+            "stuck at {t:.1} s with nothing running: {:?}",
+            s.waiting_tasks()
+        );
+        // Until then: CPUs idle while some waiting task's minimum fits them.
+        let free = s.free.max(0) as usize;
+        let free_mem = s.free_mem(64_000);
+        let fits = s.waiting_tasks().iter().any(|w| {
+            let want = s.tasks[w].want;
+            let lo = want.cpu_min.min(s.pool);
+            lo <= free && want.mem_fixed + lo * want.mem_per_worker <= free_mem
+        });
+        if fits && next < f64::MAX {
+            idle_fit += free as f64 * (next - t);
+        }
+        t = next;
+    }
+    let finish = (0..starts.len())
+        .map(|r| {
+            (0..specs.len())
+                .map(|i| done[&id(r, i)])
+                .fold(0.0, f64::max)
+        })
+        .collect();
+    Outcome {
+        pool,
+        finish,
+        idle_fit,
+        used,
+        granted,
+    }
+}
+
+/// A request as the wrapper makes it: memory and duration from history, as the server takes it.
+fn want(
+    s: &mut Server,
+    peers: &mut Vec<UnixStream>,
+    id: u64,
+    run: usize,
+    spec: &Spec,
+    hist: &Histories,
+) {
+    let h = hist.get(spec.name).map(Vec::as_slice).unwrap_or_default();
+    let per_worker = spec.per > 0;
+    let mut want = pool::Want {
+        cpu_min: spec.lo,
+        cpu_max: spec.hi,
+        mem_per_worker: spec.per,
+        mem_fixed: spec.fixed,
+    };
+    let hist_mb = history::estimate(h, per_worker);
+    if let Some(mb) = hist_mb {
+        if per_worker {
+            want.mem_per_worker = mb;
+        } else {
+            want.mem_fixed = mb;
+        }
+    }
+    let (a, b) = UnixStream::pair().unwrap();
+    peers.push(b);
+    s.seq += 1;
+    let task = Task {
+        want,
+        rank: 1,
+        class: "gate".into(),
+        grant: None,
+        stream: a,
+        pgid: None,
+        done: false,
+        peak_kb: 0,
+        cpu_ms: None,
+        seq: s.seq,
+        asked: s.now(),
+        est_ms: history::duration(h),
+        started: None,
+        group: format!("run{run}"),
+        info: TaskInfo {
+            task: spec.name.into(),
+            run: format!("run{run}"),
+            hist_mb,
+            hist_cores: history::cores(h),
+            ..Default::default()
+        },
+        blocked: None,
+        rec: Default::default(),
+    };
+    s.tasks.insert(id, task);
+    s.join_group(id);
+}
+
+/// The benchmark's scenarios, after two single runs to learn history (its warm-ups), in order,
+/// sharing history as one machine would.
+pub(crate) fn benchmark() -> Vec<(&'static str, Outcome)> {
+    let mut hist = Histories::new();
+    for _ in 0..2 {
+        scenario(&[0.0], 24, &mut hist);
+    }
+    vec![
+        ("i: one run", scenario(&[0.0], 24, &mut hist)),
+        ("ii: three at once", scenario(&[0.0; 3], 24, &mut hist)),
+        (
+            "iii: four, 30 s apart",
+            scenario(&[0.0, 30.0, 60.0, 90.0], 24, &mut hist),
+        ),
+        ("iv: three, outside 8", scenario(&[0.0; 3], 16, &mut hist)),
+    ]
+}
+
+#[test]
+fn sim_the_benchmark_scenarios_finish_every_task_within_the_machine() {
+    let rows = benchmark();
+    println!(
+        "{:<22} {:>7} {:>7} {:>7} {:>11} {:>9} {:>6}",
+        "scenario", "last s", "first s", "mean s", "idle-fit s", "used/grant", "util"
+    );
+    for (name, o) in &rows {
+        println!("{}", o.row(name));
+        assert!(o.finish.iter().all(|f| f.is_finite() && *f > 0.0), "{o:?}");
+    }
+}

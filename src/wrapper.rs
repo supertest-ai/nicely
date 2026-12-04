@@ -957,7 +957,7 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
 
 /// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last
 /// 10 kept, under $XDG_STATE_HOME/nicely/mem (default ~/.local/state).
-mod history {
+pub(crate) mod history {
     use std::path::PathBuf;
 
     const KEEP: usize = 10;
