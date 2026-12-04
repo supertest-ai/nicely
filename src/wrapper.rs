@@ -588,7 +588,7 @@ const PEAK_WINDOW: Duration = Duration::from_secs(1);
 /// the exit code when the hand-off failed: never run ungoverned behind a server's back.
 fn hand_off(sock: &Path) -> Option<i32> {
     let id = other_server(sock)?;
-    if crate::identity::newer(env!("CARGO_PKG_VERSION"), &id.version) && retired(sock) {
+    if crate::identity::newer(&crate::identity::version(), &id.version) && retired(sock) {
         return None;
     }
     Some(exec_server_binary(&id))
@@ -606,16 +606,22 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
 /// Replaces this process with the server's binary, same arguments, marked as handed off. Returns
 /// only if that fails: then says so, and gives the exit code.
 pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
-    let e = Command::new(&id.exe)
-        .args(std::env::args_os().skip(1))
-        .env("NICELY_HANDOFF", "1")
-        .exec();
+    let e = exec_handed_off(Path::new(&id.exe));
     eprintln!(
         "nicely: this machine's server (pid {}, nicely {}) runs {}, which can't be run: {e}; \
          stop that server (kill {}) or restore its binary",
         id.pid, id.version, id.exe, id.pid
     );
     70
+}
+
+/// Replaces this process with `exe`, same arguments, marked as handed off. Returns only if that
+/// fails.
+fn exec_handed_off(exe: &Path) -> io::Error {
+    Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("NICELY_HANDOFF", "1")
+        .exec()
 }
 
 /// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it
@@ -644,9 +650,22 @@ fn retired(sock: &Path) -> bool {
 }
 
 /// No server: start `nicely serve` (with NICELY_SERVE_ARGS) detached, and connect once it listens.
-/// A lock beside the socket serialises racing wrappers, so the ones after the first find it up; the
-/// server's own lock makes sure only one ever serves a socket. Fails at once if the server exits.
+/// It is the user's default nicely if that is newer than this one (see `server_binary`); this
+/// request is then handed to it. A lock beside the socket serialises racing wrappers, so the ones
+/// after the first find it up; the server's own lock makes sure only one ever serves a socket.
+/// Fails at once if the server exits. A socket path no server could bind exits instead: the task
+/// must never run ungoverned for want of a server that can't exist.
 fn autostart(sock: &Path) -> io::Result<UnixStream> {
+    let sun = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
+    let n = sock.as_os_str().len();
+    if n >= sun {
+        eprintln!(
+            "nicely: the socket path {} is {n} bytes, but a socket path must be under {sun}: \
+             shorten NICELY_SOCK or XDG_RUNTIME_DIR",
+            sock.display()
+        );
+        std::process::exit(70);
+    }
     let _ = std::fs::create_dir_all(runtime_dir());
     let lock = File::create(sock.with_extension("start"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
@@ -659,7 +678,8 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
     std::fs::create_dir_all(&state)?;
     let log = state.join("serve.log");
     let args = std::env::var("NICELY_SERVE_ARGS").unwrap_or_default();
-    let exe = std::env::current_exe()?;
+    let own = std::env::current_exe()?;
+    let exe = server_binary().unwrap_or_else(|| own.clone());
     // Linux: a scope of its own, or it lives in the caller's cgroup and dies when that unit (a
     // gate's service, a terminal's session) is stopped. systemd-run --scope execs it: same pid.
     let mut c = if server_scope() {
@@ -690,7 +710,16 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
     let t = Instant::now();
     loop {
         if let Ok(s) = UnixStream::connect(sock) {
-            return Ok(s);
+            if exe == own {
+                return Ok(s);
+            }
+            drop((s, lock));
+            let e = exec_handed_off(&exe);
+            eprintln!(
+                "nicely: the server started from {} but it can't be run: {e}",
+                exe.display()
+            );
+            std::process::exit(70);
         }
         if let Some(st) = server.try_wait()? {
             let e = format!("the server it started exited ({st}); see {}", log.display());
@@ -702,6 +731,110 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
             ));
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The user's default nicely, if it is newer than this binary: what `mise which nicely` names from
+/// the home directory, with the task's mise settings (a project's pinned version, config, env)
+/// cleared and nothing installed. None, so this binary serves, if there is no mise, it fails, says
+/// anything but one path, names something not executable, or doesn't answer by the deadline.
+fn server_binary() -> Option<PathBuf> {
+    let until = Instant::now() + mise_deadline();
+    let mut c = Command::new(mise()?);
+    c.args(["which", "nicely"]);
+    if let Some(home) = std::env::var_os("HOME") {
+        c.current_dir(home);
+    }
+    // Only where mise keeps itself; everything else would be the task's choice, not the user's.
+    const KEEP: &[&str] = &[
+        "MISE_DATA_DIR",
+        "MISE_CONFIG_DIR",
+        "MISE_CACHE_DIR",
+        "MISE_STATE_DIR",
+        "MISE_GLOBAL_CONFIG_FILE",
+    ];
+    for (k, _) in std::env::vars_os() {
+        if k.to_str()
+            .is_some_and(|k| k.starts_with("MISE_") && !KEEP.contains(&k))
+        {
+            c.env_remove(k);
+        }
+    }
+    c.env("MISE_AUTO_INSTALL", "false")
+        .env("MISE_EXEC_AUTO_INSTALL", "false");
+    let out = run_until(c, until)?;
+    let path = PathBuf::from(String::from_utf8(out).ok()?.strip_suffix('\n')?);
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !path.is_absolute()
+        || path.as_os_str().to_str()?.contains('\n')
+        || !meta.is_file()
+        || meta.permissions().mode() & 0o111 == 0
+    {
+        return None;
+    }
+    let mut v = Command::new(&path);
+    v.arg("--version");
+    let out = String::from_utf8(run_until(v, until)?).ok()?;
+    let theirs = out.strip_prefix("nicely ")?.strip_suffix('\n')?;
+    crate::identity::newer(theirs, &crate::identity::version()).then_some(path)
+}
+
+/// mise: debug builds use NICELY_TEST_MISE alone (none if unset), so tests never see the host's.
+fn mise() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    return std::env::var_os("NICELY_TEST_MISE").map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    Some("mise".into())
+}
+
+/// How long finding the default may take, whatever mise does: it's asked only when no server is up.
+fn mise_deadline() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NICELY_TEST_DEADLINE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(5)
+}
+
+/// Runs `c` and gives its stdout if it exits 0 by `until`; else kills it and gives None. Returns
+/// when it exits, even if something it left behind still holds its stdout open.
+fn run_until(mut c: Command, until: Instant) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        while out.len() < 1 << 16 {
+            match stdout.read(&mut buf) {
+                Ok(n) if n > 0 => out.extend_from_slice(&buf[..n]),
+                _ => break,
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                // What it wrote just before exiting.
+                while let Ok(n @ 1..) = stdout.read(&mut buf) {
+                    out.extend_from_slice(&buf[..n]);
+                }
+                return st.success().then_some(out);
+            }
+            Ok(None) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
 }
 

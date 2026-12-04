@@ -23,11 +23,25 @@ pub fn path() -> PathBuf {
     crate::state_dir().join("server.json")
 }
 
+/// This binary's version. Debug builds take NICELY_TEST_VERSION=EXE=VERSION, so tests can make a
+/// copy of the binary (EXE) another version.
+pub fn version() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var("NICELY_TEST_VERSION").ok().and_then(|v| {
+        let (exe, v) = v.rsplit_once('=')?;
+        let me = std::env::current_exe().ok()?.canonicalize().ok()?;
+        (Path::new(exe) == me).then(|| v.to_string())
+    }) {
+        return v;
+    }
+    env!("CARGO_PKG_VERSION").into()
+}
+
 /// This process's identity as the server on `sock`.
 pub fn mine(sock: &Path) -> std::io::Result<Identity> {
     Ok(Identity {
         pid: std::process::id() as i32,
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: version(),
         protocol: PROTOCOL,
         exe: std::env::current_exe()?
             .canonicalize()?

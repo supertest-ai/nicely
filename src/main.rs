@@ -2772,6 +2772,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
     match args.first().map(String::as_str) {
+        Some("--version") if args.len() == 1 => println!("nicely {}", identity::version()),
+        Some("--version") => usage(),
         Some("serve") => {
             let nproc = match machine::from_env() {
                 Ok(m) => m.map_or(nproc, |m| m.cpus),
