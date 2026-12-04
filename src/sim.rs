@@ -141,32 +141,22 @@ pub(crate) struct Outcome {
     pub granted: f64,
 }
 
-impl Outcome {
-    pub fn row(&self, name: &str) -> String {
-        let n = self.finish.len() as f64;
-        let mean = self.finish.iter().sum::<f64>() / n;
-        let (first, last) = (
-            self.finish.iter().copied().fold(f64::MAX, f64::min),
-            self.finish.iter().copied().fold(0.0, f64::max),
-        );
-        format!(
-            "{name:<22} {last:>7.1} {first:>7.1} {mean:>7.1} {:>11.0} {:>9.2} {:>6.2}",
-            self.idle_fit,
-            self.used / self.granted,
-            self.used / (self.pool as f64 * last)
-        )
-    }
-}
-
 /// Recorded runs per task name, as the wrapper keeps them.
 pub(crate) type Histories = HashMap<&'static str, Vec<history::Run>>;
 
 /// Runs `starts.len()` toy runs, the i-th starting at `starts[i]` s, on a 24-CPU machine with a
-/// 9000 MB budget, the pool at `pool`, `--sched group`. Learns into `hist`.
-pub(crate) fn scenario(starts: &[f64], pool: usize, hist: &mut Histories) -> Outcome {
+/// 9000 MB budget, the pool at `pool`, `--sched group` (else `easy`). Learns into `hist`. Each task
+/// takes its sweep's time at its width, times a factor drawn from `rng` (runs vary).
+pub(crate) fn scenario(
+    starts: &[f64],
+    pool: usize,
+    grouped: bool,
+    hist: &mut Histories,
+    rng: &mut Rng,
+) -> Outcome {
     let mut s = Server::new(24, 0);
     s.easy = true;
-    s.grouped = true;
+    s.grouped = grouped;
     s.mem_budget = 9000;
     s.os_avail_mb = || 64_000;
     if pool != 24 {
@@ -178,6 +168,7 @@ pub(crate) fn scenario(starts: &[f64], pool: usize, hist: &mut Histories) -> Out
     // (run, spec index) -> state; ids are run * 100 + index.
     let mut asked = std::collections::HashSet::new();
     let mut ends: HashMap<u64, f64> = HashMap::new(); // running: id -> end (s)
+    let mut noise: HashMap<u64, f64> = HashMap::new(); // running: id -> its time factor
     let mut done: HashMap<u64, f64> = HashMap::new(); // finished: id -> end (s)
     let id = |r: usize, i: usize| (r * 100 + i) as u64;
     let total = starts.len() * specs.len();
@@ -185,10 +176,18 @@ pub(crate) fn scenario(starts: &[f64], pool: usize, hist: &mut Histories) -> Out
     while done.len() < total {
         s.clock = Some(base + Duration::from_secs_f64(t));
         // Finished tasks give their grants back and record their history.
-        for (&tid, &end) in ends.clone().iter().filter(|(_, e)| **e <= t) {
+        let mut finished: Vec<(u64, f64)> = ends
+            .iter()
+            .filter(|(_, e)| **e <= t)
+            .map(|(&id, &e)| (id, e))
+            .collect();
+        finished.sort_by_key(|&(id, _)| id);
+        for (tid, end) in finished {
             let spec = &specs[tid as usize % 100];
             let g = s.tasks[&tid].grant.unwrap();
             let (wall, cpu, peak) = spec.model.at(g.cpus);
+            let f = noise[&tid];
+            let (wall, cpu) = (wall * f, cpu * f);
             hist.entry(spec.name).or_default().push(history::Run {
                 workers: g.cpus,
                 mb: peak as u64,
@@ -219,11 +218,22 @@ pub(crate) fn scenario(starts: &[f64], pool: usize, hist: &mut Histories) -> Out
             }
         }
         s.schedule_tasks();
-        for (&tid, task) in &s.tasks {
-            if let (Some(g), false) = (task.grant, ends.contains_key(&tid)) {
+        let mut started: Vec<u64> = s
+            .tasks
+            .iter()
+            .filter(|(id, t)| t.grant.is_some() && !ends.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect();
+        started.sort();
+        for tid in started {
+            let task = &s.tasks[&tid];
+            if let Some(g) = task.grant {
                 let spec = &specs[tid as usize % 100];
                 assert!(g.cpus >= 1 && g.cpus <= s.pool, "{} got {g:?}", spec.name);
                 let (wall, cpu, _) = spec.model.at(g.cpus);
+                let f = rng.factor();
+                noise.insert(tid, f);
+                let (wall, cpu) = (wall * f, cpu * f);
                 ends.insert(tid, t + wall);
                 used += cpu;
                 granted += wall * g.cpus as f64;
@@ -326,33 +336,76 @@ fn want(
     s.join_group(id);
 }
 
+/// xorshift64*: a seeded source of variation, so every run of the simulation is the same.
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    /// A run's time factor, uniform in [0.9, 1.1]: the spread of repeated runs in the sweep.
+    fn factor(&mut self) -> f64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        let u = (self.0.wrapping_mul(0x2545F4914F6CDD1D) >> 11) as f64 / (1u64 << 53) as f64;
+        0.9 + 0.2 * u
+    }
+}
+
 /// The benchmark's scenarios, after two single runs to learn history (its warm-ups), in order,
-/// sharing history as one machine would.
-pub(crate) fn benchmark() -> Vec<(&'static str, Outcome)> {
+/// sharing history as one machine would; `--sched group`, else `easy`. One seed's variation.
+pub(crate) fn benchmark(grouped: bool, seed: u64) -> Vec<(&'static str, Outcome)> {
     let mut hist = Histories::new();
+    let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+    let mut run = |starts: &[f64], pool| scenario(starts, pool, grouped, &mut hist, &mut rng);
     for _ in 0..2 {
-        scenario(&[0.0], 24, &mut hist);
+        run(&[0.0], 24);
     }
     vec![
-        ("i: one run", scenario(&[0.0], 24, &mut hist)),
-        ("ii: three at once", scenario(&[0.0; 3], 24, &mut hist)),
-        (
-            "iii: four, 30 s apart",
-            scenario(&[0.0, 30.0, 60.0, 90.0], 24, &mut hist),
-        ),
-        ("iv: three, outside 8", scenario(&[0.0; 3], 16, &mut hist)),
+        ("i: one run", run(&[0.0], 24)),
+        ("ii: three at once", run(&[0.0; 3], 24)),
+        ("iii: four, 30 s apart", run(&[0.0, 30.0, 60.0, 90.0], 24)),
+        ("iv: three, outside 8", run(&[0.0; 3], 16)),
     ]
+}
+
+/// Seeds the table's medians are over.
+const SEEDS: u64 = 21;
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
 }
 
 #[test]
 fn sim_the_benchmark_scenarios_finish_every_task_within_the_machine() {
-    let rows = benchmark();
-    println!(
-        "{:<22} {:>7} {:>7} {:>7} {:>11} {:>9} {:>6}",
-        "scenario", "last s", "first s", "mean s", "idle-fit s", "used/grant", "util"
-    );
-    for (name, o) in &rows {
-        println!("{}", o.row(name));
-        assert!(o.finish.iter().all(|f| f.is_finite() && *f > 0.0), "{o:?}");
+    for grouped in [true, false] {
+        let seeds: Vec<_> = (1..=SEEDS).map(|seed| benchmark(grouped, seed)).collect();
+        println!(
+            "--sched {:<15} {:>7} {:>7} {:>7} {:>11} {:>9} {:>6}   (medians of {SEEDS} seeds)",
+            if grouped { "group" } else { "easy" },
+            "last s",
+            "first s",
+            "mean s",
+            "idle-fit s",
+            "used/grant",
+            "util"
+        );
+        for (i, (name, _)) in seeds[0].iter().enumerate() {
+            let col =
+                |f: &dyn Fn(&Outcome) -> f64| median(seeds.iter().map(|b| f(&b[i].1)).collect());
+            let n = seeds[0][i].1.finish.len() as f64;
+            let last = col(&|o| o.finish.iter().copied().fold(0.0, f64::max));
+            println!(
+                "{name:<22} {last:>7.1} {:>7.1} {:>7.1} {:>11.0} {:>9.2} {:>6.2}",
+                col(&|o| o.finish.iter().copied().fold(f64::MAX, f64::min)),
+                col(&|o| o.finish.iter().sum::<f64>() / n),
+                col(&|o| o.idle_fit),
+                col(&|o| o.used / o.granted),
+                col(&|o| o.used / (o.pool as f64 * o.finish.iter().copied().fold(0.0, f64::max))),
+            );
+            for b in &seeds {
+                let o = &b[i].1;
+                assert!(o.finish.iter().all(|f| f.is_finite() && *f > 0.0), "{o:?}");
+            }
+        }
     }
 }
