@@ -1,6 +1,6 @@
-//! The task-configuration skill's examples must be lines nicely accepts: every `nicely --… -- CMD`
-//! line in a fenced block of skills/configuring-tasks/SKILL.md parses (governing off, so this
-//! checks only the flags).
+//! The task-configuration skill's examples must be lines nicely accepts: every `nicely --…` line in
+//! a fenced block of skills/configuring-tasks/SKILL.md has ` -- CMD` and parses (governing off, so
+//! this checks only the flags).
 use std::process::Command;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
@@ -18,8 +18,10 @@ fn every_nicely_line_in_the_skill_parses() {
             fenced
         })
         .filter_map(|l| l.split_once("nicely --"))
-        .filter_map(|(_, rest)| rest.split_once(" -- "))
-        .map(|(flags, _)| flags)
+        .map(|(_, rest)| match rest.split_once(" -- ") {
+            Some((flags, cmd)) if !cmd.trim().is_empty() => flags,
+            _ => panic!("no ` -- CMD` in: nicely --{rest}"),
+        })
         .collect();
     assert!(flags.len() >= 5, "found only {flags:?}");
     for f in flags {
