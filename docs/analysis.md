@@ -172,9 +172,10 @@ the case the CPU-feedback backstop is for: it shrinks the pool to no less than h
 ## Shipping with OpenTelemetry
 
 [`docs/otel/collector.yaml`](otel/collector.yaml) is an OpenTelemetry Collector config
-(otelcol-contrib 0.166.0 or later) that tails the event files and sends every line as an OTLP log
+(tested with otelcol-contrib 0.166.0) that tails the event files and sends every line as an OTLP log
 record, with no change to nicely. CI runs it against a pinned otelcol-contrib
-(`tests/otel/check.py`). It reads `$XDG_STATE_HOME/nicely` (default `~/.local/state/nicely`), and
+(`tests/otel/check.py`). Refusing to start without a salt relies on how 0.166.0 treats an empty
+value, so pin that version and run the check against any other version before upgrading. It reads `$XDG_STATE_HOME/nicely` (default `~/.local/state/nicely`), and
 each record's timestamp is `t`. The attributes are an allowlist of exact keys, and a value of the
 wrong type is dropped too, so no field can carry a label:
 
