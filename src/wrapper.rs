@@ -696,8 +696,8 @@ fn autostart(sock: &Path) -> io::Result<UnixStream> {
     start(&std::env::current_exe()?, sock, &log)
 }
 
-/// Starts `exe serve` on `sock` and connects once it listens and has written its identity (so a
-/// wrapper waiting on the start lock knows which binary serves). Fails at once if it exits.
+/// Starts `exe serve` on `sock` and connects once it listens (its identity is written by then).
+/// Fails at once if it exits.
 fn start(exe: &Path, sock: &Path, log: &Path) -> io::Result<UnixStream> {
     let args = std::env::var("NICELY_SERVE_ARGS").unwrap_or_default();
     // Linux: a scope of its own, or it lives in the caller's cgroup and dies when that unit (a
@@ -729,9 +729,7 @@ fn start(exe: &Path, sock: &Path, log: &Path) -> io::Result<UnixStream> {
     let mut server = c.spawn()?;
     let t = Instant::now();
     loop {
-        if let Ok(s) = UnixStream::connect(sock)
-            && crate::identity::live(sock).is_some_and(|id| id.pid == server.id() as i32)
-        {
+        if let Ok(s) = UnixStream::connect(sock) {
             return Ok(s);
         }
         if let Some(st) = server.try_wait()? {

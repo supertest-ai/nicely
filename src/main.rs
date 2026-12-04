@@ -2280,7 +2280,9 @@ fn serve(mut s: Server) -> io::Result<()> {
     lock.set_len(0)?;
     write!(lock, "{}", std::process::id())?;
     let _ = std::fs::remove_file(&sock);
-    let door = Door::bind(&sock)?;
+    // Identity first: whoever can connect can tell which binary serves.
+    identity::write(&identity::mine(&sock)?)?;
+    let door = Door::bind(&sock).inspect_err(|_| identity::remove_if_mine())?;
     let log = std::env::var_os("NICELY_LOG")
         .map(|p| OpenOptions::new().create(true).append(true).open(p))
         .transpose()?;
@@ -2330,7 +2332,6 @@ fn serve(mut s: Server) -> io::Result<()> {
     s.log = log;
     s.events = Some(state_dir());
     s.tx = Some(tx.clone());
-    identity::write(&identity::mine(&sock)?)?;
     // SIGTERM / SIGINT / SIGHUP: a clean exit, like going idle.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
