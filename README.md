@@ -117,10 +117,10 @@ the whole machine is doing.
     Memory stays strict.
   - `--baseline B` ignores B cores of competing outside load, the machine's own idle noise.
     Measure it with `nicely sample [SECS]` while nothing governed runs: it reports competing cores
-    each second, as feedback counts them, then the median and p90, and warns on stderr if a server
-    had CPUs granted at its start or its end, since the reading then includes governed work. It
-    checks only those two moments, so a job that starts and ends in between goes unnoticed. A baseline measured with 0.4.1
-    or earlier counted all busy cores, background work included: measure it again.
+    each second, as feedback counts them, then the median and p90. It can't see governed work (it
+    has no view of the server's jobserver leases), so any that runs meanwhile counts as competing.
+    A baseline measured with 0.4.1 or earlier counted all busy cores, background work included:
+    measure it again.
   - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
     some avg10 ≥ 20%).
 
