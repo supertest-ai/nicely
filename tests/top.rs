@@ -1,0 +1,195 @@
+//! End-to-end tests of `nicely top` against a real `nicely serve`: `NICELY_TEST_TOP=WxH` (test-only)
+//! draws the first snapshot once, as text at that size, without a terminal.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+/// The fixed machine the server runs on (test-only), so no verdict depends on the host.
+const MACHINE: &str = "cpus=8,mem_avail=16000";
+/// Only a hang guard: nothing here depends on how long anything takes.
+const GUARD: Duration = Duration::from_secs(30);
+
+struct Env {
+    dir: PathBuf,
+    server: Child,
+    tasks: Vec<Child>,
+}
+
+impl Env {
+    /// A server with its own socket and runtime dir. Short paths: macOS sockets max out at 104 bytes.
+    fn new(tag: &str, serve_args: &[&str]) -> Env {
+        let dir = PathBuf::from("/tmp").join(format!("lt-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let server = Command::new(NICELY)
+            .arg("serve")
+            .args(serve_args)
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .env("NICELY_LOG", dir.join("server.jsonl"))
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let e = Env {
+            dir,
+            server,
+            tasks: vec![],
+        };
+        until("the server's socket", || e.dir.join("s").exists());
+        // Runs until the test's dir is gone (the test ended).
+        fs::write(
+            e.dir.join("hold"),
+            "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ -e \"$d/hold\" ]; do sleep 0.02; done\n",
+        )
+        .unwrap();
+        Command::new("chmod")
+            .args(["755", "hold"])
+            .current_dir(&e.dir)
+            .status()
+            .unwrap();
+        e
+    }
+
+    fn nicely(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(NICELY);
+        c.args(args)
+            .env("NICELY", "1")
+            .env("NICELY_SOCK", self.dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &self.dir)
+            .env("NICELY_CGROUP", "0")
+            .env("XDG_STATE_HOME", &self.dir)
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_CLASS")
+            .env_remove("NICELY_GROUP")
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .current_dir(&self.dir);
+        c
+    }
+
+    /// A held task labelled `task` in run `run`, asking for `cpus` CPUs.
+    fn task(&mut self, run: &str, task: &str, cpus: &str) {
+        let hold = self.dir.join("hold").display().to_string();
+        let c = self
+            .nicely(&["--cpus", cpus, "--mem", "300M", "--", &hold])
+            .env("MOON_TARGET", task)
+            .env("NICELY_LABEL", run)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.tasks.push(c);
+    }
+
+    fn status(&self) -> serde_json::Value {
+        let out = self.nicely(&["status", "--json"]).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
+    }
+
+    /// `nicely top` drawn once at `w`x`h`.
+    fn top(&self, w: u16, h: u16) -> String {
+        let out = self
+            .nicely(&["top"])
+            .env("NICELY_TEST_TOP", format!("{w}x{h}"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.dir.join("hold"));
+        for t in &mut self.tasks {
+            let _ = t.kill();
+            let _ = t.wait();
+        }
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < GUARD, "hang guard: never {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn len(v: &serde_json::Value) -> usize {
+    v.as_array().map_or(0, Vec::len)
+}
+
+#[test]
+fn top_shows_the_live_server_at_every_size() {
+    let mut e = Env::new(
+        "sizes",
+        &[
+            "--pool",
+            "4",
+            "--mem-budget",
+            "4000",
+            "--reserve",
+            "0",
+            "--sched",
+            "group",
+        ],
+    );
+    e.task("feat/login", "web:e2e", "3");
+    until("web:e2e running", || len(&e.status()["running"]) == 1);
+    e.task("feat/login", "api:test", "2");
+    until("api:test queued", || len(&e.status()["queue"]) == 1);
+
+    for (w, h) in [(60, 15), (80, 24), (120, 40), (200, 60), (80, 6), (40, 8)] {
+        let s = e.top(w, h);
+        assert!(s.lines().count() <= h as usize, "{w}x{h}:\n{s}");
+        for want in ["CPU", "3/4", "0.3/4.0G", "web:e2e", "api:test", "cpu"] {
+            assert!(s.contains(want), "{w}x{h}: {want:?} missing from\n{s}");
+        }
+        assert!(!s.contains('?'), "{w}x{h}: an unknown shows as ?\n{s}");
+    }
+    let s = e.top(120, 40);
+    for want in [
+        "Runs",
+        "feat/login",
+        "Running 1",
+        "Queue 1",
+        "Events",
+        "queued",
+        "grant",
+    ] {
+        assert!(s.contains(want), "{want:?} missing from\n{s}");
+    }
+}
+
+#[test]
+fn top_without_a_server_says_so() {
+    let dir = PathBuf::from("/tmp").join(format!("lt-none-{}", std::process::id()));
+    let out = Command::new(NICELY)
+        .arg("top")
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("NICELY_TEST_TOP", "80x24")
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{s}");
+    assert!(
+        s.contains(&format!(
+            "no nicely server at {}",
+            Path::new(&dir).join("s").display()
+        )),
+        "{s}"
+    );
+}

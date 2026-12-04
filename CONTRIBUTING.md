@@ -60,5 +60,8 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
   wrapper starts, runs on a fixed machine: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` (test-only,
   read by `nicely serve`) gives it its cores and available memory, and no memory pressure. The off
   path uses the same setting for the CPU count.
+- `nicely top` is checked at several sizes: unit tests draw it with ratatui's `TestBackend`, and
+  `NICELY_TEST_TOP=WxH` (test-only) makes `nicely top` print one frame at that size as text, for
+  e2e tests against a real server.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
   tag on `main`, which publishes binaries for mise's github backend.

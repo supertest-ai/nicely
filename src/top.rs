@@ -1,26 +1,41 @@
 //! `nicely top`: a live view of the server (ratatui), fed by its WATCH stream. It shows what the server
 //! sends and computes nothing the server already knows.
-use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur, share};
+//!
+//! The layout adapts to the terminal: a header of machine load (CPU and memory bars), then runs,
+//! running tasks, the queue and recent events. Each section is as tall as its content, spare rows go
+//! to whichever has the most left to show, columns drop by rank as width runs out, and a small pane
+//! gets a one-line header and no column headers. Colours are the terminal's named ones, so its own
+//! theme (light or dark) picks the shades.
+use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur, start_text};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
-use ratatui::text::Line;
-use ratatui::widgets::{Block, Clear, Paragraph, Row, Table, TableState};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
 
-const EVENTS: usize = 20;
+/// Events kept: enough to fill a tall pane.
+const EVENTS: usize = 100;
+
+/// Governed work, the outside load on the machine, and good / caution / danger.
+const OURS: Color = Color::Cyan;
+const OUTSIDE: Color = Color::Yellow;
+const GOOD: Color = Color::Green;
+const WARN: Color = Color::Yellow;
+const BAD: Color = Color::Red;
 
 #[derive(Default)]
 pub struct App {
     pub sock: String,
     pub snap: Option<Snapshot>,
-    /// Newest last: (unix ms, text).
-    pub events: VecDeque<(u64, String)>,
+    /// Newest last: (unix ms, kind, text).
+    pub events: VecDeque<(u64, &'static str, String)>,
     /// The selected task (running or queued) and whether its detail is open.
     pub selected: Option<u64>,
     pub detail: bool,
@@ -30,8 +45,9 @@ pub struct App {
 
 impl App {
     pub fn push_event(&mut self, e: &serde_json::Value) {
-        if let Some(text) = event_text(e) {
-            self.events.push_back((e["t"].as_u64().unwrap_or(0), text));
+        if let Some((kind, text)) = event_text(e) {
+            self.events
+                .push_back((e["t"].as_u64().unwrap_or(0), kind, text));
             while self.events.len() > EVENTS {
                 self.events.pop_front();
             }
@@ -63,40 +79,68 @@ impl App {
     }
 }
 
-fn event_text(e: &serde_json::Value) -> Option<String> {
-    let s = |k: &str| e[k].as_str().unwrap_or("?").to_string();
+/// An event as (kind, the rest), or None for kinds top doesn't show.
+fn event_text(e: &serde_json::Value) -> Option<(&'static str, String)> {
+    let s = |k: &str| e[k].as_str().unwrap_or("—").to_string();
     let n = |k: &str| e[k].as_u64().unwrap_or(0);
     let who = format!("{} › {}", s("run"), s("task"));
     Some(match e["ev"].as_str()? {
-        "want" => format!("queued {who} ({} CPUs)", s("cpus")),
-        "grant" if e["backfill"] == true => format!(
-            "backfill {who} ({} CPU, {} MB) ahead of {}",
-            n("cpus"),
-            n("mem"),
-            s("ahead_of_task")
+        "want" => ("queued", format!("{who} ({} CPUs)", s("cpus"))),
+        "grant" if e["backfill"] == true => (
+            "backfill",
+            format!(
+                "{who} ({} CPU, {} MB) ahead of {}",
+                n("cpus"),
+                n("mem"),
+                s("ahead_of_task")
+            ),
         ),
-        "grant" => format!(
-            "grant {who} ({} CPU, {} MB) after {}",
-            n("cpus"),
-            n("mem"),
-            dur(n("waited_ms") as f64 / 1000.0)
+        "grant" => (
+            "grant",
+            format!(
+                "{who} ({} CPU, {} MB) after {}",
+                n("cpus"),
+                n("mem"),
+                dur(n("waited_ms") as f64 / 1000.0)
+            ),
         ),
         "grant_end" if e["reclaimed"] == true => {
-            format!("reclaim {who}: wrapper gone, grant taken back")
+            ("reclaim", format!("{who}: wrapper gone, grant taken back"))
         }
-        "grant_end" => format!("release {who} (peak {} MB)", n("peak_mb")),
-        "oom" => format!(
-            "OOM kill {who}: grant {} MB, peak {} MB",
-            n("grant_mb"),
-            n("peak_mb")
+        "grant_end" => ("release", format!("{who} (peak {} MB)", n("peak_mb"))),
+        "oom" => (
+            "OOM",
+            format!(
+                "{who} killed: grant {} MB, peak {} MB",
+                n("grant_mb"),
+                n("peak_mb")
+            ),
         ),
-        "resize" => format!("backstop: CPU feedback, pool {} → {}", n("from"), n("to")),
+        "resize" => (
+            "backstop",
+            format!("CPU feedback, pool {} → {}", n("from"), n("to")),
+        ),
         "mem_pressure" if e["on"] == true => {
-            "backstop: memory pressure, no new memory grants".into()
+            ("backstop", "memory pressure, no new memory grants".into())
         }
-        "mem_pressure" => "backstop off: memory pressure over".into(),
+        "mem_pressure" => ("backstop", "off: memory pressure over".into()),
         _ => return None,
     })
+}
+
+fn event_style(kind: &str) -> Style {
+    match kind {
+        "grant" => Style::new().fg(GOOD),
+        "backfill" => Style::new().fg(OURS),
+        "OOM" => Style::new().fg(BAD).bold(),
+        "backstop" | "reclaim" => Style::new().fg(WARN),
+        "queued" => dim(),
+        _ => Style::new(),
+    }
+}
+
+fn dim() -> Style {
+    Style::new().add_modifier(Modifier::DIM)
 }
 
 /// Two sizes in MB as "610/800M" or "2.1/3.0G".
@@ -108,6 +152,15 @@ fn sizes(a: u64, b: u64) -> String {
     }
 }
 
+/// One size in MB as "610M" or "2.1G".
+fn size(mb: u64) -> String {
+    if mb < 1000 {
+        format!("{mb}M")
+    } else {
+        format!("{:.1}G", mb as f64 / 1000.0)
+    }
+}
+
 fn clock(ms: u64) -> String {
     let t = (ms / 1000) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -115,183 +168,606 @@ fn clock(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
+fn width(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+/// `s` cut to `w` columns, ending in "…" when it was longer.
+fn clip(s: &str, w: usize) -> String {
+    if width(s) <= w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = width(c.encode_utf8(&mut [0; 4]));
+        if used + cw + 1 > w {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    if w > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// Text of a drawn screen, one line per row, trailing spaces trimmed.
+fn dump(buf: &Buffer) -> String {
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Average cores a running task has used so far (the server's `cores`), against its grant.
+fn cores_used(t: &TaskView) -> Option<f64> {
+    t.cores
+}
+
+/// A `w`-cell bar over `total`: each (amount, glyph, style) in turn, then dim ░ for the rest. A
+/// nonzero amount gets at least one cell, so a little work never looks like none.
+fn bar(w: usize, total: f64, segs: &[(f64, &str, Style)]) -> Vec<Span<'static>> {
+    let mut out = vec![];
+    let (mut used, mut acc) = (0, 0.0);
+    for &(amount, glyph, style) in segs {
+        acc += amount.max(0.0);
+        let mut end = (acc / total.max(f64::MIN_POSITIVE) * w as f64).round() as usize;
+        if amount > 0.0 {
+            end = end.max(used + 1);
+        }
+        let end = end.min(w);
+        if end > used {
+            out.push(Span::styled(glyph.repeat(end - used), style));
+            used = end;
+        }
+    }
+    if used < w {
+        out.push(Span::styled("░".repeat(w - used), dim()));
+    }
+    out
+}
+
+/// A thin `w`-cell meter filled to `frac`.
+fn meter(w: u16, frac: f64, style: Style) -> Line<'static> {
+    let w = w as usize;
+    let n = (frac.clamp(0.0, 1.0) * w as f64).round() as usize;
+    Line::from(vec![
+        Span::styled("━".repeat(n), style),
+        Span::styled("─".repeat(w - n), dim()),
+    ])
+}
+
+/// Text parts joined by " · ", dropping the highest-ranked parts until they fit in `w`.
+fn fit_parts(mut parts: Vec<(u8, Vec<Span<'static>>)>, w: usize) -> Vec<Span<'static>> {
+    let join = |parts: &[(u8, Vec<Span<'static>>)]| {
+        let mut out = vec![];
+        for (i, (_, p)) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push(Span::styled(" · ", dim()));
+            }
+            out.extend(p.iter().cloned());
+        }
+        out
+    };
+    loop {
+        let line = join(&parts);
+        if Line::from(line.clone()).width() <= w {
+            return line;
+        }
+        match (0..parts.len())
+            .filter(|&i| parts[i].0 > 0)
+            .max_by_key(|&i| (parts[i].0, i))
+        {
+            Some(i) => {
+                parts.remove(i);
+            }
+            None => return line,
+        }
+    }
+}
+
+/// "CPU ███▒▒░░ text" and "MEM ██▒░░░░ text": both bars as wide as the longer text leaves, up to
+/// 40 cells, or none under 6.
+fn gauges(s: &Snapshot, w: u16) -> [Line<'static>; 2] {
+    let w = w as usize;
+    // The bars keep at least a fifth of the width: the least important figures go first.
+    let texts = [cpu_parts(s), mem_parts(s)]
+        .map(|p| fit_parts(p, w.saturating_sub(4 + (w / 5).max(6) + 1)));
+    let longest = texts
+        .iter()
+        .map(|t| Line::from(t.clone()).width())
+        .max()
+        .unwrap_or(0);
+    let room = w.saturating_sub(4 + longest + 1).min(40);
+    let bars = [cpu_bar(s, room), mem_bar(s, room)];
+    let [cpu, mem] = texts;
+    [("CPU ", &bars[0], cpu), ("MEM ", &bars[1], mem)].map(|(label, bar, text)| {
+        let mut spans = vec![Span::styled(label, Style::new().bold())];
+        if room >= 6 {
+            spans.extend(bar.iter().cloned());
+            spans.push(Span::raw(" "));
+        }
+        spans.extend(text);
+        Line::from(spans)
+    })
+}
+
+fn cpu_bar(s: &Snapshot, w: usize) -> Vec<Span<'static>> {
+    let used = s.used as f64;
+    let pool = s.pool as f64;
+    bar(
+        w,
+        s.nominal as f64,
+        &[
+            (used, "█", Style::new().fg(OURS)),
+            (pool - used, "░", dim()),
+            (
+                s.nominal as f64 - pool.max(used),
+                "▒",
+                Style::new().fg(OUTSIDE),
+            ),
+        ],
+    )
+}
+
+/// Sum of the running tasks' peaks: what governed work actually uses of what it reserved.
+fn peaks(s: &Snapshot) -> u64 {
+    s.running.iter().map(|t| t.peak_mb).sum()
+}
+
+fn mem_bar(s: &Snapshot, w: usize) -> Vec<Span<'static>> {
+    let peak = peaks(s) as f64;
+    bar(
+        w,
+        s.mem_budget as f64,
+        &[
+            (peak.min(s.mem_reserved as f64), "█", Style::new().fg(OURS)),
+            (s.mem_reserved as f64 - peak, "▒", Style::new().fg(OURS)),
+        ],
+    )
+}
+
+/// How full, as a style to lay over a colour: plain under 75%, then caution, then danger from 90%.
+fn fullness(used: f64, of: f64) -> Style {
+    match used / of.max(f64::MIN_POSITIVE) {
+        r if r >= 0.9 => Style::new().fg(BAD).bold(),
+        r if r >= 0.75 => Style::new().fg(WARN),
+        _ => Style::new(),
+    }
+}
+
+fn pressure_style(s: &Snapshot) -> Style {
+    let psi = s
+        .pressure
+        .strip_prefix("psi ")
+        .and_then(|p| p.trim_end_matches('%').parse::<f64>().ok());
+    match (s.pressure.as_str(), psi) {
+        ("critical", _) => Style::new().fg(BAD).bold(),
+        (_, Some(p)) if p >= 25.0 => Style::new().fg(BAD).bold(),
+        ("warn", _) => Style::new().fg(WARN),
+        (_, Some(p)) if p >= 10.0 => Style::new().fg(WARN),
+        _ => dim(),
+    }
+}
+
+fn backstop_badge() -> Span<'static> {
+    Span::styled(" MEMORY BACKSTOP ", Style::new().fg(BAD).bold().reversed())
+}
+
+fn cpu_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
+    let mut parts = vec![(
+        0,
+        vec![
+            Span::styled(
+                format!("{}/{}", s.used, s.pool),
+                Style::new().fg(OURS).bold(),
+            ),
+            Span::raw(" granted"),
+        ],
+    )];
+    if s.pool < s.nominal {
+        parts.push((1, vec![Span::raw(format!("{} cores", s.nominal))]));
+        parts.push((
+            1,
+            vec![Span::styled(
+                format!("outside {:.1}", s.outside),
+                Style::new().fg(OUTSIDE),
+            )],
+        ));
+    }
+    parts.push((2, vec![Span::raw(format!("load {:.1}", s.load1))]));
+    if let Some(p) = s.psi_cpu {
+        parts.push((3, vec![Span::styled(format!("psi cpu {p:.0}%"), dim())]));
+    }
+    parts
+}
+
+fn mem_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
+    let mut parts = vec![
+        (
+            0,
+            vec![
+                Span::styled(
+                    format!(
+                        "{:.1}/{:.1}G",
+                        s.mem_reserved as f64 / 1000.0,
+                        s.mem_budget as f64 / 1000.0
+                    ),
+                    Style::new()
+                        .fg(OURS)
+                        .patch(fullness(s.mem_reserved as f64, s.mem_budget as f64)),
+                ),
+                Span::raw(" reserved"),
+            ],
+        ),
+        (3, vec![Span::raw(format!("{} peak", size(peaks(s))))]),
+        (
+            1,
+            vec![Span::raw(format!(
+                "{:.1}G free",
+                s.mem_avail as f64 / 1000.0
+            ))],
+        ),
+        (
+            2,
+            vec![
+                Span::raw("pressure "),
+                Span::styled(s.pressure.clone(), pressure_style(s)),
+            ],
+        ),
+    ];
+    if s.mem_backstop {
+        parts.insert(0, (0, vec![backstop_badge()]));
+    }
+    parts
+}
+
+/// Machine load: a title line when the screen is tall, a CPU and a memory gauge, or all of it on
+/// one line in a small pane.
+fn header(s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
+    if h < 16 || w < 60 {
+        let mini = |b: Vec<Span<'static>>| {
+            if w >= 72 {
+                let mut b = b;
+                b.push(Span::raw(" "));
+                b
+            } else {
+                vec![]
+            }
+        };
+        let mut cpu = vec![Span::styled("CPU ", Style::new().bold())];
+        cpu.extend(mini(cpu_bar(s, 8)));
+        cpu.push(Span::styled(
+            format!("{}/{}", s.used, s.pool),
+            Style::new().fg(OURS).bold(),
+        ));
+        let mut mem = vec![Span::styled("MEM ", Style::new().bold())];
+        mem.extend(mini(mem_bar(s, 8)));
+        mem.push(Span::styled(
+            format!(
+                "{:.1}/{:.1}G",
+                s.mem_reserved as f64 / 1000.0,
+                s.mem_budget as f64 / 1000.0
+            ),
+            Style::new()
+                .fg(OURS)
+                .patch(fullness(s.mem_reserved as f64, s.mem_budget as f64)),
+        ));
+        let mut parts = vec![(0, cpu), (0, mem)];
+        if s.mem_backstop {
+            parts.insert(0, (0, vec![backstop_badge()]));
+        }
+        parts.push((2, vec![Span::raw(format!("load {:.1}", s.load1))]));
+        parts.push((
+            1,
+            vec![
+                Span::raw("mem "),
+                Span::styled(s.pressure.clone(), pressure_style(s)),
+            ],
+        ));
+        if s.pool < s.nominal {
+            parts.push((
+                3,
+                vec![Span::styled(
+                    format!("outside {:.1}", s.outside),
+                    Style::new().fg(OUTSIDE),
+                )],
+            ));
+        }
+        return vec![Line::from(fit_parts(parts, w as usize))];
+    }
+    let mut lines = vec![];
+    if h >= 20 {
+        let mut title = vec![
+            Span::styled("nicely", Style::new().fg(OURS).bold()),
+            Span::styled(format!(" {} ", s.sched), dim()),
+        ];
+        let keys = "↑↓ select  ⏎ details  q quit";
+        let pad = (w as usize).saturating_sub(Line::from(title.clone()).width() + width(keys));
+        if pad >= 2 {
+            title.push(Span::raw(" ".repeat(pad)));
+            title.push(Span::styled(keys, dim()));
+        }
+        lines.push(Line::from(title));
+    }
+    lines.extend(gauges(s, w));
+    lines
+}
+
+/// A table column: its header, the width its content wants, the least it shrinks to, its rank in
+/// dropping as width runs out (0: never; higher goes first), and how wide it grows into spare room.
+#[derive(Clone, Copy)]
+struct Col {
+    head: &'static str,
+    want: u16,
+    min: u16,
+    drop: u8,
+    grow: u16,
+}
+
+impl Col {
+    fn new(head: &'static str, content: u16) -> Col {
+        let want = content.max(width(head) as u16);
+        Col {
+            head,
+            want,
+            min: want,
+            drop: 0,
+            grow: want,
+        }
+    }
+    fn shrink(self, min: u16) -> Col {
+        Col {
+            min: min.min(self.want),
+            ..self
+        }
+    }
+    fn drop(self, rank: u8) -> Col {
+        Col { drop: rank, ..self }
+    }
+    fn grow(self, max: u16) -> Col {
+        Col {
+            grow: max.max(self.want),
+            ..self
+        }
+    }
+}
+
+/// Each column's width in `w` cells (a space between columns), None for those dropped: drop by rank
+/// until the minimums fit, then widen each to what it wants, then grow, left to right.
+fn fit(cols: &[Col], w: u16) -> Vec<Option<u16>> {
+    let mut keep = vec![true; cols.len()];
+    let total = |keep: &[bool], f: fn(&Col) -> u16| {
+        let n = keep.iter().filter(|k| **k).count() as u16;
+        cols.iter()
+            .zip(keep)
+            .filter(|(_, k)| **k)
+            .map(|(c, _)| f(c))
+            .sum::<u16>()
+            + n.saturating_sub(1)
+    };
+    while total(&keep, |c| c.min) > w {
+        let Some(i) = (0..cols.len())
+            .filter(|&i| keep[i] && cols[i].drop > 0)
+            .max_by_key(|&i| (cols[i].drop, i))
+        else {
+            break;
+        };
+        keep[i] = false;
+    }
+    let mut ws: Vec<u16> = cols.iter().map(|c| c.min).collect();
+    let mut spare = w.saturating_sub(total(&keep, |c| c.min));
+    for target in [(|c: &Col| c.want) as fn(&Col) -> u16, |c| c.grow] {
+        for i in (0..cols.len()).filter(|&i| keep[i]) {
+            let add = target(&cols[i]).saturating_sub(ws[i]).min(spare);
+            ws[i] += add;
+            spare -= add;
+        }
+    }
+    ws.into_iter()
+        .zip(keep)
+        .map(|(w, k)| k.then_some(w))
+        .collect()
+}
+
+/// A table over `items` with the columns that fit in `w`; `cell(item, column, width)` draws a cell.
+fn table<'a, T>(
+    cols: &[Col],
+    w: u16,
+    header: bool,
+    items: &'a [T],
+    cell: impl Fn(&'a T, usize, u16) -> Line<'static>,
+) -> Table<'static> {
+    let kept: Vec<(usize, u16)> = fit(cols, w)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, w)| Some((i, w?)))
+        .collect();
+    let rows: Vec<Row> = items
+        .iter()
+        .map(|t| Row::new(kept.iter().map(|&(i, w)| Cell::from(cell(t, i, w)))))
+        .collect();
+    let mut table = Table::new(rows, kept.iter().map(|&(_, w)| Constraint::Length(w)))
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    if header {
+        table = table.header(Row::new(kept.iter().map(|&(i, _)| cols[i].head)).style(dim()));
+    }
+    table
+}
+
+fn widest<'a>(items: impl Iterator<Item = &'a str>) -> u16 {
+    items.map(width).max().unwrap_or(0) as u16
+}
+
+/// "Running 2 ───── note ─": a section's title, count and note over a rule.
+fn heading(title: &str, count: String, note: Vec<Span<'static>>, w: u16) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        title.to_string(),
+        Style::new().fg(OURS).bold(),
+    )];
+    if !count.is_empty() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(count, Style::new().bold()));
+    }
+    if !note.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.extend(note);
+    }
+    let used = Line::from(spans.clone()).width();
+    if (w as usize) > used + 1 {
+        spans.push(Span::styled(
+            format!(" {}", "─".repeat(w as usize - used - 1)),
+            dim(),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// A run's name, with its group when another run has the same label.
+fn run_name(s: &Snapshot, label: &str, group: &str) -> String {
+    if s.runs.iter().filter(|r| r.label == label).count() > 1 {
+        format!("{label} #{group}")
+    } else {
+        label.to_string()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sec {
+    Runs,
+    Running,
+    Queue,
+    Events,
+}
+
+/// Rows per section from (least, most) in priority order: each gets its least if it still fits, then
+/// spare rows go one at a time to whichever has the most still hidden.
+fn plan(avail: u16, need: &[(u16, u16)]) -> Vec<u16> {
+    let mut left = avail;
+    let mut h: Vec<u16> = need
+        .iter()
+        .map(|&(least, _)| {
+            // A section that can't show its least (heading and a row) is left out.
+            let got = if least <= left { least } else { 0 };
+            left -= got;
+            got
+        })
+        .collect();
+    while left > 0 {
+        let hidden = |i: usize| need[i].1.saturating_sub(h[i]);
+        let Some(i) = (0..need.len())
+            .filter(|&i| h[i] > 0 && hidden(i) > 0)
+            .max_by_key(|&i| (hidden(i), std::cmp::Reverse(i)))
+        else {
+            break;
+        };
+        h[i] += 1;
+        left -= 1;
+    }
+    h
+}
+
 pub fn render(f: &mut Frame, app: &App) {
+    let area = f.area();
     let Some(snap) = app.snap.as_ref().filter(|_| app.down.is_none()) else {
         let why = app.down.as_deref().unwrap_or("connecting");
         let msg = vec![
             Line::from(format!("no nicely server at {}", app.sock)).bold(),
-            Line::from(format!("{why}; retrying every 1 s · q quits")),
+            Line::styled(format!("{why}; retrying every 1 s · q quits"), dim()),
         ];
         let [_, mid, _] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(2),
             Constraint::Fill(1),
         ])
-        .areas(f.area());
-        f.render_widget(Paragraph::new(msg).centered(), mid);
+        .areas(area);
+        f.render_widget(
+            Paragraph::new(msg).centered().wrap(Wrap { trim: true }),
+            mid,
+        );
         return;
     };
-    let runs_h = snap.runs.len().clamp(1, 4) as u16 + 3; // borders and the column header
-    let [hdr, runs, running, queue, events] = Layout::vertical([
-        Constraint::Length(2),
-        Constraint::Length(runs_h),
+    let (w, h) = (area.width, area.height);
+    let head = header(snap, w, h);
+    let compact = head.len() == 1;
+    // A blank line under the header and after each section, when there's room for it.
+    let gap = u16::from(h >= 30);
+    let [top, body] = Layout::vertical([
+        Constraint::Length(head.len() as u16 + gap),
         Constraint::Fill(1),
-        Constraint::Fill(1),
-        Constraint::Length(5),
     ])
-    .areas(f.area());
+    .areas(area);
+    f.render_widget(Paragraph::new(head), top);
 
-    // Header: CPUs, memory, load and pressure.
-    let share = share(snap);
-    let psi = snap
-        .psi_cpu
-        .map_or_else(String::new, |p| format!(" · psi cpu {p:.0}%"));
-    let backstop = if snap.mem_backstop {
-        " · MEMORY BACKSTOP"
+    // A wide screen gives events a column of their own beside the tasks.
+    let (body, beside) = if w >= 150 {
+        let [main, _, ev] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(2),
+            Constraint::Length((w * 2 / 5).min(100)),
+        ])
+        .areas(body);
+        (main, Some(ev))
     } else {
-        ""
+        (body, None)
     };
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(format!(
-                "{} · CPU {}/{}{share} · mem {:.1}/{:.1} GB",
-                snap.sched,
-                snap.used,
-                snap.nominal,
-                snap.mem_reserved as f64 / 1000.0,
-                snap.mem_budget as f64 / 1000.0,
-            ))
-            .bold(),
-            Line::from(format!(
-                "load {:.1}{psi} · pressure {}{backstop} · {:.1} GB free · ↑↓ enter q",
-                snap.load1,
-                snap.pressure,
-                snap.mem_avail as f64 / 1000.0
-            )),
-        ]),
-        hdr,
-    );
-
-    let selected = |id: u64| app.selected == Some(id);
-    let hl = Style::new().add_modifier(Modifier::REVERSED);
-    let state = |rows: &[TaskView]| {
-        TableState::default().with_selected(rows.iter().position(|t| selected(t.id)))
+    let rows = |s: Sec| match s {
+        Sec::Runs => snap.runs.len(),
+        Sec::Running => snap.running.len(),
+        Sec::Queue => snap.queue.len(),
+        Sec::Events => app.events.len(),
+    } as u16;
+    let col_head = |s: Sec| u16::from(!compact && s != Sec::Events && rows(s) > 0);
+    let need = |s: Sec| {
+        let base = 1 + col_head(s) + gap;
+        (base + rows(s).min(1), base + rows(s))
     };
-
-    let rows = snap.runs.iter().map(|r| {
-        Row::new([
-            r.label.clone(),
-            r.class.clone(),
-            format!("{}/{}/{}", r.done, r.running, r.queued),
-            r.eta_s.map_or("?".into(), dur),
-        ])
-    });
-    f.render_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Fill(1),
-                Constraint::Length(11),
-                Constraint::Length(9),
-                Constraint::Length(8),
-            ],
-        )
-        .header(Row::new(["run", "class", "done/r/q", "ends ≥"]).dim())
-        .block(Block::bordered().title(" Runs, oldest first ")),
-        runs,
-    );
-
-    let rows = snap.running.iter().map(|t| {
-        Row::new([
-            format!("{} › {}", t.run, t.task),
-            t.cores
-                .map_or(t.cpus.to_string(), |c| format!("{c:.1}/{}", t.cpus)),
-            sizes(t.peak_mb, t.mem as u64),
-            format!("{}/{}", dur(t.elapsed_s), t.est_s.map_or("?".into(), dur)),
-        ])
-    });
-    f.render_stateful_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Fill(1),
-                Constraint::Length(8),
-                Constraint::Length(10),
-                Constraint::Length(13),
-            ],
-        )
-        .header(Row::new(["run › task", "used/cpu", "peak/mem", "ran/expected"]).dim())
-        .row_highlight_style(hl)
-        .block(Block::bordered().title(format!(" Running ({}) ", snap.running.len()))),
-        running,
-        &mut state(&snap.running),
-    );
-
-    let head = snap.head.as_ref();
-    let rows = snap.queue.iter().enumerate().map(|(i, t)| {
-        let mark = if head.is_some_and(|h| h.id == t.id) {
-            "▶".to_string()
-        } else {
-            (i + 1).to_string()
-        };
-        let mem = if t.want_mem >= 1000 {
-            format!("{:.1}G", t.want_mem as f64 / 1000.0)
-        } else {
-            format!("{}M", t.want_mem)
-        };
-        Row::new([
-            mark,
-            format!("{} › {}", t.run, t.task),
-            format!("{}c {mem}", t.want_cpus.split("..").last().unwrap_or("?")),
-            t.blocked.clone().unwrap_or_default(),
-            dur(t.elapsed_s),
-        ])
-    });
-    let title = match head {
-        Some(h) => match h.reservation_in_s {
-            // Overdue: the running tasks it waits for have outrun their history.
-            Some(r) if r < 0.5 => format!(" Queue ({}): head due now ", snap.queue.len()),
-            Some(r) => format!(
-                " Queue ({}): head reserved in {} ",
-                snap.queue.len(),
-                dur(r)
-            ),
-            None => format!(
-                " Queue ({}): head has no reservation time yet ",
-                snap.queue.len()
-            ),
-        },
-        None => format!(" Queue ({}) ", snap.queue.len()),
+    let order: &[Sec] = if beside.is_some() {
+        &[Sec::Running, Sec::Queue, Sec::Runs]
+    } else {
+        &[Sec::Running, Sec::Queue, Sec::Events, Sec::Runs]
     };
-    f.render_stateful_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Length(3),
-                Constraint::Fill(1),
-                Constraint::Length(10),
-                Constraint::Length(11),
-                Constraint::Length(6),
-            ],
-        )
-        .header(Row::new(["#", "run › task", "request", "blocked by", "waited"]).dim())
-        .row_highlight_style(hl)
-        .block(Block::bordered().title(title)),
-        queue,
-        &mut state(&snap.queue),
-    );
-
-    let shown = events.height.saturating_sub(2) as usize;
-    let lines: Vec<Line> = app
-        .events
+    // Events are the one list that never runs out: they take only what the tasks leave.
+    let fair: Vec<(u16, u16)> = order
         .iter()
-        .skip(app.events.len().saturating_sub(shown))
-        .map(|(t, text)| Line::from(format!("{} {text}", clock(*t))))
+        .map(|&s| {
+            if s == Sec::Events {
+                (need(s).0, need(s).0)
+            } else {
+                need(s)
+            }
+        })
         .collect();
-    f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(" Events ")),
-        events,
-    );
+    let mut heights = plan(body.height, &fair);
+    if let Some(i) = order.iter().position(|s| *s == Sec::Events)
+        && heights[i] > 0
+    {
+        let spare = body.height - heights.iter().sum::<u16>();
+        heights[i] += spare.min(need(Sec::Events).1 - heights[i]);
+    }
+    let height = |s: Sec| order.iter().position(|o| *o == s).map_or(0, |i| heights[i]);
+    let shown = [Sec::Runs, Sec::Running, Sec::Queue, Sec::Events];
+    let areas = Layout::vertical(shown.map(|s| Constraint::Length(height(s)))).split(body);
+    for (s, r) in shown.iter().zip(areas.iter()) {
+        let r = Rect {
+            height: r.height.saturating_sub(gap),
+            ..*r
+        };
+        if r.height > 0 {
+            section(f, app, snap, *s, r, col_head(*s) == 1);
+        }
+    }
+    if let Some(r) = beside {
+        section(f, app, snap, Sec::Events, r, false);
+    }
 
     if app.detail
         && let Some(t) = app.selected.and_then(|id| app.task(id))
@@ -300,64 +776,449 @@ pub fn render(f: &mut Frame, app: &App) {
     }
 }
 
+/// One section: its heading, then its table or lines in the rows below.
+fn section(f: &mut Frame, app: &App, snap: &Snapshot, s: Sec, r: Rect, col_head: bool) {
+    let w = r.width;
+    let rows_shown = r.height.saturating_sub(1 + u16::from(col_head)) as usize;
+    let of = |n: usize| {
+        if n == 0 || rows_shown >= n {
+            n.to_string()
+        } else {
+            format!("{rows_shown} of {n}")
+        }
+    };
+    let (title, count, note) = match s {
+        Sec::Runs => (
+            "Runs",
+            of(snap.runs.len()),
+            vec![Span::styled(
+                if snap.runs.is_empty() {
+                    "idle"
+                } else {
+                    "oldest first"
+                },
+                dim(),
+            )],
+        ),
+        Sec::Running => (
+            "Running",
+            of(snap.running.len()),
+            if snap.running.is_empty() {
+                vec![Span::styled("nothing running", dim())]
+            } else {
+                vec![]
+            },
+        ),
+        Sec::Queue => {
+            let note = match &snap.head {
+                Some(h) => match h.reservation_in_s {
+                    // Overdue: the running tasks it waits for have outrun their history.
+                    Some(r) if r < 0.5 => Span::styled("head due now", Style::new().fg(WARN)),
+                    Some(r) => Span::styled(format!("head reserved in {}", dur(r)), dim()),
+                    None => Span::styled("head: no estimate yet", dim()),
+                },
+                None if snap.queue.is_empty() => Span::styled("empty", dim()),
+                None => Span::raw(""),
+            };
+            ("Queue", of(snap.queue.len()), vec![note])
+        }
+        Sec::Events => (
+            "Events",
+            String::new(),
+            if app.events.is_empty() {
+                vec![Span::styled("none yet", dim())]
+            } else {
+                vec![]
+            },
+        ),
+    };
+    let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(r);
+    f.render_widget(Paragraph::new(heading(title, count, note, w)), top);
+    if rest.height == 0 {
+        return;
+    }
+    let selected = |tasks: &[TaskView]| {
+        TableState::default().with_selected(tasks.iter().position(|t| app.selected == Some(t.id)))
+    };
+    match s {
+        Sec::Runs => f.render_widget(runs_table(snap, w, col_head), rest),
+        Sec::Running => f.render_stateful_widget(
+            running_table(snap, w, col_head),
+            rest,
+            &mut selected(&snap.running),
+        ),
+        Sec::Queue => f.render_stateful_widget(
+            queue_table(snap, w, col_head),
+            rest,
+            &mut selected(&snap.queue),
+        ),
+        Sec::Events => {
+            let n = rest.height as usize;
+            let stamp = w >= 50;
+            let lines: Vec<Line> = app
+                .events
+                .iter()
+                .skip(app.events.len().saturating_sub(n))
+                .map(|(t, kind, text)| {
+                    let mut spans = vec![];
+                    if stamp {
+                        spans.push(Span::styled(format!("{} ", clock(*t)), dim()));
+                    }
+                    spans.push(Span::styled(format!("{kind:<8} "), event_style(kind)));
+                    let room = (w as usize).saturating_sub(Line::from(spans.clone()).width());
+                    spans.push(Span::raw(clip(text, room)));
+                    Line::from(spans)
+                })
+                .collect();
+            f.render_widget(Paragraph::new(lines), rest);
+        }
+    }
+}
+
+fn runs_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
+    let names: Vec<String> = s
+        .runs
+        .iter()
+        .map(|r| run_name(s, &r.label, &r.group))
+        .collect();
+    let counts: Vec<String> = s
+        .runs
+        .iter()
+        .map(|r| format!("{}/{}/{}", r.done, r.running, r.queued))
+        .collect();
+    let cols = [
+        Col::new("run", widest(names.iter().map(String::as_str))).shrink(10),
+        Col::new("class", widest(s.runs.iter().map(|r| r.class.as_str()))).drop(3),
+        Col::new("done/run/q", widest(counts.iter().map(String::as_str))),
+        Col::new("", 8).drop(4).grow(20),
+        Col::new("ends", 7),
+    ];
+    let items: Vec<usize> = (0..s.runs.len()).collect();
+    table(&cols, w, header, &items, |&i, col, cw| {
+        let r = &s.runs[i];
+        match col {
+            0 => {
+                let name = clip(&names[i], cw as usize);
+                match name.strip_prefix(r.label.as_str()) {
+                    Some(tail) if !tail.is_empty() => Line::from(vec![
+                        Span::styled(r.label.clone(), Style::new().bold()),
+                        Span::styled(tail.to_string(), dim()),
+                    ]),
+                    _ => Line::styled(name, Style::new().bold()),
+                }
+            }
+            1 => Line::styled(r.class.clone(), dim()),
+            2 => Line::from(vec![
+                Span::styled(r.done.to_string(), Style::new().fg(GOOD)),
+                Span::styled("/", dim()),
+                Span::styled(r.running.to_string(), Style::new().fg(OURS)),
+                Span::styled("/", dim()),
+                Span::raw(r.queued.to_string()),
+            ]),
+            3 => Line::from(bar(
+                cw as usize,
+                (r.done + r.running + r.queued) as f64,
+                &[
+                    (r.done as f64, "━", Style::new().fg(GOOD)),
+                    (r.running as f64, "━", Style::new().fg(OURS)),
+                    (r.queued as f64, "─", Style::new()),
+                ],
+            )),
+            _ => match r.eta_s {
+                Some(e) if e < 30.0 => Line::styled(format!("≥{}", dur(e)), Style::new().fg(GOOD)),
+                Some(e) => Line::raw(format!("≥{}", dur(e))),
+                None => Line::styled("—", dim()),
+            },
+        }
+    })
+}
+
+fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
+    let ts = &s.running;
+    let runs: Vec<String> = ts.iter().map(|t| run_name(s, &t.run, &t.group)).collect();
+    let cpu = |t: &TaskView| match cores_used(t) {
+        Some(c) => format!("{c:.1}/{}", t.cpus),
+        None => t.cpus.to_string(),
+    };
+    let mem = |t: &TaskView| {
+        if t.mem > 0 {
+            sizes(t.peak_mb, t.mem as u64)
+        } else {
+            size(t.peak_mb)
+        }
+    };
+    let cols = [
+        Col::new("task", widest(ts.iter().map(|t| t.task.as_str()))).shrink(10),
+        Col::new("run", widest(runs.iter().map(String::as_str)))
+            .shrink(8)
+            .drop(2),
+        Col::new(
+            "cpu",
+            ts.iter().map(|t| width(&cpu(t)) as u16).max().unwrap_or(0),
+        ),
+        Col::new(
+            "peak/grant",
+            ts.iter().map(|t| width(&mem(t)) as u16).max().unwrap_or(0),
+        ),
+        Col::new("", 6).drop(5).grow(12),
+        Col::new("ran/expected", 11).drop(1),
+        Col::new("", 6).drop(4).grow(16),
+        Col::new("left", 6),
+        Col::new("class", widest(ts.iter().map(|t| t.class.as_str()))).drop(6),
+    ];
+    let items: Vec<usize> = (0..ts.len()).collect();
+    table(&cols, w, header, &items, move |&i, col, cw| {
+        let t = &ts[i];
+        let left = t.est_s.map(|e| e - t.elapsed_s);
+        let mem_style = fullness(t.peak_mb as f64, t.mem as f64);
+        match col {
+            0 => Line::styled(clip(&t.task, cw as usize), Style::new().bold()),
+            1 => Line::styled(clip(&runs[i], cw as usize), dim()),
+            2 => match cores_used(t) {
+                Some(c) => Line::styled(cpu(t), fullness(c, t.cpus as f64)),
+                None => Line::raw(cpu(t)),
+            },
+            3 if t.mem == 0 => Line::styled(mem(t), dim()),
+            3 => Line::styled(mem(t), mem_style),
+            4 if t.mem == 0 => Line::raw(""),
+            4 => meter(
+                cw,
+                t.peak_mb as f64 / t.mem as f64,
+                Style::new().fg(OURS).patch(mem_style),
+            ),
+            5 => match t.est_s {
+                Some(e) => Line::raw(format!("{}/{}", dur(t.elapsed_s), dur(e))),
+                None => Line::from(vec![Span::raw(dur(t.elapsed_s)), Span::styled("/—", dim())]),
+            },
+            6 => match t.est_s {
+                Some(e) if t.elapsed_s > e => meter(cw, 1.0, Style::new().fg(WARN)),
+                Some(e) => meter(
+                    cw,
+                    t.elapsed_s / e.max(f64::MIN_POSITIVE),
+                    Style::new().fg(OURS),
+                ),
+                None => meter(cw, 0.0, dim()),
+            },
+            7 => match (left, t.est_s) {
+                // Past its usual time: by how much.
+                (Some(l), _) if l < 0.0 => {
+                    Line::styled(format!("+{}", dur(-l)), Style::new().fg(WARN))
+                }
+                (Some(l), Some(e)) if l <= 15.0 || l <= e * 0.1 => {
+                    Line::styled(dur(l), Style::new().fg(GOOD).bold())
+                }
+                (Some(l), _) => Line::raw(dur(l)),
+                _ => Line::styled("—", dim()),
+            },
+            _ => Line::styled(t.class.clone(), dim()),
+        }
+    })
+}
+
+fn blocked_style(why: &str) -> Style {
+    match why {
+        "cpu" => Style::new().fg(WARN),
+        "mem" => Style::new().fg(Color::Magenta),
+        "reservation" => Style::new().fg(OURS),
+        "backstop" => Style::new().fg(BAD).bold(),
+        _ => dim(),
+    }
+}
+
+fn queue_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
+    let ts = &s.queue;
+    let head = s.head.as_ref().map(|h| h.id);
+    let runs: Vec<String> = ts.iter().map(|t| run_name(s, &t.run, &t.group)).collect();
+    let request = |t: &TaskView| {
+        let cpus = t.want_cpus.split("..").last().unwrap_or("");
+        match t.want_mem {
+            0 => format!("{cpus}c"),
+            m => format!("{cpus}c {}", size(m as u64)),
+        }
+    };
+    let starts = |t: &TaskView| match t.start_in_s {
+        None => "—".to_string(),
+        _ => start_text(t.start_in_s, t.start_at_least),
+    };
+    let cols = [
+        Col::new("#", width(&ts.len().to_string()) as u16),
+        Col::new("task", widest(ts.iter().map(|t| t.task.as_str()))).shrink(10),
+        Col::new("run", widest(runs.iter().map(String::as_str)))
+            .shrink(8)
+            .drop(2),
+        Col::new(
+            "request",
+            ts.iter()
+                .map(|t| width(&request(t)) as u16)
+                .max()
+                .unwrap_or(0),
+        )
+        .drop(3),
+        Col::new(
+            "blocked by",
+            widest(ts.iter().filter_map(|t| t.blocked.as_deref())),
+        ),
+        Col::new("waited", 6).drop(1),
+        Col::new(
+            "starts",
+            ts.iter()
+                .map(|t| width(&starts(t)) as u16)
+                .max()
+                .unwrap_or(0)
+                .min(14),
+        )
+        .drop(4),
+        Col::new("why", widest(ts.iter().filter_map(|t| t.why.as_deref())))
+            .shrink(12)
+            .drop(5),
+    ];
+    let items: Vec<usize> = (0..ts.len()).collect();
+    table(&cols, w, header, &items, move |&i, col, cw| {
+        let t = &ts[i];
+        match col {
+            0 if head == Some(t.id) => Line::styled("▶", Style::new().fg(OURS).bold()),
+            0 => Line::styled((i + 1).to_string(), dim()),
+            1 => Line::styled(clip(&t.task, cw as usize), Style::new().bold()),
+            2 => Line::styled(clip(&runs[i], cw as usize), dim()),
+            3 => Line::raw(request(t)),
+            4 => {
+                let why = t.blocked.as_deref().unwrap_or("—");
+                Line::styled(why.to_string(), blocked_style(why))
+            }
+            5 => Line::raw(dur(t.elapsed_s)),
+            6 if t.start_in_s.is_none() => Line::styled("—", dim()),
+            6 => Line::raw(clip(&starts(t), cw as usize)),
+            _ => Line::styled(clip(t.why.as_deref().unwrap_or(""), cw as usize), dim()),
+        }
+    })
+}
+
 fn detail(f: &mut Frame, t: &TaskView) {
     let area = f.area();
-    let w = area.width.min(76);
-    let r = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + 4,
-        w,
-        10.min(area.height),
-    );
     let per = if t.mem_per_worker > 0 { "/worker" } else { "" };
+    let unknown = || "—".to_string();
+    let key = |k: &str| Span::styled(format!("{k} "), dim());
     let mut lines = vec![
-        Line::from(format!("{} › {} ({})", t.run, t.task, t.class)).bold(),
-        Line::from(format!(
-            "pid {} · pgid {} · memory by {} · history {}",
-            t.pid.map_or("?".into(), |p| p.to_string()),
-            t.pgid.map_or("?".into(), |p| p.to_string()),
-            t.enforce.as_deref().unwrap_or("?"),
-            t.hist_mb
-                .map_or("none yet".into(), |m| format!("{m} MB{per}")),
-        )),
-        Line::from(format!(
-            "asked {} CPUs, {} MB · granted {} CPUs, {} MB · peak {} MB",
-            t.want_cpus, t.want_mem, t.cpus, t.mem, t.peak_mb
-        )),
+        Line::from(vec![
+            Span::styled(t.task.clone(), Style::new().bold()),
+            Span::styled(format!("  {} · {}", t.run, t.class), dim()),
+        ]),
+        Line::from(vec![
+            key("pid"),
+            Span::raw(format!(
+                "{} · ",
+                t.pid.map_or_else(unknown, |p| p.to_string())
+            )),
+            key("pgid"),
+            Span::raw(format!(
+                "{} · ",
+                t.pgid.map_or_else(unknown, |p| p.to_string())
+            )),
+            key("memory by"),
+            Span::raw(format!("{} · ", t.enforce.as_deref().unwrap_or("—"))),
+            key("history"),
+            Span::raw(
+                t.hist_mb
+                    .map_or("none yet".into(), |m| format!("{m} MB{per}")),
+            ),
+        ]),
+        Line::from(vec![
+            key("asked"),
+            Span::raw(format!("{} CPUs, {} MB · ", t.want_cpus, t.want_mem)),
+            key("granted"),
+            Span::raw(format!("{} CPUs, {} MB · ", t.cpus, t.mem)),
+            key("peak"),
+            Span::styled(
+                format!("{} MB", t.peak_mb),
+                fullness(t.peak_mb as f64, t.mem as f64),
+            ),
+        ]),
     ];
     let hist = t
         .hist_cores
         .map_or("no history".into(), |c| format!("history {c:.1} cores"));
     if t.cpus > 0 {
-        lines.push(Line::from(format!(
-            "running {} of {} expected",
-            dur(t.elapsed_s),
-            t.est_s.map_or("unknown".into(), dur)
-        )));
-        lines.push(Line::from(match t.cores {
+        lines.push(Line::from(vec![
+            key("running"),
+            Span::raw(format!(
+                "{} of {} expected",
+                dur(t.elapsed_s),
+                t.est_s.map_or("unknown".into(), dur)
+            )),
+        ]));
+        lines.push(Line::raw(match t.cores {
             Some(c) => format!("using {c:.1} cores on average of {} · {hist}", t.cpus),
             None => format!("CPU use not measured yet · {hist}"),
         }));
     } else {
-        lines.push(Line::from(format!(
-            "waiting {} · blocked by {}",
-            dur(t.elapsed_s),
-            t.blocked.as_deref().unwrap_or("?")
-        )));
+        let why = t.blocked.as_deref().unwrap_or("—");
+        lines.push(Line::from(vec![
+            key("waiting"),
+            Span::raw(format!("{} · ", dur(t.elapsed_s))),
+            key("blocked by"),
+            Span::styled(why.to_string(), blocked_style(why)),
+        ]));
         if let Some(why) = &t.why {
-            lines.push(Line::from(why.clone()));
+            lines.push(Line::raw(why.clone()));
         }
     }
     if let Some(th) = &t.thread {
-        lines.push(Line::from(format!("T3 thread {th}")));
+        lines.push(Line::from(vec![key("T3 thread"), Span::raw(th.clone())]));
     }
+    let w = area.width.min(76);
+    // Wrapped lines take more rows in a narrow pane: give it what it needs, up to the screen.
+    let inner = w.saturating_sub(2).max(1) as usize;
+    let body: u16 = lines
+        .iter()
+        .map(|l| l.width().div_ceil(inner).max(1) as u16)
+        .sum();
+    let h = (body + 2).min(area.height);
+    let r = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
     f.render_widget(Clear, r);
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(ratatui::widgets::Wrap { trim: true })
-            .block(Block::bordered().title(format!(" task {} · enter/esc closes ", t.id))),
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(OURS))
+                .title(Span::styled(
+                    format!(" task {} ", t.id),
+                    Style::new().bold(),
+                ))
+                .title_bottom(Line::styled(" esc closes ", dim()).right_aligned()),
+        ),
         r,
     );
+}
+
+/// Test-only: `NICELY_TEST_TOP=WxH` draws one frame as text at that size and exits: for end-to-end
+/// tests and size captures without a terminal. The frame is the second snapshot, so the recent
+/// events the server sends after the first are in it.
+fn once(rx: &mpsc::Receiver<Result<Msg, String>>, mut app: App, w: u16, h: u16) -> i32 {
+    let mut snapshots = 0;
+    while snapshots < 2 {
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(Msg::Snapshot(s))) => {
+                app.snap = Some(*s);
+                app.down = None;
+                snapshots += 1;
+            }
+            Ok(Ok(Msg::Event(e))) => app.push_event(&e),
+            Ok(Err(why)) => {
+                app.down = Some(why);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+    t.draw(|f| render(f, &app)).unwrap();
+    println!("{}", dump(t.backend().buffer()));
+    i32::from(app.down.is_some())
 }
 
 /// Reads the WATCH stream on a thread, reconnecting every second; draws every 250 ms or on a key.
@@ -395,6 +1256,12 @@ pub fn main() -> i32 {
         down: Some("connecting".into()),
         ..Default::default()
     };
+    if let Some((w, h)) = std::env::var("NICELY_TEST_TOP").ok().and_then(|v| {
+        let (w, h) = v.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    }) {
+        return once(&rx, app, w, h);
+    }
     let mut term = ratatui::init();
     let rc = loop {
         while let Ok(m) = rx.try_recv() {
@@ -578,29 +1445,29 @@ mod tests {
     fn renders_every_panel_in_80x24() {
         let s = text(&fixture());
         for want in [
-            "19/13 granted",    // CPUs granted of the governed share
-            "of 24",            // the machine's cores
-            "outside 11.2",     // the feedback loop's outside load
-            "6.1/9.0G",         // memory reserved / budget
-            "14.2G free",       //
-            "load 12.3",        //
-            "fix-login",        // a run
-            "4/1/1",            // done / running / queued
-            "2/1/1",            // the second run, also visible
-            "≥3m05s",           // its expected finish
-            "web:e2e",          //
-            "2.1/3.0G",         // peak vs grant
-            "1m35s/4m00s",      // ran / expected
-            "2m25s",            // left
-            "api:test",         //
-            "cpu",              // what it's blocked by
-            "reservation",      //
-            "reserved in 42s",  // the head's reservation
-            "backfill",         //
+            "19/13 granted",     // CPUs granted of the governed share
+            "24 cores",          // the machine's cores
+            "outside 11.2",      // the feedback loop's outside load
+            "6.1/9.0G",          // memory reserved / budget
+            "14.2G free",        //
+            "load 12.3",         //
+            "fix-login",         // a run
+            "4/1/1",             // done / running / queued
+            "2/1/1",             // the second run, also visible
+            "≥3m05s",            // its expected finish
+            "web:e2e",           //
+            "2.1/3.0G",          // peak vs grant
+            "1m35s/4m00s",       // ran / expected
+            "2m25s",             // left
+            "api:test",          //
+            "cpu",               // what it's blocked by
+            "reservation",       //
+            "reserved in 42s",   // the head's reservation
+            "backfill",          //
             "ahead of api:test", //
-            "OOM",              //
-            "712",              //
-            "backstop",         //
+            "OOM",               //
+            "712",               //
+            "backstop",          //
         ] {
             assert!(s.contains(want), "{want:?} missing from\n{s}");
         }
@@ -617,7 +1484,14 @@ mod tests {
         }
         for (w, h) in [(60, 15), (80, 24), (120, 40), (200, 60)] {
             let s = text_at(&fixture(), w, h);
-            for want in ["Runs", "Running", "Queue", "fix-login", "api:lint", "web:vitest"] {
+            for want in [
+                "Runs",
+                "Running",
+                "Queue",
+                "fix-login",
+                "api:lint",
+                "web:vitest",
+            ] {
                 assert!(s.contains(want), "{w}x{h}: {want:?} missing from\n{s}");
             }
         }
@@ -633,8 +1507,14 @@ mod tests {
     fn a_wide_screen_says_why_a_task_waits_and_when_it_starts() {
         let s = text_at(&fixture(), 120, 40);
         assert!(s.contains("needs 8 CPUs, 3 free"), "{s}");
-        assert!(s.contains("~42s") && s.contains("≥42s"), "when each starts: {s}");
-        assert!(s.contains("nicely") && s.contains("group"), "a title line: {s}");
+        assert!(
+            s.contains("~42s") && s.contains("≥42s"),
+            "when each starts: {s}"
+        );
+        assert!(
+            s.contains("nicely") && s.contains("group"),
+            "a title line: {s}"
+        );
         assert!(s.contains("q quit"), "key hints: {s}");
     }
 
@@ -651,7 +1531,10 @@ mod tests {
         let line = s.lines().find(|l| l.contains("web:e2e")).unwrap();
         let after_name = line.find("web:e2e").unwrap() + "web:e2e".len();
         let peak = line.find("2.1/3.0G").unwrap();
-        assert!(peak - after_name < 30, "a gap between name and figures:\n{s}");
+        assert!(
+            peak - after_name < 30,
+            "a gap between name and figures:\n{s}"
+        );
     }
 
     #[test]
@@ -660,7 +1543,11 @@ mod tests {
         let need = [(2, 6), (1, 1), (2, 9)];
         assert_eq!(plan(30, &need), [6, 1, 9], "all of it fits");
         assert_eq!(plan(10, &need), [3, 1, 6], "the longest list gets most");
-        assert_eq!(plan(4, &need), [2, 1, 1], "the last gets what's left");
+        assert_eq!(
+            plan(4, &need),
+            [3, 1, 0],
+            "a section that can't show a row is left out"
+        );
         assert_eq!(plan(2, &need), [2, 0, 0], "then nothing");
     }
 
@@ -670,19 +1557,67 @@ mod tests {
         let s = snap(&mut app);
         s.queue.clear();
         s.head = None;
-        for i in 0..12 {
+        for i in 0..10 {
             let mut t = task(100 + i, "fix-login", &format!("pkg{i}:test"));
             (t.cpus, t.mem, t.elapsed_s) = (1, 100, 1.0);
             s.running.push(t);
         }
         let out = text_at(&app, 80, 24);
-        assert!(out.contains("pkg11:test"), "every running task shown:\n{out}");
+        assert!(
+            out.contains("pkg9:test"),
+            "every running task shown:\n{out}"
+        );
         assert_eq!(
             out.lines().filter(|l| l.contains("Queue")).count(),
             1,
             "{out}"
         );
-        assert!(out.contains("empty"), "an empty queue says so in one line:\n{out}");
+        assert!(
+            out.contains("empty"),
+            "an empty queue says so in one line:\n{out}"
+        );
+    }
+
+    #[test]
+    fn events_get_only_the_rows_the_tasks_leave() {
+        let mut app = fixture();
+        for i in 0..40 {
+            app.push_event(
+                &serde_json::json!({"t": 1_000_000 + i, "ev": "want", "run": "r",
+                "task": format!("t{i}"), "cpus": "1..1"}),
+            );
+        }
+        let s = snap(&mut app);
+        for i in 0..8 {
+            let mut t = task(100 + i, "fix-login", &format!("pkg{i}:test"));
+            (t.cpus, t.mem, t.elapsed_s) = (1, 100, 1.0);
+            s.running.push(t);
+        }
+        let out = text_at(&app, 80, 24);
+        assert!(
+            out.contains("pkg7:test") && out.contains("web:vitest"),
+            "{out}"
+        );
+        assert!(
+            out.contains("t39"),
+            "the newest events fill the rest:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_wide_screen_puts_events_beside_the_tasks() {
+        let s = text_at(&fixture(), 200, 60);
+        assert!(
+            s.lines()
+                .any(|l| l.contains("Runs") && l.contains("Events")),
+            "{s}"
+        );
+        let s = text_at(&fixture(), 120, 40);
+        assert!(
+            !s.lines()
+                .any(|l| l.contains("Runs") && l.contains("Events")),
+            "{s}"
+        );
     }
 
     #[test]
@@ -737,9 +1672,21 @@ mod tests {
         let buf = screen(&app, 120, 40);
         assert_eq!(style_of(&buf, "OOM").fg, Some(Color::Red));
         assert_eq!(style_of(&buf, "790/800M").fg, Some(Color::Red));
-        assert_eq!(style_of(&buf, "10s").fg, Some(Color::Green), "about to finish");
-        assert_eq!(style_of(&buf, "▶").fg, Some(Color::Cyan), "the queue's head");
-        assert!(style_of(&buf, "api:test").add_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            style_of(&buf, "10s").fg,
+            Some(Color::Green),
+            "about to finish"
+        );
+        assert_eq!(
+            style_of(&buf, "▶").fg,
+            Some(Color::Cyan),
+            "the queue's head"
+        );
+        assert!(
+            style_of(&buf, "api:test")
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
         // Only the terminal's named colours, so its theme (light or dark) picks the shades.
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
