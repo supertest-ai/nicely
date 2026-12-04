@@ -86,8 +86,15 @@ pub fn live(sock: &Path) -> Option<Identity> {
 pub fn newer(a: &str, b: &str) -> bool {
     fn parse(v: &str) -> Option<(u64, u64, u64)> {
         let core = v.split(['-', '+']).next()?;
-        let mut it = core.split('.').map(|n| n.parse::<u64>().ok());
-        Some((it.next()??, it.next()??, it.next()??))
+        let n = |p: &str| {
+            p.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| p.parse::<u64>().ok())?
+        };
+        match core.split('.').collect::<Vec<_>>()[..] {
+            [a, b, c] => Some((n(a)?, n(b)?, n(c)?)),
+            _ => None,
+        }
     }
     match (parse(a), parse(b)) {
         (Some(a), Some(b)) => a > b,
