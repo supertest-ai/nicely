@@ -183,7 +183,7 @@ fn a_wrapper_governing_by_its_config_file_hands_off_with_nicely_1() {
     let (first, parent) = out.split_once('\n').unwrap();
     assert_eq!(first, "1 2", "governed, and told so: {out}");
     assert!(
-        parent.contains(&*other.display().to_string()),
+        parent.contains(&canonical(&other)),
         "the server's binary ran the wrapper: {out}"
     );
 }
