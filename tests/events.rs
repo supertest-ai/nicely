@@ -83,6 +83,20 @@ impl Env {
             .unwrap()
     }
 
+    /// The first line of a task's history.
+    fn history_line(&self, key: &str) -> String {
+        let f = fs::read_dir(self.dir.join("nicely/mem"))
+            .unwrap()
+            .map(|d| d.unwrap().path())
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with(&format!("{key}-"))
+            })
+            .unwrap_or_else(|| panic!("history for {key}"));
+        let text = fs::read_to_string(f).unwrap();
+        text.lines().next().unwrap_or_default().to_string()
+    }
+
     /// The numbers on the first line of a task's history.
     fn history(&self, key: &str) -> Vec<u64> {
         let f = fs::read_dir(self.dir.join("nicely/mem"))
@@ -353,6 +367,19 @@ fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
     assert!(hist.is_some_and(|c| c > 0.0), "{seen}");
     let mut spin = spin;
     assert!(spin.wait().unwrap().success());
+}
+
+#[test]
+fn a_run_that_fails_is_recorded_as_failed() {
+    let e = Env::new("failed", &["--pool", "2", "--mem-budget", "4000"]);
+    let out = e
+        .nicely(&["--cpus", "1", "--key", "fails", "--", "sh", "-c", "exit 3"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    e.task("fails");
+    let line = e.history_line("fails");
+    assert!(line.ends_with(" failed"), "{line:?}");
 }
 
 #[test]

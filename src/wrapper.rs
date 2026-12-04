@@ -535,6 +535,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     history::record(
         &key,
         history::Run {
+            failed: false,
             workers,
             mb,
             killed,
@@ -1032,6 +1033,9 @@ pub(crate) mod history {
         pub workers: usize,
         pub mb: u64,
         pub killed: bool,
+        /// It ended some other way than finishing (a nonzero exit, a signal): what it measured is
+        /// a floor for memory, but says nothing about how long it takes, or that it fits.
+        pub failed: bool,
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
         pub peak_mc: Option<u64>,
@@ -1045,6 +1049,7 @@ pub(crate) mod history {
             workers: f.first()?.parse().ok()?,
             mb: f.get(1)?.parse().ok()?,
             killed: f.contains(&"killed"),
+            failed: false,
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
@@ -1152,6 +1157,11 @@ pub(crate) mod history {
     /// known, until such a run shows one. So a suite with serial phases started narrow isn't
     /// held there, and a no-op build that never got past one core doesn't cap a full one. Killed
     /// runs only without a finished one.
+    /// The most cores its finished runs' work was seen spread over at once. Stub.
+    pub fn spread(_h: &[Run]) -> Option<f64> {
+        None
+    }
+
     pub fn cap(h: &[Run]) -> Option<f64> {
         let h: Vec<(usize, f64)> = clean(h)
             .filter_map(|r| Some((r.workers, r.peak_mc? as f64 / 1000.0)))
@@ -1264,6 +1274,7 @@ mod tests {
     #[test]
     fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
         let run = |workers, mb, killed| history::Run {
+            failed: false,
             cpu_ms: None,
             peak_mc: None,
             workers,
@@ -1291,6 +1302,7 @@ mod tests {
     #[test]
     fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
         let run = |workers, mb, killed| history::Run {
+            failed: false,
             cpu_ms: None,
             peak_mc: None,
             workers,
@@ -1305,6 +1317,16 @@ mod tests {
         // A run that finished at 2 afterwards settles it.
         let h = [run(8, 3000, false), run(2, 2814, true), run(2, 1000, false)];
         assert_eq!(history::estimate(&h, true), Some(625)); // 500 per worker at 2
+        // A run that finished at 8 afterwards doesn't: 8 says nothing per worker about 2.
+        let h = [run(2, 2814, true), run(8, 3000, false)];
+        assert_eq!(history::estimate(&h, true), Some(1759));
+        // Nor does one that failed or was stopped at 2: it never showed the task fits.
+        let mut stopped = run(2, 98, false);
+        stopped.failed = true;
+        assert_eq!(
+            history::estimate(&[run(2, 2814, true), stopped], true),
+            Some(1759)
+        );
         // A kill after a finished run: it grew. Not ignored until the finished run ages out.
         let h = [run(1, 200, false), run(1, 600, true)];
         assert_eq!(history::estimate(&h, false), Some(750));
@@ -1313,6 +1335,7 @@ mod tests {
     #[test]
     fn expected_duration_is_the_longest_recent_clean_run() {
         let run = |dur_ms, killed| history::Run {
+            failed: false,
             cpu_ms: None,
             peak_mc: None,
             workers: 1,
@@ -1344,6 +1367,7 @@ mod tests {
     #[test]
     fn history_learns_average_cores_as_cpu_time_over_wall_time_plus_a_quarter() {
         let run = |dur_ms, cpu_ms, killed| history::Run {
+            failed: false,
             workers: 7,
             mb: 100,
             killed,
@@ -1373,6 +1397,7 @@ mod tests {
     /// A 10 s run on `workers` that kept at most `peak_mc` milli-cores busy at once.
     fn peaked(workers: usize, peak_mc: u64) -> history::Run {
         history::Run {
+            failed: false,
             workers,
             mb: 100,
             killed: false,
@@ -1442,6 +1467,7 @@ mod tests {
     #[test]
     fn history_splits_runs_into_serial_time_and_parallel_work() {
         let run = |workers, dur_ms, cpu_ms, peak_mc| history::Run {
+            failed: false,
             workers,
             mb: 100,
             killed: false,
@@ -1450,6 +1476,19 @@ mod tests {
             peak_mc: Some(peak_mc),
         };
         assert_eq!(history::model(&[]), None);
+        // Its peak only as high as its average (a short run, or workers the sampler missed): its
+        // work spread over its 8 the whole time, none of it serial.
+        assert_eq!(
+            history::model(&[run(8, 10_007, 80_000, 7994)]),
+            Some((0, 80_000))
+        );
+        // A run with no duration (a line from before durations were recorded) says nothing.
+        assert_eq!(history::model(&[history::parse("1 500").unwrap()]), None);
+        // Nor does one that failed: how long a whole run takes is unknown from it.
+        let mut failed = run(8, 1000, 8000, 8000);
+        failed.failed = true;
+        assert_eq!(history::model(&[failed]), None);
+        assert_eq!(history::duration(&[failed]), 0);
         // 18 CPU-s in 11 s at 8: at most 18 CPU-s of it spreads over workers, and the rest of the
         // wall time doesn't. At fewer workers that takes longer than any other split would say.
         assert_eq!(
@@ -1495,6 +1534,35 @@ mod tests {
     }
 
     #[test]
+    fn history_says_how_many_cores_its_work_was_seen_spread_over() {
+        let run = |workers, peak_mc| history::Run {
+            failed: false,
+            workers,
+            mb: 100,
+            killed: false,
+            dur_ms: 10_000,
+            cpu_ms: Some(20_000),
+            peak_mc: Some(peak_mc),
+        };
+        assert_eq!(history::spread(&[]), None);
+        // At 8 it kept 7 busy: the server never expects its work spread wider than that.
+        assert_eq!(history::spread(&[run(8, 7000)]), Some(7.0));
+        assert_eq!(history::spread(&[run(2, 2000), run(8, 7000)]), Some(7.0));
+        assert_eq!(history::spread(&[run(2, 2000)]), Some(2.0));
+    }
+
+    #[test]
+    fn a_run_that_failed_is_recorded_as_such() {
+        let r = history::parse("8 100 5000 4000 3000 failed").unwrap();
+        assert!(r.failed && !r.killed);
+        assert!(!history::parse("8 100 5000 4000 3000").unwrap().failed);
+        // Nor does it cap: it may have stopped before using what it could.
+        let mut f = peaked(8, 1000);
+        f.failed = true;
+        assert_eq!(history::cap(&[f]), None);
+    }
+
+    #[test]
     fn a_peak_window_counts_from_the_start() {
         let t0 = std::time::Instant::now();
         let ms = |m| t0 + Duration::from_millis(m);
@@ -1508,6 +1576,7 @@ mod tests {
     #[test]
     fn duration_is_the_longest_run_that_finished() {
         let run = |dur_ms, killed| history::Run {
+            failed: false,
             workers: 2,
             mb: 100,
             killed,

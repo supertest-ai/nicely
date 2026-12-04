@@ -674,6 +674,8 @@ struct TaskInfo {
     hist_cap: Option<f64>,
     /// Its history's model: serial ms, and parallel work in CPU-ms (`history::model`).
     serial_ms: Option<u64>,
+    /// The most cores its history's work was seen spread over (`history::spread`).
+    spread: Option<f64>,
     work_ms: Option<u64>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
     wait: bool,
@@ -3881,6 +3883,34 @@ pub(crate) mod tests {
         // A limit its history found (4 cores, 5 with the quarter): no faster past it.
         s.tasks.get_mut(&1).unwrap().info.hist_cap = Some(5.0);
         assert_eq!(s.expected(1, 8), Some(Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn a_task_is_never_expected_to_spread_its_work_wider_than_it_was_seen_to() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 11, None);
+        modelled(&mut s, 1, 10, 8);
+        s.tasks.get_mut(&1).unwrap().info.spread = Some(2.0); // seen only at 2
+        assert_eq!(s.expected(1, 8), Some(Duration::from_secs(14)));
+    }
+
+    #[test]
+    fn an_overdue_task_is_expected_back_before_those_still_running_their_time() {
+        // A's 3 were due at 10 s, B's 4 are due at 30 s; the head needs 4 of the 1 free. At 11 s A
+        // is late, so due any moment: the head's reservation stays with it, and a backfill that
+        // would take what A gives back waits.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0 + Duration::from_secs(11));
+        group_task(&mut s, &mut p, 1, 1, "A", 3, 10, None);
+        started(&mut s, 1, 3, t0);
+        group_task(&mut s, &mut p, 2, 1, "A", 4, 30, None);
+        started(&mut s, 2, 4, t0);
+        group_task(&mut s, &mut p, 3, 1, "A", 4, 20, None);
+        group_task(&mut s, &mut p, 4, 1, "A", 1, 5, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 3));
+        assert!(!running(&s, 4));
     }
 
     #[test]
