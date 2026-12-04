@@ -3254,6 +3254,7 @@ pub(crate) mod tests {
     /// /usr/sbin), a 10 s deadline (0.2 s when idle), and the child always killed and reaped.
     #[cfg(target_os = "macos")]
     #[test]
+    #[ignore = "checks the host's scheduler; run with --ignored (CI does, on macOS)"]
     fn a_background_qos_process_counts_as_yielding() {
         struct Reap(std::process::Child);
         impl Drop for Reap {
