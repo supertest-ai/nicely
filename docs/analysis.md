@@ -235,12 +235,14 @@ than half the machine.
 
 ### 6. Why the pool was its size while tasks waited on the backstop
 
-Each sample taken while a task waited, by what the pool controller wanted then, against how much of
-those tasks' waiting was the backstop's:
+Each sample taken while a task waited, by what the pool controller wanted then and whether the
+memory backstop was on, with the pool's actual size, against how much of those tasks' waiting was
+the backstop's:
 
 ```sql
 WITH s AS (
-  SELECT t, pool_reason, cpus_nominal - cpus_pool AS shrunk_by,
+  SELECT t, pool_reason, mem_backstop, cpus_pool::DOUBLE AS pool,
+         cpus_nominal - cpus_pool AS shrunk_by,
          cores_competing_ema::DOUBLE AS competing, cores_yielding::DOUBLE AS yielding
   FROM ev WHERE kind = 'sample' AND pool_reason IS NOT NULL
 ),
@@ -249,23 +251,30 @@ w AS (
          coalesce(json_extract_string(to_json(wait_by), '$.backstop')::BIGINT, 0) AS backstop_ms
   FROM ev WHERE kind = 'task' AND ran AND wait_ms > 0 AND arrival_ms IS NOT NULL
 )
-SELECT pool_reason, count(*) AS samples, count(DISTINCT s.t) AS distinct_samples,
-       round(avg(shrunk_by), 1) AS pool_shrunk_by,
+SELECT pool_reason, mem_backstop, count(DISTINCT s.t) AS samples, count(*) AS task_samples,
+       round(avg(pool), 1) AS pool, round(avg(shrunk_by), 1) AS pool_shrunk_by,
        round(avg(competing), 1) AS competing_cores,
        round(avg(yielding), 1) AS yielding_cores,
        round(avg(backstop_ms::DOUBLE / wait_ms), 2) AS backstop_share_of_wait
 FROM s JOIN w ON s.t BETWEEN w.arrived AND w.started
-GROUP BY pool_reason
-ORDER BY samples DESC;
+GROUP BY pool_reason, mem_backstop
+ORDER BY task_samples DESC;
 ```
 
-`samples` counts a sample once per task waiting through it. How to read it:
-- `competing_share` or `floor` with a high `backstop_share_of_wait`: competing outside load took
-  the cores, the case the backstop is for.
-- `band_hold` with a high share: the target sat within the band of a shrunk pool, so the pool
-  stayed smaller than what the outside now leaves.
-- `nominal` with backstop waiting and `pool_shrunk_by` 0: memory pressure, not CPU (the backstop
-  covers both); with `pool_shrunk_by` above 0, the pool is still growing back (growth waits its
+This is an association, not a cause. `task_samples` counts a sample once per task waiting through
+it, and the averages weigh it that way. `backstop_share_of_wait` is each such task's share of its
+whole wait that the backstop held it, given to every sample its wait spans: it doesn't say at which
+moment the backstop held it, or whether for CPU or memory. How to read it:
+- `mem_backstop` true: memory pressure was on, so the backstop's waiting may be memory's, whatever
+  `pool_reason` says.
+- `competing_share` or `floor` with `pool_shrunk_by` above 0 and `mem_backstop` false: those waits
+  went with competing outside load shrinking the pool, the case the CPU backstop is for.
+- `pool_shrunk_by` 0 with any reason: the pool was whole (with feedback off, `server_start`'s
+  `feedback`, it never moves, and `pool_reason` says only what the controller would want), so
+  backstop waiting there went with memory pressure at some point in those waits, not a smaller pool.
+- `band_hold` with `pool_shrunk_by` above 0: the target sat within the band of a shrunk pool, so the
+  pool stayed smaller than what the outside now leaves.
+- `nominal` with `pool_shrunk_by` above 0: the pool was still growing back (growth waits its
   dwell).
 
 To judge a decision rather than its luck, compare `pred_ms_at_width` with `duration_ms`, and
