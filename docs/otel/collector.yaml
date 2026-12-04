@@ -4,7 +4,7 @@
 
 receivers:
   file_log/nicely:
-    include: ["${env:HOME}/.local/state/nicely/events-*.jsonl"]
+    include: ["${env:XDG_STATE_HOME:-${env:HOME}/.local/state}/nicely/events-*.jsonl"]
     start_at: beginning
     storage: file_storage
     # The offsets in storage keep each file's first bytes to recognise it. Every line starts
