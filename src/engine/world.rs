@@ -488,6 +488,7 @@ pub struct WorldDelta {
     pub pool_resized: Option<(usize, usize)>,
     pub accepted_sample: bool,
     pub tick_received: bool,
+    pub socket_missing: bool,
     pub leave_requests: Vec<Option<ConnId>>,
     pub immediate_kills: Vec<(OpId, OwnerId, i32, Option<ProcKey>)>,
     pub immediate_remove_fifos: Vec<(OpId, LeaseId, String)>,
@@ -791,8 +792,9 @@ impl WorldState {
                     self.begin_close_lease(lid, true, delta);
                 }
             }
-            DomainFact::Tick => {
+            DomainFact::Tick { socket_missing } => {
                 delta.tick_received = true;
+                delta.socket_missing = socket_missing;
             }
             DomainFact::TaskArrived {
                 task,

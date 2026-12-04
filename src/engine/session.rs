@@ -143,7 +143,9 @@ pub enum DomainFact {
         conn: ConnId,
         message: String,
     },
-    Tick,
+    Tick {
+        socket_missing: bool,
+    },
     Signal(TermSignal),
     MachineSampled {
         op: OpId,
@@ -360,7 +362,9 @@ pub fn project_wire(
                 },
             }
         }
-        WireKind::Tick => out.push(DomainFact::Tick),
+        WireKind::Tick | WireKind::TickWithoutSocket => out.push(DomainFact::Tick {
+            socket_missing: matches!(&pkt.kind, WireKind::TickWithoutSocket),
+        }),
         WireKind::Signal { signal } => out.push(DomainFact::Signal(*signal)),
         WireKind::Sampled { op, sample } => out.push(DomainFact::MachineSampled {
             op: *op,

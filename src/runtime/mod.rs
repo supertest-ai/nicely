@@ -204,10 +204,16 @@ pub fn serve(
     // 1 s ticker thread.
     {
         let wire_tx = wire_tx.clone();
+        let sock = sock.clone();
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_secs(1));
-                if wire_tx.send(WireKind::Tick).is_err() {
+                let tick = if socket_missing(&sock) {
+                    WireKind::TickWithoutSocket
+                } else {
+                    WireKind::Tick
+                };
+                if wire_tx.send(tick).is_err() {
                     return;
                 }
             }
@@ -268,6 +274,7 @@ pub fn serve(
     let mut batch_id = 0u64;
     // Retained open through process exit on a successful atomic `Leave`.
     let mut _held_start_lock: Option<File> = None;
+    let mut left_via_effect = false;
     let mut unlinked_on_signal = false;
 
     // Emit initial `server_start` record via an empty initial batch or on first step; emitting
@@ -441,41 +448,53 @@ pub fn serve(
                         });
                     }
                 }
-                Effect::Leave { op, requester } => match try_leave_atomic(&sock, &door) {
-                    LeaveAttempt::Left(held) => {
-                        _held_start_lock = held;
-                        if let Some(conn) = requester {
-                            send_frame(&mut conns, conn, ServerFrame::Bye);
+                Effect::Leave {
+                    op,
+                    requester,
+                    missing_socket_only,
+                } => {
+                    let attempt = if missing_socket_only {
+                        try_leave_after_socket_loss(&sock, &door)
+                    } else {
+                        try_leave_atomic(&sock, &door)
+                    };
+                    match attempt {
+                        LeaveAttempt::Left(held) => {
+                            _held_start_lock = held;
+                            left_via_effect = true;
+                            if let Some(conn) = requester {
+                                send_frame(&mut conns, conn, ServerFrame::Bye);
+                            }
+                            let _ = wire_tx.send(WireKind::LeaveResult {
+                                op,
+                                outcome: LeaveOutcome::Left,
+                            });
                         }
-                        let _ = wire_tx.send(WireKind::LeaveResult {
-                            op,
-                            outcome: LeaveOutcome::Left,
-                        });
-                    }
-                    LeaveAttempt::Busy => {
-                        if let Some(conn) = requester {
-                            send_frame(&mut conns, conn, ServerFrame::Busy);
+                        LeaveAttempt::Busy => {
+                            if let Some(conn) = requester {
+                                send_frame(&mut conns, conn, ServerFrame::Busy);
+                            }
+                            let _ = wire_tx.send(WireKind::LeaveResult {
+                                op,
+                                outcome: LeaveOutcome::Busy,
+                            });
                         }
-                        let _ = wire_tx.send(WireKind::LeaveResult {
-                            op,
-                            outcome: LeaveOutcome::Busy,
-                        });
-                    }
-                    LeaveAttempt::RestoreFailed(error) => {
-                        if let Some(conn) = requester {
-                            send_frame(&mut conns, conn, ServerFrame::Busy);
+                        LeaveAttempt::RestoreFailed(error) => {
+                            if let Some(conn) = requester {
+                                send_frame(&mut conns, conn, ServerFrame::Busy);
+                            }
+                            let _ = wire_tx.send(WireKind::LeaveResult {
+                                op,
+                                outcome: LeaveOutcome::RestoreFailed { error },
+                            });
                         }
-                        let _ = wire_tx.send(WireKind::LeaveResult {
-                            op,
-                            outcome: LeaveOutcome::RestoreFailed { error },
-                        });
                     }
-                },
+                }
             }
         }
 
         if state.world.lifecycle == ServerLifecycle::Exited {
-            if _held_start_lock.is_some() {
+            if left_via_effect {
                 left_identity(&sock);
             } else {
                 leave_cleanup(&sock);
@@ -719,6 +738,20 @@ pub(crate) enum LeaveAttempt {
     Left(Option<File>),
     Busy,
     RestoreFailed(String),
+}
+
+fn socket_missing(sock: &Path) -> bool {
+    std::fs::symlink_metadata(sock).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn try_leave_after_socket_loss(sock: &Path, door: &Door) -> LeaveAttempt {
+    // A wrapper may be holding the start lock while waiting for us to release the server lock.
+    // The missing path prevents new connects. Leave any replacement path untouched.
+    if socket_missing(sock) && door.quiet() {
+        LeaveAttempt::Left(None)
+    } else {
+        LeaveAttempt::Busy
+    }
 }
 
 /// Leaves the socket only if nobody is on it or about to be, moving the socket aside under the

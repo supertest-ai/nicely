@@ -35,6 +35,7 @@ pub enum WireKind {
         conn: ConnId,
     },
     Tick,
+    TickWithoutSocket,
     Signal {
         signal: TermSignal,
     },

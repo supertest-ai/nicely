@@ -79,6 +79,8 @@ pub enum Effect {
     Leave {
         op: OpId,
         requester: Option<ConnId>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        missing_socket_only: bool,
     },
 }
 
@@ -1005,10 +1007,8 @@ pub fn project_effects(
         {
             let since = *w.idle_since_mono_ms.get_or_insert(w.now_mono_ms);
             let idle_ms = w.config.idle_exit_s.saturating_mul(1000);
-            if idle_ms > 0
-                && w.now_mono_ms.saturating_sub(since) >= idle_ms
-                && w.leave_in_flight.is_none()
-            {
+            let idle_expired = idle_ms > 0 && w.now_mono_ms.saturating_sub(since) >= idle_ms;
+            if (delta.socket_missing || idle_expired) && w.leave_in_flight.is_none() {
                 let op = w.alloc_op();
                 w.leave_in_flight = Some(op);
                 w.pending_ops
@@ -1016,6 +1016,7 @@ pub fn project_effects(
                 effects.push(Effect::Leave {
                     op,
                     requester: None,
+                    missing_socket_only: delta.socket_missing,
                 });
             }
         } else {
@@ -1037,6 +1038,7 @@ pub fn project_effects(
             effects.push(Effect::Leave {
                 op,
                 requester: req_conn,
+                missing_socket_only: false,
             });
         } else if let Some(conn) = req_conn {
             effects.push(Effect::Send {
