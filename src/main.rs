@@ -5413,6 +5413,22 @@ pub(crate) mod tests {
         easy_task(&mut s, &mut p, 2, 1, 5, 0, 30, None);
         easy_task(&mut s, &mut p, 3, 1, 1, 0, 5, None);
         out.extend(decided(s, "on-time"));
+        // EASY: the head is shown at a known moment (D's end, 20 s), but would start sooner when
+        // B, overdue and let in past it, comes back at a moment nobody knows. C ends well before
+        // 20 s, but runs past the other placement in what it leaves: that one decides its kind.
+        let (mut s, mut p) = (easy(9, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 4, 0, 20, Some(0)); // D
+        easy_task(&mut s, &mut p, 2, 1, 4, 0, 5, Some(10)); // B
+        easy_task(&mut s, &mut p, 3, 1, 4, 0, 10, None); // the head
+        easy_task(&mut s, &mut p, 4, 1, 1, 0, 5, None); // C
+        s.tasks.get_mut(&2).unwrap().rec.past_head = Some(3);
+        let unknown = decided(s, "unknown-moment");
+        assert_eq!(unknown.len(), 1, "{unknown:?}");
+        assert_ne!(
+            unknown[0]["backfill_kind"], "ends_before_head",
+            "{unknown:?}"
+        );
+        out.extend(unknown);
         // Group: a task of the head's run in what the head's minimum leaves.
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 7, 5, Some(0));
@@ -5506,12 +5522,20 @@ pub(crate) mod tests {
             shares,
             [(Some(2), Some(2)), (Some(3), Some(3)), (Some(3), Some(3))]
         );
-        // A backfill knows when the head was reserved to start: after the backfill itself.
+        // A backfill knows when the head was reserved to start (after the backfill itself), as the
+        // placement that decided its kind has it: one it ends before, or one it runs past (null:
+        // a moment nobody knows).
         for v in out.iter().filter(|v| v["backfill_kind"] != "none") {
-            assert!(
-                v["head_reserved_ms"].as_u64() > v["start_ms"].as_u64(),
-                "{v}"
-            );
+            let end = v["start_ms"].as_u64().unwrap() + v["pred_ms_at_width"].as_u64().unwrap();
+            match (v["backfill_kind"].as_str(), v["head_reserved_ms"].as_u64()) {
+                (Some("ends_before_head"), Some(at)) => assert!(end <= at, "{v}"),
+                (Some("ends_before_head"), None) => panic!("ends before an unknown moment: {v}"),
+                (_, Some(at)) => assert!(end > at, "{v}"),
+                (_, None) => {}
+            }
+            if let Some(at) = v["head_reserved_ms"].as_u64() {
+                assert!(at > v["start_ms"].as_u64().unwrap(), "{v}");
+            }
         }
     }
 
