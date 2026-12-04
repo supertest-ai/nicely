@@ -3183,6 +3183,7 @@ pub(crate) mod tests {
         // 5 cores of outside load, 4 cores idle: no one waits for a CPU, so the outside's use costs
         // governed work nothing, however long it lasts.
         let mut c = Ctl::new(14, 0.0);
+        assert!(!c.contended(), "a server starts from an idle machine");
         let mut pool = 14;
         assert!(drive(&mut c, &mut pool, 5.0, 4.0, 600).is_empty());
         assert_eq!(pool, 14);
