@@ -1114,11 +1114,12 @@ impl Server {
         }
     }
 
-    /// The widest grant within its widths that fits `cpus` and `mem`. Only its minimum may have
-    /// its memory clamped to the budget (a request bigger than the machine runs alone): a wider
-    /// width whose workers' memory the budget can't fund is no grant.
-    fn widest(&self, id: u64, cpus: usize, mem: usize) -> Option<pool::Grant> {
+    /// The widest grant within its widths, and no wider than `upto`, that fits `cpus` and `mem`.
+    /// Only its minimum may have its memory clamped to the budget (a request bigger than the
+    /// machine runs alone): a wider width whose workers' memory the budget can't fund is no grant.
+    fn widest(&self, id: u64, cpus: usize, mem: usize, upto: usize) -> Option<pool::Grant> {
         let (lo, hi) = self.widths(id);
+        let hi = hi.min(upto.max(lo));
         let want = &self.tasks[&id].want;
         (lo..=hi.min(cpus))
             .rev()
@@ -1188,6 +1189,44 @@ impl Server {
         Some(ms)
     }
 
+    /// Each waiting task's share of what is free now, for this pass: run by run in the queue's
+    /// order (under `--sched easy`, the queue as one), each task whose minimum fits gets it, then
+    /// the CPUs left go one at a time to the narrowest of them (the one ahead on a tie) until each
+    /// is at its knee (`widths`), then to the next run. Speedup is sublinear, so CPUs spread over a
+    /// run's tasks finish it sooner than one task taking them all; and an older run's tasks take
+    /// theirs first, so runs still finish in order. A task whose minimum doesn't fit gets none.
+    fn shares(&self, ids: &[u64], avail: usize) -> HashMap<u64, usize> {
+        let (mut cpus, mut mem) = (self.free.max(0) as usize, self.free_mem(avail));
+        let run = |id: &u64| self.grouped.then(|| self.class_and_run(&self.tasks[id]));
+        let mut shares = HashMap::new();
+        for tasks in ids.chunk_by(|a, b| run(a) == run(b)) {
+            // (id, width, knee) of each task whose minimum fits.
+            let mut fit: Vec<(u64, usize, usize)> = vec![];
+            for &id in tasks {
+                let (lo, knee) = self.widths(id);
+                let g = self.grant_at(id, lo);
+                if g.cpus <= cpus && g.mem <= mem {
+                    (cpus, mem) = (cpus - g.cpus, mem - g.mem);
+                    fit.push((id, lo, knee));
+                }
+            }
+            // One more worker's memory, if it has it.
+            let more = |id: u64, w: usize| self.grant_at(id, w + 1).mem - self.grant_at(id, w).mem;
+            while cpus > 0 {
+                let Some(k) = (0..fit.len())
+                    .filter(|&k| fit[k].1 < fit[k].2 && more(fit[k].0, fit[k].1) <= mem)
+                    .min_by_key(|&k| (fit[k].1, k))
+                else {
+                    break;
+                };
+                (cpus, mem) = (cpus - 1, mem - more(fit[k].0, fit[k].1));
+                fit[k].1 += 1;
+            }
+            shares.extend(fit.into_iter().map(|(id, w, _)| (id, w)));
+        }
+        shares
+    }
+
     /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. Work-conserving: a
     /// task never waits while CPUs it could use sit idle, unless starting it would delay the head,
     /// or, for a task of a younger run or lower class, narrow it.
@@ -1215,6 +1254,8 @@ impl Server {
     fn schedule_easy(&mut self) {
         let avail = (self.os_avail_mb)();
         let ids = self.waiting_tasks();
+        let shares = self.shares(&ids, avail);
+        let share = |id: u64| shares.get(&id).copied().unwrap_or(usize::MAX);
         let mut rest = ids.as_slice();
         while let Some((&head, tail)) = rest.split_first() {
             let now = self.now();
@@ -1271,8 +1312,10 @@ impl Server {
                     }
                 }
                 // The first point where it fits: now, or its reservation.
+                // (Now, its share; later, what comes back is the head's.)
                 let pick = points.iter().enumerate().find_map(|(k, &(_, cpus, mem))| {
-                    Some((k, self.widest(head, cpus.max(0) as usize, mem)?))
+                    let upto = if k == 0 { share(head) } else { usize::MAX };
+                    Some((k, self.widest(head, cpus.max(0) as usize, mem, upto)?))
                 });
                 let at = pick.map(|(k, _)| points[k].0);
                 (points, pick, at)
@@ -1346,7 +1389,7 @@ impl Server {
             let run = self.class_and_run(&self.tasks[&head]);
             for &id in tail {
                 let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
-                let Some(widest) = self.widest(id, free_cpu, free_mem) else {
+                let Some(widest) = self.widest(id, free_cpu, free_mem, share(id)) else {
                     let b = self.behind(head, id, avail, "the head goes first");
                     self.set_blocked(id, b);
                     continue;
@@ -1366,7 +1409,7 @@ impl Server {
                     .fold((free_cpu, free_mem), |(c, m), gd| {
                         (c.min(cap(gd).0), m.min(cap(gd).1))
                     });
-                let pick = [Some(widest), self.widest(id, c, m)]
+                let pick = [Some(widest), self.widest(id, c, m, share(id))]
                     .into_iter()
                     .flatten()
                     .find(|&g| guards.iter().all(|gd| fits(gd, g)));
@@ -3954,8 +3997,11 @@ pub(crate) mod tests {
 
     #[test]
     fn under_outside_load_a_range_starts_at_what_is_free() {
+        // Not blocked on 7: it starts at its minimum, beside two of its run's setup tasks, which
+        // share the 6 free.
         let (s, _p) = shrunk_to_7_of_14(1);
-        assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(6));
+        assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(4));
+        assert_eq!(cpus(&s, 3..=6), [Some(1), Some(1), None, None]);
     }
 
     #[test]
