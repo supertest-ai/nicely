@@ -3480,6 +3480,103 @@ pub(crate) mod tests {
         assert_eq!(ran, vec![3, 4, 5, 6], "younger runs start in arrival order");
     }
 
+    /// A waiting elastic task of run `group`: `lo..hi` CPUs at 100 MB a worker, expected to take
+    /// `est` s, with `cores` learned from its history.
+    #[allow(clippy::too_many_arguments)]
+    fn elastic(
+        s: &mut Server,
+        peers: &mut Vec<UnixStream>,
+        id: u64,
+        group: &str,
+        (lo, hi): (usize, usize),
+        est: u64,
+        cores: Option<f64>,
+    ) {
+        let want = pool::Want {
+            cpu_min: lo,
+            cpu_max: hi,
+            mem_per_worker: 100,
+            mem_fixed: 0,
+        };
+        add_task(s, peers, id, 1, want, est, None);
+        let t = s.tasks.get_mut(&id).unwrap();
+        t.group = group.into();
+        t.info.hist_cores = cores;
+        s.join_group(id);
+    }
+
+    #[test]
+    fn an_elastic_head_starts_now_at_what_is_free_when_that_finishes_sooner() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 60, Some(0)); // 6 CPUs for another minute
+        // 10 s at its full width; at the 2 free CPUs about 40 s, still sooner than 60 + 10.
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 10, Some(8.0));
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 2, mem: 200 }));
+    }
+
+    #[test]
+    fn an_elastic_head_waits_for_its_width_when_starting_narrow_would_finish_later() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 5, Some(0)); // its 6 CPUs come back in 5 s
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 20, Some(8.0)); // 2 now: ~80 s; 8 at 5 s: 25 s
+        elastic(&mut s, &mut p, 3, "C", (2, 8), 0, None); // unknown duration: can't delay B
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && !running(&s, 3));
+        assert_eq!(s.head.map(|h| h.0), Some(2));
+        assert!(s.head.unwrap().1.is_some(), "B is reserved for when A ends");
+    }
+
+    #[test]
+    fn a_backfill_shrinks_into_the_cpus_the_head_leaves() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 4, 10, Some(0));
+        group_task(&mut s, &mut p, 2, 1, "A", 6, 30, None); // head: 6 of the 8 at ~10 s, 2 spare
+        elastic(&mut s, &mut p, 3, "B", (2, 8), 0, None); // no history: only within the spare 2
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+        assert_eq!(s.tasks[&3].grant, Some(pool::Grant { cpus: 2, mem: 200 }));
+    }
+
+    #[test]
+    fn a_rigid_request_still_waits_for_its_whole_width() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 60, Some(0));
+        group_task(&mut s, &mut p, 2, 1, "B", 4, 5, None); // 4..4: never narrower
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+    }
+
+    #[test]
+    fn without_duration_history_an_elastic_head_waits_for_its_width() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, 10, Some(0));
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 0, None); // its first run: measured at full width
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+    }
+
+    #[test]
+    fn history_caps_a_grant_at_the_cores_the_task_used() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, Some(2.5)); // used 2 cores (+25%) at most
+        elastic(&mut s, &mut p, 2, "B", (4, 8), 10, Some(1.0)); // never below its minimum
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 3, mem: 300 }));
+        assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 4, mem: 400 }));
+    }
+
+    #[test]
+    fn an_older_runs_elastic_task_still_goes_before_a_younger_runs() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 4, 10, Some(0));
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 10, Some(8.0)); // younger run, asked first
+        elastic(&mut s, &mut p, 3, "A", (2, 8), 10, Some(8.0)); // A's: 4 now (20 s) or 8 at 10 s
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&3].grant.map(|g| g.cpus), Some(4));
+        assert!(!running(&s, 2));
+    }
+
     fn labelled(s: &mut Server, id: u64, run: &str, task: &str) {
         let t = s.tasks.get_mut(&id).unwrap();
         t.info.run = run.into();
