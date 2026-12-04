@@ -3382,8 +3382,8 @@ pub(crate) mod tests {
         // measured from outside must match that.
         let out = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
         let script = format!(
-            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y 2>/dev/null; times > {o}.tmp; mv {o}.tmp {o}; \
-             while [ ! -e {o}.go ] && kill -0 {me} 2>/dev/null; do sleep 0.02; done",
+            "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y 2>/dev/null; times > \"{o}.tmp\"; mv \"{o}.tmp\" \"{o}\"; \
+             while [ ! -e \"{o}.go\" ] && kill -0 {me} 2>/dev/null; do sleep 0.02; done",
             o = out.display(),
             me = std::process::id()
         );
