@@ -77,7 +77,7 @@ ALLOW = {
     "server_start": {
         "version", "protocol", "pid", "sched", "feedback", "reserve", "baseline", "mem_budget_mb",
         "cpus_nominal", "governed_share_floor", "idle_exit_s", "shrink_dwell_s", "grow_dwell_s",
-        "band", "ema_alpha",
+        "band", "ema_alpha", "cpus_pool", "pool_reason",
     },
 }
 

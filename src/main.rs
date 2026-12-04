@@ -5519,6 +5519,9 @@ pub(crate) mod tests {
         assert_eq!(v["cpus_nominal"], 12);
         assert_eq!(v["governed_share_floor"], 6);
         assert_eq!(v["idle_exit_s"], 300.0);
+        // The pool it starts with, and why: no competing load seen yet, so the whole machine.
+        assert_eq!(v["cpus_pool"], 12);
+        assert_eq!(v["pool_reason"], "nominal");
         for k in ["pid", "shrink_dwell_s", "grow_dwell_s", "band", "ema_alpha"] {
             assert!(v.get(k).is_some(), "server_start lacks {k}: {v}");
         }

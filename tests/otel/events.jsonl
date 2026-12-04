@@ -16,7 +16,7 @@ this line is not JSON: canary-notjson-1
 {"t":1767225604100,"kind":"task","task":"canary-task-ctx-types","cap_reason":"canary-cap-1","backfill_kind":"canary-bf-1","peak_mc":"canary-mc-1","arrival_ms":true,"share":{"x":"canary-share-1"},"knee":null,"model":[["canary-model-1"]],"hist_cap":"canary-hist-1","cap":3,"room_mem_mb":null}
 {"t":1767225640000,"kind":"sample","cpus_nominal":8,"cpus_pool":6,"cpus_granted":6,"pool_target":6,"pool_reason":"competing_share","cores_competing_ema":2.1,"pool_dwell":0}
 {"t":1767225650000,"kind":"sample","pool_target":"canary-target-1","pool_reason":"canary-reason-1","cores_competing_ema":[1.5],"pool_dwell":false}
-{"t":1767225611500,"kind":"server_start","version":"0.5.0","protocol":1,"pid":4242,"sched":"group","feedback":true,"reserve":1,"baseline":0.0,"mem_budget_mb":12000,"cpus_nominal":8,"governed_share_floor":4,"idle_exit_s":null,"shrink_dwell_s":5,"grow_dwell_s":15,"band":2,"ema_alpha":0.095}
+{"t":1767225611500,"kind":"server_start","version":"0.5.0","protocol":1,"pid":4242,"sched":"group","feedback":true,"reserve":1,"baseline":0.0,"mem_budget_mb":12000,"cpus_nominal":8,"governed_share_floor":4,"idle_exit_s":null,"shrink_dwell_s":5,"grow_dwell_s":15,"band":2,"ema_alpha":0.095,"cpus_pool":7,"pool_reason":"nominal"}
 {"t":1767225611700,"kind":"server_start","version":"canary-version-1","sched":"canary-sched-1","feedback":"canary-fb-1","pid":"canary-pid-1","sock":"/tmp/canary-path-1","exe":"canary-exe-1"}
 {"t":1767225611800,"kind":"server_start","version":"1.2.3-ci.canary.example.invalid","protocol":1}
 {"t":1767225611900,"kind":"server_start","version":"1.2.3-rc.2","protocol":1}
