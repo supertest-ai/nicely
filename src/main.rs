@@ -1142,11 +1142,11 @@ impl Server {
     /// width was decided.
     fn admit(&mut self, id: u64, g: pool::Grant, ahead_of: Option<u64>, d: events::Decision) {
         let ahead_task = ahead_of.map(|h| self.tasks[&h].info.task.clone());
-        let now = self.now();
+        let (now, wall) = self.clocks();
         let t = self.tasks.get_mut(&id).unwrap();
         t.grant = Some(g);
         t.started = Some(now);
-        t.rec.started_ms = now_ms() as u64;
+        t.rec.started_ms = wall;
         t.rec.backfill = ahead_of.is_some();
         t.rec.decision = Some(d);
         t.blocked = None;
