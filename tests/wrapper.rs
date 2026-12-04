@@ -1513,8 +1513,8 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
 #[test]
 fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
     let e = Env::new("runc", &["--pool", "2", "--mem-budget", "4000"]);
-    // The outer task holds the whole pool, then waits for a lease outside it to have every token
-    // in use (its implicit one, and the one in its fifo taken as a job would), so none can be
+    // The outer task holds the whole pool, then waits for a lease outside it to be running: an
+    // interactive one, on credit, so the pool is overcommitted and its implicit token can't be
     // taken back.
     let script = format!(
         "./hold leased; {NICELY} run -n 2 -- {NICELY} --cpus 1 -- sh -c 'echo $NICELY_CPUS > c'"
@@ -1525,10 +1525,20 @@ fn a_one_cpu_task_inside_a_lease_never_waits_on_the_server() {
         .spawn()
         .unwrap();
     until_listed(&e, "running", "app:outer");
-    // Busy only once it really holds the token.
-    let busy = "dd if=\"${MAKEFLAGS#*fifo:}\" of=/dev/null bs=1 count=1 2>/dev/null && touch leased; exec ./hold";
+    // Running means it holds its token: its implicit one, the only one it has.
+    let busy = "touch leased; exec ./hold";
     let other = e
-        .nicely(&["run", "-n", "2", "--", "sh", "-c", busy])
+        .nicely(&[
+            "run",
+            "-n",
+            "1",
+            "--class",
+            "interactive",
+            "--",
+            "sh",
+            "-c",
+            busy,
+        ])
         .spawn()
         .unwrap();
     // Queued at the server, the inner lease would wait for the other one to end.
