@@ -9,7 +9,7 @@ mod policies;
 
 use self::policies::{plan_easy_walk, plan_fifo_walk};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::types::{
     BackfillKind, BlockReason, ConnId, LeaseId, OpId, OwnerId, PriorityClass, QueueId, RunId,
@@ -554,6 +554,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     // Remember the tokens in transit are still charged to the root (`root_charge_mc`), so
     // `subtree_tokens(root)` already reflects `current_held + in_transit_n`!
     let mut planned_child_puts: BTreeMap<LeaseId, usize> = BTreeMap::new();
+    let mut funded_children = BTreeSet::new();
     for &(owner_lid, purpose, n) in &delta.taken_for_routing {
         let root_id = w.root_owner_of(OwnerId::Lease(owner_lid));
         let owner_live = w
@@ -638,7 +639,9 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                     }
                 }
                 TakePurpose::FundChildImplicit { child } => {
-                    if w.leases.get(&child).is_some_and(|cl| cl.is_waiting()) {
+                    if w.leases.get(&child).is_some_and(|cl| cl.is_waiting())
+                        && funded_children.insert(child)
+                    {
                         plan.routed_takes.push(RoutedTakeAction::FundChildImplicit {
                             owner: owner_lid,
                             child,
@@ -671,6 +674,12 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                         sim_free_mc += (to_child as i64) * 1000;
                     }
                 }
+                TakePurpose::RestoreToOwner => {
+                    plan.routed_takes.push(RoutedTakeAction::ReturnToOwner {
+                        owner: owner_lid,
+                        n: to_child,
+                    });
+                }
                 TakePurpose::ReclaimToPool => {}
             }
         }
@@ -691,7 +700,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             let Some(cl) = w.leases.get(&clid) else {
                 continue;
             };
-            if !cl.is_waiting() {
+            if !cl.is_waiting() || funded_children.contains(&clid) {
                 continue;
             }
             if implicit_free {

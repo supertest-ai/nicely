@@ -292,6 +292,7 @@ pub enum TokenSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TakePurpose {
     ReclaimToPool,
+    RestoreToOwner,
     TransferToChild { child: LeaseId },
     FundChildImplicit { child: LeaseId },
 }

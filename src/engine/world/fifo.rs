@@ -300,8 +300,9 @@ impl WorldState {
                         return;
                     };
                     if owner.is_active() && !owner.done && !owner.cancelled {
-                        let op = self.restore_fifo_tokens(lease, n);
-                        delta.immediate_puts.push((op, lease, n));
+                        delta
+                            .taken_for_routing
+                            .push((lease, TakePurpose::RestoreToOwner, n));
                         return;
                     }
                     if let Some(parent) = owner.owner {
@@ -360,7 +361,9 @@ impl WorldState {
             TakePurpose::ReclaimToPool => {
                 self.reclaim_lease_tokens(lease, n);
             }
-            TakePurpose::TransferToChild { .. } | TakePurpose::FundChildImplicit { .. } => {
+            TakePurpose::TransferToChild { .. }
+            | TakePurpose::FundChildImplicit { .. }
+            | TakePurpose::RestoreToOwner => {
                 // Keep `n` bytes charged as unassigned in-transit tokens so Layer 3 evaluates
                 // projected subtree holdings (`current_held + in_transit`) against queue demand
                 // before routing (ADR §3 queue-first settlement!).
