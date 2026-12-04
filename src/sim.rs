@@ -106,10 +106,11 @@ impl Model {
         }
     }
 
-    /// Cores it keeps busy `el` s into a run at width `w` (its time factor taken out).
-    fn rate(self, w: usize, el: f64) -> f64 {
+    /// Cores it keeps busy at `t` s, at width `w`, in a run that began at `began` with time factor
+    /// `f`. The burst starts at the same float the simulation schedules it at.
+    fn rate(self, w: usize, t: f64, began: f64, f: f64) -> f64 {
         match self {
-            Model::Burst(quiet, frac, _) if el < quiet => frac * w as f64,
+            Model::Burst(quiet, frac, _) if t < began + quiet * f => frac * w as f64,
             Model::Burst(..) => w as f64,
             _ => {
                 let (wall, cpu, _) = self.at(w);
@@ -425,7 +426,7 @@ fn scenario_fed(
                     let w = s.tasks[id].grant.unwrap().cpus;
                     specs[*id as usize % 100]
                         .model
-                        .rate(w, (t - began[id]) / noise[id])
+                        .rate(w, t, began[id], noise[id])
                 })
                 .sum();
             let (want, yielding) = match o.step {
