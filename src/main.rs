@@ -4272,6 +4272,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_requester_is_found_however_deep_below_its_holder() {
+        // A chain 1 <- 2 <- ... <- 200, and a loop 300 <-> 301.
+        let mut procs: HashMap<i32, (i32, f64, u64, i32)> =
+            (2..=200).map(|p| (p, (p - 1, 0.0, 0, 0))).collect();
+        procs.insert(300, (301, 0.0, 0, 0));
+        procs.insert(301, (300, 0.0, 0, 0));
+        assert_eq!(ancestor(&procs, 200, |p| p == 2), Some(2));
+        assert_eq!(ancestor(&procs, 200, |p| p == 7), Some(7));
+        assert_eq!(ancestor(&procs, 200, |_| false), None);
+        assert_eq!(ancestor(&procs, 300, |_| false), None, "a loop ends");
+    }
+
+    #[test]
     fn a_waiting_lease_goes_before_a_running_lease_grows() {
         let (_g, dir) = rt_dir("t21");
         for mode in ["fifo", "easy", "group"] {

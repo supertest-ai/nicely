@@ -1523,6 +1523,84 @@ fn free_tokens(e: &Env) -> i64 {
     words[at + 1].parse().unwrap()
 }
 
+/// `nicely status` as text.
+fn status_text(e: &Env) -> String {
+    let out = Command::new(NICELY)
+        .arg("status")
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// v0.4.1's `nicely run -n 1` over the socket: REQ, the reply into `reply`, PGID, DONE.
+const OLD_RUN: &str = "import os, socket\n\
+                       s = socket.socket(socket.AF_UNIX)\n\
+                       s.connect(os.environ['NICELY_SOCK'])\n\
+                       s.sendall(b'REQ 1 gate\\n')\n\
+                       open('reply', 'w').write(s.makefile().readline())\n\
+                       s.sendall(b'PGID %d\\n' % os.getpgid(0))\n\
+                       s.sendall(b'DONE\\n')\n";
+
+#[test]
+fn an_older_nicely_run_inside_a_task_goes_before_an_older_waiting_lease() {
+    for mode in ["fifo", "easy", "group"] {
+        let e = Env::new(
+            &format!("rnw{mode}"),
+            &["--pool", "1", "--mem-budget", "4000", "--sched", mode],
+        );
+        let script = format!("./hold queued; python3 -c \"{OLD_RUN}\"");
+        let outer = e
+            .nicely(&["--cpus", "1", "--", "sh", "-c", &script])
+            .env("MOON_TARGET", "app:outer")
+            .spawn()
+            .unwrap();
+        until_listed(&e, "running", "app:outer");
+        // An ordinary lease asks first, and waits for the task's CPU.
+        let other = e.nicely(&["run", "-n", "1", "--", "true"]).spawn().unwrap();
+        until("the lease waiting", || {
+            status_text(&e).contains(" waiting ").then_some(())
+        });
+        e.go("queued");
+        assert!(finish(outer).success(), "{mode}");
+        assert!(
+            e.read("reply").starts_with("GRANT 1 "),
+            "{mode}: {}",
+            e.read("reply")
+        );
+        assert!(finish(other).success(), "{mode}");
+    }
+}
+
+#[test]
+fn a_nicely_run_inside_a_running_lease_never_waits_behind_the_queue() {
+    for mode in ["fifo", "easy", "group"] {
+        let e = Env::new(
+            &format!("rnl{mode}"),
+            &["--pool", "2", "--mem-budget", "4000", "--sched", mode],
+        );
+        let script = format!("./hold head; {NICELY} run -n 1 -- touch inner");
+        let outer = e
+            .nicely(&["run", "-n", "1", "--", "sh", "-c", &script])
+            .spawn()
+            .unwrap();
+        until("the lease running", || {
+            status_text(&e).contains(" active ").then_some(())
+        });
+        // A 2-CPU gate head queues behind it; the lease then needs one more token, which is free.
+        let wide = e
+            .nicely(&["--cpus", "2", "--class", "gate", "--", "true"])
+            .env("MOON_TARGET", "app:wide")
+            .spawn()
+            .unwrap();
+        until_listed(&e, "queue", "app:wide");
+        e.go("head");
+        assert!(finish(outer).success(), "{mode}");
+        assert!(e.dir.join("inner").exists(), "{mode}");
+        assert!(finish(wide).success(), "{mode}");
+    }
+}
+
 #[test]
 fn an_older_nicely_run_inside_a_task_is_admitted_as_v0_4_1_admitted_it() {
     let e = Env::new("runo", &["--pool", "2", "--mem-budget", "4000"]);
