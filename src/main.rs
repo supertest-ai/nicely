@@ -1100,9 +1100,11 @@ impl Server {
     /// gets a reservation: from a timeline of what comes back as running tasks end (Slurm-style, over
     /// CPUs and memory), the first point at which its minimum fits, at the widest width that fits
     /// then. A later task may start now at the widest width that fits if it is then expected to end
-    /// by the head's reservation, or else at the widest width that fits in what the head won't need
-    /// at that time. Unknown durations never jump the head on time; an overdue task is assumed to
-    /// end now. So CPUs stay idle only while every waiting task would delay the head.
+    /// by the head's reservation, or else at the widest width that fits in what the head's minimum
+    /// leaves at that time: if it runs on, the head still starts then, narrower by what it holds, so
+    /// a task with no duration yet (a first run, or beside one whose end is unknown) waits only for a
+    /// rigid head that needs every CPU coming back. An overdue task is assumed to end now. So CPUs
+    /// stay idle only while every waiting task would delay the head.
     ///
     /// Starting narrow can't be undone (a worker count is fixed for the run), but waiting for more
     /// CPUs leaves the ones that are free unused. In the benchmark's simulation (src/sim.rs), heads
@@ -1173,7 +1175,9 @@ impl Server {
                 short.unwrap_or(("cpu", "its minimum doesn't fit".into())),
             );
             let (shadow, cpus, mem) = points[k];
-            let (mut spare_cpu, mut spare_mem) = (cpus - need.cpus, mem - need.mem);
+            // What its minimum leaves then: a task that runs on past it (no duration yet, or a long
+            // one) narrows the head, but never delays it.
+            let (mut spare_cpu, mut spare_mem) = (cpus - min.cpus, mem - min.mem);
             self.head = Some((head, shadow, Some(need)));
             for &id in tail {
                 let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
@@ -3611,9 +3615,10 @@ pub(crate) mod tests {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 7, 5, Some(0)); // 1 CPU free; 7 back in 5 s
         elastic(&mut s, &mut p, 2, "B", (2, 8), 20, Some(8.0));
-        elastic(&mut s, &mut p, 3, "C", (1, 8), 0, None); // unknown duration: can't delay B
+        elastic(&mut s, &mut p, 3, "C", (1, 8), 0, None); // unknown duration: the 1 B can spare
         s.schedule_tasks();
-        assert!(!running(&s, 2) && !running(&s, 3));
+        assert!(!running(&s, 2));
+        assert_eq!(s.tasks[&3].grant.map(|g| g.cpus), Some(1));
         let (head, at, need) = s.head.unwrap();
         assert_eq!((head, need.map(|g| g.cpus)), (2, Some(8)));
         assert!(at.is_some(), "B is reserved for when A ends");
