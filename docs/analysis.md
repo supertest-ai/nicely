@@ -113,15 +113,19 @@ CREATE VIEW ev AS
 SELECT * FROM read_json_auto('~/.local/state/nicely/events-*.jsonl', union_by_name = true,
                             sample_size = -1)
 UNION ALL BY NAME
-SELECT NULL::DOUBLE AS cores_yielding WHERE false;
+SELECT NULL::DOUBLE AS cores_yielding, NULL::VARCHAR AS pool_reason,
+       NULL::DOUBLE AS cores_competing_ema, NULL::BIGINT AS arrival_ms,
+       NULL::BIGINT AS pred_ms_at_width, NULL::BIGINT AS knee, NULL::VARCHAR AS cap_reason,
+       NULL::VARCHAR AS backfill_kind
+WHERE false;
 ```
 
 A column that is null on every line so far is typed `JSON`; the casts below (`::INT`, `::DOUBLE`)
 keep the queries working from the first day. `sample_size = -1` reads every line to find the
 columns, not just the first ones, so a field that first appears deep in a month file (after an
 upgrade) is still found. A field added since the oldest logs would be missing altogether over logs
-that predate it; the `UNION ALL BY NAME` declares it (`cores_yielding`, added after 0.4.1), so it
-reads as null there.
+that predate it; the `UNION ALL BY NAME` declares the ones the queries use (`cores_yielding`, and
+the pool controller's and decision fields, all added after 0.4.1), so they read as null there.
 
 ### 1. The knee per task: width against duration
 
