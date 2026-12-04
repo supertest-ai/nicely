@@ -3640,12 +3640,14 @@ pub(crate) mod tests {
         assert!(!running(&s, 2) && running(&s, 3) && !running(&s, 4) && !running(&s, 5));
     }
 
-    /// A `nicely run` lease of this class rank wanting `want` tokens.
+    /// A `nicely run` lease of this class rank wanting `want` tokens, arriving now (it shares the
+    /// tasks' arrival order).
     fn add_lease(s: &mut Server, peers: &mut Vec<UnixStream>, id: u64, rank: u8, want: usize) {
         let (a, b) = UnixStream::pair().unwrap();
         peers.push(b);
         let weight = [4, 2, 1][rank as usize];
-        let mut l = lease(rank, weight, want, id);
+        s.seq += 1;
+        let mut l = lease(rank, weight, want, s.seq);
         l.stream = a;
         s.leases.insert(id, l);
     }
@@ -3747,6 +3749,82 @@ pub(crate) mod tests {
         assert!(
             !s.leases[&5].active(),
             "a lease took the spare the interactive one used"
+        );
+        s.end_task(2);
+        s.pass();
+        assert!(
+            running(&s, 4),
+            "the head didn't start when its CPUs came back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lease_ahead_of_the_task_queue_is_not_starved_by_younger_tasks() {
+        let (_g, dir) = rt_dir("t9");
+        for mode in ["fifo", "easy", "group"] {
+            let mut s = if mode == "fifo" {
+                server(2, 0)
+            } else {
+                easy(2, 10_000)
+            };
+            s.grouped = mode == "group";
+            let mut p = vec![];
+            easy_task(&mut s, &mut p, 1, 2, 2, 0, 10, Some(0)); // background, holds the pool
+            add_lease(&mut s, &mut p, 100, 1, 2); // a gate `nicely run`: queued
+            s.pass();
+            assert!(!s.leases[&100].active());
+            // At each release, a younger background task is waiting for the pool.
+            for id in 2..14 {
+                easy_task(&mut s, &mut p, id, 2, 2, 0, 10, None);
+                s.pass();
+                s.end_task(id - 1);
+                s.pass();
+                if s.leases[&100].active() {
+                    break;
+                }
+            }
+            assert!(
+                s.leases[&100].active() && !running(&s, 2),
+                "{mode}: the lease waited behind younger tasks"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lease_older_than_a_reserved_head_goes_first() {
+        let (_g, dir) = rt_dir("t10");
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 4, 0, 10, Some(0));
+        add_lease(&mut s, &mut p, 2, 1, 1); // queued before the head arrives, in its class
+        easy_task(&mut s, &mut p, 3, 1, 4, 0, 30, None); // head: reserved for when 1 ends
+        s.pass();
+        assert!(!s.leases[&2].active() && !running(&s, 3));
+        s.end_task(1);
+        s.pass();
+        // Ahead of the head in the queue's order (class, then arrival), it isn't a backfill.
+        assert_eq!(s.leases[&2].granted, 1);
+        assert!(!running(&s, 3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interactive_lease_grows_only_into_what_a_reserved_head_leaves() {
+        let (_g, dir) = rt_dir("t11");
+        let (mut s, mut p) = (easy(4, 10_000), vec![]);
+        easy_task(&mut s, &mut p, 1, 1, 2, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 1, 0, 20, Some(0));
+        add_lease(&mut s, &mut p, 3, 0, 2); // interactive, no reserve: 1 of the 2 it wants
+        s.pass();
+        assert_eq!(s.leases[&3].granted, 1);
+        easy_task(&mut s, &mut p, 4, 1, 3, 0, 30, None); // head: 3 back when 2 ends, none spare
+        s.pass();
+        s.end_task(1); // early: 2 free, still short of the head's 3
+        s.pass();
+        assert_eq!(
+            s.leases[&3].granted, 1,
+            "the interactive lease grew into the head's CPUs"
         );
         s.end_task(2);
         s.pass();
