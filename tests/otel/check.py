@@ -37,11 +37,11 @@ NUMBERS = {
     "pool_target", "pool_dwell", "mem_budget_mb", "mem_reserved_mb", "mem_avail_mb", "load1",
     "psi_cpu_pct", "running", "queued", "pool_at_grant", "free_at_grant", "free_mc_at_grant",
     "behind", "room_cpus", "room_mc", "mem_room_mb", "mem_floor_cpus", "share", "cap",
-    "head_reserved_ms", "hist_peak_mc", "initial_charge_mc", "final_charge_mc", "pred_ms",
+    "head_reserved_ms", "hist_peak_mc", "charge_mc", "pred_ms",
     "pred_knee", "protocol", "pid", "reserve", "baseline", "governed_share_floor", "idle_exit_s",
     "shrink_dwell", "grow_dwell", "band", "ema_alpha",
 }
-BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop", "clamped", "feedback"}
+BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop", "feedback"}
 ENUMS = {
     "class": r"interactive|gate|background",
     "enforce": r"cgroup|watchdog",
@@ -62,8 +62,8 @@ ALLOW = {
         "arrival_ms", "start_ms", "duration_ms", "peak_mb", "cpu_ms", "peak_mc", "exit", "oom",
         "clean", "reclaimed", "pool_at_grant", "free_at_grant", "free_mc_at_grant", "behind",
         "room_cpus", "room_mc", "mem_room_mb", "mem_budget_mb", "mem_floor_cpus", "share", "cap",
-        "cap_reason", "backfill_kind", "head_reserved_ms", "hist_peak_mc", "initial_charge_mc",
-        "final_charge_mc", "charge_rule", "pred_ms", "pred_knee", "clamped",
+        "cap_reason", "backfill_kind", "head_reserved_ms", "hist_peak_mc", "charge_mc",
+        "charge_rule", "pred_ms", "pred_knee",
     },
     "run_start": {"group", "run", "class"},
     "run_finish": {"group", "run", "class", "tasks", "start_ms", "finish_ms", "duration_ms"},
