@@ -4246,9 +4246,42 @@ pub(crate) mod tests {
         let s = ranged(vec![(0, 30_000, 1.5, 2), (0, 40_000, 4.0, 8)]);
         assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(4));
         assert_eq!(s.time_at(1, 3), Some(40_000.0 / 3.0));
-        // Past every run's width, the widest runs say.
+        // Past every run's width, the widest runs say: no faster, if they stopped short of it.
+        let s = ranged(vec![(0, 30_000, 2.0, 2), (0, 12_000, 2.0, 4)]);
+        assert_eq!(s.time_at(1, 6), Some(6000.0));
+        // Unknown, if one kept every worker busy: it may be faster.
         let s = ranged(vec![(0, 30_000, 2.0, 2), (0, 12_000, 4.0, 4)]);
-        assert_eq!(s.time_at(1, 6), Some(2000.0));
+        assert_eq!(s.time_at(1, 6), None);
+    }
+
+    #[test]
+    fn a_run_on_one_busy_worker_never_holds_a_range_at_one() {
+        // Started at 1 in a crowd, it kept its one worker busy: that says nothing about 8, so
+        // alone it gets its range back.
+        let run = wrapper::history::Run {
+            workers: 1,
+            mb: 100,
+            dur_ms: 40_000,
+            cpu_ms: Some(40_000),
+            peak_mc: Some(1000),
+            killed: false,
+            failed: false,
+        };
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (1, 8), 40, None);
+        s.tasks.get_mut(&1).unwrap().info.model = wrapper::history::model(&[run]);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=1), [Some(8)]);
+    }
+
+    #[test]
+    fn a_range_with_runs_from_before_cpu_time_keeps_its_whole_range() {
+        let run = wrapper::history::parse("8 800 10000").unwrap();
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        s.tasks.get_mut(&1).unwrap().info.model = wrapper::history::model(&[run]);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=1), [Some(8)]);
     }
 
     #[test]
