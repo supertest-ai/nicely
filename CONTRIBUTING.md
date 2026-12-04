@@ -63,6 +63,10 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
 - `nicely top` is checked at several sizes: unit tests draw it with ratatui's `TestBackend`, and
   `NICELY_TEST_TOP=WxH` (test-only) makes `nicely top` print one frame at that size as text, for
   e2e tests against a real server.
+- Debug builds (the ones tests run) let a test fake versions and mise: `NICELY_TEST_VERSION=EXE=V`
+  makes the binary at EXE report and serve as version V, `NICELY_TEST_MISE` is the mise the wrapper
+  asks for the user's default (none if unset, so the host's mise never counts), and
+  `NICELY_TEST_DEADLINE_MS` is how long it may take. Release builds ignore all three.
 - A change to scheduling shows its effect on the simulated benchmark (`src/sim.rs`): `cargo test
   sim_ -- --nocapture` prints its table, before and after the change.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`

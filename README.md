@@ -243,6 +243,15 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **A newer wrapper upgrades an idle server.** If the server is an older version and has nothing
   granted or waiting, the wrapper asks it to exit, then starts a server from its own binary. A busy
   server is never restarted; the wrapper hands off to it instead.
+- **A wrapper that finds no server starts the user's default nicely if it is newer.** It asks
+  `mise which nicely` from the home directory, with the task's mise settings (a project's pinned
+  version, `MISE_CONFIG_FILE`, `MISE_ENV` and the like) cleared and auto-install off, and gives mise
+  5 seconds. If that names one executable whose `nicely --version` is newer than the wrapper, the
+  server is started from it and the request handed to it; so a branch pinned to an old version
+  doesn't bring an old server back after the newest one idled out. In every other case (no mise, no
+  default, an older or equal default, an unclear answer, no answer in time) the wrapper starts its
+  own binary, as before. So without mise, an older wrapper still starts an older server, until a
+  newer wrapper upgrades it. Wrappers up to 0.4.1 always start their own binary.
 - **Servers exit when idle**, after 10 minutes with nothing granted or waiting and no client
   connected (`--idle-exit SECS`, 0 for never), so an upgrade happens by itself soon after the last
   old task. A server never leaves under a client that has connected or is connecting: a wrapper that
@@ -254,6 +263,9 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 
 ## Limits
 
+- **The socket path must fit a Unix socket address** (under 104 bytes on macOS, 108 on Linux). A
+  wrapper that would have to start a server on a longer path exits 70 and says so, naming the path,
+  rather than run the task ungoverned; shorten `NICELY_SOCK` or `XDG_RUNTIME_DIR`.
 - **A grant is fixed when the task starts.** Tools can't change their worker count mid-run, so a
   task started narrow stays narrow, and one started wide keeps its CPUs after the crowd arrives. That
   includes a wide task narrowed to the governed share under outside load: it stays narrow after the
