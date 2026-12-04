@@ -588,7 +588,7 @@ enum Ev {
         class: String,
         est_ms: u64,
         group: String,
-        info: TaskInfo,
+        info: Box<TaskInfo>,
         stream: UnixStream,
     },
     /// The wrapper killed its task past the memory cap.
@@ -672,6 +672,7 @@ struct TaskInfo {
     hist_cores: Option<f64>,
     /// The most cores it may use at once, from its history (None: no limit known).
     hist_cap: Option<f64>,
+    /// Its history's model: serial ms, and parallel work in CPU-ms (`history::model`).
     serial_ms: Option<u64>,
     work_ms: Option<u64>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
@@ -1076,23 +1077,36 @@ impl Server {
         }
     }
 
-    /// The widest grant within its widths that fits `cpus` and `mem`.
+    /// The widest grant within its widths that fits `cpus` and `mem`. Only its minimum may have
+    /// its memory clamped to the budget (a request bigger than the machine runs alone): a wider
+    /// width whose workers' memory the budget can't fund is no grant.
     fn widest(&self, id: u64, cpus: usize, mem: usize) -> Option<pool::Grant> {
         let (lo, hi) = self.widths(id);
+        let want = &self.tasks[&id].want;
         (lo..=hi.min(cpus))
             .rev()
             .map(|w| self.grant_at(id, w))
-            .find(|g| g.mem <= mem)
+            .find(|g| {
+                g.mem <= mem
+                    && (g.cpus == lo || want.mem_fixed + g.cpus * want.mem_per_worker <= g.mem)
+            })
     }
 
-    /// Expected run time at width `w`, from history (None: no duration yet). Its work spreads over
-    /// at most the cores it uses, so it takes its usual time at that width or wider and longer in
-    /// proportion when narrower (an overestimate when part of it is serial: narrow starts are judged
-    /// pessimistically). Without CPU history it is taken to use its whole width.
+    /// Expected run time at width `w`, from history (None: no duration yet). With its history's
+    /// model (Amdahl's): its serial time, plus its parallel work spread over `w` workers, or over the
+    /// most cores it was seen to use at once if fewer. Without one (no CPU time recorded, or an
+    /// older wrapper) its longest recent run, whatever the width.
     fn expected(&self, id: u64, w: usize) -> Option<Duration> {
-        let t = &self.tasks[&id];
-        let cores = t.info.hist_cores.unwrap_or(self.widths(id).1 as f64);
-        (t.est_ms > 0).then(|| Duration::from_millis(t.est_ms).mul_f64((cores / w as f64).max(1.0)))
+        let i = &self.tasks[&id].info;
+        let Some((serial, work)) = i.serial_ms.zip(i.work_ms) else {
+            let est = self.tasks[&id].est_ms;
+            return (est > 0).then(|| Duration::from_millis(est));
+        };
+        let limit = i
+            .hist_cap
+            .map_or(f64::INFINITY, |c| (c / wrapper::history::HEADROOM).max(1.0));
+        let ms = serial as f64 + work as f64 / (w.max(1) as f64).min(limit);
+        Duration::try_from_secs_f64(ms / 1000.0).ok()
     }
 
     /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. Work-conserving: a
@@ -1126,29 +1140,37 @@ impl Server {
                     let end = t
                         .started
                         .zip(self.expected(id, g.cpus))
-                        .map(|(st, d)| (st + d).max(now));
+                        .and_then(|(st, d)| st.checked_add(d))
+                        .map(|e| e.max(now));
                     Some((end, id, g))
                 })
                 .collect();
             // Ties in arrival order, not the map's.
             ends.sort_by_key(|(end, id, _)| (end.is_none(), *end, *id));
-            let mut points = vec![(Some(now), self.free_cpu_for(head), self.free_mem(avail))];
+            // CPUs free at each point, signed: what a shrink left owed is repaid first.
+            let credit = if self.tasks[&head].rank == 0 {
+                self.reserve as isize
+            } else {
+                0
+            };
+            let mut points = vec![(Some(now), self.free + credit, self.free_mem(avail))];
             for (end, _, g) in ends {
                 let n = points.len();
                 let (at, cpus, mem) = points.last_mut().unwrap();
-                // What comes back at one moment counts together (never into now: that's free).
-                if n > 1 && *at == end {
-                    (*cpus, *mem) = (*cpus + g.cpus, *mem + g.mem);
+                // What comes back at one known moment counts together (never into now: that's
+                // free). Unknown ends stay apart: they come back one by one, and counting them as
+                // one would let tasks behind take, one at a time, what the head waits for.
+                if n > 1 && end.is_some() && *at == end {
+                    (*cpus, *mem) = (*cpus + g.cpus as isize, *mem + g.mem);
                 } else {
-                    let p = (end, *cpus + g.cpus, *mem + g.mem);
+                    let p = (end, *cpus + g.cpus as isize, *mem + g.mem);
                     points.push(p);
                 }
             }
             // The first point where it fits: now, or its reservation.
-            let pick = points
-                .iter()
-                .enumerate()
-                .find_map(|(k, &(_, cpus, mem))| Some((k, self.widest(head, cpus, mem)?)));
+            let pick = points.iter().enumerate().find_map(|(k, &(_, cpus, mem))| {
+                Some((k, self.widest(head, cpus.max(0) as usize, mem)?))
+            });
             let Some((k, need)) = pick else {
                 // Not even when everything running ends (the pool shrank, memory pressure): wait.
                 let need = self.grant_at(head, self.widths(head).0);
@@ -1179,7 +1201,8 @@ impl Server {
             let (shadow, cpus, mem) = points[k];
             // What its minimum leaves then: a task that runs on past it (no duration yet, or a long
             // one) narrows the head, but never delays it.
-            let (mut spare_cpu, mut spare_mem) = (cpus - min.cpus, mem - min.mem);
+            // (It fits there, so `cpus` covers its minimum.)
+            let (mut spare_cpu, mut spare_mem) = (cpus as usize - min.cpus, mem - min.mem);
             self.head = Some((head, shadow, Some(need)));
             for &id in tail {
                 let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
@@ -2005,6 +2028,8 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                         "hist" => info.hist_mb = v.parse().ok(),
                         "cores" => info.hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
                         "cap" => info.hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
+                        "serial" => info.serial_ms = v.parse().ok(),
+                        "work" => info.work_ms = v.parse().ok(),
                         "wait" => info.wait = v == "1",
                         _ => {}
                     }
@@ -2044,7 +2069,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                             class: c.to_string(),
                             est_ms,
                             group,
-                            info,
+                            info: Box::new(info),
                             stream: stream.try_clone().unwrap(),
                         })
                     }
@@ -2264,7 +2289,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                     est_ms,
                     started: None,
                     group,
-                    info,
+                    info: *info,
                     blocked: None,
                     rec: Default::default(),
                 };
@@ -3779,7 +3804,7 @@ pub(crate) mod tests {
     #[test]
     fn a_task_is_expected_to_take_its_serial_time_plus_its_work_over_its_width() {
         let (mut s, mut p) = (grouped(8), vec![]);
-        elastic(&mut s, &mut p, 1, "A", (2, 8), 11, Some(2.0)); // 2 cores on average
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 11, None);
         modelled(&mut s, 1, 10, 8);
         assert_eq!(s.expected(1, 8), Some(Duration::from_secs(11)));
         assert_eq!(s.expected(1, 2), Some(Duration::from_secs(14)));
