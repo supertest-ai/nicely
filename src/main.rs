@@ -835,12 +835,14 @@ impl Server {
         for (n, id) in ids.iter().enumerate() {
             let free_cpu = self.free_cpu_for(*id);
             let free_mem = self.free_mem(avail);
-            let w = self.tasks[id].want;
-            let Some(g) = pool::fit(&w, free_cpu, free_mem, ids.len() - n - 1) else {
-                let need = pool::Grant {
-                    cpus: w.cpu_min,
-                    mem: w.mem_fixed + w.cpu_min * w.mem_per_worker,
-                };
+            let (w, need) = self.floor(*id);
+            let g = if need.mem < w.mem_fixed + w.cpu_min * w.mem_per_worker {
+                // Its minimum's memory is over the budget: it starts alone, at the budget.
+                self.shortfall(*id, need, avail).is_none().then_some(need)
+            } else {
+                pool::fit(&w, free_cpu, free_mem, ids.len() - n - 1)
+            };
+            let Some(g) = g else {
                 let b = self
                     .shortfall(*id, need, avail)
                     .unwrap_or(("cpu", "its minimum doesn't fit".into()));
@@ -854,6 +856,19 @@ impl Server {
             };
             self.admit(*id, g, None);
         }
+    }
+
+    /// A FIFO request as the machine can ever meet it, and its smallest grant: its minimum no wider
+    /// than the pool is now, and that minimum's memory no more than the budget, as `rigid` clamps
+    /// the maximum. Otherwise a request bigger than the machine would block the queue forever.
+    fn floor(&self, id: u64) -> (pool::Want, pool::Grant) {
+        let mut w = self.tasks[&id].want;
+        w.cpu_min = w.cpu_min.min(self.pool).max(1);
+        let need = pool::Grant {
+            cpus: w.cpu_min,
+            mem: (w.mem_fixed + w.cpu_min * w.mem_per_worker).min(self.mem_budget),
+        };
+        (w, need)
     }
 
     /// Waiting tasks in admission order: priority class, then arrival.
@@ -1196,10 +1211,7 @@ impl Server {
             let need = match t.grant {
                 Some(g) => g,
                 None if self.easy => self.rigid(id),
-                None => pool::Grant {
-                    cpus: t.want.cpu_min,
-                    mem: t.want.mem_fixed + t.want.cpu_min * t.want.mem_per_worker,
-                },
+                None => self.floor(id).1,
             };
             // The head starts at its reservation; nothing behind it starts sooner than that unless
             // it backfills, which it would already have done.
