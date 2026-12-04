@@ -151,7 +151,7 @@ impl Ctl {
             baseline,
             recent: [0.0; 5].into(), // start from idle
             ambient: 0.0,
-            idle: [0.0; 5].into(),
+            idle: [nominal as f64; 5].into(),
             dir: 0,
             dwell: 0,
         }
