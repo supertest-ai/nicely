@@ -53,7 +53,7 @@ ENUMS = {
     "backfill_kind": r"none|ends_before_head|in_head_minimum_spare|unusable_by_head",
     "pool_reason": r"nominal|competing_share|floor|band_hold",
     "sched": r"fifo|easy|group",
-    "version": r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?",
+    "version": r"[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?",
 }
 KINDS = {"task", "run_start", "run_finish", "sample", "server_start"}
 WAIT_REASONS = {"cpu", "mem", "reservation", "backstop", "priority", "unknown", "parent"}
