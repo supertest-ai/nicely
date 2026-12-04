@@ -1,0 +1,259 @@
+# How nicely Works
+
+This guide explains how `nicely` decides worker counts, schedules competing runs, enforces CPU and
+memory limits, handles nested tasks, and uses its 0.6.0 pure-step engine.
+
+- Looking for flags, config, or environment variables? See [CLI, Config & Environment Reference](reference.md).
+- Troubleshooting a running server or multiple versions? See [Versions, Handoff & Troubleshooting](troubleshooting.md).
+- Querying event logs or running offline replay? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+
+## 1. Enforcement and crash recovery
+
+Every governed task receives a fixed grant of CPUs and memory before it starts, and keeps that grant
+until it exits:
+
+- **Linux (systemd user scopes):** Each top-level task runs inside a `systemd-run --user --scope`
+  unit with `CPUQuota = cpus * 100%` (unless `NICELY_CPU_LIMIT=none`), `MemoryMax = max(1.5 × grant,
+  grant + 256 MB)`, and `MemorySwapMax = 0`. `nicely` also hides the user D-Bus session bus from the
+  command (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`) so tools like Chromium cannot move
+  themselves into a separate scope to escape limits. Past `MemoryMax`, the kernel OOM-kills inside
+  the task and `nicely` prints why:
+
+  ```text
+  nicely: killed, exceeded memory grant 400 MB (cap 656 MB, peak 702 MB)
+  ```
+
+  An auto-started server also runs in its own systemd user scope so stopping the caller's terminal
+  or service unit does not kill the server. Set `NICELY_CGROUP=0` to disable systemd scopes.
+
+- **macOS (200 ms watchdog):** macOS offers no unprivileged kernel memory limit (`EPERM` on
+  `memorystatus_control` / `coalition_create`), so the wrapper polls the task's process tree and
+  process group every 200 ms using `phys_footprint` and kills the group if it exceeds the same cap
+  (`max(1.5 × grant, grant + 256 MB)`).
+
+- **No OS priority demotion:** Priority classes (`interactive`, `gate`, `background`) act strictly
+  in the server's queue. Governed tasks keep their caller's OS scheduling priority (`nice` / QoS) so
+  governed work is never demoted below ungoverned processes.
+
+- **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
+  Unix socket, reclaims the CPU and memory grant, and sends `SIGTERM` to the task's process group
+  (using race-free `pidfd_send_signal` on Linux 6.9+, or `ProcKey` start-time revalidation before
+  `killpg` elsewhere).
+
+## 2. History, learned limits, and 0.6.0 peak charging
+
+After each run, the wrapper records a compact line under `$XDG_STATE_HOME/nicely/mem/` (keeping the
+last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 1-second CPU load
+(`peak_mc`, in millicores), and whether the run failed or was OOM-killed.
+
+### Memory learning
+
+- Declared `--mem` and `--mem-per-worker` are **cold-start defaults**.
+- On later runs, `nicely` asks for the highest measured peak across recent runs **plus 25%
+  headroom**.
+- If a task was OOM-killed at its cap, its recorded peak is doubled (`2 × max(peak, cap)`) so the
+  next run jumps straight past the cap instead of creeping up 25% per crash. A later clean run at no
+  more workers settles the doubled guess.
+- If a task exits nonzero or is killed by a signal (not OOM), it is recorded as `failed`: its peak
+  memory still counts as a floor, but it does not teach duration or CPU caps.
+
+### Width caps and Amdahl duration estimates
+
+- **Learned width cap:** If a run had more workers than it kept busy over 1-second windows, `nicely`
+  caps future widths at `peak + 25%` (never below `--cpus` minimum). A suite that never uses more
+  than 2 cores will not be handed 10. Conversely, a run that saturated every worker it was given
+  lifts an unconfirmed cap, so a narrow run or no-op build does not permanently pin the next full
+  run narrow.
+- **Amdahl duration model:** Each finished run splits wall time and CPU time into a serial part and
+  parallel work spread across at most the cores that run kept busy (`serial + parallel / width`).
+  The scheduler takes the longest estimate across recent runs so backfilling never assumes a
+  narrower run will finish faster than it realistically can.
+
+### 0.6.0 fractional peak CPU charging (`v1_peak`)
+
+In `nicely` 0.6.0, the server pool tracks **millicores** (`1000 mc = 1 core`) while `--cpus` still
+grants whole worker counts (`{cpus}`):
+
+- Under **`--charge-rule peak`** (default, recorded as `v1_peak`), a task with a learned 1-second
+  peak (`peak_mc`) is charged `clamp(ceil_50(peak_mc), 50, width * 1000)` against the pool instead
+  of `width * 1000`. Tasks without history fall back to whole-width charging (`width * 1000`).
+- **Burst ratchet:** While a task runs, if a 1-second machine sample sees its tree using more CPU
+  than its current charge, the server ratchets `charge_mc` upward immediately (up to `width * 1000`)
+  and books any overshoot over `pool_mc` as debt that is repaid before admitting new work.
+- Under **`--charge-rule whole`** (`v0_whole`), every granted worker always charges `1000 mc`,
+  matching v0.5.0 accounting.
+
+## 3. Scheduling policies
+
+Leaf tasks (`nicely [flags] -- CMD`) and top-level jobserver leases (`nicely run -n N -- CMD`) share
+one unified priority queue and one conserved millicore pool.
+
+| Mode | Recommended for | Behavior |
+|---|---|---|
+| `--sched group` | **Recommended** for multi-agent / multi-run machines | Priority classes + oldest run first + longest expected task first within a run (Graham's LPT) + EASY backfilling + learned width caps. |
+| `--sched easy` | Single-stream workloads without run grouping | Priority classes + arrival order + EASY backfilling + learned width caps. |
+| `--sched fifo` | Default (simplest behavior) | Priority classes + strict arrival order; stops at the first task that cannot fit; shares free capacity across queued tasks behind it. |
+
+### Work-conserving ranges vs rigid tasks
+
+- A range (`--cpus 2..8`) is **work-conserving**: it starts as soon as its minimum fits, taking the
+  widest width currently available (up to its memory, pool, and learned cap). Its memory scales with
+  the granted width.
+- A single width (`--cpus 4`) is **rigid**: it waits until all 4 CPUs fit (unless clamped by a
+  shrunk pool or memory budget below its minimum, in which case it still keeps the memory of its
+  declared width so tools ignoring `{cpus}` run slower rather than being OOM-killed).
+
+### EASY backfilling (Lifka 1995) in plain English
+
+In `easy` and `group` modes, tasks start in queue order as long as their minimum fits. When the
+**head of the queue** cannot fit yet:
+
+1. The server gives the head a **reservation**: the earliest time (from running tasks' expected end
+   times) when enough CPUs and memory will free up.
+2. Tasks waiting behind the head may **backfill** right now only if they will not delay that
+   reservation:
+   - **`on_time`:** expected to finish before the head's reservation time.
+   - **`spare`:** fits inside the spare capacity left over even after the head's minimum starts
+     (allowed only for the head's own run and class, or an older run, because narrowing the head
+     makes the head run longer).
+   - **`unused`:** fits inside capacity the head could not use even at its widest (safe for younger
+     runs too).
+3. Only the single head holds a reservation. Running tasks with unknown end times count as finishing
+   one at a time (overdue tasks first, then tasks with no history in arrival order).
+
+### Runs and priority classes
+
+- **Runs (`--sched group`):** Every `moon run` (or shared `NICELY_GROUP`) forms a run. Runs finish
+  in arrival order (oldest run first) so a second agent's small lint jobs do not stretch the first
+  agent's check, and within a run the longest expected task starts first (LPT) to avoid a long tail.
+- **Priority classes:** `interactive` > `gate` > `background`. An `interactive` task can draw on
+  `--reserve` credit above the pool to start promptly.
+
+## 4. Machine backstops
+
+- **CPU feedback (`--feedback`):** Measures machine-wide CPU usage outside governed tasks' process
+  trees and shrinks the governed pool to `nominal - competing`, never below half the nominal cores
+  (`max(pool / 2, 1)`). Changes require hysteresis (`band = 2`, `shrink_dwell = 5` samples,
+  `grow_dwell = 15` samples, EMA smoothing) so short spikes do not flap the pool.
+  - **macOS background QoS:** Processes owned by your user running at background or maintenance QoS
+    (Spotlight, Time Machine, Photos analysis) are classified as `yielding` and do **not** shrink
+    the governed pool. Root daemons and short-lived processes that exit between samples still count
+    as competing.
+  - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share).
+  - **`--baseline B`:** Subtracts `B` cores of steady idle noise measured with `nicely sample`.
+- **Memory-pressure backstop:** While the OS reports severe memory pressure (macOS: `critical`;
+  Linux: PSI memory `some avg10 >= 20%`), the server pauses new memory grants whenever at least one
+  other task already holds memory (a lone task can still make progress).
+
+## 5. Nesting without deadlock
+
+A governed task often invokes another runner (for example a gate script calling `moon run`, or a
+test calling `cargo build` via `nicely run`):
+
+- **Nested task wrappers:** Every governed wrapper listens on `$XDG_RUNTIME_DIR/nicely-<uid>/n<pid>.sock`
+  and exports `NICELY_PARENT` and `NICELY_PARENT_START`. Inner wrappers subdivide the parent's grant
+  locally instead of queueing on the global server, preventing hold-and-wait deadlocks. Their
+  completed records are forwarded up (`NESTED <json>`) to the server's monthly event log with
+  `parent` set to the enclosing task's label.
+- **Nested `nicely run`:** Inside a live governed task, `nicely run -n N` creates a private
+  jobserver FIFO capped at `min(N, NICELY_CPUS)` without contacting the server.
+- **Server-tracked nested leases:** A `nicely run` inside another `nicely run` lease (or a legacy
+  client) is tracked by the server's token-ownership tree using `(pid, start_time)` process keys so
+  the child immediately borrows the parent's implicit slot (1 token, zero extra pool charge) and can
+  transfer spare explicit tokens from the parent's FIFO without deadlocking even on a 1-core pool.
+
+## 6. The 0.6.0 pure-step engine and offline replay
+
+Starting in 0.6.0, `nicely serve` separates all OS I/O from scheduling logic into a deterministic
+pure-step engine (`src/engine/`) wrapped by a thin imperative runtime (`src/runtime/`):
+
+1. **Observation (Layers 0–2):** Socket frames, 1-second ticks, machine samples, signals, and async
+   FIFO/kill completions arrive on one channel, are stamped with monotonic and wall clocks plus a
+   `batch_id`, and are appended to a per-instance input log (`inputs-YYYY-MM-DD-<pid>-<instance>.jsonl`).
+   Layers 0–2 fold each batch passively into `EngineState` without making scheduling decisions.
+2. **Action and Commit (Layer 3 / 3b):** `project_schedule` reads immutable `&WorldState` and
+   computes a fresh `SchedulePlan` on every batch—no stale head, reservation, or backfill state is
+   carried between steps. `commit_plan` applies grants, pending operation IDs (`OpId`), and wait
+   accounting atomically before any I/O runs.
+3. **Effects (Layer 4):** `project_effects` emits a canonical `Vec<Effect>` (socket writes, FIFO
+   operations, process-group kills, event records, watcher snapshots). Thin runtime handlers execute
+   them and feed completion packets back into the channel.
+4. **Offline replay:** `nicely replay PATH` feeds the exact recorded `ServerStartHeader` and
+   `WirePacket` batches back through the same `step_batch` function, verifying byte-for-byte
+   determinism and world invariants offline. For historical monthly logs, `nicely replay PATH
+   --events` reconstructs an approximate packet stream from `events-YYYY-MM.jsonl`.
+
+```mermaid
+flowchart LR
+    subgraph Live["Live runtime (src/runtime)"]
+        sources["Sockets, 1 s tick, OS sampler, FIFO and kill results"]
+        log["Per-instance input log (inputs-*.jsonl)"]
+        handlers["Thin effect handlers (sockets, FIFOs, kills, event files)"]
+    end
+
+    subgraph Pure["Pure-step engine (src/engine)"]
+        obs["L0-L2 Observation (WirePacket to WorldState)"]
+        sched["L3-L3b SchedulePlan and Commit"]
+        eff["L4 Canonical Vec of Effects"]
+        obs --> sched --> eff
+    end
+
+    subgraph Offline["Offline replay (nicely replay)"]
+        native["Native trace (inputs-*.jsonl)"]
+        approx["Historical log (events-*.jsonl --events)"]
+        report["ReplayReport JSON (determinism and invariants)"]
+    end
+
+    sources --> log
+    sources --> obs
+    eff --> handlers
+    handlers -. "completion packets (OpId)" .-> sources
+    log -. "replayed later" .-> native
+    native --> obs
+    approx --> obs
+    eff -. "checked offline" .-> report
+```
+
+For the historical design record behind the 0.6.0 rewrite and token-ownership model, see
+[ADR 0001](adr/0001-pure-step-engine.md).
+
+## 7. Known limits and tradeoffs
+
+- **A grant is fixed once a task starts.** Most test runners cannot resize worker pools mid-run, so
+  a task started narrow (under contention or outside load) stays narrow for that run, and a wide
+  task keeps its CPUs if more work arrives later.
+- **When everything fits comfortably, governing adds a small overhead.** Governing pays off when
+  concurrent runs would otherwise exhaust memory or thrash CPUs (for example, 3 full suites on a
+  24-core / 12 GB budget where ungoverned runs repeatedly OOM-kill while governed runs complete
+  cleanly).
+- **`CPUQuota` is a ceiling, not a share.** On Linux, `CPUQuota` intentionally prevents a task from
+  bursting past its granted cores even when idle cores exist; set `NICELY_CPU_LIMIT=none` to trade
+  strict isolation for extra burst throughput.
+- **Scaling knees are still declared by hand.** History caps a task at its observed 1-second peak +
+  25% (missing sub-second bursts, and on macOS unscoped processes that exit unreaped leave the sum).
+  Use Query 1 in [docs/analysis.md](analysis.md#1-the-knee-per-task-width-against-duration) to
+  measure each task's knee from natural width variation.
+- **Backfilling on time requires duration history.** A first run with no duration history can only
+  use spare/unused room behind a reserved head, so behind a single-width head that needs every
+  returning core it waits.
+- **macOS memory enforcement polls every 200 ms.** Peak overshoot is bounded by `allocation_rate ×
+  ~200 ms` (at roughly 1.4% of a core per running task).
+- **Undeclared work is visible only through backstops** (`--feedback` and memory pressure). On
+  macOS, if background-QoS work keeps the pool wide and then competing work arrives (or the
+  background job moves to foreground), already-granted tasks drain naturally as they finish.
+- **Rolling 10-run history window.** Only the last 10 runs per task key are retained. An under-declared
+  new task may OOM-kill once before history catches up, and 10 failing runs in a row fall back to
+  the declared range (with the failed peaks as a memory floor) until a run succeeds.
+- **Per-user scope.** Each OS user gets their own socket, server, and pool.
+
+## Further reading
+
+- D. Lifka, "The ANL/IBM SP scheduling system", JSSPP 1995 (EASY backfilling).
+- A. Mu'alem and D. Feitelson, "Utilization, predictability, workloads, and user runtime estimates
+  in scheduling the IBM SP2 with backfilling", IEEE TPDS 12(6), 2001.
+- W. Cirne and F. Berman, "Using moldability to improve the performance of supercomputer jobs",
+  JPDC 62(10), 2002.
+- A. Ghodsi et al., "Dominant Resource Fairness", NSDI 2011.
+- M. Chowdhury, Y. Zhong, and I. Stoica, "Efficient coflow scheduling with Varys", SIGCOMM 2014.
+- R. Graham, "Bounds on multiprocessing timing anomalies", SIAM J. Appl. Math. 17(2), 1969 (LPT).
+- Slurm's backfill scheduler documentation: <https://slurm.schedmd.com/sched_config.html>.

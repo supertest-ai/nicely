@@ -1,0 +1,200 @@
+# Versions, Handoff, and Troubleshooting
+
+This guide explains how multiple versions of `nicely` coexist safely on one machine, how automatic
+startup and binary handoff work in 0.6.0, and how to diagnose common issues.
+
+## Multiple versions on one machine
+
+Different repositories and git branches often pin different `nicely` versions (for example via
+`mise.toml`), while one shared server governs the machine.
+
+When `nicely serve` starts on a socket `SOCK`, it writes two identity files atomically:
+
+1. **`<SOCK>.identity.json`** (authoritative since 0.6.0): records `pid`, `version`, `protocol`,
+   canonical `exe`, `sock`, and the server's loaded main executable image `(exe_dev, exe_ino)`
+   captured directly from the OS without reopening the path.
+2. **`$XDG_STATE_HOME/nicely/server.json`**: legacy single-file identity kept updated for older
+   clients.
+
+Both files are removed when the server exits cleanly.
+
+### How a wrapper handles version differences
+
+Before asking for a grant (and before `nicely status` or `nicely top` connects), the client checks
+whether another live executable is serving the socket:
+
+1. **Same executable:** Connect directly and send the request.
+2. **Older idle server + newer wrapper:** A wrapper whose semver is strictly newer sends
+   `SHUTDOWN_IF_IDLE`. If nothing is granted or waiting and no non-watcher client is connected, the
+   old server replies `BYE` and exits cleanly; the newer wrapper waits for its lock to release and
+   starts a new server. A **busy** server is never restarted.
+3. **Different executable (same/older wrapper, or busy older server):** The client **hands off** to
+   the server's executable with the exact same arguments and `NICELY_HANDOFF=1` (stripped before
+   `CMD` runs), so client and server always speak the exact same wire protocol.
+   - **Verified handoff (0.6.0):** When `<SOCK>.identity.json` includes `(exe_dev, exe_ino)`, the
+     client verifies the loaded image matches before running a single instruction of it—via
+     `fexecve` on Linux, and via suspended `posix_spawn` + `PROC_PIDREGIONPATHINFO` (with foreground
+     TTY handoff/restore and a supervisor watchdog) on macOS.
+   - **Fail closed:** If the server's executable was deleted, replaced, or fails verification, the
+     wrapper exits `70` with an error naming the server's PID and runs nothing. It never silently
+     runs ungoverned behind a live server's back.
+4. **No server listening (autostart):** Racing wrappers serialize on `<SOCK>.start`. If the socket
+   is still down, the wrapper probes `mise which nicely` from `$HOME` (with a 5 s deadline and
+   auto-install disabled) to see if the user's global default `nicely` is a newer version; if so it
+   starts that binary (caching lookup or launch failures in a 15 s marker file so concurrent waiters
+   do not stall serially), otherwise it starts itself. If another server wins the race (`exit 75`),
+   the wrapper hands off to the winning incumbent.
+5. **Idle exit:** By default (`--idle-exit 600`), a server exits after 10 minutes with nothing
+   granted or waiting and no non-watcher client connected (`nicely top` does not hold it open and
+   reconnects automatically). A server whose socket file was deleted also exits once idle, even with
+   `--idle-exit 0`.
+
+```mermaid
+flowchart TD
+    start["Governed wrapper starts"] --> check{"Live server on socket?"}
+    check -- "No" --> lock["Acquire socket start lock"]
+    lock --> probe{"Newer default via mise which?"}
+    probe -- "Yes" --> startNew["Start default binary serve"]
+    probe -- "No or failed" --> startSelf["Start own binary serve"]
+    startNew --> connect["Connect and request grant"]
+    startSelf --> connect
+
+    check -- "Yes, same binary" --> connect
+    check -- "Yes, other binary" --> newer{"Wrapper newer and server idle?"}
+    newer -- "Yes (SHUTDOWN_IF_IDLE -> BYE)" --> lock
+    newer -- "No (busy or same/older)" --> verify{"Verify server exe image"}
+    verify -- "OK" --> handoff["Hand off with NICELY_HANDOFF=1"]
+    verify -- "Missing or changed" --> fail["Exit 70 (never run ungoverned)"]
+```
+
+## Troubleshooting
+
+### My command ran ungoverned
+
+Check what your current shell resolves:
+
+```sh
+nicely status
+```
+
+Look at the final line (`governing: on/off (...)`), or inspect with JSON:
+
+```sh
+nicely status --json | jq '.governing'
+```
+
+Common causes:
+
+- **`governing: off (default)`:** Neither `NICELY=1` nor `govern = true` in
+  `~/.config/nicely/config.toml` is set. Create `~/.config/nicely/config.toml` with `govern = true`.
+- **`governing: off (NICELY=0)` (or any value other than `1`):** The environment overrides
+  `config.toml`. Unset `NICELY` or set `NICELY=1`.
+- **`nicely: ignoring .../config.toml: ...` on stderr:** `config.toml` has a TOML syntax error or
+  wrong field type (for example `govern = "yes"` instead of `govern = true`, or `serve = [...]`
+  instead of a single string). Fix the named line.
+- **Worked in your terminal, ungoverned in a coding agent:** You probably set `NICELY=1` only in
+  `mise.local.toml` or `.zshrc`. Move `govern = true` into `~/.config/nicely/config.toml`.
+- **No server running and autostart failed:** When a governed wrapper cannot reach or start a
+  server, it prints `nicely: no server at ...: running ungoverned with N CPUs`. Check
+  `$XDG_STATE_HOME/nicely/serve.log` for why `nicely serve` exited.
+
+### A task looks hung
+
+Check the live queue before killing anything:
+
+```sh
+nicely status --brief
+```
+
+Or open the live dashboard:
+
+```sh
+nicely top
+```
+
+What the `blocked by` reason means:
+
+| Reason | What is holding the task |
+|---|---|
+| `cpu` | Waiting for free CPU capacity in the governed pool. |
+| `mem` | Waiting for memory budget (or OS available memory). |
+| `reservation` | Waiting behind the queue head's EASY reservation so it does not delay the head. |
+| `backstop` | Competing outside CPU load shrank the pool (`--feedback`), or OS memory pressure paused new memory grants (`mem_backstop`). |
+| `priority` | A higher priority class (`interactive` or `gate`) is ahead in the queue. |
+| `parent` | Nested task waiting for room inside its parent wrapper's grant. |
+
+If you want earlier stderr progress messages from waiting wrappers, lower `NICELY_WAIT_EVERY`
+(default `15` seconds).
+
+### Task killed with `exceeded memory grant`
+
+```text
+nicely: killed, exceeded memory grant 400 MB (cap 656 MB, peak 702 MB)
+```
+
+`nicely` sets the hard memory cap to `max(1.5 × grant, grant + 256 MB)` (with swap disabled on
+Linux).
+
+- On the **next run**, `nicely` automatically doubles the killed peak in its task history so the
+  task should fit immediately without manual edits.
+- If a task's history has drifted too high or too low, inspect or delete its history file under
+  `$XDG_STATE_HOME/nicely/mem/` (files are named `<sanitized-key>-<hash>`).
+- To audit memory usage across all tasks, run Query 2 in
+  [docs/analysis.md](analysis.md#2-memory-estimate-and-grant-against-what-was-used).
+
+### Handoff failed: server binary missing or changed
+
+```text
+nicely: this machine's server (pid 12345, nicely 0.6.0) runs /path/to/nicely, which failed verification: loaded image mismatch ...
+```
+
+This happens when the binary that started the currently running server was rebuilt in place,
+upgraded, or uninstalled (for example via `mise uninstall` or `cargo install --force`) while the
+old server process stayed running.
+
+Fix:
+
+1. Stop the old server cleanly (wait for active runs to finish first, or check `nicely status --brief`):
+
+   ```sh
+   kill <pid>
+   ```
+
+2. Re-run your command; the next governed wrapper will auto-start a server from the current binary.
+
+### `nicely: cannot reach server` (exit 70)
+
+- `nicely status` and `nicely run` do **not** auto-start a server. Start one explicitly with
+  `nicely serve` or trigger any governed task wrapper first.
+- Check whether `NICELY_SOCK` points to a custom socket path that does not match the running server.
+- Inspect `$XDG_STATE_HOME/nicely/serve.log` if an auto-started server failed to come up.
+- If you see `socket path ... is N bytes (limit is ... bytes)`, shorten `XDG_RUNTIME_DIR`, `TMPDIR`,
+  or `NICELY_SOCK` (Unix domain sockets have a ~104-byte path limit on macOS and 108 bytes on Linux).
+
+### The CPU pool shrank unexpectedly (`competing load`)
+
+When `--feedback` is enabled, `nicely` shrinks the governed pool to share the machine with outside
+work (never below half the nominal cores).
+
+1. Check `nicely status --brief` or `nicely status --json` (`cpus_pool`, `cpus_nominal`,
+   `cpus_outside`, `cpus_competing`).
+2. When the machine is idle (no governed tasks running), measure its background noise:
+
+   ```sh
+   nicely sample 30
+   ```
+
+3. Pass the measured baseline (typically around `median` or `p90`) via `--baseline B` in
+   `config.toml`'s `serve` line or `NICELY_SERVE_ARGS`.
+4. If you previously measured `--baseline` on `nicely` 0.4.1 or earlier on macOS, measure it again:
+   0.4.2+ excludes macOS background/maintenance QoS from competing cores.
+
+### Linux systemd scope issues
+
+`nicely` uses `systemd-run --user --scope` on Linux when `systemd-run` is on `PATH` and the user bus
+at `/run/user/<uid>/bus` exists.
+
+- In containers or headless sessions without a systemd user manager, set `NICELY_CGROUP=0` (tasks
+  fall back to the 200 ms memory watchdog, and auto-started servers run directly).
+- If you want worker counts governed without a hard kernel `CPUQuota` ceiling, set
+  `NICELY_CPU_LIMIT=none`.
