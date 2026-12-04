@@ -1,0 +1,5 @@
+# Test only: merged over collector.yaml, the host name comes from OTEL_RESOURCE_ATTRIBUTES first, so
+# tests/otel/check.py can run the recipe on a host name it chose.
+processors:
+  resource_detection:
+    detectors: [env, system]

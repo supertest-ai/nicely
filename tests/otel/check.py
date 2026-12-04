@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -23,6 +24,7 @@ REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "tests/otel/events.jsonl"
 COLLECTOR = REPO / "docs/otel/collector.yaml"
 LOCAL = REPO / "docs/otel/local.yaml"
+HOST = REPO / "tests/otel/host.yaml"  # test only: the host name from OTEL_RESOURCE_ATTRIBUTES
 SALT = "0123456789abcdef0123456789abcdef"
 DEADLINE_S = 60
 CANARY = "canary-"  # every plain label in the fixture contains it, and nothing else does
@@ -126,11 +128,17 @@ def salted(name):
     return hashlib.sha256((SALT + name).encode()).hexdigest()
 
 
-def run_collector(otelcol, home, salt, configs, xdg=None, endpoint=None):
+def run_collector(otelcol, home, salt, configs, xdg=None, endpoint=None, host=None):
+    """`host`: the host name the Collector sees (None: the real one)."""
     env = {"PATH": os.environ["PATH"], "HOME": str(home)}
-    for name, value in (("NICELY_SALT", salt), ("XDG_STATE_HOME", xdg), ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint)):
+    attrs = f"host.name={host}" if host is not None else None
+    for name, value in (
+        ("NICELY_SALT", salt), ("XDG_STATE_HOME", xdg), ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint),
+        ("OTEL_RESOURCE_ATTRIBUTES", attrs),
+    ):
         if value is not None:
             env[name] = str(value)
+    configs = configs + ([HOST] if host is not None else [])
     args = [otelcol] + [f"--config={c}" for c in configs]
     return subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
@@ -190,37 +198,21 @@ def wait_for(p, done, what):
     return log
 
 
-def secrets():
-    """What must never appear in the Collector's log, its storage, or what it sends."""
-    return [CANARY, SALT, socket.gethostname()]
-
-
-# The names the recipe itself writes: a host name inside one of them (a host called `feed`, and
-# the key `feedback`) is no leak.
-VOCAB = sorted(
-    set().union(*ALLOW.values()) | KINDS | WAIT_REASONS | {"t", "kind", "other", "host.name", "os.type"},
-    key=len,
-    reverse=True,
-)
-
-
-def found(secret, hay):
-    """Whether `secret` is in `hay` (str or bytes) other than inside a name the recipe writes."""
-    enc = (lambda s: s) if isinstance(hay, str) else str.encode
-    for name in VOCAB:
-        if secret in name:
-            hay = hay.replace(enc(name), enc(""))
-    return enc(secret) in hay
-
-
-def assert_private(home, log, where):
+def assert_private(home, log, where, plain):
+    """None of `plain` (strings that must never appear) in the Collector's log or its storage."""
     store = home / ".local/state/otelcol/storage"
     assert store.stat().st_mode & 0o077 == 0, f"storage directory is {oct(store.stat().st_mode)}"
     stored = b"".join(f.read_bytes() for f in store.rglob("*") if f.is_file())
-    for s in secrets():
-        assert not found(s, log), f"{s!r} in the Collector's log ({where}):\n{log}"
-        assert not found(s, stored), f"{s!r} in the storage directory ({where})"
+    for s in plain:
+        assert s not in log, f"{s!r} in the Collector's log ({where}):\n{log}"
+        assert s.encode() not in stored, f"{s!r} in the storage directory ({where})"
     return stored
+
+
+def assert_resource(res, host):
+    """A record's resource: the host name hashed, and the OS type; nothing else."""
+    assert res == {"host.name": salted(host), "os.type": res.get("os.type")}, res
+    assert isinstance(res["os.type"], str), res
 
 
 def check_fails_closed(otelcol, salt):
@@ -239,29 +231,31 @@ def check_fails_closed(otelcol, salt):
         print(f"ok: refuses to start with NICELY_SALT={salt!r}")
 
 
-def check_ships(otelcol, use_xdg):
+def check_ships(otelcol, use_xdg, host=None):
+    """Through the file export, with the real host name or `host`: each record's decoded fields are
+    exactly what's allowed, so a host name that is also a field or a value can't confuse it."""
     inputs = valid_lines()
     with tempfile.TemporaryDirectory() as home:
         home = Path(home)
         xdg = home / "xdg-state" if use_xdg else None
         stage(xdg or home / ".local/state")
         out = home / ".local/state/otelcol/nicely.jsonl"
-        p = run_collector(otelcol, home, SALT, [COLLECTOR, LOCAL], xdg)
+        p = run_collector(otelcol, home, SALT, [COLLECTOR, LOCAL], xdg, host=host)
         log = wait_for(p, lambda: len(records(complete_lines(out))) >= len(inputs), "the file export")
         got = records(complete_lines(out))
-        assert_private(home, log, "file export")
+        assert_private(home, log, "file export", [CANARY, SALT])
 
     assert len(got) == len(inputs), f"{len(got)} records for {len(inputs)} valid lines"
     got.sort(key=lambda r: int(r[2]["timeUnixNano"]))
     for (res, attrs, lr), line in zip(got, inputs):
         assert int(lr["timeUnixNano"]) == line["t"] * 1_000_000, (lr, line)
         assert "body" not in lr or lr["body"] == {}, f"body kept: {lr['body']}"
-        assert res == {"host.name": salted(socket.gethostname()), "os.type": res.get("os.type")}, res
+        assert_resource(res, host if host is not None else socket.gethostname())
         want = expected(line)
         assert json.dumps(attrs, sort_keys=True) == json.dumps(want, sort_keys=True), (
             f"\n got: {attrs}\nwant: {want}\nfrom: {line}"
         )
-    where = "XDG_STATE_HOME" if use_xdg else "HOME"
+    where = ("XDG_STATE_HOME" if use_xdg else "HOME") + (f", host {host!r}" if host is not None else "")
     print(f"ok ({where}): {len(got)} records with exactly the allowed fields and types, nothing leaked")
 
 
@@ -284,7 +278,11 @@ class Refuse(http.server.BaseHTTPRequestHandler):
 
 
 def check_queue(otelcol):
+    """Through the OTLP exporter and its queue, on a host name no field or value can contain: the raw
+    bytes it logs, stores and sends hold no plain label, salt or host name."""
+    host = "nicelyhost" + secrets.token_hex(8)
     hashes = {v.encode() for line in valid_lines() for k, v in expected(line).items() if k in LABELS}
+    hashes.add(salted(host).encode())
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refuse)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -292,33 +290,39 @@ def check_queue(otelcol):
             home = Path(home)
             stage(home / ".local/state")
             endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-            p = run_collector(otelcol, home, SALT, [COLLECTOR], endpoint=endpoint)
+            p = run_collector(otelcol, home, SALT, [COLLECTOR], endpoint=endpoint, host=host)
             log = wait_for(p, lambda: all(h in b"".join(Refuse.bodies) for h in hashes), "the OTLP requests")
-            stored = assert_private(home, log, "OTLP queue")
+            stored = assert_private(home, log, "OTLP queue", [CANARY, SALT, host])
             assert any(h in stored for h in hashes), "the persistent queue holds none of the records"
     finally:
         server.shutdown()
     sent = b"".join(Refuse.bodies)
-    for s in secrets():
-        assert not found(s, sent), f"{s!r} in an OTLP request"
+    for s in (CANARY, SALT, host):
+        assert s.encode() not in sent, f"{s!r} in an OTLP request"
     print(f"ok: {len(Refuse.bodies)} OTLP requests and the persistent queue hold no plain label")
 
 
-def check_found():
-    # A host named like part of a key isn't found in the key, but is found as a value.
-    assert not found("feed", b"\n\x08feedback")
-    assert found("feed", b"\n\x08feedback\x12\x06\n\x04feed")
-    assert found("box", "host box")
-    print("ok: a host name inside a key the recipe writes isn't taken for a leak")
+def check_resource_check():
+    # A host called like a value the recipe sends: hashed, it passes; plain, it's caught.
+    for host in ("nominal", "feedback"):
+        assert_resource({"host.name": salted(host), "os.type": "linux"}, host)
+        try:
+            assert_resource({"host.name": host, "os.type": "linux"}, host)
+        except AssertionError:
+            continue
+        raise AssertionError(f"a plain host name {host!r} passed")
+    print("ok: a host name is checked as the resource's field, whatever it's called")
 
 
 def main():
     otelcol = sys.argv[1]
-    check_found()
+    check_resource_check()
     check_fails_closed(otelcol, None)
     check_fails_closed(otelcol, "")
     check_ships(otelcol, use_xdg=False)
-    check_ships(otelcol, use_xdg=True)
+    # Hosts called like a value (a pool_reason) and a field the recipe sends.
+    check_ships(otelcol, use_xdg=True, host="nominal")
+    check_ships(otelcol, use_xdg=False, host="feedback")
     check_queue(otelcol)
 
 
