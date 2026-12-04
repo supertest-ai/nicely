@@ -207,9 +207,14 @@ fn dump(buf: &Buffer) -> String {
         .join("\n")
 }
 
-/// Average cores a running task has used so far (the server's `cores`), against its grant.
-fn cores_used(t: &TaskView) -> Option<f64> {
-    t.cores
+/// Average cores used against CPUs granted: under half means the grant is far above the task's
+/// use (CPUs others could have had).
+fn cores_style(cores: f64, cpus: usize) -> Style {
+    if cores < cpus as f64 * 0.5 {
+        Style::new().fg(WARN)
+    } else {
+        Style::new()
+    }
 }
 
 /// A `w`-cell bar over `total`: each (amount, glyph, style) in turn, then dim ░ for the rest. A
@@ -956,7 +961,7 @@ fn runs_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
 fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
     let ts = &s.running;
     let runs: Vec<String> = ts.iter().map(|t| run_name(s, &t.run, &t.group)).collect();
-    let cpu = |t: &TaskView| match cores_used(t) {
+    let cpu = |t: &TaskView| match t.cores {
         Some(c) => format!("{c:.1}/{}", t.cpus),
         None => t.cpus.to_string(),
     };
@@ -973,7 +978,11 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
             .shrink(8)
             .drop(2),
         Col::new(
-            "cpu",
+            if ts.iter().any(|t| t.cores.is_some()) {
+                "used/cpu"
+            } else {
+                "cpu"
+            },
             ts.iter().map(|t| width(&cpu(t)) as u16).max().unwrap_or(0),
         ),
         Col::new(
@@ -994,8 +1003,8 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
         match col {
             0 => Line::styled(clip(&t.task, cw as usize), Style::new().bold()),
             1 => Line::styled(clip(&runs[i], cw as usize), dim()),
-            2 => match cores_used(t) {
-                Some(c) => Line::styled(cpu(t), fullness(c, t.cpus as f64)),
+            2 => match t.cores {
+                Some(c) => Line::styled(cpu(t), cores_style(c, t.cpus)),
                 None => Line::raw(cpu(t)),
             },
             3 if t.mem == 0 => Line::styled(mem(t), dim()),
@@ -1163,9 +1172,13 @@ fn detail(f: &mut Frame, t: &TaskView) {
                 t.est_s.map_or("unknown".into(), dur)
             )),
         ]));
-        lines.push(Line::raw(match t.cores {
-            Some(c) => format!("using {c:.1} cores on average of {} · {hist}", t.cpus),
-            None => format!("CPU use not measured yet · {hist}"),
+        lines.push(Line::from(match t.cores {
+            Some(c) => vec![
+                key("using"),
+                Span::styled(format!("{c:.1} cores"), cores_style(c, t.cpus)),
+                Span::raw(format!(" on average of {} · {hist}", t.cpus)),
+            ],
+            None => vec![Span::raw(format!("CPU use not measured yet · {hist}"))],
         }));
     } else {
         let why = t.blocked.as_deref().unwrap_or("—");
@@ -1474,6 +1487,7 @@ mod tests {
             "≥3m05s",            // its expected finish
             "web:e2e",           //
             "2.1/3.0G",          // peak vs grant
+            "2.1/6",             // cores used on average vs CPUs granted
             "1m35s/4m00s",       // ran / expected
             "2m25s",             // left
             "api:test",          //
@@ -1712,6 +1726,11 @@ mod tests {
             Some(Color::Cyan),
             "the queue's head"
         );
+        assert_eq!(
+            style_of(&buf, "2.1/6").fg,
+            Some(Color::Yellow),
+            "using a third of its grant"
+        );
         assert!(
             style_of(&buf, "api:test")
                 .add_modifier
@@ -1759,6 +1778,9 @@ mod tests {
                 "{w}x{h}: {s}"
             );
         }
+        let s = text_at(&idle, 80, 24);
+        let mem = s.lines().find(|l| l.starts_with("MEM")).unwrap();
+        assert!(!mem.ends_with("pressure"), "{s}");
     }
 
     #[test]
