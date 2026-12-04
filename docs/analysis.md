@@ -211,9 +211,12 @@ OTTL strings, so no `"` or `\`), and keep it in a file of environment variables:
 
 ```sh
 mkdir -p ~/.config/nicely
-printf 'NICELY_SALT=%s\n' "$(openssl rand -hex 32)" > ~/.config/nicely/otel-env
-chmod 600 ~/.config/nicely/otel-env
+(umask 077 && printf 'NICELY_SALT=%s\n' "$(openssl rand -hex 32)" > ~/.config/nicely/otel-env)
+chmod 600 ~/.config/nicely/otel-env  # an older file keeps its mode when overwritten
 ```
+
+The `umask` creates the file private before the salt is written. If the file already existed with
+a wider mode, the salt it held may have been read: make a new one.
 
 With a salt per install, the same task hashes differently on each machine. A team that wants to
 compare tasks across machines may opt in to one shared salt, handed out like any other secret;
