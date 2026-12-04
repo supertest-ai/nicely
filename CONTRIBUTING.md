@@ -41,6 +41,8 @@ only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs
 - `SHUTDOWN_IF_IDLE` is honoured only with nothing granted or waiting and no other client
   connected or connecting (a `WATCH`er doesn't count);
 - a wrapper hands off with its arguments unchanged, and never runs ungoverned when it can't;
+- `nicely serve` exits 75 when another server holds the socket's lock, so the wrapper that started
+  it waits for that server;
 - a server or wrapper ignores a line it doesn't know and keeps the connection working. Nested
   wrappers don't hand off, so lines between wrappers and from a wrapper to the server may cross
   versions: a new line must be safe to ignore (as `NESTED <json>`, a nested task's record, is: an

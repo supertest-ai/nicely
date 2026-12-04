@@ -268,7 +268,8 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   wrapper whose socket is longer (the server's, its parent wrapper's when nested, or the one it makes
   for nested wrappers under `XDG_RUNTIME_DIR`) exits 70 and says so, naming the path, rather than
   run the task ungoverned; shorten `NICELY_SOCK` or `XDG_RUNTIME_DIR`. A started server that isn't
-  listening after 30 s is stopped.
+  listening after 30 s is stopped. One that finds another server holding the socket's lock exits 75,
+  and the wrapper waits up to the same 30 s for that server to listen.
 - **A grant is fixed when the task starts.** Tools can't change their worker count mid-run, so a
   task started narrow stays narrow, and one started wide keeps its CPUs after the crowd arrives. That
   includes a wide task narrowed to the governed share under outside load: it stays narrow after the
