@@ -161,6 +161,9 @@ NICELY_SERVE_ARGS = "--sched group --feedback"
 
 ### Declaring a task
 
+To choose a task's flags, and re-declare them from its history, see the agent skill
+[skills/configuring-tasks](skills/configuring-tasks/SKILL.md).
+
 ```
 nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
 ```
