@@ -768,7 +768,7 @@ pub fn render(f: &mut Frame, app: &App) {
     let col_head = |s: Sec| u16::from(!compact && s != Sec::Events && rows(s) > 0);
     let need = |s: Sec| {
         let base = 1 + col_head(s) + gap;
-        (base + rows(s).min(1), base + rows(s))
+        (base + rows(s).min(1), base.saturating_add(rows(s)))
     };
     let mut order = vec![Sec::Running, Sec::Queue, Sec::Events, Sec::Runs];
     if beside.is_some() {
