@@ -213,6 +213,7 @@ fn every_suggested_wrap_runs_through_nicely_with_its_knob_filled() {
             .args(["-c", &script, NICELY])
             .current_dir(&dir)
             .env_remove("NICELY")
+            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
             .env_remove("NICELY_CLASS")
             .env("NICELY_TEST_MACHINE", "cpus=4,mem_avail=8000")
             .output()
