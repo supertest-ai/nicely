@@ -151,6 +151,56 @@ fn sample_over_zero_seconds_is_a_usage_error() {
     );
 }
 
+/// A fake server at a fresh socket, `serve` run on each connection it accepts.
+fn fake_server(tag: &str, serve: fn(UnixStream)) -> PathBuf {
+    let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("s");
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            std::thread::spawn(move || serve(c));
+        }
+    });
+    sock
+}
+
+#[test]
+fn a_server_that_wont_answer_never_delays_sample() {
+    let mute: fn(UnixStream) = |c| {
+        sleep(Duration::from_secs(30));
+        drop(c);
+    };
+    let drip: fn(UnixStream) = |mut c| {
+        while c.write_all(b"{").is_ok() {
+            sleep(Duration::from_millis(250));
+        }
+    };
+    for (tag, serve) in [("mute", mute), ("drip", drip)] {
+        let sock = fake_server(tag, serve);
+        let t = Instant::now();
+        let o = Command::new(NICELY)
+            .args(["sample", "1"])
+            .env("NICELY_SOCK", &sock)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+        assert!(o.status.success(), "{tag}: {o:?}");
+        // One second of sampling, and a short probe at each end: unknown, so no warning.
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "{tag}: {:?}",
+            t.elapsed()
+        );
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains("competing_cores"),
+            "{tag}: {o:?}"
+        );
+        assert!(o.stderr.is_empty(), "{tag}: {o:?}");
+    }
+}
+
 #[test]
 fn sample_warns_when_its_reading_includes_governed_work() {
     let warned = |o: &std::process::Output| {
