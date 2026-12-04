@@ -108,8 +108,13 @@ the whole machine is doing.
     processes can be read; root daemons' background work counts as competing, as does a
     background process that starts and ends between two samples. Linux has no such class (`nice`
     still takes a share), so all outside load counts there. This assumes governed work runs at the
-    default QoS, as nicely starts it; run under `taskpolicy -b`, it would be discounted too. A request wider than the current pool starts at the pool's width rather than
-    waiting for it to regrow; group order still decides who goes first. Memory stays strict.
+    default QoS, as nicely starts it; run under `taskpolicy -b`, it would be discounted too. A
+    request wider than the current pool starts at the pool's width rather than waiting for it to
+    regrow; group order still decides who goes first. Memory stays strict.
+  - `--baseline B` ignores B cores of competing outside load, the machine's own idle noise.
+    Measure it with `nicely sample [SECS]` while nothing governed runs: it reports competing cores
+    each second, as feedback counts them, then the median and p90. A baseline measured with 0.4.1
+    or earlier counted all busy cores, background work included: measure it again.
   - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
     some avg10 ≥ 20%).
 
