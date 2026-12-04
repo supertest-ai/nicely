@@ -142,6 +142,16 @@ fn the_server_records_its_identity() {
 }
 
 #[test]
+fn sample_over_zero_seconds_is_a_usage_error() {
+    let o = Command::new(NICELY).args(["sample", "0"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(64), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("usage"),
+        "{o:?}"
+    );
+}
+
+#[test]
 fn a_server_started_with_the_retired_floor_flag_still_starts() {
     // `--floor` was a tuned pool floor; the governed share's floor is now half the machine. A
     // machine's NICELY_SERVE_ARGS may still carry it, so it's accepted and ignored.
