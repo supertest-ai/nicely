@@ -1510,30 +1510,51 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
     );
 }
 
+/// The server's free tokens, from `nicely status`: negative while the pool is overcommitted.
+fn free_tokens(e: &Env) -> i64 {
+    let out = Command::new(NICELY)
+        .arg("status")
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let at = words.iter().position(|w| *w == "free").unwrap();
+    words[at + 1].parse().unwrap()
+}
+
 #[test]
-fn an_older_nicely_run_inside_a_task_is_granted_within_the_task() {
+fn an_older_nicely_run_inside_a_task_is_admitted_as_v0_4_1_admitted_it() {
     let e = Env::new("runo", &["--pool", "2", "--mem-budget", "4000"]);
-    // What `nicely run -n 1` of v0.4.1 sends: a gate lease request, before any PGID. Inside a
-    // task holding the whole pool it must not wait for the CPUs its own task holds.
-    let old_run = "import os, socket\n\
+    // What `nicely run -n 1` of v0.4.1 does: a gate lease request, then, granted, its command's
+    // PGID, and DONE when it ends. Inside a task holding the whole pool it must not wait for the
+    // CPUs its own task holds: v0.4.1 admitted it beside the tasks, from the pool less what other
+    // leases hold, and charged it.
+    let old_run = "import os, socket, time\n\
                    s = socket.socket(socket.AF_UNIX)\n\
                    s.connect(os.environ['NICELY_SOCK'])\n\
                    s.sendall(b'REQ 1 gate\\n')\n\
-                   open('reply', 'w').write(s.makefile().readline())\n";
+                   open('reply', 'w').write(s.makefile().readline())\n\
+                   s.sendall(b'PGID %d\\n' % os.getpgid(0))\n\
+                   open('granted', 'w').close()\n\
+                   while os.path.exists('hold') and not os.path.exists('go'):\n    time.sleep(0.02)\n\
+                   s.sendall(b'DONE\\n')\n";
     let outer = e
         .nicely(&["--cpus", "2", "--", "python3", "-c", old_run])
         .env("MOON_TARGET", "app:outer")
         .spawn()
         .unwrap();
-    assert!(finish(outer).success());
+    wait_for(&e.dir.join("granted"));
     assert!(
         e.read("reply").starts_with("GRANT 1 "),
         "{}",
         e.read("reply")
     );
-    // Its grant came out of the task's: the pool has both CPUs back.
-    let after = e.nicely(&["--cpus", "2", "--", "true"]).spawn().unwrap();
-    assert!(finish(after).success());
+    // Charged while it runs: the task's 2 and the lease's 1, on a pool of 2.
+    assert_eq!(free_tokens(&e), -1);
+    e.go("go");
+    assert!(finish(outer).success());
+    until("the pool back", || (free_tokens(&e) == 2).then_some(()));
 }
 
 #[test]

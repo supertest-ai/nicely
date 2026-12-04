@@ -4238,6 +4238,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_head_waiting_on_a_lease_keeps_its_place() {
+        let (_g, dir) = rt_dir("t20");
+        for mode in ["easy", "group"] {
+            let (mut s, mut p) = (in_mode(mode, 4), vec![]);
+            easy_task(&mut s, &mut p, 1, 1, 3, 0, 10, Some(0));
+            easy_task(&mut s, &mut p, 2, 1, 4, 0, 30, None); // gate head: reserved
+            s.pass();
+            add_lease(&mut s, &mut p, 3, 0, 1); // interactive: goes first, and has no known end
+            s.pass();
+            assert!(s.leases[&3].active());
+            s.end_task(1); // 3 free; the head needs the lease's token too
+            s.pass();
+            // Younger gate leases, one after another, while the head waits on the lease.
+            for id in 10..16 {
+                add_lease(&mut s, &mut p, id, 1, 1);
+                s.pass();
+                assert!(
+                    !s.leases[&id].active(),
+                    "{mode}: a younger lease took the head's CPU"
+                );
+            }
+            s.end(3);
+            s.pass();
+            assert!(running(&s, 2), "{mode}: the head lost its place");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_lease_goes_before_a_running_lease_grows() {
+        let (_g, dir) = rt_dir("t21");
+        for mode in ["fifo", "easy", "group"] {
+            let (mut s, mut p) = (in_mode(mode, 4), vec![]);
+            easy_task(&mut s, &mut p, 1, 1, 1, 0, 10, Some(0));
+            easy_task(&mut s, &mut p, 2, 1, 2, 0, 20, Some(0));
+            add_lease(&mut s, &mut p, 3, 0, 2); // interactive: the 1 free of the 2 it wants
+            s.pass();
+            assert_eq!(s.leases[&3].granted, 1);
+            easy_task(&mut s, &mut p, 4, 1, 4, 0, 30, None); // blocked head
+            add_lease(&mut s, &mut p, 5, 1, 1); // waiting behind it
+            s.pass();
+            s.end_task(1);
+            s.pass();
+            assert_eq!(
+                s.leases[&3].granted, 1,
+                "{mode}: it grew before the waiting lease"
+            );
+            // FIFO lets a lease behind a head that can't fit take a free token; EASY keeps it for
+            // the head.
+            assert_eq!(s.leases[&5].active(), mode == "fifo", "{mode}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn after_the_pool_shrinks_a_lease_takes_only_what_the_head_leaves_now() {
         let (_g, dir) = rt_dir("t8");
         let (mut s, mut p) = (easy(10, 10_000), vec![]);
