@@ -335,9 +335,9 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   task's group with SIGTERM only. A CMD that outlives its task loses its fifo, which the task
   removes when it ends. What a reader that opens it by path after that does depends on the reader:
   GNU Make says so and runs serially (`-j1`), but Ninja says so and falls back to its default
-  parallelism (unless given its own `-j`), which can exceed the grant. And a `nicely run` that makes its fifo just as its task ends can leave that
-  fifo behind. A nested wrapper under it runs its command in a group of its own, which it stops
-  when the task's teardown signals it. When the task exec'd `nicely run`, a SIGTERM, SIGINT, SIGHUP
+  parallelism (unless given its own `-j`), which can exceed the grant. And a `nicely run` that
+  makes its fifo just as its task ends can leave that fifo behind. A nested wrapper under it runs
+  its command in a group of its own, which it stops when the task's teardown signals it. When the task exec'd `nicely run`, a SIGTERM, SIGINT, SIGHUP
   or SIGQUIT sent to the task's group by something other than nicely reaches CMD, ends
   `nicely run`, and then reaches CMD again from the wrapper; nicely's own signals reach it once.
 - **A `nicely run` in a process group of its own isn't stopped when its task is cancelled.** A
