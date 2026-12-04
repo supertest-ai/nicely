@@ -961,8 +961,8 @@ fn runs_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
 fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
     let ts = &s.running;
     let runs: Vec<String> = ts.iter().map(|t| run_name(s, &t.run, &t.group)).collect();
-    // What it holds from the pool: its width, plus its own threads' cores (need_cpus).
-    let held = |t: &TaskView| t.cpus.max(t.need_cpus);
+    // What it holds from the pool: its width, plus its own threads' cores.
+    let held = |t: &TaskView| t.cpus.max(t.held_cpus);
     let cpu = |t: &TaskView| match t.cores {
         Some(c) => format!("{c:.1}/{}", held(t)),
         None => held(t).to_string(),
@@ -1174,7 +1174,7 @@ fn detail(f: &mut Frame, t: &TaskView) {
                 t.est_s.map_or("unknown".into(), dur)
             )),
         ]));
-        let held = t.cpus.max(t.need_cpus);
+        let held = t.cpus.max(t.held_cpus);
         lines.push(Line::from(match t.cores {
             Some(c) => vec![
                 key("using"),

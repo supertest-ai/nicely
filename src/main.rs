@@ -812,19 +812,12 @@ impl Server {
             .is_some_and(|d| now.saturating_duration_since(since) >= d)
     }
 
-    fn granted(&self) -> usize {
-        self.leases.values().map(|l| l.granted).sum()
-    }
-
-    /// Tokens a waiting lease of this rank may be admitted with: free ones, and for an interactive
-    /// lease credit up to `reserve` beyond the pool. (Running leases grow from free tokens only.)
+    /// Tokens a waiting lease of this rank may be admitted with: free ones (what tasks hold isn't),
+    /// and for an interactive lease credit up to `reserve` beyond the pool. (Running leases grow
+    /// from free tokens only.)
     fn available(&self, rank: u8) -> usize {
-        let limit = if rank == 0 {
-            self.pool + self.reserve
-        } else {
-            self.pool
-        };
-        limit.saturating_sub(self.granted())
+        let credit = if rank == 0 { self.reserve } else { 0 };
+        (self.free + credit as isize).max(0) as usize
     }
 
     fn in_use(&self) -> usize {
@@ -1096,15 +1089,19 @@ impl Server {
     /// Cores a task's history says it uses beyond its widest width (its own threads, say a `--cpus 1`
     /// compiler's), held from the pool on top of whatever width it runs at, as learned memory
     /// overrides a declared `--mem`. Its workers ({cpus}) stay as declared. Capped by the pool, so
-    /// its minimum with them still fits. Whole cores to the nearest, not rounded up: CPUs shared too
-    /// thinly only slow down (and the feedback loop sees it), while held ones left idle are lost, so a
-    /// single-threaded task (1 core, 1.25 with its headroom) holds just its one.
+    /// its minimum with them still fits. Its history's cores carry the headroom everything learned
+    /// does, so its widest width is compared with the same: a task that keeps its own width busy
+    /// holds no more. Whole cores to the nearest, not rounded up: CPUs shared too thinly only slow
+    /// down, while held ones left idle are lost.
     fn extra(&self, id: u64) -> usize {
         let t = &self.tasks[&id];
         let credit = if t.rank == 0 { self.reserve } else { 0 };
-        let used = t.info.hist_cores.map_or(0, |c| c.round() as usize);
-        used.saturating_sub(t.want.cpu_max)
-            .min((self.pool + credit).saturating_sub(t.want.cpu_min))
+        let declared = t.want.cpu_max as f64 * wrapper::history::HEADROOM;
+        let beyond = t
+            .info
+            .hist_cores
+            .map_or(0.0, |c| (c - declared).round().max(0.0));
+        (beyond as usize).min((self.pool + credit).saturating_sub(t.want.cpu_min))
     }
 
     /// The grant at width `w`: memory for `w` workers, but never less than for its declared minimum
@@ -1459,10 +1456,13 @@ impl Server {
                 id,
                 group: t.group.clone(),
                 need_cpus: match t.grant {
+                    Some(g) => g.cpus,
+                    None => need.cpus + self.extra(id),
+                },
+                held_cpus: match t.grant {
                     Some(_) => t.held,
                     None => need.cpus + self.extra(id),
                 },
-                held_cpus: 0,
                 need_mem: need.mem,
                 start_in_s,
                 start_at_least,
@@ -2029,8 +2029,13 @@ impl Server {
                 "waiting"
             };
             s += &format!(
-                "task {id} {state} class {} cpus {}..{} mem/worker {} fixed {} -> cpus {cpus} mem {mem}\n",
-                t.class, t.want.cpu_min, t.want.cpu_max, t.want.mem_per_worker, t.want.mem_fixed
+                "task {id} {state} class {} cpus {}..{} mem/worker {} fixed {} -> cpus {cpus} holds {} mem {mem}\n",
+                t.class,
+                t.want.cpu_min,
+                t.want.cpu_max,
+                t.want.mem_per_worker,
+                t.want.mem_fixed,
+                if t.grant.is_some() { t.held } else { 0 }
             );
         }
         let mut ids: Vec<&u64> = self.leases.keys().collect();
@@ -2079,9 +2084,10 @@ impl Server {
             self.tasks
                 .iter()
                 .filter_map(|(id, t)| t.grant.map(|g| format!(
-                    "{{\"id\":{id},\"class\":\"{}\",\"cpus\":{},\"mem\":{},\"rss_peak_mb\":{}}}",
+                    "{{\"id\":{id},\"class\":\"{}\",\"cpus\":{},\"held\":{},\"mem\":{},\"rss_peak_mb\":{}}}",
                     t.class,
                     g.cpus,
+                    t.held,
                     g.mem,
                     t.peak_kb >> 10
                 )))

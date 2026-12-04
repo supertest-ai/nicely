@@ -216,8 +216,8 @@ pub fn brief(s: &Snapshot) -> String {
                 t.task,
                 t.cpus,
                 // Its history's cores beyond its width are held from the pool too.
-                if t.need_cpus > t.cpus {
-                    format!(" holds {}", t.need_cpus)
+                if t.held_cpus > t.cpus {
+                    format!(" holds {}", t.held_cpus)
                 } else {
                     String::new()
                 },
