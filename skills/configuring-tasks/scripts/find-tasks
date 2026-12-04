@@ -193,11 +193,16 @@ def _match(toks, i, table):
     return max(hits, key=len) if hits else None
 
 
-def _segment(seg, in_make):
+def _segment(seg, in_make, key):
     """(status, heavy entries, edits) for one simple command, or None for shell syntax alone.
 
-    edits are (start, end, text) replacements that add the knobs, for suggest()."""
+    edits are (start, end, text) replacements that wrap a heavy command in nicely in place, with
+    its knob, for suggest()."""
     toks = [w[0] for w in seg]
+    lead = 0  # where nicely goes: after keywords, assignments and exec, which keep their meaning
+    while lead < len(toks) and (toks[lead] in KEYWORDS or ASSIGN.match(toks[lead])
+                                or toks[lead] in ("exec", "nohup", "command")):
+        lead += 1
     i = 0
     while i < len(toks):
         t = toks[i]
@@ -220,7 +225,7 @@ def _segment(seg, in_make):
     if rest[0] == "nicely" and len(rest) > 1 and rest[1].startswith("--"):
         return "wrapped", [], []
     if rest[0] in ("sh", "bash", "zsh") and len(rest) > 2 and rest[1] == "-c":
-        found = _line(seg[i + 2][0], False)
+        found = _line(seg[i + 2][0], False, key)
         if found is None:
             return None
         status, entries, edits = found
@@ -233,12 +238,17 @@ def _segment(seg, in_make):
         entry = next(e for e in HEAVY if e[0] == ("yarn", "install"))
     if entry:
         prefix, flags, after = entry
-        edits = []
+        args = i + len(prefix)
+        sep = next((k for k in range(args, len(seg)) if toks[k] == "--"), len(seg))
+        head = "nicely --cpus %s%s -- " % ("1..8" if flags else "1", " --key " + key if key else "")
+        edits = [(seg[lead][1], seg[lead][1], head)]
         if flags:
-            edits.append((seg[i + len(prefix) - 1][2],) * 2 + (" " + flags,))
+            edits += _drop_count(seg, args, sep, flags.split()[0])
+            edits.append((seg[args - 1][2], seg[args - 1][2], " " + flags))
         if after:
-            sep = next((w for w in seg[i + len(prefix):] if w[0] == "--"), None)
-            edits.append((sep[2], sep[2], " " + after) if sep else (seg[-1][2], seg[-1][2], " -- " + after))
+            edits += _drop_count(seg, sep + 1, len(seg), after.split("=")[0])
+            end = seg[sep][2] if sep < len(seg) else seg[-1][2]
+            edits.append((end, end, (" " if sep < len(seg) else " -- ") + after))
         return "HEAVY", [entry], edits
     if _match(rest, 0, ORCHESTRATORS) or (
             rest[0] in SCRIPT_RUNNERS and len(rest) > 1 and not rest[1].startswith("-")):
@@ -248,10 +258,29 @@ def _segment(seg, in_make):
     return "?", [], []
 
 
-def _line(cmd, in_make):
+def _drop_count(seg, start, end, flag):
+    """Edits removing a worker count already passed in seg[start:end] (`-n auto`, `-j8`, `--maxWorkers=50%`)."""
+    name = flag.split("=")[0]
+    edits, k = [], start
+    while k < end:
+        w = seg[k][0]
+        span = 0
+        if w == name:
+            value = seg[k + 1][0] if k + 1 < end else ""
+            span = 2 if re.match(r"^(\d+%?|auto|logical)$", value) else 1
+        elif w.startswith(name + "=") or (
+                len(name) == 2 and re.match(re.escape(name) + r"(\d+|auto)$", w)):
+            span = 1
+        if span:
+            edits.append((seg[k - 1][2], seg[k + span - 1][2], ""))
+        k += span or 1
+    return edits
+
+
+def _line(cmd, in_make, key=None):
     """(status, heavy entries, edits) for a command line, None for shell syntax alone."""
     try:
-        found = [f for f in (_segment(s, in_make) for s in _segments(_scan(cmd))) if f]
+        found = [f for f in (_segment(s, in_make, key) for s in _segments(_scan(cmd))) if f]
     except ValueError:
         return "?", [], []
     if not found:
@@ -261,7 +290,9 @@ def _line(cmd, in_make):
 
 
 def _apply(text, edits):
-    for start, end, new in sorted(edits, reverse=True):
+    """Applies (start, end, new) edits from the right; insertions at one point keep their order."""
+    for _, (start, end, new) in sorted(enumerate(edits), key=lambda e: (e[1][0], e[1][1], e[0]),
+                                       reverse=True):
         text = text[:start] + new + text[end:]
     return text
 
@@ -287,25 +318,13 @@ def classify(cmd, in_make=False):
 
 
 def suggest(cmd, key, in_make=False):
-    """A nicely line for a HEAVY command, with its knobs in place; None if it isn't HEAVY."""
-    found = _line(cmd, in_make)
+    """cmd with each heavy command wrapped in nicely where it stands, with its knob; None if it
+    isn't HEAVY. The top of --cpus, 8, stands in for the width past which the tool stops getting
+    faster; the agent sets it."""
+    found = _line(cmd, in_make, key)
     if found is None or found[0] != "HEAVY":
         return None
-    _, entries, edits = found
-    text = _apply(cmd, edits).strip()
-    # shortcut: the top 8 stands in for the task's knee; the adopt routine has the agent set it.
-    head = "nicely --cpus " + ("1..8" if any(e[1] for e in entries) else "1")
-    head += " --key " + key if key else ""
-    segs = _segments(_scan(text))
-    if len(segs) > 1:  # nicely runs CMD without a shell
-        return head + " -- sh -c " + shlex.quote(text)
-    seg, pre = segs[0], ""
-    if seg[0][0] == "exec":
-        seg, pre = seg[1:], "exec "
-    body = text[seg[0][1]:seg[-1][2]]
-    if ASSIGN.match(seg[0][0]):
-        body = "env " + body
-    return pre + head + " -- " + body
+    return _apply(cmd, found[2]).strip()
 
 
 # --- task files ----------------------------------------------------------------------------
@@ -406,11 +425,11 @@ def _mise_value(rows, lines, i, n, name, v):
         while True:
             bare = TOML_STR.sub("", rest)
             if not rest.strip().startswith("#"):
-                if re.search(r"\btasks?\s*=", bare):
-                    rows.append((ln, name, rest.strip().rstrip(",").strip(), "orchestrator"))
-                else:
-                    for m in TOML_STR.finditer(rest):
+                for m in re.finditer(r"\{[^}]*\}|" + TOML_STR.pattern, rest):
+                    if not m.group(0).startswith("{"):
                         _commands(rows, ln, name, _toml_str(m))
+                    elif re.search(r"\btasks?\s*=", m.group(0)):
+                        rows.append((ln, name, m.group(0), "orchestrator"))
             if "]" in re.sub(r"\{[^}]*\}", "", bare) or i >= len(lines):
                 return i
             rest, ln = lines[i], i + 1
