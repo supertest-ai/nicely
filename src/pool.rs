@@ -326,10 +326,11 @@ pub fn easy_widths(inp: &DecideInput) -> (usize, usize, CapReason) {
 
 /// Memory for a task granted `cpus` workers in EASY/group mode (clamping oversized minimum memory
 /// to `mem_budget_mb` just like v0.5.0 `Server::grant_at`).
-pub fn easy_grant_at(w: &Want, cpus: usize, mem_budget_mb: usize) -> Grant {
+pub fn easy_grant_at(inp: &DecideInput, cpus: usize) -> Grant {
+    let floor = inp.want.cpu_min.min(inp.nominal);
     Grant {
         cpus,
-        mem: mem_for(w, cpus).min(mem_budget_mb),
+        mem: mem_for(&inp.want, cpus.max(floor)).min(inp.mem_budget_mb),
     }
 }
 
@@ -344,9 +345,12 @@ fn decide_easy_or_group(
     let (lo, hi, base_cap_reason) = easy_widths(inp);
     let mut picked = None;
     for cpus in (lo..=hi).rev() {
-        let g = easy_grant_at(w, cpus, inp.mem_budget_mb);
+        let g = easy_grant_at(inp, cpus);
         let c_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
-        if c_mc <= effective_mc && g.mem <= effective_mem {
+        if c_mc <= effective_mc
+            && g.mem <= effective_mem
+            && (cpus == lo || mem_for(w, cpus) <= g.mem)
+        {
             picked = Some((g, c_mc));
             break;
         }
@@ -372,7 +376,8 @@ fn decide_easy_or_group(
         room_cpus,
         room_mc,
         mem_floor_cpus: inp.nominal,
-        clamped: lo < w.cpu_min || mem_for(w, grant.cpus) > inp.mem_budget_mb,
+        clamped: lo < w.cpu_min
+            || mem_for(w, grant.cpus.max(w.cpu_min.min(inp.nominal))) > inp.mem_budget_mb,
     })
 }
 

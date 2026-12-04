@@ -258,7 +258,7 @@ pub(super) fn plan_easy_walk(
                         None,
                     );
                     let (lo, _, _) = pool::easy_widths(&inp);
-                    let min_g = pool::easy_grant_at(&t.want.want, lo, w.config.mem_budget_mb);
+                    let min_g = pool::easy_grant_at(&inp, lo);
                     let reason = shortfall_for_task(w, t, min_g, *sim_free_mc, *sim_free_mem)
                         .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
                     plan.blocked.insert(tid, reason);
@@ -291,7 +291,7 @@ pub(super) fn plan_easy_walk(
                         None,
                     );
                     let (lo, _, _) = pool::easy_widths(&inp);
-                    let min_g = pool::easy_grant_at(&lt.want.want, lo, w.config.mem_budget_mb);
+                    let min_g = pool::easy_grant_at(&inp, lo);
                     let b = match shortfall_for_task(w, lt, min_g, *sim_free_mc, *sim_free_mem) {
                         Some(r) if r.0 == BlockReason::Backstop => r,
                         Some((_, why)) => held_reason(
@@ -380,7 +380,7 @@ pub(super) fn plan_easy_walk(
                     None,
                 );
                 let (lo, _, _) = pool::easy_widths(&inp);
-                let min_g = pool::easy_grant_at(&t.want.want, lo, w.config.mem_budget_mb);
+                let min_g = pool::easy_grant_at(&inp, lo);
                 let min_mc = pool::charge_mc(lo, t.want.hist_peak_mc, w.config.charge_rule);
                 let reason = shortfall_for_task(w, t, min_g, *sim_free_mc, *sim_free_mem)
                     .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
@@ -438,7 +438,7 @@ pub(super) fn plan_easy_walk(
                     );
                     let Some(widest) = pool::decide_mc(&inp_wide) else {
                         let (lo, _, _) = pool::easy_widths(&inp_wide);
-                        let min_g = pool::easy_grant_at(&t.want.want, lo, w.config.mem_budget_mb);
+                        let min_g = pool::easy_grant_at(&inp_wide, lo);
                         let b = match shortfall_for_task(w, t, min_g, *sim_free_mc, *sim_free_mem) {
                             Some(r) if r.0 == BlockReason::Backstop => r,
                             Some((_, why)) => {

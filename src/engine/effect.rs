@@ -459,7 +459,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                 match policy {
                     PolicyBounds::EasyOrGroup => {
                         let (lo, _, _) = pool::easy_widths(&inp);
-                        pool::easy_grant_at(&t.want.want, lo, w.config.mem_budget_mb)
+                        pool::easy_grant_at(&inp, lo)
                     }
                     PolicyBounds::Fifo => pool::fifo_clamped(&inp).map_or(
                         Grant {
