@@ -1151,9 +1151,8 @@ pub(crate) mod history {
     /// work was spread over), so the server can expect the longest of `serial + work / width` at the
     /// width it grants (Amdahl), never spread wider than that run was. From a run's wall time T and
     /// CPU time C at the cores it kept busy at once (w, its workers or its peak if lower): its CPU
-    /// time is at most all parallel work, p = C (no more than w cores do in T), and the rest of the
-    /// wall time serial, s = T - p/w.
-    /// A serial phase may wait rather than compute, so no other split is safe: at fewer workers
+    /// time is at most all parallel work, p = min(C, T·w) (no more than w cores do in T), and the
+    /// rest of the wall time serial, s = T - p/w. A serial phase may wait rather than compute, so no other split is safe: at fewer workers
     /// than it had this is the longest it can take, and at its own width it gives back T. A run on
     /// one core, without CPU time, or busier on average than its workers past the quarter (its own
     /// threads, whatever its width), is all serial. Each run on its own: one run's serial time
