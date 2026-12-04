@@ -62,11 +62,12 @@ the whole machine is doing.
   grant and history already cover its process tree, as with nested wrappers; a lease queued at
   the server would wait on CPUs its own task holds. If `nicely run` is killed or CMD can't start,
   a guardian process stops CMD's process group (SIGTERM, then SIGKILL after 2 s) and removes the
-  fifo once the group is gone; if the guardian is killed too, the enclosing task removes the fifo
-  when it ends. `MAKEFLAGS` names the jobserver twice, for leases and private jobservers alike: as
-  an inherited descriptor (`--jobserver-fds=R,W`, all GNU Make 3.81 reads), then as the fifo
-  (`--jobserver-auth=fifo:PATH`, which GNU Make 4.4, Cargo and Ninja take). `MAKEFLAGS` is split on
-  spaces, so a fifo path with whitespace is named by descriptor there too (`--jobserver-auth=R,W`).
+  fifo once the group is gone. If the guardian is killed too, the enclosing task removes the fifo
+  when it ends (an enclosing wrapper of v0.4.1 or older doesn't). `MAKEFLAGS` names the jobserver
+  twice, for leases and private jobservers alike: as an inherited descriptor
+  (`--jobserver-fds=R,W`), then as the fifo (`--jobserver-auth=fifo:PATH`). `MAKEFLAGS` is split
+  on spaces, so a fifo path with whitespace is named by descriptor there too
+  (`--jobserver-auth=R,W`). Which readers that suits is in [Limits](#limits).
 
 ### Scheduling
 
@@ -301,6 +302,16 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
   `NICELY_CPU_LIMIT=none`, nor a nested task, which shares its parent's). What its jobs use counts
   as the task's, like any process in it, so the first such run is sized only by the task's
   declaration, and isn't capped by what it uses until the task's history learns it.
+- **Not every jobserver reader can use `nicely run`'s.** Checked: GNU Make 3.81 (macOS's) uses the
+  descriptor, GNU Make 4.4.1 and Ninja 1.13 the fifo (Ninja only without its own `-j`), and Cargo
+  takes the fifo (the `jobserver` crate reads the last `--jobserver-auth`). GNU Make 4.0 to 4.3
+  predate the fifo form and refuse it, exiting with an error, as they do on a lease from v0.4.1;
+  they work only when the path has whitespace and the descriptor is named in both places. Ninja
+  doesn't read a descriptor, so under such a path it runs unbounded, and GNU Make 4.4.1 misreads a
+  fifo path with a backslash in it. For those, use a runtime dir (`XDG_RUNTIME_DIR`, else
+  `TMPDIR`) without whitespace or backslashes, as the defaults are. (Moving the fifo to a fixed
+  directory under `/tmp` instead would trade this for a shared directory's ownership and symlink
+  checks, and the server's lease fifos would have to move too.)
 - **The memory budget is static** (75% of RAM unless `--mem-budget`), apart from those backstops.
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
