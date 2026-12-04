@@ -1750,7 +1750,8 @@ fn a_task_whose_process_is_killed_by_a_signal_has_its_group_stopped() {
 }
 
 /// A command that counts each SIGTERM it's delivered (`got`: one `t` each, through a wakeup fd, so
-/// two deliveries are two) and runs until `go` exists, then writes `exited`.
+/// two deliveries are two) and runs until `go` exists, then writes `exited`. With KICK set, it
+/// first sends that pid SIGTERM.
 const COUNT_TERMS: &str = "
 import os, select, signal
 r, w = os.pipe()
@@ -1759,6 +1760,8 @@ signal.set_wakeup_fd(w)
 signal.signal(signal.SIGTERM, lambda *a: None)
 open('cmd.tmp', 'w').write(str(os.getpid()))
 os.rename('cmd.tmp', 'cmd')
+if 'KICK' in os.environ:
+    os.kill(int(os.environ['KICK']), signal.SIGTERM)
 while not os.path.exists('go'):
     if select.select([r], [], [], 0.02)[0]:
         n = len(os.read(r, 64))
@@ -1768,7 +1771,7 @@ open('exited', 'w').close()
 ";
 
 #[test]
-fn nicely_run_in_a_task_delivers_each_sigterm_to_its_command_once() {
+fn nicely_run_in_a_task_leaves_signals_to_the_kernel() {
     let e = Env::new("runterm", &["--pool", "2", "--mem-budget", "4000"]);
     let script = format!(
         "{NICELY} run -n 2 -- python3 -c \"$COUNT\" & echo $! > run; wait; exec ./hold alive"
@@ -1778,27 +1781,99 @@ fn nicely_run_in_a_task_delivers_each_sigterm_to_its_command_once() {
         .env("COUNT", COUNT_TERMS)
         .spawn()
         .unwrap();
-    e.pid("cmd");
-    // At `nicely run` alone: passed on.
-    unsafe { libc::kill(e.pid("run"), libc::SIGTERM) };
-    until("one delivery", || (e.read("got") == "t").then_some(()));
-    // At the task's group (the wrapper passes its own on): it reaches the command itself, and
-    // `nicely run` doesn't pass it on again.
-    unsafe { libc::kill(outer.id() as i32, libc::SIGTERM) };
-    until("a second delivery", || {
-        (e.read("got").len() >= 2).then_some(())
+    let cmd = e.pid("cmd");
+    // At `nicely run` alone: it ends, passing nothing on, and its command carries on in the task.
+    let run = e.pid("run");
+    unsafe { libc::kill(run, libc::SIGTERM) };
+    until("nicely run ended", || {
+        (unsafe { libc::kill(run, 0) } != 0).then_some(())
     });
+    assert_eq!(unsafe { libc::kill(cmd, 0) }, 0);
+    assert_eq!(e.read("got"), "");
+    // At the task's group (the wrapper passes its own on): the kernel delivers it to the command,
+    // once.
+    unsafe { libc::kill(outer.id() as i32, libc::SIGTERM) };
+    until("a delivery", || (e.read("got") == "t").then_some(()));
     e.go("go");
     wait_for(&e.dir.join("exited"));
     assert!(!finish(outer).success());
-    assert_eq!(e.read("got"), "tt");
+    assert_eq!(e.read("got"), "t");
+}
+
+#[test]
+fn a_group_sigterm_while_nicely_run_starts_its_command_reaches_the_command_once() {
+    let e = Env::new("runkick", &["--pool", "2", "--mem-budget", "4000"]);
+    // The command signals the task's group as soon as it can count: `nicely run` is just past
+    // starting it.
+    let script = format!("KICK=$PPID {NICELY} run -n 2 -- python3 -c \"$COUNT\"");
+    let outer = e
+        .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .env("COUNT", COUNT_TERMS)
+        .spawn()
+        .unwrap();
+    until("a delivery", || (e.read("got") == "t").then_some(()));
+    e.go("go");
+    wait_for(&e.dir.join("exited"));
+    assert!(!finish(outer).success());
+    assert_eq!(e.read("got"), "t");
+}
+
+#[test]
+fn a_task_that_dies_of_sigpipe_was_not_cancelled_so_what_it_left_running_stays() {
+    let e = Env::new("pipe", &["--pool", "2", "--mem-budget", "4000"]);
+    let outer = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "./hold release & echo $! > helper; kill -PIPE $$",
+        ])
+        .spawn()
+        .unwrap();
+    assert!(!finish(outer).success());
+    let helper = e.pid("helper");
+    assert_eq!(
+        unsafe { libc::kill(helper, 0) },
+        0,
+        "the helper was stopped"
+    );
+    e.go("release");
+    until("the helper ended", || {
+        (unsafe { libc::kill(helper, 0) } != 0).then_some(())
+    });
+}
+
+#[test]
+fn a_task_killed_by_sigkill_was_cancelled_so_what_it_left_running_is_stopped() {
+    let e = Env::new("kill9", &["--pool", "2", "--mem-budget", "4000"]);
+    let outer = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "./hold release & echo $! > helper; kill -KILL $$",
+        ])
+        .spawn()
+        .unwrap();
+    assert!(!finish(outer).success());
+    let helper = e.pid("helper");
+    until("the helper stopped", || {
+        (unsafe { libc::kill(helper, 0) } != 0).then_some(())
+    });
 }
 
 #[test]
 fn nicely_run_with_a_parent_that_is_gone_leases_from_the_server_and_says_so() {
-    // A process that outlived its task inherits NICELY_PARENT, but no task serves it any more.
+    // A process that outlived its task inherits NICELY_PARENT, naming a task that isn't among its
+    // ancestors any more.
     let e = Env::new("runstale", &["--pool", "8", "--mem-budget", "4000"]);
-    let gone = e.dir.join("n1.sock");
+    let mut dead = Command::new("true").spawn().unwrap();
+    dead.wait().unwrap();
+    let gone = e.dir.join(format!("n{}.sock", dead.id()));
     let out = e
         .nicely(&[
             "run",
@@ -1823,4 +1898,30 @@ fn nicely_run_with_a_parent_that_is_gone_leases_from_the_server_and_says_so() {
     );
     assert_eq!(e.read("g"), "8 unset");
     assert!(e.read("server.jsonl").contains("\"ev\":\"request\""));
+}
+
+#[test]
+fn nicely_run_under_a_live_task_uses_its_private_jobserver_however_busy_the_tasks_socket() {
+    // The task (here the test, an ancestor) is alive but its socket takes no connection: whether
+    // it's saturated or not listening, the task is there, so the grant bounds a private jobserver.
+    let e = Env::new("runbusy", &["--pool", "8", "--mem-budget", "4000"]);
+    let parent = e.dir.join(format!("n{}.sock", std::process::id()));
+    let out = e
+        .nicely(&[
+            "run",
+            "-n",
+            "8",
+            "--",
+            "sh",
+            "-c",
+            "echo $NICELY_GRANTED > g",
+        ])
+        .env("NICELY_PARENT", &parent)
+        .env("NICELY_CPUS", "3")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(e.read("g"), "3");
+    assert!(!e.read("server.jsonl").contains("\"ev\":\"request\""));
 }

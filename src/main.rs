@@ -3153,6 +3153,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_task_is_served_only_while_its_wrapper_is_an_ancestor() {
+        let sock = |pid: i32| PathBuf::from(format!("/r/n{pid}.sock"));
+        let ppid = unsafe { libc::getppid() };
+        // A fixed table: our parent's parent is 40, whose parent is 1.
+        let procs = HashMap::from([(ppid, (40, 0.0, 0, 0)), (40, (1, 0.0, 0, 0))]);
+        assert!(under_task(&sock(ppid), &procs));
+        assert!(under_task(&sock(40), &procs));
+        assert!(under_task(&sock(1), &procs));
+        // Ourselves, someone else's process, and a name with no pid in it aren't.
+        assert!(!under_task(&sock(std::process::id() as i32), &procs));
+        assert!(!under_task(&sock(41), &procs));
+        assert!(!under_task(Path::new("/r/elsewhere"), &procs));
+    }
+
+    #[test]
     fn nicely_run_sends_no_lease_request_under_a_governed_task() {
         let (_g, dir) = rt_dir("run");
         let asked = |_: usize, _: &str| -> (UnixStream, usize, String) {
