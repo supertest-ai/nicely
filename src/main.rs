@@ -2240,20 +2240,23 @@ impl Server {
     }
 }
 
-/// A WANT line's model: "serial:work:spread:workers" per run, comma-separated ("serial:work:spread"
-/// from an older wrapper: workers unknown, 0); a malformed run is dropped.
-fn parse_model(v: &str) -> Vec<(u64, u64, f64, usize)> {
-    v.split(',')
-        .filter_map(|run| {
+/// A WANT line's model: "serial:work:spread" per run, comma-separated (`model=`), with each run's
+/// workers from `widths=` (0, unknown, without it or unless it has one per run); a malformed run
+/// is dropped.
+fn parse_model(v: &str, widths: Option<&str>) -> Vec<(u64, u64, f64, usize)> {
+    let runs: Vec<&str> = v.split(',').collect();
+    let widths: Vec<usize> = widths
+        .map(|w| w.split(',').map(|n| n.parse().unwrap_or(0)).collect())
+        .filter(|w: &Vec<usize>| w.len() == runs.len())
+        .unwrap_or_else(|| vec![0; runs.len()]);
+    runs.into_iter()
+        .zip(widths)
+        .filter_map(|(run, n)| {
             let mut f = run.split(':');
             let (s, p, w) = (f.next()?, f.next()?, f.next()?);
             let w: f64 = w.parse().ok().filter(|w: &f64| w.is_finite())?;
             let (s, p): (u64, u64) = (s.parse().ok()?, p.parse().ok()?);
-            let n = match f.next() {
-                None => 0,
-                Some(n) => n.parse().ok().filter(|&n| n > 0)?,
-            };
-            // Three or four fields, and a run that took some time: anything else is not ours.
+            // Exactly three fields, and a run that took some time: anything else is not ours.
             (f.next().is_none() && (s, p) != (0, 0)).then_some((s, p, w, n))
         })
         .collect()
@@ -2291,6 +2294,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                 let group = rest.get(1).map_or_else(String::new, |g| g.to_string());
                 // Then optional key=value fields, %XX-encoded.
                 let mut info = TaskInfo::default();
+                let (mut model, mut widths) = ("", None);
                 for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
                     match k {
                         "task" => info.task = dec(v),
@@ -2301,10 +2305,14 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                         "hist" => info.hist_mb = v.parse().ok(),
                         "cores" => info.hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
                         "cap" => info.hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
-                        "model" => info.model = parse_model(v),
+                        "model" => model = v,
+                        "widths" => widths = Some(v),
                         "wait" => info.wait = v == "1",
                         _ => {}
                     }
+                }
+                if !model.is_empty() {
+                    info.model = parse_model(model, widths);
                 }
                 // A client of another protocol (an old server meeting a new client, or the
                 // reverse) must not be half-understood. Without proto= it is protocol 1.
@@ -4418,7 +4426,12 @@ pub(crate) mod tests {
         let key = |k: &str| line.split_whitespace().find_map(|f| f.strip_prefix(k));
         assert_eq!(parse_model(key("model=").unwrap(), key("widths=")), m);
         // A server of v0.4.0 reads `model=` as it always did: three fields a run.
-        assert!(key("model=").unwrap().split(',').all(|r| r.split(':').count() == 3));
+        assert!(
+            key("model=")
+                .unwrap()
+                .split(',')
+                .all(|r| r.split(':').count() == 3)
+        );
     }
 
     #[test]
@@ -4441,7 +4454,10 @@ pub(crate) mod tests {
         // others keep their widths.
         assert_eq!(parse_model("0:0:0:extra", None), vec![]);
         assert_eq!(parse_model("1:2:3:extra", None), vec![]);
-        assert_eq!(parse_model("1:2:3:4,5:6:7", Some("2,3")), vec![(5, 6, 7.0, 3)]);
+        assert_eq!(
+            parse_model("1:2:3:4,5:6:7", Some("2,3")),
+            vec![(5, 6, 7.0, 3)]
+        );
         assert_eq!(parse_model("0:0:4", None), vec![]);
         assert_eq!(parse_model("1:2:NaN,1:2:inf,x:1:1,", None), vec![]);
         // As large as a history line can say, without overflowing.

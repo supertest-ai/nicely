@@ -546,17 +546,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     rc
 }
 
-/// The WANT line's model key: " model=serial:work:spread:workers,..." per run, or nothing.
+/// The WANT line's model keys: " model=serial:work:spread,..." per run, as a v0.4.0 server reads
+/// it, and " widths=workers,..." (0: unknown) beside it, which such a server ignores; or nothing.
 pub(crate) fn model_key(m: &[(u64, u64, f64, usize)]) -> String {
+    if m.is_empty() {
+        return String::new();
+    }
     let runs: Vec<String> = m
         .iter()
-        .map(|(s, p, w, n)| format!("{s}:{p}:{w}:{n}"))
+        .map(|(s, p, w, _)| format!("{s}:{p}:{w}"))
         .collect();
-    if runs.is_empty() {
-        String::new()
-    } else {
-        format!(" model={}", runs.join(","))
-    }
+    let widths: Vec<String> = m.iter().map(|r| r.3.to_string()).collect();
+    format!(" model={} widths={}", runs.join(","), widths.join(","))
 }
 
 /// The most cores a task keeps busy at once over a `PEAK_WINDOW`, from its cumulative CPU time.
@@ -1152,7 +1153,7 @@ pub(crate) mod history {
     }
 
     /// How long each finished run says it takes, as (serial ms, parallel CPU-ms, the cores that
-    /// work was spread over, the workers it had), so the server can expect the longest of `serial + work / width` at the
+    /// work was spread over, the workers it had: 0 without CPU time, unknown), so the server can expect the longest of `serial + work / width` at the
     /// width it grants (Amdahl), never spread wider than that run was. From a run's wall time T and
     /// CPU time C at the cores it kept busy at once (w, its workers or its peak if lower): its CPU
     /// time is at most all parallel work, p = min(C, T·w) (no more than w cores do in T), and the
@@ -1167,8 +1168,9 @@ pub(crate) mod history {
             .filter(|r| r.dur_ms > 0) // a line from before durations were recorded
             .map(|r| {
                 let (t, workers) = (r.dur_ms as f64, r.workers as f64);
+                // Without CPU time, how it spreads at any width is unknown: so is its width.
                 let Some(c) = r.cpu_ms.map(|c| c as f64) else {
-                    return (r.dur_ms, 0, 1.0, r.workers);
+                    return (r.dur_ms, 0, 1.0, 0);
                 };
                 let w = r
                     .peak_mc
