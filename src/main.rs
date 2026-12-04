@@ -286,7 +286,8 @@ fn ancestor(
     is: impl Fn(i32) -> bool,
 ) -> Option<i32> {
     let mut p = pid;
-    for _ in 0..64 {
+    // However deep: a chain without a loop is no longer than the table, so this ends on a loop.
+    for _ in 0..=procs.len() {
         if is(p) {
             return Some(p);
         }
