@@ -50,6 +50,14 @@ impl Env {
     }
 
     fn env(&self, c: &mut Command) {
+        // Nothing inherited from the shell running the tests (NICELY_VERBOSE, NICELY_TEST_*, ...).
+        for (k, _) in std::env::vars_os() {
+            if k.to_str()
+                .is_some_and(|k| k.starts_with("NICELY") || k.starts_with("MISE_"))
+            {
+                c.env_remove(k);
+            }
+        }
         c.env("NICELY", "1")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
@@ -320,4 +328,220 @@ fn status_handed_off_answers_itself_and_a_missing_server_binary_is_named() {
         err.contains("/nonexistent/nicely") && err.contains(&e.server_pid().to_string()),
         "names the binary and the server: {err}"
     );
+}
+
+/// The copy as a version of its own (test-only, debug builds): it reports and serves as `v`.
+fn as_version(e: &Env, c: &mut Command, v: &str) {
+    c.env(
+        "NICELY_TEST_VERSION",
+        format!("{}={v}", canonical(&e.other)),
+    );
+}
+
+#[test]
+fn an_older_client_runs_against_a_running_newer_server_of_its_protocol() {
+    let mut e = Env::new("older-client");
+    let other = e.other.clone();
+    let mut c = Command::new(&other);
+    c.args(["serve", "--pool", "2"]).stderr(Stdio::null());
+    e.env(&mut c);
+    as_version(&e, &mut c, "99.0.0");
+    e.server = Some(c.spawn().unwrap());
+    until("the server's identity", || e.identity().is_some());
+    let out = show(&e, Path::new(NICELY)).output().unwrap();
+    let (args, parent) = ok(&out)
+        .split_once('\n')
+        .map(|(a, p)| (a.to_string(), p.to_string()))
+        .unwrap();
+    assert_eq!(args, "a b||2|unset|");
+    assert!(
+        parent.contains(&*other.display().to_string()),
+        "through its binary: {parent}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "no warnings");
+}
+
+/// Variables the fake mise logs, after its directory and arguments.
+const LOGGED: &[&str] = &[
+    "MISE_AUTO_INSTALL",
+    "MISE_EXEC_AUTO_INSTALL",
+    "MISE_NO_CONFIG",
+    "MISE_NICELY_VERSION",
+    "MISE_CONFIG_FILE",
+    "MISE_ENV",
+    "MISE_DATA_DIR",
+];
+
+impl Env {
+    /// A fake mise (test-only, NICELY_TEST_MISE in debug builds): logs where it ran, its arguments
+    /// and the LOGGED variables to mise.log, then runs `then` (shell).
+    fn mise(&self, then: &str) -> PathBuf {
+        fs::create_dir_all(self.dir.join("home")).unwrap();
+        let mise = self.dir.join("other/mise");
+        let vars: String = LOGGED
+            .iter()
+            .map(|v| format!("echo \"{v}=${{{v}-unset}}\"; "))
+            .collect();
+        script(
+            &mise,
+            &format!(
+                "#!/bin/sh\n{{ pwd; echo \"$*\"; {vars}}} > {}\n{then}\n",
+                self.dir.join("mise.log").display()
+            ),
+        );
+        mise
+    }
+
+    /// The client of this build, running SHOW, with `mise` as the user's mise and a home of its own.
+    fn with_mise(&self, mise: &Path) -> Command {
+        let mut c = show(self, Path::new(NICELY));
+        c.env("NICELY_TEST_MISE", mise)
+            .env("HOME", self.dir.join("home"));
+        c
+    }
+
+    /// Runs `c`, which must start a server and run governed with nothing on stderr; returns the
+    /// started server's identity.
+    fn started(&self, c: &mut Command) -> serde_json::Value {
+        let out = c.output().unwrap();
+        assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        self.identity().expect("a server")
+    }
+}
+
+#[test]
+fn a_default_nicely_newer_than_the_client_starts_the_server_unredirected() {
+    let e = Env::new("default");
+    let mise = e.mise(&format!("echo {}", canonical(&e.other)));
+    let mut c = e.with_mise(&mise);
+    as_version(&e, &mut c, "99.0.0");
+    // A project's mise settings in the task's environment, and one mise needs to find its installs.
+    c.env("MISE_NICELY_VERSION", "0.0.1")
+        .env("MISE_CONFIG_FILE", "/project/mise.toml")
+        .env("MISE_ENV", "ci")
+        .env("MISE_NO_CONFIG", "1")
+        .env("MISE_DATA_DIR", "/data");
+    let id = e.started(&mut c);
+    assert_eq!(id["exe"], canonical(&e.other));
+    assert_eq!(id["version"], "99.0.0");
+    let log = fs::read_to_string(e.dir.join("mise.log")).unwrap();
+    assert_eq!(
+        log,
+        format!(
+            "{}\nwhich nicely\nMISE_AUTO_INSTALL=false\nMISE_EXEC_AUTO_INSTALL=false\n\
+             MISE_NO_CONFIG=unset\nMISE_NICELY_VERSION=unset\nMISE_CONFIG_FILE=unset\nMISE_ENV=unset\n\
+             MISE_DATA_DIR=/data\n",
+            canonical(&e.dir.join("home"))
+        )
+    );
+}
+
+#[test]
+fn a_default_no_newer_than_the_client_isnt_used() {
+    let e = Env::new("same");
+    let mise = e.mise(&format!("echo {}", canonical(&e.other)));
+    let id = e.started(&mut e.with_mise(&mise));
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+}
+
+#[test]
+fn without_a_default_the_client_starts_its_own_server() {
+    let e = Env::new("no-default");
+    let missing = e.with_mise(Path::new("/nonexistent/mise"));
+    for (what, mut c) in [
+        ("no mise", missing),
+        ("not installed", e.with_mise(&e.mise("exit 1"))),
+        (
+            "two lines",
+            e.with_mise(&e.mise(&format!("echo {0}; echo {0}", canonical(&e.other)))),
+        ),
+        ("not executable", e.with_mise(&e.mise("echo /etc/hosts"))),
+    ] {
+        as_version(&e, &mut c, "99.0.0");
+        let id = e.started(&mut c);
+        assert_eq!(id["exe"], canonical(Path::new(NICELY)), "{what}");
+        // Stop it, for the next case.
+        unsafe { libc::kill(id["pid"].as_i64().unwrap() as i32, libc::SIGTERM) };
+        until("the server leaves", || e.identity().is_none());
+    }
+}
+
+#[test]
+fn a_mise_that_hangs_is_given_up_on() {
+    let e = Env::new("hang");
+    let mut c = e.with_mise(&e.mise("sleep 30"));
+    as_version(&e, &mut c, "99.0.0");
+    c.env("NICELY_TEST_DEADLINE_MS", "300");
+    let id = e.started(&mut c);
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+}
+
+#[test]
+fn a_helper_mise_leaves_holding_its_output_doesnt_hold_up_the_client() {
+    let e = Env::new("helper");
+    // It answers and exits, leaving a process with its stdout open until the test's dir goes.
+    let mise = e.mise(&format!(
+        "echo {}\n(while [ -d {} ]; do sleep 0.05; done) &",
+        canonical(&e.other),
+        e.dir.display()
+    ));
+    let mut c = e.with_mise(&mise);
+    as_version(&e, &mut c, "99.0.0");
+    c.env("NICELY_TEST_DEADLINE_MS", "30000");
+    let t = Instant::now();
+    let id = e.started(&mut c);
+    assert_eq!(id["exe"], canonical(&e.other));
+    assert!(
+        t.elapsed() < Duration::from_secs(30),
+        "not held up to the deadline"
+    );
+}
+
+/// A client asked to run `touch ran` on `sock` must refuse: nothing runs, exit 70, and stderr names
+/// the path and the limit.
+fn refuses_socket_path(e: &Env, sock: &str) {
+    let out = e
+        .nicely(Path::new(NICELY), &["--", "touch", "ran"])
+        .env("NICELY_SOCK", sock)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{err}");
+    assert!(!e.dir.join("ran").exists(), "the task must not run: {err}");
+    let sun = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
+    assert_eq!(
+        err,
+        format!(
+            "nicely: the socket path {sock} is {} bytes, but a socket path must be under {sun}: \
+             shorten NICELY_SOCK or XDG_RUNTIME_DIR\n",
+            sock.len()
+        )
+    );
+}
+
+#[test]
+fn a_socket_path_too_long_fails_closed() {
+    let e = Env::new("long");
+    let sun = std::mem::size_of_val(&unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path);
+    let base = format!("{}/", e.dir.display());
+    refuses_socket_path(&e, &format!("{base}{}", "x".repeat(sun - base.len())));
+    // A name longer than a file name may be: creating anything beside it would fail.
+    refuses_socket_path(&e, &format!("{base}{}", "x".repeat(300)));
+}
+
+#[test]
+fn version_prints_this_binary_and_takes_no_arguments() {
+    let e = Env::new("version");
+    let out = ok(&e
+        .nicely(Path::new(NICELY), &["--version"])
+        .output()
+        .unwrap());
+    assert_eq!(out, format!("nicely {}", env!("CARGO_PKG_VERSION")));
+    let out = e
+        .nicely(Path::new(NICELY), &["--version", "--", "touch", "ran"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64));
+    assert!(out.stdout.is_empty() && !e.dir.join("ran").exists());
 }
