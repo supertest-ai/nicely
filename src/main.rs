@@ -1290,14 +1290,20 @@ impl Server {
         head_at: Option<Instant>,
     ) -> events::Decision {
         let w = &self.tasks[&id].want;
-        let used = self.used(id);
+        // The limits the admission path applied: EASY and group cap at the history's limit and the
+        // pool; FIFO (`pool::fit`) takes no history, and its pool includes the reserve it may use.
+        let (used, pool) = if self.easy {
+            (self.used(id), self.pool)
+        } else {
+            (w.cpu_max, self.pool + self.credit(id))
+        };
         let cap_reason = if width < ctx.cap.min(ctx.room_cpus) {
             "memory_funded"
         } else if used < w.cpu_max && ctx.cap == used {
             "history_peak"
         } else if ctx.cap == w.cpu_max && w.cpu_max < self.ctl.nominal {
             "declared"
-        } else if ctx.cap == self.pool && self.pool < self.ctl.nominal {
+        } else if ctx.cap == pool && self.pool < self.ctl.nominal {
             "pool"
         } else {
             "none"
