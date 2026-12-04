@@ -52,7 +52,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::mpsc;
 use std::thread;
@@ -2744,6 +2744,27 @@ fn tokens(
     }
 }
 
+/// Whether `parent` (NICELY_PARENT, `n<pid>.sock`) is the socket of a task we run under: its
+/// wrapper is our ancestor. An ancestor predates us, so a later process reusing a dead wrapper's
+/// pid isn't taken for it. `procs`: `proc_table`.
+fn under_task(parent: &Path, procs: &HashMap<i32, (i32, f64, u64, i32)>) -> bool {
+    let wrapper = parent.file_name().and_then(|n| {
+        n.to_str()?
+            .strip_prefix('n')?
+            .strip_suffix(".sock")?
+            .parse::<i32>()
+            .ok()
+    });
+    let mut p = unsafe { libc::getppid() };
+    while p > 0 {
+        if Some(p) == wrapper {
+            return true;
+        }
+        p = procs.get(&p).map_or(0, |e| e.0);
+    }
+    false
+}
+
 /// `cpus`: the CPUs available (the test machine's, when fixed).
 fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
     let t0 = Instant::now();
@@ -2752,15 +2773,15 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(cpus);
     // A process that outlived its task still has NICELY_PARENT: lease from the server instead, and
-    // say so. (The task's nested server takes a connection that sends nothing as a bad request.)
+    // say so. However busy the task's socket, a task we run under is alive.
     let parent = std::env::var_os("NICELY_PARENT");
     let stale = parent
         .as_ref()
-        .is_some_and(|p| UnixStream::connect(p).is_err());
+        .is_some_and(|p| !under_task(Path::new(p), &proc_table()));
     if stale {
         eprintln!(
             "nicely: no task serves NICELY_PARENT={}: asking the server instead",
-            std::path::Path::new(parent.as_ref().unwrap()).display()
+            Path::new(parent.as_ref().unwrap()).display()
         );
     }
     // Named after the enclosing task's socket: that task removes it when it ends, whatever
@@ -2819,23 +2840,21 @@ fn run(n: usize, class: &str, cmd: &[String], cpus: usize) -> i32 {
 /// Runs the command, reports it, passes signals on, says DONE at exit.
 ///
 /// With `own_group`, the command leads a process group of its own, and the signals we get go to
-/// that group. If the command dies by a signal we didn't pass on, it was cancelled: the rest of
-/// its group is sent SIGTERM before DONE, so nothing it started outlives its grant.
+/// that group. If the command was killed by a signal that cancels (SIGKILL, SIGTERM, SIGINT,
+/// SIGHUP, SIGQUIT) and that we didn't pass on, its task was cancelled: the rest of its group is
+/// sent SIGTERM before DONE, so nothing it started outlives its grant.
 ///
-/// Without, the command joins our group (an enclosing task's), where the task's own signals reach
-/// it, so we mustn't pass those on again. If we lead the group we can't leave it: we catch nothing,
-/// and a signal at us alone ends us, so the wrapper above, seeing its task's process killed by a
-/// signal it didn't send, stops the group. Otherwise we leave the group once the command is in it,
-/// and pass on to the command what still reaches us, which is then only what's sent to us.
+/// Without, the command joins our group (an enclosing task's) and we catch nothing: a signal at
+/// the group reaches it once, from the kernel, and one at us alone takes its default action on us
+/// while the command carries on inside the task, whose teardown owns it.
 pub(crate) fn supervise(
     mut c: Command,
     own_group: bool,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
 ) -> (i32, bool) {
-    let lead = unsafe { libc::getpgrp() == libc::getpid() };
     // Caught from before it starts, so a signal while it does is passed on, not lost.
-    let mut signals = (own_group || !lead).then(|| {
+    let mut signals = own_group.then(|| {
         signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap()
     });
     if own_group {
@@ -2845,9 +2864,6 @@ pub(crate) fn supervise(
         eprintln!("nicely: {:?}: {e}", c.get_program());
         exit(127)
     });
-    if !own_group && !lead {
-        unsafe { libc::setpgid(0, 0) };
-    }
     let pgid = child.id() as i32;
     report(&format!("PGID {pgid}"));
     on_spawn(pgid);
@@ -2858,17 +2874,17 @@ pub(crate) fn supervise(
     thread::spawn(move || {
         for sig in signals.iter_mut().flat_map(|s| s.forever()) {
             told.store(true, std::sync::atomic::Ordering::Relaxed);
-            if own_group {
-                unsafe { libc::killpg(pgid, sig) };
-            } else {
-                unsafe { libc::kill(pgid, sig) };
-            }
+            unsafe { libc::killpg(pgid, sig) };
         }
     });
     let status = child.wait().unwrap();
     // Told before it exited: a signal after that (while it says DONE) came too late to matter.
     let stopped = stopped.load(std::sync::atomic::Ordering::Relaxed);
-    if own_group && status.signal().is_some() && !stopped {
+    let cancelled = matches!(
+        status.signal(),
+        Some(libc::SIGKILL | libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGQUIT)
+    );
+    if own_group && cancelled && !stopped {
         unsafe { libc::killpg(pgid, libc::SIGTERM) };
     }
     report("DONE");
