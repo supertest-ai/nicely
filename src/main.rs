@@ -5485,6 +5485,19 @@ pub(crate) mod tests {
         assert_eq!(clamped[0]["cap_reason"], "pool", "{clamped:?}");
         assert_eq!(clamped[0]["cpus_nominal"], 8, "{clamped:?}");
         out.extend(clamped);
+        // FIFO clamps a minimum whose memory the budget can't fund (2 × 600 MB in 1000): memory,
+        // not the machine, holds it to its minimum.
+        let (mut s, mut p) = (server(8, 0), vec![]);
+        s.mem_budget = 1000;
+        add_task(&mut s, &mut p, 1, 1, range(2, 8, 600), 30, None);
+        let funded = decided(s, "budget");
+        assert_eq!(
+            (&funded[0]["width"], &funded[0]["mem_mb"]),
+            (&serde_json::json!(2), &serde_json::json!(1000)),
+            "{funded:?}"
+        );
+        assert_eq!(funded[0]["cap_reason"], "memory_funded", "{funded:?}");
+        out.extend(funded);
         // FIFO: simultaneous arrivals share what is free.
         let (mut s, mut p) = (server(8, 0), vec![]);
         for id in 1..=3 {
