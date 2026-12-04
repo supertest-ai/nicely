@@ -1964,23 +1964,12 @@ impl Server {
     }
 
     fn open_fifo(&mut self, id: u64, granted: usize) -> io::Result<()> {
-        let dir = runtime_dir();
-        let path = dir.join(format!("l{id}.fifo"));
-        let _ = std::fs::remove_file(&path);
-        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut fifo = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)?;
+        let path = runtime_dir().join(format!("l{id}.fifo"));
+        let fifo = token_fifo(&path, granted)?;
         let probe = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&path)?;
-        fifo.write_all(&vec![b'+'; granted - 1])?;
         let l = self.leases.get_mut(&id).unwrap();
         writeln!(l.stream, "GRANT {granted} {}", path.display())?;
         l.granted = granted;
@@ -2629,6 +2618,23 @@ fn try_leave(sock: &std::path::Path, door: &Door) -> Option<Option<File>> {
     Some(start)
 }
 
+/// A jobserver fifo at `path` holding `tokens` minus the implicit one. The returned read+write,
+/// nonblocking handle keeps its bytes alive while it's open.
+fn token_fifo(path: &std::path::Path, tokens: usize) -> io::Result<File> {
+    let _ = std::fs::remove_file(path);
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut fifo = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    fifo.write_all(&vec![b'+'; tokens - 1])?;
+    Ok(fifo)
+}
+
 // ---------------------------------------------------------------- client
 
 fn connect() -> UnixStream {
@@ -2659,9 +2665,25 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     }
 }
 
+/// Where a `nicely run`'s tokens come from.
+enum Tokens {
+    /// A lease from the server: its connection (PGID and DONE go up it), tokens and fifo.
+    Lease(UnixStream, usize, String),
+}
+
+/// Gets `nicely run`'s tokens: `ask` requests a lease from the server.
+fn tokens(
+    n: usize,
+    class: &str,
+    ask: impl FnOnce(usize, &str) -> (UnixStream, usize, String),
+) -> Tokens {
+    let (s, granted, path) = ask(n, class);
+    Tokens::Lease(s, granted, path)
+}
+
 fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
     let t0 = Instant::now();
-    let (s, granted, path) = request(n, class);
+    let Tokens::Lease(s, granted, path) = tokens(n, class, request);
     if std::env::var_os("NICELY_VERBOSE").is_some() {
         eprintln!(
             "nicely: granted {granted}/{n} ({class}) after {:?}: {path}",
