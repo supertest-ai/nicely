@@ -705,7 +705,7 @@ fn a_server_records_its_version_and_settings_once_when_it_starts() {
     assert_eq!(v["governed_share_floor"], 4, "{v}");
     assert_eq!(v["baseline"], 0.0, "{v}");
     assert_eq!(v["idle_exit_s"], serde_json::Value::Null, "{v}");
-    // The pool it starts with (the machine less the reserve), and why.
-    assert_eq!(v["cpus_pool"], 7, "{v}");
+    // The pool it starts with (the whole machine: the reserve is on top), and why.
+    assert_eq!(v["cpus_pool"], 8, "{v}");
     assert_eq!(v["pool_reason"], "nominal", "{v}");
 }

@@ -101,7 +101,7 @@ follow):
 `version`, `protocol`, `pid`; the settings it serves with: `sched` (`fifo`, `easy` or `group`),
 `feedback`, `reserve`, `baseline`, `mem_budget_mb`, `cpus_nominal`, `governed_share_floor`,
 `idle_exit_s` (null: never); and the controller's constants: `shrink_dwell_s`, `grow_dwell_s`,
-`band`, `ema_alpha`.
+`band`, `ema_alpha`; and the pool it starts with, `cpus_pool`, with its `pool_reason` (as in a sample).
 
 ## Queries (DuckDB)
 

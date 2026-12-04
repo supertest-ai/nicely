@@ -1881,6 +1881,7 @@ impl Server {
             "idle_exit_s": self.idle_exit.map(|d| d.as_secs_f64()),
             "shrink_dwell_s": SHRINK_DWELL, "grow_dwell_s": GROW_DWELL, "band": BAND,
             "ema_alpha": EMA_ALPHA,
+            "cpus_pool": self.pool, "pool_reason": self.ctl.why(self.pool),
         })
     }
 
