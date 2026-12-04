@@ -2629,13 +2629,90 @@ fn token_fifo(path: &std::path::Path, tokens: usize) -> io::Result<File> {
     if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut fifo = OpenOptions::new()
+    let filled = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    fifo.write_all(&vec![b'+'; tokens - 1])?;
-    Ok(fifo)
+        .open(path)
+        .and_then(|mut f| f.write_all(&vec![b'+'; tokens - 1]).map(|()| f));
+    if filled.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    filled
+}
+
+/// MAKEFLAGS for the jobserver fifo at `path`. MAKEFLAGS is split on whitespace (GNU Make cuts
+/// `fifo:PATH` at a space, and Cargo then runs a jobserver of its own), so a path with any is
+/// passed instead as an inherited descriptor, in the spellings GNU Make (`--jobserver-fds` before
+/// 4.2) and the `jobserver` crate read. The handle must stay open until the command has started.
+fn jobserver_flags(path: &std::path::Path) -> io::Result<(String, Option<File>)> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if !bytes.iter().any(u8::is_ascii_whitespace) {
+        return Ok((format!("-j --jobserver-auth=fifo:{}", path.display()), None));
+    }
+    let f = OpenOptions::new().read(true).write(true).open(path)?;
+    let n = f.as_raw_fd();
+    if unsafe { libc::fcntl(n, libc::F_SETFD, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        format!("-j --jobserver-fds={n},{n} --jobserver-auth={n},{n}"),
+        Some(f),
+    ))
+}
+
+/// The cleanup owner of a private jobserver, for when `nicely run` can't clean up itself (SIGKILL,
+/// or a command that can't start): a forked process leading a process group of its own, which the
+/// command joins. It waits on a pipe from `nicely run`. A byte means the command finished; end of
+/// file without one means `nicely run` died, so it stops the group (SIGTERM, as the server does to
+/// a lease whose client vanished). Either way it removes the fifo. It ignores the signals
+/// `nicely run` forwards to the group. Returns its pid (the group) and the pipe's write end.
+fn guardian(fifo: &std::path::Path) -> io::Result<(i32, File)> {
+    use std::os::unix::io::FromRawFd;
+    let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Neither end leaks into the command: its copy would keep the pipe open after we die.
+    for fd in fds {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // `nicely run` has no other threads yet, and the child makes only async-signal-safe calls.
+    match unsafe { libc::fork() } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => unsafe {
+            libc::setpgid(0, 0);
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+            libc::close(fds[1]);
+            // Hold none of the caller's pipes open (a `$(nicely run ...)` waits for their end).
+            for fd in 0..3 {
+                libc::close(fd);
+            }
+            let mut b = 0u8;
+            let n = loop {
+                let n = libc::read(fds[0], (&raw mut b).cast(), 1);
+                if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break n;
+                }
+            };
+            if n != 1 {
+                libc::killpg(libc::getpid(), libc::SIGTERM);
+            }
+            libc::unlink(path.as_ptr());
+            libc::_exit(0)
+        },
+        pid => {
+            // Both sides set the group, so the command can join it whoever runs first.
+            unsafe {
+                libc::setpgid(pid, pid);
+                libc::close(fds[0]);
+            }
+            Ok((pid, unsafe { File::from_raw_fd(fds[1]) }))
+        }
+    }
 }
 
 // ---------------------------------------------------------------- client
@@ -2677,21 +2754,21 @@ enum Tokens {
 }
 
 /// Gets `nicely run`'s tokens. Inside a governed task (`parent`) they're its own: up to `n`, never
-/// more than the enclosing task's grant, with no lease. The task's grant and history already cover
+/// more than `bound` (the enclosing task's grant, else the available cores), with no lease. The task's grant and history already cover
 /// its process tree, and queueing at the server while that task holds CPUs is hold-and-wait.
 /// Otherwise `ask` requests a lease from the server.
 fn tokens(
     n: usize,
     class: &str,
     parent: bool,
-    enclosing: Option<usize>,
+    bound: usize,
     ask: impl FnOnce(usize, &str) -> (UnixStream, usize, String),
 ) -> Tokens {
     if !parent {
         let (s, granted, path) = ask(n, class);
         return Tokens::Lease(s, granted, path);
     }
-    let n = enclosing.map_or(n, |c| n.min(c.max(1)));
+    let n = n.min(bound.max(1));
     let dir = runtime_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("r{}.fifo", std::process::id()));
@@ -2707,12 +2784,25 @@ fn tokens(
 fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
     let t0 = Instant::now();
     let parent = std::env::var_os("NICELY_PARENT").is_some();
-    let enclosing = std::env::var("NICELY_CPUS")
+    let bound = std::env::var("NICELY_CPUS")
         .ok()
-        .and_then(|v| v.parse().ok());
-    let (lease, private, granted, path) = match tokens(n, class, parent, enclosing, request) {
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
+    let (lease, _private, granted, path) = match tokens(n, class, parent, bound, request) {
         Tokens::Lease(s, granted, path) => (Some(s), None, granted, PathBuf::from(path)),
         Tokens::Private(f, granted, path) => (None, Some(f), granted, path),
+    };
+    let guard = if lease.is_some() {
+        None
+    } else {
+        match guardian(&path) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                eprintln!("nicely: cannot start the jobserver's cleanup: {e}");
+                exit(70)
+            }
+        }
     };
     if std::env::var_os("NICELY_VERBOSE").is_some() {
         eprintln!(
@@ -2721,7 +2811,13 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
             path.display()
         );
     }
-    let flags = format!("-j --jobserver-auth=fifo:{}", path.display());
+    let (flags, _fd) = jobserver_flags(&path).unwrap_or_else(|e| {
+        eprintln!(
+            "nicely: cannot open the jobserver at {}: {e}",
+            path.display()
+        );
+        exit(70) // a guardian sees us go and removes a private fifo
+    });
     let mut c = Command::new(&cmd[0]);
     c.args(&cmd[1..])
         .env("MAKEFLAGS", &flags)
@@ -2730,6 +2826,7 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
         .env("NICELY_GRANTED", granted.to_string());
     let rc = supervise(
         c,
+        guard.as_ref().map_or(0, |g| g.0),
         |_| {},
         |line| {
             if let Some(s) = &lease {
@@ -2738,26 +2835,32 @@ fn run(n: usize, class: &str, cmd: &[String]) -> i32 {
         },
     )
     .0;
-    if private.is_some() {
-        let _ = std::fs::remove_file(&path);
+    if let Some((pid, mut done)) = guard {
+        // Finished: it removes the fifo and leaves the group alone. Waited for, so the fifo is
+        // gone once we return.
+        let _ = done.write_all(b"D");
+        drop(done);
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
     }
     rc
 }
 
-/// Runs the command in its own process group, reports it, forwards signals, says DONE at exit.
+/// Runs the command in its own process group (or `group`, if not 0), reports it, forwards signals,
+/// says DONE at exit.
 pub(crate) fn supervise(
     mut c: Command,
+    group: i32,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
 ) -> (i32, bool) {
     // Caught from before it starts, so a signal while it does is passed on, not lost.
     let mut signals =
         signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
-    let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
+    let mut child = c.process_group(group).spawn().unwrap_or_else(|e| {
         eprintln!("nicely: {:?}: {e}", c.get_program());
         exit(127)
     });
-    let pgid = child.id() as i32;
+    let pgid = if group == 0 { child.id() as i32 } else { group };
     report(&format!("PGID {pgid}"));
     on_spawn(pgid);
 
@@ -4210,6 +4313,7 @@ pub(crate) mod tests {
                 c.arg("30");
                 c
             },
+            0,
             |_| {},
             |line| {
                 if line.starts_with("PGID ") {
@@ -4230,6 +4334,7 @@ pub(crate) mod tests {
         let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
         let (rc, stopped) = supervise(
             Command::new("true"),
+            0,
             |_| {},
             |line| {
                 if line == "DONE" {

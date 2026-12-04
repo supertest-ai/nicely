@@ -1555,6 +1555,7 @@ fn a_killed_nicely_run_inside_a_task_leaves_nothing_running_or_behind() {
         format!("{NICELY} run -n 2 -- sh -c 'echo $$ > cmd; exec ./hold' & echo $! > run; wait");
     let outer = e
         .nicely(&["--cpus", "2", "--", "sh", "-c", &script])
+        .stderr(Stdio::null()) // the shell reports its killed job
         .spawn()
         .unwrap();
     let cmd = e.pid("cmd");
@@ -1587,7 +1588,8 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
         (e.read("missing"), e.read("huge")),
         ("127".into(), "0".into())
     );
-    assert_eq!(fifos(&e.dir), Vec::<PathBuf>::new());
+    // A command that can't start ends `nicely run` at once; its guardian removes the fifo.
+    until("no fifo left", || fifos(&e.dir).is_empty().then_some(()));
 }
 
 #[test]

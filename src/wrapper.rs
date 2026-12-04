@@ -472,7 +472,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let reaped_cpu_before = reaped_cpu_ms();
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
-    let (mut rc, stopped) = supervise(c, watch, |line| up.send(line));
+    let (mut rc, stopped) = supervise(c, 0, watch, |line| up.send(line));
     let dur_ms = started.elapsed().as_millis() as u64;
     // Before this wrapper reaps any child of its own (systemctl, below).
     let reaped_cpu = reaped_cpu_ms().saturating_sub(reaped_cpu_before);
