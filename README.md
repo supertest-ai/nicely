@@ -118,7 +118,9 @@ the whole machine is doing.
   - `--baseline B` ignores B cores of competing outside load, the machine's own idle noise.
     Measure it with `nicely sample [SECS]` while nothing governed runs: it reports competing cores
     each second, as feedback counts them, then the median and p90. It can't see governed work (it
-    has no view of the server's jobserver leases), so any that runs meanwhile counts as competing.
+    has no view of the server's jobserver leases), so any that runs meanwhile counts as outside
+    load: competing at the default QoS, as nicely starts it, or yielding if it runs at background
+    QoS.
     A baseline measured with 0.4.1 or earlier counted all busy cores, background work included:
     measure it again.
   - New memory grants pause while the OS reports memory pressure (macOS: critical; Linux: PSI memory
@@ -203,6 +205,8 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 - `nicely status --json`: one snapshot with stable field names (`schema` is versioned).
   `cpus_outside` is all busy cores outside governed work; `cpus_competing` is the part of it that
   competes for CPU (on macOS, less background-QoS work), which the feedback loop sizes the pool by.
+  Both are smoothed and less `--baseline`: 5 busy outside cores with `--baseline 2` settle near 3.
+  A server older than `cpus_competing` omits it; read `cpus_outside` in its place.
 
 ### Environment
 
