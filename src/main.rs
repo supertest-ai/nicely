@@ -7,9 +7,11 @@
 //! is a private fifo holding the lease's tokens minus the implicit one. The server rebalances
 //! leases every tick by weight (interactive 4, gate 2, background 1): it tops up leases below their
 //! share from free pool tokens and takes back only *free* tokens (never kills) from leases above it.
-//! Each pass schedules tasks, then leases. Behind a task head reserved under `--sched easy|group`,
-//! a non-interactive lease (no known end) takes only what the head's minimum leaves at its
-//! reservation, less what other leases took in that pass, so it never delays the head.
+//! Leases and tasks share one order (class, then arrival). Each pass admits the waiting leases
+//! ahead of the task queue's head, then schedules tasks, then the other leases. Behind a task head
+//! reserved under `--sched easy|group`, a lease (no known end) is admitted, or grows, only into
+//! what the head's minimum leaves at its reservation, less what other leases took in that pass, so
+//! it never delays the head; only an interactive lease starting on credit may.
 //! When the client's socket closes the server reclaims every token the lease had, deletes the fifo,
 //! and, if the client did not say DONE (crash, kill -9), SIGTERMs the command's process group.
 //! Inside a governed task (NICELY_PARENT) `nicely run` sends no request: it runs `cmd` with a
