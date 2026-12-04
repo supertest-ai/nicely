@@ -107,6 +107,7 @@ fn every_profile_in_the_corpus_parses_to_the_same_command() {
             .arg("--")
             .args(*cmd)
             .env_remove("NICELY")
+            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
             .output()
             .unwrap();
@@ -148,6 +149,7 @@ fn off_caps_cpus_and_scales_per_worker_memory() {
                 "{mem}",
             ])
             .env_remove("NICELY")
+            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
             .env("NICELY_TEST_MACHINE", machine)
             .output()
             .unwrap();
@@ -179,6 +181,7 @@ fn off_the_wrapper_becomes_the_command_same_pid() {
     let child = Command::new(NICELY)
         .args(["--cpus", "2", "--", "sh", "-c", "echo $$"])
         .env_remove("NICELY")
+        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -199,6 +202,7 @@ fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
             "trap 'exit 42' TERM; echo ready; while :; do sleep 0.05; done",
         ])
         .env_remove("NICELY")
+        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

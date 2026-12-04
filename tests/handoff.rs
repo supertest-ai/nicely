@@ -51,6 +51,7 @@ impl Env {
 
     fn env(&self, c: &mut Command) {
         c.env("NICELY", "1")
+            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
