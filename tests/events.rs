@@ -292,6 +292,30 @@ fn a_tasks_cpu_time_is_recorded_shown_live_and_learned() {
         cpu + 30 >= shell && cpu <= shell + 200,
         "recorded {cpu} ms, the shell counted {shell} ms: {v}"
     );
+    // Its history has the most cores it kept busy at once (milli-cores), never below its average.
+    let dir = e.dir.join("nicely/mem");
+    let f = fs::read_dir(&dir)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("burn-")
+        })
+        .expect("history for burn");
+    let line = fs::read_to_string(f).unwrap();
+    let n: Vec<u64> = line
+        .split_whitespace()
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let [_, _, dur, cpu, peak] = n[..] else {
+        panic!("history line {line:?}")
+    };
+    assert!(
+        peak >= cpu * 1000 / dur.max(1),
+        "peak {peak} below the average: {line:?}"
+    );
 
     // The next run of the same task: its CPU time shows while it runs, with what history learned.
     // It spins until `go` exists, which the guard writes however the test ends.

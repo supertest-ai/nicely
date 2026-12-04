@@ -670,6 +670,7 @@ struct TaskInfo {
     hist_mb: Option<usize>,
     /// The history's average cores (the most a recent run used, plus a quarter).
     hist_cores: Option<f64>,
+    hist_cap: Option<f64>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
     wait: bool,
 }
@@ -3583,12 +3584,14 @@ pub(crate) mod tests {
         add_task(s, peers, id, 1, want, est, None);
         let t = s.tasks.get_mut(&id).unwrap();
         t.group = group.into();
-        t.info.hist_cores = cores;
+        // Its history's average cores, and as its limit the same (its peak, stopped short of a
+        // width). A test of the difference sets them apart.
+        (t.info.hist_cores, t.info.hist_cap) = (cores, cores);
         s.join_group(id);
     }
 
     #[test]
-    fn an_elastic_head_starts_now_at_what_is_free_when_that_finishes_sooner() {
+    fn an_elastic_head_starts_now_at_what_is_free() {
         let (mut s, mut p) = (grouped(8), vec![]);
         group_task(&mut s, &mut p, 1, 1, "A", 6, 60, Some(0)); // 6 CPUs for another minute
         elastic(&mut s, &mut p, 2, "B", (2, 8), 10, Some(8.0)); // its minimum fits the 2 free
@@ -3608,6 +3611,11 @@ pub(crate) mod tests {
         assert_eq!((head, need.map(|g| g.cpus)), (2, Some(8)));
         assert!(at.is_some(), "B is reserved for when A ends");
         assert_eq!(s.tasks[&2].blocked.as_ref().unwrap().0, "cpu");
+        // Its row agrees with its reason: it starts once its minimum fits.
+        let snap = s.snapshot();
+        let b = snap.queue.iter().find(|t| t.id == 2).unwrap();
+        assert_eq!(b.need_cpus, 2);
+        assert!(b.why.as_deref().unwrap().contains("needs 2 CPUs"));
     }
 
     #[test]
@@ -3647,6 +3655,51 @@ pub(crate) mod tests {
         s.schedule_tasks();
         assert_eq!(s.tasks[&1].grant, Some(pool::Grant { cpus: 3, mem: 300 }));
         assert_eq!(s.tasks[&2].grant, Some(pool::Grant { cpus: 4, mem: 400 }));
+    }
+
+    #[test]
+    fn a_task_with_no_known_limit_is_not_capped_by_its_average() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, Some(2.5));
+        s.tasks.get_mut(&1).unwrap().info.hist_cap = None; // it kept every worker busy at once
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(8));
+    }
+
+    /// Starts `id` now at `cpus`, as the scheduler would have.
+    fn started(s: &mut Server, id: u64, cpus: usize, at: Instant) {
+        let t = s.tasks.get_mut(&id).unwrap();
+        let mem = t.want.mem_fixed + cpus * t.want.mem_per_worker;
+        (t.grant, t.started) = (Some(pool::Grant { cpus, mem }), Some(at));
+        s.free -= cpus as isize;
+    }
+
+    #[test]
+    fn a_running_task_is_expected_to_end_as_its_width_says() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        // 10 s at the 8 cores it uses; started at 2, it takes 40 s.
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, Some(8.0));
+        started(&mut s, 1, 2, Instant::now());
+        group_task(&mut s, &mut p, 2, 1, "A", 8, 10, None); // head: when A ends, at 40 s
+        group_task(&mut s, &mut p, 3, 1, "B", 6, 20, None); // ends at 20 s: before then
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+        assert!(running(&s, 3), "C ends before the head's reservation");
+    }
+
+    #[test]
+    fn cpus_released_at_one_moment_count_together() {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let at = Instant::now();
+        for id in [1, 2] {
+            elastic(&mut s, &mut p, id, "A", (3, 3), 10, None);
+            started(&mut s, id, 3, at); // both end at 10 s: 6 back at once
+        }
+        elastic(&mut s, &mut p, 3, "A", (4, 6), 30, None); // head: 6 of the 8 then, 2 spare
+        group_task(&mut s, &mut p, 4, 1, "B", 2, 0, None); // unknown duration: only the spare
+        s.schedule_tasks();
+        assert!(!running(&s, 3));
+        assert!(running(&s, 4), "the head leaves 2 of the 8 back at 10 s");
     }
 
     #[test]

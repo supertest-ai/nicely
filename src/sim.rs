@@ -194,6 +194,7 @@ pub(crate) fn scenario(
                 killed: false,
                 dur_ms: (wall * 1000.0) as u64,
                 cpu_ms: Some((cpu * 1000.0) as u64),
+                peak_mc: None,
             });
             let h = hist.get_mut(spec.name).unwrap();
             if h.len() > 10 {
