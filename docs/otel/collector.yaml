@@ -54,7 +54,10 @@ processors:
             keep_keys(log.attributes, ["t", "kind", "task", "run", "group", "class", "cpus_min",
             "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms", "est_mem_mb", "ran",
             "width", "mem_mb", "enforce", "backfill", "wait_ms", "wait_by", "start_ms",
-            "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed"])
+            "duration_ms", "peak_mb", "cpu_ms", "exit", "oom", "clean", "reclaimed", "arrival_ms",
+            "free_at_grant", "pool_at_grant", "share", "cap", "cap_reason", "room_cpus",
+            "room_mem_mb", "mem_budget_mb", "cpus_nominal", "pred_ms_at_width", "pred_ms_at_min",
+            "knee", "head_reserved_ms", "backfill_kind", "peak_mc", "hist_cap"])
             where log.attributes["kind"] == "task"
           - >-
             keep_keys(log.attributes, ["t", "kind", "group", "run", "class"])
@@ -67,10 +70,16 @@ processors:
             keep_keys(log.attributes, ["t", "kind", "cpus_nominal", "cpus_pool", "cpus_granted",
             "cores_busy", "cores_ours", "cores_outside", "cores_yielding", "mem_budget_mb",
             "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct", "pressure", "mem_backstop",
-            "running", "queued"])
+            "running", "queued", "pool_target", "pool_reason", "cores_competing_ema", "pool_dwell"])
             where log.attributes["kind"] == "sample"
-          # server_start and any other kind: just t and kind.
-          - keep_keys(log.attributes, ["t", "kind"]) where log.attributes["kind"] == "server_start" or log.attributes["kind"] == "other"
+          - >-
+            keep_keys(log.attributes, ["t", "kind", "version", "protocol", "pid", "sched",
+            "feedback", "reserve", "baseline", "mem_budget_mb", "cpus_nominal",
+            "governed_share_floor", "idle_exit_s", "shrink_dwell_s", "grow_dwell_s", "band",
+            "ema_alpha"])
+            where log.attributes["kind"] == "server_start"
+          # Any other kind: just t and kind.
+          - keep_keys(log.attributes, ["t", "kind"]) where log.attributes["kind"] == "other"
           # A value of any other type or value goes too, so no field can carry a label.
           - delete_key(log.attributes, "task") where not IsString(log.attributes["task"])
           - delete_key(log.attributes, "run") where not IsString(log.attributes["run"])
@@ -106,6 +115,38 @@ processors:
           - delete_key(log.attributes, "psi_cpu_pct") where not (IsInt(log.attributes["psi_cpu_pct"]) or IsDouble(log.attributes["psi_cpu_pct"]))
           - delete_key(log.attributes, "running") where not (IsInt(log.attributes["running"]) or IsDouble(log.attributes["running"]))
           - delete_key(log.attributes, "queued") where not (IsInt(log.attributes["queued"]) or IsDouble(log.attributes["queued"]))
+          - delete_key(log.attributes, "arrival_ms") where not (IsInt(log.attributes["arrival_ms"]) or IsDouble(log.attributes["arrival_ms"]))
+          - delete_key(log.attributes, "free_at_grant") where not (IsInt(log.attributes["free_at_grant"]) or IsDouble(log.attributes["free_at_grant"]))
+          - delete_key(log.attributes, "pool_at_grant") where not (IsInt(log.attributes["pool_at_grant"]) or IsDouble(log.attributes["pool_at_grant"]))
+          - delete_key(log.attributes, "share") where not (IsInt(log.attributes["share"]) or IsDouble(log.attributes["share"]))
+          - delete_key(log.attributes, "cap") where not (IsInt(log.attributes["cap"]) or IsDouble(log.attributes["cap"]))
+          - delete_key(log.attributes, "room_cpus") where not (IsInt(log.attributes["room_cpus"]) or IsDouble(log.attributes["room_cpus"]))
+          - delete_key(log.attributes, "room_mem_mb") where not (IsInt(log.attributes["room_mem_mb"]) or IsDouble(log.attributes["room_mem_mb"]))
+          - delete_key(log.attributes, "pred_ms_at_width") where not (IsInt(log.attributes["pred_ms_at_width"]) or IsDouble(log.attributes["pred_ms_at_width"]))
+          - delete_key(log.attributes, "pred_ms_at_min") where not (IsInt(log.attributes["pred_ms_at_min"]) or IsDouble(log.attributes["pred_ms_at_min"]))
+          - delete_key(log.attributes, "knee") where not (IsInt(log.attributes["knee"]) or IsDouble(log.attributes["knee"]))
+          - delete_key(log.attributes, "head_reserved_ms") where not (IsInt(log.attributes["head_reserved_ms"]) or IsDouble(log.attributes["head_reserved_ms"]))
+          - delete_key(log.attributes, "peak_mc") where not (IsInt(log.attributes["peak_mc"]) or IsDouble(log.attributes["peak_mc"]))
+          - delete_key(log.attributes, "hist_cap") where not (IsInt(log.attributes["hist_cap"]) or IsDouble(log.attributes["hist_cap"]))
+          - delete_key(log.attributes, "pool_target") where not (IsInt(log.attributes["pool_target"]) or IsDouble(log.attributes["pool_target"]))
+          - delete_key(log.attributes, "cores_competing_ema") where not (IsInt(log.attributes["cores_competing_ema"]) or IsDouble(log.attributes["cores_competing_ema"]))
+          - delete_key(log.attributes, "pool_dwell") where not (IsInt(log.attributes["pool_dwell"]) or IsDouble(log.attributes["pool_dwell"]))
+          - delete_key(log.attributes, "protocol") where not (IsInt(log.attributes["protocol"]) or IsDouble(log.attributes["protocol"]))
+          - delete_key(log.attributes, "pid") where not (IsInt(log.attributes["pid"]) or IsDouble(log.attributes["pid"]))
+          - delete_key(log.attributes, "reserve") where not (IsInt(log.attributes["reserve"]) or IsDouble(log.attributes["reserve"]))
+          - delete_key(log.attributes, "baseline") where not (IsInt(log.attributes["baseline"]) or IsDouble(log.attributes["baseline"]))
+          - delete_key(log.attributes, "governed_share_floor") where not (IsInt(log.attributes["governed_share_floor"]) or IsDouble(log.attributes["governed_share_floor"]))
+          - delete_key(log.attributes, "idle_exit_s") where not (IsInt(log.attributes["idle_exit_s"]) or IsDouble(log.attributes["idle_exit_s"]))
+          - delete_key(log.attributes, "shrink_dwell_s") where not (IsInt(log.attributes["shrink_dwell_s"]) or IsDouble(log.attributes["shrink_dwell_s"]))
+          - delete_key(log.attributes, "grow_dwell_s") where not (IsInt(log.attributes["grow_dwell_s"]) or IsDouble(log.attributes["grow_dwell_s"]))
+          - delete_key(log.attributes, "band") where not (IsInt(log.attributes["band"]) or IsDouble(log.attributes["band"]))
+          - delete_key(log.attributes, "ema_alpha") where not (IsInt(log.attributes["ema_alpha"]) or IsDouble(log.attributes["ema_alpha"]))
+          - delete_key(log.attributes, "feedback") where not IsBool(log.attributes["feedback"])
+          - delete_key(log.attributes, "cap_reason") where not IsMatch(log.attributes["cap_reason"], "^(history_peak|declared|pool|memory_funded|none)$")
+          - delete_key(log.attributes, "backfill_kind") where not IsMatch(log.attributes["backfill_kind"], "^(none|ends_before_head|in_head_minimum_spare|unusable_by_head)$")
+          - delete_key(log.attributes, "pool_reason") where not IsMatch(log.attributes["pool_reason"], "^(nominal|competing_share|floor|band_hold)$")
+          - delete_key(log.attributes, "sched") where not IsMatch(log.attributes["sched"], "^(fifo|easy|group)$")
+          - delete_key(log.attributes, "version") where not IsMatch(log.attributes["version"], "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$")
           - delete_key(log.attributes, "ran") where not IsBool(log.attributes["ran"])
           - delete_key(log.attributes, "backfill") where not IsBool(log.attributes["backfill"])
           - delete_key(log.attributes, "oom") where not IsBool(log.attributes["oom"])
