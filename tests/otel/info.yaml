@@ -1,0 +1,6 @@
+# Test only, a negative control: merged over collector.yaml, the Collector logs at info, which
+# prints the plain host name. tests/otel/check.py must catch it.
+service:
+  telemetry:
+    logs:
+      level: info

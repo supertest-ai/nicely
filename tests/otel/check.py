@@ -25,6 +25,7 @@ FIXTURE = REPO / "tests/otel/events.jsonl"
 COLLECTOR = REPO / "docs/otel/collector.yaml"
 LOCAL = REPO / "docs/otel/local.yaml"
 HOST = REPO / "tests/otel/host.yaml"  # test only: the host name from OTEL_RESOURCE_ATTRIBUTES
+INFO = REPO / "tests/otel/info.yaml"  # test only: logs at info, which prints the OS host name
 SALT = "0123456789abcdef0123456789abcdef"
 DEADLINE_S = 60
 CANARY = "canary-"  # every plain label in the fixture contains it, and nothing else does
@@ -128,8 +129,9 @@ def salted(name):
     return hashlib.sha256((SALT + name).encode()).hexdigest()
 
 
-def run_collector(otelcol, home, salt, configs, xdg=None, endpoint=None, host=None):
-    """`host`: the host name the Collector sees (None: the real one)."""
+def run_collector(otelcol, home, salt, configs, xdg=None, endpoint=None, host=None, os_host=None):
+    """`host`: the host name the Collector sees through OTEL_RESOURCE_ATTRIBUTES (None: the OS's).
+    `os_host`: the OS's host name, in a UTS namespace of its own (Linux, as root or with sudo -n)."""
     env = {"PATH": os.environ["PATH"], "HOME": str(home)}
     attrs = f"host.name={host}" if host is not None else None
     for name, value in (
@@ -140,6 +142,12 @@ def run_collector(otelcol, home, salt, configs, xdg=None, endpoint=None, host=No
             env[name] = str(value)
     configs = configs + ([HOST] if host is not None else [])
     args = [otelcol] + [f"--config={c}" for c in configs]
+    if os_host is not None:
+        # Set the namespace's host name as root, then run the Collector as ourselves.
+        drop = f"setpriv --reuid={os.getuid()} --regid={os.getgid()} --clear-groups"
+        args = ["unshare", "--uts", "sh", "-c", f'hostname "$0" && exec {drop} "$@"', os_host] + args
+        if os.geteuid() != 0:
+            args = ["sudo", "-n", "env"] + [f"{k}={v}" for k, v in env.items()] + args
     return subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
@@ -302,6 +310,42 @@ def check_queue(otelcol):
     print(f"ok: {len(Refuse.bodies)} OTLP requests and the persistent queue hold no plain label")
 
 
+def ship_on_os_host(otelcol, os_host, extra=()):
+    """The shipped config, file export, on OS host name `os_host`: the raw bytes it logs, stores and
+    exports, and the resource's host name."""
+    inputs = valid_lines()
+    with tempfile.TemporaryDirectory() as home:
+        home = Path(home)
+        stage(home / ".local/state")
+        out = home / ".local/state/otelcol/nicely.jsonl"
+        p = run_collector(otelcol, home, SALT, [COLLECTOR, LOCAL, *extra], os_host=os_host)
+        log = wait_for(p, lambda: len(records(complete_lines(out))) >= len(inputs), "the file export")
+        got = records(complete_lines(out))
+        exported = out.read_bytes()
+        assert len(got) == len(inputs), f"{len(got)} records for {len(inputs)} valid lines"
+        for res, _, _ in got:
+            assert_resource(res, os_host)  # the detector saw the synthetic name
+        assert_private(home, log, "OS host name", [CANARY, SALT, os_host])
+        assert os_host.encode() not in exported, f"{os_host!r} in the export"
+
+
+def check_os_host(otelcol):
+    """The shipped detector's own path for the host name: on a synthetic OS host name no field or
+    value contains, nothing the Collector writes holds it plain. And the check has teeth: at info,
+    which logs the plain host name, it fails."""
+    if not sys.platform.startswith("linux"):
+        print("not run: a synthetic OS host name needs a Linux UTS namespace (CI runs it)")
+        return
+    ship_on_os_host(otelcol, "nicelyos" + secrets.token_hex(8))
+    try:
+        ship_on_os_host(otelcol, "nicelyos" + secrets.token_hex(8), [INFO])
+    except AssertionError as e:
+        assert "in the Collector's log" in str(e), e
+    else:
+        raise AssertionError("the plain OS host name logged at info went unnoticed")
+    print("ok: on a synthetic OS host name, nothing holds it plain; logged at info, it's caught")
+
+
 def check_resource_check():
     # A host called like a value the recipe sends: hashed, it passes; plain, it's caught.
     for host in ("nominal", "feedback"):
@@ -324,6 +368,7 @@ def main():
     check_ships(otelcol, use_xdg=True, host="nominal")
     check_ships(otelcol, use_xdg=False, host="feedback")
     check_queue(otelcol)
+    check_os_host(otelcol)
 
 
 if __name__ == "__main__":
