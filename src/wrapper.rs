@@ -45,6 +45,7 @@ use crate::{
     class, dec, enc, now_ms, parent_and_name, runtime_dir, snapshot, sock_path, supervise,
     task_usage,
 };
+use clap::Parser;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -183,41 +184,46 @@ fn on_path(exe: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(exe).is_file()))
 }
 
+#[derive(Parser)]
+#[command(
+    no_binary_name = true,
+    args_override_self = true,
+    disable_help_flag = true
+)]
+struct TaskOptions {
+    #[arg(long, value_parser = |v: &str| cpu_range(v).ok_or("expected N or MIN..MAX"))]
+    cpus: Option<(usize, usize)>,
+    #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
+    mem_per_worker: Option<usize>,
+    #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
+    mem_fixed: Option<usize>,
+    #[arg(long = "class", allow_hyphen_values = true)]
+    class: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    key: Option<String>,
+    #[arg(last = true, required = true)]
+    command: Vec<String>,
+}
+
 pub fn main(args: &[String], nproc: usize) -> i32 {
-    let mut want = Want {
-        cpu_min: 1,
-        cpu_max: 1,
-        mem_per_worker: 0,
-        mem_fixed: 0,
+    let Ok(options) = TaskOptions::try_parse_from(args) else {
+        return usage();
     };
-    let mut cls = std::env::var("NICELY_CLASS").unwrap_or_else(|_| "background".into());
-    let mut key = None;
-    let mut i = 0;
-    while i < args.len() && args[i] != "--" {
-        let v = args.get(i + 1).map(String::as_str).unwrap_or("");
-        match args[i].as_str() {
-            "--cpus" => match cpu_range(v) {
-                Some((a, b)) => (want.cpu_min, want.cpu_max) = (a, b),
-                None => return usage(),
-            },
-            "--mem-per-worker" => match size_mb(v) {
-                Some(m) => want.mem_per_worker = m,
-                None => return usage(),
-            },
-            "--mem" => match size_mb(v) {
-                Some(m) => want.mem_fixed = m,
-                None => return usage(),
-            },
-            "--class" => cls = v.to_string(),
-            "--key" => key = Some(v.to_string()),
-            _ => return usage(),
-        }
-        i += 2;
-    }
-    if class(&cls).is_none() || i + 1 >= args.len() {
+    let cls = options
+        .class
+        .unwrap_or_else(|| std::env::var("NICELY_CLASS").unwrap_or_else(|_| "background".into()));
+    if class(&cls).is_none() {
         return usage();
     }
-    let cmd = &args[i + 1..];
+    let (cpu_min, cpu_max) = options.cpus.unwrap_or((1, 1));
+    let mut want = Want {
+        cpu_min,
+        cpu_max,
+        mem_per_worker: options.mem_per_worker.unwrap_or(0),
+        mem_fixed: options.mem_fixed.unwrap_or(0),
+    };
+    let key = options.key;
+    let cmd = &options.command;
     if !crate::config::current().0 {
         // A stale test fixture must not stop an ungoverned command.
         let nproc = crate::machine::from_env()

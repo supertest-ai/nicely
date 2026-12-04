@@ -6,6 +6,7 @@
 //! conserved millicore pool. See `docs/adr/0001-pure-step-engine.md`.
 //!
 //! The per-user config file supplies governing and autostart defaults.
+mod cli;
 mod config;
 mod engine;
 mod events;
@@ -33,6 +34,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::Parser;
 
 use crate::engine::types::{EngineConfig, SchedMode};
 use crate::pool::ChargeRule;
@@ -777,14 +780,6 @@ fn usage() -> ! {
     exit(64)
 }
 
-fn parse_charge_rule(v: Option<&str>) -> ChargeRule {
-    match v {
-        Some("whole") => ChargeRule::V0Whole,
-        Some("peak") => ChargeRule::V1Peak,
-        _ => usage(),
-    }
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
@@ -797,64 +792,30 @@ fn main() {
                     exit(64)
                 }
             };
-            let num = |i: usize| -> f64 {
-                args.get(i)
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| usage())
-            };
-            let (mut pool, mut reserve, mut baseline, mut feedback) = (nproc, None, 0.0, false);
-            let mut budget = None;
-            let mut idle_exit = 600.0;
-            let mut sched = SchedMode::Fifo;
-            let mut charge_rule = ChargeRule::V1Peak;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--pool" => pool = num(i + 1) as usize,
-                    "--reserve" => reserve = Some(num(i + 1) as usize),
-                    "--baseline" => baseline = num(i + 1),
-                    "--mem-budget" => budget = Some(num(i + 1) as usize),
-                    "--idle-exit" => idle_exit = num(i + 1),
-                    // Retired: the governed share's floor is half the machine. Accepted so a
-                    // machine's NICELY_SERVE_ARGS from an older version still starts a server.
-                    "--floor" => {
-                        let _ = num(i + 1);
-                        eprintln!(
-                            "nicely serve: --floor is ignored; the governed share is at least half the machine"
-                        );
-                    }
-                    // #45-16: last `--sched` flag wins cleanly.
-                    "--sched" => match args.get(i + 1).map(String::as_str) {
-                        Some("easy") => sched = SchedMode::Easy,
-                        Some("group") => sched = SchedMode::Group,
-                        Some("fifo") => sched = SchedMode::Fifo,
-                        _ => usage(),
-                    },
-                    "--charge-rule" => {
-                        charge_rule = parse_charge_rule(args.get(i + 1).map(String::as_str));
-                    }
-                    "--feedback" => {
-                        feedback = true;
-                        i += 1;
-                        continue;
-                    }
-                    _ => usage(),
-                }
-                i += 2;
+            if args[1..].iter().any(|arg| arg == "--") {
+                usage();
             }
+            let options = cli::ServeOptions::try_parse_from(&args[1..]).unwrap_or_else(|_| usage());
+            for _ in &options.floor {
+                eprintln!(
+                    "nicely serve: --floor is ignored; the governed share is at least half the machine"
+                );
+            }
+            let pool = options.pool.map_or(nproc, |n| n as usize);
             if pool == 0 {
                 usage()
             }
             let (phys_mb, avail_mb) = mem_mb();
-            let mem_budget = budget.unwrap_or(phys_mb * 3 / 4);
+            let mem_budget = options.mem_budget.map_or(phys_mb * 3 / 4, |n| n as usize);
             let mut cfg = EngineConfig::new(pool, mem_budget);
             cfg.pid = std::process::id();
-            cfg.sched = sched;
-            cfg.charge_rule = charge_rule;
-            cfg.reserve = reserve.unwrap_or((pool / 8).max(1));
-            cfg.feedback = feedback;
-            cfg.baseline = baseline;
+            cfg.sched = options.sched.unwrap_or(SchedMode::Fifo);
+            cfg.charge_rule = options.charge_rule.unwrap_or(ChargeRule::V1Peak);
+            cfg.reserve = options.reserve.map_or((pool / 8).max(1), |n| n as usize);
+            cfg.feedback = options.feedback;
+            cfg.baseline = options.baseline.unwrap_or(0.0);
             cfg.initial_mem_avail_mb = avail_mb;
+            let idle_exit = options.idle_exit.unwrap_or(600.0);
             cfg.idle_exit_s = if idle_exit > 0.0 {
                 idle_exit.round().max(1.0) as u64
             } else {
@@ -878,34 +839,23 @@ fn main() {
             let Some(path) = args.get(1) else {
                 usage();
             };
-            let mut events_mode = false;
-            let mut rule_override = None;
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--events" => {
-                        events_mode = true;
-                        i += 1;
-                    }
-                    "--charge-rule" => {
-                        rule_override =
-                            Some(parse_charge_rule(args.get(i + 1).map(String::as_str)));
-                        i += 2;
-                    }
-                    _ => usage(),
-                }
+            if args[2..].iter().any(|arg| arg == "--") {
+                usage();
             }
-            let res = if events_mode {
-                runtime::replay::replay_events_file(std::path::Path::new(path), rule_override)
+            let options =
+                cli::ReplayOptions::try_parse_from(&args[2..]).unwrap_or_else(|_| usage());
+            let path = Path::new(path);
+            let res = if options.events {
+                runtime::replay::replay_events_file(path, options.charge_rule)
             } else {
-                runtime::replay::replay_inputs_file(std::path::Path::new(path))
+                runtime::replay::replay_inputs_file(path)
             };
             match res {
                 Ok(report) => {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                     if !report.deterministic
                         || !report.invariant_violations.is_empty()
-                        || (!events_mode && report.approximate)
+                        || (!options.events && report.approximate)
                     {
                         exit(1);
                     }
@@ -918,25 +868,12 @@ fn main() {
         }
         Some("run") => {
             let machine_cpus = machine::from_env().ok().flatten().map_or(nproc, |m| m.cpus);
-            let (mut n, mut cls) = (machine_cpus, "gate".to_string());
-            let mut i = 1;
-            while i < args.len() && args[i] != "--" {
-                match args[i].as_str() {
-                    "-n" => {
-                        n = args
-                            .get(i + 1)
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or_else(|| usage())
-                    }
-                    "--class" => cls = args.get(i + 1).cloned().unwrap_or_else(|| usage()),
-                    _ => usage(),
-                }
-                i += 2;
+            let options = cli::RunOptions::try_parse_from(&args[1..]).unwrap_or_else(|_| usage());
+            let n = options.n.unwrap_or(machine_cpus);
+            if class(&options.class).is_none() || n == 0 {
+                usage();
             }
-            if class(&cls).is_none() || n == 0 || i + 1 >= args.len() {
-                usage()
-            }
-            exit(run(n, &cls, machine_cpus, &args[i + 1..]))
+            exit(run(n, &options.class, machine_cpus, &options.command))
         }
         // The server's own binary reads its state: it speaks that server's protocol.
         Some("status" | "top")

@@ -1,0 +1,77 @@
+//! Option parsing for the named commands. The entry point owns legacy dispatch and exit codes.
+use clap::Parser;
+
+use crate::engine::types::SchedMode;
+use crate::pool::ChargeRule;
+
+#[derive(Parser)]
+#[command(
+    no_binary_name = true,
+    args_override_self = true,
+    disable_help_flag = true
+)]
+pub(crate) struct ServeOptions {
+    #[arg(long, allow_hyphen_values = true)]
+    pub pool: Option<f64>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub reserve: Option<f64>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub baseline: Option<f64>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub mem_budget: Option<f64>,
+    #[arg(long, allow_hyphen_values = true)]
+    pub idle_exit: Option<f64>,
+    #[arg(long, allow_hyphen_values = true, hide = true)]
+    pub floor: Vec<f64>,
+    #[arg(long, value_parser = scheduler)]
+    pub sched: Option<SchedMode>,
+    #[arg(long, value_parser = charge_rule)]
+    pub charge_rule: Option<ChargeRule>,
+    #[arg(long)]
+    pub feedback: bool,
+}
+
+#[derive(Parser)]
+#[command(
+    no_binary_name = true,
+    args_override_self = true,
+    disable_help_flag = true
+)]
+pub(crate) struct ReplayOptions {
+    #[arg(long)]
+    pub events: bool,
+    #[arg(long, value_parser = charge_rule)]
+    pub charge_rule: Option<ChargeRule>,
+}
+
+#[derive(Parser)]
+#[command(
+    no_binary_name = true,
+    args_override_self = true,
+    disable_help_flag = true
+)]
+pub(crate) struct RunOptions {
+    #[arg(short = 'n')]
+    pub n: Option<usize>,
+    #[arg(long = "class", allow_hyphen_values = true, default_value = "gate")]
+    pub class: String,
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
+}
+
+fn scheduler(value: &str) -> Result<SchedMode, &'static str> {
+    match value {
+        "fifo" => Ok(SchedMode::Fifo),
+        "easy" => Ok(SchedMode::Easy),
+        "group" => Ok(SchedMode::Group),
+        _ => Err("expected fifo, easy, or group"),
+    }
+}
+
+fn charge_rule(value: &str) -> Result<ChargeRule, &'static str> {
+    match value {
+        "whole" => Ok(ChargeRule::V0Whole),
+        "peak" => Ok(ChargeRule::V1Peak),
+        _ => Err("expected whole or peak"),
+    }
+}
