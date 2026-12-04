@@ -2608,6 +2608,9 @@ pub(crate) fn supervise(
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
 ) -> (i32, bool) {
+    // Caught from before it starts, so a signal while it does is passed on, not lost.
+    let mut signals =
+        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
     let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
         eprintln!("nicely: {:?}: {e}", c.get_program());
         exit(127)
@@ -2616,8 +2619,6 @@ pub(crate) fn supervise(
     report(&format!("PGID {pgid}"));
     on_spawn(pgid);
 
-    let mut signals =
-        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
     // Whether it was told to stop: then it never finished its work, whatever it exits with.
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let told = stopped.clone();
