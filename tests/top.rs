@@ -1,5 +1,6 @@
 //! End-to-end tests of `nicely top` against a real `nicely serve`: `NICELY_TEST_TOP=WxH` (test-only)
-//! draws the first snapshot once, as text at that size, without a terminal.
+//! draws one frame as text at that size, without a terminal. The frame is the second snapshot, so
+//! the recent events sent after the first are in it (about a second per frame).
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
