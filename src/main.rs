@@ -4368,6 +4368,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_backfill_the_head_needs_stays_needed_when_it_runs_over() {
+        // As after the pool shrinks above: the head waits for the 1-CPU backfill due at 20 s. At
+        // 21 s it's overdue, so it may end any moment: a task due at 25 s would delay the head.
+        let (mut s, mut p) = (easy(10, 10_000), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        easy_task(&mut s, &mut p, 1, 1, 2, 0, 10, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 2, 0, 30, Some(0));
+        easy_task(&mut s, &mut p, 3, 1, 7, 0, 40, None);
+        easy_task(&mut s, &mut p, 4, 1, 1, 0, 20, None);
+        s.schedule_tasks();
+        assert!(running(&s, 4) && !running(&s, 3));
+        s.resize(9);
+        s.clock = Some(t0 + Duration::from_secs(10));
+        s.end_task(1);
+        s.schedule_tasks();
+        s.clock = Some(t0 + Duration::from_secs(21));
+        easy_task(&mut s, &mut p, 5, 1, 2, 0, 4, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 5), "the head may start any moment");
+    }
+
+    #[test]
+    fn a_backfills_known_end_never_spends_what_an_unknown_end_brings_the_head() {
+        // Tasks with no duration hold 3 and 2 of 8; the head needs 5, and a 1-CPU task due at 30 s
+        // shares what its 5 leave. When the 2 come back, the head still starts when the 3 do,
+        // which may be any moment: a task due at 18 s can't take them.
+        let (mut s, mut p) = (easy(8, 10_000), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        easy_task(&mut s, &mut p, 1, 1, 3, 0, 0, Some(0));
+        easy_task(&mut s, &mut p, 2, 1, 2, 0, 0, Some(0));
+        easy_task(&mut s, &mut p, 3, 1, 5, 0, 40, None);
+        easy_task(&mut s, &mut p, 4, 1, 1, 0, 30, None);
+        s.schedule_tasks();
+        assert!(running(&s, 4) && !running(&s, 3));
+        s.clock = Some(t0 + Duration::from_secs(2));
+        s.end_task(2);
+        s.schedule_tasks();
+        s.clock = Some(t0 + Duration::from_secs(3));
+        easy_task(&mut s, &mut p, 5, 1, 3, 0, 15, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 5), "the head may start any moment");
+    }
+
+    #[test]
     fn cpus_released_at_one_moment_count_together() {
         let (mut s, mut p) = (grouped(8), vec![]);
         let at = Instant::now();
