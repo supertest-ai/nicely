@@ -1058,15 +1058,20 @@ pub(crate) mod history {
         pub peak_mc: Option<u64>,
     }
 
-    /// A line: "workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed]" (older lines have fewer). An
-    /// older binary reads the fields it knows and `killed`, so it ignores the rest.
+    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed]" (older lines have
+    /// fewer). An older binary reads the fields it knows and `killed`, so it ignores the rest, and
+    /// skips a failed run's line (its first field isn't a number) rather than read it as finished.
     pub fn parse(l: &str) -> Option<Run> {
-        let f: Vec<&str> = l.split_whitespace().collect();
+        let mut f: Vec<&str> = l.split_whitespace().collect();
+        let failed = f.first() == Some(&"failed");
+        if failed {
+            f.remove(0);
+        }
         Some(Run {
             workers: f.first()?.parse().ok()?,
             mb: f.get(1)?.parse().ok()?,
             killed: f.contains(&"killed"),
-            failed: f.contains(&"failed"),
+            failed,
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
@@ -1095,15 +1100,14 @@ pub(crate) mod history {
 
     /// MB to ask for: the highest recorded peak (per worker, or for the whole task) plus 25%, over the
     /// runs that finished and the kills no finished run has settled since (a measured peak beats a
-    /// killed run's guess, but only one that ran after it, at no more workers); None without
-    /// history. The max, not a p90: over 10 runs a p90 is the 9th value, so one spike in ten would be
+    /// killed run's guess, but only one that ran after it, at no more workers), with failed runs'
+    /// peaks as a floor; with only failed runs, only above `declared`. None without history. The max, not a p90: over 10 runs a p90 is the 9th value, so one spike in ten would be
     /// ignored and then OOM-killed the next time it happens.
     pub fn estimate(h: &[Run], per_worker: bool, declared: usize) -> Option<usize> {
-        let _ = declared;
         let h: Vec<&Run> = h.iter().filter(|r| r.mb > 0).collect(); // measured runs only
-        if h.iter().all(|r| r.failed) {
-            return None; // what failed runs used says nothing about what it needs: its declaration
-        }
+        // Without a finished run or a kill, what failed runs used (they may have stopped early)
+        // only ever raises its declaration.
+        let floor_only = h.iter().all(|r| r.failed);
         // Settled by a run that finished after it at no more workers (any number, when memory
         // isn't per worker): a finished run at 8 says nothing about each worker's share at 2.
         let settled = |i: usize| {
@@ -1123,6 +1127,7 @@ pub(crate) mod history {
             })
             .max_by(f64::total_cmp)
             .map(|m| (m * HEADROOM).ceil() as usize)
+            .filter(|&m| !floor_only || m > declared)
     }
 
     /// Cores to expect it to use: the highest average (CPU time over wall time) of its recent runs,
@@ -1220,7 +1225,8 @@ pub(crate) mod history {
             .iter()
             .map(|r| {
                 format!(
-                    "{} {} {}{}{}{}\n",
+                    "{}{} {} {}{}{}{}\n",
+                    if r.failed && !r.killed { "failed " } else { "" },
                     r.workers,
                     r.mb,
                     r.dur_ms,
@@ -1228,13 +1234,7 @@ pub(crate) mod history {
                     r.cpu_ms
                         .and(r.peak_mc)
                         .map_or_else(String::new, |p| format!(" {p}")),
-                    if r.killed {
-                        " killed"
-                    } else if r.failed {
-                        " failed"
-                    } else {
-                        ""
-                    }
+                    if r.killed { " killed" } else { "" }
                 )
             })
             .collect();

@@ -284,9 +284,10 @@ A wrapper (with `NICELY=1`) reads it before asking for a grant:
 - **History is keyed by task.** A new or changed task starts from its declaration, and an
   under-declared one is OOM-killed once before its history catches up. Only the last 10 runs are
   kept: an OOM kill that ten wider runs never settled ages out, and the next narrow run may be
-  killed once more. A task that fails ten runs in a row (a red test suite) has nothing to learn
-  from, so it gets its declared range and no expected duration until one finishes. An older
-  nicely that rewrites a history file drops what it doesn't know, the peak and `failed` included.
+  killed once more. A task that fails ten runs in a row (a red test suite) gets its declared range,
+  memory no less than those runs used, and no expected duration until one finishes. An older
+  nicely skips a failed run's line, and one that rewrites a history file drops what it doesn't
+  know, the peak and failed runs included.
 - **One user.** The server and its socket are per user; several users on one machine each get
   their own pool.
 
