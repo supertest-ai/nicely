@@ -1307,9 +1307,9 @@ impl Server {
         }
     }
 
-    /// The narrowest width predicted within 10% of the task's best time on this machine (as
-    /// docs/analysis.md's query 1 finds it from records). None without a model: a duration alone
-    /// says nothing about width.
+    /// The narrowest width predicted within 10% of the task's best time on this machine: the
+    /// model's prediction, by the rule docs/analysis.md's query 1 applies to observed durations.
+    /// None without a model: a duration alone says nothing about width.
     fn knee(&self, id: u64) -> Option<usize> {
         if self.tasks[&id].info.model.is_empty() {
             return None;

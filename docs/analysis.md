@@ -63,7 +63,7 @@ width may be clamped.
 | `mem_budget_mb`, `cpus_nominal` | The server's memory budget and machine size. Null for a nested task. |
 | `mem_floor_cpus` | The most workers whose memory a width below `cpus_min` keeps: `cpus_nominal`, plus the reserve for an interactive task whose minimum FIFO clamped (a command that ignores its width still starts its minimum's workers). Null for a nested task. |
 | `pred_ms_at_width`, `pred_ms_at_min` | How long the scheduler expected it to take at the width it got and at its effective minimum, `min(cpus_min, cap)`: a clamped minimum is the clamp (from `model`, else from `est_ms` whatever the width). Null without history, and for a nested task. |
-| `knee` | The narrowest width predicted to take within 10% of its best predicted time on this machine (query 1 finds the same from records). Null without a `model`. |
+| `knee` | A prediction: the narrowest width the `model` predicted, when it was granted, to take within 10% of its best predicted time on this machine. Null without a `model`. Query 1's knee is a different measurement, the same rule over the median durations that runs at each width actually took, so the two can disagree (a model from few runs, or runs on a loaded machine). |
 | `head_reserved_ms`, `backfill_kind` | For a backfill, when the queue's head was reserved to start (epoch ms), as the placement that decided `backfill_kind` has it: the soonest it ends before, or the soonest it runs past (null: it runs past only a moment nobody knows; the scheduler weighs two placements, one honouring earlier backfills that run past the head and one not), and how it fitted: `ends_before_head` (expected to end by then), `in_head_minimum_spare` (runs on past it, in what the head's minimum leaves: a task of the head's run or an older one), `unusable_by_head` (runs on past it, in what the head can't use even at its widest: a younger run's or a lower class's). `none` for a task that wasn't a backfill. |
 
 ### `run_start`, `run_finish`
@@ -145,7 +145,8 @@ kind: a fresh install's first log has samples and no tasks yet.
 ### 1. The knee per task: width against duration
 
 The knee is the narrowest width within 10% of the task's best median time. Wider than that buys
-little. Natural variation means you need several runs per width, and runs on a loaded machine are
+little. This is the observed knee, from durations; a task record's `knee` is the one its model
+predicted when it was granted, and the two can disagree. Natural variation means you need several runs per width, and runs on a loaded machine are
 slower at every width, so compare like with like (filter on a quiet period, or join to `sample`).
 
 ```sql
