@@ -2,6 +2,7 @@
 //! SHUTDOWN_IF_IDLE, which it honours only with nothing granted or waiting.
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -684,16 +685,60 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
 fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
     let e = Env::start("trace-file", &[], MACHINE, true);
     assert!(e.ask("STATUS").starts_with("pool="));
+    let path = e.dir.join("spans.jsonl");
+    let mut lines = Vec::new();
     until(5, "step and effect spans in the local file", || {
-        let Ok(trace) = fs::read_to_string(e.dir.join("spans.jsonl")) else {
+        let Ok(trace) = fs::read_to_string(&path) else {
             return false;
         };
-        let spans: Vec<_> = trace
+        let Some((complete, _)) = trace.rsplit_once('\n') else {
+            return false;
+        };
+        lines = complete
             .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .map(|value| value["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"].clone())
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        spans.iter().any(|name| name == "engine.step")
-            && spans.iter().any(|name| name == "runtime.effect")
+        ["engine.step", "runtime.effect"].into_iter().all(|name| {
+            lines.iter().any(|line: &serde_json::Value| {
+                line["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] == name
+            })
+        })
     });
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for entry in lines {
+        let resource = &entry["resourceSpans"][0];
+        assert!(
+            resource["resource"]["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|attr| {
+                    attr["key"] == "service.name" && attr["value"]["stringValue"] == "nicely"
+                })
+        );
+        let scope = &resource["scopeSpans"][0];
+        assert_eq!(scope["scope"]["name"], "nicely.engine");
+        for span in scope["spans"].as_array().unwrap() {
+            let start = span["startTimeUnixNano"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            let end = span["endTimeUnixNano"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert!(start > 0 && end >= start, "{span}");
+            for (key, len) in [("traceId", 32), ("spanId", 16)] {
+                let id = span[key].as_str().unwrap();
+                assert_eq!(id.len(), len, "{span}");
+                assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{span}");
+                assert!(id.bytes().any(|b| b != b'0'), "{span}");
+            }
+        }
+    }
 }

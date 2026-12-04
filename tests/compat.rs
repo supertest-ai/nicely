@@ -97,6 +97,22 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
         &["sh", "-c", "echo \"$@\"", "x", "--", "{cpus}"],
         "-- 2",
     ),
+    (
+        &[
+            "--cpus", "5", "--cpus", "2", "--class", "ignored", "--class", "gate",
+        ],
+        &[
+            "sh",
+            "-c",
+            r#"printf '<%s>\n' "$@""#,
+            "sh",
+            "",
+            "--mem",
+            "{workers}",
+            "two words",
+        ],
+        "<>\n<--mem>\n<2>\n<two words>",
+    ),
 ];
 
 #[test]
@@ -108,6 +124,7 @@ fn every_profile_in_the_corpus_parses_to_the_same_command() {
             .args(*cmd)
             .env_remove("NICELY")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env_remove("NICELY_CLASS")
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
             .output()
             .unwrap();
@@ -214,4 +231,28 @@ fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
     assert_eq!(line.trim(), "ready");
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     assert_eq!(child.wait().unwrap().code(), Some(42));
+}
+
+#[test]
+fn invalid_invocations_have_the_legacy_usage_exit_status() {
+    for args in [
+        &["--cpus", "4", "echo"][..],
+        &["--cpus", "2", "--"],
+        &["--cpus", "0", "--", "echo"],
+        &["--help"],
+        &["run", "-n", "0", "--", "echo"],
+        &["run", "-n", "2", "echo"],
+        &["serve", "--pool", "bogus"],
+        &["replay", "/unused", "--charge-rule", "bogus"],
+    ] {
+        let out = Command::new(NICELY)
+            .args(args)
+            .env_remove("NICELY")
+            .env_remove("NICELY_TEST_MACHINE")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: nicely"));
+    }
 }
