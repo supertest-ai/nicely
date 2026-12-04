@@ -3956,6 +3956,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_server_reads_the_model_the_wrapper_sends() {
+        let run = |workers, dur_ms, cpu_ms, peak_mc| wrapper::history::Run {
+            workers,
+            mb: 100,
+            killed: false,
+            failed: false,
+            dur_ms,
+            cpu_ms,
+            peak_mc,
+        };
+        let m = wrapper::history::model(&[
+            run(8, 10_000, Some(40_000), Some(4000)),
+            run(1, 3000, Some(2900), None),
+            run(4, 7000, None, None),
+        ]);
+        assert_eq!(m.len(), 3);
+        let line = format!("WANT 1 4 100 0{}", wrapper::model_key(&m));
+        let v = line
+            .split_whitespace()
+            .find_map(|f| f.strip_prefix("model="));
+        assert_eq!(parse_model(v.unwrap()), m);
+    }
+
+    #[test]
     fn a_model_line_is_read_strictly() {
         assert_eq!(
             parse_model("10:20:2.5,0:5:1"),

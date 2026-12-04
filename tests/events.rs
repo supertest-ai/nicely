@@ -379,14 +379,15 @@ fn a_run_that_fails_is_recorded_as_failed() {
     assert_eq!(out.status.code(), Some(3));
     e.task("fails");
     let line = e.history_line("fails");
-    assert!(line.ends_with(" failed"), "{line:?}");
+    assert!(line.starts_with("failed "), "{line:?}");
 }
 
 #[test]
 fn a_run_stopped_by_a_signal_is_recorded_as_failed_even_if_it_exits_zero() {
     let e = Env::new("stopped", &["--pool", "2", "--mem-budget", "4000"]);
     // It traps the TERM the wrapper forwards and exits 0: it still never finished its work.
-    let script = "trap 'exit 0' TERM; touch started; while :; do sleep 0.1; done";
+    // (Its shell's own report of the sleep the TERM ends goes nowhere: test output stays clean.)
+    let script = "exec 2>/dev/null; trap 'exit 0' TERM; touch started; while :; do sleep 0.1; done";
     let mut c = e
         .nicely(&["--cpus", "1", "--key", "stopped", "--", "sh", "-c", script])
         .spawn()
@@ -400,7 +401,7 @@ fn a_run_stopped_by_a_signal_is_recorded_as_failed_even_if_it_exits_zero() {
     assert!(c.wait().unwrap().success(), "it exits as its command did");
     e.task("stopped");
     let line = e.history_line("stopped");
-    assert!(line.ends_with(" failed"), "{line:?}");
+    assert!(line.starts_with("failed "), "{line:?}");
 }
 
 #[test]
