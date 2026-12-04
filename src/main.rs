@@ -3248,10 +3248,10 @@ pub(crate) mod tests {
         assert_eq!(yielding_rate(&prev, &cur, 1.0), 1.0);
     }
 
-    /// The OS probe behind `yield_counters` (the scheduling verdicts are on injected samples above):
-    /// a process clamped to background QoS by `taskpolicy -b`, whatever QoS this test runs at, reads
-    /// as yielding for the CPU it used. Absolute paths (PATH may lack /usr/sbin), a deadline, and the
-    /// child always killed and reaped.
+    /// The OS probe behind `yield_counters`, a bounded smoke test (the scheduling verdicts are on
+    /// injected counters above): a process clamped to background QoS by `taskpolicy -b`, whatever
+    /// QoS this test runs at, reads as yielding for the CPU it used. Absolute paths (PATH may lack
+    /// /usr/sbin), a hard deadline, and the child always killed and reaped.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_background_qos_process_counts_as_yielding() {
@@ -3271,8 +3271,8 @@ pub(crate) mod tests {
         );
         let pid = child.0.id() as i32;
         // It stops itself after 0.3 s of CPU. A machine too busy to give a background process that
-        // within the deadline has it stopped where it is: the check is on what it did use.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // within 10 s has it stopped where it is; 5 s more for that stop to land, or the test fails.
+        let start = Instant::now();
         let (mut st, mut stopped) = (0, false);
         loop {
             let r = unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED | libc::WNOHANG) };
@@ -3281,10 +3281,11 @@ pub(crate) mod tests {
                 break;
             }
             assert_eq!(r, 0, "waitpid");
-            if !stopped && Instant::now() > deadline {
+            if !stopped && start.elapsed() > Duration::from_secs(10) {
                 unsafe { libc::kill(pid, libc::SIGSTOP) };
                 stopped = true;
             }
+            assert!(start.elapsed() < Duration::from_secs(15), "never stopped");
             thread::sleep(Duration::from_millis(10));
         }
         let table = proc_table();
@@ -3294,7 +3295,15 @@ pub(crate) mod tests {
             .map(|(_, c)| c)
             .sum();
         let cpu = table[&pid].1;
-        assert!(yields >= 0.9 * cpu, "cpu {cpu} yielding {yields}");
+        if cpu == 0.0 {
+            // Nothing to measure, so no verdict either way.
+            eprintln!("skipped: the OS gave the background process no CPU in 10 s");
+            return;
+        }
+        assert!(
+            yields > 0.0 && yields >= 0.9 * cpu,
+            "cpu {cpu} yielding {yields}"
+        );
     }
 
     #[test]
