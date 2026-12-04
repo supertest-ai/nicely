@@ -1337,7 +1337,7 @@ impl Server {
                     }
                 }
                 let at = pick.map(|(k, _)| points[k].0);
-                (points, pick, at, pick != first)
+                (points, pick, at, first.filter(|_| pick != first))
             };
             // That ground was judged against the pool, memory and ends of then (the pool may have
             // shrunk, memory fallen since), and a release that's due may come back any moment
@@ -1379,7 +1379,17 @@ impl Server {
                 continue;
             }
             let min = self.grant_at(head, self.widths(head).0);
-            let short = self.shortfall(head, min, avail);
+            // Its minimum fits now, but it waits by choice.
+            let short = match shown.3 {
+                Some((0, g)) => Some((
+                    "cpu",
+                    format!(
+                        "waits for {} CPUs: done sooner than at {} now",
+                        need.cpus, g.cpus
+                    ),
+                )),
+                _ => self.shortfall(head, min, avail),
+            };
             self.set_blocked(
                 head,
                 short.unwrap_or(("cpu", "its minimum doesn't fit".into())),
@@ -1394,12 +1404,12 @@ impl Server {
             // (It fits there, so the point covers its minimum, and its widest.)
             let mut guards: Vec<Guard> = [shown, other]
                 .into_iter()
-                .map(|(points, pick, _, chosen)| {
+                .map(|(points, pick, _, instead)| {
                     let (k, need) = pick.unwrap();
                     let (shadow, cpus, mem) = points[k];
                     let cpus = cpus as usize;
                     // A head that waits by choice waits for its width: nothing may narrow it.
-                    let min = if chosen { need } else { min };
+                    let min = if instead.is_some() { need } else { min };
                     Guard {
                         shadow,
                         spare: (cpus - min.cpus, mem - min.mem),
@@ -4306,7 +4316,10 @@ pub(crate) mod tests {
         assert!(matches!(s.head, Some((2, Some(_), Some(g))) if g.cpus == 8));
         // And says so: its minimum does fit.
         let why = s.tasks[&2].blocked.clone().unwrap();
-        assert_eq!(why, ("cpu", "waits for 8 CPUs: done sooner than at 2 now".into()));
+        assert_eq!(
+            why,
+            ("cpu", "waits for 8 CPUs: done sooner than at 2 now".into())
+        );
     }
 
     #[test]
