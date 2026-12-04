@@ -65,9 +65,9 @@ processors:
             where log.attributes["kind"] == "run_finish"
           - >-
             keep_keys(log.attributes, ["t", "kind", "cpus_nominal", "cpus_pool", "cpus_granted",
-            "cores_busy", "cores_ours", "cores_outside", "mem_budget_mb", "mem_reserved_mb",
-            "mem_avail_mb", "load1", "psi_cpu_pct", "pressure", "mem_backstop", "running",
-            "queued"])
+            "cores_busy", "cores_ours", "cores_outside", "cores_yielding", "mem_budget_mb",
+            "mem_reserved_mb", "mem_avail_mb", "load1", "psi_cpu_pct", "pressure", "mem_backstop",
+            "running", "queued"])
             where log.attributes["kind"] == "sample"
           # server_start and any other kind: just t and kind.
           - keep_keys(log.attributes, ["t", "kind"]) where log.attributes["kind"] == "server_start" or log.attributes["kind"] == "other"
@@ -98,6 +98,7 @@ processors:
           - delete_key(log.attributes, "cores_busy") where not (IsInt(log.attributes["cores_busy"]) or IsDouble(log.attributes["cores_busy"]))
           - delete_key(log.attributes, "cores_ours") where not (IsInt(log.attributes["cores_ours"]) or IsDouble(log.attributes["cores_ours"]))
           - delete_key(log.attributes, "cores_outside") where not (IsInt(log.attributes["cores_outside"]) or IsDouble(log.attributes["cores_outside"]))
+          - delete_key(log.attributes, "cores_yielding") where not (IsInt(log.attributes["cores_yielding"]) or IsDouble(log.attributes["cores_yielding"]))
           - delete_key(log.attributes, "mem_budget_mb") where not (IsInt(log.attributes["mem_budget_mb"]) or IsDouble(log.attributes["mem_budget_mb"]))
           - delete_key(log.attributes, "mem_reserved_mb") where not (IsInt(log.attributes["mem_reserved_mb"]) or IsDouble(log.attributes["mem_reserved_mb"]))
           - delete_key(log.attributes, "mem_avail_mb") where not (IsInt(log.attributes["mem_avail_mb"]) or IsDouble(log.attributes["mem_avail_mb"]))
