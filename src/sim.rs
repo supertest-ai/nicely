@@ -389,6 +389,7 @@ fn want(
         },
         blocked: None,
         rec: Default::default(),
+        waits_for: None,
     };
     s.tasks.insert(id, task);
     s.join_group(id);
@@ -442,6 +443,22 @@ pub(crate) fn benchmark(grouped: bool, seed: u64) -> Vec<(&'static str, Outcome)
 /// Seeds the table's medians are over.
 const SEEDS: u64 = 21;
 
+/// Group's medians (last, first, mean finish, s) before widths were learned (v0.4.0's widest
+/// width that fits, capped at the learned peak): each scenario must match or beat them.
+const BEFORE: [(&str, [f64; 3]); 7] = [
+    ("i: one run", [24.5, 24.5, 24.5]),
+    ("ii: three at once", [45.6, 25.2, 34.5]),
+    ("iii: four, 30 s apart", [113.9, 24.7, 69.7]),
+    ("iv: three, outside 8", [62.1, 28.2, 44.7]),
+    ("v: three, first runs", [60.1, 33.2, 45.7]),
+    ("vi: v, outside 8", [83.4, 43.2, 62.3]),
+    ("vii: 4.., setup, out 12", [111.8, 43.7, 79.1]),
+];
+
+/// The benchmark's best fixed setting, measured (two slots, widths at 75% of the knee): its last
+/// finish in ii and iv, s.
+const FIXED: [(&str, f64); 2] = [("ii: three at once", 50.2), ("iv: three, outside 8", 62.3)];
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
@@ -479,7 +496,19 @@ fn sim_the_benchmark_scenarios_finish_every_task_within_the_machine() {
                 let o = &b[i].1;
                 assert!(o.finish.iter().all(|f| f.is_finite() && *f > 0.0), "{o:?}");
             }
-            means.insert((grouped, *name), col(&|o| o.finish.iter().sum::<f64>() / n));
+            let mean = col(&|o| o.finish.iter().sum::<f64>() / n);
+            means.insert((grouped, *name), mean);
+            if grouped {
+                let first = col(&|o| o.finish.iter().copied().fold(f64::MAX, f64::min));
+                let (_, before) = BEFORE.iter().find(|(b, _)| b == name).unwrap();
+                // (The bars are to the table's one decimal.)
+                for (now, was) in [last, first, mean].iter().zip(before) {
+                    assert!(*now <= was + 0.05, "{name}: {now:.1} s, before {was} s");
+                }
+                if let Some((_, fixed)) = FIXED.iter().find(|(f, _)| f == name) {
+                    assert!(last <= *fixed, "{name}: last {last:.1} s, fixed {fixed} s");
+                }
+            }
         }
     }
     // The benchmark's finding, kept: run order finishes runs sooner on average than EASY alone.

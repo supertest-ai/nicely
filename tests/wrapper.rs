@@ -1017,6 +1017,52 @@ fn group_mode_starts_a_range_at_what_is_free_and_a_single_width_waits_for_all_of
 }
 
 #[test]
+fn a_runs_waiting_tasks_share_the_cpus_that_come_back() {
+    let e = Env::new(
+        "share",
+        &[
+            "--pool",
+            "8",
+            "--mem-budget",
+            "4000",
+            "--reserve",
+            "0",
+            "--sched",
+            "group",
+        ],
+    );
+    let a = e
+        .nicely(&["--cpus", "8", "--key", "a", "--", &e.hold()])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "a");
+    // Two of one run's 2..8 tasks wait for the 8 to come back: 4 each, not 8 and then 8.
+    let task = |k: &str| {
+        e.nicely(&[
+            "--cpus",
+            "2..8",
+            "--key",
+            k,
+            "--",
+            "sh",
+            "-c",
+            &format!("echo {{cpus}} > {k}"),
+        ])
+        .env("NICELY_GROUP", "r1")
+        .spawn()
+        .unwrap()
+    };
+    let (b, c) = (task("b"), task("c"));
+    until_listed(&e, "queue", "b");
+    until_listed(&e, "queue", "c");
+    e.go("go");
+    assert!(finish(a).success());
+    assert!(finish(b).success());
+    assert!(finish(c).success());
+    assert_eq!((e.read("b"), e.read("c")), ("4".into(), "4".into()));
+}
+
+#[test]
 fn a_grant_is_capped_at_the_cores_the_task_has_used() {
     let e = Env::new(
         "cap",

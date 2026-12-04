@@ -642,6 +642,8 @@ struct Task {
     blocked: Option<(&'static str, String)>,
     /// For the event record: wait by reason, start, the wrapper's exit and peak.
     rec: events::TaskRecord,
+    /// The width it chose to wait for as the head: once that fits, it gets it, whatever its share.
+    waits_for: Option<usize>,
 }
 
 /// A run: its arrival order, when it last had a task, what its first request called it, and how
@@ -672,9 +674,9 @@ struct TaskInfo {
     hist_cores: Option<f64>,
     /// The most cores it may use at once, from its history (None: no limit known).
     hist_cap: Option<f64>,
-    /// Its history's model, per run: serial ms, parallel work in CPU-ms, and the cores that work
-    /// was spread over (`history::model`).
-    model: Vec<(u64, u64, f64)>,
+    /// Its history's model, per run: serial ms, parallel work in CPU-ms, the cores that work was
+    /// spread over, and the workers it had (0: unknown, from an older wrapper) (`history::model`).
+    model: Vec<(u64, u64, f64, usize)>,
     /// The wrapper wants WAIT lines while it waits (position, reason, expected start).
     wait: bool,
 }
@@ -1070,9 +1072,23 @@ impl Server {
     /// The widths an easy/group request may run at, lo..=hi: its range, no wider than the machine,
     /// the pool as it is now (a task wider than the governed share starts at the share's width
     /// rather than wait for outside load to go), or the limit its history found (the most cores it
-    /// kept busy at once, with a quarter's headroom, rounded up; never below its declared minimum).
-    /// A rigid request (min == max) keeps its one width, clamped like the rest.
+    /// kept busy at once, with a quarter's headroom, rounded up; never below its declared minimum),
+    /// and no wider than its knee: the narrowest width its history says is as fast as the widest
+    /// (`time_at`), so the CPUs past it go to other tasks. A rigid request (min == max) keeps its
+    /// one width, clamped like the rest.
     fn widths(&self, id: u64) -> (usize, usize) {
+        let (lo, hi) = self.range(id);
+        let Some(fastest) = self.time_at(id, hi) else {
+            return (lo, hi);
+        };
+        let knee = (lo..hi)
+            .find(|&w| self.time_at(id, w).is_some_and(|t| t <= fastest))
+            .unwrap_or(hi);
+        (lo, knee)
+    }
+
+    /// `widths` before the knee.
+    fn range(&self, id: u64) -> (usize, usize) {
         let t = &self.tasks[&id];
         let w = &t.want;
         let used = t
@@ -1100,11 +1116,12 @@ impl Server {
         }
     }
 
-    /// The widest grant within its widths that fits `cpus` and `mem`. Only its minimum may have
-    /// its memory clamped to the budget (a request bigger than the machine runs alone): a wider
-    /// width whose workers' memory the budget can't fund is no grant.
-    fn widest(&self, id: u64, cpus: usize, mem: usize) -> Option<pool::Grant> {
+    /// The widest grant within its widths, and no wider than `upto`, that fits `cpus` and `mem`.
+    /// Only its minimum may have its memory clamped to the budget (a request bigger than the
+    /// machine runs alone): a wider width whose workers' memory the budget can't fund is no grant.
+    fn widest(&self, id: u64, cpus: usize, mem: usize, upto: usize) -> Option<pool::Grant> {
         let (lo, hi) = self.widths(id);
+        let hi = hi.min(upto.max(lo));
         let want = &self.tasks[&id].want;
         (lo..=hi.min(cpus))
             .rev()
@@ -1132,7 +1149,7 @@ impl Server {
         let ms = i
             .model
             .iter()
-            .map(|&(serial, work, spread)| {
+            .map(|&(serial, work, spread, _)| {
                 let over = (w.max(1) as f64).min(limit).min(spread.max(1.0));
                 serial as f64 + work as f64 / over
             })
@@ -1140,11 +1157,110 @@ impl Server {
         Duration::try_from_secs_f64(ms / 1000.0).ok()
     }
 
-    /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. Work-conserving: a
-    /// task never waits while CPUs it could use sit idle, unless starting it would delay the head,
-    /// or, for a task of a younger run or lower class, narrow it.
+    /// Expected run time (ms) at width `w`, for comparing widths (None: no model yet, or one
+    /// without each run's width, from an older wrapper). A run says how long narrower widths
+    /// take: its serial time plus its work over the width, or over the cores it kept busy if fewer
+    /// (Amdahl's, as `expected`). Wider than it ran, it says no faster, unless it kept every worker
+    /// busy (within the quarter), as the cap lifts: then its work spreads wider too, or, with none
+    /// split out (one worker), it can't say (None). So at each width it takes the longest
+    /// any run at least that wide says (past every run's width, the widest runs'), never the
+    /// slower runs of narrower widths, which would make every width look as slow as the
+    /// narrowest. `expected` stays the longest any run says: a reservation counts on it.
+    fn time_at(&self, id: u64, w: usize) -> Option<f64> {
+        let model = &self.tasks[&id].info.model;
+        if model.is_empty() || model.iter().any(|r| r.3 == 0) {
+            return None;
+        }
+        let w = w.max(1);
+        let seen = model.iter().map(|r| r.3).max().unwrap();
+        let busy = |&(_, _, spread, workers): &(u64, u64, f64, usize)| {
+            spread.max(1.0) * wrapper::history::HEADROOM >= workers as f64
+        };
+        let runs: Vec<_> = model
+            .iter()
+            .filter(|r| if w <= seen { r.3 >= w } else { r.3 == seen })
+            .collect();
+        // Past every width it ran at, a run that kept every worker busy without its work split
+        // out (one worker: all of it counts as serial) can't say: unknown.
+        if w > seen && runs.iter().any(|r| busy(r) && r.1 == 0) {
+            return None;
+        }
+        let ms = runs
+            .into_iter()
+            .map(|r| {
+                let over = if w <= r.3 || !busy(r) {
+                    (w as f64).min(r.2.max(1.0))
+                } else {
+                    w as f64
+                };
+                r.0 as f64 + r.1 as f64 / over
+            })
+            .fold(0.0, f64::max);
+        Some(ms)
+    }
+
+    /// Each waiting task's share of what is free now, for this pass: run by run in the queue's
+    /// order (under `--sched easy`, the queue as one), each task whose minimum fits gets it, then
+    /// the CPUs left go one at a time to the narrowest of them (the one ahead on a tie) until each
+    /// is at its knee (`widths`), then to the next run. Speedup is sublinear, so CPUs spread over a
+    /// run's tasks finish it sooner than one task taking them all; and an older run's tasks take
+    /// theirs first, so runs still finish in order. A task whose minimum doesn't fit gets none.
+    fn shares(&self, ids: &[u64], avail: usize) -> HashMap<u64, usize> {
+        let (mut cpus, mut mem) = (self.free.max(0) as usize, self.free_mem(avail));
+        // (Under easy, the queue by class: an interactive class may share the reserve too.)
+        let run = |id: &u64| {
+            let t = &self.tasks[id];
+            if self.grouped {
+                self.class_and_run(t)
+            } else {
+                (t.rank, 0)
+            }
+        };
+        let mut shares = HashMap::new();
+        for tasks in ids.chunk_by(|a, b| run(a) == run(b)) {
+            let credit = self.free_cpu_for(tasks[0]) - self.free.max(0) as usize;
+            cpus += credit;
+            // (id, width, knee) of each task whose minimum fits.
+            let mut fit: Vec<(u64, usize, usize)> = vec![];
+            for &id in tasks {
+                let (lo, knee) = self.widths(id);
+                let g = self.grant_at(id, lo);
+                if g.cpus <= cpus && g.mem <= mem {
+                    (cpus, mem) = (cpus - g.cpus, mem - g.mem);
+                    fit.push((id, lo, knee));
+                }
+            }
+            // One more worker's memory, if it has it and the budget funds it (as `widest`).
+            let more = |id: u64, w: usize| self.grant_at(id, w + 1).mem - self.grant_at(id, w).mem;
+            let funded = |id: u64, w: usize| {
+                let want = &self.tasks[&id].want;
+                want.mem_fixed + (w + 1) * want.mem_per_worker <= self.grant_at(id, w + 1).mem
+            };
+            while cpus > 0 {
+                let Some(k) = (0..fit.len())
+                    .filter(|&k| {
+                        let (id, w, knee) = fit[k];
+                        w < knee && funded(id, w) && more(id, w) <= mem
+                    })
+                    .min_by_key(|&k| (fit[k].1, k))
+                else {
+                    break;
+                };
+                (cpus, mem) = (cpus - 1, mem - more(fit[k].0, fit[k].1));
+                fit[k].1 += 1;
+            }
+            shares.extend(fit.into_iter().map(|(id, w, _)| (id, w)));
+            cpus = cpus.saturating_sub(credit); // credit left unused isn't free
+        }
+        shares
+    }
+
+    /// EASY backfilling (Lifka 1995) of elastic requests, in the queue's order. A task waits while
+    /// CPUs it could use sit idle only if starting it would delay the head, or narrow it (for a
+    /// task of a younger run or lower class, or behind a head that waits by choice).
     ///
-    /// The head starts now, at the widest width that fits, whenever its minimum fits. Otherwise it
+    /// The head starts now, at the widest width within its share that fits, whenever its minimum
+    /// fits, unless it chooses to wait (below). Otherwise it
     /// gets a reservation: from a timeline of what comes back as running tasks end (Slurm-style, over
     /// CPUs and memory), the first point at which its minimum fits, at the widest width that fits
     /// then. A later task may start now at the widest width that fits if it is then expected to end
@@ -1161,12 +1277,17 @@ impl Server {
     /// waits, it counts as coming back after everything, so later passes never spend it again.
     ///
     /// Starting narrow can't be undone (a worker count is fixed for the run), but waiting for more
-    /// CPUs leaves the ones that are free unused. In the benchmark's simulation (src/sim.rs), heads
-    /// that waited when waiting would finish them sooner (Cirne & Berman's moldable choice) did no
-    /// better overall than this, and left CPUs idle.
+    /// CPUs leaves the ones that are free unused. So each task starts at most at its share of
+    /// what's free (`shares`), and a head whose history says a wider width at a later point of the
+    /// timeline finishes it sooner than now waits for it (Cirne & Berman's moldable choice). Then
+    /// nothing behind it may narrow it, only fill what it leaves if it ends by then. In the
+    /// benchmark's simulation (src/sim.rs) the choice alone did no better than starting at what's
+    /// free; with shares and learned knees it finishes runs sooner.
     fn schedule_easy(&mut self) {
         let avail = (self.os_avail_mb)();
         let ids = self.waiting_tasks();
+        let shares = self.shares(&ids, avail);
+        let share = |id: u64| shares.get(&id).copied().unwrap_or(usize::MAX);
         let mut rest = ids.as_slice();
         while let Some((&head, tail)) = rest.split_first() {
             let now = self.now();
@@ -1223,11 +1344,39 @@ impl Server {
                     }
                 }
                 // The first point where it fits: now, or its reservation.
-                let pick = points.iter().enumerate().find_map(|(k, &(_, cpus, mem))| {
-                    Some((k, self.widest(head, cpus.max(0) as usize, mem)?))
-                });
+                // (Now, its share, or the width it chose to wait for; later, what comes back is
+                // the head's. Otherwise each release it waited for would find it at its share
+                // again, waiting once more.)
+                let waited = self.tasks[&head].waits_for.unwrap_or(0);
+                let fits = |k: usize| {
+                    let (_, cpus, mem) = points[k];
+                    let upto = if k == 0 {
+                        share(head).max(waited)
+                    } else {
+                        usize::MAX
+                    };
+                    self.widest(head, cpus.max(0) as usize, mem, upto)
+                };
+                let first = (0..points.len()).find_map(|k| Some((k, fits(k)?)));
+                // Or a later known point, if a wider width there finishes it sooner (Cirne &
+                // Berman's moldable choice; a tie goes to the sooner start): then it waits by
+                // choice.
+                let done = |k: usize, g: pool::Grant| {
+                    let wait = points[k].0?.saturating_duration_since(now).as_secs_f64();
+                    Some(wait * 1000.0 + self.time_at(head, g.cpus)?)
+                };
+                let mut pick = first;
+                if let Some(mut best) = first.and_then(|(k, g)| done(k, g)) {
+                    let from = first.unwrap().0 + 1;
+                    for k in (from..points.len()).take_while(|&k| points[k].0.is_some()) {
+                        let Some(g) = fits(k) else { continue };
+                        if let Some(t) = done(k, g).filter(|&t| t < best) {
+                            (best, pick) = (t, Some((k, g)));
+                        }
+                    }
+                }
                 let at = pick.map(|(k, _)| points[k].0);
-                (points, pick, at)
+                (points, pick, at, first.filter(|_| pick != first))
             };
             // That ground was judged against the pool, memory and ends of then (the pool may have
             // shrunk, memory fallen since), and a release that's due may come back any moment
@@ -1269,12 +1418,25 @@ impl Server {
                 continue;
             }
             let min = self.grant_at(head, self.widths(head).0);
-            let short = self.shortfall(head, min, avail);
+            // Its minimum fits now, but it waits by choice.
+            let short = match shown.3 {
+                Some((0, g)) => Some((
+                    "cpu",
+                    format!(
+                        "waits for {} CPUs: done sooner than at {} now",
+                        need.cpus, g.cpus
+                    ),
+                )),
+                _ => self.shortfall(head, min, avail),
+            };
             self.set_blocked(
                 head,
                 short.unwrap_or(("cpu", "its minimum doesn't fit".into())),
             );
             self.head = Some((head, shown.0[k].0, Some(need)));
+            if shown.3.is_some() {
+                self.tasks.get_mut(&head).unwrap().waits_for = Some(need.cpus);
+            }
             // For each placement, what its minimum leaves then: a task that runs on past it (no
             // duration yet, or a long one) narrows the head, but never delays it. Only a task of
             // the head's class and run, or ahead of them, may take it: a narrowed head runs
@@ -1284,10 +1446,12 @@ impl Server {
             // (It fits there, so the point covers its minimum, and its widest.)
             let mut guards: Vec<Guard> = [shown, other]
                 .into_iter()
-                .map(|(points, pick, _)| {
+                .map(|(points, pick, _, instead)| {
                     let (k, need) = pick.unwrap();
                     let (shadow, cpus, mem) = points[k];
                     let cpus = cpus as usize;
+                    // A head that waits by choice waits for its width: nothing may narrow it.
+                    let min = if instead.is_some() { need } else { min };
                     Guard {
                         shadow,
                         spare: (cpus - min.cpus, mem - min.mem),
@@ -1298,7 +1462,7 @@ impl Server {
             let run = self.class_and_run(&self.tasks[&head]);
             for &id in tail {
                 let (free_cpu, free_mem) = (self.free_cpu_for(id), self.free_mem(avail));
-                let Some(widest) = self.widest(id, free_cpu, free_mem) else {
+                let Some(widest) = self.widest(id, free_cpu, free_mem, share(id)) else {
                     let b = self.behind(head, id, avail, "the head goes first");
                     self.set_blocked(id, b);
                     continue;
@@ -1318,7 +1482,7 @@ impl Server {
                     .fold((free_cpu, free_mem), |(c, m), gd| {
                         (c.min(cap(gd).0), m.min(cap(gd).1))
                     });
-                let pick = [Some(widest), self.widest(id, c, m)]
+                let pick = [Some(widest), self.widest(id, c, m, share(id))]
                     .into_iter()
                     .flatten()
                     .find(|&g| guards.iter().all(|gd| fits(gd, g)));
@@ -2114,16 +2278,24 @@ impl Server {
     }
 }
 
-/// A WANT line's model: "serial:work:spread" per run, comma-separated; a malformed run is dropped.
-fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
-    v.split(',')
-        .filter_map(|run| {
+/// A WANT line's model: "serial:work:spread" per run, comma-separated (`model=`), with each run's
+/// workers from `widths=` (0, unknown, without it or unless it has one per run); a malformed run
+/// is dropped.
+fn parse_model(v: &str, widths: Option<&str>) -> Vec<(u64, u64, f64, usize)> {
+    let runs: Vec<&str> = v.split(',').collect();
+    let widths: Vec<usize> = widths
+        .map(|w| w.split(',').map(|n| n.parse().unwrap_or(0)).collect())
+        .filter(|w: &Vec<usize>| w.len() == runs.len())
+        .unwrap_or_else(|| vec![0; runs.len()]);
+    runs.into_iter()
+        .zip(widths)
+        .filter_map(|(run, n)| {
             let mut f = run.split(':');
             let (s, p, w) = (f.next()?, f.next()?, f.next()?);
             let w: f64 = w.parse().ok().filter(|w: &f64| w.is_finite())?;
             let (s, p): (u64, u64) = (s.parse().ok()?, p.parse().ok()?);
             // Exactly three fields, and a run that took some time: anything else is not ours.
-            (f.next().is_none() && (s, p) != (0, 0)).then_some((s, p, w))
+            (f.next().is_none() && (s, p) != (0, 0)).then_some((s, p, w, n))
         })
         .collect()
 }
@@ -2160,6 +2332,7 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                 let group = rest.get(1).map_or_else(String::new, |g| g.to_string());
                 // Then optional key=value fields, %XX-encoded.
                 let mut info = TaskInfo::default();
+                let (mut model, mut widths) = ("", None);
                 for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
                     match k {
                         "task" => info.task = dec(v),
@@ -2170,10 +2343,14 @@ fn client_thread(id: u64, stream: UnixStream, tx: mpsc::Sender<Ev>, live: Live) 
                         "hist" => info.hist_mb = v.parse().ok(),
                         "cores" => info.hist_cores = v.parse().ok().filter(|c: &f64| c.is_finite()),
                         "cap" => info.hist_cap = v.parse().ok().filter(|c: &f64| c.is_finite()),
-                        "model" => info.model = parse_model(v),
+                        "model" => model = v,
+                        "widths" => widths = Some(v),
                         "wait" => info.wait = v == "1",
                         _ => {}
                     }
+                }
+                if !model.is_empty() {
+                    info.model = parse_model(model, widths);
                 }
                 // A client of another protocol (an old server meeting a new client, or the
                 // reverse) must not be half-understood. Without proto= it is protocol 1.
@@ -2433,6 +2610,7 @@ fn serve(mut s: Server) -> io::Result<()> {
                     info: *info,
                     blocked: None,
                     rec: Default::default(),
+                    waits_for: None,
                 };
                 s.tasks.insert(id, t);
                 s.join_group(id);
@@ -3254,6 +3432,7 @@ pub(crate) mod tests {
                     info: TaskInfo::default(),
                     blocked: None,
                     rec: Default::default(),
+                    waits_for: None,
                 },
             );
         };
@@ -3344,6 +3523,7 @@ pub(crate) mod tests {
                 info: TaskInfo::default(),
                 blocked: None,
                 rec: Default::default(),
+                waits_for: None,
             },
         );
     }
@@ -3901,8 +4081,11 @@ pub(crate) mod tests {
 
     #[test]
     fn under_outside_load_a_range_starts_at_what_is_free() {
+        // Not blocked on 7: it starts at its minimum, beside two of its run's setup tasks, which
+        // share the 6 free.
         let (s, _p) = shrunk_to_7_of_14(1);
-        assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(6));
+        assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(4));
+        assert_eq!(cpus(&s, 3..=6), [Some(1), Some(1), None, None]);
     }
 
     #[test]
@@ -4037,7 +4220,7 @@ pub(crate) mod tests {
     /// Its history's model: `serial` s alone, then `work` CPU-s spread over its width.
     fn modelled(s: &mut Server, id: u64, serial: u64, work: u64) {
         let i = &mut s.tasks.get_mut(&id).unwrap().info;
-        i.model = vec![(serial * 1000, work * 1000, f64::INFINITY)];
+        i.model = vec![(serial * 1000, work * 1000, f64::INFINITY, 0)];
     }
 
     #[test]
@@ -4057,7 +4240,7 @@ pub(crate) mod tests {
         let (mut s, mut p) = (grouped(8), vec![]);
         elastic(&mut s, &mut p, 1, "A", (2, 8), 11, None);
         modelled(&mut s, 1, 10, 8);
-        s.tasks.get_mut(&1).unwrap().info.model = vec![(10_000, 8000, 2.0)]; // seen only at 2
+        s.tasks.get_mut(&1).unwrap().info.model = vec![(10_000, 8000, 2.0, 2)]; // seen only at 2
         assert_eq!(s.expected(1, 8), Some(Duration::from_secs(14)));
     }
 
@@ -4066,8 +4249,240 @@ pub(crate) mod tests {
         // Both at 4 workers: one spread its 20 CPU-s over 2 cores, the other over 4.
         let (mut s, mut p) = (grouped(8), vec![]);
         elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
-        s.tasks.get_mut(&1).unwrap().info.model = vec![(0, 20_000, 2.0), (0, 20_000, 4.0)];
+        s.tasks.get_mut(&1).unwrap().info.model = vec![(0, 20_000, 2.0, 4), (0, 20_000, 4.0, 4)];
         assert_eq!(s.expected(1, 4), Some(Duration::from_secs(10)));
+    }
+
+    /// A waiting 2..8 task on an 8-CPU machine, alone, with these runs as its history's model.
+    fn ranged(runs: Vec<(u64, u64, f64, usize)>) -> Server {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        s.tasks.get_mut(&1).unwrap().info.model = runs;
+        s.schedule_tasks();
+        s
+    }
+
+    #[test]
+    fn a_range_is_granted_no_wider_than_its_history_says_is_any_faster() {
+        // At 8 it kept 4 busy: 10 s at 4 or wider, so the other 4 CPUs stay free for others.
+        let s = ranged(vec![(0, 40_000, 4.0, 8)]);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(4));
+        assert_eq!(s.widths(1), (2, 4));
+    }
+
+    #[test]
+    fn a_run_that_kept_every_worker_busy_says_wider_may_be_faster() {
+        // At 2 it kept both busy: it may use more, so it gets its range back.
+        let s = ranged(vec![(0, 20_000, 2.0, 2)]);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(8));
+        // At 4 it kept 2 busy: no wider than that is any faster.
+        let s = ranged(vec![(0, 20_000, 2.0, 4)]);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(2));
+    }
+
+    #[test]
+    fn widths_are_compared_by_the_runs_at_least_that_wide() {
+        // A run at 2 that kept 1.5 busy says nothing about 4: the run at 8 does (10 s at 4, 13 at
+        // 3), so it starts at 4, where the slowest run would say no width is faster than 2.
+        let s = ranged(vec![(0, 30_000, 1.5, 2), (0, 40_000, 4.0, 8)]);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(4));
+        assert_eq!(s.time_at(1, 3), Some(40_000.0 / 3.0));
+        // Past every run's width, the widest runs say: no faster, if they stopped short of it.
+        let s = ranged(vec![(0, 30_000, 2.0, 2), (0, 12_000, 2.0, 4)]);
+        assert_eq!(s.time_at(1, 6), Some(6000.0));
+        // Faster, if one kept every worker busy: its work spreads wider too.
+        let s = ranged(vec![(0, 30_000, 2.0, 2), (0, 12_000, 4.0, 4)]);
+        assert_eq!(s.time_at(1, 6), Some(2000.0));
+        // Unknown, if that run's work wasn't split out (one worker: all serial).
+        let s = ranged(vec![(30_000, 0, 1.0, 1)]);
+        assert_eq!(s.time_at(1, 2), None);
+    }
+
+    #[test]
+    fn a_run_on_one_busy_worker_never_holds_a_range_at_one() {
+        // Started at 1 in a crowd, it kept its one worker busy: that says nothing about 8, so
+        // alone it gets its range back.
+        let run = wrapper::history::Run {
+            workers: 1,
+            mb: 100,
+            dur_ms: 40_000,
+            cpu_ms: Some(40_000),
+            peak_mc: Some(1000),
+            killed: false,
+            failed: false,
+        };
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (1, 8), 40, None);
+        s.tasks.get_mut(&1).unwrap().info.model = wrapper::history::model(&[run]);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=1), [Some(8)]);
+    }
+
+    #[test]
+    fn a_range_with_runs_from_before_cpu_time_keeps_its_whole_range() {
+        let run = wrapper::history::parse("8 800 10000").unwrap();
+        let (mut s, mut p) = (grouped(8), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        s.tasks.get_mut(&1).unwrap().info.model = wrapper::history::model(&[run]);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=1), [Some(8)]);
+    }
+
+    #[test]
+    fn a_range_without_each_runs_width_keeps_its_whole_range() {
+        // From an older wrapper: which widths its runs saw is unknown.
+        let s = ranged(vec![(0, 40_000, 4.0, 0)]);
+        assert_eq!(s.time_at(1, 4), None);
+        assert_eq!(s.tasks[&1].grant.map(|g| g.cpus), Some(8));
+    }
+
+    fn cpus(s: &Server, ids: std::ops::RangeInclusive<u64>) -> Vec<Option<usize>> {
+        ids.map(|id| s.tasks[&id].grant.map(|g| g.cpus)).collect()
+    }
+
+    #[test]
+    fn a_runs_waiting_tasks_share_what_is_free() {
+        // Three 2..8 tasks of one run on 12 CPUs start at 4 each, not at 8, 4 and not at all.
+        let (mut s, mut p) = (grouped(12), vec![]);
+        for id in 1..=3 {
+            elastic(&mut s, &mut p, id, "A", (2, 8), 10, None);
+        }
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=3), [Some(4); 3]);
+        // On 13, the one ahead in the queue takes the CPU left over.
+        let (mut s, mut p) = (grouped(13), vec![]);
+        for id in 1..=3 {
+            elastic(&mut s, &mut p, id, "A", (2, 8), 10, None);
+        }
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=3), [Some(5), Some(4), Some(4)]);
+    }
+
+    #[test]
+    fn a_share_goes_no_wider_than_a_tasks_knee() {
+        // One of them is no faster past 4: the other takes the CPUs it can't use.
+        let (mut s, mut p) = (grouped(12), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        elastic(&mut s, &mut p, 2, "A", (2, 8), 10, None);
+        s.tasks.get_mut(&1).unwrap().info.model = vec![(0, 40_000, 4.0, 8)];
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=2), [Some(4), Some(8)]);
+    }
+
+    #[test]
+    fn an_older_runs_tasks_take_their_shares_before_a_younger_runs() {
+        let (mut s, mut p) = (grouped(12), vec![]);
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 10, None);
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 10, None);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=2), [Some(8), Some(4)]);
+        // Three of the older run's fill the machine: the younger run's waits.
+        let (mut s, mut p) = (grouped(12), vec![]);
+        for id in 1..=3 {
+            elastic(&mut s, &mut p, id, "A", (2, 8), 10, None);
+        }
+        elastic(&mut s, &mut p, 4, "B", (2, 8), 10, None);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=4), [Some(4), Some(4), Some(4), None]);
+    }
+
+    /// An 8-CPU machine with 6 CPUs held for `secs` more, and a waiting 2..8 head that kept all
+    /// 8 busy: 20 s at 2, 5 s at 8.
+    fn wide_head_behind(secs: u64) -> (Server, Vec<UnixStream>) {
+        let (mut s, mut p) = (grouped(8), vec![]);
+        group_task(&mut s, &mut p, 1, 1, "A", 6, secs, Some(0));
+        elastic(&mut s, &mut p, 2, "B", (2, 8), 20, None);
+        s.tasks.get_mut(&2).unwrap().info.model = vec![(0, 40_000, 8.0, 8)];
+        (s, p)
+    }
+
+    #[test]
+    fn a_head_waits_for_a_wider_width_when_that_finishes_it_sooner() {
+        // Now at 2, done in 20 s; at 8 in 2 s, done in 7: it waits, reserved for 8.
+        let (mut s, _p) = wide_head_behind(2);
+        s.schedule_tasks();
+        assert!(!running(&s, 2));
+        assert!(matches!(s.head, Some((2, Some(_), Some(g))) if g.cpus == 8));
+        // And says so: its minimum does fit.
+        let why = s.tasks[&2].blocked.clone().unwrap();
+        assert_eq!(
+            why,
+            ("cpu", "waits for 8 CPUs: done sooner than at 2 now".into())
+        );
+    }
+
+    #[test]
+    fn a_head_starts_now_when_waiting_is_no_sooner() {
+        // At 8 in 30 s is done in 35: now, at 2, is done in 20.
+        let (mut s, _p) = wide_head_behind(30);
+        s.schedule_tasks();
+        assert_eq!(s.tasks[&2].grant.map(|g| g.cpus), Some(2));
+    }
+
+    #[test]
+    fn nothing_narrows_a_head_that_waits_for_its_width() {
+        // A task of its own run that runs past its start could take what its minimum leaves when
+        // it has to wait; when it waits by choice, that would undo the choice.
+        let (mut s, mut p) = wide_head_behind(2);
+        elastic(&mut s, &mut p, 3, "B", (1, 2), 10, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && !running(&s, 3));
+        // Something that ends by then may still start.
+        let (mut s, mut p) = wide_head_behind(2);
+        elastic(&mut s, &mut p, 3, "B", (1, 2), 1, None);
+        s.schedule_tasks();
+        assert!(!running(&s, 2) && running(&s, 3));
+    }
+
+    #[test]
+    fn a_head_that_waits_for_its_width_gets_it_when_that_comes_back() {
+        // 7 of 8 back in 1 s: a 2..7 head waits for them rather than start at its share now (3,
+        // beside its run's rigid 4), and a younger run's 1-CPU task takes the one 7 leave.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        let t0 = Instant::now();
+        s.clock = Some(t0);
+        group_task(&mut s, &mut p, 1, 1, "holder", 1, 1, Some(0));
+        s.tasks.get_mut(&1).unwrap().started = Some(t0);
+        elastic(&mut s, &mut p, 2, "old", (2, 7), 42, None);
+        s.tasks.get_mut(&2).unwrap().info.model = vec![(0, 42_000, 7.0, 7)];
+        group_task(&mut s, &mut p, 3, 1, "old", 4, 10, None);
+        group_task(&mut s, &mut p, 4, 1, "young", 1, 2, None);
+        s.schedule_tasks();
+        assert!(matches!(s.head, Some((2, Some(_), Some(g))) if g.cpus == 7));
+        assert!(running(&s, 4) && !running(&s, 2));
+        // On time: it starts at the 7 it waited for, not at its share again, waiting once more.
+        s.clock = Some(t0 + Duration::from_secs(1));
+        s.tasks.get_mut(&1).unwrap().done = true;
+        s.end_task(1);
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 2..=2), [Some(7)]);
+    }
+
+    #[test]
+    fn a_share_never_grows_past_what_its_memory_funds() {
+        // 250 MB a worker in a 1000 MB budget: 4 workers at most, so its peer takes the rest.
+        let (mut s, mut p) = (grouped(12), vec![]);
+        s.mem_budget = 1000;
+        elastic(&mut s, &mut p, 1, "A", (2, 8), 30, None);
+        s.tasks.get_mut(&1).unwrap().want.mem_per_worker = 250;
+        elastic(&mut s, &mut p, 2, "A", (6, 8), 20, None);
+        s.tasks.get_mut(&2).unwrap().want.mem_per_worker = 0;
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 1..=2), [Some(4), Some(8)]);
+    }
+
+    #[test]
+    fn an_interactive_share_counts_the_reserve() {
+        // 4 free and 4 more on credit: a lone interactive 2..8 starts now at 8.
+        let (mut s, mut p) = (grouped(8), vec![]);
+        s.reserve = 4;
+        group_task(&mut s, &mut p, 1, 1, "holder", 4, 2, Some(0));
+        elastic(&mut s, &mut p, 2, "foreground", (2, 8), 20, None);
+        let t = s.tasks.get_mut(&2).unwrap();
+        t.rank = 0;
+        t.info.model = vec![(0, 80_000, 8.0, 8)];
+        s.schedule_tasks();
+        assert_eq!(cpus(&s, 2..=2), [Some(8)]);
     }
 
     /// Signals raised in tests reach every supervisor in the process: one test at a time.
@@ -4136,28 +4551,48 @@ pub(crate) mod tests {
         ]);
         assert_eq!(m.len(), 3);
         let line = format!("WANT 1 4 100 0{}", wrapper::model_key(&m));
-        let v = line
-            .split_whitespace()
-            .find_map(|f| f.strip_prefix("model="));
-        assert_eq!(parse_model(v.unwrap()), m);
+        let key = |k: &str| line.split_whitespace().find_map(|f| f.strip_prefix(k));
+        assert_eq!(parse_model(key("model=").unwrap(), key("widths=")), m);
+        // A server of v0.4.0 reads `model=` as it always did: three fields a run.
+        assert!(
+            key("model=")
+                .unwrap()
+                .split(',')
+                .all(|r| r.split(':').count() == 3)
+        );
     }
 
     #[test]
     fn a_model_line_is_read_strictly() {
         assert_eq!(
-            parse_model("10:20:2.5,0:5:1"),
-            vec![(10, 20, 2.5), (0, 5, 1.0)]
+            parse_model("10:20:2.5,0:5:1", Some("4,1")),
+            vec![(10, 20, 2.5, 4), (0, 5, 1.0, 1)]
         );
-        // A run with a field too many, or that says it takes no time at all, says nothing.
-        assert_eq!(parse_model("0:0:0:extra"), vec![]);
-        assert_eq!(parse_model("1:2:3:extra"), vec![]);
-        assert_eq!(parse_model("0:0:4"), vec![]);
-        assert_eq!(parse_model("1:2:NaN,1:2:inf,x:1:1,"), vec![]);
+        // Each run's width, from its own key: without it, or not one a run, unknown (0).
+        assert_eq!(parse_model("10:20:2.5", None), vec![(10, 20, 2.5, 0)]);
+        assert_eq!(
+            parse_model("10:20:2.5,0:5:1", Some("4")),
+            vec![(10, 20, 2.5, 0), (0, 5, 1.0, 0)]
+        );
+        assert_eq!(
+            parse_model("10:20:2.5,0:5:1", Some("x,0")),
+            vec![(10, 20, 2.5, 0), (0, 5, 1.0, 0)]
+        );
+        // A run with a field too many, or that says it takes no time at all, says nothing; the
+        // others keep their widths.
+        assert_eq!(parse_model("0:0:0:extra", None), vec![]);
+        assert_eq!(parse_model("1:2:3:extra", None), vec![]);
+        assert_eq!(
+            parse_model("1:2:3:4,5:6:7", Some("2,3")),
+            vec![(5, 6, 7.0, 3)]
+        );
+        assert_eq!(parse_model("0:0:4", None), vec![]);
+        assert_eq!(parse_model("1:2:NaN,1:2:inf,x:1:1,", None), vec![]);
         // As large as a history line can say, without overflowing.
         let max = u64::MAX;
         assert_eq!(
-            parse_model(&format!("{max}:{max}:2")),
-            vec![(max, max, 2.0)]
+            parse_model(&format!("{max}:{max}:2"), Some(&usize::MAX.to_string())),
+            vec![(max, max, 2.0, usize::MAX)]
         );
     }
 
