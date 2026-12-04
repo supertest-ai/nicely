@@ -17,7 +17,8 @@ nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K
   `NICELY_MEM_MB` for CMD, but only the placeholders are covered by the compatibility rule.
 - CMD is run directly, not through a shell. `nicely … -- a && b` governs only `a`; to govern a
   compound command, give it one: `-- sh -c 'a -j{cpus} && b'`.
-- With `NICELY` unset or not `1`, nicely becomes CMD (same pid, signals and exit code) with `{cpus}`
+- With governing off (`NICELY` set and not `1`, or unset with no `govern = true` in
+  `~/.config/nicely/config.toml`), nicely becomes CMD (same pid, signals and exit code) with `{cpus}`
   = the top of `--cpus`, capped at the CPUs available, and `{mem}` = `--mem` + that width ×
   `--mem-per-worker`. The line is safe to commit for machines that don't govern, and its top is the
   task's width there.

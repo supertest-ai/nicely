@@ -1,5 +1,6 @@
-//! nicely: a per-user CPU and memory governor for parallel tasks. `nicely run` is the older
-//! jobserver mode:
+//! nicely: a per-user CPU and memory governor for parallel tasks. A wrapper governs with
+//! NICELY=1, or with NICELY unset and `govern = true` in the per-user config file (config.rs), which
+//! also gives a started server's arguments. `nicely run` is the older jobserver mode:
 //!
 //! `nicely serve` owns a pool of tokens (default: core count). `nicely run -n N --class C -- cmd`
 //! asks for up to N tokens and runs `cmd` with `MAKEFLAGS=-j --jobserver-auth=fifo:PATH`, where PATH

@@ -16,7 +16,8 @@ directions:
   added, never changed or removed.
 - **Old binaries, new machines.** A repository pins a version, and that old binary may meet a
   machine where governing is off. With `NICELY` unset or not `1`, every version must replace itself
-  with the command. From v0.3.0, `{cpus}` and `{workers}` use the top of `--cpus` capped at the
+  with the command. From v0.5.1, `govern = true` in the per-user config file turns governing on
+  when `NICELY` is unset; `NICELY` set to anything but `1` is still always off. From v0.3.0, `{cpus}` and `{workers}` use the top of `--cpus` capped at the
   process's available CPUs. `{mem}` is fixed memory plus per-worker memory at the resulting width.
   It uses the same pid (`execv`), so signals and the exit code are the command's own.
   It must use no server, socket, output or history.

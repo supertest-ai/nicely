@@ -146,11 +146,27 @@ https://github.com/supertest-ai/nicely`.
 
 ## Usage
 
-nicely is **off unless `NICELY=1`**. Off, `nicely [flags] -- CMD` replaces itself with CMD at its
+nicely is **off unless turned on**, by `NICELY=1` or by `govern = true` in its config file. Off, `nicely [flags] -- CMD` replaces itself with CMD at its
 declared width (the top of `--cpus`), capped at the CPUs available to the process. It fills in
 `{cpus}` and `{workers}` with that width and `{mem}` with the fixed memory plus per-worker memory
 for those workers. It contacts no server, prints nothing and records nothing. A repository can
-put `nicely` in its task definitions, and each machine opts in:
+put `nicely` in its task definitions, and each machine opts in with its config file,
+`$XDG_CONFIG_HOME/nicely/config.toml` (default `~/.config/nicely/config.toml`, on macOS too):
+
+```toml
+govern = true                                     # wrappers ask the server
+serve = "--sched group --feedback --idle-exit 0"  # arguments of the server a wrapper starts
+```
+
+`serve` is one string, split on whitespace like `NICELY_SERVE_ARGS`. The environment wins when it
+is set: `NICELY=1` governs and any other value (`NICELY=0`) doesn't, whatever the file says, and
+`NICELY_SERVE_ARGS` replaces `serve`. So CI and a one-off opt-out keep working. Without the file,
+or with `NICELY` set, nothing changes from earlier versions. Unknown keys are ignored. A malformed
+file is reported once on stderr and ignored, so it never breaks a build; the wrapper then runs
+ungoverned. `nicely status` ends with whether this shell governs and what decided it.
+
+The environment alone works too, but only in shells that load it: an agent's shell that skips
+mise's `[env]` runs wrapped commands ungoverned.
 
 ```toml
 # mise.local.toml (not committed)
@@ -211,13 +227,15 @@ nicely: granted 6 cpu / 2.7G after 1m52s
   competes for CPU (on macOS, less background-QoS work), which the feedback loop sizes the pool by.
   Both are smoothed and less `--baseline`: 5 competing outside cores with `--baseline 2` settle
   near 3. A server older than `cpus_competing` omits it; read `cpus_outside` in its place.
+  `governing` (`{"on": true, "from": "config"}`, `from` one of `env`, `config`, `default`) is
+  whether this shell's wrappers govern and what decided it; it comes from the caller, not the server.
 
 ### Environment
 
 | Variable | Meaning |
 |---|---|
-| `NICELY` | `1` turns governing on. Anything else: off (see above). |
-| `NICELY_SERVE_ARGS` | Arguments for the server a wrapper starts, e.g. `--sched group --feedback --mem-budget 12000`. |
+| `NICELY` | `1` turns governing on. Anything else: off. Unset: the config file's `govern` (see above). |
+| `NICELY_SERVE_ARGS` | Arguments for the server a wrapper starts, e.g. `--sched group --feedback --mem-budget 12000`. Unset: the config file's `serve`. |
 | `NICELY_CLASS` | Default priority class. |
 | `NICELY_LABEL` | The run's label (default: the git branch, else the directory's name). |
 | `NICELY_GROUP` | The run a task belongs to (default: the nearest `moon` ancestor's pid). Exported to CMD. |
@@ -230,6 +248,9 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 | `T3CODE_THREAD_ID` | If set, recorded with the task (the T3 Code thread that ran it). |
 
 ### Files
+
+`$XDG_CONFIG_HOME/nicely/config.toml` (default `~/.config/nicely/config.toml`): `govern` and
+`serve` (see [Usage](#usage)).
 
 Under `$XDG_STATE_HOME/nicely` (default `~/.local/state/nicely`):
 

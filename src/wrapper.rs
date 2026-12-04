@@ -5,6 +5,9 @@
 //! NICELY_MEM_MB) and returns the grant when CMD exits. If the wrapper dies, the server reclaims the
 //! grant when its socket closes.
 //!
+//! Off (NICELY set and not `1`, or unset with no `govern = true` in the config file, see config.rs):
+//! it becomes CMD at the top of `--cpus`, touching nothing.
+//!
 //! Nesting: the wrapper serves the same request on a socket of its own (NICELY_PARENT), carved out of
 //! its grant. A nested wrapper (a gate run that calls `moon run`) subdivides the parent's grant
 //! instead of asking the machine. So it never waits on the pool while its parent holds a grant (no
