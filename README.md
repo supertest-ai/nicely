@@ -193,13 +193,15 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 ### Watching
 
 - `nicely top`: a live view of the machine's load (CPU granted against the governed share and
-  outside load, memory reserved against the budget), runs, running tasks (peak against grant,
+  the competing outside load that sets it, memory reserved against the budget), runs, running tasks (peak against grant,
   elapsed against expected, time left), the queue with each task's blocking reason and start
   estimate, and recent events. It fits the pane: sections size to their content, columns drop as
   width runs out, a small pane gets a one-line header, and a wide one puts events alongside.
   ↑/↓ select a task, enter shows its detail, q quits.
 - `nicely status --brief`: one line per run and task, compact enough for an agent's context.
 - `nicely status --json`: one snapshot with stable field names (`schema` is versioned).
+  `cpus_outside` is all busy cores outside governed work; `cpus_competing` is the part of it that
+  competes for CPU (on macOS, less background-QoS work), which the feedback loop sizes the pool by.
 
 ### Environment
 
