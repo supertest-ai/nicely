@@ -1129,8 +1129,9 @@ pub(crate) mod history {
     /// The most cores worth granting it: the most it kept busy at once in a run that had more
     /// workers than that (plus a quarter, as for memory; one decimal). A run that kept (nearly)
     /// every worker busy at once, within that quarter, says nothing about how many more it could
-    /// use, unless a wider run got past its width and still stopped short of its own: then None, no
-    /// limit known, until such a run shows one. So a suite with serial phases started narrow isn't
+    /// use, unless a wider run kept at least as many busy and still stopped short of its own width
+    /// (so a run capped at its limit, peaking there again, keeps the cap): otherwise None, no limit
+    /// known, until such a run shows one. So a suite with serial phases started narrow isn't
     /// held there, and a no-op build that never got past one core doesn't cap a full one. Killed
     /// runs only without a finished one.
     pub fn cap(h: &[Run]) -> Option<f64> {
@@ -1139,8 +1140,8 @@ pub(crate) mod history {
             .collect();
         let (busy, short): (Vec<_>, Vec<_>) =
             h.iter().partition(|(w, p)| p * HEADROOM >= *w as f64);
-        let explained =
-            |&(w, _): &(usize, f64)| short.iter().any(|&(sw, sp)| sw > w && sp >= w as f64);
+        // Busy, but no busier than a wider run that stopped short: still that run's limit.
+        let explained = |&(w, bp): &(usize, f64)| short.iter().any(|&(sw, sp)| sw > w && sp >= bp);
         if !busy.iter().all(explained) {
             return None;
         }
