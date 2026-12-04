@@ -1012,7 +1012,13 @@ impl Server {
                         cpus: w.cpu_min,
                         mem: w.mem_fixed + w.cpu_min * w.mem_per_worker,
                     },
-                    self.context(*id, w.cpu_max, share.max(w.cpu_min), free_mem),
+                    // No wider than the pool (with the reserve it may use): what `fit` can grant.
+                    self.context(
+                        *id,
+                        w.cpu_max.min(self.pool + self.credit(*id)),
+                        share.max(w.cpu_min),
+                        free_mem,
+                    ),
                     Some(share),
                     None,
                 ),
