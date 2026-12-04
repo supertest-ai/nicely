@@ -409,7 +409,6 @@ pub struct RunState {
     pub last_wall_ms: u64,
     pub last_seen_mono_ms: u64,
     pub done_count: usize,
-    pub finished: bool,
 }
 
 /// Latest smoothed/observed machine telemetry.
@@ -788,11 +787,9 @@ impl WorldState {
                         last_wall_ms: self.now_wall_ms,
                         last_seen_mono_ms: self.now_mono_ms,
                         done_count: 0,
-                        finished: false,
                     }
                 });
                 run_entry.last_seen_mono_ms = self.now_mono_ms;
-                run_entry.finished = false;
                 if is_new_run {
                     delta.started_runs.push(run_entry.clone());
                 }
@@ -1162,17 +1159,18 @@ impl WorldState {
             })
             .collect();
         let gone_map: BTreeMap<RunId, bool> = sample.run_liveness.into_iter().collect();
-        for (rid, r) in self.runs.iter_mut() {
-            if r.finished || live_runs.contains(rid) {
-                continue;
+        self.runs.retain(|rid, r| {
+            if live_runs.contains(rid) {
+                return true;
             }
             let owner_gone = gone_map.get(rid).copied().is_some_and(|alive| !alive);
             let idle_10m = self.now_mono_ms.saturating_sub(r.last_seen_mono_ms) >= 600_000;
             if owner_gone || idle_10m {
-                r.finished = true;
                 delta.finished_runs.push(r.clone());
+                return false;
             }
-        }
+            true
+        });
     }
 
     fn close_task(&mut self, task: TaskId, delta: &mut WorldDelta) {

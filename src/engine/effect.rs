@@ -936,12 +936,7 @@ pub fn project_effects(
         if w.last_sample_op.is_none() {
             let roots = w.sample_roots();
             let root_ids: Vec<OwnerId> = roots.iter().map(|r| r.id).collect();
-            let run_pids: Vec<RunId> = w
-                .runs
-                .values()
-                .filter(|r| !r.finished)
-                .map(|r| r.id.clone())
-                .collect();
+            let run_pids: Vec<RunId> = w.runs.values().map(|r| r.id.clone()).collect();
             let op = w.alloc_op();
             w.last_sample_op = Some(op);
             w.pending_ops
