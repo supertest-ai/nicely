@@ -433,8 +433,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope"
         );
         move |pgid: i32| {
+            // From launch, not from when the sampler first gets a CPU: a startup burst counts.
+            let mut window = PeakWindow::new(std::time::Instant::now());
             thread::spawn(move || {
-                let mut window = PeakWindow::new(std::time::Instant::now()); // at spawn
                 loop {
                     let mb = if scoped {
                         let ms = std::fs::read_to_string(format!("{cg}/cpu.stat"))
@@ -1063,7 +1064,7 @@ pub(crate) mod history {
     /// recent run that finished (a killed run says little about how long it would have taken); 0 =
     /// unknown.
     pub fn duration(h: &[Run]) -> u64 {
-        clean(h).map(|r| r.dur_ms).max().unwrap_or(0)
+        finished(h).map(|r| r.dur_ms).max().unwrap_or(0)
     }
 
     /// The share of a measured value added before acting on it (memory, cores, the cap): a quarter,
@@ -1071,15 +1072,23 @@ pub(crate) mod history {
     pub const HEADROOM: f64 = 1.25;
 
     /// MB to ask for: the highest recorded peak (per worker, or for the whole task) plus 25%, over the
-    /// runs that finished if there are any (a measured peak beats a killed run's guess); None without
+    /// runs that finished and the kills no finished run has settled since (a measured peak beats a
+    /// killed run's guess, but only one that ran after it, at no more workers); None without
     /// history. The max, not a p90: over 10 runs a p90 is the 9th value, so one spike in ten would be
     /// ignored and then OOM-killed the next time it happens.
     pub fn estimate(h: &[Run], per_worker: bool) -> Option<usize> {
         let h: Vec<&Run> = h.iter().filter(|r| r.mb > 0).collect(); // measured runs only
-        let clean = h.iter().any(|r| !r.killed);
+        // Settled by a run that finished after it at no more workers (any number, when memory
+        // isn't per worker): a finished run at 8 says nothing about each worker's share at 2.
+        let settled = |i: usize| {
+            h[i + 1..]
+                .iter()
+                .any(|n| !n.killed && (!per_worker || n.workers <= h[i].workers))
+        };
         h.iter()
-            .filter(|r| !clean || !r.killed)
-            .map(|r| {
+            .enumerate()
+            .filter(|&(i, r)| !r.killed || !settled(i))
+            .map(|(_, r)| {
                 if per_worker {
                     r.mb as f64 / r.workers.max(1) as f64
                 } else {
@@ -1107,21 +1116,26 @@ pub(crate) mod history {
     }
 
     /// How long it takes as (serial ms, parallel CPU-ms), so the server can expect `serial + work /
-    /// width` at the width it grants (Amdahl). From each measured run's wall time T and CPU time C
-    /// at the cores it kept busy at once (w, its workers or its peak if lower): T = s + p/w and C =
-    /// s + p, so p = (C - T)·w/(w - 1). A run on one core, or mostly waiting, is all serial. The
-    /// most of each over its runs, as for the duration; None without a measured run.
+    /// width` at the width it grants (Amdahl). From each finished run's wall time T and CPU time C
+    /// at the cores it kept busy at once (w, its workers or its peak if lower): its CPU time is at
+    /// most all parallel work, p = C, and the rest of the wall time serial, s = T - C/w. A serial
+    /// phase may wait rather than compute, so no other split is safe: at fewer workers than it had
+    /// this is the longest it can take, and the server judges backfills by it. A run on one core,
+    /// or without CPU time, is all serial. The most of each over its runs, as for the duration;
+    /// None without a finished run.
     pub fn model(h: &[Run]) -> Option<(u64, u64)> {
-        clean(h)
-            .filter_map(|r| {
-                let (t, c) = (r.dur_ms as f64, r.cpu_ms? as f64);
+        finished(h)
+            .map(|r| {
+                let Some(c) = r.cpu_ms else {
+                    return (r.dur_ms, 0);
+                };
                 let peak = r.peak_mc.map_or(r.workers as f64, |m| m as f64 / 1000.0);
                 let w = (r.workers as f64).min(peak);
-                if w <= 1.0 || c <= t {
-                    return Some((r.dur_ms, 0));
+                if w <= 1.0 {
+                    return (r.dur_ms, 0);
                 }
-                let p = (c - t) * w / (w - 1.0);
-                Some(((t - p / w).max(0.0).round() as u64, p.round() as u64))
+                let s = (r.dur_ms as f64 - c as f64 / w).max(0.0);
+                (s.round() as u64, c)
             })
             .reduce(|(s, p), (s2, p2)| (s.max(s2), p.max(p2)))
     }
@@ -1150,6 +1164,11 @@ pub(crate) mod history {
             .map(|(_, p)| p * HEADROOM)
             .max_by(f64::total_cmp)
             .map(|c| (c * 10.0).round() / 10.0)
+    }
+
+    /// Runs that finished.
+    fn finished(h: &[Run]) -> impl Iterator<Item = &Run> {
+        h.iter().filter(|r| !r.killed)
     }
 
     /// Runs that finished, or every run if none did.

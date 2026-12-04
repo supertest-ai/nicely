@@ -1327,6 +1327,15 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
         .spawn()
         .unwrap();
     assert!(finish(c).success());
+    // As if it took ten minutes: it won't overrun while the waiters report (an overrun task's end
+    // is unknown, and so is the start of whatever waits on it).
+    let mem = e.dir.join("nicely/mem");
+    let f = fs::read_dir(&mem)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("h-"))
+        .expect("history for h");
+    fs::write(&f, "2 1 600000\n").unwrap();
     let holder = e
         .nicely(&["--cpus", "2", "--key", "h", "--", &e.hold()])
         .spawn()
@@ -1375,12 +1384,8 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
     let first = &wa[0];
     assert!(first.starts_with("nicely: waiting for 2 cpu"), "{first}");
     assert!(first.contains("position 1, blocked by cpu"), "{first}");
-    // ~Ns until the holder's expected end, or "now" once it has overrun.
-    assert!(
-        first.contains("expected start ~")
-            || first.contains("expected start now (running work overran)"),
-        "{first}"
-    );
+    // ~Ns until the holder's expected end.
+    assert!(first.contains("expected start ~"), "{first}");
     // Throttled: at most one line per NICELY_WAIT_EVERY of waiting (the server says once a second).
     assert!(
         wa.len() as u64 <= wall_a.as_secs() / 2 + 1,
@@ -1398,7 +1403,7 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
         wb.iter()
             .any(|l| l.contains("position 2, blocked by reservation for ")
                 && l.contains("› app:a")
-                && (l.contains("expected start ≥") || l.contains("expected start after the head"))),
+                && l.contains("expected start ≥")),
         "{wb:?}"
     );
 }
