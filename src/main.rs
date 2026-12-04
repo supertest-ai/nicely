@@ -3015,6 +3015,33 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[test]
+    fn nicely_run_sends_no_lease_request_under_a_governed_task() {
+        let asked = |_: usize, _: &str| -> (UnixStream, usize, String) {
+            panic!("asked the server for a lease")
+        };
+        // Its own -n, bounded by the enclosing task's grant (NICELY_CPUS) when there is one.
+        for (n, enclosing, want) in [(2, Some(4), 2), (8, Some(4), 4), (3, None, 3)] {
+            let Tokens::Private(mut fifo, got, path) = tokens(n, "gate", true, enclosing, asked)
+            else {
+                panic!("not a private jobserver")
+            };
+            assert_eq!(got, want);
+            // The command has the implicit token; the fifo holds the rest.
+            let mut buf = [0u8; 16];
+            assert_eq!(fifo.read(&mut buf).unwrap(), want - 1);
+            drop(fifo);
+            let _ = std::fs::remove_file(path);
+        }
+        // Outside a governed task it asks the server, for its whole -n.
+        let mut conn = Some(UnixStream::pair().unwrap().0);
+        let t = tokens(8, "gate", false, Some(4), |n, class| {
+            assert_eq!((n, class), (8, "gate"));
+            (conn.take().unwrap(), 8, "l1.fifo".into())
+        });
+        assert!(matches!(t, Tokens::Lease(_, 8, _)));
+    }
+
     pub(crate) static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A private runtime dir for fifos; holds the env lock while the test runs.
