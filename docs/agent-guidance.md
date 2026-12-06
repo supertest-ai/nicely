@@ -16,5 +16,7 @@ and memory so everyone can keep working. It works when everyone participates.
   nicely --cpus 1..8 --mem-per-worker 500M --key myproject:rust-tests -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
   ```
 
-- If a command queues, let it wait. Use the time for other work when you can. Keep the
-  wrapper when retrying a heavy command.
+- If a command queues, let it wait. Use the time for other work when you can.
+- If Nicely cannot reach its server or says it is running ungoverned, report the problem
+  before retrying. Keep governing enabled. Do not set `NICELY=0`, unset `NICELY`, or run
+  the heavy command directly to get around a connection failure.

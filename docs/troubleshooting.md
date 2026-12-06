@@ -171,6 +171,37 @@ Fix:
 - If you see `socket path ... is N bytes (limit is ... bytes)`, shorten `XDG_RUNTIME_DIR`, `TMPDIR`,
   or `NICELY_SOCK` (Unix domain sockets have a ~104-byte path limit on macOS and 108 bytes on Linux).
 
+### Nicely works in your terminal but Codex cannot reach it on macOS
+
+Check that the daemon is already running and that both sessions use the same socket. The
+connection error shows the socket path. To give a sandboxed Codex session access, use a
+[Codex permission profile](https://learn.chatgpt.com/docs/permissions) that extends
+`:workspace` and allows the exact Nicely socket. For example, save the following in
+`$CODEX_HOME/nicely.config.toml` (default `~/.codex/nicely.config.toml`) and replace the
+example path with the absolute socket path reported by Nicely.
+
+```toml
+default_permissions = "nicely"
+
+[features]
+network_proxy = true
+
+[permissions.nicely]
+extends = ":workspace"
+
+[permissions.nicely.network]
+enabled = true
+
+[permissions.nicely.network.unix_sockets]
+"/absolute/path/to/nicely.sock" = "allow"
+```
+
+Start a fresh session with `codex --profile nicely` and run `nicely status` inside it.
+The network proxy enforces the socket allowlist. With no allowed domains, general network
+access for shell commands stays blocked. Legacy `sandbox_mode` settings, including
+`--sandbox` supplied by a launcher, take precedence over this profile. Check your Codex
+configuration and how the session is launched if the profile has no effect.
+
 ### The CPU pool shrank unexpectedly (`competing load`)
 
 When `--feedback` is enabled, `nicely` shrinks the governed pool to share the machine with outside
