@@ -41,7 +41,7 @@ NUMBERS = {
     "pred_knee", "protocol", "pid", "reserve", "baseline", "governed_share_floor", "idle_exit_s",
     "shrink_dwell", "grow_dwell", "band", "ema_alpha",
 }
-BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop", "feedback"}
+BOOLS = {"ran", "backfill", "oom", "clean", "reclaimed", "mem_backstop", "feedback", "queue_aware_growth"}
 ENUMS = {
     "class": r"interactive|gate|background",
     "enforce": r"cgroup|watchdog",
@@ -76,7 +76,7 @@ ALLOW = {
     "server_start": {
         "version", "protocol", "pid", "sched", "charge_rule", "feedback", "reserve", "baseline",
         "mem_budget_mb", "cpus_nominal", "cpus_pool", "pool_reason", "governed_share_floor",
-        "idle_exit_s", "shrink_dwell", "grow_dwell", "band", "ema_alpha",
+        "idle_exit_s", "shrink_dwell", "grow_dwell", "band", "ema_alpha", "queue_aware_growth",
     },
 }
 

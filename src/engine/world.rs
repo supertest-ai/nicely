@@ -1090,40 +1090,6 @@ impl WorldState {
         }
     }
 
-    fn a_task_needs_one_more_pool_core(&self) -> bool {
-        let free = self.free_mc();
-        let free_mem = self.free_mem_mb();
-        self.tasks
-            .values()
-            .filter(|task| task.grant.is_none() && !task.done)
-            .any(|task| {
-                let req = &task.want.want;
-                let min = req.cpu_min;
-                let credit = if task.want.class == PriorityClass::Interactive {
-                    self.reserve_mc()
-                } else {
-                    0
-                };
-                let need =
-                    crate::pool::charge_mc(min, task.want.hist_peak_mc, self.config.charge_rule);
-                let width_credit = if self.config.sched == super::types::SchedMode::Fifo {
-                    (credit / 1000) as usize
-                } else {
-                    0
-                };
-                min <= self
-                    .pool_cpus
-                    .saturating_add(1)
-                    .saturating_add(width_credit)
-                    && need > (free + credit).max(0) as u64
-                    && need <= (free + credit + 1000).max(0) as u64
-                    && req
-                        .mem_fixed
-                        .saturating_add(min.saturating_mul(req.mem_per_worker))
-                        <= free_mem
-            })
-    }
-
     fn apply_sample(&mut self, op: OpId, sample: MachineSample, delta: &mut WorldDelta) {
         if self.pending_ops.remove(&op).is_none() {
             self.dropped_results += 1;
@@ -1206,7 +1172,7 @@ impl WorldState {
                 && (1..=self.ctl.band).contains(&target.saturating_sub(pool))
                 && competing + (pool + 1) as f64 <= self.config.cpus_nominal as f64
                 && !self.machine.mem_pressure
-                && self.a_task_needs_one_more_pool_core();
+                && super::schedule::a_task_fits_with_another_pool_core(self);
             if eligible {
                 self.ctl.queue_growth_streak += 1;
                 if self.ctl.queue_growth_streak == 10 {

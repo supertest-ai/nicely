@@ -1635,16 +1635,19 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
 
 #[test]
 fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
-    for (enabled, sched) in [
-        (false, SchedMode::Group),
-        (true, SchedMode::Group),
-        (true, SchedMode::Fifo),
+    for (enabled, sched, capped) in [
+        (false, SchedMode::Group, false),
+        (true, SchedMode::Group, false),
+        (true, SchedMode::Group, true),
+        (true, SchedMode::Fifo, false),
     ] {
         let (nominal, floor, competing, reserve, holders, width, class) = match sched {
             SchedMode::Fifo => (16, 8, 7, 2, 1, 10, PriorityClass::Interactive),
             _ => (14, 7, 6, 0, 7, 1, PriorityClass::Gate),
         };
         let waiting = ConnId(holders + 1);
+        let requested_width = if capped { 14 } else { width };
+        let granted_width = if capped { 8 } else { width };
         let mut cfg = EngineConfig::new(nominal, 8_000);
         cfg.reserve = reserve;
         cfg.sched = sched;
@@ -1668,7 +1671,12 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
             &mut seq,
             waiting,
             None,
-            want_frame(width, width, class, None),
+            want_frame(
+                requested_width,
+                requested_width,
+                class,
+                capped.then_some(1_000),
+            ),
         );
 
         let mut sample = |s: &mut EngineState, mem_pressure| {
@@ -1705,7 +1713,7 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                     Effect::Send {
                         conn,
                         frame: ServerFrame::GrantTask { cpus, .. },
-                    } if *conn == waiting && *cpus == width
+                    } if *conn == waiting && *cpus == granted_width
                 )
             })
         };

@@ -135,6 +135,9 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
   trees and shrinks the governed pool to `nominal - competing`, never below half the nominal cores
   (`max(pool / 2, 1)`). Changes require hysteresis (`band = 2`, `shrink_dwell = 5` samples,
   `grow_dwell = 15` samples, EMA smoothing) so short spikes do not flap the pool.
+  - **`--queue-aware-growth`:** The opt-in rule can also add one core when the smoothed target
+    is one or two cores above the pool for ten consecutive eligible samples. Each sample needs
+    outside CPU headroom, no memory pressure, and a waiting task that fits with the extra core.
   - **macOS background QoS:** Processes owned by your user running at background or maintenance QoS
     (Spotlight, Time Machine, Photos analysis) are classified as `yielding` and do **not** shrink
     the governed pool. Root daemons and short-lived processes that exit between samples still count
