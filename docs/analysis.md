@@ -6,13 +6,12 @@
 - **Monthly event record (`events-YYYY-MM.jsonl`, UTC):** append-only summary of every server
   start, run start/finish, completed task (including nested tasks), and 10-second machine sample.
   Use this for DuckDB performance analysis, knee discovery, and OpenTelemetry export.
-- **Per-instance input trace (`inputs-YYYY-MM-DD-<pid>-<instance>.jsonl`, `0600`):** exact wire
+- **Checkpointed input segments (`inputs-YYYY-MM-DD-<instance>-<seq>.jsonl`, `0600`):** exact wire
   packets and batches fed into the 0.6.0 pure-step engine, retained for 14 days. Use this for
   byte-for-byte deterministic offline replay (`nicely replay`).
 
-There is no database and no rotation beyond monthly event files (delete old `events-*.jsonl` months
-when you no longer need them). Every event line is a JSON object with `t` (Unix epoch milliseconds)
-and `kind`.
+Event files rotate monthly. Delete old `events-*.jsonl` months when you no longer need them.
+Every event line is a JSON object with `t` (Unix epoch milliseconds) and `kind`.
 
 ## How telemetry and replay fit together
 
@@ -26,7 +25,7 @@ or replay either `inputs-*.jsonl` (exact) or `events-*.jsonl` (approximate) thro
 ```mermaid
 flowchart LR
     server["nicely serve (0.6.0 engine)"] --> events["events-YYYY-MM.jsonl (monthly summary)"]
-    server --> inputs["inputs-YYYY-MM-DD-pid-instance.jsonl (0600, 14d)"]
+    server --> inputs["inputs-YYYY-MM-DD-instance-seq.jsonl (0600, 14d)"]
     server -. "optional NICELY_OTEL_TRACES_FILE" .-> spans["OTLP-JSON engine spans (0600)"]
     server -. "optional NICELY_LOG" .-> debug["Live debug event log"]
 
@@ -107,26 +106,28 @@ invariants.
 
 ### Native replay (`inputs-*.jsonl`)
 
-Every running 0.6.0 server writes a per-instance input log with `0600` permissions:
+The server writes input segments with `0600` permissions:
 
 ```text
-$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<pid>-<instance>.jsonl
+$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl
 ```
 
-Line 1 is a versioned `ServerStartHeader`; every subsequent line is a `WirePacket` stamped with
-`seq`, `batch_id`, `mono_ms`, and `wall_ms`. Packets larger than 64 KiB are replaced with an
-explicit `{"input_log_gap": "oversized_packet", ...}` marker. Input files older than 14 days are
-pruned at server startup and hourly while running.
+Each segment opens with a JSON `checkpoint` holding the engine state before its first batch.
+The server rotates between batches after one hour or 64 MiB of packet data. Every subsequent
+line is a `WirePacket` stamped with `seq`, `batch_id`, `mono_ms`, and `wall_ms`. Packets larger
+than 64 KiB get an explicit `{"input_log_gap": "oversized_packet", ...}` marker. The server prunes
+input files older than 14 days at startup and hourly while running, preserving its active segment.
 
 Replay a native trace:
 
 ```sh
-nicely replay ~/.local/state/nicely/inputs-2026-12-04-12345-12345-1796340000000.jsonl
+nicely replay ~/.local/state/nicely/inputs-2026-12-04-12345-1796340000000-1.jsonl
 ```
 
 What native replay checks:
 
-- Rebuilds `EngineState` from `ServerStartHeader` and steps packets grouped by `batch_id`.
+- Loads the segment checkpoint (or a legacy `ServerStartHeader`) and steps packets grouped by
+  `batch_id`. Keep the producing binary for replay if a newer build rejects the checkpoint schema.
 - Runs the trace twice and verifies that serialized `Vec<Effect>` outputs match byte-for-byte
   (`"deterministic": true`).
 - Checks `WorldState` conservation invariants after every batch (`"invariant_violations": []`).
@@ -134,7 +135,7 @@ What native replay checks:
   `"approximate": true` and exits `1`.
 - Exits `0` only when `deterministic == true`, `invariant_violations` is empty, and
   `approximate == false`. (Note: `--charge-rule` applies only with `--events`; native replay always
-  uses the `charge_rule` recorded in `ServerStartHeader`.)
+  uses the recorded charge rule.)
 
 ### Historical replay (`events-*.jsonl --events`)
 
