@@ -1,4 +1,4 @@
-//! `nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... {cpus}`
+//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... {cpus}`
 //!
 //! Asks the lease server for CPUs and memory and blocks until at least the minimum fits. It runs CMD
 //! with the grant substituted (`{cpus}`, `{workers}`, `{mem}` in MB; also NICELY_CPUS, NICELY_WORKERS,
@@ -71,18 +71,58 @@ fn size_mb(v: &str) -> Option<usize> {
     num.parse::<f64>().ok().map(|n| (n * mul).round() as usize)
 }
 
-/// "4" or "2..8".
-fn cpu_range(v: &str) -> Option<(usize, usize)> {
-    let (a, b) = match v.split_once("..") {
-        Some((a, b)) => (a.parse().ok()?, b.parse().ok()?),
-        None => (v.parse().ok()?, v.parse().ok()?),
+/// Parsed `--cpus` range: `N`, `A..B`, `A..`, or `A..all`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CpuRange {
+    min: usize,
+    /// `None` means open-ended (`A..` or `A..all`), resolved to the machine's available CPUs.
+    max: Option<usize>,
+}
+
+impl CpuRange {
+    /// Resolves to `(cpu_min, cpu_max)`. Open-ended ceilings use `machine_cpus`, floored at `min`
+    /// so `cpu_max >= cpu_min` holds even when `min > machine_cpus` (matching `A..A`).
+    fn resolve(self, machine_cpus: usize) -> (usize, usize) {
+        let max = match self.max {
+            Some(b) => b,
+            None => machine_cpus.max(self.min),
+        };
+        (self.min, max)
+    }
+}
+
+/// "4", "2..8", "1..", or "1..all".
+fn cpu_range(v: &str) -> Option<CpuRange> {
+    let range = match v.split_once("..") {
+        Some((a, "" | "all")) => CpuRange {
+            min: a.parse().ok()?,
+            max: None,
+        },
+        Some((a, b)) => {
+            let min = a.parse().ok()?;
+            let max = b.parse().ok()?;
+            if max < min {
+                return None;
+            }
+            CpuRange {
+                min,
+                max: Some(max),
+            }
+        }
+        None => {
+            let n = v.parse().ok()?;
+            CpuRange {
+                min: n,
+                max: Some(n),
+            }
+        }
     };
-    (a >= 1 && b >= a).then_some((a, b))
+    (range.min >= 1).then_some(range)
 }
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -191,8 +231,8 @@ fn on_path(exe: &str) -> bool {
     disable_help_flag = true
 )]
 struct TaskOptions {
-    #[arg(long, value_parser = |v: &str| cpu_range(v).ok_or("expected N or MIN..MAX"))]
-    cpus: Option<(usize, usize)>,
+    #[arg(long, value_parser = |v: &str| cpu_range(v).ok_or("expected N, MIN..MAX, MIN.., or MIN..all"))]
+    cpus: Option<CpuRange>,
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_per_worker: Option<usize>,
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
@@ -215,7 +255,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if class(&cls).is_none() {
         return usage();
     }
-    let (cpu_min, cpu_max) = options.cpus.unwrap_or((1, 1));
+    // A stale test fixture must not stop a command.
+    let machine_cpus = crate::machine::from_env()
+        .ok()
+        .flatten()
+        .map_or(nproc, |machine| machine.cpus);
+    let (cpu_min, cpu_max) = options
+        .cpus
+        .unwrap_or(CpuRange {
+            min: 1,
+            max: Some(1),
+        })
+        .resolve(machine_cpus);
     let mut want = Want {
         cpu_min,
         cpu_max,
@@ -225,12 +276,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let key = options.key;
     let cmd = &options.command;
     if !crate::config::current().0 {
-        // A stale test fixture must not stop an ungoverned command.
-        let nproc = crate::machine::from_env()
-            .ok()
-            .flatten()
-            .map_or(nproc, |machine| machine.cpus);
-        return run_off(&want, nproc, cmd);
+        return run_off(&want, machine_cpus, cmd);
     }
     // Governed, maybe by the config file: tell a server binary we hand off to and the wrappers in
     // CMD, which may be older versions that read only NICELY. (No threads yet.)
