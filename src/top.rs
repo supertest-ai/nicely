@@ -39,6 +39,8 @@ pub struct App {
     /// The selected task (running or queued) and whether its detail is open.
     pub selected: Option<u64>,
     pub detail: bool,
+    /// Panes hidden by the user (indexed by `Sec as usize`).
+    pub hidden: [bool; 4],
     /// Why there is no snapshot (no server, lost connection).
     pub down: Option<String>,
 }
@@ -54,10 +56,32 @@ impl App {
         }
     }
 
-    /// Running tasks, then queued ones: what ↑/↓ moves over.
+    fn is_hidden(&self, s: Sec) -> bool {
+        self.hidden[s as usize]
+    }
+
+    fn toggle(&mut self, s: Sec) {
+        self.hidden[s as usize] = !self.hidden[s as usize];
+        if self.selected.is_some_and(|id| !self.ids().contains(&id)) {
+            (self.selected, self.detail) = (None, false);
+        }
+    }
+
+    fn show_all(&mut self) {
+        self.hidden = [false; 4];
+    }
+
+    /// Running tasks, then queued ones (from visible panes): what ↑/↓ moves over.
     fn ids(&self) -> Vec<u64> {
         self.snap.as_ref().map_or_else(Vec::new, |s| {
-            s.running.iter().chain(&s.queue).map(|t| t.id).collect()
+            let mut out = Vec::new();
+            if !self.is_hidden(Sec::Running) {
+                out.extend(s.running.iter().map(|t| t.id));
+            }
+            if !self.is_hidden(Sec::Queue) {
+                out.extend(s.queue.iter().map(|t| t.id));
+            }
+            out
         })
     }
 
@@ -464,7 +488,7 @@ fn mem_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
 
 /// Machine load: a title line when the screen is tall, a CPU and a memory gauge, or all of it on
 /// one line in a small pane.
-fn header(s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
+fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
     if h < 16 || w < 60 {
         let mini = |b: Vec<Span<'static>>| {
             if w >= 72 {
@@ -524,11 +548,35 @@ fn header(s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
             Span::styled("nicely", Style::new().fg(OURS).bold()),
             Span::styled(format!(" {} ", s.sched), dim()),
         ];
-        let keys = "↑↓ select  ⏎ details  q quit";
-        let pad = (w as usize).saturating_sub(Line::from(title.clone()).width() + width(keys));
-        if pad >= 2 {
+        let hidden_labels: Vec<&'static str> = Sec::ALL
+            .into_iter()
+            .filter(|&sec| app.is_hidden(sec))
+            .map(Sec::key_label)
+            .collect();
+        if !hidden_labels.is_empty() {
+            title.push(Span::styled(
+                format!("· hidden: {} ", hidden_labels.join(" ")),
+                Style::new().fg(WARN),
+            ));
+        }
+        let keys = if hidden_labels.is_empty() {
+            "1-4 panes  ↑↓ select  ⏎ details  q quit"
+        } else {
+            "0 all  1-4 panes  ↑↓ select  ⏎ details  q quit"
+        };
+        let keys_short = "1-4 panes  q quit";
+        let left_w = Line::from(title.clone()).width();
+        let chosen = if (w as usize) >= left_w + width(keys) + 2 {
+            Some(keys)
+        } else if (w as usize) >= left_w + width(keys_short) + 2 {
+            Some(keys_short)
+        } else {
+            None
+        };
+        if let Some(k) = chosen {
+            let pad = (w as usize) - left_w - width(k);
             title.push(Span::raw(" ".repeat(pad)));
-            title.push(Span::styled(keys, dim()));
+            title.push(Span::styled(k, dim()));
         }
         lines.push(Line::from(title));
     }
@@ -681,14 +729,43 @@ fn run_name(s: &Snapshot, label: &str, group: &str) -> String {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sec {
-    Runs,
-    Running,
-    Queue,
-    Events,
+    Runs = 0,
+    Running = 1,
+    Queue = 2,
+    Events = 3,
+}
+
+impl Sec {
+    const ALL: [Sec; 4] = [Sec::Runs, Sec::Running, Sec::Queue, Sec::Events];
+
+    fn key_label(self) -> &'static str {
+        match self {
+            Sec::Runs => "1:Runs",
+            Sec::Running => "2:Running",
+            Sec::Queue => "3:Queue",
+            Sec::Events => "4:Events",
+        }
+    }
+}
+
+/// Gives spare rows one at a time to whichever visible section has the most still hidden.
+fn distribute(left: &mut u16, h: &mut [u16], max: &[u16]) {
+    while *left > 0 {
+        let hidden = |i: usize| max[i].saturating_sub(h[i]);
+        let Some(i) = (0..max.len())
+            .filter(|&i| h[i] > 0 && hidden(i) > 0)
+            .max_by_key(|&i| (hidden(i), std::cmp::Reverse(i)))
+        else {
+            break;
+        };
+        h[i] += 1;
+        *left -= 1;
+    }
 }
 
 /// Rows per section from (least, most) in priority order: each gets its least if it still fits, then
 /// spare rows go one at a time to whichever has the most still hidden.
+#[cfg(test)]
 fn plan(avail: u16, need: &[(u16, u16)]) -> Vec<u16> {
     let mut left = avail;
     let mut h: Vec<u16> = need
@@ -700,17 +777,8 @@ fn plan(avail: u16, need: &[(u16, u16)]) -> Vec<u16> {
             got
         })
         .collect();
-    while left > 0 {
-        let hidden = |i: usize| need[i].1.saturating_sub(h[i]);
-        let Some(i) = (0..need.len())
-            .filter(|&i| h[i] > 0 && hidden(i) > 0)
-            .max_by_key(|&i| (hidden(i), std::cmp::Reverse(i)))
-        else {
-            break;
-        };
-        h[i] += 1;
-        left -= 1;
-    }
+    let max: Vec<u16> = need.iter().map(|&(_, most)| most).collect();
+    distribute(&mut left, &mut h, &max);
     h
 }
 
@@ -735,7 +803,7 @@ pub fn render(f: &mut Frame, app: &App) {
         return;
     };
     let (w, h) = (area.width, area.height);
-    let head = header(snap, w, h);
+    let head = header(app, snap, w, h);
     let compact = head.len() == 1;
     // A blank line under the header and after each section, when there's room for it.
     let gap = u16::from(h >= 30);
@@ -746,8 +814,8 @@ pub fn render(f: &mut Frame, app: &App) {
     .areas(area);
     f.render_widget(Paragraph::new(head), top);
 
-    // A wide screen gives events a column of their own beside the tasks.
-    let (body, beside) = if w >= 150 {
+    // A wide screen gives events a column of their own beside the tasks (unless Events is hidden).
+    let (body, beside) = if w >= 150 && !app.is_hidden(Sec::Events) {
         let [main, _, ev] = Layout::horizontal([
             Constraint::Fill(1),
             Constraint::Length(2),
@@ -773,6 +841,7 @@ pub fn render(f: &mut Frame, app: &App) {
         (base + rows(s).min(1), base.saturating_add(rows(s)))
     };
     let mut order = vec![Sec::Running, Sec::Queue, Sec::Events, Sec::Runs];
+    order.retain(|s| !app.is_hidden(*s));
     if beside.is_some() {
         order.retain(|s| *s != Sec::Events);
     }
@@ -780,30 +849,47 @@ pub fn render(f: &mut Frame, app: &App) {
     if app
         .selected
         .is_some_and(|id| snap.queue.iter().any(|t| t.id == id))
+        && let Some(i) = order.iter().position(|s| *s == Sec::Queue)
     {
-        order.swap(0, 1);
+        let q = order.remove(i);
+        order.insert(0, q);
     }
-    // Events are the one list that never runs out: they take only what the tasks leave.
-    let fair: Vec<(u16, u16)> = order
+    if order.is_empty() && beside.is_none() {
+        let msg = Line::styled("all panes hidden · 1-4 toggle · 0 show all", dim());
+        f.render_widget(Paragraph::new(msg).centered(), body);
+        return;
+    }
+    let needs: Vec<(u16, u16)> = order.iter().map(|&s| need(s)).collect();
+    let mut left = body.height;
+    let mut heights: Vec<u16> = needs
         .iter()
-        .map(|&s| {
-            if s == Sec::Events {
-                (need(s).0, need(s).0)
-            } else {
-                need(s)
-            }
+        .map(|&(least, _)| {
+            let got = if least <= left { least } else { 0 };
+            left -= got;
+            got
         })
         .collect();
-    let mut heights = plan(body.height, &fair);
-    if let Some(i) = order.iter().position(|s| *s == Sec::Events)
-        && heights[i] > 0
-    {
-        let spare = body.height - heights.iter().sum::<u16>();
-        heights[i] += spare.min(need(Sec::Events).1 - heights[i]);
-    }
+    // Show every running task before giving spare rows to Queue/Runs; Events take whatever is left.
+    let caps = |keep: fn(Sec) -> bool| -> Vec<u16> {
+        order
+            .iter()
+            .zip(&needs)
+            .map(|(&s, &(least, most))| if keep(s) { most } else { least })
+            .collect()
+    };
+    distribute(&mut left, &mut heights, &caps(|s| s == Sec::Running));
+    distribute(
+        &mut left,
+        &mut heights,
+        &caps(|s| matches!(s, Sec::Runs | Sec::Queue)),
+    );
+    distribute(&mut left, &mut heights, &caps(|s| s == Sec::Events));
     let height = |s: Sec| order.iter().position(|o| *o == s).map_or(0, |i| heights[i]);
-    let shown = [Sec::Runs, Sec::Running, Sec::Queue, Sec::Events];
-    let areas = Layout::vertical(shown.map(|s| Constraint::Length(height(s)))).split(body);
+    let shown: Vec<Sec> = Sec::ALL
+        .into_iter()
+        .filter(|&s| !app.is_hidden(s) && (beside.is_none() || s != Sec::Events))
+        .collect();
+    let areas = Layout::vertical(shown.iter().map(|&s| Constraint::Length(height(s)))).split(body);
     for (s, r) in shown.iter().zip(areas.iter()) {
         let r = Rect {
             height: r.height.saturating_sub(gap),
@@ -1345,6 +1431,11 @@ pub fn main() -> i32 {
             KeyCode::Up | KeyCode::Char('k') => app.step(-1),
             KeyCode::Down | KeyCode::Char('j') => app.step(1),
             KeyCode::Enter => app.detail = !app.detail && app.selected.is_some(),
+            KeyCode::Char('1') => app.toggle(Sec::Runs),
+            KeyCode::Char('2') => app.toggle(Sec::Running),
+            KeyCode::Char('3') => app.toggle(Sec::Queue),
+            KeyCode::Char('4') => app.toggle(Sec::Events),
+            KeyCode::Char('0') => app.show_all(),
             _ => {}
         }
     };
@@ -1637,6 +1728,94 @@ mod tests {
             out.contains("empty"),
             "an empty queue says so in one line:\n{out}"
         );
+    }
+
+    #[test]
+    fn long_queue_and_runs_get_cut_before_running_tasks() {
+        let mut app = fixture();
+        let s = snap(&mut app);
+        s.runs.clear();
+        s.running.clear();
+        s.queue.clear();
+        for i in 0..14 {
+            let is_running = i < 4;
+            s.runs.push(run(
+                &format!("t3/slice-{i}"),
+                0,
+                usize::from(is_running),
+                usize::from(!is_running),
+                Some(600.0),
+            ));
+            let mut t = task(
+                200 + i as u64,
+                &format!("t3/slice-{i}"),
+                &format!("job-{i}:test"),
+            );
+            if is_running {
+                (t.cpus, t.mem, t.elapsed_s) = (4, 5800, 300.0);
+                s.running.push(t);
+            } else {
+                t.want_cpus = "4..4".into();
+                t.need_mem = 5800;
+                t.blocked = Some("mem".into());
+                s.queue.push(t);
+            }
+        }
+        // Compact height where Runs (14) + Running (4) + Queue (10) cannot all fit.
+        let out = text_at(&app, 120, 26);
+        for i in 0..4 {
+            assert!(
+                out.contains(&format!("job-{i}:test")),
+                "running task job-{i}:test must not be hidden behind queue/runs:\n{out}"
+            );
+        }
+        assert!(
+            !out.contains("Running 1 of 4"),
+            "Running must not shrink to 1 of 4 while Queue/Runs take rows:\n{out}"
+        );
+        assert!(
+            out.contains("Queue ") && out.contains(" of 10"),
+            "Queue should be truncated first:\n{out}"
+        );
+    }
+
+    #[test]
+    fn hiding_panes_reclaims_space_and_clears_hidden_selection() {
+        let mut app = fixture();
+        // Select a queued task and open its detail, then hide Queue.
+        (app.selected, app.detail) = (Some(13), true);
+        app.toggle(Sec::Queue);
+        assert_eq!((app.selected, app.detail), (None, false));
+        let out = text_at(&app, 120, 30);
+        assert!(
+            !out.lines().any(|l| l.starts_with("Queue")),
+            "Queue pane hidden:\n{out}"
+        );
+        assert!(
+            out.contains("hidden: 3:Queue"),
+            "header notes hidden pane:\n{out}"
+        );
+
+        // Hiding Events on a wide terminal removes the right-hand Events column too.
+        app.toggle(Sec::Events);
+        let wide = text_at(&app, 200, 40);
+        assert!(
+            !wide.lines().skip(1).any(|l| l.contains("Events")),
+            "Events hidden on wide screen:\n{wide}"
+        );
+        assert!(wide.contains("3:Queue 4:Events"), "{wide}");
+
+        // Hiding all panes shows a recovery hint; show_all brings everything back.
+        app.toggle(Sec::Runs);
+        app.toggle(Sec::Running);
+        let empty = text_at(&app, 120, 30);
+        assert!(empty.contains("all panes hidden"), "{empty}");
+        app.show_all();
+        let restored = text_at(&app, 120, 40);
+        for want in ["Runs", "Running", "Queue", "Events"] {
+            assert!(restored.contains(want), "{want} restored:\n{restored}");
+        }
+        assert!(!restored.contains("hidden:"), "{restored}");
     }
 
     #[test]

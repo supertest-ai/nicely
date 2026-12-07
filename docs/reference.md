@@ -129,9 +129,11 @@ terminal's named palette so light and dark themes both read cleanly.
 
 | Key | Action |
 |---|---|
-| `↑` / `k`, `↓` / `j` | Move selection across running and queued tasks |
+| `↑` / `k`, `↓` / `j` | Move selection across visible running and queued tasks |
 | `Enter` | Toggle the detail modal for the selected task (PID, PGID, enforcement mode, history, CPU average, thread ID, blocking reason) |
 | `Esc` | Close the detail modal |
+| `1` / `2` / `3` / `4` | Toggle the `Runs`, `Running`, `Queue`, and `Events` panes |
+| `0` | Show all panes |
 | `q` / `Ctrl-C` | Quit |
 
 ### `nicely status [--brief|--json]`
