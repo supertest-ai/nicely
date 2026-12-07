@@ -200,20 +200,22 @@ flowchart LR
 
 ## Reviewing a change
 
-Before a pull request merges, it gets a local review, a clean-checkout test pass, and a filled risk
-profile (the block in [.github/pull_request_template.md](.github/pull_request_template.md)). With
-[mise](https://mise.jdx.dev), `uv`, and `gh` installed:
+Before a pull request merges, converge locally in branch mode, run the clean-checkout test suite,
+and fill in the risk profile ([.github/pull_request_template.md](.github/pull_request_template.md)).
+With [mise](https://mise.jdx.dev), `uv`, and `gh` installed:
 
 ```sh
+mise run review                       # converge locally against origin/main (fix, stage/commit, rerun until approve)
 mise run verify                       # CI's test job (fmt, clippy, cargo test) in a clean checkout
-mise run review -- --pr <n>           # local review-workflow pass against the PR's base
-mise run review-post -- --pr <n>      # post the validated review summary to PR <n>
+mise run review-post -- --pr <n>      # push once, open PR <n>, then publish the approved packet without re-reviewing
 mise run gate-evidence -- <n>         # check review approval, verify pass, CI status, and risk profile
 ```
 
 Routing and review rules live in [.review-workflow.toml](.review-workflow.toml) (read from the base
-branch `origin/main`). `mise run verify` does not run CI's OpenTelemetry Collector job, which uses
-the pinned `otelcol-contrib` binary tested by `tests/otel/check.py`.
+branch `origin/main`). Coding agents running the standalone loop can follow
+[review-workflow's `skills/local-review-loop/SKILL.md`](https://github.com/supertest-ai/review-workflow/blob/12714e5d1e72a331a3c02b0dc8a5f72520ad9c92/skills/local-review-loop/SKILL.md).
+`mise run verify` does not run CI's OpenTelemetry Collector job, which uses the pinned
+`otelcol-contrib` binary tested by `tests/otel/check.py`.
 
 ## License
 
