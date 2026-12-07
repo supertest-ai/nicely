@@ -1635,15 +1635,25 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
 
 #[test]
 fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
-    for enabled in [false, true] {
-        let mut cfg = EngineConfig::new(14, 8_000);
-        cfg.reserve = 0;
+    for (enabled, sched) in [
+        (false, SchedMode::Group),
+        (true, SchedMode::Group),
+        (true, SchedMode::Fifo),
+    ] {
+        let (nominal, floor, competing, reserve, holders, width, class) = match sched {
+            SchedMode::Fifo => (16, 8, 7, 2, 1, 10, PriorityClass::Interactive),
+            _ => (14, 7, 6, 0, 7, 1, PriorityClass::Gate),
+        };
+        let waiting = ConnId(holders + 1);
+        let mut cfg = EngineConfig::new(nominal, 8_000);
+        cfg.reserve = reserve;
+        cfg.sched = sched;
         cfg.queue_aware_growth = enabled;
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
-        s.world.pool_cpus = 7;
-        s.world.ctl.ambient = 6.0;
+        s.world.pool_cpus = floor;
+        s.world.ctl.ambient = competing as f64;
         let mut seq = 0;
-        for id in 1..=8 {
+        for id in 1..=holders {
             request(
                 &mut s,
                 &mut seq,
@@ -1652,6 +1662,14 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                 want_frame(1, 1, PriorityClass::Gate, None),
             );
         }
+
+        request(
+            &mut s,
+            &mut seq,
+            waiting,
+            None,
+            want_frame(width, width, class, None),
+        );
 
         let mut sample = |s: &mut EngineState, mem_pressure| {
             let op = s.world.alloc_op();
@@ -1666,14 +1684,14 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                     op,
                     sample: crate::engine::wire::MachineSample {
                         dt_ms: 1_000,
-                        busy_mc: 6_000,
+                        busy_mc: competing * 1000,
                         ours_mc: 0,
                         yielding_mc: 0,
                         per_root: Vec::new(),
                         mem_avail_mb: 8_000,
                         mem_pressure,
                         pressure_label: if mem_pressure { "warn" } else { "normal" }.into(),
-                        load1: 6.0,
+                        load1: competing as f64,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
                     },
@@ -1685,9 +1703,9 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                 matches!(
                     e,
                     Effect::Send {
-                        conn: ConnId(8),
-                        frame: ServerFrame::GrantTask { cpus: 1, .. },
-                    }
+                        conn,
+                        frame: ServerFrame::GrantTask { cpus, .. },
+                    } if *conn == waiting && *cpus == width
                 )
             })
         };
@@ -1695,6 +1713,6 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
             assert!(!admits(&sample(&mut s, pressure)));
         }
         assert_eq!(admits(&sample(&mut s, false)), enabled);
-        assert_eq!(s.world.pool_cpus, if enabled { 8 } else { 7 });
+        assert_eq!(s.world.pool_cpus, floor + usize::from(enabled));
     }
 }

@@ -1106,7 +1106,15 @@ impl WorldState {
                 };
                 let need =
                     crate::pool::charge_mc(min, task.want.hist_peak_mc, self.config.charge_rule);
-                min <= self.pool_cpus + 1
+                let width_credit = if self.config.sched == super::types::SchedMode::Fifo {
+                    (credit / 1000) as usize
+                } else {
+                    0
+                };
+                min <= self
+                    .pool_cpus
+                    .saturating_add(1)
+                    .saturating_add(width_credit)
                     && need > (free + credit).max(0) as u64
                     && need <= (free + credit + 1000).max(0) as u64
                     && req
