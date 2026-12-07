@@ -757,6 +757,8 @@ pub fn project_effects(
         let (run, task) = w
             .tasks
             .get(&tid)
+            // The wrapper can report OOM and disconnect in the same batch.
+            .or_else(|| delta.sealed_tasks.iter().find(|t| t.id == tid))
             .map(|t| (t.want.run.clone(), t.want.task.clone()))
             .unwrap_or_default();
         let ev = serde_json::json!({
