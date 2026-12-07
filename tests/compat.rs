@@ -257,3 +257,15 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: nicely"));
     }
 }
+
+#[test]
+fn serve_rejects_a_nonfinite_feedback_baseline() {
+    for baseline in ["NaN", "inf"] {
+        let output = Command::new(NICELY)
+            .args(["serve", "--baseline", baseline])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(64), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--baseline must be finite"));
+    }
+}

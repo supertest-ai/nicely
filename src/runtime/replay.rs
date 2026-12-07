@@ -18,6 +18,32 @@ use crate::pool::{ChargeRule, Want};
 
 const INPUT_RETENTION_DAYS: u64 = 14;
 const MAX_LINE_BYTES: usize = 64 * 1024;
+const SEGMENT_MS: u64 = 3_600_000;
+const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+const ROTATION_RETRY_MS: u64 = 60_000;
+const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HeaderKind {
+    Checkpoint,
+}
+
+// The state payload is private to the engine. Bump checkpoint_schema_version if its
+// encoding changes incompatibly, independent of the WirePacket schema.
+#[derive(Serialize, Deserialize)]
+struct Checkpoint<S> {
+    kind: HeaderKind,
+    checkpoint_schema_version: u32,
+    trace_schema_version: u32,
+    scheduler_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revision: Option<String>,
+    instance_id: String,
+    captured_wall_ms: u64,
+    next_seq: u64,
+    state: S,
+}
 
 /// Format UTC `YYYY-MM-DD` from epoch milliseconds (Hinnant's civil date algorithm).
 pub fn utc_date_str(wall_ms: u64) -> String {
@@ -33,60 +59,101 @@ pub fn utc_date_str(wall_ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// Per-instance append-only `inputs-YYYY-MM-DD-<pid>-<instance_id>.jsonl` writer.
+/// Append-only input segments cut between scheduler batches.
 pub struct InputLogWriter {
     dir: PathBuf,
-    last_prune_wall_ms: u64,
-    file: Option<File>,
-    #[cfg(test)]
-    pub path: Option<PathBuf>,
-    pub gap_count: u64,
+    instance_id: String,
+    active: Option<(File, PathBuf)>,
+    segment_start_ms: u64,
+    segment_bytes: u64,
+    last_prune_ms: u64,
+    retry_after_ms: u64,
+    gap_count: u64,
 }
 
 impl InputLogWriter {
-    pub fn open(dir: &Path, instance_id: &str, header: &ServerStartHeader) -> Self {
-        prune_old_inputs(dir);
-        let date = utc_date_str(header.start_wall_ms);
-        let pid = std::process::id();
-        let path = dir.join(format!("inputs-{date}-{pid}-{instance_id}.jsonl"));
-        let opened = std::fs::create_dir_all(dir).and_then(|_| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(&path)
-        });
-        let mut writer = match opened {
-            Ok(f) => Self {
-                dir: dir.to_path_buf(),
-                last_prune_wall_ms: header.start_wall_ms,
-                file: Some(f),
-                #[cfg(test)]
-                path: Some(path),
-                gap_count: 0,
-            },
-            Err(_) => Self {
-                dir: dir.to_path_buf(),
-                last_prune_wall_ms: header.start_wall_ms,
-                file: None,
-                #[cfg(test)]
-                path: None,
-                gap_count: 1,
-            },
-        };
-        if let Ok(line) = serde_json::to_string(header) {
-            writer.write_raw(&line);
+    pub fn new(dir: &Path, instance_id: String) -> Self {
+        prune_old_inputs(dir, None);
+        Self {
+            dir: dir.to_path_buf(),
+            instance_id,
+            active: None,
+            segment_start_ms: 0,
+            segment_bytes: 0,
+            last_prune_ms: 0,
+            retry_after_ms: 0,
+            gap_count: 0,
         }
-        writer
     }
 
-    pub fn record_packet(&mut self, pkt: &WirePacket) {
-        // Periodically enforce 14-day retention while a long-lived daemon stays running.
-        if pkt.wall_ms.saturating_sub(self.last_prune_wall_ms) >= 3_600_000 {
-            self.last_prune_wall_ms = pkt.wall_ms;
-            prune_old_inputs(&self.dir);
+    pub fn record_batch(&mut self, state: &EngineState, batch: &[WirePacket]) {
+        let Some(first) = batch.first() else {
+            return;
+        };
+        let now = first.mono_ms;
+        let due = self.active.is_none()
+            || now.saturating_sub(self.segment_start_ms) >= SEGMENT_MS
+            || self.segment_bytes >= SEGMENT_BYTES;
+        if due && now >= self.retry_after_ms {
+            if let Err(err) = self.start_segment(state, first) {
+                eprintln!("nicely: could not start input trace segment: {err}");
+                self.retry_after_ms = now.saturating_add(ROTATION_RETRY_MS);
+            } else {
+                self.segment_start_ms = now;
+                self.segment_bytes = 0;
+            }
         }
-        if self.file.is_none() {
+        if now.saturating_sub(self.last_prune_ms) >= SEGMENT_MS {
+            self.last_prune_ms = now;
+            prune_old_inputs(
+                &self.dir,
+                self.active.as_ref().map(|(_, path)| path.as_path()),
+            );
+        }
+        for pkt in batch {
+            self.record_packet(pkt);
+        }
+    }
+
+    fn start_segment(&mut self, state: &EngineState, first: &WirePacket) -> io::Result<()> {
+        let checkpoint = Checkpoint {
+            kind: HeaderKind::Checkpoint,
+            checkpoint_schema_version: CHECKPOINT_SCHEMA_VERSION,
+            trace_schema_version: TRACE_SCHEMA_VERSION,
+            scheduler_version: env!("CARGO_PKG_VERSION").into(),
+            source_revision: option_env!("GITHUB_SHA").map(str::to_owned),
+            instance_id: self.instance_id.clone(),
+            captured_wall_ms: first.wall_ms,
+            next_seq: first.seq,
+            state,
+        };
+        let date = utc_date_str(first.wall_ms);
+        let path = self.dir.join(format!(
+            "inputs-{date}-{}-{}.jsonl",
+            self.instance_id, first.seq
+        ));
+        let mut header = serde_json::to_vec(&checkpoint)?;
+        header.push(b'\n');
+        let pending = path.with_extension("tmp");
+        std::fs::create_dir_all(&self.dir)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)?;
+        let publish = file
+            .write_all(&header)
+            .and_then(|()| std::fs::rename(&pending, &path));
+        if let Err(err) = publish {
+            let _ = std::fs::remove_file(&pending);
+            return Err(err);
+        }
+        self.active = Some((file, path));
+        Ok(())
+    }
+
+    fn record_packet(&mut self, pkt: &WirePacket) {
+        if self.active.is_none() {
             return;
         }
         match serde_json::to_string(pkt) {
@@ -110,18 +177,20 @@ impl InputLogWriter {
     }
 
     fn write_raw(&mut self, line: &str) {
-        if let Some(f) = self.file.as_mut() {
+        if let Some((f, _)) = self.active.as_mut() {
             let mut buf = Vec::with_capacity(line.len() + 1);
             buf.extend_from_slice(line.as_bytes());
             buf.push(b'\n');
             if f.write_all(&buf).is_err() {
                 self.gap_count += 1;
+            } else {
+                self.segment_bytes = self.segment_bytes.saturating_add(buf.len() as u64);
             }
         }
     }
 }
 
-fn prune_old_inputs(dir: &Path) {
+fn prune_old_inputs(dir: &Path, active_path: Option<&Path>) {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(INPUT_RETENTION_DAYS * 86_400))
         .unwrap_or(UNIX_EPOCH);
@@ -130,6 +199,7 @@ fn prune_old_inputs(dir: &Path) {
         let s = name.to_string_lossy();
         if s.starts_with("inputs-")
             && s.ends_with(".jsonl")
+            && active_path != Some(entry.path().as_path())
             && let Ok(meta) = entry.metadata()
             && let Ok(modified) = meta.modified()
             && modified < cutoff
@@ -167,14 +237,12 @@ pub fn replay_inputs_file(path: &Path) -> io::Result<ReplayReport> {
     let first = lines
         .next()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty input log"))??;
-    let header: ServerStartHeader = serde_json::from_str(&first)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad header: {e}")))?;
+    let (state, mut expected_seq) = read_input_start(&first)?;
 
     let mut packets = Vec::new();
     let mut input_log_gaps = 0usize;
     let mut malformed_lines = 0usize;
     let mut seq_gaps = 0usize;
-    let mut expected_seq = 1;
 
     for line in lines {
         let line = line?;
@@ -200,8 +268,8 @@ pub fn replay_inputs_file(path: &Path) -> io::Result<ReplayReport> {
     }
 
     let incomplete = input_log_gaps > 0 || malformed_lines > 0 || seq_gaps > 0;
-    let (eff1, report) = run_checked_replay(header.clone(), &packets, false, &HashMap::new());
-    let (_, eff2_batches) = engine::replay(&header, &packets);
+    let (eff1, report) = run_checked_replay(state.clone(), &packets, false, &HashMap::new());
+    let (_, eff2_batches) = engine::replay_from_state(state, &packets);
     let eff2: Vec<Effect> = eff2_batches.into_iter().flatten().collect();
     let deterministic = serde_json::to_vec(&eff1).ok() == serde_json::to_vec(&eff2).ok();
 
@@ -213,6 +281,31 @@ pub fn replay_inputs_file(path: &Path) -> io::Result<ReplayReport> {
         deterministic,
         ..report
     })
+}
+
+fn read_input_start(first: &str) -> io::Result<(EngineState, u64)> {
+    let bad_header = |err| io::Error::new(io::ErrorKind::InvalidData, format!("bad header: {err}"));
+    let value: serde_json::Value = serde_json::from_str(first).map_err(bad_header)?;
+    if value.get("kind").is_none() {
+        let header: ServerStartHeader = serde_json::from_value(value).map_err(bad_header)?;
+        return Ok((EngineState::from_header(&header), 1));
+    }
+    if value["checkpoint_schema_version"].as_u64() != Some(CHECKPOINT_SCHEMA_VERSION.into())
+        || value["trace_schema_version"].as_u64() != Some(TRACE_SCHEMA_VERSION.into())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported input checkpoint schema",
+        ));
+    }
+    let checkpoint: Checkpoint<EngineState> = serde_json::from_value(value).map_err(bad_header)?;
+    if checkpoint.next_seq == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid checkpoint sequence",
+        ));
+    }
+    Ok((checkpoint.state, checkpoint.next_seq))
 }
 
 /// Converts a historical `events-*.jsonl` file into an approximate `(ServerStartHeader, Vec<WirePacket>)`
@@ -566,8 +659,9 @@ pub fn replay_events_file(
     charge_rule_override: Option<ChargeRule>,
 ) -> io::Result<ReplayReport> {
     let (header, packets, truth) = convert_events_jsonl_to_trace(path, charge_rule_override)?;
-    let (eff1, report) = run_checked_replay(header.clone(), &packets, true, &truth);
-    let (eff2, _) = run_checked_replay(header, &packets, true, &truth);
+    let state = EngineState::from_header(&header);
+    let (eff1, report) = run_checked_replay(state.clone(), &packets, true, &truth);
+    let (eff2, _) = run_checked_replay(state, &packets, true, &truth);
     let deterministic = serde_json::to_vec(&eff1).ok() == serde_json::to_vec(&eff2).ok();
     Ok(ReplayReport {
         deterministic,
@@ -576,13 +670,12 @@ pub fn replay_events_file(
 }
 
 fn run_checked_replay(
-    header: ServerStartHeader,
+    mut state: EngineState,
     packets: &[WirePacket],
     approximate: bool,
     recorded_truth: &HashMap<ConnId, usize>,
 ) -> (Vec<Effect>, ReplayReport) {
-    let charge_rule = header.config.charge_rule;
-    let mut state = EngineState::new(header.config, header.start_wall_ms);
+    let charge_rule = state.world.config.charge_rule;
     let mut all_effects = Vec::new();
     let mut batches = 0usize;
     let mut tasks_granted = 0usize;
@@ -675,7 +768,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_log_roundtrips_through_replay_deterministically() {
+    fn rotated_input_log_resumes_an_active_grant_and_preserves_batches() {
         let dir = std::env::temp_dir().join(format!("nicely-inlog-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = EngineConfig::new(4, 4000);
@@ -686,8 +779,7 @@ mod tests {
             start_wall_ms: 1_700_000_000_000,
             config: cfg,
         };
-        let mut writer = InputLogWriter::open(&dir, "test-1", &header);
-        let log_path = writer.path.clone().expect("opened");
+        let mut writer = InputLogWriter::new(&dir, "test-1".into());
         let mut packets = vec![
             WirePacket {
                 seq: 1,
@@ -769,17 +861,61 @@ mod tests {
             packet.wall_ms = header.start_wall_ms + 600;
             packets.push(packet);
         }
-        for p in &packets {
-            writer.record_packet(p);
+        // Let the clock cross the segment boundary with the first task still granted.
+        for packet in &mut packets[2..] {
+            packet.mono_ms += SEGMENT_MS;
+            packet.wall_ms += SEGMENT_MS;
         }
+        let mut state = EngineState::from_header(&header);
+        writer.record_batch(&state, &packets[..1]);
+        engine::step_batch(&mut state, &packets[..1]);
+        writer.record_batch(&state, &packets[1..2]);
+        engine::step_batch(&mut state, &packets[1..2]);
+        let original = writer.active.as_ref().unwrap().1.clone();
+        let at_cut = state.clone();
+        for batch in [&packets[2..3], &packets[3..4], &packets[4..]] {
+            writer.record_batch(&state, batch);
+            engine::step_batch(&mut state, batch);
+        }
+        let rotated = writer.active.as_ref().unwrap().1.clone();
         drop(writer);
 
-        let report = replay_inputs_file(&log_path).unwrap();
+        let report = replay_inputs_file(&original).unwrap();
         assert!(report.deterministic);
         assert!(!report.approximate);
         assert_eq!(report.tasks_granted, 1);
-        assert_eq!(report.batches, 5);
+        assert_eq!(report.batches, 2);
+
+        let report = replay_inputs_file(&rotated).unwrap();
+        assert!(report.deterministic);
+        assert!(!report.approximate);
+        assert_eq!(report.tasks_granted, 0);
+        assert_eq!(report.batches, 3);
         assert!(report.invariant_violations.is_empty());
+
+        let body = std::fs::read_to_string(rotated).unwrap();
+        let (first, _) = body.split_once('\n').unwrap();
+        let (restored, next_seq) = read_input_start(first).unwrap();
+        assert_eq!(next_seq, packets[2].seq);
+        assert_eq!(restored, at_cut);
+        let (expected, effects) = engine::replay(&header, &packets);
+        let (actual, suffix) = engine::replay_from_state(restored, &packets[2..]);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            serde_json::to_vec(&suffix).unwrap(),
+            serde_json::to_vec(&effects[2..]).unwrap()
+        );
+
+        let legacy = dir.join("legacy.jsonl");
+        let mut file = File::create(&legacy).unwrap();
+        writeln!(file, "{}", serde_json::to_string(&header).unwrap()).unwrap();
+        for packet in &packets {
+            writeln!(file, "{}", serde_json::to_string(packet).unwrap()).unwrap();
+        }
+        let report = replay_inputs_file(&legacy).unwrap();
+        assert!(report.deterministic && !report.approximate);
+        assert_eq!(report.tasks_granted, 1);
+        assert_eq!(report.batches, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

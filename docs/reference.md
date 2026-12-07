@@ -261,7 +261,7 @@ copy into its prompt, without writing any files.
 | `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern` and `serve` defaults (default `~/.config/nicely/config.toml`). |
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
-| `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<pid>-<instance>.jsonl` | Per-instance `0600` engine input trace for deterministic `nicely replay` (pruned after 14 days). |
+| `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay` (pruned after 14 days). |
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
 | `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |

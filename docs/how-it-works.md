@@ -169,7 +169,7 @@ pure-step engine (`src/engine/`) wrapped by a thin imperative runtime (`src/runt
 
 1. **Observation (Layers 0–2):** Socket frames, 1-second ticks, machine samples, signals, and async
    FIFO/kill completions arrive on one channel, are stamped with monotonic and wall clocks plus a
-   `batch_id`, and are appended to a per-instance input log (`inputs-YYYY-MM-DD-<pid>-<instance>.jsonl`).
+   `batch_id`, and are appended to a checkpointed input segment (`inputs-YYYY-MM-DD-<instance>-<seq>.jsonl`).
    Layers 0–2 fold each batch passively into `EngineState` without making scheduling decisions.
 2. **Action and Commit (Layer 3 / 3b):** `project_schedule` reads immutable `&WorldState` and
    computes a fresh `SchedulePlan` on every batch—no stale head, reservation, or backfill state is
@@ -178,8 +178,8 @@ pure-step engine (`src/engine/`) wrapped by a thin imperative runtime (`src/runt
 3. **Effects (Layer 4):** `project_effects` emits a canonical `Vec<Effect>` (socket writes, FIFO
    operations, process-group kills, event records, watcher snapshots). Thin runtime handlers execute
    them and feed completion packets back into the channel.
-4. **Offline replay:** `nicely replay PATH` feeds the exact recorded `ServerStartHeader` and
-   `WirePacket` batches back through the same `step_batch` function, verifying byte-for-byte
+4. **Offline replay:** `nicely replay PATH` restores the segment’s engine state from its first JSON
+   row, then feeds the recorded batches through the same `step_batch` function, verifying byte-for-byte
    determinism and world invariants offline. For historical monthly logs, `nicely replay PATH
    --events` reconstructs an approximate packet stream from `events-YYYY-MM.jsonl`.
 

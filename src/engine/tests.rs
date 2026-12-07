@@ -77,6 +77,45 @@ fn request(
 }
 
 #[test]
+fn an_oom_watch_event_keeps_its_labels_when_the_wrapper_closes_in_the_same_batch() {
+    let mut state = EngineState::new(EngineConfig::new(2, 4000), 1_700_000_000_000);
+    let mut seq = 0;
+    let conn = ConnId(1);
+    let mut frame = want_frame(1, 1, PriorityClass::Gate, None);
+    if let ClientFrame::Want(want) = &mut frame {
+        want.task = "app:worker".into();
+        want.run = "memory-check".into();
+    }
+    request(&mut state, &mut seq, conn, None, frame);
+    let oom = make_pkt(
+        seq + 1,
+        30,
+        WireKind::Frame {
+            conn,
+            frame: ClientFrame::Oom {
+                grant_mb: 100,
+                cap_mb: 356,
+                peak_mb: 512,
+            },
+        },
+    );
+    let mut close = make_pkt(seq + 2, 30, WireKind::ConnClosed { conn });
+    close.batch_id = oom.batch_id;
+
+    let effects = step_batch(&mut state, &[oom, close]);
+    let event = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Publish { line } => serde_json::from_str::<serde_json::Value>(line).ok(),
+            _ => None,
+        })
+        .find(|line| line["event"]["ev"] == "oom")
+        .expect("the watcher receives the OOM event");
+    assert_eq!(event["event"]["task"], "app:worker");
+    assert_eq!(event["event"]["run"], "memory-check");
+}
+
+#[test]
 fn a_run_counts_only_tasks_that_started() {
     let mut cfg = EngineConfig::new(1, 8_000);
     cfg.reserve = 0;
