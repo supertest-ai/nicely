@@ -165,8 +165,11 @@ server's executable if it differs, so they always speak the running server's exa
     macOS, excluding background/maintenance QoS), both minus `--baseline`. Older servers omit
     `cpus_competing`; read `cpus_outside` as a fallback.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_pressure`, `mem_backstop`: memory
-    budget, reservations, OS available RAM, pressure label (`normal`/`warn`/`critical` on macOS,
-    `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants.
+    budget, reservations, OS available RAM, pressure label (`normal`/`warn`/`critical` on macOS;
+    `psi N%` on Linux, showing the higher of host `/proc/pressure/memory` and active `nicely` task
+    scope `memory.pressure` `some avg10`), and whether the memory-pressure backstop is pausing new
+    memory grants (on Linux, only when host PSI `>= 20%` with `MemAvailable < 20%` of `MemTotal`, or
+    when an active `nicely` task scope has PSI `>= 20%`).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks, and queued tasks with `blocked`, `why`, `start_in_s`, and `start_at_least`.
 

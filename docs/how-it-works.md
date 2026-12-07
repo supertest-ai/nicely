@@ -142,9 +142,19 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
     as competing.
   - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share).
   - **`--baseline B`:** Subtracts `B` cores of steady idle noise measured with `nicely sample`.
-- **Memory-pressure backstop:** While the OS reports severe memory pressure (macOS: `critical`;
-  Linux: PSI memory `some avg10 >= 20%`), the server pauses new memory grants whenever at least one
-  other task already holds memory (a lone task can still make progress).
+- **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
+  memory grants whenever at least one other task already holds memory (a lone task can still make
+  progress):
+  - **macOS:** `kern.memorystatus_vm_pressure_level` is `critical` (`>= 4`).
+  - **Linux:** Uses a two-signal check so whole-host memory exhaustion is still caught while
+    synthetic PSI rolled up from a sibling cgroup hitting its own `MemoryHigh` limit is ignored:
+    1. **Whole-host pressure with real host scarcity:** `/proc/pressure/memory` `some avg10 >= 20%`
+       **and** host `MemAvailable` is below 20% of `MemTotal` (aligning with the default 75%
+       `--mem-budget`; if `MemTotal` is unavailable, host PSI fails safe and still trips).
+    2. **Direct pressure on `nicely`'s own scopes:** Any active `nicely` task cgroup scope's
+       `memory.pressure` has `some avg10 >= 20%` (since `nicely` scopes intentionally omit
+       `MemoryHigh`, pressure there reflects real contention hitting governed tasks even when host
+       `MemAvailable` looks comfortable).
 
 ## 5. Nesting without deadlock
 

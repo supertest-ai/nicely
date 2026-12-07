@@ -45,7 +45,8 @@ pub struct Snapshot {
     /// Linux PSI cpu some avg10 (%), when available.
     #[serde(rename = "psi_cpu_pct")]
     pub psi_cpu: Option<f64>,
-    /// macOS: normal | warn | critical; Linux: PSI memory some avg10 as "psi N%".
+    /// macOS: normal | warn | critical; Linux: PSI memory some avg10 as "psi N%" (higher of host
+    /// `/proc/pressure/memory` and active `nicely` task scopes).
     #[serde(rename = "mem_pressure")]
     pub pressure: String,
     /// The memory-pressure backstop is on: new grants get no memory.

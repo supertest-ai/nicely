@@ -370,13 +370,15 @@ fn peak_style(peak: u64, grant: usize) -> Style {
 }
 
 fn pressure_style(s: &Snapshot) -> Style {
+    if s.mem_backstop {
+        return Style::new().fg(BAD).bold();
+    }
     let psi = s
         .pressure
         .strip_prefix("psi ")
         .and_then(|p| p.trim_end_matches('%').parse::<f64>().ok());
     match (s.pressure.as_str(), psi) {
         ("critical", _) => Style::new().fg(BAD).bold(),
-        (_, Some(p)) if p >= 25.0 => Style::new().fg(BAD).bold(),
         ("warn", _) => Style::new().fg(WARN),
         (_, Some(p)) if p >= 10.0 => Style::new().fg(WARN),
         _ => dim(),
@@ -1789,6 +1791,22 @@ mod tests {
             let buf = screen(&app, w, h);
             assert_eq!(style_of(&buf, "BACKSTOP").fg, Some(Color::Red), "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn high_psi_without_backstop_warns_without_alarm_while_backstop_is_red() {
+        let mut app = fixture();
+        snap(&mut app).pressure = "psi 92.34%".into();
+        snap(&mut app).mem_backstop = false;
+        let buf = screen(&app, 120, 40);
+        assert_eq!(style_of(&buf, "psi 92.34%").fg, Some(Color::Yellow));
+        assert!(!dump(&buf).contains("BACKSTOP"));
+
+        snap(&mut app).pressure = "psi 22.00%".into();
+        snap(&mut app).mem_backstop = true;
+        let buf = screen(&app, 120, 40);
+        assert_eq!(style_of(&buf, "psi 22.00%").fg, Some(Color::Red));
+        assert_eq!(style_of(&buf, "BACKSTOP").fg, Some(Color::Red));
     }
 
     #[test]

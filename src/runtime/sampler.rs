@@ -4,11 +4,22 @@
 //! `yielding_mc`, and `run_liveness`. Also resolves `ProcKey` peer/ancestry observations for `REQ`.
 use std::collections::{HashMap, HashSet};
 use std::os::unix::net::UnixStream;
+#[cfg(any(target_os = "linux", test))]
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::engine::types::{ProcKey, RunId};
 use crate::engine::wire::{MachineSample, RootUsage, SampleRoot};
 use crate::machine;
+
+/// Linux PSI `memory` `some avg10` threshold (%) for tripping the memory-pressure backstop.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_PSI_MEM_THRESHOLD_PCT: f64 = 20.0;
+
+/// Host `MemAvailable` scarcity threshold (%) for whole-host PSI on Linux: below 20% of
+/// `MemTotal` (aligning with the default 75% `--mem-budget`, which leaves 25% headroom).
+#[cfg(any(target_os = "linux", test))]
+const LINUX_HOST_MEM_RESERVE_PCT: u128 = 20;
 
 /// One process entry from a coherent OS process-table snapshot.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -471,9 +482,10 @@ impl Sampler {
             yielding: cur_yielding,
         });
 
-        let (_, mem_avail_mb) = crate::mem_mb();
-        let mem_pressure = os_mem_pressure();
-        let (load1, pressure_label) = os_load_and_pressure();
+        let (mem_total_mb, mem_avail_mb) = crate::mem_mb();
+        let (mem_pressure, pressure_label) =
+            os_mem_pressure_and_label(roots, mem_total_mb, mem_avail_mb);
+        let load1 = os_load1();
         let psi_cpu_pct = crate::psi_some10();
 
         MachineSample {
@@ -500,9 +512,160 @@ fn pid_gone(group: &str) -> bool {
     })
 }
 
-fn os_mem_pressure() -> bool {
+fn os_load1() -> f64 {
+    let mut l = [0f64; 3];
+    unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
+    l[0]
+}
+
+/// Parses `some avg10=<pct>` from a Linux PSI file (`/proc/pressure/memory` or
+/// `<cgroup>/memory.pressure`).
+#[cfg(any(target_os = "linux", test))]
+fn parse_psi_some_avg10(text: &str) -> Option<f64> {
+    let some_line = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some("some"))?;
+    let val = some_line
+        .split_whitespace()
+        .skip(1)
+        .find_map(|kv| kv.strip_prefix("avg10=")?.parse::<f64>().ok())?;
+    (val.is_finite() && val >= 0.0).then_some(val + 0.0)
+}
+
+/// Returns true when host `MemAvailable` is below the scarcity reserve (`< 20%` of `MemTotal`),
+/// or when `MemTotal` is unavailable (`0`, failing safe so whole-host PSI protection stays active).
+#[cfg(any(target_os = "linux", test))]
+fn linux_host_mem_scarce(mem_total_mb: usize, mem_avail_mb: usize) -> bool {
+    if mem_total_mb == 0 {
+        return true;
+    }
+    (mem_avail_mb as u128) * 100 < (mem_total_mb as u128) * LINUX_HOST_MEM_RESERVE_PCT
+}
+
+/// True for a `nicely` task scope directory name (`nicely-<wrapper_pid>.scope`).
+/// Excludes server scopes (`nicely-serve-<pid>.scope`) and sibling cgroups (`app-t3code.slice`).
+#[cfg(any(target_os = "linux", test))]
+fn is_nicely_task_scope(name: &str) -> bool {
+    name.strip_prefix("nicely-")
+        .and_then(|rest| rest.strip_suffix(".scope"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Extracts the `nicely-<pid>.scope` cgroup directory from `/proc/<pid>/cgroup` (cgroup v2 `0::`
+/// line), anchored at `cgroup_root`. Returns `None` if the process is not inside a `nicely` task
+/// scope so sibling cgroups (e.g. `app-t3code.slice`) are never read.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> Option<PathBuf> {
+    let rel = cgroup_text
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    let mut path = cgroup_root.to_path_buf();
+    for comp in rel.split('/') {
+        if comp.is_empty() {
+            continue;
+        }
+        if comp == "." || comp == ".." {
+            return None;
+        }
+        path.push(comp);
+        if is_nicely_task_scope(comp) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn user_task_scope_path(cgroup_root: &Path, uid: u32, wrapper_pid: i32) -> Option<PathBuf> {
+    (wrapper_pid > 0).then(|| {
+        cgroup_root
+            .join("user.slice")
+            .join(format!("user-{uid}.slice"))
+            .join(format!("user@{uid}.service"))
+            .join("app.slice")
+            .join(format!("nicely-{wrapper_pid}.scope"))
+    })
+}
+
+/// Reads `memory.pressure` (`some avg10`) across active `nicely` task cgroup scopes for `roots`,
+/// returning the highest value seen or `None` if no active scope pressure is readable.
+/// Vanishing scopes (`ENOENT`, etc.) are safely ignored.
+#[cfg(any(target_os = "linux", test))]
+fn max_active_nicely_scope_psi(
+    roots: &[SampleRoot],
+    proc_root: &Path,
+    cgroup_root: &Path,
+    uid: u32,
+) -> Option<f64> {
+    let mut scope_dirs: HashSet<PathBuf> = HashSet::new();
+    for root in roots {
+        if !matches!(root.id, crate::engine::types::OwnerId::Task(_)) {
+            continue;
+        }
+        let from_pgid = root.pgid.filter(|&p| p > 0).and_then(|pgid| {
+            let cgroup_text =
+                std::fs::read_to_string(proc_root.join(pgid.to_string()).join("cgroup")).ok()?;
+            parse_proc_cgroup_v2_nicely_scope(&cgroup_text, cgroup_root)
+        });
+        if let Some(dir) = from_pgid {
+            scope_dirs.insert(dir);
+        } else if let Some(wp) = root.root_proc
+            && let Some(dir) = user_task_scope_path(cgroup_root, uid, wp.pid)
+        {
+            scope_dirs.insert(dir);
+        }
+    }
+
+    let mut max_psi: Option<f64> = None;
+    for dir in scope_dirs {
+        let Ok(text) = std::fs::read_to_string(dir.join("memory.pressure")) else {
+            continue;
+        };
+        if let Some(avg10) = parse_psi_some_avg10(&text) {
+            max_psi = Some(max_psi.map_or(avg10, |cur| cur.max(avg10)));
+        }
+    }
+    max_psi
+}
+
+/// Evaluates the Linux two-signal memory-pressure backstop and formats the pressure label.
+///
+/// Trips `mem_backstop` (`true`) when either:
+/// 1. Whole-host `/proc/pressure/memory` `some avg10 >= 20%` AND host `MemAvailable` is below the
+///    20% scarcity reserve (or `MemTotal == 0`, failing safe), OR
+/// 2. Any active `nicely` task cgroup scope's `memory.pressure` has `some avg10 >= 20%`.
+///
+/// Keeps the label in `"psi N%"` (or `"unknown"`) format for Snapshot/OTel compatibility,
+/// reporting the higher of host PSI and active scope PSI so direct scope contention is visible.
+#[cfg(any(target_os = "linux", test))]
+fn linux_mem_pressure_decision(
+    host_psi_some10: Option<f64>,
+    max_scope_psi_some10: Option<f64>,
+    mem_total_mb: usize,
+    mem_avail_mb: usize,
+) -> (bool, String) {
+    let host_pressured = host_psi_some10.is_some_and(|v| v >= LINUX_PSI_MEM_THRESHOLD_PCT)
+        && linux_host_mem_scarce(mem_total_mb, mem_avail_mb);
+    let scope_pressured = max_scope_psi_some10.is_some_and(|v| v >= LINUX_PSI_MEM_THRESHOLD_PCT);
+    let backstop = host_pressured || scope_pressured;
+
+    let label = match (host_psi_some10, max_scope_psi_some10) {
+        (Some(h), Some(s)) => format!("psi {:.2}%", h.max(s)),
+        (Some(h), None) => format!("psi {h:.2}%"),
+        (None, Some(s)) => format!("psi {s:.2}%"),
+        (None, None) => "unknown".into(),
+    };
+    (backstop, label)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn os_mem_pressure_and_label(
+    roots: &[SampleRoot],
+    mem_total_mb: usize,
+    mem_avail_mb: usize,
+) -> (bool, String) {
     if machine::fixed().is_some() {
-        return false;
+        return (false, "normal".into());
     }
     #[cfg(target_os = "macos")]
     {
@@ -517,60 +680,31 @@ fn os_mem_pressure() -> bool {
                 0,
             )
         };
-        rc == 0 && level >= 4
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/proc/pressure/memory")
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .next()?
-                    .split_whitespace()
-                    .find_map(|kv| kv.strip_prefix("avg10=")?.parse::<f64>().ok())
-            })
-            .is_some_and(|v| v >= 20.0)
-    }
-}
-
-fn os_load_and_pressure() -> (f64, String) {
-    let mut l = [0f64; 3];
-    unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
-    if machine::fixed().is_some() {
-        return (l[0], "normal".into());
-    }
-    #[cfg(target_os = "macos")]
-    let p = {
-        let (mut v, mut n) = (0i32, std::mem::size_of::<i32>());
-        let name = c"kern.memorystatus_vm_pressure_level";
-        unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                (&raw mut v).cast(),
-                &mut n,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        match v {
+        if rc != 0 {
+            return (false, "unknown".into());
+        }
+        let label = match level {
             1 => "normal",
             2 => "warn",
             4 => "critical",
             _ => "unknown",
-        }
-        .to_string()
-    };
+        };
+        (level >= 4, label.into())
+    }
     #[cfg(target_os = "linux")]
-    let p = std::fs::read_to_string("/proc/pressure/memory")
-        .ok()
-        .and_then(|s| {
-            let v = s
-                .split_whitespace()
-                .find_map(|f| f.strip_prefix("avg10="))?;
-            Some(format!("psi {v}%"))
-        })
-        .unwrap_or_else(|| "unknown".into());
-    (l[0], p)
+    {
+        let host_psi = std::fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|s| parse_psi_some_avg10(&s));
+        let uid = unsafe { libc::getuid() };
+        let scope_psi = max_active_nicely_scope_psi(
+            roots,
+            Path::new("/proc"),
+            Path::new("/sys/fs/cgroup"),
+            uid,
+        );
+        linux_mem_pressure_decision(host_psi, scope_psi, mem_total_mb, mem_avail_mb)
+    }
 }
 
 #[cfg(test)]
@@ -632,6 +766,260 @@ mod tests {
         assert!(
             (delta - 0.050).abs() < 1e-6,
             "expected 0.050 s, got {delta}"
+        );
+    }
+
+    #[test]
+    fn linux_backstop_suppresses_sibling_memory_high_noise_when_host_ram_is_ample() {
+        // Orchestra live incident: host PSI 92.34% from sibling app-t3code.slice MemoryHigh,
+        // MemAvailable 10.4 GB / 32.6 GB (32% free >= 20% reserve), active nicely scope PSI 0%.
+        let (backstop, label) = linux_mem_pressure_decision(Some(92.34), Some(0.0), 32_600, 10_400);
+        assert!(!backstop);
+        assert_eq!(label, "psi 92.34%");
+
+        // Same when no active scopes exist yet.
+        let (backstop, label) = linux_mem_pressure_decision(Some(92.34), None, 32_600, 10_400);
+        assert!(!backstop);
+        assert_eq!(label, "psi 92.34%");
+    }
+
+    #[test]
+    fn linux_backstop_trips_on_host_psi_with_real_host_scarcity() {
+        // Host PSI >= 20% AND MemAvailable < 20% of MemTotal -> trips even with 0% scope PSI.
+        let (backstop, label) = linux_mem_pressure_decision(Some(25.0), Some(0.0), 32_600, 5_000);
+        assert!(backstop);
+        assert_eq!(label, "psi 25.00%");
+
+        // Exact boundaries: 20.0% PSI and 19.99% free trips; exact 20.0% free does not.
+        assert!(linux_mem_pressure_decision(Some(20.0), Some(0.0), 10_000, 1_999).0);
+        assert!(!linux_mem_pressure_decision(Some(20.0), Some(0.0), 10_000, 2_000).0);
+        assert!(!linux_mem_pressure_decision(Some(19.99), Some(0.0), 10_000, 1_000).0);
+    }
+
+    #[test]
+    fn linux_backstop_does_not_trip_on_low_free_ram_without_stall_pressure() {
+        // Low MemAvailable without PSI stalls: free_mem_mb() already caps grants by mem_avail_mb.
+        let (backstop, label) = linux_mem_pressure_decision(Some(5.0), Some(0.0), 32_600, 2_000);
+        assert!(!backstop);
+        assert_eq!(label, "psi 5.00%");
+    }
+
+    #[test]
+    fn linux_backstop_trips_on_direct_nicely_scope_pressure_even_with_ample_host_ram() {
+        // Direct contention on an active nicely scope trips backstop and surfaces scope PSI.
+        let (backstop, label) = linux_mem_pressure_decision(Some(4.5), Some(32.5), 32_600, 16_000);
+        assert!(backstop);
+        assert_eq!(label, "psi 32.50%");
+
+        // Exact 20% threshold on scope PSI trips; 19.99% does not.
+        assert!(linux_mem_pressure_decision(Some(0.0), Some(20.0), 32_600, 20_000).0);
+        assert!(!linux_mem_pressure_decision(Some(0.0), Some(19.99), 32_600, 20_000).0);
+
+        // Works even if host /proc/pressure/memory was unreadable.
+        let (backstop, label) = linux_mem_pressure_decision(None, Some(22.0), 32_600, 20_000);
+        assert!(backstop);
+        assert_eq!(label, "psi 22.00%");
+    }
+
+    #[test]
+    fn linux_backstop_handles_mem_total_zero_and_missing_psi_safely() {
+        // mem_total == 0 fails safe: cannot prove ample free RAM, so host PSI >= 20% still trips.
+        assert!(linux_mem_pressure_decision(Some(25.0), None, 0, 0).0);
+        assert!(linux_mem_pressure_decision(Some(25.0), Some(0.0), 0, 10_000).0);
+        // Host PSI below threshold stays false even when mem_total == 0.
+        assert!(!linux_mem_pressure_decision(Some(10.0), None, 0, 0).0);
+
+        // Both PSI sources missing -> false + "unknown".
+        let (backstop, label) = linux_mem_pressure_decision(None, None, 32_600, 1_000);
+        assert!(!backstop);
+        assert_eq!(label, "unknown");
+    }
+
+    #[test]
+    fn parse_psi_some_avg10_handles_valid_and_malformed_inputs() {
+        let standard = "\
+some avg10=12.34 avg60=5.67 avg300=1.23 total=98765
+full avg10=88.00 avg60=40.00 avg300=10.00 total=12345
+";
+        assert_eq!(parse_psi_some_avg10(standard), Some(12.34));
+
+        // Reordered lines still read `some`, not `full`.
+        let reordered = "\
+full avg10=88.00 avg60=40.00 avg300=10.00 total=12345
+some avg10=0.00 avg60=0.00 avg300=0.00 total=0
+";
+        assert_eq!(parse_psi_some_avg10(reordered), Some(0.0));
+
+        // Negative zero normalizes to positive zero so label formatting never emits `-0.00%`.
+        assert_eq!(
+            parse_psi_some_avg10("some avg10=-0.00 avg60=0.00").map(|v| format!("psi {v:.2}%")),
+            Some("psi 0.00%".into())
+        );
+
+        // Missing `some`, malformed, negative, NaN, or infinite values return None.
+        for bad in [
+            "",
+            "full avg10=50.00 avg60=0.00 total=1",
+            "some avg60=10.00 avg300=1.00",
+            "some avg10=notanumber",
+            "some avg10=-5.00",
+            "some avg10=NaN",
+            "some avg10=inf",
+        ] {
+            assert_eq!(parse_psi_some_avg10(bad), None, "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_proc_cgroup_v2_nicely_scope_filters_to_task_scopes_only() {
+        let root = Path::new("/sys/fs/cgroup");
+
+        // Standard user systemd task scope.
+        assert_eq!(
+            parse_proc_cgroup_v2_nicely_scope(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nicely-4242.scope\n",
+                root,
+            ),
+            Some(
+                root.join(
+                    "user.slice/user-1000.slice/user@1000.service/app.slice/nicely-4242.scope"
+                )
+            )
+        );
+
+        // Hybrid cgroup v1 + v2 and sub-cgroup inside a task scope.
+        assert_eq!(
+            parse_proc_cgroup_v2_nicely_scope(
+                "12:pids:/user.slice/ignored\n0::/custom.slice/nicely-99.scope/sub\n",
+                root,
+            ),
+            Some(root.join("custom.slice/nicely-99.scope"))
+        );
+
+        // Sibling slices, server scopes, invalid names, and path traversal are rejected.
+        for rejected in [
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/t3.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nicely-serve-123.scope\n",
+            "0::/user.slice/nicely-.scope\n",
+            "0::/user.slice/nicely-abc.scope\n",
+            "0::/user.slice/../nicely-4242.scope\n",
+            "0::/\n",
+            "",
+        ] {
+            assert_eq!(
+                parse_proc_cgroup_v2_nicely_scope(rejected, root),
+                None,
+                "should reject {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_active_nicely_scope_psi_reads_task_scopes_and_ignores_siblings_and_vanished_scopes() {
+        use crate::engine::types::{LeaseId, OwnerId, TaskId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let cg_root = tmp.path().join("cgroup");
+        let uid = 1000;
+
+        // Helper to write a file with parent directories.
+        let write_file = |p: PathBuf, content: &str| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        };
+
+        // 1. Sibling cgroup under heavy MemoryHigh pressure (must NEVER be picked up).
+        write_file(
+            cg_root.join("user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/memory.pressure"),
+            "some avg10=95.00 avg60=90.00 avg300=80.00 total=999\n",
+        );
+
+        // Unscoped task (NICELY_CGROUP=0) running in app-t3code.slice -> must NOT read sibling PSI.
+        write_file(
+            proc_root.join("2001/cgroup"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice\n",
+        );
+        // Lease (`nicely run`) running in app-t3code.slice -> must NOT read sibling PSI.
+        write_file(
+            proc_root.join("2002/cgroup"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice\n",
+        );
+
+        let unscoped_and_lease = vec![
+            SampleRoot {
+                id: OwnerId::Task(TaskId(1)),
+                pgid: Some(2001),
+                root_proc: Some(ProcKey {
+                    pid: 1001,
+                    start_time: 1,
+                }),
+            },
+            SampleRoot {
+                id: OwnerId::Lease(LeaseId(1)),
+                pgid: Some(2002),
+                root_proc: Some(ProcKey {
+                    pid: 1002,
+                    start_time: 2,
+                }),
+            },
+        ];
+        assert_eq!(
+            max_active_nicely_scope_psi(&unscoped_and_lease, &proc_root, &cg_root, uid),
+            None
+        );
+
+        // 2. Scoped task A in custom slice (via /proc/<pgid>/cgroup) with 4.5% PSI.
+        write_file(
+            proc_root.join("2010/cgroup"),
+            "0::/custom.slice/nicely-1010.scope\n",
+        );
+        write_file(
+            cg_root.join("custom.slice/nicely-1010.scope/memory.pressure"),
+            "some avg10=4.50 avg60=1.00 avg300=0.50 total=10\n",
+        );
+
+        // 3. Scoped task B whose pgid is not yet reported (None) -> discovered via wrapper pid fallback.
+        write_file(
+            cg_root.join("user.slice/user-1000.slice/user@1000.service/app.slice/nicely-1011.scope/memory.pressure"),
+            "some avg10=28.75 avg60=10.00 avg300=2.00 total=500\n",
+        );
+
+        // 4. Vanished scope C (cgroup entry points to scope whose directory is already gone).
+        write_file(
+            proc_root.join("2012/cgroup"),
+            "0::/custom.slice/nicely-1012.scope\n",
+        );
+
+        let active = vec![
+            SampleRoot {
+                id: OwnerId::Task(TaskId(10)),
+                pgid: Some(2010),
+                root_proc: Some(ProcKey {
+                    pid: 1010,
+                    start_time: 10,
+                }),
+            },
+            SampleRoot {
+                id: OwnerId::Task(TaskId(11)),
+                pgid: None,
+                root_proc: Some(ProcKey {
+                    pid: 1011,
+                    start_time: 11,
+                }),
+            },
+            SampleRoot {
+                id: OwnerId::Task(TaskId(12)),
+                pgid: Some(2012),
+                root_proc: Some(ProcKey {
+                    pid: 1012,
+                    start_time: 12,
+                }),
+            },
+        ];
+        assert_eq!(
+            max_active_nicely_scope_psi(&active, &proc_root, &cg_root, uid),
+            Some(28.75)
         );
     }
 }
