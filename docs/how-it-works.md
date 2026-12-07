@@ -152,9 +152,9 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
        **and** host `MemAvailable` is below 20% of `MemTotal` (aligning with the default 75%
        `--mem-budget`; if `MemTotal` is unavailable, host PSI fails safe and still trips).
     2. **Direct pressure on `nicely`'s own scopes:** Any active `nicely` task cgroup scope's
-       `memory.pressure` has `some avg10 >= 20%` (since `nicely` scopes intentionally omit
-       `MemoryHigh`, pressure there reflects real contention hitting governed tasks even when host
-       `MemAvailable` looks comfortable).
+       `memory.pressure` has `some avg10 >= 20%` (since `nicely` scopes omit `MemoryHigh`, pressure
+       there reflects memory stalls hitting governed tasks — including a task pressing its own
+       `MemoryMax` — rather than sibling cgroups).
 
 ## 5. Nesting without deadlock
 

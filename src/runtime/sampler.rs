@@ -628,15 +628,7 @@ fn max_active_nicely_scope_psi(
     max_psi
 }
 
-/// Evaluates the Linux two-signal memory-pressure backstop and formats the pressure label.
-///
-/// Trips `mem_backstop` (`true`) when either:
-/// 1. Whole-host `/proc/pressure/memory` `some avg10 >= 20%` AND host `MemAvailable` is below the
-///    20% scarcity reserve (or `MemTotal == 0`, failing safe), OR
-/// 2. Any active `nicely` task cgroup scope's `memory.pressure` has `some avg10 >= 20%`.
-///
-/// Keeps the label in `"psi N%"` (or `"unknown"`) format for Snapshot/OTel compatibility,
-/// reporting the higher of host PSI and active scope PSI so direct scope contention is visible.
+/// Evaluates the Linux two-signal memory-pressure backstop and formats the `"psi N%"` label.
 #[cfg(any(target_os = "linux", test))]
 fn linux_mem_pressure_decision(
     host_psi_some10: Option<f64>,
