@@ -29,6 +29,8 @@ pub(crate) struct ServeOptions {
     pub charge_rule: Option<ChargeRule>,
     #[arg(long)]
     pub feedback: bool,
+    #[arg(long, requires = "feedback")]
+    pub queue_aware_growth: bool,
 }
 
 #[derive(Parser)]

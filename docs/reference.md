@@ -99,7 +99,7 @@ Wrappers start `nicely serve` automatically when needed, or you can run it direc
 a terminal or user service):
 
 ```sh
-nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] \
+nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] \
   [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] \
   [--idle-exit SECS]
 ```
@@ -109,6 +109,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] \
 | `--pool N` | Available CPUs | Nominal CPU pool size (must be `>= 1`). |
 | `--reserve R` | `max(pool / 8, 1)` | Extra credit CPUs that `interactive` tasks can borrow above the pool. |
 | `--feedback` | Off | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). |
+| `--queue-aware-growth` | With `--feedback`, add one core inside the normal growth band after ten consecutive samples with outside CPU headroom, clear memory pressure, and a waiting task that can fit with the extra core. Disabled by default. |
 | `--baseline B` | `0.0` | Competing outside cores ignored by `--feedback` as idle machine noise. Measure with `nicely sample`. |
 | `--mem-budget MB` | 75% of physical RAM | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory). |
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |

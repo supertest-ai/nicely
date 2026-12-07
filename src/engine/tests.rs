@@ -1632,3 +1632,69 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
     assert!(nested_json.as_object().unwrap().contains_key("cap_reason"));
     assert!(nested_json["cap_reason"].is_null());
 }
+
+#[test]
+fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
+    for enabled in [false, true] {
+        let mut cfg = EngineConfig::new(14, 8_000);
+        cfg.reserve = 0;
+        cfg.queue_aware_growth = enabled;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        s.world.pool_cpus = 7;
+        s.world.ctl.ambient = 6.0;
+        let mut seq = 0;
+        for id in 1..=8 {
+            request(
+                &mut s,
+                &mut seq,
+                ConnId(id),
+                None,
+                want_frame(1, 1, PriorityClass::Gate, None),
+            );
+        }
+
+        let mut sample = |s: &mut EngineState, mem_pressure| {
+            let op = s.world.alloc_op();
+            s.world.pending_ops.insert(
+                op,
+                crate::engine::world::PendingOp::SampleMachine { roots: Vec::new() },
+            );
+            send(
+                s,
+                &mut seq,
+                WireKind::Sampled {
+                    op,
+                    sample: crate::engine::wire::MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: 6_000,
+                        ours_mc: 0,
+                        yielding_mc: 0,
+                        per_root: Vec::new(),
+                        mem_avail_mb: 8_000,
+                        mem_pressure,
+                        pressure_label: if mem_pressure { "warn" } else { "normal" }.into(),
+                        load1: 6.0,
+                        psi_cpu_pct: None,
+                        run_liveness: Vec::new(),
+                    },
+                },
+            )
+        };
+        let admits = |effects: &[Effect]| {
+            effects.iter().any(|e| {
+                matches!(
+                    e,
+                    Effect::Send {
+                        conn: ConnId(8),
+                        frame: ServerFrame::GrantTask { cpus: 1, .. },
+                    }
+                )
+            })
+        };
+        for pressure in [false; 9].into_iter().chain([true]).chain([false; 9]) {
+            assert!(!admits(&sample(&mut s, pressure)));
+        }
+        assert_eq!(admits(&sample(&mut s, false)), enabled);
+        assert_eq!(s.world.pool_cpus, if enabled { 8 } else { 7 });
+    }
+}
