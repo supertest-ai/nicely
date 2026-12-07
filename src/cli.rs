@@ -75,3 +75,20 @@ fn charge_rule(value: &str) -> Result<ChargeRule, &'static str> {
         _ => Err("expected whole or peak"),
     }
 }
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+
+    #[test]
+    fn serve_accepts_queue_aware_growth_with_feedback() {
+        assert!(
+            ServeOptions::try_parse_from(
+                ["serve", "--feedback", "--queue-aware-growth"]
+                    .into_iter()
+                    .skip(1)
+            )
+            .is_ok()
+        );
+    }
+}
