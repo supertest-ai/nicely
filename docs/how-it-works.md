@@ -96,7 +96,8 @@ one unified priority queue and one conserved millicore pool.
 
 ### Work-conserving ranges vs rigid tasks
 
-- A range (`--cpus 2..8`) is **work-conserving**: it starts as soon as its minimum fits, taking the
+- A range (`--cpus 2..8`, or open-ended `--cpus 1..` / `--cpus 1..all` whose ceiling resolves to the
+  machine's available CPUs) is **work-conserving**: it starts as soon as its minimum fits, taking the
   widest width currently available (up to its memory, pool, and learned cap). Its memory scales with
   the granted width.
 - A single width (`--cpus 4`) is **rigid**: it waits until all 4 CPUs fit (unless clamped by a
