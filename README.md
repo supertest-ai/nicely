@@ -50,7 +50,8 @@ without changing behavior on machines that have not opted in.
 ### 1. Try it with governing off
 
 With `NICELY=0` (or with governing left off), `nicely` replaces itself directly with your command
-(`execv`) at the top of `--cpus`, capped at the CPUs available to the process. It contacts no
+(`execv`) at the top of `--cpus`, capped at the CPUs available to the process (open-ended ranges
+like `--cpus 1..` or `--cpus 1..all` use all available CPUs as their ceiling). It contacts no
 server, writes no history, and preserves the command's PID, signals, and exit code:
 
 ```sh
@@ -97,6 +98,8 @@ tasks:
     command: nicely --cpus 2..6 --mem-per-worker 450M -- playwright test --workers={cpus}
   test:
     command: nicely --cpus 2..8 --mem-per-worker 300M -- vitest run --maxWorkers={cpus}
+  build:
+    command: nicely --cpus 1.. --mem-per-worker 500M -- cargo build -j {cpus}
   typecheck:
     command: nicely --cpus 1 --mem 800M -- tsc --noEmit
 ```

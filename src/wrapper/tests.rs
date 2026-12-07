@@ -484,10 +484,43 @@ fn parses_sizes_and_ranges() {
     assert_eq!(size_mb("300M"), Some(300));
     assert_eq!(size_mb("512"), Some(512));
     assert_eq!(size_mb("x"), None);
-    assert_eq!(cpu_range("2..8"), Some((2, 8)));
-    assert_eq!(cpu_range("3"), Some((3, 3)));
-    assert_eq!(cpu_range("8..2"), None);
-    assert_eq!(cpu_range("0"), None);
+
+    assert_eq!(
+        cpu_range("2..8"),
+        Some(CpuRange {
+            min: 2,
+            max: Some(8),
+        })
+    );
+    assert_eq!(
+        cpu_range("3"),
+        Some(CpuRange {
+            min: 3,
+            max: Some(3),
+        })
+    );
+    assert_eq!(cpu_range("1.."), Some(CpuRange { min: 1, max: None }));
+    assert_eq!(cpu_range("4.."), Some(CpuRange { min: 4, max: None }));
+    assert_eq!(cpu_range("1..all"), Some(CpuRange { min: 1, max: None }));
+    assert_eq!(cpu_range("4..all"), Some(CpuRange { min: 4, max: None }));
+
+    for bad in [
+        "", "0", "8..2", "0..8", "0..", "0..all", "..", "..8", "..all", "all", "1..foo", "1..all2",
+        "1..ALL", "1...", "1..2..3", "-1..",
+    ] {
+        assert_eq!(cpu_range(bad), None, "accepted {bad:?}");
+    }
+}
+
+#[test]
+fn resolves_open_ended_ranges_against_machine_cpus() {
+    assert_eq!(cpu_range("2..8").unwrap().resolve(4), (2, 8));
+    assert_eq!(cpu_range("1..").unwrap().resolve(8), (1, 8));
+    assert_eq!(cpu_range("1..all").unwrap().resolve(8), (1, 8));
+    assert_eq!(cpu_range("4..").unwrap().resolve(8), (4, 8));
+    // Lower bound above machine CPUs resolves to (A, A) so cpu_max >= cpu_min always holds.
+    assert_eq!(cpu_range("4..").unwrap().resolve(2), (4, 4));
+    assert_eq!(cpu_range("4..all").unwrap().resolve(2), (4, 4));
 }
 
 #[test]

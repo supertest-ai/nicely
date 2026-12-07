@@ -9,7 +9,7 @@ nicely governs a command through the line in front of it. The task syntax is pub
 additive-only, so a line written for nicely 0.5.0 keeps working with later versions:
 
 ```
-nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
 ```
 
 - In CMD, `{cpus}` and `{workers}` become the granted CPUs and `{mem}` the granted MB, anywhere in
@@ -22,8 +22,10 @@ nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K
   = the top of `--cpus`, capped at the CPUs available, and `{mem}` = `--mem` + that width ×
   `--mem-per-worker`. The line is safe to commit for machines that don't govern, and its top is the
   task's width there.
-- Sizes: `450M`, `1.5G`, `1024K`, or plain MB. `--cpus` takes whole CPUs only (`1`, `4`, `2..8`).
-  A bad line prints nicely's usage and exits 64 without running anything.
+- Sizes: `450M`, `1.5G`, `1024K`, or plain MB. `--cpus` takes whole CPUs only (`1`, `4`, `2..8`,
+  `1..`, `1..all`). Open-ended `A..` and `A..all` resolve their ceiling to the machine's available
+  CPUs (at least `A`, matching `A..A`). A bad line prints nicely's usage and exits 64 without
+  running anything.
 
 ## One-off commands
 
@@ -75,8 +77,8 @@ To make a repository's tasks play nicely, when asked to:
    (`mise run`, `moon run`, `npm run` of another script, a Make target that only calls make): wrap
    the leaf it runs. A wrapper inside another wrapper's command subdivides the outer grant, so a
    doubled wrap lets the outer declaration decide the inner task's resources.
-4. **Choose `--cpus`** from the knob: a knob takes `--cpus 1..N` with `{cpus}` passed to it (N is
-   the knee, below; 8 if unknown); `none` takes `--cpus 1`.
+4. **Choose `--cpus`** from the knob: a knob takes `--cpus 1..N` with `{cpus}` passed to it (`N` is
+   the knee, below; `1..` or `1..all` when no lower knee is known); `none` takes `--cpus 1`.
 5. **Measure memory once.** Run the command unwrapped under `/usr/bin/time -l` (macOS; maximum
    resident set size in bytes) or `/usr/bin/time -v` (Linux, GNU time; in KB). That is the largest single
    process's peak. Declare a little above it: as `--mem` for a single-process tool, and as
@@ -99,9 +101,10 @@ To make a repository's tasks play nicely, when asked to:
 
 - **The tool spreads work over a worker count it accepts** (a flag or environment variable, and
   more workers really do more at once): declare a range `--cpus 1..N` and pass `{cpus}` to that
-  knob. The top is the width past which it stops getting faster (the machine's cores when unknown);
-  the bottom is the narrowest width worth starting at, usually 1. Keep it low: a minimum above
-  what the task can use makes it wait for CPUs it then leaves idle.
+  knob. Set `N` near the width past which it stops getting faster, or use open-ended `--cpus 1..` /
+  `--cpus 1..all` when no lower knee is known so the ceiling resolves to the machine's available
+  CPUs without hardcoding a core count. The bottom is the narrowest width worth starting at, usually
+  1. Keep it low: a minimum above what the task can use makes it wait for CPUs it then leaves idle.
 - **It doesn't**, or more workers don't help: `--cpus 1`. A range on a tool that ignores `{cpus}`
   only holds CPUs it leaves idle. Installs, code generation and migrations mostly wait on disk or
   network: `--cpus 1`.
@@ -144,7 +147,7 @@ Make recipes wrap the heavy commands where they run:
 
 ```make
 build:
-	nicely --cpus 1..16 --mem-per-worker 600M --key app:build -- ninja -C out -j {cpus}
+	nicely --cpus 1.. --mem-per-worker 600M --key app:build -- ninja -C out -j {cpus}
 
 e2e:
 	nicely --cpus 1..6 --mem-per-worker 450M --key app:e2e -- playwright test --workers={cpus}
