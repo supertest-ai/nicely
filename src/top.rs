@@ -38,7 +38,7 @@ pub struct App {
     pub version: String,
     pub host: Option<String>,
     pub server_version: Option<String>,
-    pub server_pid: Option<u32>,
+    pub server_pid: Option<i32>,
     pub snap: Option<Snapshot>,
     /// Newest last: (unix ms, kind, text).
     pub events: VecDeque<(u64, &'static str, String)>,
