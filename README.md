@@ -142,6 +142,60 @@ nicely: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-log
 nicely: granted 6 cpu / 2.7G after 1m52s
 ```
 
+## Running nicely supervised
+
+Wrappers start the server on demand, and it exits after 10 idle minutes. To keep it up from boot and
+after a crash (for example so `--status-http`'s `GET /v1/status` always answers), have a supervisor
+run `nicely ensure` every minute. If a server answers on the socket, it prints one line and exits
+`0`, whatever that server's version: wrappers still own upgrades. Otherwise it starts one exactly
+as a wrapper would (detached, with `serve` from `config.toml`, a newer default `nicely` if mise has
+one) and exits `0` once it answers, or `1` with the error. It starts one even when governing is off,
+like `nicely status` and `nicely top`, which also ignore it. Pair it with `--idle-exit 0` in
+`serve` so the server doesn't exit between runs.
+
+Don't have the supervisor run `nicely serve` itself: it must not own the server. pitchfork's
+supervisor is booted out of launchd on any config change, and a systemd oneshot's cgroup is killed
+when it exits, each taking the server down with it. `nicely ensure` starts the server in its own
+session (and, on Linux, its own systemd user scope, so leave `NICELY_CGROUP` unset in the unit).
+
+macOS, with [pitchfork](https://pitchfork.jdx.dev) (`~/.config/pitchfork/config.toml`):
+
+```toml
+[daemons.nicely-ensure]
+run = "nicely ensure"
+cron = { schedule = "0 * * * * *", retrigger = "finish", immediate = true }
+boot_start = true
+```
+
+Linux, with a systemd user timer (`~/.config/systemd/user/nicely-ensure.service` and
+`nicely-ensure.timer`, then `systemctl --user enable --now nicely-ensure.timer`):
+
+```ini
+# nicely-ensure.service
+[Unit]
+Description=Keep the nicely server running
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/mise/shims/nicely ensure
+```
+
+```ini
+# nicely-ensure.timer
+[Unit]
+Description=Run nicely ensure every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+
+[Install]
+WantedBy=timers.target
+```
+
+A supervisor's `PATH` is usually minimal, so name `nicely` by its full path where it isn't on it
+(the unit above uses mise's shim; use whatever `command -v nicely` prints).
+
 ## How jobs reach the shared governor
 
 Every wrapped command first checks whether governing is on (`NICELY`, else `config.toml`, else off).
