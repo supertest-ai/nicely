@@ -321,6 +321,8 @@ pub fn convert_events_jsonl_to_trace(
 
     let mut cpus_nominal: Option<usize> = None;
     let mut mem_budget_mb: Option<usize> = None;
+    let mut mem_ceiling_cgroup: Option<String> = None;
+    let mut mem_ceiling_mb: Option<usize> = None;
     let mut reserve: Option<usize> = None;
     let mut feedback = false;
     let mut queue_aware_growth = false;
@@ -349,6 +351,14 @@ pub fn convert_events_jsonl_to_trace(
                     .map(|x| x as usize);
                 mem_budget_mb = v
                     .get("mem_budget_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize);
+                mem_ceiling_cgroup = v
+                    .get("mem_ceiling_cgroup")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string);
+                mem_ceiling_mb = v
+                    .get("mem_ceiling_mb")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
                 reserve = v
@@ -388,6 +398,8 @@ pub fn convert_events_jsonl_to_trace(
     cfg.sched = sched;
     cfg.feedback = feedback;
     cfg.queue_aware_growth = queue_aware_growth;
+    cfg.mem_ceiling_cgroup = mem_ceiling_cgroup;
+    cfg.mem_ceiling_mb = mem_ceiling_mb;
     if let Some(r) = reserve {
         cfg.reserve = r;
     }

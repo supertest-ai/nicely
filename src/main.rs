@@ -776,8 +776,23 @@ fn main() {
             if pool == 0 {
                 usage()
             }
-            let (phys_mb, avail_mb) = mem_mb();
-            let mem_budget = options.mem_budget.map_or(phys_mb * 3 / 4, |n| n as usize);
+            let (phys_mb, host_avail_mb) = mem_mb();
+            let (ceiling, ceiling_limit_mb, avail_mb) =
+                match runtime::sampler::discover_mem_ceiling() {
+                    Some((ceiling, discovered_limit_mb)) => {
+                        let sample = runtime::sampler::sample_mem_ceiling(&ceiling.dir);
+                        let (_, avail_mb, sampled_limit_mb) =
+                            runtime::sampler::effective_mem_mb(phys_mb, host_avail_mb, sample);
+                        let limit_mb = sampled_limit_mb.unwrap_or(discovered_limit_mb);
+                        (Some(ceiling), Some(limit_mb), avail_mb)
+                    }
+                    None => (None, None, host_avail_mb),
+                };
+            let mem_budget = runtime::sampler::default_mem_budget_mb(
+                phys_mb,
+                ceiling_limit_mb,
+                options.mem_budget.map(|n| n as usize),
+            );
             let mut cfg = EngineConfig::new(pool, mem_budget);
             cfg.pid = std::process::id();
             cfg.sched = options.sched.unwrap_or(SchedMode::Fifo);
@@ -791,6 +806,8 @@ fn main() {
                 exit(64);
             }
             cfg.initial_mem_avail_mb = avail_mb;
+            cfg.mem_ceiling_cgroup = ceiling.as_ref().map(|c| c.cgroup.clone());
+            cfg.mem_ceiling_mb = ceiling_limit_mb;
             let idle_exit = options.idle_exit.unwrap_or(600.0);
             cfg.idle_exit_s = if idle_exit > 0.0 {
                 idle_exit.round().max(1.0) as u64
@@ -817,6 +834,7 @@ fn main() {
                     state_dir(),
                     log_path.clone(),
                     options.status_http,
+                    ceiling.clone(),
                 )
             };
             let mut served = serve(cfg.clone());

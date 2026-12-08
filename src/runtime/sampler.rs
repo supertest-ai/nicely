@@ -370,6 +370,7 @@ pub fn observe_req_ancestry(peer: Option<ProcKey>) -> (Option<i32>, Vec<ProcKey>
 /// Stateful thin sampler handler keeping previous cumulative counters (outside `src/engine/`).
 pub struct Sampler {
     prev: Option<PrevSnapshot>,
+    ceiling: Option<MemCeiling>,
 }
 
 struct PrevSnapshot {
@@ -381,8 +382,11 @@ struct PrevSnapshot {
 }
 
 impl Sampler {
-    pub fn new() -> Self {
-        Self { prev: None }
+    pub fn new(ceiling: Option<MemCeiling>) -> Self {
+        Self {
+            prev: None,
+            ceiling,
+        }
     }
 
     pub fn sample(&mut self, roots: &[SampleRoot], run_pids: &[RunId]) -> MachineSample {
@@ -490,9 +494,11 @@ impl Sampler {
             slices: cur_slices,
         });
 
-        let (mem_total_mb, mem_avail_mb) = crate::mem_mb();
+        let (host_total_mb, host_avail_mb) = crate::mem_mb();
+        let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) =
+            self.sample_mem(host_total_mb, host_avail_mb);
         let (mem_pressure, pressure_label) =
-            os_mem_pressure_and_label(roots, mem_total_mb, mem_avail_mb);
+            os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
         let load1 = os_load1();
         let psi_cpu_pct = crate::psi_some10();
 
@@ -503,13 +509,30 @@ impl Sampler {
             yielding_mc,
             per_root,
             mem_avail_mb,
-            mem_ceiling_mb: None,
+            mem_ceiling_mb,
             mem_pressure,
             pressure_label,
             load1,
             psi_cpu_pct,
             run_liveness,
         }
+    }
+
+    fn sample_mem(
+        &self,
+        host_total_mb: usize,
+        host_avail_mb: usize,
+    ) -> (usize, Option<usize>, Option<CeilingSample>) {
+        let ceiling_sample = if machine::fixed().is_some() {
+            None
+        } else {
+            self.ceiling
+                .as_ref()
+                .and_then(|c| sample_mem_ceiling(&c.dir))
+        };
+        let (_, mem_avail_mb, mem_ceiling_mb) =
+            effective_mem_mb(host_total_mb, host_avail_mb, ceiling_sample);
+        (mem_avail_mb, mem_ceiling_mb, ceiling_sample)
     }
 }
 
@@ -700,6 +723,8 @@ fn max_active_nicely_scope_psi(
 }
 
 /// The tightest ancestor cgroup v2 directory whose `memory.max` caps the server's memory.
+/// Discovered once at server start; its `memory.max`, `memory.current`, and `memory.stat`
+/// are re-read on every sample so runtime limit changes take effect immediately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemCeiling {
     /// Canonical cgroup v2 path relative to the cgroup root (leading `/`).
@@ -715,35 +740,160 @@ pub struct CeilingSample {
     pub avail_mb: usize,
 }
 
+fn bytes_to_mb(bytes: u64) -> usize {
+    usize::try_from(bytes >> 20).unwrap_or(usize::MAX)
+}
+
+fn parse_cgroup_memory_max(text: &str) -> Option<u64> {
+    let s = text.trim();
+    if s.is_empty() || s == "max" {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_cgroup_reclaimable_bytes(stat_text: &str) -> u64 {
+    // Match Linux si_mem_available(): inactive_file + active_file + slab_reclaimable (excludes shmem/unevictable; cgroups lack wmark_low, covered by the 25% budget margin).
+    let mut reclaimable = 0u64;
+    for line in stat_text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if matches!(key, "inactive_file" | "active_file" | "slab_reclaimable")
+            && let Ok(bytes) = val.parse::<u64>()
+        {
+            reclaimable = reclaimable.saturating_add(bytes);
+        }
+    }
+    reclaimable
+}
+
+/// Discovers the tightest Linux cgroup v2 ancestor `memory.max` once at server start.
+/// Returns `None` on non-Linux, under `NICELY_TEST_MACHINE`, or when uncapped/unreadable.
+pub fn discover_mem_ceiling() -> Option<(MemCeiling, usize)> {
+    if machine::fixed().is_some() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cgroup_text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        discover_mem_ceiling_from_str(&cgroup_text, Path::new("/sys/fs/cgroup"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Finds the tightest numeric `memory.max` along the server's cgroup v2 ancestor chain
+/// (outermost wins ties, because it accounts for sibling usage under the same limit).
 #[cfg(any(target_os = "linux", test))]
 pub fn discover_mem_ceiling_from_str(
-    _proc_self_cgroup: &str,
-    _cgroup_root: &Path,
+    proc_self_cgroup: &str,
+    cgroup_root: &Path,
 ) -> Option<(MemCeiling, usize)> {
-    None
+    let rel = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    let mut comps = Vec::new();
+    for comp in rel.split('/') {
+        if comp.is_empty() {
+            continue;
+        }
+        if comp == "." || comp == ".." {
+            return None;
+        }
+        comps.push(comp);
+    }
+
+    let mut best: Option<(MemCeiling, u64)> = None;
+    let mut consider = |cgroup: String, dir: PathBuf| {
+        let Ok(text) = std::fs::read_to_string(dir.join("memory.max")) else {
+            return;
+        };
+        let Some(limit_bytes) = parse_cgroup_memory_max(&text) else {
+            return;
+        };
+        if best.as_ref().is_none_or(|&(_, b)| limit_bytes < b) {
+            best = Some((MemCeiling { cgroup, dir }, limit_bytes));
+        }
+    };
+
+    consider("/".into(), cgroup_root.to_path_buf());
+    let mut dir = cgroup_root.to_path_buf();
+    let mut cgroup = String::new();
+    for comp in comps {
+        dir.push(comp);
+        cgroup.push('/');
+        cgroup.push_str(comp);
+        consider(cgroup.clone(), dir.clone());
+    }
+
+    best.map(|(ceiling, bytes)| (ceiling, bytes_to_mb(bytes)))
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub fn sample_mem_ceiling(_dir: &Path) -> Option<CeilingSample> {
-    None
+/// Reads the ceiling cgroup's current `memory.max`, `memory.current`, and `memory.stat`.
+/// Returns `None` if `memory.max` is `max` or unreadable (falls back to host `MemAvailable`).
+pub fn sample_mem_ceiling(dir: &Path) -> Option<CeilingSample> {
+    let limit_bytes =
+        parse_cgroup_memory_max(&std::fs::read_to_string(dir.join("memory.max")).ok()?)?;
+    let current_bytes = std::fs::read_to_string(dir.join("memory.current"))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let reclaimable = std::fs::read_to_string(dir.join("memory.stat"))
+        .ok()
+        .map_or(0, |s| parse_cgroup_reclaimable_bytes(&s));
+    let non_reclaimable = current_bytes.saturating_sub(reclaimable);
+    let avail_bytes = limit_bytes.saturating_sub(non_reclaimable);
+    Some(CeilingSample {
+        limit_mb: bytes_to_mb(limit_bytes),
+        avail_mb: bytes_to_mb(avail_bytes),
+    })
 }
 
-#[cfg(any(target_os = "linux", test))]
+/// Combines host memory with an optional ceiling sample into `(total_mb, avail_mb, ceiling_limit_mb)`.
 pub fn effective_mem_mb(
     host_total_mb: usize,
     host_avail_mb: usize,
-    _ceiling: Option<CeilingSample>,
+    ceiling: Option<CeilingSample>,
 ) -> (usize, usize, Option<usize>) {
-    (host_total_mb, host_avail_mb, None)
+    match ceiling {
+        Some(c) => (
+            host_total_mb.min(c.limit_mb),
+            host_avail_mb.min(c.avail_mb),
+            Some(c.limit_mb),
+        ),
+        None => (host_total_mb, host_avail_mb, None),
+    }
 }
 
-#[cfg(any(target_os = "linux", test))]
+/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)`.
+/// An explicit `--mem-budget` always wins.
 pub fn default_mem_budget_mb(
     phys_mb: usize,
-    _ceiling_limit_mb: Option<usize>,
+    ceiling_limit_mb: Option<usize>,
     explicit_budget_mb: Option<usize>,
 ) -> usize {
-    explicit_budget_mb.unwrap_or(phys_mb * 3 / 4)
+    explicit_budget_mb.unwrap_or_else(|| {
+        let cap = ceiling_limit_mb.map_or(phys_mb, |limit| phys_mb.min(limit));
+        cap * 3 / 4
+    })
+}
+
+/// Returns true when available memory is below the 20% scarcity reserve on either the host
+/// (`MemAvailable < 20%` of `MemTotal`) or the ceiling cgroup (`ceiling_avail < 20%` of
+/// `ceiling memory.max`). Fails safe (`true`) when a total is `0`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_mem_scarce(
+    host_total_mb: usize,
+    host_avail_mb: usize,
+    ceiling: Option<CeilingSample>,
+) -> bool {
+    linux_host_mem_scarce(host_total_mb, host_avail_mb)
+        || ceiling.is_some_and(|c| linux_host_mem_scarce(c.limit_mb, c.avail_mb))
 }
 
 /// Evaluates the Linux two-signal memory-pressure backstop and formats the `"psi N%"` label.
@@ -751,12 +901,12 @@ pub fn default_mem_budget_mb(
 fn linux_mem_pressure_decision(
     host_psi_some10: Option<f64>,
     max_scope_psi_some10: Option<f64>,
-    mem_total_mb: usize,
-    mem_avail_mb: usize,
-    _ceiling: Option<CeilingSample>,
+    host_total_mb: usize,
+    host_avail_mb: usize,
+    ceiling: Option<CeilingSample>,
 ) -> (bool, String) {
     let host_pressured = host_psi_some10.is_some_and(|v| v >= LINUX_PSI_MEM_THRESHOLD_PCT)
-        && linux_host_mem_scarce(mem_total_mb, mem_avail_mb);
+        && linux_mem_scarce(host_total_mb, host_avail_mb, ceiling);
     let scope_pressured = max_scope_psi_some10.is_some_and(|v| v >= LINUX_PSI_MEM_THRESHOLD_PCT);
     let backstop = host_pressured || scope_pressured;
 
@@ -772,8 +922,9 @@ fn linux_mem_pressure_decision(
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 fn os_mem_pressure_and_label(
     roots: &[SampleRoot],
-    mem_total_mb: usize,
-    mem_avail_mb: usize,
+    host_total_mb: usize,
+    host_avail_mb: usize,
+    ceiling: Option<CeilingSample>,
 ) -> (bool, String) {
     if machine::fixed().is_some() {
         return (false, "normal".into());
@@ -814,7 +965,7 @@ fn os_mem_pressure_and_label(
             Path::new("/sys/fs/cgroup"),
             uid,
         );
-        linux_mem_pressure_decision(host_psi, scope_psi, mem_total_mb, mem_avail_mb, None)
+        linux_mem_pressure_decision(host_psi, scope_psi, host_total_mb, host_avail_mb, ceiling)
     }
 }
 
@@ -1527,5 +1678,48 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             avail_mb: 20 * 1024,
         });
         assert!(linux_mem_pressure_decision(Some(25.0), Some(0.0), 29 * 1024, 5 * 1024, loose).0);
+    }
+
+    #[test]
+    fn sampler_rereads_ceiling_limits_and_usage_on_every_sample() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+        let gib = 1024u64 * 1024 * 1024;
+        let slice = "/user.slice/user-900.slice";
+        let proc_cgroup =
+            "0::/user.slice/user-900.slice/user@900.service/app.slice/nicely.service\n";
+
+        write_cg(cg, slice, "memory.max", &format!("{}\n", 24 * gib));
+        write_cg(cg, slice, "memory.current", &format!("{}\n", 14 * gib));
+        write_cg(
+            cg,
+            slice,
+            "memory.stat",
+            &format!("inactive_file {}\nanon {}\n", 10 * gib, 4 * gib),
+        );
+
+        let (ceiling, _) = discover_mem_ceiling_from_str(proc_cgroup, cg).expect("ceiling found");
+        let sampler = Sampler::new(Some(ceiling));
+
+        // First sample: 24 GiB limit, 4 GiB non-reclaimable -> 20 GiB ceiling avail < 25 GiB host.
+        let (avail, limit, _) = sampler.sample_mem(29 * 1024, 25 * 1024);
+        assert_eq!((avail, limit), (20 * 1024, Some(24 * 1024)));
+
+        // Runtime limit change to 16 GiB with 6 GiB anon -> 10 GiB avail.
+        write_cg(cg, slice, "memory.max", &format!("{}\n", 16 * gib));
+        write_cg(cg, slice, "memory.current", &format!("{}\n", 16 * gib));
+        write_cg(
+            cg,
+            slice,
+            "memory.stat",
+            &format!("inactive_file {}\nanon {}\n", 10 * gib, 6 * gib),
+        );
+        let (avail, limit, _) = sampler.sample_mem(29 * 1024, 25 * 1024);
+        assert_eq!((avail, limit), (10 * 1024, Some(16 * 1024)));
+
+        // Runtime removal (`max`) falls back to host MemAvailable.
+        write_cg(cg, slice, "memory.max", "max\n");
+        let (avail, limit, _) = sampler.sample_mem(29 * 1024, 25 * 1024);
+        assert_eq!((avail, limit), (25 * 1024, None));
     }
 }

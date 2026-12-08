@@ -529,7 +529,8 @@ impl WorldState {
         } else {
             config.mem_budget_mb
         };
-        let machine = MachineFacts::initial(init_avail);
+        let mut machine = MachineFacts::initial(init_avail);
+        machine.mem_ceiling_mb = config.mem_ceiling_mb;
         Self {
             config,
             lifecycle: ServerLifecycle::Running,
@@ -1160,6 +1161,7 @@ impl WorldState {
         self.machine.outside_ema += self.ctl.ema_alpha
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
         self.machine.mem_avail_mb = sample.mem_avail_mb;
+        self.machine.mem_ceiling_mb = sample.mem_ceiling_mb;
         self.machine.mem_pressure = sample.mem_pressure;
         self.machine.pressure_label = sample.pressure_label;
         self.machine.load1 = sample.load1;

@@ -617,8 +617,11 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         mem_budget: w.config.mem_budget_mb,
         mem_reserved: w.reserved_mem_mb(),
         mem_avail: w.machine.mem_avail_mb,
-        mem_ceiling_cgroup: None,
-        mem_ceiling_mb: None,
+        mem_ceiling_cgroup: w
+            .machine
+            .mem_ceiling_mb
+            .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
+        mem_ceiling_mb: w.machine.mem_ceiling_mb,
         load1: w.machine.load1,
         psi_cpu: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -685,8 +688,11 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         mem_budget_mb: w.config.mem_budget_mb,
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
-        mem_ceiling_cgroup: None,
-        mem_ceiling_mb: None,
+        mem_ceiling_cgroup: w
+            .machine
+            .mem_ceiling_mb
+            .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
+        mem_ceiling_mb: w.machine.mem_ceiling_mb,
         mem_pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         running,
@@ -755,8 +761,8 @@ pub fn project_effects(
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,
-                mem_ceiling_cgroup: None,
-                mem_ceiling_mb: None,
+                mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
+                mem_ceiling_mb: w.config.mem_ceiling_mb,
                 cpus_nominal: w.config.cpus_nominal,
                 cpus_pool: w.pool_cpus,
                 pool_reason: w.ctl.classify_reason(w.pool_cpus).as_str().to_string(),
