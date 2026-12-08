@@ -674,6 +674,54 @@ fn the_watchdog_kills_a_task_over_its_memory_cap_and_says_so() {
     assert!(h.len() == 1 && h[0].ends_with(" killed"), "history: {h:?}");
 }
 
+#[test]
+fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_it() {
+    // A `docker build` measures only the client: its history may say a few MB while the build it
+    // asked for uses gigabytes. Without a declaration, history is a charge, not a limit.
+    let e = Env::new("nodecl", &["--pool", "2", "--mem-budget", "4000"]);
+    let cgroups: &[&str] = if cfg!(target_os = "linux") {
+        &["0", "1"] // the watchdog, then the scope or slice
+    } else {
+        &["0"]
+    };
+    for cgroup in cgroups {
+        let key = format!("nodecl-{cgroup}");
+        let run = |code: &str| {
+            e.nicely(&[
+                "--cpus",
+                "1",
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                &format!("echo {{mem}} >> m-{key}; exec python3 -c \"{code}\""),
+            ])
+            .env("NICELY_CGROUP", cgroup)
+            .output()
+            .unwrap()
+        };
+        // A small first run: history now sizes the task at a few tens of MB.
+        assert!(run(&hog(30, 0.5)).status.success());
+        // Then it uses far more than any cap on that grant would allow.
+        let out = run(&hog(600, 0.5));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "NICELY_CGROUP={cgroup}: {err}");
+        assert!(!err.contains("killed"), "NICELY_CGROUP={cgroup}: {err}");
+        let grants: Vec<u64> = e
+            .read(&format!("m-{key}"))
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect();
+        assert!(
+            grants[1] > 0 && grants[1] < 600,
+            "charged what history measured: {grants:?}"
+        );
+        let h = history(&e, &key);
+        assert!(!h[1].ends_with(" killed"), "history: {h:?}");
+    }
+}
+
 /// The lines of the memory/duration history the wrapper keeps for `key` under the test's state dir.
 fn history(e: &Env, key: &str) -> Vec<String> {
     let dir = e.dir.join("nicely/mem");
