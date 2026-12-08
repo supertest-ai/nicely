@@ -102,7 +102,8 @@ To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{
 **Docker and other daemons (Linux):** a container is started by `dockerd`, not by `CMD`, so it
 runs outside the task's cgroup: unlimited and unmeasured. A governed top-level task on Linux gets
 `NICELY_CGROUP_PARENT`, the name of its systemd slice (`nicely_<pid>.slice`), which holds the
-grant's `CPUQuota`, `MemoryMax` and `MemorySwapMax` and `CMD`'s scope. Hand it to Docker and the
+grant's `CPUQuota`, `MemoryMax` and `MemorySwapMax` (the memory limits only if the task declared
+memory) and `CMD`'s scope. Hand it to Docker and the
 container is capped by the task's grant, counted in its history and by the server as the task's
 CPU, and stopped with the slice when `CMD` exits:
 

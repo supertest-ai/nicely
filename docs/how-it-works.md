@@ -15,6 +15,9 @@ until it exits:
 - **Linux (systemd user slices):** Each top-level task runs inside a `systemd-run --user --scope`
   unit in a transient slice of its own, `nicely_<pid>.slice`, with `CPUQuota = cpus * 100%` (unless
   `NICELY_CPU_LIMIT=none`), `MemoryMax = max(1.5 × grant, grant + 256 MB)`, and `MemorySwapMax = 0`.
+  The memory limits apply only to a task that declared memory (`--mem`, `--mem-per-worker`): a
+  task that declared none is charged what its history measured, with no memory limit, since a
+  measurement can miss its real work (a `docker build` measures only the client).
   The limits hold for everything in the slice: the task's own processes, and containers it starts
   with `--cgroup-parent "$NICELY_CGROUP_PARENT"`. The task's history reads the slice's
   `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
@@ -35,7 +38,7 @@ until it exits:
 - **macOS (200 ms watchdog):** macOS offers no unprivileged kernel memory limit (`EPERM` on
   `memorystatus_control` / `coalition_create`), so the wrapper polls the task's process tree and
   process group every 200 ms using `phys_footprint` and kills the group if it exceeds the same cap
-  (`max(1.5 × grant, grant + 256 MB)`).
+  (`max(1.5 × grant, grant + 256 MB)`), again only for a task that declared memory.
 
 - **No OS priority demotion:** Priority classes (`interactive`, `gate`, `background`) act strictly
   in the server's queue. Governed tasks keep their caller's OS scheduling priority (`nice` / QoS) so

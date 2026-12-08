@@ -19,7 +19,8 @@
 //! --mem-per-worker / --mem if that's more: history raises a declaration, never lowers it.
 //!
 //! Linux: CMD runs in a systemd user scope in a slice of the task's own, nicely_<pid>.slice, sized to
-//! the grant: CPUQuota = cpus, MemoryMax = 1.5 x mem, MemorySwapMax = 0. CMD gets its name as
+//! the grant: CPUQuota = cpus, MemoryMax = 1.5 x mem, MemorySwapMax = 0 (memory limits only if it
+//! declared memory: history sizes an undeclared task's charge, never a limit). CMD gets its name as
 //! NICELY_CGROUP_PARENT, for `docker create --cgroup-parent`, so its containers share the limits. Past the cap the kernel OOM-kills inside the task, and the wrapper says so and
 //! exits non-zero. There is no MemoryHigh: past it the kernel throttles the task in D state
 //! indefinitely when there is nothing to reclaim. Measured on a 24-core Linux host: 11 minutes stuck at
@@ -277,6 +278,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         mem_per_worker: options.mem_per_worker.unwrap_or(0),
         mem_fixed: options.mem_fixed.unwrap_or(0),
     };
+    // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
+    // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
+    let mem_declared = want.mem_fixed + want.mem_per_worker > 0;
     // Ungoverned width: --off-cpus when given (capped at the machine), else the ceiling.
     let off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
     let key = options.key;
@@ -466,6 +470,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let mem = grant.mem.to_string();
     let mut argv = substitute(cmd, &n, &mem);
     let unit = format!("nicely-{}", std::process::id());
+    // The hard memory limit, MB; 0: none.
+    let cap = if mem_declared && grant.mem > 0 {
+        cap_mb(grant.mem)
+    } else {
+        0
+    };
     // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
     // count alone, so a task may use cores that sit idle.
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
@@ -473,7 +483,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
     // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
     let slice = format!("nicely_{}.slice", std::process::id());
-    let sliced = scoped && start_slice(&slice, grant, cpu_limit);
+    let sliced = scoped && start_slice(&slice, grant.cpus, cap, cpu_limit);
     if scoped {
         let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
             .map(String::from)
@@ -483,11 +493,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         } else if cpu_limit {
             pre.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
         }
-        if grant.mem > 0 && !sliced {
-            for p in [
-                format!("MemoryMax={}M", cap_mb(grant.mem)),
-                "MemorySwapMax=0".into(),
-            ] {
+        if cap > 0 && !sliced {
+            for p in [format!("MemoryMax={cap}M"), "MemorySwapMax=0".into()] {
                 pre.extend(["-p".to_string(), p]);
             }
         }
@@ -530,7 +537,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // phys_footprint on macOS). Without a cgroup this is also the enforcement: past the cap the whole
     // task is killed. Its CPU time likewise: the slice's or scope's cpu.stat, else the tree's own
     // plus reaped children's time.
-    let cap = if grant.mem > 0 { cap_mb(grant.mem) } else { 0 };
     let peak = Arc::new(AtomicU64::new(0));
     let cpu_ms = Arc::new(AtomicU64::new(0));
     let peak_mc = Arc::new(AtomicU64::new(0));
@@ -622,7 +628,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         oom
     };
     let peak = peak.load(Relaxed).max(reaped);
-    let killed = over.load(Relaxed) || (scoped && oom_killed(&unit)) || slice_oom;
+    let kernel_oom = (scoped && oom_killed(&unit)) || slice_oom;
+    // Without a cap, nothing of nicely's killed it: the machine ran out of memory.
+    let killed = over.load(Relaxed) || (cap > 0 && kernel_oom);
+    if kernel_oom && cap == 0 {
+        eprintln!("nicely: the kernel OOM-killed in the task (no memory declared, so no cap)");
+    }
     if killed {
         // Otherwise it looks like a flaky test: say why it died.
         let shown = if peak > 0 {
@@ -1368,17 +1379,18 @@ fn cgroup_usage(cg: &str) -> (u64, u64) {
     (ms.unwrap_or(0), mb)
 }
 
-/// Starts the transient slice `name` with the grant's limits, which hold for everything in it.
-/// (systemd-run can't make a slice, and `systemctl set-property` on one leaves its drop-ins in
-/// /run.) Retried once after stopping a slice of that name left by a dead wrapper with our pid.
-fn start_slice(name: &str, grant: Grant, cpu_limit: bool) -> bool {
+/// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:
+/// none), which hold for everything in it. (systemd-run can't make a slice, and `systemctl
+/// set-property` on one leaves its drop-ins in /run.) Retried once after stopping a slice of that
+/// name left by a dead wrapper with our pid.
+fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
     let mut props: Vec<String> = vec![];
     let mut prop = |k: &str, v: usize| props.extend([k.into(), "t".into(), v.to_string()]);
     if cpu_limit {
-        prop("CPUQuotaPerSecUSec", grant.cpus * 1_000_000);
+        prop("CPUQuotaPerSecUSec", cpus * 1_000_000);
     }
-    if grant.mem > 0 {
-        prop("MemoryMax", cap_mb(grant.mem) << 20);
+    if cap > 0 {
+        prop("MemoryMax", cap << 20);
         prop("MemorySwapMax", 0);
     }
     let start = || {
