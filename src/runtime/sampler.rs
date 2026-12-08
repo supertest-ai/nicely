@@ -888,6 +888,15 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             Some(root.join("custom.slice/nicely-99.scope"))
         );
 
+        // A task in a slice of its own: the slice, where its containers' pressure shows too.
+        assert_eq!(
+            parse_proc_cgroup_v2_nicely_scope(
+                "0::/user.slice/user-1000.slice/user@1000.service/nicely_4242.slice/nicely-4242.scope\n",
+                root,
+            ),
+            Some(root.join("user.slice/user-1000.slice/user@1000.service/nicely_4242.slice"))
+        );
+
         // Sibling slices, server scopes, invalid names, and path traversal are rejected.
         for rejected in [
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/t3.scope\n",
@@ -904,6 +913,78 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 "should reject {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    fn cpu_in_a_tasks_slice_beyond_its_tree_counts_for_the_task() {
+        use crate::engine::types::{LeaseId, OwnerId, TaskId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp
+            .path()
+            .join("user.slice/user-1000.slice/user@1000.service");
+        let key = |pid| ProcKey {
+            pid,
+            start_time: pid as u64,
+        };
+        let root = |id, pid| SampleRoot {
+            id,
+            pgid: None,
+            root_proc: Some(key(pid)),
+        };
+        // Task 1 hands work to a container in its slice; task 2's slice holds only its tree; task 3
+        // has no slice (NICELY_CGROUP=0); a lease's wrapper pid has a stray slice, never counted.
+        let roots = [
+            root(OwnerId::Task(TaskId(1)), 101),
+            root(OwnerId::Task(TaskId(2)), 102),
+            root(OwnerId::Task(TaskId(3)), 103),
+            root(OwnerId::Lease(LeaseId(1)), 104),
+        ];
+        let stat = |pid: i32, usec: u64| {
+            let d = user.join(format!("nicely_{pid}.slice"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("cpu.stat"),
+                format!("usage_usec {usec}\nuser_usec 0\nsystem_usec 0\n"),
+            )
+            .unwrap();
+        };
+        stat(101, 1_000_000);
+        stat(102, 1_000_000);
+        stat(104, 1_000_000);
+        let prev = task_slice_usec(&roots, tmp.path(), 1000);
+        stat(101, 3_500_000);
+        stat(102, 1_200_000);
+        stat(104, 9_000_000);
+        let cur = task_slice_usec(&roots, tmp.path(), 1000);
+
+        let usage = |id, cpu_ms| RootUsage {
+            id,
+            cpu_ms,
+            rss_kb: 0,
+            overlaps_surviving_root: false,
+        };
+        let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 300)).collect();
+        let added = add_slice_cpu(&roots, &mut per_root, &prev, &cur);
+
+        assert_eq!(
+            per_root[0].cpu_ms, 2_500,
+            "the slice's 2.5 s, tree included"
+        );
+        assert_eq!(
+            per_root[1].cpu_ms, 300,
+            "the tree measured more than its slice"
+        );
+        assert_eq!(per_root[2].cpu_ms, 300);
+        assert_eq!(per_root[3].cpu_ms, 300);
+        assert_eq!(added, 2_200);
+
+        // A slice that appeared since the last sample counts from zero.
+        stat(103, 700_000);
+        let cur = task_slice_usec(&roots, tmp.path(), 1000);
+        let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 0)).collect();
+        add_slice_cpu(&roots, &mut per_root, &prev, &cur);
+        assert_eq!(per_root[2].cpu_ms, 700);
     }
 
     #[test]
