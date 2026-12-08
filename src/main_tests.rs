@@ -1433,6 +1433,7 @@ fn top_handoff_stays_in_newer_binary_on_same_protocol() {
         sock: "/tmp/nicely.sock".into(),
         exe_dev: None,
         exe_ino: None,
+        supervised: false,
     };
     assert!(!should_handoff_top(
         "0.8.2",

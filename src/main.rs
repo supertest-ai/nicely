@@ -797,6 +797,7 @@ fn main() {
             } else {
                 0
             };
+            cfg.supervised = options.supervised;
 
             if let Some(addr) = options.status_http
                 && !addr.ip().is_loopback()
@@ -808,14 +809,25 @@ fn main() {
             }
 
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
-            match runtime::serve(
-                cfg,
-                sock_path(),
-                runtime_dir(),
-                state_dir(),
-                log_path,
-                options.status_http,
-            ) {
+            let serve = |cfg| {
+                runtime::serve(
+                    cfg,
+                    sock_path(),
+                    runtime_dir(),
+                    state_dir(),
+                    log_path.clone(),
+                    options.status_http,
+                )
+            };
+            let mut served = serve(cfg.clone());
+            // A supervised server replaces one a wrapper or `nicely ensure` started, once it's idle.
+            if options.supervised
+                && matches!(served, Err(ServeError::AlreadyRunning(_)))
+                && wrapper::took_over(&sock_path())
+            {
+                served = serve(cfg);
+            }
+            match served {
                 Ok(()) => {}
                 Err(ServeError::AlreadyRunning(e)) => {
                     eprintln!("nicely: {e}");

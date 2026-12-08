@@ -35,6 +35,10 @@ pub(crate) struct ServeOptions {
     pub status_http: Option<SocketAddr>,
     #[arg(long, requires = "feedback")]
     pub queue_aware_growth: bool,
+    /// A supervisor owns this server: it never idle-exits, refuses `SHUTDOWN_IF_IDLE`, and takes
+    /// over from an idle unsupervised server at start.
+    #[arg(long)]
+    pub supervised: bool,
 }
 
 #[derive(Parser)]

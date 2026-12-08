@@ -334,13 +334,20 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // The hand-off marker is for this wrapper alone, not for the command. (No threads yet.)
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
+    // A supervisor owns the server: nothing asks it to retire, and nothing starts one.
+    let supervised = crate::config::supervised();
     if !nested
         && !handed
+        && !supervised
         && let Some(rc) = hand_off(&target)
     {
         return rc;
     }
     let conn = match UnixStream::connect(&target) {
+        Err(_) if !nested && supervised => wait_for_server(&target),
+        conn => conn,
+    };
+    let conn = match conn {
         Ok(s) if !nested && !handed => {
             // A server may have started after the lookup above.
             if let Some(id) = other_server(&target) {
@@ -350,7 +357,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             Ok(s)
         }
         Ok(s) => Ok(s),
-        Err(e) if nested => Err(e),
+        Err(e) if nested || supervised => Err(e),
         Err(_) => match autostart(&target, handed) {
             AutostartOutcome::Connected(s) => Ok(s),
             AutostartOutcome::HandOff(rc) => return rc,
@@ -706,6 +713,22 @@ pub(crate) fn check_socket_path(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// For `nicely serve --supervised`: retires the unsupervised server on `sock` if it's idle. False
+/// if it stays: busy, supervised itself, or unknown.
+pub fn took_over(sock: &Path) -> bool {
+    let Some(id) = crate::identity::live(sock) else {
+        return false;
+    };
+    if id.supervised || !retired(sock) {
+        return false;
+    }
+    eprintln!(
+        "nicely: took over from the idle server (pid {}, nicely {})",
+        id.pid, id.version
+    );
+    true
 }
 
 /// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it
@@ -1098,9 +1121,40 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
     }
 }
 
+/// Supervised and no server answers: wait for the supervisor to (re)start it, up to the time a
+/// wrapper gives a server it starts.
+fn wait_for_server(sock: &Path) -> io::Result<UnixStream> {
+    let timeout = start_timeout();
+    let t = Instant::now();
+    loop {
+        match UnixStream::connect(sock) {
+            Ok(s) => return Ok(s),
+            Err(_) if t.elapsed() < timeout => thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "{e}; waited {} for the supervised server",
+                    snapshot::dur(timeout.as_secs_f64())
+                )));
+            }
+        }
+    }
+}
+
 /// `nicely ensure`, for a supervisor: a server answers on `sock` afterwards. A live one is left
 /// alone, whatever its version (wrappers own upgrades); otherwise one starts as a wrapper's would.
 pub fn ensure(sock: &Path) -> i32 {
+    if crate::config::supervised() {
+        if UnixStream::connect(sock).is_ok() {
+            println!("nicely: server running on {}", sock.display());
+            return 0;
+        }
+        eprintln!(
+            "nicely: no server on {}, and supervised is set, so nicely ensure doesn't start one: \
+             check the supervisor running `nicely serve --supervised`",
+            sock.display()
+        );
+        return 1;
+    }
     match ensure_with(sock, || start_server(sock, true)) {
         Ok(started) => {
             let how = if started { "started" } else { "running" };
