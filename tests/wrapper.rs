@@ -615,17 +615,12 @@ fn history_runs(
 }
 
 #[test]
-fn memory_history_replaces_the_declaration_within_a_few_runs() {
+fn memory_history_raises_the_declaration_but_never_lowers_it() {
     let e = Env::new("hist", &["--pool", "4", "--mem-budget", "8000"]);
-    // Over-declared (1 GB per worker, really ~200 MB): the grant comes down to the measured peak.
+    // Over-declared (1 GB per worker, really ~200 MB): the declaration stands, run after run.
     let r = history_runs(&e, "over", "1G", 200, 3, true);
     assert!(r.iter().all(|x| x.1), "{r:?}");
-    assert_eq!(r[0].0, 1024, "cold start uses the declaration: {r:?}");
-    assert!(
-        (200..=400).contains(&r[1].0),
-        "then the measured peak plus headroom: {r:?}"
-    );
-    assert!(r[2].0.abs_diff(r[1].0) * 5 <= r[1].0, "converged: {r:?}");
+    assert!(r.iter().all(|x| x.0 == 1024), "{r:?}");
     // Under-declared (50 MB, really ~600 MB, over the 306 MB cap): killed once (it holds its
     // memory until the watchdog sees it), then it fits and converges on the measured peak.
     let mut r = history_runs(&e, "under", "50M", 600, 1, false);

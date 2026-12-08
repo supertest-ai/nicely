@@ -84,6 +84,43 @@ fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
 }
 
 #[test]
+fn history_raises_a_declaration_but_never_lowers_it() {
+    let run = |mb| history::Run {
+        failed: false,
+        cpu_ms: None,
+        peak_mc: None,
+        workers: 1,
+        mb,
+        killed: false,
+        dur_ms: 0,
+    };
+    let declared = |mem_fixed, mem_per_worker| Want {
+        cpu_min: 1,
+        cpu_max: 1,
+        mem_per_worker,
+        mem_fixed,
+    };
+    // Over-declared: it measured less than it declared, and still asks for all of it.
+    for want in [declared(0, 1024), declared(2048, 0), declared(2048, 1024)] {
+        assert_eq!(sized(want, &[run(200)]).0, want, "{want:?}");
+    }
+    // Under-declared: raised to what history says it needs.
+    let h = [run(600)];
+    for want in [declared(0, 50), declared(50, 0)] {
+        let (got, est) = sized(want, &h);
+        let asked = got.mem_per_worker.max(got.mem_fixed);
+        assert_eq!(Some(asked), est, "{want:?}");
+        assert!(asked >= 600, "{got:?}");
+    }
+    // Declared nothing (0): sized from history all the same, so it's charged for what it uses.
+    let (got, est) = sized(declared(0, 0), &h);
+    assert_eq!((Some(got.mem_fixed), got.mem_per_worker), (est, 0));
+    assert!(got.mem_fixed >= 600, "{got:?}");
+    // No history: the declaration as it is.
+    assert_eq!(sized(declared(0, 1024), &[]), (declared(0, 1024), None));
+}
+
+#[test]
 fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
     let run = |workers, mb, failed| history::Run {
         failed,
