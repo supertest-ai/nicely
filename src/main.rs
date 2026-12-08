@@ -713,9 +713,21 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS]\n       nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR]\n       nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
+}
+
+pub(crate) fn short_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let raw = std::str::from_utf8(&buf[..len]).ok()?.trim();
+    let short = raw.split('.').next()?.trim();
+    (!short.is_empty()).then(|| short.to_string())
 }
 
 fn should_handoff_top(my_ver: &str, server: &identity::Identity) -> bool {
@@ -785,8 +797,24 @@ fn main() {
                 0
             };
 
+            if let Some(addr) = options.status_http
+                && !addr.ip().is_loopback()
+            {
+                eprintln!(
+                    "nicely serve: --status-http must bind to a loopback address (for example 127.0.0.1:9448 or [::1]:9448)"
+                );
+                exit(64);
+            }
+
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
-            match runtime::serve(cfg, sock_path(), runtime_dir(), state_dir(), log_path) {
+            match runtime::serve(
+                cfg,
+                sock_path(),
+                runtime_dir(),
+                state_dir(),
+                log_path,
+                options.status_http,
+            ) {
                 Ok(()) => {}
                 Err(ServeError::AlreadyRunning(e)) => {
                     eprintln!("nicely: {e}");

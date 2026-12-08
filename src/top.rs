@@ -508,15 +508,7 @@ fn mem_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
 }
 
 fn short_hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if rc != 0 {
-        return None;
-    }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let raw = std::str::from_utf8(&buf[..len]).ok()?.trim();
-    let short = raw.split('.').next()?.trim();
-    (!short.is_empty()).then(|| short.to_string())
+    crate::short_hostname()
 }
 
 fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {

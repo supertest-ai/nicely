@@ -101,7 +101,7 @@ a terminal or user service):
 ```sh
 nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] \
   [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] \
-  [--idle-exit SECS]
+  [--idle-exit SECS] [--status-http ADDR]
 ```
 
 | Flag | Default | Meaning |
@@ -114,6 +114,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] \
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
+| `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. |
 
 > [!TIP]
 > The deprecated `--floor` flag is accepted for compatibility and ignored with a warning; the
