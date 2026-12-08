@@ -146,15 +146,52 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 ## Running nicely supervised
 
 Wrappers start the server on demand, and it exits after 10 idle minutes. To keep it up from boot and
-after a crash (for example so `--status-http`'s `GET /v1/status` always answers), have a supervisor
-run [`nicely ensure`](docs/reference.md#nicely-ensure) every minute: it leaves a running server
-alone and otherwise starts one as a wrapper would. Pair it with `--idle-exit 0` in `serve` so the
-server doesn't exit between runs.
+after a crash (for example on a build server whose runners share one socket, or so
+`--status-http`'s `GET /v1/status` always answers), have a supervisor own it.
 
-Don't have the supervisor run `nicely serve` itself: it must not own the server. pitchfork's
-supervisor is booted out of launchd on any config change, and a systemd oneshot's cgroup is killed
-when it exits, each taking the server down with it. `nicely ensure` starts the server in its own
-session (and, on Linux, its own systemd user scope, so leave `NICELY_CGROUP` unset in the unit).
+**With a supervisor** (systemd, pitchfork, launchd), run `nicely serve --supervised` as a
+long-running service, and tell wrappers about it in `~/.config/nicely/config.toml`:
+
+```toml
+govern = true
+supervised = true   # NICELY_SUPERVISED=1 or 0, when set, wins
+```
+
+A supervised server never idle-exits and refuses a newer wrapper's request to retire; that wrapper
+runs the request through the server's binary instead. With `supervised = true`, no wrapper and no
+`nicely ensure` ever starts a server: a wrapper that finds none waits up to 30 s for the supervisor
+to bring it back, then runs ungoverned. At start, `serve --supervised` takes over from an idle
+server a wrapper or `nicely ensure` started; if that server is busy it exits 75, and the
+supervisor's restart tries again. Upgrade by restarting the unit.
+
+Linux, as a systemd user unit (`~/.config/systemd/user/nicely.service`, then
+`systemctl --user enable --now nicely.service`, and `loginctl enable-linger` so it runs without a
+login session):
+
+```ini
+[Unit]
+Description=nicely CPU and memory governor
+
+[Service]
+ExecStart=%h/.local/share/mise/shims/nicely serve --supervised --sched group --feedback
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+macOS: run the same command from a launchd agent (`~/Library/LaunchAgents/*.plist` with
+`ProgramArguments` set to `nicely serve --supervised ...`, `RunAtLoad` and `KeepAlive` true), or as
+a [pitchfork](https://pitchfork.jdx.dev) daemon (`run = "nicely serve --supervised ..."`,
+`boot_start = true`). pitchfork's supervisor is booted out of launchd on any config change, taking
+the server down with it until pitchfork starts it again; wrappers wait for it meanwhile.
+
+**Without a supervisor that can own a process**, run [`nicely ensure`](docs/reference.md#nicely-ensure)
+every minute instead, and leave `supervised` unset: it leaves a running server alone and otherwise
+starts one as a wrapper would. Pair it with `--idle-exit 0` in `serve` so the server doesn't exit
+between runs. It starts the server in its own session (and, on Linux, its own systemd user scope),
+so a timer's oneshot unit or a cron job can run it.
 
 macOS, with [pitchfork](https://pitchfork.jdx.dev) (`~/.config/pitchfork/config.toml`):
 
@@ -192,7 +229,7 @@ WantedBy=timers.target
 ```
 
 A supervisor's `PATH` is usually minimal, so name `nicely` by its full path where it isn't on it
-(the unit above uses mise's shim; use whatever `command -v nicely` prints).
+(the units above use mise's shim; use whatever `command -v nicely` prints).
 
 ## How jobs reach the shared governor
 
@@ -205,7 +242,7 @@ When governing is on:
 1. **Top-level wrappers** connect to the per-user Unix socket (`$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`).
    If another `nicely` binary already serves that socket, the wrapper hands off to the server's
    executable (or retires an idle older server so a newer binary can take over). If no server is
-   running, the wrapper starts one automatically.
+   running, the wrapper starts one automatically, unless a supervisor owns it (`supervised = true`).
 2. **Nested wrappers** (a `nicely` command launched inside an already-governed task) talk to their
    parent wrapper's socket (`NICELY_PARENT`) and subdivide the parent's grant instead of waiting on
    the machine pool, so nesting cannot deadlock.

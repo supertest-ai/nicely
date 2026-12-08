@@ -6,7 +6,12 @@
 //! ```toml
 //! govern = true                                     # NICELY, when set, wins
 //! serve = "--sched group --feedback --idle-exit 0"  # NICELY_SERVE_ARGS, when set, wins
+//! supervised = true                                 # NICELY_SUPERVISED, when set, wins
 //! ```
+//!
+//! `supervised` says this host has a supervisor running `nicely serve --supervised`: no wrapper
+//! and no `nicely ensure` ever starts a server or asks one to retire. A wrapper finding no server
+//! waits for the supervisor to bring it back, then runs ungoverned.
 //!
 //! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
 //! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
@@ -21,6 +26,7 @@ pub struct Config {
     pub govern: Option<bool>,
     /// Arguments for the server a wrapper starts, split on whitespace like NICELY_SERVE_ARGS.
     pub serve: Option<String>,
+    pub supervised: Option<bool>,
 }
 
 /// What decided whether the wrapper governs.
@@ -91,9 +97,9 @@ pub fn serve_args() -> String {
     }
 }
 
-/// Whether to govern: NICELY when set (only `1` governs), else the file's `govern`, else off.
-/// `env` is whether NICELY is `1`, `None` when unset; the file is read only if it decides.
-fn governing(env: Option<bool>, file: impl FnOnce() -> Option<bool>) -> (bool, Source) {
+/// A switch: the environment when set, else the file, else off. `env` is whether its variable is
+/// `1`, `None` when unset; the file is read only if it decides.
+fn setting(env: Option<bool>, file: impl FnOnce() -> Option<bool>) -> (bool, Source) {
     match env {
         Some(on) => (on, Source::Env),
         None => file().map_or((false, Source::Default), |on| (on, Source::Config)),
@@ -101,9 +107,19 @@ fn governing(env: Option<bool>, file: impl FnOnce() -> Option<bool>) -> (bool, S
 }
 
 pub fn current() -> (bool, Source) {
-    governing(std::env::var_os("NICELY").map(|v| v == "1"), || {
+    setting(std::env::var_os("NICELY").map(|v| v == "1"), || {
         load().govern
     })
+}
+
+/// Whether a supervisor owns the server: NICELY_SUPERVISED when set (only `1` is on), else the
+/// file's `supervised`, else off.
+pub fn supervised() -> bool {
+    setting(
+        std::env::var_os("NICELY_SUPERVISED").map(|v| v == "1"),
+        || load().supervised,
+    )
+    .0
 }
 
 /// For `nicely status`: `{"on", "from"}` for `--json`, and a line of text.
@@ -142,22 +158,23 @@ mod tests {
     }
 
     #[test]
-    fn it_parses_govern_and_serve_and_ignores_unknown_keys() {
+    fn it_parses_govern_serve_and_supervised_and_ignores_unknown_keys() {
         assert_eq!(parse(""), Ok(Config::default()));
         assert_eq!(
             parse(
-                "govern = true\nserve = \"--sched group --idle-exit 0\"\nlater = 3\n[table]\nk = 1\n"
+                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nlater = 3\n[table]\nk = 1\n"
             ),
             Ok(Config {
                 govern: Some(true),
                 serve: Some("--sched group --idle-exit 0".into()),
+                supervised: Some(true),
             })
         );
         assert_eq!(
             parse("govern = false"),
             Ok(Config {
                 govern: Some(false),
-                serve: None
+                ..Config::default()
             })
         );
     }
@@ -170,6 +187,7 @@ mod tests {
         // The right syntax with the wrong type is malformed too.
         assert!(parse("govern = \"yes\"").is_err());
         assert!(parse("serve = [\"--pool\", \"2\"]").is_err());
+        assert!(parse("supervised = 1").is_err());
     }
 
     #[test]
@@ -185,10 +203,10 @@ mod tests {
     #[test]
     fn nicely_when_set_wins_then_the_file_then_off() {
         let unread = || -> Option<bool> { panic!("the file decided while NICELY was set") };
-        assert_eq!(governing(Some(true), unread), (true, Source::Env));
-        assert_eq!(governing(Some(false), unread), (false, Source::Env));
-        assert_eq!(governing(None, || Some(true)), (true, Source::Config));
-        assert_eq!(governing(None, || Some(false)), (false, Source::Config));
-        assert_eq!(governing(None, || None), (false, Source::Default));
+        assert_eq!(setting(Some(true), unread), (true, Source::Env));
+        assert_eq!(setting(Some(false), unread), (false, Source::Env));
+        assert_eq!(setting(None, || Some(true)), (true, Source::Config));
+        assert_eq!(setting(None, || Some(false)), (false, Source::Config));
+        assert_eq!(setting(None, || None), (false, Source::Default));
     }
 }

@@ -10,7 +10,8 @@ use crate::engine::effect::{Effect, EventRecord, build_snapshot};
 use crate::engine::schedule::{expected_ms, project_schedule};
 use crate::engine::types::{ConnId, LeaseId, PriorityClass, RunId, TaskId};
 use crate::engine::wire::{
-    ClientFrame, MachineSample, ReqObservation, WantFrame, WireKind, WirePacket, parse_model,
+    ClientFrame, MachineSample, ReqObservation, ServerFrame, WantFrame, WireKind, WirePacket,
+    parse_model,
 };
 use crate::engine::world::{Ctl, PendingOp, WorldDelta};
 use crate::pool::Want;
@@ -1015,6 +1016,83 @@ fn an_idle_server_expires_after_its_idle_time_and_any_task_resets_it() {
     assert!(eff2.iter().any(|e| matches!(e, Effect::Leave { .. })));
 }
 
+#[test]
+fn a_supervised_server_never_idle_exits_whatever_its_idle_time() {
+    let mut h = Harness::new(SchedMode::Easy, 4, 0, 1000);
+    h.state.world.config.idle_exit_s = 600;
+    h.state.world.config.supervised = true;
+    for _ in 0..10 {
+        let effs = h.step(WireKind::Tick);
+        assert!(!effs.iter().any(|e| matches!(e, Effect::Leave { .. })));
+        h.advance_ms(600_000);
+    }
+}
+
+/// Asks an idle server to shut down: what it sends back, and whether it starts to leave.
+fn ask_to_shut_down(h: &mut Harness) -> (Vec<ServerFrame>, bool) {
+    let conn = ConnId(77);
+    h.step(WireKind::ConnOpened { conn, peer: None });
+    let effs = h.step(WireKind::Frame {
+        conn,
+        frame: ClientFrame::ShutdownIfIdle,
+    });
+    let replies = effs
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Send { conn: c, frame } if *c == conn => Some(frame.clone()),
+            _ => None,
+        })
+        .collect();
+    let leaves = effs.iter().any(|e| matches!(e, Effect::Leave { .. }));
+    (replies, leaves)
+}
+
+#[test]
+fn an_idle_supervised_server_refuses_shutdown_if_idle_without_saying_bye() {
+    let mut unsupervised = Harness::new(SchedMode::Easy, 4, 0, 1000);
+    assert!(
+        ask_to_shut_down(&mut unsupervised).1,
+        "an idle unsupervised server leaves"
+    );
+
+    let mut h = Harness::new(SchedMode::Easy, 4, 0, 1000);
+    h.state.world.config.supervised = true;
+    let (replies, leaves) = ask_to_shut_down(&mut h);
+    assert!(!leaves, "a supervised server started to leave");
+    assert_eq!(replies.len(), 1, "one reply: {replies:?}");
+    assert_ne!(replies[0], ServerFrame::Bye);
+    assert_ne!(
+        replies[0],
+        ServerFrame::Busy,
+        "an idle server isn't busy: the requester must be able to tell why it stays"
+    );
+    // It still serves.
+    h.add_task(1, PriorityClass::Background, rigid(1, 0), 10, "g");
+    assert!(h.running(1));
+}
+
+#[test]
+fn a_supervised_server_says_so_in_its_status() {
+    for supervised in [false, true] {
+        let mut h = Harness::new(SchedMode::Easy, 4, 0, 1000);
+        h.state.world.config.supervised = supervised;
+        let effs = h.step(WireKind::Tick);
+        let recorded = effs.iter().find_map(|e| match e {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::ServerStart(r) => Some(r.supervised.unwrap_or(false)),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(recorded, Some(supervised), "server_start record");
+        assert_eq!(h.snapshot().supervised, supervised);
+        let http = crate::engine::effect::build_http_status(&h.state.world, "host");
+        assert_eq!(http.supervised, supervised);
+        let text = crate::engine::effect::format_status_text(&h.state.world);
+        assert_eq!(text.contains("supervised"), supervised, "{text}");
+    }
+}
+
 // ---------------- Signal & Wire Model tests ----------------
 
 static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1363,6 +1441,7 @@ fn top_handoff_stays_in_newer_binary_on_same_protocol() {
         sock: "/tmp/nicely.sock".into(),
         exe_dev: None,
         exe_ino: None,
+        supervised: false,
     };
     assert!(!should_handoff_top(
         "0.8.2",

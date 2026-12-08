@@ -51,6 +51,9 @@ pub struct Snapshot {
     pub pressure: String,
     /// The memory-pressure backstop is on: new grants get no memory.
     pub mem_backstop: bool,
+    /// A supervisor owns the server (`nicely serve --supervised`). Absent from an older server.
+    #[serde(default)]
+    pub supervised: bool,
     /// The task at the head of the queue and, if known, how long until its reservation.
     pub head: Option<Head>,
     /// Oldest first.
@@ -179,6 +182,9 @@ pub struct HttpStatus {
     pub load1: f64,
     pub psi_cpu_pct: Option<f64>,
     pub active_threads: Vec<String>,
+    /// A supervisor owns the server (`nicely serve --supervised`).
+    #[serde(default)]
+    pub supervised: bool,
 }
 
 /// 42s, 3m05s, 1h02m.

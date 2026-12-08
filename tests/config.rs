@@ -33,6 +33,7 @@ impl Dir {
         c.args(args)
             .env_remove("NICELY")
             .env_remove("NICELY_SERVE_ARGS")
+            .env_remove("NICELY_SUPERVISED")
             .env("XDG_CONFIG_HOME", self.0.join("cfg"))
             .env("HOME", &self.0)
             .env("NICELY_SOCK", self.0.join("s"))
@@ -162,10 +163,12 @@ fn a_malformed_file_warns_once_and_runs_ungoverned() {
 
         let (width, err) = d.width(d.cmd(&[]).env("NICELY", "0"));
         assert_eq!((width.as_str(), err.as_str()), ("8", ""));
+        // The environment decides every setting, so the file isn't read.
         let (width, err) = d.width(
             d.cmd(&[])
                 .env("NICELY", "1")
-                .env("NICELY_SERVE_ARGS", "--pool 2"),
+                .env("NICELY_SERVE_ARGS", "--pool 2")
+                .env("NICELY_SUPERVISED", "0"),
         );
         assert_eq!((width.as_str(), err.as_str()), ("2", ""));
     }

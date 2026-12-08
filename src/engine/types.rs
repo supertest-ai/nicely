@@ -221,6 +221,9 @@ pub struct EngineConfig {
     #[serde(default)]
     pub initial_mem_avail_mb: usize,
     pub idle_exit_s: u64,
+    /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
+    #[serde(default)]
+    pub supervised: bool,
     pub governed_share_floor: usize,
     pub shrink_dwell: u32,
     pub grow_dwell: u32,
@@ -244,6 +247,7 @@ impl EngineConfig {
             mem_budget_mb,
             initial_mem_avail_mb: mem_budget_mb,
             idle_exit_s: 300,
+            supervised: false,
             governed_share_floor: (cpus_nominal / 2).max(1),
             shrink_dwell: 5,
             grow_dwell: 15,

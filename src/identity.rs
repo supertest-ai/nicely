@@ -22,6 +22,9 @@ pub struct Identity {
     pub exe_dev: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_ino: Option<u64>,
+    /// Run by a supervisor (`nicely serve --supervised`). Absent (false) from an older server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supervised: bool,
 }
 
 /// Legacy single-file identity path (kept updated for older clients).
@@ -156,7 +159,7 @@ pub fn loaded_image_id(pid: i32) -> Option<(u64, u64)> {
 }
 
 /// This process's identity as the server on `sock`.
-pub fn mine(sock: &Path) -> std::io::Result<Identity> {
+pub fn mine(sock: &Path, supervised: bool) -> std::io::Result<Identity> {
     let pid = std::process::id() as i32;
     let img = loaded_image_id(pid);
     Ok(Identity {
@@ -170,6 +173,7 @@ pub fn mine(sock: &Path) -> std::io::Result<Identity> {
         sock: sock.display().to_string(),
         exe_dev: img.map(|(d, _)| d),
         exe_ino: img.map(|(_, i)| i),
+        supervised,
     })
 }
 
@@ -315,6 +319,12 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_without_supervised_is_an_unsupervised_server() {
+        let older = r#"{"pid":1,"version":"0.8.6","protocol":1,"exe":"/x","sock":"/s"}"#;
+        assert!(!serde_json::from_str::<Identity>(older).unwrap().supervised);
+    }
+
+    #[test]
     fn only_a_live_server_on_our_socket_counts() {
         let _g = crate::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("nicely-id-{}", std::process::id()));
@@ -323,7 +333,7 @@ mod tests {
         let sock = d.join("s");
         assert_eq!(live(&sock), None, "no file");
 
-        let me = mine(&sock).unwrap();
+        let me = mine(&sock, false).unwrap();
         assert_eq!(me.pid, std::process::id() as i32);
         assert_eq!(me.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(me.protocol, PROTOCOL);
@@ -341,7 +351,7 @@ mod tests {
 
         // Two sockets sharing the same state dir keep independent per-socket identities (#43-12).
         let sock2 = d.join("s2");
-        let me2 = mine(&sock2).unwrap();
+        let me2 = mine(&sock2, true).unwrap();
         write(&me2).unwrap();
         assert_eq!(live(&sock), Some(me.clone()));
         assert_eq!(live(&sock2), Some(me2.clone()));

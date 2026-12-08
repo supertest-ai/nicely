@@ -213,7 +213,7 @@ pub fn serve(
         .transpose()?;
 
     // A successful connect must already have an identity for cross-version handoff.
-    let identity = identity::mine(&sock)?;
+    let identity = identity::mine(&sock, state.world.config.supervised)?;
     let door = match identity::write(&identity).and_then(|()| Door::bind(&sock)) {
         Ok(door) => door,
         Err(error) => {
