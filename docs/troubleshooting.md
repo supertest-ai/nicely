@@ -27,7 +27,9 @@ whether another live executable is serving the socket:
 2. **Older idle server + newer wrapper:** A wrapper whose semver is strictly newer sends
    `SHUTDOWN_IF_IDLE`. If nothing is granted or waiting and no non-watcher client is connected, the
    old server replies `BYE` and exits cleanly; the newer wrapper waits for its lock to release and
-   starts a new server. A **busy** server is never restarted.
+   starts a new server. A **busy** server is never restarted, and neither is a supervised one
+   (`nicely serve --supervised` replies `SUPERVISED`). With `supervised = true` in `config.toml`,
+   the wrapper doesn't ask at all.
 3. **Different executable (same/older wrapper, or busy older server):** The client **hands off** to
    the server's executable with the exact same arguments and `NICELY_HANDOFF=1` (stripped before
    `CMD` runs), so client and server always speak the exact same wire protocol.
@@ -43,11 +45,13 @@ whether another live executable is serving the socket:
    auto-install disabled) to see if the user's global default `nicely` is a newer version; if so it
    starts that binary (caching lookup or launch failures in a 15 s marker file so concurrent waiters
    do not stall serially), otherwise it starts itself. If another server wins the race (`exit 75`),
-   the wrapper hands off to the winning incumbent.
+   the wrapper hands off to the winning incumbent. With `supervised = true`, the wrapper starts
+   nothing: it waits up to 30 s for the supervisor to bring the server back, then runs ungoverned.
 5. **Idle exit:** By default (`--idle-exit 600`), a server exits after 10 minutes with nothing
    granted or waiting and no non-watcher client connected (`nicely top` does not hold it open and
    reconnects automatically). A server whose socket file was deleted also exits once idle, even with
-   `--idle-exit 0`.
+   `--idle-exit 0`. A supervised server never idle-exits, but still exits once idle when its socket
+   file is deleted, for the supervisor to restart it.
 
 ```mermaid
 flowchart TD
@@ -96,7 +100,9 @@ Common causes:
   `mise.local.toml` or `.zshrc`. Move `govern = true` into `~/.config/nicely/config.toml`.
 - **No server running and autostart failed:** When a governed wrapper cannot reach or start a
   server, it prints `nicely: no server at ...: running ungoverned with N CPUs`. Check
-  `$XDG_STATE_HOME/nicely/serve.log` for why `nicely serve` exited.
+  `$XDG_STATE_HOME/nicely/serve.log` for why `nicely serve` exited. With `supervised = true` it says
+  it waited for the supervised server: check the supervisor's unit (`systemctl --user status
+  nicely`, or its launchd or pitchfork log).
 
 ### A task looks hung
 

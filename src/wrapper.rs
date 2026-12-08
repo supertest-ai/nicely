@@ -1121,8 +1121,8 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
     }
 }
 
-/// Supervised and no server answers: wait for the supervisor to (re)start it, up to the time a
-/// wrapper gives a server it starts.
+/// Supervised and no server answers: wait for the supervisor to (re)start it. Waits as long as a
+/// wrapper waits for a server it starts itself (`start_timeout`).
 fn wait_for_server(sock: &Path) -> io::Result<UnixStream> {
     let timeout = start_timeout();
     let t = Instant::now();
