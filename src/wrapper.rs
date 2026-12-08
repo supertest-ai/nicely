@@ -474,7 +474,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let mut argv = substitute(cmd, &n, &mem);
     let unit = format!("nicely-{}", std::process::id());
     // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
-    // count alone, so a task may use cores that sit idle (measured: see the report).
+    // count alone, so a task may use cores that sit idle.
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
     // The grant's limits go on a slice of the task's own, with CMD's scope in it, so work CMD hands
     // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
@@ -532,10 +532,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env_remove("NICELY_CGROUP_PARENT");
     }
 
-    // Every 200 ms: the task's memory (Linux: its scope's memory.peak, which is gone with the scope;
-    // otherwise its process tree plus process group, phys_footprint on macOS). Without a cgroup this
-    // is also the enforcement: past the cap the whole task is killed.
-    // Its CPU time likewise: the scope's cpu.stat, else the tree's own plus reaped children's time.
+    // Every 200 ms: the task's memory (Linux: its slice's memory.peak, containers in it included,
+    // else its scope's, which is gone with the scope; otherwise its process tree plus process group,
+    // phys_footprint on macOS). Without a cgroup this is also the enforcement: past the cap the whole
+    // task is killed. Its CPU time likewise: the slice's or scope's cpu.stat, else the tree's own
+    // plus reaped children's time.
     let cap = if grant.mem > 0 { cap_mb(grant.mem) } else { 0 };
     let peak = Arc::new(AtomicU64::new(0));
     let cpu_ms = Arc::new(AtomicU64::new(0));
@@ -544,7 +545,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let watch = {
         let (peak, cpu_ms, peak_mc, over) =
             (peak.clone(), cpu_ms.clone(), peak_mc.clone(), over.clone());
-        let cg = cgroup(&slice, &unit, sliced);
+        let cg = cgroup(sliced);
         move |pgid: i32| {
             // From launch, not from when the sampler first gets a CPU: a startup burst counts.
             let mut window = PeakWindow::new(std::time::Instant::now());
@@ -613,7 +614,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // shortcut: a SIGKILLed wrapper leaves its slice running (still limited); a sweep of slices
     // whose wrapper is gone would collect it, if that turns up in practice.
     let slice_oom = sliced && {
-        let cg = cgroup(&slice, &unit, true);
+        let cg = cgroup(true);
         let (ms, mb) = cgroup_usage(&cg);
         cpu_ms.fetch_max(ms, Relaxed);
         peak.fetch_max(mb, Relaxed);
@@ -621,6 +622,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             v.lines()
                 .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
         });
+        // SIGKILL first: `stop` alone waits out each unit's stop timeout (90 s) for a container
+        // whose PID 1 ignores the SIGTERM. (cgroup.kill: Linux 5.14+; older, just the wait.)
+        let _ = std::fs::write(format!("{cg}/cgroup.kill"), "1");
         stop_slice(&slice);
         oom
     };
@@ -1329,14 +1333,18 @@ fn reaped_cpu_ms() -> u64 {
 }
 
 /// The cgroup a task's usage is read from: its slice, else its scope.
-fn cgroup(slice: &str, unit: &str, sliced: bool) -> String {
+fn cgroup(sliced: bool) -> String {
     let uid = unsafe { libc::getuid() };
-    let user = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
-    if sliced {
-        format!("{user}/{slice}")
+    let pid = std::process::id() as i32;
+    let slice = crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid);
+    let dir = if sliced {
+        slice
     } else {
-        format!("{user}/app.slice/{unit}.scope")
-    }
+        slice
+            .with_file_name("app.slice")
+            .join(format!("nicely-{pid}.scope"))
+    };
+    dir.display().to_string()
 }
 
 /// A cgroup's CPU time (ms) and memory high-water mark (MB) so far; 0 once it's gone.

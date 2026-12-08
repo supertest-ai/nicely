@@ -1987,7 +1987,7 @@ fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
 
 #[test]
 fn without_a_task_slice_a_task_never_sees_a_cgroup_parent() {
-    // NICELY_CGROUP=0 (and macOS): no slice, so a stale value from the caller mustn't reach CMD,
+    // NICELY_CGROUP=0 (and macOS): no slice, so a stale value from the caller mustn't reach the task's command,
     // where `docker create --cgroup-parent` would put containers somewhere nobody measures.
     let e = Env::new("nocgp", &["--pool", "2", "--mem-budget", "4000"]);
     let out = e
@@ -2097,7 +2097,7 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
 #[test]
 fn an_oom_kill_in_the_tasks_cgroup_parent_fails_the_task() {
     let e = Env::new("cgp-oom", &["--pool", "2", "--mem-budget", "1000"]);
-    // Granted 100 MB (cap 356 MB, no swap); the service allocates 600 MB.
+    // Granted 100 MB (cap max(1.5x, +256 MB) = 356 MB, no swap); the service allocates 600 MB.
     let out = e
         .nicely(&[
             "--cpus",
