@@ -122,7 +122,7 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -233,6 +233,9 @@ fn on_path(exe: &str) -> bool {
 struct TaskOptions {
     #[arg(long, value_parser = |v: &str| cpu_range(v).ok_or("expected N, MIN..MAX, MIN.., or MIN..all"))]
     cpus: Option<CpuRange>,
+    /// The width when not governing (off, or no server), instead of the `--cpus` ceiling.
+    #[arg(long, value_parser = |v: &str| v.parse::<usize>().ok().filter(|&n| n >= 1).ok_or("expected a whole number >= 1"))]
+    off_cpus: Option<usize>,
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_per_worker: Option<usize>,
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
@@ -273,10 +276,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         mem_per_worker: options.mem_per_worker.unwrap_or(0),
         mem_fixed: options.mem_fixed.unwrap_or(0),
     };
+    // Ungoverned width: --off-cpus when given (capped at the machine), else the ceiling.
+    let off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
     let key = options.key;
     let cmd = &options.command;
     if !crate::config::current().0 {
-        return run_off(&want, machine_cpus, cmd);
+        return run_off(&want, off_cpus, machine_cpus, cmd);
     }
     // Governed, maybe by the config file: tell a server binary we hand off to and the wrappers in
     // CMD, which may be older versions that read only NICELY. (No threads yet.)
@@ -414,15 +419,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         }
         Err(e) => {
             eprintln!(
-                "nicely: no server at {} ({e}): running ungoverned with {} CPUs",
+                "nicely: no server at {} ({e}): running ungoverned with {off_cpus} CPUs",
                 target.display(),
-                want.cpu_max
             );
             (
                 None,
                 Grant {
-                    cpus: want.cpu_max,
-                    mem: want.mem_fixed + want.cpu_max * want.mem_per_worker,
+                    cpus: off_cpus,
+                    mem: want.mem_fixed + off_cpus * want.mem_per_worker,
                 },
             )
         }
@@ -1182,9 +1186,9 @@ fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
         .collect()
 }
 
-/// Off: exec CMD at the declared ceiling, capped by available CPUs.
-fn run_off(want: &Want, nproc: usize, cmd: &[String]) -> i32 {
-    let cpus = want.cpu_max.min(nproc);
+/// Off: exec CMD at its ungoverned width (`--off-cpus`, else the ceiling), capped by available CPUs.
+fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
+    let cpus = width.min(nproc);
     let n = cpus.to_string();
     let mem = (want.mem_fixed + cpus * want.mem_per_worker).to_string();
     let argv = substitute(cmd, &n, &mem);

@@ -456,6 +456,74 @@ fn when_off_it_runs_the_command_at_its_ceiling_silently_without_a_server_or_hist
     }
 }
 
+/// Off with --off-cpus: the command runs at that width (capped at the machine), not the ceiling.
+#[test]
+fn when_off_it_runs_at_the_off_width_instead_of_the_ceiling() {
+    let e = Env::new("offw", &["--pool", "4"]);
+    for (cpus, off, want) in [
+        ("1..", "2", "2 2 200 2"),
+        ("2..6", "1", "1 1 100 1"),
+        ("1..2", "99", "8 8 800 8"),
+    ] {
+        let out = e
+            .nicely(&[
+                "--cpus",
+                cpus,
+                "--off-cpus",
+                off,
+                "--mem-per-worker",
+                "100M",
+                "--",
+                "sh",
+                "-c",
+                "echo {cpus} {workers} {mem} $NICELY_CPUS",
+            ])
+            .env("NICELY", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cpus} {off}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            want,
+            "--cpus {cpus} --off-cpus {off}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "{cpus} {off}: no output"
+        );
+    }
+    assert!(
+        !e.read("server.jsonl").contains("\"want\""),
+        "the server saw a request"
+    );
+}
+
+/// Governed, --off-cpus changes nothing: the grant follows --cpus.
+#[test]
+fn when_governed_the_off_width_is_ignored() {
+    let e = Env::new("offg", &["--pool", "4", "--reserve", "0"]);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2..2",
+            "--off-cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {

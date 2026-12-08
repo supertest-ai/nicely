@@ -513,6 +513,17 @@ fn parses_sizes_and_ranges() {
 }
 
 #[test]
+fn the_off_width_is_a_whole_number_of_at_least_one() {
+    let parse =
+        |v: &str| TaskOptions::try_parse_from(["--off-cpus", v, "--", "x"]).map(|o| o.off_cpus);
+    assert_eq!(parse("1").unwrap(), Some(1));
+    assert_eq!(parse("32").unwrap(), Some(32));
+    for bad in ["0", "-1", "1..4", "all", "x", ""] {
+        assert!(parse(bad).is_err(), "accepted {bad:?}");
+    }
+}
+
+#[test]
 fn resolves_open_ended_ranges_against_machine_cpus() {
     assert_eq!(cpu_range("2..8").unwrap().resolve(4), (2, 8));
     assert_eq!(cpu_range("1..").unwrap().resolve(8), (1, 8));
