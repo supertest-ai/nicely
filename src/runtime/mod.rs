@@ -35,7 +35,7 @@ use crate::{events, identity, snapshot};
 use self::fifo::FifoManager;
 use self::http_status::StatusHttpServer;
 use self::replay::InputLogWriter;
-use self::sampler::Sampler;
+use self::sampler::{MemCeiling, Sampler};
 
 const MAX_BATCH: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -93,6 +93,7 @@ pub fn serve(
     state_dir: PathBuf,
     log_path: Option<PathBuf>,
     status_http: Option<SocketAddr>,
+    ceiling: Option<MemCeiling>,
 ) -> Result<(), ServeError> {
     let _trace_file = trace_file::install();
 
@@ -172,7 +173,7 @@ pub fn serve(
     {
         let wire_tx = wire_tx.clone();
         thread::spawn(move || {
-            let mut sampler = Sampler::new();
+            let mut sampler = Sampler::new(ceiling);
             for SampleJob {
                 op,
                 roots,

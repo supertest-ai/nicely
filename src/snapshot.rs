@@ -41,6 +41,12 @@ pub struct Snapshot {
     pub mem_reserved: usize,
     #[serde(rename = "mem_avail_mb")]
     pub mem_avail: usize,
+    /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_cgroup: Option<String>,
+    /// Current `memory.max` (MB) of `mem_ceiling_cgroup` (absent when uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_mb: Option<usize>,
     pub load1: f64,
     /// Linux PSI cpu some avg10 (%), when available.
     #[serde(rename = "psi_cpu_pct")]
@@ -174,6 +180,12 @@ pub struct HttpStatus {
     pub mem_budget_mb: usize,
     pub mem_reserved_mb: usize,
     pub mem_avail_mb: usize,
+    /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_cgroup: Option<String>,
+    /// Current `memory.max` (MB) of `mem_ceiling_cgroup` (absent when uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_mb: Option<usize>,
     pub mem_pressure: String,
     pub mem_backstop: bool,
     pub running: usize,

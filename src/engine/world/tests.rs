@@ -109,6 +109,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             overlaps_surviving_root: false,
         }],
         mem_avail_mb: 16_000,
+        mem_ceiling_mb: None,
         mem_pressure: false,
         pressure_label: "normal".into(),
         load1: 0.0,

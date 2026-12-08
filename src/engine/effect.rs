@@ -129,6 +129,12 @@ pub struct ServerStartRecord {
     pub reserve: usize,
     pub baseline: f64,
     pub mem_budget_mb: usize,
+    /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_cgroup: Option<String>,
+    /// `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_mb: Option<usize>,
     pub cpus_nominal: usize,
     pub cpus_pool: usize,
     pub pool_reason: String,
@@ -611,6 +617,11 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         mem_budget: w.config.mem_budget_mb,
         mem_reserved: w.reserved_mem_mb(),
         mem_avail: w.machine.mem_avail_mb,
+        mem_ceiling_cgroup: w
+            .machine
+            .mem_ceiling_mb
+            .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
+        mem_ceiling_mb: w.machine.mem_ceiling_mb,
         load1: w.machine.load1,
         psi_cpu: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -677,6 +688,11 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         mem_budget_mb: w.config.mem_budget_mb,
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
+        mem_ceiling_cgroup: w
+            .machine
+            .mem_ceiling_mb
+            .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
+        mem_ceiling_mb: w.machine.mem_ceiling_mb,
         mem_pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         running,
@@ -745,6 +761,8 @@ pub fn project_effects(
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,
+                mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
+                mem_ceiling_mb: w.config.mem_ceiling_mb,
                 cpus_nominal: w.config.cpus_nominal,
                 cpus_pool: w.pool_cpus,
                 pool_reason: w.ctl.classify_reason(w.pool_cpus).as_str().to_string(),
@@ -1308,5 +1326,197 @@ mod tests {
             st.active_threads,
             vec!["thread:alpha", "thread:from-run", "thread:zeta"]
         );
+    }
+
+    #[test]
+    fn ceiling_is_reported_in_snapshot_http_status_and_server_start_and_caps_free_mem() {
+        use crate::engine::wire::{MachineSample, WireKind, WirePacket};
+        use crate::engine::{self, EngineState};
+
+        // Without a ceiling, all three JSON surfaces omit ceiling fields.
+        let mut plain = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
+        let effs = engine::step(
+            &mut plain,
+            &WirePacket {
+                seq: 1,
+                batch_id: 1,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let start = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::ServerStart(s) => Some(s),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("server_start emitted");
+        let start_json = serde_json::to_value(start).unwrap();
+        assert!(
+            start_json.get("mem_ceiling_cgroup").is_none(),
+            "{start_json}"
+        );
+        assert!(start_json.get("mem_ceiling_mb").is_none(), "{start_json}");
+        let snap_json =
+            serde_json::to_value(build_snapshot(&plain.world, &SchedulePlan::default())).unwrap();
+        assert!(snap_json.get("mem_ceiling_cgroup").is_none(), "{snap_json}");
+        assert!(snap_json.get("mem_ceiling_mb").is_none(), "{snap_json}");
+        let http_json = serde_json::to_value(build_http_status(&plain.world, "ci")).unwrap();
+        assert!(http_json.get("mem_ceiling_cgroup").is_none(), "{http_json}");
+        assert!(http_json.get("mem_ceiling_mb").is_none(), "{http_json}");
+
+        // With a ceiling at start: reported in server_start, snapshot, and HTTP status.
+        let mut cfg = EngineConfig::new(8, 18_432);
+        cfg.initial_mem_avail_mb = 12_000;
+        cfg.mem_ceiling_cgroup = Some("/user.slice/user-900.slice".into());
+        cfg.mem_ceiling_mb = Some(24_576);
+        let mut state = EngineState::new(cfg, 1_700_000_000_000);
+        assert_eq!(state.world.free_mem_mb(), 12_000);
+
+        let effs = engine::step(
+            &mut state,
+            &WirePacket {
+                seq: 1,
+                batch_id: 1,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let start = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::ServerStart(s) => Some(s),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("server_start emitted");
+        assert_eq!(
+            start.mem_ceiling_cgroup.as_deref(),
+            Some("/user.slice/user-900.slice")
+        );
+        assert_eq!(start.mem_ceiling_mb, Some(24_576));
+
+        let snap = build_snapshot(&state.world, &SchedulePlan::default());
+        assert_eq!(
+            snap.mem_ceiling_cgroup.as_deref(),
+            Some("/user.slice/user-900.slice")
+        );
+        assert_eq!(snap.mem_ceiling_mb, Some(24_576));
+        assert_eq!(snap.mem_avail, 12_000);
+
+        let http = build_http_status(&state.world, "ci");
+        assert_eq!(
+            http.mem_ceiling_cgroup.as_deref(),
+            Some("/user.slice/user-900.slice")
+        );
+        assert_eq!(http.mem_ceiling_mb, Some(24_576));
+        assert_eq!(http.mem_avail_mb, 12_000);
+
+        // Runtime change in ceiling memory.max updates live status and free_mem_mb.
+        let sample_op = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("sample op");
+        engine::step(
+            &mut state,
+            &WirePacket {
+                seq: 2,
+                batch_id: 2,
+                mono_ms: 1_000,
+                wall_ms: 1_700_000_001_000,
+                kind: WireKind::Sampled {
+                    op: sample_op,
+                    sample: MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: 0,
+                        ours_mc: 0,
+                        yielding_mc: 0,
+                        per_root: Vec::new(),
+                        mem_avail_mb: 6_000,
+                        mem_ceiling_mb: Some(16_384),
+                        mem_pressure: false,
+                        pressure_label: "psi 0.00%".into(),
+                        load1: 0.0,
+                        psi_cpu_pct: None,
+                        run_liveness: Vec::new(),
+                    },
+                },
+            },
+        );
+        assert_eq!(state.world.free_mem_mb(), 6_000);
+        let snap = build_snapshot(&state.world, &SchedulePlan::default());
+        assert_eq!(
+            snap.mem_ceiling_cgroup.as_deref(),
+            Some("/user.slice/user-900.slice")
+        );
+        assert_eq!(snap.mem_ceiling_mb, Some(16_384));
+        let http = build_http_status(&state.world, "ci");
+        assert_eq!(
+            http.mem_ceiling_cgroup.as_deref(),
+            Some("/user.slice/user-900.slice")
+        );
+        assert_eq!(http.mem_ceiling_mb, Some(16_384));
+
+        // If memory.max is lifted to `max` at runtime, ceiling fields are omitted in status JSON.
+        let effs = engine::step(
+            &mut state,
+            &WirePacket {
+                seq: 3,
+                batch_id: 3,
+                mono_ms: 2_000,
+                wall_ms: 1_700_000_002_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let sample_op = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("second sample op");
+        engine::step(
+            &mut state,
+            &WirePacket {
+                seq: 4,
+                batch_id: 4,
+                mono_ms: 2_000,
+                wall_ms: 1_700_000_002_000,
+                kind: WireKind::Sampled {
+                    op: sample_op,
+                    sample: MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: 0,
+                        ours_mc: 0,
+                        yielding_mc: 0,
+                        per_root: Vec::new(),
+                        mem_avail_mb: 25_000,
+                        mem_ceiling_mb: None,
+                        mem_pressure: false,
+                        pressure_label: "psi 0.00%".into(),
+                        load1: 0.0,
+                        psi_cpu_pct: None,
+                        run_liveness: Vec::new(),
+                    },
+                },
+            },
+        );
+        let snap_json =
+            serde_json::to_value(build_snapshot(&state.world, &SchedulePlan::default())).unwrap();
+        assert!(snap_json.get("mem_ceiling_cgroup").is_none(), "{snap_json}");
+        assert!(snap_json.get("mem_ceiling_mb").is_none(), "{snap_json}");
+        let http_json = serde_json::to_value(build_http_status(&state.world, "ci")).unwrap();
+        assert!(http_json.get("mem_ceiling_cgroup").is_none(), "{http_json}");
+        assert!(http_json.get("mem_ceiling_mb").is_none(), "{http_json}");
     }
 }

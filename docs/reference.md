@@ -149,7 +149,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--feedback` | Off | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). |
 | `--queue-aware-growth` | Off | With `--feedback`, add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
 | `--baseline B` | `0.0` | Competing outside cores ignored by `--feedback` as idle machine noise. Measure with `nicely sample`. |
-| `--mem-budget MB` | 75% of physical RAM | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory). |
+| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` when an ancestor cgroup v2 sets `memory.max`) | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory and, on Linux, the ceiling cgroup's non-reclaimable headroom). An explicit `--mem-budget` always wins. |
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
@@ -225,11 +225,14 @@ keeps its UI features against a busy older server and flags the server version i
   - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset (on
     macOS, excluding background/maintenance QoS), both minus `--baseline`. Older servers omit
     `cpus_competing`; read `cpus_outside` as a fallback.
-  - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_pressure`, `mem_backstop`: memory
-    budget, reservations, OS available RAM, pressure label (`normal`/`warn`/`critical` on macOS;
-    `psi N%` on Linux, showing the higher of host `/proc/pressure/memory` and active `nicely` task
-    scope `memory.pressure` `some avg10`), and whether the memory-pressure backstop is pausing new
-    memory grants (see [how-it-works.md](how-it-works.md#4-machine-backstops)).
+  - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
+    `mem_pressure`, `mem_backstop`: memory budget, reservations, available RAM (capped by the
+    tightest Linux ancestor cgroup v2 `memory.max` when present), optional Linux ceiling cgroup path
+    and live limit in MB (omitted when uncapped; also included in `/v1/status`), pressure label
+    (`normal`/`warn`/`critical` on macOS; `psi N%` on Linux, showing the higher of host
+    `/proc/pressure/memory` and active `nicely` task scope `memory.pressure` `some avg10`), and
+    whether the memory-pressure backstop is pausing new memory grants (see
+    [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks, and queued tasks with `blocked`, `why`, `start_in_s`, and `start_at_least`.
 

@@ -156,15 +156,27 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
     as competing.
   - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share).
   - **`--baseline B`:** Subtracts `B` cores of steady idle noise measured with `nicely sample`.
+- **Linux cgroup memory ceiling:** On Linux, `nicely serve` walks `/proc/self/cgroup` once at start
+  to find the tightest ancestor cgroup v2 `memory.max` (for example `MemoryMax` on `user-<uid>.slice`
+  or a container's root cgroup; ties keep the outer ancestor). On every sample it re-reads that
+  cgroup's `memory.max`, `memory.current`, and `memory.stat` (so runtime limit changes apply
+  immediately) and caps available memory at `min(host MemAvailable, ceiling memory.max − non-reclaimable usage)`,
+  discounting `inactive_file`, `active_file`, and `slab_reclaimable` to match Linux's `MemAvailable`
+  estimate while still charging anonymous, shmem, and unreclaimable kernel memory. Without an
+  explicit `--mem-budget`, the default budget is 75% of `min(physical RAM, ceiling memory.max)`.
+  When every ancestor is `max` or cgroup v2 is unavailable, admission uses host `MemTotal` and
+  `MemAvailable` unchanged.
 - **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
   memory grants whenever at least one other task already holds memory (a lone task can still make
   progress):
   - **macOS:** `kern.memorystatus_vm_pressure_level` is `critical` (`>= 4`).
   - **Linux:** Uses a two-signal check so whole-host memory exhaustion is still caught while
     synthetic PSI rolled up from a sibling cgroup hitting its own `MemoryHigh` limit is ignored:
-    1. **Whole-host pressure with real host scarcity:** `/proc/pressure/memory` `some avg10 >= 20%`
-       **and** host `MemAvailable` is below 20% of `MemTotal` (aligning with the default 75%
-       `--mem-budget`; if `MemTotal` is unavailable, host PSI fails safe and still trips).
+    1. **Whole-host pressure with real scarcity:** `/proc/pressure/memory` `some avg10 >= 20%`
+       **and** available memory is below 20% of the limit — either host `MemAvailable < 20%` of
+       `MemTotal` or, when a cgroup memory ceiling exists, ceiling available `< 20%` of ceiling
+       `memory.max` (aligning with the default 75% `--mem-budget`; if a total is unavailable, host
+       PSI fails safe and still trips).
     2. **Direct pressure on `nicely`'s own scopes:** Any active `nicely` task cgroup scope's
        `memory.pressure` has `some avg10 >= 20%` (since `nicely` scopes omit `MemoryHigh`, pressure
        there reflects memory stalls hitting governed tasks — including a task pressing its own

@@ -1609,6 +1609,8 @@ mod tests {
                 mem_budget: 9000,
                 mem_reserved: 6100,
                 mem_avail: 14200,
+                mem_ceiling_cgroup: None,
+                mem_ceiling_mb: None,
                 load1: 12.3,
                 psi_cpu: Some(4.0),
                 pressure: "psi 0%".into(),

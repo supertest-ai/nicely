@@ -381,6 +381,7 @@ proptest! {
                                         yielding_mc: 0,
                                         per_root: vec![],
                                         mem_avail_mb: 4_000,
+                                        mem_ceiling_mb: None,
                                         mem_pressure: false,
                                         pressure_label: "normal".into(),
                                         load1: 0.5,
@@ -412,6 +413,7 @@ proptest! {
                                     yielding_mc: 0,
                                     per_root: vec![],
                                     mem_avail_mb: if mem_pressure { 0 } else { 4_000 },
+                                    mem_ceiling_mb: None,
                                     mem_pressure,
                                     pressure_label: if mem_pressure {
                                         "warn".into()

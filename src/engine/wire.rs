@@ -210,8 +210,11 @@ pub struct MachineSample {
     pub yielding_mc: u64,
     /// Per-root CPU/RSS deltas for the frozen `snapshot_roots`.
     pub per_root: Vec<RootUsage>,
-    /// OS available memory (MB).
+    /// OS available memory (MB), capped by the ceiling cgroup on Linux when present.
     pub mem_avail_mb: usize,
+    /// Current `memory.max` (MB) of the ceiling cgroup on Linux, if capped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_mb: Option<usize>,
     /// True if OS memory pressure backstop is active.
     pub mem_pressure: bool,
     /// Human-readable pressure string (`normal` | `warn` | `critical` | `psi N%`).

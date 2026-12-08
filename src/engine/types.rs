@@ -220,6 +220,12 @@ pub struct EngineConfig {
     pub mem_budget_mb: usize,
     #[serde(default)]
     pub initial_mem_avail_mb: usize,
+    /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_cgroup: Option<String>,
+    /// Initial `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_mb: Option<usize>,
     pub idle_exit_s: u64,
     /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
@@ -246,6 +252,8 @@ impl EngineConfig {
             baseline: 0.0,
             mem_budget_mb,
             initial_mem_avail_mb: mem_budget_mb,
+            mem_ceiling_cgroup: None,
+            mem_ceiling_mb: None,
             idle_exit_s: 300,
             supervised: false,
             governed_share_floor: (cpus_nominal / 2).max(1),
