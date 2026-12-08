@@ -4,6 +4,7 @@
 //! per-instance `inputs-*.jsonl` logging, opt-in OTLP-JSON trace export, monthly
 //! `events-YYYY-MM.jsonl` persistence, and signal handling. Contains zero scheduling logic.
 pub mod fifo;
+pub mod http_status;
 pub mod replay;
 pub mod sampler;
 mod trace_file;
@@ -11,7 +12,7 @@ mod trace_file;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::Shutdown;
+use std::net::{Shutdown, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::engine::effect::{Effect, EventRecord};
+use crate::engine::effect::{Effect, EventRecord, build_http_status};
 use crate::engine::types::{ConnId, EngineConfig, OpId, ProcKey, RunId, WatcherId};
 use crate::engine::wire::{
     ClientFrame, LeaveOutcome, SampleRoot, ServerFrame, TermSignal, WireKind, WirePacket,
@@ -32,6 +33,7 @@ use crate::engine::{self, EngineState};
 use crate::{events, identity, snapshot};
 
 use self::fifo::FifoManager;
+use self::http_status::StatusHttpServer;
 use self::replay::InputLogWriter;
 use self::sampler::Sampler;
 
@@ -90,6 +92,7 @@ pub fn serve(
     runtime_dir: PathBuf,
     state_dir: PathBuf,
     log_path: Option<PathBuf>,
+    status_http: Option<SocketAddr>,
 ) -> Result<(), ServeError> {
     let _trace_file = trace_file::install();
 
@@ -199,6 +202,16 @@ pub fn serve(
         });
     }
 
+    let host = crate::short_hostname().unwrap_or_else(|| "unknown".into());
+    let mut state = EngineState::new(config, start_wall);
+    let mut status_http_server = status_http
+        .map(|addr| {
+            let initial = serde_json::to_vec(&build_http_status(&state.world, &host))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            StatusHttpServer::start(addr, initial)
+        })
+        .transpose()?;
+
     // A successful connect must already have an identity for cross-version handoff.
     let identity = identity::mine(&sock)?;
     let door = match identity::write(&identity).and_then(|()| Door::bind(&sock)) {
@@ -209,15 +222,19 @@ pub fn serve(
         }
     };
 
-    let governed_floor = (config.cpus_nominal / 2).max(1);
+    let governed_floor = (state.world.config.cpus_nominal / 2).max(1);
+    let http_note = status_http_server
+        .as_ref()
+        .map(|s| format!(", status http http://{}/v1/status", s.bound_addr()))
+        .unwrap_or_default();
     eprintln!(
-        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {})",
-        config.cpus_nominal,
+        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {}{http_note})",
+        state.world.config.cpus_nominal,
         sock.display(),
-        config.reserve,
-        config.feedback,
+        state.world.config.reserve,
+        state.world.config.feedback,
         governed_floor,
-        config.baseline
+        state.world.config.baseline
     );
 
     // Acceptor thread: sends `Opened` BEFORE spawning `client_thread` so connection registration
@@ -255,7 +272,6 @@ pub fn serve(
     }
 
     let mut fifo_mgr = FifoManager::new(runtime_dir, wire_tx.clone());
-    let mut state = EngineState::new(config, start_wall);
     let mut conns: HashMap<ConnId, UnixStream> = HashMap::new();
     let mut watchers: HashMap<WatcherId, mpsc::SyncSender<String>> = HashMap::new();
     let mut recent_events: VecDeque<String> = VecDeque::with_capacity(RECENT_EVENTS_CAP);
@@ -318,6 +334,11 @@ pub fn serve(
         input_log.record_batch(&state, &batch);
 
         let effects = engine::step_batch(&mut state, &batch);
+        if let Some(http) = status_http_server.as_ref()
+            && let Ok(bytes) = serde_json::to_vec(&build_http_status(&state.world, &host))
+        {
+            http.update(bytes);
+        }
 
         for eff in effects {
             let eff_span = tracing::info_span!(
@@ -433,6 +454,9 @@ pub fn serve(
                         LeaveAttempt::Left(held) => {
                             _held_start_lock = held;
                             left_via_effect = true;
+                            if let Some(mut http) = status_http_server.take() {
+                                http.stop();
+                            }
                             if let Some(conn) = requester {
                                 send_frame(&mut conns, conn, ServerFrame::Bye);
                             }

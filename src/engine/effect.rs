@@ -2,7 +2,7 @@
 //!
 //! Consumes `&WorldState`, `&WorldDelta`, `&CommitDelta`, and `&SchedulePlan`, and produces a
 //! canonical `Vec<Effect>`. Replay compares serialized `Vec<Effect>` intents byte for byte.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +15,7 @@ use crate::engine::types::{
 use crate::engine::wire::{RawNested, SampleRoot, ServerFrame};
 use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, WorldState};
 use crate::pool::{self, ChargeRule, DecideInput, Grant, PolicyBounds};
-use crate::snapshot::{self, Head, RunView, Snapshot, TaskView};
+use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
 
 /// Exhaustive set of IO intents executed by the thin runtime handlers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -617,6 +617,71 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     }
 }
 
+/// Projects the current `WorldState` into the compact read-only HTTP `/v1/status` payload.
+pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let mut running = 0usize;
+    let mut queued = 0usize;
+    let mut oldest_wait_ms = 0u64;
+    let mut threads = BTreeSet::new();
+
+    for t in w.tasks.values() {
+        if t.grant.is_some() {
+            running += 1;
+        } else {
+            queued += 1;
+            oldest_wait_ms = oldest_wait_ms.max(w.now_mono_ms.saturating_sub(t.arrival_mono_ms));
+        }
+
+        let thread = t
+            .want
+            .thread
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let group = if t.want.group.is_empty() {
+                    format!("task-{}", t.id.0)
+                } else {
+                    t.want.group.clone()
+                };
+                w.runs
+                    .get(&RunId(group))
+                    .and_then(|r| r.thread.as_deref())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(th) = thread {
+            threads.insert(th.to_string());
+        }
+    }
+
+    let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    HttpStatus {
+        schema_version: 1,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        host: host.to_string(),
+        pid: w.config.pid,
+        sched: w.config.sched.as_str().to_string(),
+        ts_ms: w.now_wall_ms,
+        cpus_nominal: w.config.cpus_nominal,
+        cpus_pool: w.pool_cpus,
+        cpus_used: used_cpus,
+        cpus_outside: finite(w.machine.outside_ema),
+        cpus_competing: finite(w.machine.competing_ema),
+        cores_busy: finite(w.machine.busy_cores),
+        mem_budget_mb: w.config.mem_budget_mb,
+        mem_reserved_mb: w.reserved_mem_mb(),
+        mem_avail_mb: w.machine.mem_avail_mb,
+        mem_pressure: w.machine.pressure_label.clone(),
+        mem_backstop: w.machine.mem_pressure,
+        running,
+        queued,
+        queue_oldest_age_s: oldest_wait_ms as f64 / 1000.0,
+        load1: finite(w.machine.load1),
+        psi_cpu_pct: w.machine.psi_cpu_pct.filter(|v| v.is_finite()),
+        active_threads: threads.into_iter().collect(),
+    }
+}
+
 /// Formats the plain-text `STATUS` response matching v0.5.0.
 pub fn format_status_text(w: &WorldState) -> String {
     let free_cpus = w.free_mc() / 1000;
@@ -1058,4 +1123,164 @@ pub fn project_effects(
     }
 
     effects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::types::EngineConfig;
+    use crate::engine::wire::WantFrame;
+    use crate::engine::world::{RunState, WaitSplitMs};
+    use crate::pool::Want;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn build_http_status_summarizes_running_queued_wait_and_deduped_threads() {
+        let mut cfg = EngineConfig::new(16, 24_000);
+        cfg.pid = 4242;
+        cfg.sched = SchedMode::Group;
+        let mut w = WorldState::new(cfg, 1_700_000_000_000);
+        w.now_mono_ms = 10_000;
+        w.now_wall_ms = 1_700_000_010_000;
+        w.pool_cpus = 12;
+        w.machine.busy_cores = 9.5;
+        w.machine.outside_ema = 4.0;
+        w.machine.competing_ema = 3.5;
+        w.machine.mem_avail_mb = 11_000;
+        w.machine.mem_pressure = true;
+        w.machine.pressure_label = "psi 1.25%".into();
+        w.machine.load1 = 14.2;
+        w.machine.psi_cpu_pct = Some(42.5);
+
+        w.runs.insert(
+            RunId("g-run".into()),
+            RunState {
+                id: RunId("g-run".into()),
+                label: "run-fallback".into(),
+                class: PriorityClass::Background,
+                thread: Some("thread:from-run".into()),
+                first_seq: 1,
+                start_wall_ms: 0,
+                last_wall_ms: 0,
+                last_seen_mono_ms: 10_000,
+                done_count: 0,
+            },
+        );
+
+        let make_task = |id: u64,
+                         group: &str,
+                         thread: Option<&str>,
+                         arrival_mono_ms: u64,
+                         grant: Option<Grant>,
+                         charge_mc: u64| TaskState {
+            id: TaskId(id),
+            conn: ConnId(id),
+            seq: id,
+            peer: None,
+            want: WantFrame {
+                want: Want {
+                    cpu_min: 1,
+                    cpu_max: 4,
+                    mem_fixed: 0,
+                    mem_per_worker: 500,
+                },
+                class: PriorityClass::Background,
+                est_ms: 0,
+                run: "r".into(),
+                group: group.into(),
+                task: format!("t{id}"),
+                pid: None,
+                enforce: None,
+                hist_mb: None,
+                hist_cores: None,
+                hist_cap: None,
+                hist_peak_mc: None,
+                model: vec![],
+                wait_updates: false,
+                thread: thread.map(str::to_string),
+            },
+            arrival_mono_ms,
+            arrival_wall_ms: 1_700_000_000_000,
+            grant,
+            charge_mc,
+            start_mono_ms: grant.map(|_| arrival_mono_ms),
+            grant_ctx: None,
+            pgid: None,
+            leader_start_time: None,
+            done: false,
+            cancelled: false,
+            exit_rc: None,
+            peak_mb: None,
+            oom: false,
+            final_cpu_ms: None,
+            final_cpu_credited: false,
+            last_sampled_cpu_ms: 0,
+            sampled_rss_mb: 0,
+            peak_mc_observed: None,
+            reported_peak_mc: None,
+            wait: WaitSplitMs::default(),
+            last_blocked: None,
+            past_head: None,
+            legacy_children: BTreeMap::new(),
+            local_queue: VecDeque::new(),
+        };
+
+        // Two running tasks (one with explicit thread, one inheriting from RunState).
+        w.tasks.insert(
+            TaskId(1),
+            make_task(
+                1,
+                "g1",
+                Some("thread:zeta"),
+                2_000,
+                Some(Grant { cpus: 4, mem: 2000 }),
+                4_000,
+            ),
+        );
+        w.tasks.insert(
+            TaskId(2),
+            make_task(
+                2,
+                "g-run",
+                None,
+                3_000,
+                Some(Grant { cpus: 2, mem: 1000 }),
+                2_000,
+            ),
+        );
+        // Two queued tasks (oldest waited 4.5s, second waited 1.5s, duplicate thread:zeta).
+        w.tasks.insert(
+            TaskId(3),
+            make_task(3, "g3", Some("thread:alpha"), 5_500, None, 0),
+        );
+        w.tasks.insert(
+            TaskId(4),
+            make_task(4, "g4", Some("thread:zeta"), 8_500, None, 0),
+        );
+
+        let st = build_http_status(&w, "orchestra");
+        assert_eq!(st.schema_version, 1);
+        assert_eq!(st.host, "orchestra");
+        assert_eq!(st.pid, 4242);
+        assert_eq!(st.sched, "group");
+        assert_eq!(st.ts_ms, 1_700_000_010_000);
+        assert_eq!(st.cpus_nominal, 16);
+        assert_eq!(st.cpus_pool, 12);
+        assert_eq!(st.cpus_used, 6);
+        assert_eq!(st.cores_busy, 9.5);
+        assert_eq!(st.mem_budget_mb, 24_000);
+        assert_eq!(st.mem_reserved_mb, 3_000);
+        assert_eq!(st.mem_avail_mb, 11_000);
+        assert_eq!(st.mem_pressure, "psi 1.25%");
+        assert!(st.mem_backstop);
+        assert_eq!(st.running, 2);
+        assert_eq!(st.queued, 2);
+        assert!((st.queue_oldest_age_s - 4.5).abs() < 1e-9);
+        assert_eq!(st.load1, 14.2);
+        assert_eq!(st.psi_cpu_pct, Some(42.5));
+        assert_eq!(
+            st.active_threads,
+            vec!["thread:alpha", "thread:from-run", "thread:zeta"]
+        );
+    }
 }

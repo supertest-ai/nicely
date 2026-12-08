@@ -152,6 +152,35 @@ pub enum Line {
     Event(serde_json::Value),
 }
 
+/// Compact read-only JSON payload served by `GET /v1/status` when `nicely serve --status-http` is
+/// enabled. Built directly from in-memory daemon state with no disk scan or subprocess work.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct HttpStatus {
+    pub schema_version: u32,
+    pub version: String,
+    pub host: String,
+    pub pid: u32,
+    pub sched: String,
+    pub ts_ms: u64,
+    pub cpus_nominal: usize,
+    pub cpus_pool: usize,
+    pub cpus_used: usize,
+    pub cpus_outside: f64,
+    pub cpus_competing: f64,
+    pub cores_busy: f64,
+    pub mem_budget_mb: usize,
+    pub mem_reserved_mb: usize,
+    pub mem_avail_mb: usize,
+    pub mem_pressure: String,
+    pub mem_backstop: bool,
+    pub running: usize,
+    pub queued: usize,
+    pub queue_oldest_age_s: f64,
+    pub load1: f64,
+    pub psi_cpu_pct: Option<f64>,
+    pub active_threads: Vec<String>,
+}
+
 /// 42s, 3m05s, 1h02m.
 pub fn dur(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;

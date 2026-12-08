@@ -1,0 +1,267 @@
+//! End-to-end tests of `nicely serve --status-http <loopback-addr>` (`GET /v1/status`).
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+const MACHINE: &str = "cpus=8,mem_avail=16000";
+const GUARD: Duration = Duration::from_secs(30);
+
+fn free_loopback_addr() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    l.local_addr().unwrap()
+}
+
+fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + GUARD;
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn http_raw(addr: SocketAddr, req: &str) -> String {
+    let mut s = TcpStream::connect(addr).expect("connect to status http");
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn get_status(addr: SocketAddr) -> serde_json::Value {
+    let resp = http_raw(addr, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (head, body) = resp.split_once("\r\n\r\n").expect("http header/body split");
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        head.contains("Content-Type: application/json\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("Cache-Control: no-store\r\n"), "{head}");
+    serde_json::from_str(body).expect("valid status json")
+}
+
+struct Env {
+    dir: PathBuf,
+    addr: SocketAddr,
+    server: Child,
+    tasks: Vec<Child>,
+}
+
+impl Env {
+    fn new(tag: &str, extra_args: &[&str]) -> Self {
+        let dir = PathBuf::from("/tmp").join(format!("nh-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let addr = free_loopback_addr();
+        let addr_s = addr.to_string();
+        let mut args = vec![
+            "serve",
+            "--pool",
+            "8",
+            "--sched",
+            "group",
+            "--status-http",
+            &addr_s,
+        ];
+        args.extend_from_slice(extra_args);
+        let server = Command::new(NICELY)
+            .args(&args)
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .env("NICELY_LOG", dir.join("server.jsonl"))
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let env = Self {
+            dir,
+            addr,
+            server,
+            tasks: vec![],
+        };
+        until("server unix socket", || env.dir.join("s").exists());
+        until("status http ready", || TcpStream::connect(env.addr).is_ok());
+        fs::write(
+            env.dir.join("hold"),
+            "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ -e \"$d/hold\" ]; do sleep 0.02; done\n",
+        )
+        .unwrap();
+        Command::new("chmod")
+            .args(["755", "hold"])
+            .current_dir(&env.dir)
+            .status()
+            .unwrap();
+        env
+    }
+
+    fn spawn_held(&mut self, group: &str, task: &str, cpus: &str, thread_id: &str) {
+        let hold = self.dir.join("hold").display().to_string();
+        let child = Command::new(NICELY)
+            .args(["--cpus", cpus, "--mem", "300M", "--key", task, "--", &hold])
+            .env("NICELY", "1")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("NICELY_SOCK", self.dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &self.dir)
+            .env("NICELY_CGROUP", "0")
+            .env("XDG_STATE_HOME", &self.dir)
+            .env("NICELY_GROUP", group)
+            .env("T3CODE_THREAD_ID", thread_id)
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_CLASS")
+            .current_dir(&self.dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.tasks.push(child);
+    }
+
+    fn release_all(&mut self) {
+        let _ = fs::remove_file(self.dir.join("hold"));
+        for mut child in self.tasks.drain(..) {
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.dir.join("hold"));
+        for mut child in self.tasks.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn rejects_non_loopback_status_http_address() {
+    let dir = PathBuf::from("/tmp").join(format!("nh-nonloop-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    for bad in ["0.0.0.0:9448", "192.0.2.1:9448"] {
+        let out = Command::new(NICELY)
+            .args(["serve", "--status-http", bad])
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64), "expected exit 64 for {bad}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("loopback"),
+            "expected loopback error for {bad}, got: {stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
+    let mut env = Env::new("live", &["--charge-rule", "whole"]);
+
+    // Idle baseline.
+    let idle = get_status(env.addr);
+    assert_eq!(idle["schema_version"], 1);
+    assert_eq!(idle["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(idle["sched"], "group");
+    assert_eq!(idle["cpus_nominal"], 8);
+    assert_eq!(idle["cpus_pool"], 8);
+    assert_eq!(idle["cpus_used"], 0);
+    assert_eq!(idle["running"], 0);
+    assert_eq!(idle["queued"], 0);
+    assert_eq!(idle["queue_oldest_age_s"], 0.0);
+    assert_eq!(idle["active_threads"], serde_json::json!([]));
+    assert!(idle["ts_ms"].as_u64().unwrap() > 0);
+    assert!(!idle["host"].as_str().unwrap().is_empty());
+
+    // Read-only method / route checks.
+    let post = http_raw(
+        env.addr,
+        "POST /v1/status HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert!(
+        post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+        "{post}"
+    );
+    assert!(post.contains("Allow: GET, HEAD\r\n"), "{post}");
+
+    let other = http_raw(env.addr, "GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(other.starts_with("HTTP/1.1 404 Not Found\r\n"), "{other}");
+
+    // Fill all 8 CPUs with 2 running tasks (same thread duplicated) + 1 queued task (second thread).
+    env.spawn_held("g1", "t1", "4", "thread:beta");
+    env.spawn_held("g2", "t2", "4", "thread:beta");
+    until("2 running tasks on status http", || {
+        let s = get_status(env.addr);
+        s["running"] == 2 && s["cpus_used"] == 8
+    });
+
+    env.spawn_held("g3", "t3", "4", "thread:alpha");
+    until(
+        "1 queued task with deduplicated sorted active_threads",
+        || {
+            let s = get_status(env.addr);
+            s["running"] == 2
+                && s["queued"] == 1
+                && s["mem_reserved_mb"].as_u64().unwrap() >= 600
+                && s["active_threads"] == serde_json::json!(["thread:alpha", "thread:beta"])
+        },
+    );
+
+    // Advance past a tick so queue_oldest_age_s becomes > 0.
+    until("queue_oldest_age_s advances", || {
+        get_status(env.addr)["queue_oldest_age_s"].as_f64().unwrap() > 0.0
+    });
+
+    // Release tasks -> returns to idle with empty active_threads.
+    env.release_all();
+    until("returns to idle", || {
+        let s = get_status(env.addr);
+        s["running"] == 0
+            && s["queued"] == 0
+            && s["cpus_used"] == 0
+            && s["active_threads"] == serde_json::json!([])
+    });
+}
+
+#[test]
+fn shutdown_if_idle_releases_status_http_port_before_bye() {
+    let mut env = Env::new("leave", &[]);
+    let addr = env.addr;
+
+    // Confirm port is actively served.
+    assert_eq!(get_status(addr)["schema_version"], 1);
+
+    // Send SHUTDOWN_IF_IDLE over the Unix socket and read BYE.
+    let mut sock = UnixStream::connect(env.dir.join("s")).expect("connect unix sock");
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    writeln!(sock, "SHUTDOWN_IF_IDLE").unwrap();
+    let mut line = String::new();
+    BufReader::new(sock).read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "BYE");
+
+    // The TCP port must already be unbound the instant BYE arrives.
+    let rebound = TcpListener::bind(addr);
+    assert!(
+        rebound.is_ok(),
+        "expected {addr} to be free immediately after BYE, got {rebound:?}"
+    );
+    let _ = env.server.wait();
+}
