@@ -713,7 +713,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR]\n       nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR]\n       nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }
@@ -913,6 +913,9 @@ fn main() {
             }
         }
         Some("top") => exit(top::main()),
+        // For a supervisor: never hands off, whatever serves the socket, and whether or not
+        // this user governs; a server must be there for the status endpoint either way.
+        Some("ensure") if args.len() == 1 => exit(wrapper::ensure(&sock_path())),
         Some("status") => {
             let mut s = connect();
             writeln!(s, "STATUS").unwrap();

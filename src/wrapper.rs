@@ -1094,6 +1094,30 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
     }
 }
 
+/// `nicely ensure`, for a supervisor: a server answers on `sock` afterwards. A live one is left
+/// alone, whatever its version (wrappers own upgrades); otherwise one starts as a wrapper's would.
+pub fn ensure(sock: &Path) -> i32 {
+    match ensure_with(sock, || start_server(sock, true)) {
+        Ok(started) => {
+            let how = if started { "started" } else { "running" };
+            println!("nicely: server {how} on {}", sock.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("nicely: can't start a server on {}: {e}", sock.display());
+            1
+        }
+    }
+}
+
+/// Whether `start` ran: only when no server answers on `sock`.
+fn ensure_with(sock: &Path, start: impl FnOnce() -> io::Result<UnixStream>) -> io::Result<bool> {
+    if UnixStream::connect(sock).is_ok() {
+        return Ok(false);
+    }
+    start().map(|_| true)
+}
+
 /// No server: start the user's newer default `nicely` (with `try_default`, if any) or our own
 /// binary detached, and connect once it listens. Serializes racing starters under `<sock>.start`;
 /// a server that started meanwhile is connected to as it is (43-1..43-15).
