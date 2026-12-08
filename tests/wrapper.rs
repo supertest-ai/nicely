@@ -751,13 +751,13 @@ fn an_unmeasured_task_is_granted_what_it_declared_whatever_its_history_says() {
             .collect();
         (got[0], got[1])
     };
-    // A measured run: 300 MB, next to no CPU at 8 workers.
-    assert_eq!(run(&["--mem", "50M"], 300, "a").0, 8);
+    // A measured run that declared no memory (so no cap): 300 MB, next to no CPU at 8 workers.
+    assert_eq!(run(&[], 300, "a").0, 8);
     // Unmeasured: its whole declared width and memory, though history says 2 CPUs and more memory.
     assert_eq!(run(&["--mem", "1G", "--unmeasured"], 900, "b"), (8, 1024));
     // A measured run again: sized by the measured run alone (2 CPUs, the 300 MB), not the
     // unmeasured one's 900 MB.
-    let (cpus, mem) = run(&["--mem", "50M"], 300, "c");
+    let (cpus, mem) = run(&[], 300, "c");
     assert_eq!(cpus, 2);
     assert!((300..900).contains(&mem), "{mem} MB");
 }
