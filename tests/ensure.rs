@@ -205,7 +205,7 @@ fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
 }
 
 #[test]
-fn ensure_prefers_a_newer_default_nicely_and_does_not_hand_off_to_it() {
+fn ensure_prefers_a_newer_default_nicely() {
     let e = Env::new("default", "--pool 3");
     let other = e.other();
     let home = e.dir.join("home");
