@@ -1079,40 +1079,69 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result
     }
 }
 
-/// No server: start the user's newer default `nicely` (if any) or our own binary detached, and
-/// connect once it listens. Serializes racing wrappers under `<sock>.start` and hands off to the
-/// actual winning incumbent when another binary serves the socket (43-1..43-15).
+/// No server: start one ([`start_server`]), and hand off to it when another binary serves the
+/// socket, unless this wrapper was already handed off (ADR §8 #2).
 fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
+    match start_server(sock, !handed) {
+        Ok(s) => {
+            if !handed && let Some(id) = other_server(sock) {
+                drop(s);
+                return AutostartOutcome::HandOff(exec_server_binary(&id));
+            }
+            AutostartOutcome::Connected(s)
+        }
+        Err(e) => AutostartOutcome::Failed(e),
+    }
+}
+
+/// `nicely ensure`, for a supervisor: a server answers on `sock` afterwards. A live one is left
+/// alone, whatever its version (wrappers own upgrades); otherwise one starts as a wrapper's would.
+pub fn ensure(sock: &Path) -> i32 {
+    match ensure_with(sock, || start_server(sock, true)) {
+        Ok(started) => {
+            let how = if started { "started" } else { "running" };
+            println!("nicely: server {how} on {}", sock.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("nicely: can't start a server on {}: {e}", sock.display());
+            1
+        }
+    }
+}
+
+/// Whether `start` ran: only when no server answers on `sock`.
+fn ensure_with(sock: &Path, start: impl FnOnce() -> io::Result<UnixStream>) -> io::Result<bool> {
+    if UnixStream::connect(sock).is_ok() {
+        return Ok(false);
+    }
+    start().map(|_| true)
+}
+
+/// No server: start the user's newer default `nicely` (with `try_default`, if any) or our own
+/// binary detached, and connect once it listens. Serializes racing starters under `<sock>.start`;
+/// a server that started meanwhile is connected to as it is (43-1..43-15).
+fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStream> {
     use std::os::unix::fs::MetadataExt;
 
     let _ = std::fs::create_dir_all(runtime_dir());
-    let lock = match File::create(sock.with_extension("start")) {
-        Ok(f) => f,
-        Err(e) => return AutostartOutcome::Failed(e),
-    };
+    let lock = File::create(sock.with_extension("start"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return AutostartOutcome::Failed(io::Error::last_os_error());
+        return Err(io::Error::last_os_error());
     }
-    // Always check for a live socket first (43-13, 43-14): if another wrapper started a server
-    // while we waited on the lock, hand off to it unless we were already handed off.
+    // Always check for a live socket first (43-13, 43-14): another wrapper may have started a
+    // server while we waited on the lock.
     if let Ok(s) = UnixStream::connect(sock) {
-        drop(lock);
-        if !handed && let Some(id) = other_server(sock) {
-            drop(s);
-            return AutostartOutcome::HandOff(exec_server_binary(&id));
-        }
-        return AutostartOutcome::Connected(s);
+        return Ok(s);
     }
 
     let state = crate::state_dir();
-    if let Err(e) = std::fs::create_dir_all(&state) {
-        return AutostartOutcome::Failed(e);
-    }
+    std::fs::create_dir_all(&state)?;
     let log = state.join("serve.log");
     let args = crate::config::serve_args();
 
     // Try a newer default nicely first (unless already handed off or recently failed).
-    if !handed && let Some(cand) = find_default_binary(sock) {
+    if try_default && let Some(cand) = find_default_binary(sock) {
         let cand_key = std::fs::metadata(&cand)
             .ok()
             .map(|m| {
@@ -1133,37 +1162,13 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
 
         if !fail_marker_active(sock, &cand_key) {
             match spawn_and_wait(&cand, sock, &log, &args) {
-                Ok(s) => {
-                    drop(lock);
-                    // Hand off to the ACTUAL winning server's identity (ADR §8 #2).
-                    if let Some(id) = other_server(sock) {
-                        drop(s);
-                        return AutostartOutcome::HandOff(exec_server_binary(&id));
-                    }
-                    return AutostartOutcome::Connected(s);
-                }
-                Err(_) => {
-                    write_fail_marker(sock, &cand_key);
-                }
+                Ok(s) => return Ok(s),
+                Err(_) => write_fail_marker(sock, &cand_key),
             }
         }
     }
 
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => return AutostartOutcome::Failed(e),
-    };
-    match spawn_and_wait(&exe, sock, &log, &args) {
-        Ok(s) => {
-            drop(lock);
-            if !handed && let Some(id) = other_server(sock) {
-                drop(s);
-                return AutostartOutcome::HandOff(exec_server_binary(&id));
-            }
-            AutostartOutcome::Connected(s)
-        }
-        Err(e) => AutostartOutcome::Failed(e),
-    }
+    spawn_and_wait(&std::env::current_exe()?, sock, &log, &args)
 }
 
 /// CMD with `{cpus}` and `{workers}` replaced by the CPUs, `{mem}` by the MB.

@@ -95,8 +95,8 @@ and `nicely` calls `execv` directly (same PID, signals, exit code; no socket, se
 
 ## Server: `nicely serve`
 
-Wrappers start `nicely serve` automatically when needed, or you can run it directly (for example in
-a terminal or user service):
+Wrappers start `nicely serve` automatically when needed, `nicely ensure` starts it for a supervisor,
+or you can run it directly (for example in a terminal):
 
 ```sh
 nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] \
@@ -119,6 +119,20 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] \
 > [!TIP]
 > The deprecated `--floor` flag is accepted for compatibility and ignored with a warning; the
 > governed share floor is always `max(pool / 2, 1)`.
+
+### `nicely ensure`
+
+For a supervisor (see the README's "Running nicely supervised"): makes sure a server answers on the
+socket, and never owns it.
+
+- A server answers: print one line naming the socket and exit `0`. Nothing else: no hand-off to
+  the server's binary, no `SHUTDOWN_IF_IDLE`, whatever its version. Wrappers own upgrades.
+- No server: start one exactly as a wrapper auto-starts it (detached in its own session and, on
+  Linux unless `NICELY_CGROUP=0`, its own systemd user scope; a newer default `nicely` from
+  `mise which nicely` if there is one; the server auto-start flags above). Exit `0` once it answers,
+  else print the error and exit `1`.
+- Governing doesn't matter: it starts a server even when `NICELY`/`govern` leave governing off,
+  as `nicely status` and `nicely top` reach the server whatever it says.
 
 ## Watching and status
 
@@ -234,6 +248,7 @@ copy into its prompt, without writing any files.
 | Code | Meaning |
 |---|---|
 | `0` | Success (or wrapped command exited `0`). |
+| `1` | `nicely ensure` could not start a server. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock`. |
@@ -245,12 +260,12 @@ copy into its prompt, without writing any files.
 | Variable | Read by | Meaning |
 |---|---|---|
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
-| `NICELY_SERVE_ARGS` | Wrapper (autostart) | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
+| `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
 | `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
-| `NICELY_CGROUP` | Wrapper (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
+| `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task scopes (relying on worker counts alone). |
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |
