@@ -1632,3 +1632,95 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
     assert!(nested_json.as_object().unwrap().contains_key("cap_reason"));
     assert!(nested_json["cap_reason"].is_null());
 }
+
+#[test]
+fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
+    for (enabled, sched, capped) in [
+        (false, SchedMode::Group, false),
+        (true, SchedMode::Group, false),
+        (true, SchedMode::Group, true),
+        (true, SchedMode::Fifo, false),
+    ] {
+        let (nominal, floor, competing, reserve, holders, width, class) = match sched {
+            SchedMode::Fifo => (16, 8, 7, 2, 1, 10, PriorityClass::Interactive),
+            _ => (14, 7, 6, 0, 7, 1, PriorityClass::Gate),
+        };
+        let waiting = ConnId(holders + 1);
+        let requested_width = if capped { 14 } else { width };
+        let granted_width = if capped { 8 } else { width };
+        let mut cfg = EngineConfig::new(nominal, 8_000);
+        cfg.reserve = reserve;
+        cfg.sched = sched;
+        cfg.queue_aware_growth = enabled;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        s.world.pool_cpus = floor;
+        s.world.ctl.ambient = competing as f64;
+        let mut seq = 0;
+        for id in 1..=holders {
+            request(
+                &mut s,
+                &mut seq,
+                ConnId(id),
+                None,
+                want_frame(1, 1, PriorityClass::Gate, None),
+            );
+        }
+
+        request(
+            &mut s,
+            &mut seq,
+            waiting,
+            None,
+            want_frame(
+                requested_width,
+                requested_width,
+                class,
+                capped.then_some(1_000),
+            ),
+        );
+
+        let mut sample = |s: &mut EngineState, mem_pressure| {
+            let op = s.world.alloc_op();
+            s.world.pending_ops.insert(
+                op,
+                crate::engine::world::PendingOp::SampleMachine { roots: Vec::new() },
+            );
+            send(
+                s,
+                &mut seq,
+                WireKind::Sampled {
+                    op,
+                    sample: crate::engine::wire::MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: competing * 1000,
+                        ours_mc: 0,
+                        yielding_mc: 0,
+                        per_root: Vec::new(),
+                        mem_avail_mb: 8_000,
+                        mem_pressure,
+                        pressure_label: if mem_pressure { "warn" } else { "normal" }.into(),
+                        load1: competing as f64,
+                        psi_cpu_pct: None,
+                        run_liveness: Vec::new(),
+                    },
+                },
+            )
+        };
+        let admits = |effects: &[Effect]| {
+            effects.iter().any(|e| {
+                matches!(
+                    e,
+                    Effect::Send {
+                        conn,
+                        frame: ServerFrame::GrantTask { cpus, .. },
+                    } if *conn == waiting && *cpus == granted_width
+                )
+            })
+        };
+        for pressure in [false; 9].into_iter().chain([true]).chain([false; 9]) {
+            assert!(!admits(&sample(&mut s, pressure)));
+        }
+        assert_eq!(admits(&sample(&mut s, false)), enabled);
+        assert_eq!(s.world.pool_cpus, floor + usize::from(enabled));
+    }
+}

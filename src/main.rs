@@ -713,7 +713,7 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR]\n       nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR]\n       nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }
@@ -784,6 +784,7 @@ fn main() {
             cfg.charge_rule = options.charge_rule.unwrap_or(ChargeRule::V1Peak);
             cfg.reserve = options.reserve.map_or((pool / 8).max(1), |n| n as usize);
             cfg.feedback = options.feedback;
+            cfg.queue_aware_growth = options.queue_aware_growth;
             cfg.baseline = options.baseline.unwrap_or(0.0);
             if !cfg.baseline.is_finite() {
                 eprintln!("nicely serve: --baseline must be finite");

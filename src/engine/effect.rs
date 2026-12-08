@@ -121,6 +121,8 @@ pub struct ServerStartRecord {
     pub sched: String,
     pub charge_rule: ChargeRule,
     pub feedback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_aware_growth: Option<bool>,
     pub reserve: usize,
     pub baseline: f64,
     pub mem_budget_mb: usize,
@@ -728,6 +730,7 @@ pub fn project_effects(
                 sched: w.config.sched.as_str().to_string(),
                 charge_rule: w.config.charge_rule,
                 feedback: w.config.feedback,
+                queue_aware_growth: w.config.queue_aware_growth.then_some(true),
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,
@@ -949,13 +952,16 @@ pub fn project_effects(
         });
     }
     if let Some((from, to)) = delta.pool_resized {
-        let ev = serde_json::json!({
+        let mut ev = serde_json::json!({
             "t": w.now_wall_ms,
             "ev": "resize",
             "from": from,
             "to": to,
             "free": w.free_mc() / 1000,
         });
+        if delta.queue_growth {
+            ev["reason"] = "queue_aware_growth".into();
+        }
         effects.push(Effect::DebugLog {
             line: ev.to_string(),
         });

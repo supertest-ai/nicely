@@ -33,6 +33,8 @@ pub(crate) struct ServeOptions {
     pub feedback: bool,
     #[arg(long)]
     pub status_http: Option<SocketAddr>,
+    #[arg(long, requires = "feedback")]
+    pub queue_aware_growth: bool,
 }
 
 #[derive(Parser)]

@@ -78,7 +78,7 @@ processors:
             keep_keys(log.attributes, ["t", "kind", "version", "protocol", "pid", "sched",
             "charge_rule", "feedback", "reserve", "baseline", "mem_budget_mb", "cpus_nominal",
             "cpus_pool", "pool_reason", "governed_share_floor", "idle_exit_s", "shrink_dwell",
-            "grow_dwell", "band", "ema_alpha"])
+            "grow_dwell", "band", "ema_alpha", "queue_aware_growth"])
             where log.attributes["kind"] == "server_start"
           - keep_keys(log.attributes, ["t", "kind"]) where log.attributes["kind"] == "other"
           # A value of any other type or value goes too, so no field can carry a label.
@@ -153,6 +153,7 @@ processors:
           - delete_key(log.attributes, "reclaimed") where not IsBool(log.attributes["reclaimed"])
           - delete_key(log.attributes, "mem_backstop") where not IsBool(log.attributes["mem_backstop"])
           - delete_key(log.attributes, "feedback") where not IsBool(log.attributes["feedback"])
+          - delete_key(log.attributes, "queue_aware_growth") where not IsBool(log.attributes["queue_aware_growth"])
           - delete_key(log.attributes, "class") where not IsMatch(log.attributes["class"], "^(interactive|gate|background)$")
           - delete_key(log.attributes, "enforce") where not IsMatch(log.attributes["enforce"], "^(cgroup|watchdog)$")
           - delete_key(log.attributes, "pressure") where not IsMatch(log.attributes["pressure"], "^(normal|warn|critical|unknown|psi [0-9]+(\\.[0-9]+)?%)$")

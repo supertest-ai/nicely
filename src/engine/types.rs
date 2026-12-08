@@ -214,6 +214,8 @@ pub struct EngineConfig {
     pub cpus_nominal: usize,
     pub reserve: usize,
     pub feedback: bool,
+    #[serde(default)]
+    pub queue_aware_growth: bool,
     pub baseline: f64,
     pub mem_budget_mb: usize,
     #[serde(default)]
@@ -237,6 +239,7 @@ impl EngineConfig {
             cpus_nominal: cpus_nominal.max(1),
             reserve: 1,
             feedback: true,
+            queue_aware_growth: false,
             baseline: 0.0,
             mem_budget_mb,
             initial_mem_avail_mb: mem_budget_mb,

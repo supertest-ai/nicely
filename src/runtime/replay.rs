@@ -323,6 +323,7 @@ pub fn convert_events_jsonl_to_trace(
     let mut mem_budget_mb: Option<usize> = None;
     let mut reserve: Option<usize> = None;
     let mut feedback = false;
+    let mut queue_aware_growth = false;
     let mut sched = SchedMode::Group;
     let mut start_wall_ms: Option<u64> = None;
 
@@ -355,6 +356,10 @@ pub fn convert_events_jsonl_to_trace(
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
                 feedback = v.get("feedback").and_then(|x| x.as_bool()).unwrap_or(false);
+                queue_aware_growth = v
+                    .get("queue_aware_growth")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
                 sched = match v.get("sched").and_then(|x| x.as_str()) {
                     Some("fifo") => SchedMode::Fifo,
                     Some("easy") => SchedMode::Easy,
@@ -382,6 +387,7 @@ pub fn convert_events_jsonl_to_trace(
     let mut cfg = EngineConfig::new(cpus, mem_budget);
     cfg.sched = sched;
     cfg.feedback = feedback;
+    cfg.queue_aware_growth = queue_aware_growth;
     if let Some(r) = reserve {
         cfg.reserve = r;
     }

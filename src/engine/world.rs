@@ -32,6 +32,8 @@ pub struct Ctl {
     pub dir: i8,
     pub dwell: u32,
     pub last_reason: PoolReason,
+    #[serde(default)]
+    queue_growth_streak: u8,
 }
 
 impl Ctl {
@@ -49,6 +51,7 @@ impl Ctl {
             dir: 0,
             dwell: 0,
             last_reason: PoolReason::Nominal,
+            queue_growth_streak: 0,
         }
     }
 
@@ -470,6 +473,7 @@ pub struct WorldDelta {
     pub started_runs: Vec<RunState>,
     pub finished_runs: Vec<RunState>,
     pub pool_resized: Option<(usize, usize)>,
+    pub queue_growth: bool,
     pub accepted_sample: bool,
     pub tick_received: bool,
     pub socket_missing: bool,
@@ -1160,7 +1164,27 @@ impl WorldState {
         self.machine.has_sample = true;
 
         // Always update controller telemetry even when feedback resizing is disabled (#45-14).
-        let maybe_resize = self.ctl.step(competing, self.pool_cpus);
+        let mut maybe_resize = self.ctl.step(competing, self.pool_cpus);
+        if self.config.feedback && self.config.queue_aware_growth {
+            let pool = self.pool_cpus;
+            let target = self.ctl.target();
+            let eligible = maybe_resize.is_none()
+                && (1..=self.ctl.band).contains(&target.saturating_sub(pool))
+                && competing + (pool + 1) as f64 <= self.config.cpus_nominal as f64
+                && !self.machine.mem_pressure
+                && super::schedule::a_task_fits_with_another_pool_core(self);
+            if eligible {
+                self.ctl.queue_growth_streak += 1;
+                if self.ctl.queue_growth_streak == 10 {
+                    maybe_resize = Some(pool + 1);
+                    delta.queue_growth = true;
+                    self.ctl.dwell = 0;
+                    self.ctl.queue_growth_streak = 0;
+                }
+            } else {
+                self.ctl.queue_growth_streak = 0;
+            }
+        }
         self.machine.competing_ema = self.ctl.ambient;
         if self.config.feedback
             && let Some(new_pool) = maybe_resize

@@ -902,3 +902,36 @@ fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
         }
     }
 }
+
+#[test]
+fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() {
+    let mut e = Env::new("queue-growth", &["--feedback", "--queue-aware-growth"]);
+    assert!(!e.ask("STATUS").is_empty());
+    assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+    assert!(e.exited(10).success());
+    let files: Vec<_> = fs::read_dir(e.dir.join("nicely"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let find = |prefix| {
+        files
+            .iter()
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+            .unwrap()
+    };
+    let events = fs::read_to_string(find("events-")).unwrap();
+    assert!(
+        events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|event| event["kind"] == "server_start" && event["queue_aware_growth"] == true)
+    );
+    let trace = find("inputs-");
+    let output = e
+        .nicely(&["replay", trace.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["batches"].as_u64().is_some_and(|n| n > 0));
+}

@@ -96,7 +96,8 @@ A run corresponds to a scheduling group (one `moon run` or one `NICELY_GROUP`):
 Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched` (`fifo`, `easy`,
 `group`), `charge_rule` (`v0_whole` or `v1_peak`), `feedback`, `reserve`, `baseline`,
 `mem_budget_mb`, `cpus_nominal`, `cpus_pool`, `pool_reason`, `governed_share_floor`,
-`idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and `ema_alpha`.
+`idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and `ema_alpha`. The optional boolean
+`queue_aware_growth` appears when the daemon opts into the trial rule.
 
 ## Offline replay
 

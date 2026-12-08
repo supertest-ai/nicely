@@ -422,6 +422,28 @@ fn task_decide_input(
     }
 }
 
+/// Use the same width, reserve and memory rules as the task admission path.
+pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
+    let policy = match w.config.sched {
+        SchedMode::Fifo => PolicyBounds::Fifo,
+        SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
+    };
+    let free_cpu = w.free_mc();
+    let free_mem = w.free_mem_mb();
+    w.tasks
+        .values()
+        .filter(|t| t.grant.is_none() && !t.done)
+        .any(|t| {
+            let mut input = task_decide_input(w, t, policy, free_cpu, free_mem, 0, None);
+            if pool::decide_mc(&input).is_some() {
+                return false;
+            }
+            input.pool += 1;
+            input.free_mc += 1000;
+            pool::decide_mc(&input).is_some()
+        })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct GrantMeta {
     decision: DecideInput,
