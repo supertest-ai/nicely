@@ -18,8 +18,9 @@
 //! The next grant asks for the highest of the last 10 runs plus 25%; a declared
 //! --mem-per-worker / --mem is only the cold-start default.
 //!
-//! Linux: CMD runs in a systemd user scope sized to the grant: CPUQuota = cpus, MemoryMax = 1.5 x mem,
-//! MemorySwapMax = 0. Past the cap the kernel OOM-kills inside the task, and the wrapper says so and
+//! Linux: CMD runs in a systemd user scope in a slice of the task's own, nicely_<pid>.slice, sized to
+//! the grant: CPUQuota = cpus, MemoryMax = 1.5 x mem, MemorySwapMax = 0. CMD gets its name as
+//! NICELY_CGROUP_PARENT, for `docker create --cgroup-parent`, so its containers share the limits. Past the cap the kernel OOM-kills inside the task, and the wrapper says so and
 //! exits non-zero. There is no MemoryHigh: past it the kernel throttles the task in D state
 //! indefinitely when there is nothing to reclaim. Measured on a 24-core Linux host: 11 minutes stuck at
 //! 110 MB with memory.high=100M, memory.max=150M and swap off, never reaching max. NICELY_CGROUP=0
