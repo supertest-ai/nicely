@@ -352,7 +352,7 @@ fn script(path: &Path, body: &str) {
 }
 
 #[test]
-fn status_and_top_are_answered_by_the_servers_own_binary() {
+fn status_and_top_handoff_respect_version_and_protocol() {
     let mut e = Env::new("status");
     let other = e.other.clone();
     e.serve(&other);
@@ -367,11 +367,32 @@ fn status_and_top_are_answered_by_the_servers_own_binary() {
         &["status"][..],
         &["status", "--json"],
         &["status", "--brief"],
-        &["top"],
     ] {
         let out = ok(&e.nicely(Path::new(NICELY), args).output().unwrap());
         assert_eq!(out, format!("server binary: {} 1", args.join(" ")));
     }
+
+    // A newer `top` stays in its own binary against a busy older server on the same protocol
+    // and surfaces the pending server upgrade in the title bar.
+    e.pretend("version", "0.7.0");
+    let out = ok(&e
+        .nicely(Path::new(NICELY), &["top"])
+        .env("NICELY_TEST_TOP", "120x24")
+        .output()
+        .unwrap());
+    assert!(
+        !out.contains("server binary:"),
+        "newer top must not downgrade to older same-protocol server:\n{out}"
+    );
+    assert!(
+        out.contains("server v0.7.0 (upgrade pending)"),
+        "title bar should surface older server version:\n{out}"
+    );
+
+    // When the running server is newer than `top`, `top` still hands off to the server's binary.
+    e.pretend("version", "99.0.0");
+    let out = ok(&e.nicely(Path::new(NICELY), &["top"]).output().unwrap());
+    assert_eq!(out, "server binary: top 1");
 }
 
 #[test]

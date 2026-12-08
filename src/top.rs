@@ -2,10 +2,12 @@
 //! sends and computes nothing the server already knows.
 //!
 //! The layout adapts to the terminal: a header of machine load (CPU and memory bars), then runs,
-//! running tasks, the queue and recent events. Each section is as tall as its content, spare rows go
-//! to whichever has the most left to show, columns drop by rank as width runs out, and a small pane
-//! gets a one-line header and no column headers. Colours are the terminal's named ones, so its own
-//! theme (light or dark) picks the shades.
+//! running tasks, the queue and recent events. Each section gets at least one row when it fits,
+//! spare rows fill `Running` first, then whichever of `Runs`/`Queue` has the most still hidden,
+//! and `Events` takes whatever is left; `1`–`4` toggle individual panes (`0` restores all).
+//! Columns drop by rank as width runs out, and a small pane gets a one-line header and no column
+//! headers. Colours are the terminal's named ones, so its own theme (light or dark) picks the
+//! shades.
 use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur, start_text};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -33,6 +35,10 @@ const BAD: Color = Color::Red;
 #[derive(Default)]
 pub struct App {
     pub sock: String,
+    pub version: String,
+    pub host: Option<String>,
+    pub server_version: Option<String>,
+    pub server_pid: Option<i32>,
     pub snap: Option<Snapshot>,
     /// Newest last: (unix ms, kind, text).
     pub events: VecDeque<(u64, &'static str, String)>,
@@ -97,12 +103,27 @@ impl App {
         self.selected = Some(ids[next]);
     }
 
-    /// A new snapshot. A selected task that has left takes its selection and detail with it, so
-    /// the next key doesn't open another task's detail.
+    /// Refreshes the running server's version and PID from the socket's identity file.
+    pub fn refresh_identity(&mut self) {
+        if let Some(id) = crate::identity::live(std::path::Path::new(&self.sock)) {
+            self.server_version = Some(id.version);
+            self.server_pid = Some(id.pid);
+        } else {
+            self.server_version = None;
+            self.server_pid = None;
+        }
+    }
+
+    /// A new snapshot. A selected task that has left (or moved into a hidden pane) takes its
+    /// selection and detail with it, so the next key doesn't open another task's detail.
     pub fn set_snapshot(&mut self, s: Snapshot) {
+        let reconnected = self.down.is_some();
         self.snap = Some(s);
         self.down = None;
-        if self.selected.is_some_and(|id| self.task(id).is_none()) {
+        if reconnected && !self.sock.is_empty() {
+            self.refresh_identity();
+        }
+        if self.selected.is_some_and(|id| !self.ids().contains(&id)) {
             (self.selected, self.detail) = (None, false);
         }
     }
@@ -486,6 +507,88 @@ fn mem_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
     parts
 }
 
+fn short_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let raw = std::str::from_utf8(&buf[..len]).ok()?.trim();
+    let short = raw.split('.').next()?.trim();
+    (!short.is_empty()).then(|| short.to_string())
+}
+
+fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
+    let hidden_labels: Vec<&'static str> = Sec::ALL
+        .into_iter()
+        .filter(|&sec| app.is_hidden(sec))
+        .map(Sec::key_label)
+        .collect();
+    let keys_full = if hidden_labels.is_empty() {
+        "1-4 panes  ↑↓ select  ⏎ details  q quit"
+    } else {
+        "0 all  1-4 panes  ↑↓ select  ⏎ details  q quit"
+    };
+    let keys_short = "1-4 panes  q quit";
+
+    // Priority 0: brand + version + scheduler. Lower rank survives narrower panes.
+    let mut brand = vec![Span::styled("nicely", Style::new().fg(OURS).bold())];
+    if !app.version.is_empty() {
+        brand.push(Span::styled(
+            format!(" v{}", app.version),
+            Style::new().fg(OURS),
+        ));
+    }
+    brand.push(Span::styled(format!(" {}", s.sched), dim()));
+    let mut parts: Vec<(u8, Vec<Span<'static>>)> = vec![(0, brand)];
+
+    if let Some(sv) = app
+        .server_version
+        .as_deref()
+        .filter(|sv| !app.version.is_empty() && *sv != app.version)
+    {
+        let note = if crate::identity::newer(&app.version, sv) {
+            format!("server v{sv} (upgrade pending)")
+        } else {
+            format!("server v{sv}")
+        };
+        parts.push((1, vec![Span::styled(note, Style::new().fg(WARN))]));
+    }
+    if !hidden_labels.is_empty() {
+        parts.push((
+            1,
+            vec![Span::styled(
+                format!("hidden: {}", hidden_labels.join(" ")),
+                Style::new().fg(WARN),
+            )],
+        ));
+    }
+    if let Some(host) = app.host.as_deref() {
+        parts.push((2, vec![Span::styled(host.to_string(), dim())]));
+    }
+    if let Some(pid) = app.server_pid {
+        parts.push((3, vec![Span::styled(format!("pid {pid}"), dim())]));
+    }
+
+    let brand_w = Line::from(parts[0].1.clone()).width();
+    let chosen_keys = [keys_full, keys_short]
+        .into_iter()
+        .find(|k| (w as usize) >= brand_w + width(k) + 2);
+    let left_budget = match chosen_keys {
+        Some(k) => (w as usize).saturating_sub(width(k) + 2),
+        None => w as usize,
+    };
+    let mut title = fit_parts(parts, left_budget);
+    if let Some(k) = chosen_keys {
+        let left_w = Line::from(title.clone()).width();
+        let pad = (w as usize).saturating_sub(left_w + width(k));
+        title.push(Span::raw(" ".repeat(pad)));
+        title.push(Span::styled(k, dim()));
+    }
+    Line::from(title)
+}
+
 /// Machine load: a title line when the screen is tall, a CPU and a memory gauge, or all of it on
 /// one line in a small pane.
 fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
@@ -544,41 +647,7 @@ fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
     }
     let mut lines = vec![];
     if h >= 20 {
-        let mut title = vec![
-            Span::styled("nicely", Style::new().fg(OURS).bold()),
-            Span::styled(format!(" {} ", s.sched), dim()),
-        ];
-        let hidden_labels: Vec<&'static str> = Sec::ALL
-            .into_iter()
-            .filter(|&sec| app.is_hidden(sec))
-            .map(Sec::key_label)
-            .collect();
-        if !hidden_labels.is_empty() {
-            title.push(Span::styled(
-                format!("· hidden: {} ", hidden_labels.join(" ")),
-                Style::new().fg(WARN),
-            ));
-        }
-        let keys = if hidden_labels.is_empty() {
-            "1-4 panes  ↑↓ select  ⏎ details  q quit"
-        } else {
-            "0 all  1-4 panes  ↑↓ select  ⏎ details  q quit"
-        };
-        let keys_short = "1-4 panes  q quit";
-        let left_w = Line::from(title.clone()).width();
-        let chosen = if (w as usize) >= left_w + width(keys) + 2 {
-            Some(keys)
-        } else if (w as usize) >= left_w + width(keys_short) + 2 {
-            Some(keys_short)
-        } else {
-            None
-        };
-        if let Some(k) = chosen {
-            let pad = (w as usize) - left_w - width(k);
-            title.push(Span::raw(" ".repeat(pad)));
-            title.push(Span::styled(k, dim()));
-        }
-        lines.push(Line::from(title));
+        lines.push(title_line(app, s, w));
     }
     lines.extend(gauges(s, w));
     lines
@@ -761,25 +830,6 @@ fn distribute(left: &mut u16, h: &mut [u16], max: &[u16]) {
         h[i] += 1;
         *left -= 1;
     }
-}
-
-/// Rows per section from (least, most) in priority order: each gets its least if it still fits, then
-/// spare rows go one at a time to whichever has the most still hidden.
-#[cfg(test)]
-fn plan(avail: u16, need: &[(u16, u16)]) -> Vec<u16> {
-    let mut left = avail;
-    let mut h: Vec<u16> = need
-        .iter()
-        .map(|&(least, _)| {
-            // A section that can't show its least (heading and a row) is left out.
-            let got = if least <= left { least } else { 0 };
-            left -= got;
-            got
-        })
-        .collect();
-    let max: Vec<u16> = need.iter().map(|&(_, most)| most).collect();
-    distribute(&mut left, &mut h, &max);
-    h
 }
 
 pub fn render(f: &mut Frame, app: &App) {
@@ -1391,9 +1441,12 @@ pub fn main() -> i32 {
     }
     let mut app = App {
         sock: sock.display().to_string(),
+        version: crate::identity::current_version(),
+        host: short_hostname(),
         down: Some("connecting".into()),
         ..Default::default()
     };
+    app.refresh_identity();
     #[cfg(debug_assertions)]
     if let Some((w, h)) = std::env::var("NICELY_TEST_TOP").ok().and_then(|v| {
         let (w, h) = v.split_once('x')?;
@@ -1691,16 +1744,60 @@ mod tests {
 
     #[test]
     fn spare_rows_go_to_the_section_with_the_most_to_show() {
-        // (least, most) rows per section, in priority order.
-        let need = [(2, 6), (1, 1), (2, 9)];
-        assert_eq!(plan(30, &need), [6, 1, 9], "all of it fits");
-        assert_eq!(plan(10, &need), [3, 1, 6], "the longest list gets most");
-        assert_eq!(
-            plan(4, &need),
-            [3, 1, 0],
-            "a section that can't show a row is left out"
-        );
-        assert_eq!(plan(2, &need), [2, 0, 0], "then nothing");
+        let mut h = [2, 1, 2];
+        let mut left = 5;
+        distribute(&mut left, &mut h, &[6, 1, 9]);
+        assert_eq!(h, [3, 1, 6], "the longest list gets most");
+        assert_eq!(left, 0);
+
+        // Zero-height (left-out) sections never receive spare rows.
+        let mut h = [2, 1, 0];
+        let mut left = 1;
+        distribute(&mut left, &mut h, &[6, 1, 9]);
+        assert_eq!(h, [3, 1, 0]);
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn title_bar_shows_version_host_pid_and_warns_on_older_server() {
+        let mut app = fixture();
+        app.version = "0.8.2".into();
+        app.host = Some("orchestra".into());
+        app.server_version = Some("0.8.2".into());
+        app.server_pid = Some(27773);
+
+        let same = text_at(&app, 140, 24);
+        let first = same.lines().next().unwrap();
+        assert!(first.contains("nicely v0.8.2 group"), "{first}");
+        assert!(first.contains("orchestra"), "{first}");
+        assert!(first.contains("pid 27773"), "{first}");
+        assert!(!first.contains("upgrade pending"), "{first}");
+
+        // Busy older server: top stays in newer binary and surfaces the pending upgrade.
+        app.server_version = Some("0.7.0".into());
+        let mismatch = text_at(&app, 140, 24);
+        let first = mismatch.lines().next().unwrap();
+        assert!(first.contains("server v0.7.0 (upgrade pending)"), "{first}");
+        assert!(first.contains("1-4 panes"), "{first}");
+
+        // Narrow screen drops lower-priority metadata cleanly without panicking.
+        let narrow = text_at(&app, 64, 24);
+        let first = narrow.lines().next().unwrap();
+        assert!(first.contains("nicely v0.8.2 group"), "{first}");
+    }
+
+    #[test]
+    fn set_snapshot_clears_selection_when_task_moves_into_hidden_pane() {
+        let mut app = fixture();
+        // Task 13 is queued; hide Running, select 13, then transition 13 from queued -> running.
+        app.toggle(Sec::Running);
+        (app.selected, app.detail) = (Some(13), true);
+        let mut next = app.snap.clone().unwrap();
+        let moved = next.queue.remove(0);
+        assert_eq!(moved.id, 13);
+        next.running.push(moved);
+        app.set_snapshot(next);
+        assert_eq!((app.selected, app.detail), (None, false));
     }
 
     #[test]
