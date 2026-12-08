@@ -495,8 +495,7 @@ impl Sampler {
         });
 
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
-        let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) =
-            self.sample_mem(host_total_mb, host_avail_mb);
+        let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) = self.sample_mem(host_avail_mb);
         let (mem_pressure, pressure_label) =
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
         let load1 = os_load1();
@@ -518,20 +517,13 @@ impl Sampler {
         }
     }
 
-    fn sample_mem(
-        &self,
-        host_total_mb: usize,
-        host_avail_mb: usize,
-    ) -> (usize, Option<usize>, Option<CeilingSample>) {
-        let ceiling_sample = if machine::fixed().is_some() {
-            None
-        } else {
-            self.ceiling
-                .as_ref()
-                .and_then(|c| sample_mem_ceiling(&c.dir))
-        };
-        let (_, mem_avail_mb, mem_ceiling_mb) =
-            effective_mem_mb(host_total_mb, host_avail_mb, ceiling_sample);
+    fn sample_mem(&self, host_avail_mb: usize) -> (usize, Option<usize>, Option<CeilingSample>) {
+        // (No ceiling under a test's fixed machine: discover_mem_ceiling returns None there.)
+        let ceiling_sample = self
+            .ceiling
+            .as_ref()
+            .and_then(|c| sample_mem_ceiling(&c.dir));
+        let (mem_avail_mb, mem_ceiling_mb) = effective_mem_mb(host_avail_mb, ceiling_sample);
         (mem_avail_mb, mem_ceiling_mb, ceiling_sample)
     }
 }
@@ -854,19 +846,14 @@ pub fn sample_mem_ceiling(dir: &Path) -> Option<CeilingSample> {
     })
 }
 
-/// Combines host memory with an optional ceiling sample into `(total_mb, avail_mb, ceiling_limit_mb)`.
+/// Combines host memory with an optional ceiling sample into `(avail_mb, ceiling_limit_mb)`.
 pub fn effective_mem_mb(
-    host_total_mb: usize,
     host_avail_mb: usize,
     ceiling: Option<CeilingSample>,
-) -> (usize, usize, Option<usize>) {
+) -> (usize, Option<usize>) {
     match ceiling {
-        Some(c) => (
-            host_total_mb.min(c.limit_mb),
-            host_avail_mb.min(c.avail_mb),
-            Some(c.limit_mb),
-        ),
-        None => (host_total_mb, host_avail_mb, None),
+        Some(c) => (host_avail_mb.min(c.avail_mb), Some(c.limit_mb)),
+        None => (host_avail_mb, None),
     }
 }
 
@@ -1553,10 +1540,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             None
         );
 
-        assert_eq!(
-            effective_mem_mb(29_696, 18_000, None),
-            (29_696, 18_000, None)
-        );
+        assert_eq!(effective_mem_mb(18_000, None), (18_000, None));
         assert_eq!(default_mem_budget_mb(29_696, None, None), 29_696 * 3 / 4);
     }
 
@@ -1593,12 +1577,12 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
         // min(host MemAvailable, ceiling available) applies in both directions.
         assert_eq!(
-            effective_mem_mb(29 * 1024, 25 * 1024, Some(sample)),
-            (24 * 1024, 21 * 1024, Some(24 * 1024))
+            effective_mem_mb(25 * 1024, Some(sample)),
+            (21 * 1024, Some(24 * 1024))
         );
         assert_eq!(
-            effective_mem_mb(29 * 1024, 10 * 1024, Some(sample)),
-            (24 * 1024, 10 * 1024, Some(24 * 1024))
+            effective_mem_mb(10 * 1024, Some(sample)),
+            (10 * 1024, Some(24 * 1024))
         );
 
         // Heavy anon + shmem usage reduces availability (shmem is inside `file`, never discounted).
@@ -1702,7 +1686,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let sampler = Sampler::new(Some(ceiling));
 
         // First sample: 24 GiB limit, 4 GiB non-reclaimable -> 20 GiB ceiling avail < 25 GiB host.
-        let (avail, limit, _) = sampler.sample_mem(29 * 1024, 25 * 1024);
+        let (avail, limit, _) = sampler.sample_mem(25 * 1024);
         assert_eq!((avail, limit), (20 * 1024, Some(24 * 1024)));
 
         // Runtime limit change to 16 GiB with 6 GiB anon -> 10 GiB avail.
@@ -1714,12 +1698,12 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             "memory.stat",
             &format!("inactive_file {}\nanon {}\n", 10 * gib, 6 * gib),
         );
-        let (avail, limit, _) = sampler.sample_mem(29 * 1024, 25 * 1024);
+        let (avail, limit, _) = sampler.sample_mem(25 * 1024);
         assert_eq!((avail, limit), (10 * 1024, Some(16 * 1024)));
 
         // Runtime removal (`max`) falls back to host MemAvailable.
         write_cg(cg, slice, "memory.max", "max\n");
-        let (avail, limit, _) = sampler.sample_mem(29 * 1024, 25 * 1024);
+        let (avail, limit, _) = sampler.sample_mem(25 * 1024);
         assert_eq!((avail, limit), (25 * 1024, None));
     }
 }

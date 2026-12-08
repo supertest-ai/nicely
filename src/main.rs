@@ -781,8 +781,8 @@ fn main() {
                 match runtime::sampler::discover_mem_ceiling() {
                     Some((ceiling, discovered_limit_mb)) => {
                         let sample = runtime::sampler::sample_mem_ceiling(&ceiling.dir);
-                        let (_, avail_mb, sampled_limit_mb) =
-                            runtime::sampler::effective_mem_mb(phys_mb, host_avail_mb, sample);
+                        let (avail_mb, sampled_limit_mb) =
+                            runtime::sampler::effective_mem_mb(host_avail_mb, sample);
                         let limit_mb = sampled_limit_mb.unwrap_or(discovered_limit_mb);
                         (Some(ceiling), Some(limit_mb), avail_mb)
                     }
