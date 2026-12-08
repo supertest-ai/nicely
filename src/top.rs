@@ -134,13 +134,22 @@ impl App {
     }
 }
 
+/// A CPU ask ("A..B", as status and events carry it) for people: "1 CPU" when it's fixed.
+fn cpus_asked(range: &str) -> String {
+    match range.split_once("..") {
+        Some((lo, hi)) if lo == hi && lo == "1" => "1 CPU".into(),
+        Some((lo, hi)) if lo == hi => format!("{lo} CPUs"),
+        _ => format!("{range} CPUs"),
+    }
+}
+
 /// An event as (kind, the rest), or None for kinds top doesn't show.
 fn event_text(e: &serde_json::Value) -> Option<(&'static str, String)> {
     let s = |k: &str| e[k].as_str().unwrap_or("—").to_string();
     let n = |k: &str| e[k].as_u64().unwrap_or(0);
     let who = format!("{} › {}", s("run"), s("task"));
     Some(match e["ev"].as_str()? {
-        "want" => ("queued", format!("{who} ({} CPUs)", s("cpus"))),
+        "want" => ("queued", format!("{who} ({})", cpus_asked(&s("cpus")))),
         "grant" if e["backfill"] == true => (
             "backfill",
             format!(
@@ -1304,7 +1313,11 @@ fn detail(f: &mut Frame, t: &TaskView) {
         ]),
         Line::from(vec![
             key("asked"),
-            Span::raw(format!("{} CPUs, {} MB · ", t.want_cpus, t.want_mem)),
+            Span::raw(format!(
+                "{}, {} MB · ",
+                cpus_asked(&t.want_cpus),
+                t.want_mem
+            )),
             key("granted"),
             Span::raw(format!("{} CPUs, {} MB · ", t.cpus, t.mem)),
             key("peak"),
@@ -1905,6 +1918,17 @@ mod tests {
             assert!(restored.contains(want), "{want} restored:\n{restored}");
         }
         assert!(!restored.contains("hidden:"), "{restored}");
+    }
+
+    #[test]
+    fn a_queued_task_shows_a_fixed_cpu_ask_as_one_number_and_a_range_as_a_range() {
+        let queued = |cpus: &str| {
+            let e = serde_json::json!({"ev": "want", "run": "r", "task": "t", "cpus": cpus});
+            event_text(&e).unwrap().1
+        };
+        assert_eq!(queued("1..1"), "r › t (1 CPU)");
+        assert_eq!(queued("4..4"), "r › t (4 CPUs)");
+        assert_eq!(queued("1..4"), "r › t (1..4 CPUs)");
     }
 
     #[test]
