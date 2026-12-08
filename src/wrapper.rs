@@ -472,16 +472,24 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let mem = grant.mem.to_string();
     let mut argv = substitute(cmd, &n, &mem);
     let unit = format!("nicely-{}", std::process::id());
+    // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
+    // count alone, so a task may use cores that sit idle (measured: see the report).
+    let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
+    // The grant's limits go on a slice of the task's own, with CMD's scope in it, so work CMD hands
+    // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
+    // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
+    let slice = format!("nicely_{}.slice", std::process::id());
+    let sliced = scoped && start_slice(&slice, grant, cpu_limit);
     if scoped {
         let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
             .map(String::from)
             .into();
-        // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
-        // count alone, so a task may use cores that sit idle (measured: see the report).
-        if std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none") {
+        if sliced {
+            pre.push(format!("--slice={slice}"));
+        } else if cpu_limit {
             pre.extend(["-p".to_string(), format!("CPUQuota={}%", grant.cpus * 100)]);
         }
-        if grant.mem > 0 {
+        if grant.mem > 0 && !sliced {
             for p in [
                 format!("MemoryMax={}M", cap_mb(grant.mem)),
                 "MemorySwapMax=0".into(),
@@ -516,6 +524,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if scoped {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
     }
+    // A nested task keeps its parent's: its containers count in the parent's grant, as it does.
+    if sliced {
+        c.env("NICELY_CGROUP_PARENT", &slice);
+    } else if !nested {
+        c.env_remove("NICELY_CGROUP_PARENT");
+    }
 
     // Every 200 ms: the task's memory (Linux: its scope's memory.peak, which is gone with the scope;
     // otherwise its process tree plus process group, phys_footprint on macOS). Without a cgroup this
@@ -529,24 +543,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let watch = {
         let (peak, cpu_ms, peak_mc, over) =
             (peak.clone(), cpu_ms.clone(), peak_mc.clone(), over.clone());
-        let uid = unsafe { libc::getuid() };
-        let cg = format!(
-            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}.scope"
-        );
+        let cg = cgroup(&slice, &unit, sliced);
         move |pgid: i32| {
             // From launch, not from when the sampler first gets a CPU: a startup burst counts.
             let mut window = PeakWindow::new(std::time::Instant::now());
             thread::spawn(move || {
                 loop {
                     let mb = if scoped {
-                        let ms = std::fs::read_to_string(format!("{cg}/cpu.stat"))
-                            .ok()
-                            .and_then(|v| cpu_stat_ms(&v));
-                        cpu_ms.fetch_max(ms.unwrap_or(0), Relaxed);
-                        std::fs::read_to_string(format!("{cg}/memory.peak"))
-                            .ok()
-                            .and_then(|v| v.trim().parse::<u64>().ok())
-                            .map_or(0, |b| b >> 20)
+                        let (ms, mb) = cgroup_usage(&cg);
+                        cpu_ms.fetch_max(ms, Relaxed);
+                        mb
                     } else {
                         let (kb, cpu, pids) = task_usage(pgid);
                         cpu_ms.fetch_max((cpu * 1000.0) as u64, Relaxed);
@@ -601,8 +607,24 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             .filter(|&r| r > reaped_before)
             .unwrap_or(0)
     };
+    // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
+    // container still running would go on using a grant that's been given back).
+    // shortcut: a SIGKILLed wrapper leaves its slice running (still limited); a sweep of slices
+    // whose wrapper is gone would collect it, if that turns up in practice.
+    let slice_oom = sliced && {
+        let cg = cgroup(&slice, &unit, true);
+        let (ms, mb) = cgroup_usage(&cg);
+        cpu_ms.fetch_max(ms, Relaxed);
+        peak.fetch_max(mb, Relaxed);
+        let oom = std::fs::read_to_string(format!("{cg}/memory.events")).is_ok_and(|v| {
+            v.lines()
+                .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
+        });
+        stop_slice(&slice);
+        oom
+    };
     let peak = peak.load(Relaxed).max(reaped);
-    let killed = over.load(Relaxed) || (scoped && oom_killed(&unit));
+    let killed = over.load(Relaxed) || (scoped && oom_killed(&unit)) || slice_oom;
     if killed {
         // Otherwise it looks like a flaky test: say why it died.
         let shown = if peak > 0 {
@@ -1303,6 +1325,76 @@ fn reaped_cpu_ms() -> u64 {
     unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) };
     let ms = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
     ms(ru.ru_utime) + ms(ru.ru_stime)
+}
+
+/// The cgroup a task's usage is read from: its slice, else its scope.
+fn cgroup(slice: &str, unit: &str, sliced: bool) -> String {
+    let uid = unsafe { libc::getuid() };
+    let user = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
+    if sliced {
+        format!("{user}/{slice}")
+    } else {
+        format!("{user}/app.slice/{unit}.scope")
+    }
+}
+
+/// A cgroup's CPU time (ms) and memory high-water mark (MB) so far; 0 once it's gone.
+fn cgroup_usage(cg: &str) -> (u64, u64) {
+    let ms = std::fs::read_to_string(format!("{cg}/cpu.stat"))
+        .ok()
+        .and_then(|v| cpu_stat_ms(&v));
+    let mb = std::fs::read_to_string(format!("{cg}/memory.peak"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(0, |b| b >> 20);
+    (ms.unwrap_or(0), mb)
+}
+
+/// Starts the transient slice `name` with the grant's limits, which hold for everything in it.
+/// (systemd-run can't make a slice, and `systemctl set-property` on one leaves its drop-ins in
+/// /run.) Retried once after stopping a slice of that name left by a dead wrapper with our pid.
+fn start_slice(name: &str, grant: Grant, cpu_limit: bool) -> bool {
+    let mut props: Vec<String> = vec![];
+    let mut prop = |k: &str, v: usize| props.extend([k.into(), "t".into(), v.to_string()]);
+    if cpu_limit {
+        prop("CPUQuotaPerSecUSec", grant.cpus * 1_000_000);
+    }
+    if grant.mem > 0 {
+        prop("MemoryMax", cap_mb(grant.mem) << 20);
+        prop("MemorySwapMax", 0);
+    }
+    let start = || {
+        Command::new("busctl")
+            .args([
+                "--user",
+                "call",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "StartTransientUnit",
+                "ssa(sv)a(sa(sv))",
+                name,
+                "fail",
+                &(props.len() / 3).to_string(),
+            ])
+            .args(&props)
+            .arg("0")
+            .env("DBUS_SESSION_BUS_ADDRESS", user_bus())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    on_path("busctl") && (start() || (stop_slice(name) && start()))
+}
+
+/// Stops a slice and everything in it.
+fn stop_slice(name: &str) -> bool {
+    systemctl()
+        .args(["stop", name])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
