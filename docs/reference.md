@@ -26,6 +26,7 @@ Example `config.toml`:
 ```toml
 govern = true                                     # wrappers ask the server when NICELY is unset
 serve = "--sched group --feedback --idle-exit 0"  # flags for a server auto-started by a wrapper
+supervised = true                                 # a supervisor runs `nicely serve --supervised`
 ```
 
 ### Precedence rules
@@ -46,6 +47,13 @@ serve = "--sched group --feedback --idle-exit 0"  # flags for a server auto-star
    used as `nicely serve` arguments.
 2. Otherwise, if `serve` is set in `config.toml`, it is split on whitespace and used.
 3. Otherwise, `nicely serve` starts with its built-in defaults.
+
+**Supervised** (`NICELY_SUPERVISED`, when set, wins: `1` is on, anything else off; else
+`supervised` in `config.toml`; else off): this host has a supervisor running
+`nicely serve --supervised` (see the README's "Running nicely supervised"). Wrappers and
+`nicely ensure` then never start a server, and wrappers never ask one to retire. A governed wrapper
+that finds no server waits up to 30 s for the supervisor to bring it back, then runs ungoverned at
+its off width. It still runs the server's own binary when that differs from its own.
 
 **Config file resilience:** Unknown keys in `config.toml` are ignored so older binaries can read
 newer config files. A malformed or unreadable file prints a single warning line to stderr (including
@@ -102,7 +110,7 @@ or you can run it directly (for example in a terminal):
 ```sh
 nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] \
   [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] \
-  [--idle-exit SECS] [--status-http ADDR]
+  [--idle-exit SECS] [--status-http ADDR] [--supervised]
 ```
 
 | Flag | Default | Meaning |
@@ -116,6 +124,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
+| `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. |
 | `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. |
 
 > [!TIP]
@@ -133,6 +142,8 @@ socket, and never owns it.
   Linux unless `NICELY_CGROUP=0`, its own systemd user scope; a newer default `nicely` from
   `mise which nicely` if there is one; the server auto-start flags above). Exit `0` once it answers,
   else print the error and exit `1`.
+- With `supervised` set (`config.toml` or `NICELY_SUPERVISED=1`), it never starts one: it exits `0`
+  if a server answers, else prints why and exits `1`.
 - Governing doesn't matter: it starts a server even when `NICELY`/`govern` leave governing off,
   as `nicely status` and `nicely top` reach the server whatever it says.
 
@@ -250,10 +261,10 @@ copy into its prompt, without writing any files.
 | Code | Meaning |
 |---|---|
 | `0` | Success (or wrapped command exited `0`). |
-| `1` | `nicely ensure` could not start a server. |
+| `1` | `nicely ensure` could not start a server, or (supervised) found none. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
-| `75` | `nicely serve` found another server already holding `<sock>.lock`. |
+| `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `127` | Wrapped command could not be executed or spawned. |
 | `128 + sig` | Command terminated by signal `sig` (memory cap kills exit `137` if the command returned `0`, otherwise preserve its nonzero exit code). |
 
@@ -263,6 +274,7 @@ copy into its prompt, without writing any files.
 |---|---|---|
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
 | `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
+| `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
@@ -282,7 +294,7 @@ copy into its prompt, without writing any files.
 
 | Location | Contents |
 |---|---|
-| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern` and `serve` defaults (default `~/.config/nicely/config.toml`). |
+| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve` and `supervised` defaults (default `~/.config/nicely/config.toml`). |
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
 | `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay` (pruned after 14 days). |
