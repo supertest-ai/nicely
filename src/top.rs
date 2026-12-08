@@ -1613,6 +1613,7 @@ mod tests {
                 psi_cpu: Some(4.0),
                 pressure: "psi 0%".into(),
                 mem_backstop: false,
+                supervised: false,
                 head: Some(Head {
                     id: 13,
                     reservation_in_s: Some(42.0),

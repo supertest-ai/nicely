@@ -612,6 +612,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         psi_cpu: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
+        supervised: w.config.supervised,
         head,
         runs,
         running,
@@ -681,6 +682,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         load1: finite(w.machine.load1),
         psi_cpu_pct: w.machine.psi_cpu_pct.filter(|v| v.is_finite()),
         active_threads: threads.into_iter().collect(),
+        supervised: w.config.supervised,
     }
 }
 
@@ -696,7 +698,7 @@ pub fn format_status_text(w: &WorldState) -> String {
     let active_tasks = w.tasks.values().filter(|t| t.grant.is_some()).count();
     let waiting_tasks = w.tasks.len().saturating_sub(active_tasks);
     format!(
-        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}\n",
+        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}\n",
         w.pool_cpus,
         w.config.cpus_nominal,
         free_cpus,
@@ -705,6 +707,11 @@ pub fn format_status_text(w: &WorldState) -> String {
         waiting_tasks,
         w.reserved_mem_mb(),
         w.config.mem_budget_mb,
+        if w.config.supervised {
+            " supervised=1"
+        } else {
+            ""
+        },
     )
 }
 
@@ -1078,7 +1085,9 @@ pub fn project_effects(
         {
             let since = *w.idle_since_mono_ms.get_or_insert(w.now_mono_ms);
             let idle_ms = w.config.idle_exit_s.saturating_mul(1000);
-            let idle_expired = idle_ms > 0 && w.now_mono_ms.saturating_sub(since) >= idle_ms;
+            let idle_expired = !w.config.supervised
+                && idle_ms > 0
+                && w.now_mono_ms.saturating_sub(since) >= idle_ms;
             if (delta.socket_missing || idle_expired) && w.leave_in_flight.is_none() {
                 let op = w.alloc_op();
                 w.leave_in_flight = Some(op);
@@ -1097,7 +1106,14 @@ pub fn project_effects(
 
     // 8. Explicit `SHUTDOWN_IF_IDLE` requests (atomic Leave tied to OpId + requester).
     for &req_conn in &delta.leave_requests {
-        if w.is_idle() && sessions.non_exempt_count() == 0 && w.leave_in_flight.is_none() {
+        if w.config.supervised {
+            if let Some(conn) = req_conn {
+                effects.push(Effect::Send {
+                    conn,
+                    frame: ServerFrame::Supervised,
+                });
+            }
+        } else if w.is_idle() && sessions.non_exempt_count() == 0 && w.leave_in_flight.is_none() {
             let op = w.alloc_op();
             w.leave_in_flight = Some(op);
             w.pending_ops.insert(

@@ -228,13 +228,28 @@ pub struct MachineSample {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
 pub enum ServerFrame {
-    GrantTask { cpus: usize, mem_mb: usize },
-    GrantLease { tokens: usize, fifo_path: String },
-    Wait { line: String },
-    StatusText { body: String },
+    GrantTask {
+        cpus: usize,
+        mem_mb: usize,
+    },
+    GrantLease {
+        tokens: usize,
+        fifo_path: String,
+    },
+    Wait {
+        line: String,
+    },
+    StatusText {
+        body: String,
+    },
     Bye,
     Busy,
-    Err { message: String },
+    /// `SHUTDOWN_IF_IDLE` refused: a supervisor owns this server. Older wrappers read any reply
+    /// but `BYE` as "the server stays".
+    Supervised,
+    Err {
+        message: String,
+    },
 }
 
 impl ServerFrame {
@@ -248,6 +263,7 @@ impl ServerFrame {
             Self::StatusText { body } => body.clone(),
             Self::Bye => "BYE\n".into(),
             Self::Busy => "BUSY\n".into(),
+            Self::Supervised => "SUPERVISED\n".into(),
             Self::Err { message } => format!("ERR {message}\n"),
         }
     }
