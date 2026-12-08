@@ -427,6 +427,8 @@ pub struct MachineFacts {
     pub outside_ema: f64,
     pub competing_ema: f64,
     pub mem_avail_mb: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_mb: Option<usize>,
     pub mem_pressure: bool,
     pub pressure_label: String,
     pub load1: f64,
@@ -443,6 +445,7 @@ impl MachineFacts {
             outside_ema: 0.0,
             competing_ema: 0.0,
             mem_avail_mb: mem_budget_mb,
+            mem_ceiling_mb: None,
             mem_pressure: false,
             pressure_label: "normal".into(),
             load1: 0.0,
