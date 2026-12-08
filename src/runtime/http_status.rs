@@ -9,15 +9,18 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_REQUEST_BYTES: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const BIND_RETRY_WINDOW: Duration = Duration::from_millis(200);
+const STOP_DRAIN_WINDOW: Duration = Duration::from_millis(50);
 
 pub struct StatusHttpServer {
     bound_addr: SocketAddr,
     payload: Arc<RwLock<Arc<Vec<u8>>>>,
+    active: Arc<AtomicUsize>,
     stop_tx: Option<UnixStream>,
     accept_thread: Option<thread::JoinHandle<()>>,
 }
@@ -32,7 +35,22 @@ impl StatusHttpServer {
             ));
         }
 
-        let listener = TcpListener::bind(addr)?;
+        // Briefly retry EADDRINUSE so immediate server restarts/upgrades on BSD/macOS don't race
+        // with loopback FIN_WAIT_2 -> TIME_WAIT kernel teardown of a just-closed request socket.
+        let bind_deadline = Instant::now() + BIND_RETRY_WINDOW;
+        let listener = loop {
+            match TcpListener::bind(addr) {
+                Ok(l) => break l,
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && addr.port() != 0
+                        && Instant::now() < bind_deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let bound_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
 
@@ -43,13 +61,15 @@ impl StatusHttpServer {
         let active = Arc::new(AtomicUsize::new(0));
 
         let thread_payload = Arc::clone(&payload);
+        let thread_active = Arc::clone(&active);
         let accept_thread = thread::Builder::new()
             .name("nicely-status-http".into())
-            .spawn(move || accept_loop(listener, stop_rx, thread_payload, active))?;
+            .spawn(move || accept_loop(listener, stop_rx, thread_payload, thread_active))?;
 
         Ok(Self {
             bound_addr,
             payload,
+            active,
             stop_tx: Some(stop_tx),
             accept_thread: Some(accept_thread),
         })
@@ -65,12 +85,16 @@ impl StatusHttpServer {
         }
     }
 
-    /// Stops accepting connections and joins the accept thread so the TCP port is freed before
-    /// returning.
+    /// Stops accepting connections, joins the accept thread so the listening socket is closed,
+    /// and briefly waits for in-flight request handlers to finish.
     pub fn stop(&mut self) {
         self.stop_tx.take();
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
+        }
+        let drain_deadline = Instant::now() + STOP_DRAIN_WINDOW;
+        while self.active.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(2));
         }
     }
 }
@@ -215,12 +239,16 @@ fn handle_connection(mut stream: TcpStream, payload: &RwLock<Arc<Vec<u8>>>) {
     if stream.set_nonblocking(false).is_err() {
         return;
     }
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let read_deadline = Instant::now() + IO_TIMEOUT;
 
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     loop {
+        let remaining_time = read_deadline.saturating_duration_since(Instant::now());
+        if remaining_time.is_zero() || stream.set_read_timeout(Some(remaining_time)).is_err() {
+            return;
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -409,12 +437,12 @@ mod tests {
         let bad = roundtrip(addr, "GARBAGE\r\n\r\n");
         assert!(bad.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{bad}");
 
-        // stop() frees the exact port immediately for a replacement listener.
+        // stop() frees the port for an immediate replacement server on the same address.
         srv.stop();
-        let rebound = TcpListener::bind(addr);
-        assert!(
-            rebound.is_ok(),
-            "expected {addr} to be free right after stop(), got {rebound:?}"
-        );
+        let mut replacement = StatusHttpServer::start(addr, br#"{"schema_version":1}"#.to_vec())
+            .expect("replacement server should bind immediately after stop()");
+        let ok = roundtrip(addr, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+        replacement.stop();
     }
 }

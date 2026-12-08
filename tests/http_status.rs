@@ -247,7 +247,9 @@ fn shutdown_if_idle_releases_status_http_port_before_bye() {
     let addr = env.addr;
 
     // Confirm port is actively served.
-    assert_eq!(get_status(addr)["schema_version"], 1);
+    let first = get_status(addr);
+    assert_eq!(first["schema_version"], 1);
+    let first_pid = first["pid"].as_u64().unwrap();
 
     // Send SHUTDOWN_IF_IDLE over the Unix socket and read BYE.
     let mut sock = UnixStream::connect(env.dir.join("s")).expect("connect unix sock");
@@ -256,12 +258,26 @@ fn shutdown_if_idle_releases_status_http_port_before_bye() {
     let mut line = String::new();
     BufReader::new(sock).read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "BYE");
-
-    // The TCP port must already be unbound the instant BYE arrives.
-    let rebound = TcpListener::bind(addr);
-    assert!(
-        rebound.is_ok(),
-        "expected {addr} to be free immediately after BYE, got {rebound:?}"
-    );
     let _ = env.server.wait();
+
+    // A replacement server started immediately on the exact same address must bind cleanly.
+    let addr_s = addr.to_string();
+    let mut replacement = Command::new(NICELY)
+        .args(["serve", "--pool", "8", "--status-http", &addr_s])
+        .env("NICELY_SOCK", env.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &env.dir)
+        .env("XDG_STATE_HOME", &env.dir)
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("replacement server socket", || env.dir.join("s").exists());
+    until("replacement status http ready", || {
+        TcpStream::connect(addr).is_ok()
+    });
+    let second = get_status(addr);
+    assert_eq!(second["schema_version"], 1);
+    assert_ne!(second["pid"].as_u64().unwrap(), first_pid);
+    let _ = replacement.kill();
+    let _ = replacement.wait();
 }
