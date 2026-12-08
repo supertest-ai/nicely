@@ -12,9 +12,15 @@ memory limits, handles nested tasks, and uses its 0.6.0 pure-step engine.
 Every governed task receives a fixed grant of CPUs and memory before it starts, and keeps that grant
 until it exits:
 
-- **Linux (systemd user scopes):** Each top-level task runs inside a `systemd-run --user --scope`
-  unit with `CPUQuota = cpus * 100%` (unless `NICELY_CPU_LIMIT=none`), `MemoryMax = max(1.5 × grant,
-  grant + 256 MB)`, and `MemorySwapMax = 0`. `nicely` also hides the user D-Bus session bus from the
+- **Linux (systemd user slices):** Each top-level task runs inside a `systemd-run --user --scope`
+  unit in a transient slice of its own, `nicely_<pid>.slice`, with `CPUQuota = cpus * 100%` (unless
+  `NICELY_CPU_LIMIT=none`), `MemoryMax = max(1.5 × grant, grant + 256 MB)`, and `MemorySwapMax = 0`.
+  The limits hold for everything in the slice: the task's own processes, and containers it starts
+  with `--cgroup-parent "$NICELY_CGROUP_PARENT"`. The task's history reads the slice's
+  `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
+  exits the wrapper stops the slice, and anything still running in it. (A wrapper that is killed
+  with `SIGKILL` leaves its slice, limited, until it is stopped by hand.) Without `busctl` the limits
+  go on the scope. `nicely` also hides the user D-Bus session bus from the
   command (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`) so tools like Chromium cannot move
   themselves into a separate scope to escape limits. Past `MemoryMax`, the kernel OOM-kills inside
   the task and `nicely` prints why:

@@ -97,6 +97,33 @@ To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{
 
 - Always (both governed and off paths): `NICELY_CPUS`, `NICELY_WORKERS`, `NICELY_MEM_MB`.
 - When governed: `NICELY=1`, `NICELY_GROUP`, `NICELY_PARENT`, and `NICELY_PARENT_START`.
+- When governed on Linux in a systemd slice: `NICELY_CGROUP_PARENT` (below).
+
+**Docker and other daemons (Linux):** a container is started by `dockerd`, not by `CMD`, so it
+runs outside the task's cgroup: unlimited and unmeasured. A governed top-level task on Linux gets
+`NICELY_CGROUP_PARENT`, the name of its systemd slice (`nicely_<pid>.slice`), which holds the
+grant's `CPUQuota`, `MemoryMax` and `MemorySwapMax` and `CMD`'s scope. Hand it to Docker and the
+container is capped by the task's grant, counted in its history and by the server as the task's
+CPU, and stopped with the slice when `CMD` exits:
+
+```sh
+docker create --cgroup-parent "$NICELY_CGROUP_PARENT" ...   # or docker run
+```
+
+With testcontainers, pass it as the container's `cgroup_parent` (the Docker API's
+`HostConfig.CgroupParent`) when the variable is set.
+
+Limits:
+
+- Only rootless Docker with the systemd cgroup driver (the default on cgroup v2) reaches the slice,
+  because the slice belongs to the user's systemd manager. Rootful Docker hands the name to the
+  system manager, which makes an unrelated, unlimited slice of that name.
+- `docker buildx` / BuildKit builds are not covered: they run inside the daemon, not in a container
+  you create.
+- The variable is unset on macOS, with `NICELY_CGROUP=0`, and when there is no systemd user
+  manager.
+- A nested task inherits its parent's value. Its containers then count in the parent's grant, like
+  the rest of the nested task's work.
 
 **When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
 `available_cpus` for open-ended `A..` / `A..all`; `min(off_cpus, available_cpus)` with `--off-cpus`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,
@@ -280,7 +307,8 @@ copy into its prompt, without writing any files.
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
 | `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
 | `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
-| `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task scopes (relying on worker counts alone). |
+| `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
+| `NICELY_CGROUP_PARENT` | Exported to `CMD` (Linux) | The task's systemd slice, for `docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`, so containers are capped by and counted in the task's grant. See "Docker and other daemons". |
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |
 | `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |

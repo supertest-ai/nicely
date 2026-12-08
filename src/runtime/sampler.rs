@@ -378,6 +378,7 @@ struct PrevSnapshot {
     busy: f64,
     table: HashMap<ProcKey, ProcEntry>,
     yielding: crate::Yields,
+    slices: HashMap<ProcKey, u64>,
 }
 
 impl Sampler {
@@ -394,6 +395,12 @@ impl Sampler {
 
         let cur_busy = crate::machine_busy();
         let cur_table = full_proc_table();
+        #[cfg(target_os = "linux")]
+        let cur_slices = task_slice_usec(roots, Path::new("/sys/fs/cgroup"), unsafe {
+            libc::getuid()
+        });
+        #[cfg(not(target_os = "linux"))]
+        let cur_slices = HashMap::new();
         let mut union_cur: HashSet<ProcKey> = HashSet::new();
         let mut per_root_cur: Vec<(SampleRoot, HashSet<ProcKey>)> = Vec::new();
         for r in roots {
@@ -438,7 +445,6 @@ impl Sampler {
                 }
                 let ours_cpu_s =
                     reconcile_set_cpu(&prev.table, &cur_table, &union_prev, &union_cur);
-                let ours_cores = (ours_cpu_s / dt_s).max(0.0);
                 let yielding_cores = crate::yielding_rate(&prev.yielding, &cur_yielding, dt_s);
 
                 // Per-root usage + overlap detection (ADR §5 P2 #5).
@@ -464,6 +470,8 @@ impl Sampler {
                         overlaps_surviving_root: overlaps,
                     });
                 }
+                let slice_ms = add_slice_cpu(roots, &mut per_root, &prev.slices, &cur_slices);
+                let ours_cores = ((ours_cpu_s + slice_ms as f64 / 1000.0) / dt_s).max(0.0);
 
                 (
                     dt_ms,
@@ -480,6 +488,7 @@ impl Sampler {
             busy: cur_busy,
             table: cur_table,
             yielding: cur_yielding,
+            slices: cur_slices,
         });
 
         let (mem_total_mb, mem_avail_mb) = crate::mem_mb();
@@ -542,18 +551,64 @@ fn linux_host_mem_scarce(mem_total_mb: usize, mem_avail_mb: usize) -> bool {
     (mem_avail_mb as u128) * 100 < (mem_total_mb as u128) * LINUX_HOST_MEM_RESERVE_PCT
 }
 
-/// True for a `nicely` task scope directory name (`nicely-<wrapper_pid>.scope`).
-/// Excludes server scopes (`nicely-serve-<pid>.scope`) and sibling cgroups (`app-t3code.slice`).
+/// True for a `nicely` task's cgroup directory name: its slice (`nicely_<wrapper_pid>.slice`),
+/// else its scope (`nicely-<wrapper_pid>.scope`). Excludes server scopes
+/// (`nicely-serve-<pid>.scope`) and sibling cgroups (`app-t3code.slice`).
 #[cfg(any(target_os = "linux", test))]
 fn is_nicely_task_scope(name: &str) -> bool {
     name.strip_prefix("nicely-")
         .and_then(|rest| rest.strip_suffix(".scope"))
+        .or_else(|| name.strip_prefix("nicely_")?.strip_suffix(".slice"))
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Extracts the `nicely-<pid>.scope` cgroup directory from `/proc/<pid>/cgroup` (cgroup v2 `0::`
-/// line), anchored at `cgroup_root`. Returns `None` if the process is not inside a `nicely` task
-/// scope so sibling cgroups (e.g. `app-t3code.slice`) are never read.
+/// CPU time (µs) so far of each task's slice (`nicely_<wrapper_pid>.slice`, Linux), by its wrapper.
+/// The slice holds the task's scope and work it handed to a daemon (a container given
+/// `--cgroup-parent`), which its process tree doesn't show. A wrapper from before task slices makes none.
+#[cfg(any(target_os = "linux", test))]
+fn task_slice_usec(roots: &[SampleRoot], cgroup_root: &Path, uid: u32) -> HashMap<ProcKey, u64> {
+    roots
+        .iter()
+        .filter(|r| matches!(r.id, crate::engine::types::OwnerId::Task(_)))
+        .filter_map(|r| {
+            let k = r.root_proc?;
+            let stat =
+                std::fs::read_to_string(task_slice_dir(cgroup_root, uid, k.pid).join("cpu.stat"))
+                    .ok()?;
+            let usec = stat
+                .lines()
+                .find_map(|l| l.strip_prefix("usage_usec ")?.parse().ok())?;
+            Some((k, usec))
+        })
+        .collect()
+}
+
+/// Adds to each root what its task slice used beyond its process tree since the last sample (a
+/// slice new since then counts from zero); returns the total added (ms). The tree is in the slice,
+/// so the larger of the two is the task's.
+fn add_slice_cpu(
+    roots: &[SampleRoot],
+    per_root: &mut [RootUsage],
+    prev: &HashMap<ProcKey, u64>,
+    cur: &HashMap<ProcKey, u64>,
+) -> u64 {
+    let mut added = 0;
+    for (r, u) in roots.iter().zip(per_root) {
+        let Some(&now) = r.root_proc.and_then(|k| cur.get(&k)) else {
+            continue;
+        };
+        let before = r.root_proc.and_then(|k| prev.get(&k)).copied().unwrap_or(0);
+        let extra = (now.saturating_sub(before) / 1000).saturating_sub(u.cpu_ms);
+        u.cpu_ms += extra;
+        added += extra;
+    }
+    added
+}
+
+/// Extracts a task's cgroup directory from `/proc/<pid>/cgroup` (cgroup v2 `0::` line), anchored at
+/// `cgroup_root`: its `nicely_<pid>.slice`, else its `nicely-<pid>.scope`. Returns `None` if the
+/// process is not inside a `nicely` task cgroup so sibling cgroups (e.g. `app-t3code.slice`) are
+/// never read.
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> Option<PathBuf> {
     let rel = cgroup_text
@@ -575,14 +630,30 @@ fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> O
     None
 }
 
+/// The cgroup directory of the task slice the wrapper with pid `wrapper_pid` makes, under the user's
+/// systemd manager. The wrapper and the server both find it here: no message carries it.
+pub(crate) fn task_slice_dir(
+    cgroup_root: &std::path::Path,
+    uid: u32,
+    wrapper_pid: i32,
+) -> std::path::PathBuf {
+    cgroup_root
+        .join("user.slice")
+        .join(format!("user-{uid}.slice"))
+        .join(format!("user@{uid}.service"))
+        .join(format!("nicely_{wrapper_pid}.slice"))
+}
+
+/// The task's slice, else (no slice: busctl missing, or an older wrapper) its scope.
 #[cfg(any(target_os = "linux", test))]
 fn user_task_scope_path(cgroup_root: &Path, uid: u32, wrapper_pid: i32) -> Option<PathBuf> {
     (wrapper_pid > 0).then(|| {
-        cgroup_root
-            .join("user.slice")
-            .join(format!("user-{uid}.slice"))
-            .join(format!("user@{uid}.service"))
-            .join("app.slice")
+        let slice = task_slice_dir(cgroup_root, uid, wrapper_pid);
+        if slice.exists() {
+            return slice;
+        }
+        slice
+            .with_file_name("app.slice")
             .join(format!("nicely-{wrapper_pid}.scope"))
     })
 }
@@ -888,6 +959,15 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             Some(root.join("custom.slice/nicely-99.scope"))
         );
 
+        // A task in a slice of its own: the slice, where its containers' pressure shows too.
+        assert_eq!(
+            parse_proc_cgroup_v2_nicely_scope(
+                "0::/user.slice/user-1000.slice/user@1000.service/nicely_4242.slice/nicely-4242.scope\n",
+                root,
+            ),
+            Some(root.join("user.slice/user-1000.slice/user@1000.service/nicely_4242.slice"))
+        );
+
         // Sibling slices, server scopes, invalid names, and path traversal are rejected.
         for rejected in [
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/t3.scope\n",
@@ -904,6 +984,78 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 "should reject {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    fn cpu_in_a_tasks_slice_beyond_its_tree_counts_for_the_task() {
+        use crate::engine::types::{LeaseId, OwnerId, TaskId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp
+            .path()
+            .join("user.slice/user-1000.slice/user@1000.service");
+        let key = |pid| ProcKey {
+            pid,
+            start_time: pid as u64,
+        };
+        let root = |id, pid| SampleRoot {
+            id,
+            pgid: None,
+            root_proc: Some(key(pid)),
+        };
+        // Task 1 hands work to a container in its slice; task 2's slice holds only its tree; task 3
+        // has no slice (cgroups turned off); a lease's wrapper pid has a stray slice, never counted.
+        let roots = [
+            root(OwnerId::Task(TaskId(1)), 101),
+            root(OwnerId::Task(TaskId(2)), 102),
+            root(OwnerId::Task(TaskId(3)), 103),
+            root(OwnerId::Lease(LeaseId(1)), 104),
+        ];
+        let stat = |pid: i32, usec: u64| {
+            let d = user.join(format!("nicely_{pid}.slice"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(
+                d.join("cpu.stat"),
+                format!("usage_usec {usec}\nuser_usec 0\nsystem_usec 0\n"),
+            )
+            .unwrap();
+        };
+        stat(101, 1_000_000);
+        stat(102, 1_000_000);
+        stat(104, 1_000_000);
+        let prev = task_slice_usec(&roots, tmp.path(), 1000);
+        stat(101, 3_500_000);
+        stat(102, 1_200_000);
+        stat(104, 9_000_000);
+        let cur = task_slice_usec(&roots, tmp.path(), 1000);
+
+        let usage = |id, cpu_ms| RootUsage {
+            id,
+            cpu_ms,
+            rss_kb: 0,
+            overlaps_surviving_root: false,
+        };
+        let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 300)).collect();
+        let added = add_slice_cpu(&roots, &mut per_root, &prev, &cur);
+
+        assert_eq!(
+            per_root[0].cpu_ms, 2_500,
+            "the slice's 2.5 s, tree included"
+        );
+        assert_eq!(
+            per_root[1].cpu_ms, 300,
+            "the tree measured more than its slice"
+        );
+        assert_eq!(per_root[2].cpu_ms, 300);
+        assert_eq!(per_root[3].cpu_ms, 300);
+        assert_eq!(added, 2_200);
+
+        // A slice that appeared since the last sample counts from zero.
+        stat(103, 700_000);
+        let cur = task_slice_usec(&roots, tmp.path(), 1000);
+        let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 0)).collect();
+        add_slice_cpu(&roots, &mut per_root, &prev, &cur);
+        assert_eq!(per_root[2].cpu_ms, 700);
     }
 
     #[test]
@@ -1012,6 +1164,27 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         assert_eq!(
             max_active_nicely_scope_psi(&active, &proc_root, &cg_root, uid),
             Some(28.75)
+        );
+
+        // 5. A task in a slice of its own, pgid not yet reported: found by its wrapper pid, with
+        // the pressure of everything in the slice.
+        write_file(
+            cg_root.join(
+                "user.slice/user-1000.slice/user@1000.service/nicely_1013.slice/memory.pressure",
+            ),
+            "some avg10=33.25 avg60=10.00 avg300=2.00 total=600\n",
+        );
+        let sliced = [SampleRoot {
+            id: OwnerId::Task(TaskId(13)),
+            pgid: None,
+            root_proc: Some(ProcKey {
+                pid: 1013,
+                start_time: 13,
+            }),
+        }];
+        assert_eq!(
+            max_active_nicely_scope_psi(&sliced, &proc_root, &cg_root, uid),
+            Some(33.25)
         );
     }
 }
