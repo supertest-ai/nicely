@@ -103,7 +103,15 @@ tasks:
     command: nicely --cpus 1.. --mem-per-worker 500M -- cargo build -j {cpus}
   typecheck:
     command: nicely --cpus 1 --mem 800M -- tsc --noEmit
+  image:
+    command: nicely --cpus 4 --mem 4G --unmeasured -- docker build -t app .
 ```
+
+`--unmeasured` marks a task whose real work runs where nicely can't measure it, such as a
+`docker build` or a container left outside its slice, whose work runs in the Docker daemon. Such a
+task is granted exactly what it declares: the top of `--cpus` and its `--mem` / `--mem-per-worker`,
+with no history applied, since history would measure only the client. Its runs are still recorded,
+marked so they never size the task's measured runs.
 
 To adopt an existing repository's tasks (mise, Make, moon, `package.json`, or shell scripts) and
 pick flags consistently, see the bundled agent skill
@@ -249,12 +257,13 @@ When governing is on:
 3. **Jobserver leases** (`nicely run -n N -- CMD`) share the same unified server queue and millicore
    pool when run at top level, or create a private jobserver FIFO inside a live governed task.
 4. **Enforcement** keeps each task inside its grant: on Linux, each top-level task runs in a systemd
-   user slice of its own (`CPUQuota` and `MemoryMax` with swap off). The slice also caps rootless
+   user slice of its own (`CPUQuota`, and `MemoryMax` with swap off for a task that declared
+   memory; history only sizes the charge of one that didn't). The slice also caps rootless
    Docker containers given `--cgroup-parent "$NICELY_CGROUP_PARENT"` (see
    [the reference](docs/reference.md)). On macOS, a 200 ms watchdog enforces the same memory cap
-   (`max(1.5× grant, grant + 256 MB)`). If a wrapper dies unexpectedly, the server reclaims its
+   (`max(1.5× grant, grant + 256 MB)`), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
    grant when the socket closes and stops the task's process group. On Linux the task's slice, and
-   any container in it, keeps running within its limits until it is stopped by hand.
+   any container in it, keeps running within its limits until the next server start stops it.
 
 ```mermaid
 flowchart LR
@@ -282,7 +291,8 @@ flowchart LR
 ## Compatibility and threat model
 
 - **Additive-only task syntax, forever.** The task-side syntax (`--cpus`, `--mem-per-worker`,
-  `--mem`, `--class`, `--key`, `--`, and `{cpus}`, `{workers}`, `{mem}`) only ever grows. Task
+  `--mem`, `--class`, `--key`, `--unmeasured`, `--`, and `{cpus}`, `{workers}`, `{mem}`) only ever
+  grows. Task
   definitions committed on older branches keep working with newer binaries, and older binaries
   stay safe when governing is off. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Per-user threat model.** `nicely` governs one user's own tasks; it is not a security boundary

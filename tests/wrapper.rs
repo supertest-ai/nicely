@@ -615,17 +615,12 @@ fn history_runs(
 }
 
 #[test]
-fn memory_history_replaces_the_declaration_within_a_few_runs() {
+fn memory_history_raises_the_declaration_but_never_lowers_it() {
     let e = Env::new("hist", &["--pool", "4", "--mem-budget", "8000"]);
-    // Over-declared (1 GB per worker, really ~200 MB): the grant comes down to the measured peak.
+    // Over-declared (1 GB per worker, really ~200 MB): the declaration stands, run after run.
     let r = history_runs(&e, "over", "1G", 200, 3, true);
     assert!(r.iter().all(|x| x.1), "{r:?}");
-    assert_eq!(r[0].0, 1024, "cold start uses the declaration: {r:?}");
-    assert!(
-        (200..=400).contains(&r[1].0),
-        "then the measured peak plus headroom: {r:?}"
-    );
-    assert!(r[2].0.abs_diff(r[1].0) * 5 <= r[1].0, "converged: {r:?}");
+    assert!(r.iter().all(|x| x.0 == 1024), "{r:?}");
     // Under-declared (50 MB, really ~600 MB, over the 306 MB cap): killed once (it holds its
     // memory until the watchdog sees it), then it fits and converges on the measured peak.
     let mut r = history_runs(&e, "under", "50M", 600, 1, false);
@@ -677,6 +672,94 @@ fn the_watchdog_kills_a_task_over_its_memory_cap_and_says_so() {
     // And the history records a killed run, so the next run asks for more.
     let h = history(&e, "wd");
     assert!(h.len() == 1 && h[0].ends_with(" killed"), "history: {h:?}");
+}
+
+#[test]
+fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_it() {
+    // A `docker build` measures only the client: its history may say a few MB while the build it
+    // asked for uses gigabytes. Without a declaration, history is a charge, not a limit.
+    let e = Env::new("nodecl", &["--pool", "2", "--mem-budget", "4000"]);
+    let cgroups: &[&str] = if cfg!(target_os = "linux") {
+        &["0", "1"] // the watchdog, then the scope or slice
+    } else {
+        &["0"]
+    };
+    for cgroup in cgroups {
+        let key = format!("nodecl-{cgroup}");
+        let run = |code: &str| {
+            e.nicely(&[
+                "--cpus",
+                "1",
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                &format!("echo {{mem}} >> m-{key}; exec python3 -c \"{code}\""),
+            ])
+            .env("NICELY_CGROUP", cgroup)
+            .output()
+            .unwrap()
+        };
+        // A small first run: history now sizes the task at a few tens of MB.
+        assert!(run(&hog(30, 0.5)).status.success());
+        // Then it uses far more than any cap on that grant would allow.
+        let out = run(&hog(600, 0.5));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "NICELY_CGROUP={cgroup}: {err}");
+        assert!(!err.contains("killed"), "NICELY_CGROUP={cgroup}: {err}");
+        let grants: Vec<u64> = e
+            .read(&format!("m-{key}"))
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect();
+        assert!(
+            grants[1] > 0 && grants[1] < 600,
+            "charged what history measured: {grants:?}"
+        );
+        let h = history(&e, &key);
+        assert!(!h[1].ends_with(" killed"), "history: {h:?}");
+    }
+}
+
+#[test]
+fn an_unmeasured_task_is_granted_what_it_declared_whatever_its_history_says() {
+    // Its real work runs elsewhere (a `docker build`, in the daemon): what nicely measured of it
+    // neither sizes nor narrows it, and doesn't size the task's measured runs either.
+    let e = Env::new(
+        "unmeas",
+        &["--pool", "8", "--mem-budget", "4000", "--sched", "group"],
+    );
+    let run = |flags: &[&str], mb: u32, f: &str| {
+        let mut args = vec!["--cpus", "2..8", "--key", "u"];
+        args.extend(flags);
+        let script = format!(
+            "echo {{cpus}} {{mem}} > {f}; exec python3 -c \"{}\"",
+            hog(mb, 0.3)
+        );
+        args.extend(["--", "sh", "-c", &script]);
+        let out = e.nicely(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Vec<u64> = e
+            .read(f)
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        (got[0], got[1])
+    };
+    // A measured run that declared no memory (so no cap): 300 MB, next to no CPU at 8 workers.
+    assert_eq!(run(&[], 300, "a").0, 8);
+    // Unmeasured: its whole declared width and memory, though history says 2 CPUs and more memory.
+    assert_eq!(run(&["--mem", "1G", "--unmeasured"], 900, "b"), (8, 1024));
+    // A measured run again: sized by the measured run alone (2 CPUs, the 300 MB), not the
+    // unmeasured one's 900 MB.
+    let (cpus, mem) = run(&[], 300, "c");
+    assert_eq!(cpus, 2);
+    assert!((300..900).contains(&mem), "{mem} MB");
 }
 
 /// The lines of the memory/duration history the wrapper keeps for `key` under the test's state dir.
@@ -2091,6 +2174,14 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
         cpu + 50 >= svc,
         "recorded {cpu} ms, the service used {svc} ms"
     );
+    // So is the most it kept busy at once, which sizes its width (`history::cap`): about the one
+    // core it was held to, though the task's own processes kept none busy.
+    let peak_mc: u64 = line
+        .split_whitespace()
+        .nth(4)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no peak in {line:?}"));
+    assert!(peak_mc >= 500, "recorded a peak of {peak_mc} mc: {line:?}");
 }
 
 #[cfg(target_os = "linux")]

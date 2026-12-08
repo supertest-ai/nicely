@@ -118,6 +118,9 @@ pub fn serve(
     }
     lock.set_len(0)?;
     write!(lock, "{}", std::process::id())?;
+    if cfg!(target_os = "linux") {
+        thread::spawn(crate::wrapper::sweep_stale_slices);
+    }
 
     let _ = std::fs::remove_file(&sock);
 

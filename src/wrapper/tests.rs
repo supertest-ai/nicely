@@ -56,6 +56,7 @@ fn a_processs_own_peak_outlasts_the_memory_it_freed() {
 fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
     let run = |workers, mb, killed| history::Run {
         failed: false,
+        unmeasured: false,
         cpu_ms: None,
         peak_mc: None,
         workers,
@@ -84,9 +85,48 @@ fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
 }
 
 #[test]
+fn history_raises_a_declaration_but_never_lowers_it() {
+    let run = |mb| history::Run {
+        failed: false,
+        unmeasured: false,
+        cpu_ms: None,
+        peak_mc: None,
+        workers: 1,
+        mb,
+        killed: false,
+        dur_ms: 0,
+    };
+    let declared = |mem_fixed, mem_per_worker| Want {
+        cpu_min: 1,
+        cpu_max: 1,
+        mem_per_worker,
+        mem_fixed,
+    };
+    // Over-declared: it measured less than it declared, and still asks for all of it.
+    for want in [declared(0, 1024), declared(2048, 0), declared(2048, 1024)] {
+        assert_eq!(sized(want, &[run(200)]).0, want, "{want:?}");
+    }
+    // Under-declared: raised to what history says it needs.
+    let h = [run(600)];
+    for want in [declared(0, 50), declared(50, 0)] {
+        let (got, est) = sized(want, &h);
+        let asked = got.mem_per_worker.max(got.mem_fixed);
+        assert_eq!(Some(asked), est, "{want:?}");
+        assert!(asked >= 600, "{got:?}");
+    }
+    // Declared nothing (0): sized from history all the same, so it's charged for what it uses.
+    let (got, est) = sized(declared(0, 0), &h);
+    assert_eq!((Some(got.mem_fixed), got.mem_per_worker), (est, 0));
+    assert!(got.mem_fixed >= 600, "{got:?}");
+    // No history: the declaration as it is.
+    assert_eq!(sized(declared(0, 1024), &[]), (declared(0, 1024), None));
+}
+
+#[test]
 fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
     let run = |workers, mb, failed| history::Run {
         failed,
+        unmeasured: false,
         cpu_ms: None,
         peak_mc: None,
         workers,
@@ -121,6 +161,7 @@ fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
 fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
     let run = |workers, mb, killed| history::Run {
         failed: false,
+        unmeasured: false,
         cpu_ms: None,
         peak_mc: None,
         workers,
@@ -162,6 +203,7 @@ fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
 fn expected_duration_is_the_longest_recent_clean_run() {
     let run = |dur_ms, killed| history::Run {
         failed: false,
+        unmeasured: false,
         cpu_ms: None,
         peak_mc: None,
         workers: 1,
@@ -194,6 +236,7 @@ fn expected_duration_is_the_longest_recent_clean_run() {
 fn history_learns_average_cores_as_cpu_time_over_wall_time_plus_a_quarter() {
     let run = |dur_ms, cpu_ms, killed| history::Run {
         failed: false,
+        unmeasured: false,
         workers: 7,
         mb: 100,
         killed,
@@ -232,6 +275,7 @@ fn history_learns_average_cores_as_cpu_time_over_wall_time_plus_a_quarter() {
 fn peaked(workers: usize, peak_mc: u64) -> history::Run {
     history::Run {
         failed: false,
+        unmeasured: false,
         workers,
         mb: 100,
         killed: false,
@@ -302,6 +346,7 @@ fn history_lines_carry_the_peak_after_the_cpu_time() {
 fn history_splits_each_run_into_serial_time_parallel_work_and_spread() {
     let run = |workers, dur_ms, cpu_ms, peak_mc| history::Run {
         failed: false,
+        unmeasured: false,
         workers,
         mb: 100,
         killed: false,
@@ -353,6 +398,15 @@ fn history_splits_each_run_into_serial_time_parallel_work_and_spread() {
 }
 
 #[test]
+fn an_unmeasured_run_is_recorded_as_such() {
+    // Last on the line, so an older binary reads the fields it knows.
+    let r = history::parse("8 900 5000 4000 3000 unmeasured").unwrap();
+    assert!(r.unmeasured && !r.killed && !r.failed);
+    assert_eq!((r.workers, r.mb, r.peak_mc), (8, 900, Some(3000)));
+    assert!(!history::parse("8 900 5000 4000 3000").unwrap().unmeasured);
+}
+
+#[test]
 fn a_run_that_failed_is_recorded_as_such() {
     // It leads the line, so an older binary, which reads its fields by position, skips it
     // rather than read it as a run that finished.
@@ -384,6 +438,7 @@ fn a_peak_window_counts_from_the_start() {
 fn duration_is_the_longest_run_that_finished() {
     let run = |dur_ms, killed| history::Run {
         failed: false,
+        unmeasured: false,
         workers: 2,
         mb: 100,
         killed,
@@ -628,4 +683,23 @@ fn ensure_starts_a_server_only_when_none_answers() {
     let gone = d.path().join("gone");
     let failed = ensure_with(&gone, || Err(io::Error::other("no server")));
     assert!(failed.is_err());
+}
+
+#[test]
+fn a_slice_is_stale_once_its_wrapper_is_gone() {
+    // 10: a live wrapper; 20: gone; 30: its pid now another program's.
+    let live = |pid| pid == 10;
+    let names = [
+        "nicely_10.slice",
+        "nicely_20.slice",
+        "nicely_30.slice",
+        "app.slice",
+        "nicely-40.scope",
+        "nicely_x.slice",
+        "nicely_0.slice",
+    ];
+    assert_eq!(
+        stale_slices(names, live),
+        ["nicely_20.slice", "nicely_30.slice"]
+    );
 }

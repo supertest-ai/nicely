@@ -1141,6 +1141,7 @@ fn the_server_reads_the_model_the_wrapper_sends() {
         mb: 100,
         killed: false,
         failed: false,
+        unmeasured: false,
         dur_ms,
         cpu_ms,
         peak_mc,

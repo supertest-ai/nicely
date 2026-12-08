@@ -67,7 +67,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **additive-only, forever**
@@ -77,9 +77,10 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 |---|---|---|
 | `--cpus N\|A..B\|A..\|A..all` | `1` | Whole CPU count (`4`, rigid), bounded work-conserving range (`2..6`), or open-ended range (`1..`, `1..all`) whose ceiling resolves to the machine's available CPUs (at least `A` when `A` exceeds available CPUs, matching `A..A`). Choose a bounded top near a known scaling knee, or use an open-ended range when the task scales to the machine. |
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
-| `--mem-per-worker SIZE` | `0` | Cold-start memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Replaced by measured history after a run completes. |
-| `--mem SIZE` | `0` | Cold-start fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. |
+| `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises it after a run completes, never lowers it. |
+| `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises it, never lowers it. |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
+| `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
 
 **Memory size syntax (`SIZE`):** `1.5G`, `450M`, `1024K`, or plain MB (`450`). Suffixes are
@@ -102,7 +103,8 @@ To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{
 **Docker and other daemons (Linux):** a container is started by `dockerd`, not by `CMD`, so it
 runs outside the task's cgroup: unlimited and unmeasured. A governed top-level task on Linux gets
 `NICELY_CGROUP_PARENT`, the name of its systemd slice (`nicely_<pid>.slice`), which holds the
-grant's `CPUQuota`, `MemoryMax` and `MemorySwapMax` and `CMD`'s scope. Hand it to Docker and the
+grant's `CPUQuota`, `MemoryMax` and `MemorySwapMax` (the memory limits only if the task declared
+memory) and `CMD`'s scope. Hand it to Docker and the
 container is capped by the task's grant, counted in its history and by the server as the task's
 CPU, and stopped with the slice when `CMD` exits:
 
