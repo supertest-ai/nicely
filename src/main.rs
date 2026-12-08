@@ -718,6 +718,10 @@ fn usage() -> ! {
     exit(64)
 }
 
+fn should_handoff_top(my_ver: &str, server: &identity::Identity) -> bool {
+    server.protocol != identity::PROTOCOL || identity::newer(&server.version, my_ver)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
@@ -835,9 +839,18 @@ fn main() {
             exit(run(n, &options.class, machine_cpus, &options.command))
         }
         // The server's own binary reads its state: it speaks that server's protocol.
-        Some("status" | "top")
+        // For `top`, stay in the newer binary when the server speaks the same protocol so UI
+        // improvements work even while an older server is still busy.
+        Some("status")
             if std::env::var_os("NICELY_HANDOFF").is_none()
                 && let Some(id) = wrapper::other_server(&sock_path()) =>
+        {
+            exit(wrapper::exec_server_binary(&id))
+        }
+        Some("top")
+            if std::env::var_os("NICELY_HANDOFF").is_none()
+                && let Some(id) = wrapper::other_server(&sock_path())
+                && should_handoff_top(&identity::current_version(), &id) =>
         {
             exit(wrapper::exec_server_binary(&id))
         }

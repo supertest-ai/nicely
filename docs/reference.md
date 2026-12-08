@@ -138,8 +138,10 @@ terminal's named palette so light and dark themes both read cleanly.
 
 ### `nicely status [--brief|--json]`
 
-Both `nicely status` and `nicely top` check the socket's identity file and hand off to the running
-server's executable if it differs, so they always speak the running server's exact format.
+`nicely status` checks the socket's identity file and hands off to the running server's executable
+if it differs, so it always speaks the running server's exact format. `nicely top` hands off only on
+a protocol mismatch or when the running server is newer than `nicely top`, so a newer `nicely top`
+keeps its UI features against a busy older server and flags the server version in the title bar.
 
 - **`nicely status`** prints one line from the server plus this shell's governing state:
 
