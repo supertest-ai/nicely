@@ -1,4 +1,4 @@
-//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... {cpus}`
+//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--unmeasured] -- CMD... {cpus}`
 //!
 //! Asks the lease server for CPUs and memory and blocks until at least the minimum fits. It runs CMD
 //! with the grant substituted (`{cpus}`, `{workers}`, `{mem}` in MB; also NICELY_CPUS, NICELY_WORKERS,
@@ -124,7 +124,7 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -246,6 +246,10 @@ struct TaskOptions {
     class: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     key: Option<String>,
+    /// Its real work runs where nicely can't measure it (a `docker build`'s, in the daemon): it's
+    /// granted its declaration at its whole width, and its history sizes nothing.
+    #[arg(long)]
+    unmeasured: bool,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -288,6 +292,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if !crate::config::current().0 {
         return run_off(&want, off_cpus, machine_cpus, cmd);
     }
+    let unmeasured = options.unmeasured;
+    if unmeasured {
+        want.cpu_min = want.cpu_max;
+    }
     // Governed, maybe by the config file: tell a server binary we hand off to and the wrappers in
     // CMD, which may be older versions that read only NICELY. (No threads yet.)
     unsafe { std::env::set_var("NICELY", "1") };
@@ -301,8 +309,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Memory: what it declared, raised to what this task measured on its recent runs.
     let key = key.or(moon_target).unwrap_or_else(|| cmd.join(" "));
     let hist = history::load(&key);
+    // What ran here of an unmeasured run says nothing of its work: its runs size nothing, and an
+    // unmeasured task is sized by nothing. (Wall time is wall time: its duration still counts.)
+    let measured: Vec<history::Run> = if unmeasured {
+        vec![]
+    } else {
+        hist.iter().filter(|r| !r.unmeasured).copied().collect()
+    };
     let hist_mb;
-    (want, hist_mb) = sized(want, &hist);
+    (want, hist_mb) = sized(want, &measured);
 
     let group = std::env::var("NICELY_GROUP")
         .ok()
@@ -379,10 +394,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 if scoped { "cgroup" } else { "watchdog" },
                 crate::identity::PROTOCOL,
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
-                history::cores(&hist).map_or_else(String::new, |c| format!(" cores={c}")),
-                history::cap(&hist).map_or_else(String::new, |c| format!(" cap={c}")),
-                history::peak_mc(&hist).map_or_else(String::new, |mc| format!(" peak_mc={mc}")),
-                model_key(&history::model(&hist)),
+                history::cores(&measured).map_or_else(String::new, |c| format!(" cores={c}")),
+                history::cap(&measured).map_or_else(String::new, |c| format!(" cap={c}")),
+                history::peak_mc(&measured).map_or_else(String::new, |mc| format!(" peak_mc={mc}")),
+                model_key(&history::model(&measured)),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -670,6 +685,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         &key,
         history::Run {
             failed: !killed && (rc != 0 || stopped),
+            unmeasured,
             workers,
             mb,
             killed,
@@ -1751,13 +1767,15 @@ pub(crate) mod history {
         /// It ended some other way than finishing (a nonzero exit, a signal): what it measured is
         /// a floor for memory, but says nothing about how long it takes, or that it fits.
         pub failed: bool,
+        /// Its task ran with `--unmeasured`: what was measured isn't its work.
+        pub unmeasured: bool,
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
         pub peak_mc: Option<u64>,
     }
 
-    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed]" (older lines have
-    /// fewer). An older binary reads the fields it knows and `killed`, so it ignores the rest, and
+    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured]" (older
+    /// lines have fewer). An older binary reads the fields it knows and `killed`, so it ignores the rest, and
     /// skips a failed run's line (its first field isn't a number) rather than read it as finished.
     pub fn parse(l: &str) -> Option<Run> {
         let mut f: Vec<&str> = l.split_whitespace().collect();
@@ -1770,6 +1788,7 @@ pub(crate) mod history {
             mb: f.get(1)?.parse().ok()?,
             killed: f.contains(&"killed"),
             failed,
+            unmeasured: f.contains(&"unmeasured"),
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
@@ -1938,7 +1957,7 @@ pub(crate) mod history {
             .iter()
             .map(|r| {
                 format!(
-                    "{}{} {} {}{}{}{}\n",
+                    "{}{} {} {}{}{}{}{}\n",
                     if r.failed && !r.killed { "failed " } else { "" },
                     r.workers,
                     r.mb,
@@ -1947,7 +1966,8 @@ pub(crate) mod history {
                     r.cpu_ms
                         .and(r.peak_mc)
                         .map_or_else(String::new, |p| format!(" {p}")),
-                    if r.killed { " killed" } else { "" }
+                    if r.killed { " killed" } else { "" },
+                    if r.unmeasured { " unmeasured" } else { "" }
                 )
             })
             .collect();

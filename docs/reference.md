@@ -67,7 +67,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **additive-only, forever**
@@ -80,6 +80,7 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises it after a run completes, never lowers it. |
 | `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises it, never lowers it. |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
+| `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
 
 **Memory size syntax (`SIZE`):** `1.5G`, `450M`, `1024K`, or plain MB (`450`). Suffixes are

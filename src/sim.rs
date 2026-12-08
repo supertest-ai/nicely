@@ -329,6 +329,7 @@ fn scenario_fed(
             let (wall, cpu) = (wall * f, cpu * f);
             hist.entry(spec.name).or_default().push(history::Run {
                 failed: false,
+                unmeasured: false,
                 workers: g.cpus,
                 mb: peak as u64,
                 killed: false,
@@ -810,6 +811,7 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
             let (wall, cpu, _) = model.at(w);
             hist.entry("suite").or_default().push(history::Run {
                 failed: false,
+                unmeasured: false,
                 workers: w,
                 mb: 100,
                 killed: false,
