@@ -140,7 +140,7 @@ Use these commands any time to inspect the shared pool, active runs, and queue:
 | `nicely top` | Live terminal dashboard: CPU and memory bars, runs, running tasks (peak vs grant, average cores vs grant, elapsed vs expected), queue with blocking reasons and start estimates, and recent events. Use `↑`/`↓` (`k`/`j`) to select a task, `Enter` for details, `Esc` to close details, `1`–`4` to toggle panes (`0` to show all), `q` to quit. |
 | `nicely status --brief` | Compact multi-line summary of the machine, runs, running tasks, and queued tasks (easy to read or paste into an agent's context). |
 | `nicely status` | One-line pool summary plus whether **this shell** governs and why (`NICELY=...`, `config.toml`, or `default`). |
-| `nicely status --json` | Machine-readable snapshot (`schema: 1`) including `governing`, `cpus_used`, `cpus_outside`, `cpus_competing`, `runs`, `running`, and `queue`. |
+| `nicely status --json` | Machine-readable snapshot (`schema: 1`) including `governing`, `cpus_used`, `cpus_outside`, `cpus_competing`, `mem_ceiling_cgroup`/`mem_ceiling_mb` (Linux when capped), `runs`, `running`, and `queue`. |
 
 If a wrapped command waits in the queue for more than 15 seconds (configurable with
 `NICELY_WAIT_EVERY`), the wrapper prints its position, blocking reason, and estimated start time to
@@ -263,7 +263,10 @@ When governing is on:
    [the reference](docs/reference.md)). On macOS, a 200 ms watchdog enforces the same memory cap
    (`max(1.5× grant, grant + 256 MB)`), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
    grant when the socket closes and stops the task's process group. On Linux the task's slice, and
-   any container in it, keeps running within its limits until the next server start stops it.
+   any container in it, keeps running within its limits until the next server start stops it. When
+   the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),
+   `nicely` derives its default memory budget from that ceiling and caps available memory by the
+   ceiling's non-reclaimable headroom.
 
 ```mermaid
 flowchart LR
