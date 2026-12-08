@@ -146,12 +146,9 @@ nicely: granted 6 cpu / 2.7G after 1m52s
 
 Wrappers start the server on demand, and it exits after 10 idle minutes. To keep it up from boot and
 after a crash (for example so `--status-http`'s `GET /v1/status` always answers), have a supervisor
-run `nicely ensure` every minute. If a server answers on the socket, it prints one line and exits
-`0`, whatever that server's version: wrappers still own upgrades. Otherwise it starts one exactly
-as a wrapper would (detached, with `serve` from `config.toml`, a newer default `nicely` if mise has
-one) and exits `0` once it answers, or `1` with the error. It starts one even when governing is off,
-like `nicely status` and `nicely top`, which also ignore it. Pair it with `--idle-exit 0` in
-`serve` so the server doesn't exit between runs.
+run [`nicely ensure`](docs/reference.md#nicely-ensure) every minute: it leaves a running server
+alone and otherwise starts one as a wrapper would. Pair it with `--idle-exit 0` in `serve` so the
+server doesn't exit between runs.
 
 Don't have the supervisor run `nicely serve` itself: it must not own the server. pitchfork's
 supervisor is booted out of launchd on any config change, and a systemd oneshot's cgroup is killed
