@@ -50,7 +50,8 @@ without changing behavior on machines that have not opted in.
 ### 1. Try it with governing off
 
 With `NICELY=0` (or with governing left off), `nicely` replaces itself directly with your command
-(`execv`) at the top of `--cpus`, capped at the CPUs available to the process. It contacts no
+(`execv`) at the top of `--cpus`, capped at the CPUs available to the process (open-ended ranges
+like `--cpus 1..` or `--cpus 1..all` use all available CPUs as their ceiling). It contacts no
 server, writes no history, and preserves the command's PID, signals, and exit code:
 
 ```sh
@@ -97,6 +98,8 @@ tasks:
     command: nicely --cpus 2..6 --mem-per-worker 450M -- playwright test --workers={cpus}
   test:
     command: nicely --cpus 2..8 --mem-per-worker 300M -- vitest run --maxWorkers={cpus}
+  build:
+    command: nicely --cpus 1.. --mem-per-worker 500M -- cargo build -j {cpus}
   typecheck:
     command: nicely --cpus 1 --mem 800M -- tsc --noEmit
 ```
@@ -125,7 +128,7 @@ Use these commands any time to inspect the shared pool, active runs, and queue:
 
 | Command | Best for |
 |---|---|
-| `nicely top` | Live terminal dashboard: CPU and memory bars, runs, running tasks (peak vs grant, average cores vs grant, elapsed vs expected), queue with blocking reasons and start estimates, and recent events. Use `↑`/`↓` (`k`/`j`) to select a task, `Enter` for details, `Esc` to close details, `q` to quit. |
+| `nicely top` | Live terminal dashboard: CPU and memory bars, runs, running tasks (peak vs grant, average cores vs grant, elapsed vs expected), queue with blocking reasons and start estimates, and recent events. Use `↑`/`↓` (`k`/`j`) to select a task, `Enter` for details, `Esc` to close details, `1`–`4` to toggle panes (`0` to show all), `q` to quit. |
 | `nicely status --brief` | Compact multi-line summary of the machine, runs, running tasks, and queued tasks (easy to read or paste into an agent's context). |
 | `nicely status` | One-line pool summary plus whether **this shell** governs and why (`NICELY=...`, `config.toml`, or `default`). |
 | `nicely status --json` | Machine-readable snapshot (`schema: 1`) including `governing`, `cpus_used`, `cpus_outside`, `cpus_competing`, `runs`, `running`, and `queue`. |
@@ -138,6 +141,57 @@ stderr so a queued check never looks hung:
 nicely: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-login › web:e2e, expected start ≥1m40s
 nicely: granted 6 cpu / 2.7G after 1m52s
 ```
+
+## Running nicely supervised
+
+Wrappers start the server on demand, and it exits after 10 idle minutes. To keep it up from boot and
+after a crash (for example so `--status-http`'s `GET /v1/status` always answers), have a supervisor
+run [`nicely ensure`](docs/reference.md#nicely-ensure) every minute: it leaves a running server
+alone and otherwise starts one as a wrapper would. Pair it with `--idle-exit 0` in `serve` so the
+server doesn't exit between runs.
+
+Don't have the supervisor run `nicely serve` itself: it must not own the server. pitchfork's
+supervisor is booted out of launchd on any config change, and a systemd oneshot's cgroup is killed
+when it exits, each taking the server down with it. `nicely ensure` starts the server in its own
+session (and, on Linux, its own systemd user scope, so leave `NICELY_CGROUP` unset in the unit).
+
+macOS, with [pitchfork](https://pitchfork.jdx.dev) (`~/.config/pitchfork/config.toml`):
+
+```toml
+[daemons.nicely-ensure]
+run = "nicely ensure"
+cron = { schedule = "0 * * * * *", retrigger = "finish", immediate = true }
+boot_start = true
+```
+
+Linux, with a systemd user timer (`~/.config/systemd/user/nicely-ensure.service` and
+`nicely-ensure.timer`, then `systemctl --user enable --now nicely-ensure.timer`):
+
+```ini
+# nicely-ensure.service
+[Unit]
+Description=Keep the nicely server running
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/mise/shims/nicely ensure
+```
+
+```ini
+# nicely-ensure.timer
+[Unit]
+Description=Run nicely ensure every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+
+[Install]
+WantedBy=timers.target
+```
+
+A supervisor's `PATH` is usually minimal, so name `nicely` by its full path where it isn't on it
+(the unit above uses mise's shim; use whatever `command -v nicely` prints).
 
 ## How jobs reach the shared governor
 
@@ -200,20 +254,22 @@ flowchart LR
 
 ## Reviewing a change
 
-Before a pull request merges, it gets a local review, a clean-checkout test pass, and a filled risk
-profile (the block in [.github/pull_request_template.md](.github/pull_request_template.md)). With
-[mise](https://mise.jdx.dev), `uv`, and `gh` installed:
+Before a pull request merges, converge locally in branch mode, run the clean-checkout test suite,
+and fill in the risk profile ([.github/pull_request_template.md](.github/pull_request_template.md)).
+With [mise](https://mise.jdx.dev), `uv`, and `gh` installed:
 
 ```sh
+mise run review                       # converge locally against origin/main (fix, stage/commit, rerun until approve)
 mise run verify                       # CI's test job (fmt, clippy, cargo test) in a clean checkout
-mise run review -- --pr <n>           # local review-workflow pass against the PR's base
-mise run review-post -- --pr <n>      # post the validated review summary to PR <n>
+mise run review-post -- --pr <n>      # push once, open PR <n>, then publish the approved packet without re-reviewing
 mise run gate-evidence -- <n>         # check review approval, verify pass, CI status, and risk profile
 ```
 
 Routing and review rules live in [.review-workflow.toml](.review-workflow.toml) (read from the base
-branch `origin/main`). `mise run verify` does not run CI's OpenTelemetry Collector job, which uses
-the pinned `otelcol-contrib` binary tested by `tests/otel/check.py`.
+branch `origin/main`). Coding agents running the standalone loop can follow
+[review-workflow's `skills/local-review-loop/SKILL.md`](https://github.com/supertest-ai/review-workflow/blob/12714e5d1e72a331a3c02b0dc8a5f72520ad9c92/skills/local-review-loop/SKILL.md).
+`mise run verify` does not run CI's OpenTelemetry Collector job, which uses the pinned
+`otelcol-contrib` binary tested by `tests/otel/check.py`.
 
 ## License
 

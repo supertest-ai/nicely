@@ -1352,3 +1352,32 @@ fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
         "leader must still be unreaped zombie at DONE"
     );
 }
+
+#[test]
+fn top_handoff_stays_in_newer_binary_on_same_protocol() {
+    let server = |version: &str, protocol: u32| identity::Identity {
+        pid: 123,
+        version: version.into(),
+        protocol,
+        exe: "/opt/nicely".into(),
+        sock: "/tmp/nicely.sock".into(),
+        exe_dev: None,
+        exe_ino: None,
+    };
+    assert!(!should_handoff_top(
+        "0.8.2",
+        &server("0.7.0", identity::PROTOCOL)
+    ));
+    assert!(!should_handoff_top(
+        "0.8.2",
+        &server("0.8.2", identity::PROTOCOL)
+    ));
+    assert!(should_handoff_top(
+        "0.8.2",
+        &server("0.9.0", identity::PROTOCOL)
+    ));
+    assert!(should_handoff_top(
+        "0.8.2",
+        &server("0.7.0", identity::PROTOCOL + 1)
+    ));
+}

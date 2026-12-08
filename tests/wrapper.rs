@@ -15,11 +15,16 @@ const GUARD: Duration = Duration::from_secs(30);
 struct Env {
     dir: PathBuf,
     server: Child,
+    machine: &'static str,
 }
 
 impl Env {
     /// A server with its own socket and runtime dir. Short paths: macOS sockets max out at 104 bytes.
     fn new(tag: &str, serve_args: &[&str]) -> Env {
+        Self::with_machine(tag, serve_args, MACHINE)
+    }
+
+    fn with_machine(tag: &str, serve_args: &[&str], machine: &'static str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("lw-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -30,11 +35,15 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir) // the event record per test, not the user's
             .env("NICELY_LOG", dir.join("server.jsonl"))
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", machine)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let e = Env { dir, server };
+        let e = Env {
+            dir,
+            server,
+            machine,
+        };
         wait_for(&e.dir.join("s"));
         fs::write(
             e.dir.join("hold"),
@@ -76,7 +85,7 @@ impl Env {
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
-            .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
+            .env("NICELY_TEST_MACHINE", self.machine) // a server it starts, if any
             .current_dir(&self.dir);
         c
     }
@@ -1744,4 +1753,166 @@ fn a_task_killed_by_sigkill_stops_its_group_while_sigpipe_leaves_helpers() {
         "SIGPIPE must not cancel helper"
     );
     unsafe { libc::kill(phpid, libc::SIGKILL) };
+}
+
+#[test]
+fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
+    // 1. Idle 8-core machine: both 1.. and 1..all get all 8 CPUs, and share room under contention.
+    let e = Env::new("open-idle", &["--mem-budget", "16000", "--reserve", "0"]);
+    for (i, spec) in ["1..", "1..all"].into_iter().enumerate() {
+        let key = format!("open-idle-{i}");
+        let out = e
+            .nicely(&[
+                "--cpus",
+                spec,
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                "echo {cpus} {workers} {mem}",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{spec}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "8 8 0",
+            "{spec}"
+        );
+    }
+
+    let holder = e
+        .nicely(&["--cpus", "5", "--", "sh", "-c", "touch held; exec ./hold"])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("held"));
+    for (i, spec) in ["1..", "1..all"].into_iter().enumerate() {
+        let key = format!("open-contention-{i}");
+        let out = e
+            .nicely(&[
+                "--cpus",
+                spec,
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                "echo {cpus}",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{spec} under contention: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3", "{spec}");
+    }
+    e.go("go");
+    assert!(finish(holder).success());
+
+    // 2. Memory bounds workers with --mem-per-worker (and fixed --mem).
+    let em = Env::new("open-mem", &["--pool", "8", "--mem-budget", "1000"]);
+    let out = em
+        .nicely(&[
+            "--cpus",
+            "1..",
+            "--mem-per-worker",
+            "300M",
+            "--key",
+            "open-mem-per-worker",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} {workers} {mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3 3 900");
+
+    let out = em
+        .nicely(&[
+            "--cpus",
+            "1..all",
+            "--mem",
+            "100M",
+            "--mem-per-worker",
+            "300M",
+            "--key",
+            "open-mem-fixed-and-per-worker",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} {workers} {mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3 3 1000");
+
+    // 3. Edge case: A > machine_cpus (4.. and 4..all on a 2-core machine match 4..4).
+    let small = Env::with_machine(
+        "open-small",
+        &["--mem-budget", "4000", "--reserve", "0"],
+        "cpus=2,mem_avail=4000",
+    );
+    for (i, spec) in ["4..", "4..all", "4..4"].into_iter().enumerate() {
+        let key = format!("open-small-{i}");
+        let out = small
+            .nicely(&[
+                "--cpus",
+                spec,
+                "--mem-per-worker",
+                "250M",
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                "echo {cpus} {workers} {mem}",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{spec} on 2-core: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "2 2 500",
+            "{spec} on 2-core"
+        );
+    }
+
+    // 4. Nested wrappers with open-ended ranges subdivide the parent's grant without deadlocking.
+    // Put the inner invocations in a script so the outer wrapper does not substitute their `{cpus}`/`{mem}`.
+    fs::write(
+        e.dir.join("open-inner.sh"),
+        "nicely --cpus 1.. --mem-per-worker 200M --key open-nested-1 -- sh -c 'echo {cpus} {mem}'\n\
+         nicely --cpus 1..all --mem-per-worker 200M --key open-nested-2 -- sh -c 'echo {cpus} {mem}'\n\
+         nicely --cpus 4.. --key open-nested-3 -- sh -c 'echo {cpus}'\n",
+    )
+    .unwrap();
+    let nested = e
+        .nicely(&[
+            "--cpus",
+            "3",
+            "--mem",
+            "900M",
+            "--key",
+            "open-nested-outer",
+            "--",
+            "sh",
+            "open-inner.sh",
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                Path::new(NICELY).parent().unwrap().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(nested.status.success(), "{nested:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&nested.stdout).trim(),
+        "3 600\n3 600\n3"
+    );
 }

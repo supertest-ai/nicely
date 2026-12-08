@@ -113,6 +113,16 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
         ],
         "<>\n<--mem>\n<2>\n<two words>",
     ),
+    (
+        &["--cpus", "1.."],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "8 8 0",
+    ),
+    (
+        &["--cpus", "2..all", "--mem-per-worker", "300M"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "8 8 2400",
+    ),
 ];
 
 #[test]
@@ -177,6 +187,76 @@ fn off_caps_cpus_and_scales_per_worker_memory() {
             "{width} on {machine}"
         );
         assert!(out.stderr.is_empty(), "{:?}", out);
+    }
+}
+
+#[test]
+fn off_resolves_open_ended_cpu_ranges_and_scales_memory() {
+    for (nicely_env, width, machine, expected) in [
+        (None, "1..", "cpus=8,mem_avail=16000", "8 8 2900 8 8 2900"),
+        (
+            Some("0"),
+            "1..all",
+            "cpus=8,mem_avail=16000",
+            "8 8 2900 8 8 2900",
+        ),
+        (
+            Some("0"),
+            "4..",
+            "cpus=6,mem_avail=16000",
+            "6 6 2300 6 6 2300",
+        ),
+        (
+            None,
+            "4..all",
+            "cpus=6,mem_avail=16000",
+            "6 6 2300 6 6 2300",
+        ),
+        // Edge case: lower bound exceeds available CPUs; matches 4..4 capped at machine CPUs.
+        (
+            Some("0"),
+            "4..",
+            "cpus=2,mem_avail=16000",
+            "2 2 1100 2 2 1100",
+        ),
+        (
+            None,
+            "4..all",
+            "cpus=2,mem_avail=16000",
+            "2 2 1100 2 2 1100",
+        ),
+    ] {
+        let mut c = Command::new(NICELY);
+        c.args([
+            "--cpus",
+            width,
+            "--mem",
+            "500M",
+            "--mem-per-worker",
+            "300M",
+            "--",
+            "sh",
+            "-c",
+            r#"echo "$@" "$NICELY_CPUS" "$NICELY_WORKERS" "$NICELY_MEM_MB""#,
+            "test",
+            "{cpus}",
+            "{workers}",
+            "{mem}",
+        ])
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_TEST_MACHINE", machine);
+        match nicely_env {
+            Some(v) => c.env("NICELY", v),
+            None => c.env_remove("NICELY"),
+        };
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{width} on {machine}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "{width} on {machine}"
+        );
+        assert!(out.stderr.is_empty(), "{width} on {machine}: {out:?}");
     }
 }
 
@@ -255,6 +335,28 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         assert_eq!(out.status.code(), Some(64), "{args:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: nicely"));
+    }
+}
+
+#[test]
+fn invalid_open_ended_cpu_ranges_exit_with_usage() {
+    for bad in [
+        "0..", "0..all", "..", "..8", "..all", "all", "1..foo", "1..all2", "1..ALL", "1...",
+    ] {
+        let out = Command::new(NICELY)
+            .args(["--cpus", bad, "--", "echo", "{cpus}"])
+            .env("NICELY", "0")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env_remove("NICELY_TEST_MACHINE")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64), "{bad:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{bad:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("usage: nicely") && stderr.contains("A..|A..all"),
+            "{bad:?}: {stderr}"
+        );
     }
 }
 

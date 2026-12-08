@@ -96,7 +96,8 @@ one unified priority queue and one conserved millicore pool.
 
 ### Work-conserving ranges vs rigid tasks
 
-- A range (`--cpus 2..8`) is **work-conserving**: it starts as soon as its minimum fits, taking the
+- A range (`--cpus 2..8`, or open-ended `--cpus 1..` / `--cpus 1..all` whose ceiling resolves to the
+  machine's available CPUs) is **work-conserving**: it starts as soon as its minimum fits, taking the
   widest width currently available (up to its memory, pool, and learned cap). Its memory scales with
   the granted width.
 - A single width (`--cpus 4`) is **rigid**: it waits until all 4 CPUs fit (unless clamped by a
@@ -144,9 +145,19 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
     as competing.
   - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share).
   - **`--baseline B`:** Subtracts `B` cores of steady idle noise measured with `nicely sample`.
-- **Memory-pressure backstop:** While the OS reports severe memory pressure (macOS: `critical`;
-  Linux: PSI memory `some avg10 >= 20%`), the server pauses new memory grants whenever at least one
-  other task already holds memory (a lone task can still make progress).
+- **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
+  memory grants whenever at least one other task already holds memory (a lone task can still make
+  progress):
+  - **macOS:** `kern.memorystatus_vm_pressure_level` is `critical` (`>= 4`).
+  - **Linux:** Uses a two-signal check so whole-host memory exhaustion is still caught while
+    synthetic PSI rolled up from a sibling cgroup hitting its own `MemoryHigh` limit is ignored:
+    1. **Whole-host pressure with real host scarcity:** `/proc/pressure/memory` `some avg10 >= 20%`
+       **and** host `MemAvailable` is below 20% of `MemTotal` (aligning with the default 75%
+       `--mem-budget`; if `MemTotal` is unavailable, host PSI fails safe and still trips).
+    2. **Direct pressure on `nicely`'s own scopes:** Any active `nicely` task cgroup scope's
+       `memory.pressure` has `some avg10 >= 20%` (since `nicely` scopes omit `MemoryHigh`, pressure
+       there reflects memory stalls hitting governed tasks — including a task pressing its own
+       `MemoryMax` — rather than sibling cgroups).
 
 ## 5. Nesting without deadlock
 

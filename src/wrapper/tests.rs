@@ -484,10 +484,43 @@ fn parses_sizes_and_ranges() {
     assert_eq!(size_mb("300M"), Some(300));
     assert_eq!(size_mb("512"), Some(512));
     assert_eq!(size_mb("x"), None);
-    assert_eq!(cpu_range("2..8"), Some((2, 8)));
-    assert_eq!(cpu_range("3"), Some((3, 3)));
-    assert_eq!(cpu_range("8..2"), None);
-    assert_eq!(cpu_range("0"), None);
+
+    assert_eq!(
+        cpu_range("2..8"),
+        Some(CpuRange {
+            min: 2,
+            max: Some(8),
+        })
+    );
+    assert_eq!(
+        cpu_range("3"),
+        Some(CpuRange {
+            min: 3,
+            max: Some(3),
+        })
+    );
+    assert_eq!(cpu_range("1.."), Some(CpuRange { min: 1, max: None }));
+    assert_eq!(cpu_range("4.."), Some(CpuRange { min: 4, max: None }));
+    assert_eq!(cpu_range("1..all"), Some(CpuRange { min: 1, max: None }));
+    assert_eq!(cpu_range("4..all"), Some(CpuRange { min: 4, max: None }));
+
+    for bad in [
+        "", "0", "8..2", "0..8", "0..", "0..all", "..", "..8", "..all", "all", "1..foo", "1..all2",
+        "1..ALL", "1...", "1..2..3", "-1..",
+    ] {
+        assert_eq!(cpu_range(bad), None, "accepted {bad:?}");
+    }
+}
+
+#[test]
+fn resolves_open_ended_ranges_against_machine_cpus() {
+    assert_eq!(cpu_range("2..8").unwrap().resolve(4), (2, 8));
+    assert_eq!(cpu_range("1..").unwrap().resolve(8), (1, 8));
+    assert_eq!(cpu_range("1..all").unwrap().resolve(8), (1, 8));
+    assert_eq!(cpu_range("4..").unwrap().resolve(8), (4, 8));
+    // Lower bound above machine CPUs resolves to (A, A) so cpu_max >= cpu_min always holds.
+    assert_eq!(cpu_range("4..").unwrap().resolve(2), (4, 4));
+    assert_eq!(cpu_range("4..all").unwrap().resolve(2), (4, 4));
 }
 
 #[test]
@@ -553,4 +586,35 @@ fn a_probe_that_floods_its_output_is_cut_off() {
     c.args(["-c", "import sys; sys.stdout.write('x' * 200000)"]);
     let deadline = Instant::now() + Duration::from_secs(5);
     assert_eq!(run_bounded_probe(c, deadline, PROBE_MAX_BYTES), None);
+}
+
+#[test]
+fn ensure_starts_a_server_only_when_none_answers() {
+    let d = tempfile::tempdir().unwrap();
+    let sock = d.path().join("s");
+
+    // Nothing answers: ensure starts one, and reports that it did.
+    let mut starts = 0;
+    let started = ensure_with(&sock, || {
+        starts += 1;
+        let listener = UnixListener::bind(&sock)?;
+        let s = UnixStream::connect(&sock);
+        drop(listener);
+        s
+    });
+    assert_eq!(starts, 1);
+    assert!(started.unwrap(), "it said no server was started");
+
+    // A server answers: ensure leaves it alone.
+    let _ = std::fs::remove_file(&sock);
+    let _live = UnixListener::bind(&sock).unwrap();
+    let started = ensure_with(&sock, || -> io::Result<UnixStream> {
+        panic!("started a server while one answered")
+    });
+    assert!(!started.unwrap(), "it said it started a server");
+
+    // A start that fails is the error, not success.
+    let gone = d.path().join("gone");
+    let failed = ensure_with(&gone, || Err(io::Error::other("no server")));
+    assert!(failed.is_err());
 }

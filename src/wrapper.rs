@@ -1,4 +1,4 @@
-//! `nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... {cpus}`
+//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] -- CMD... {cpus}`
 //!
 //! Asks the lease server for CPUs and memory and blocks until at least the minimum fits. It runs CMD
 //! with the grant substituted (`{cpus}`, `{workers}`, `{mem}` in MB; also NICELY_CPUS, NICELY_WORKERS,
@@ -71,18 +71,58 @@ fn size_mb(v: &str) -> Option<usize> {
     num.parse::<f64>().ok().map(|n| (n * mul).round() as usize)
 }
 
-/// "4" or "2..8".
-fn cpu_range(v: &str) -> Option<(usize, usize)> {
-    let (a, b) = match v.split_once("..") {
-        Some((a, b)) => (a.parse().ok()?, b.parse().ok()?),
-        None => (v.parse().ok()?, v.parse().ok()?),
+/// Parsed `--cpus` range: `N`, `A..B`, `A..`, or `A..all`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CpuRange {
+    min: usize,
+    /// `None` means open-ended (`A..` or `A..all`), resolved to the machine's available CPUs.
+    max: Option<usize>,
+}
+
+impl CpuRange {
+    /// Resolves to `(cpu_min, cpu_max)`. Open-ended ceilings use `machine_cpus`, floored at `min`
+    /// so `cpu_max >= cpu_min` holds even when `min > machine_cpus` (matching `A..A`).
+    fn resolve(self, machine_cpus: usize) -> (usize, usize) {
+        let max = match self.max {
+            Some(b) => b,
+            None => machine_cpus.max(self.min),
+        };
+        (self.min, max)
+    }
+}
+
+/// "4", "2..8", "1..", or "1..all".
+fn cpu_range(v: &str) -> Option<CpuRange> {
+    let range = match v.split_once("..") {
+        Some((a, "" | "all")) => CpuRange {
+            min: a.parse().ok()?,
+            max: None,
+        },
+        Some((a, b)) => {
+            let min = a.parse().ok()?;
+            let max = b.parse().ok()?;
+            if max < min {
+                return None;
+            }
+            CpuRange {
+                min,
+                max: Some(max),
+            }
+        }
+        None => {
+            let n = v.parse().ok()?;
+            CpuRange {
+                min: n,
+                max: Some(n),
+            }
+        }
     };
-    (a >= 1 && b >= a).then_some((a, b))
+    (range.min >= 1).then_some(range)
 }
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -191,8 +231,8 @@ fn on_path(exe: &str) -> bool {
     disable_help_flag = true
 )]
 struct TaskOptions {
-    #[arg(long, value_parser = |v: &str| cpu_range(v).ok_or("expected N or MIN..MAX"))]
-    cpus: Option<(usize, usize)>,
+    #[arg(long, value_parser = |v: &str| cpu_range(v).ok_or("expected N, MIN..MAX, MIN.., or MIN..all"))]
+    cpus: Option<CpuRange>,
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_per_worker: Option<usize>,
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
@@ -215,7 +255,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if class(&cls).is_none() {
         return usage();
     }
-    let (cpu_min, cpu_max) = options.cpus.unwrap_or((1, 1));
+    // A stale test fixture must not stop a command.
+    let machine_cpus = crate::machine::from_env()
+        .ok()
+        .flatten()
+        .map_or(nproc, |machine| machine.cpus);
+    let (cpu_min, cpu_max) = options
+        .cpus
+        .unwrap_or(CpuRange {
+            min: 1,
+            max: Some(1),
+        })
+        .resolve(machine_cpus);
     let mut want = Want {
         cpu_min,
         cpu_max,
@@ -225,12 +276,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let key = options.key;
     let cmd = &options.command;
     if !crate::config::current().0 {
-        // A stale test fixture must not stop an ungoverned command.
-        let nproc = crate::machine::from_env()
-            .ok()
-            .flatten()
-            .map_or(nproc, |machine| machine.cpus);
-        return run_off(&want, nproc, cmd);
+        return run_off(&want, machine_cpus, cmd);
     }
     // Governed, maybe by the config file: tell a server binary we hand off to and the wrappers in
     // CMD, which may be older versions that read only NICELY. (No threads yet.)
@@ -1033,40 +1079,69 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result
     }
 }
 
-/// No server: start the user's newer default `nicely` (if any) or our own binary detached, and
-/// connect once it listens. Serializes racing wrappers under `<sock>.start` and hands off to the
-/// actual winning incumbent when another binary serves the socket (43-1..43-15).
+/// No server: start one ([`start_server`]), and hand off to it when another binary serves the
+/// socket, unless this wrapper was already handed off (ADR §8 #2).
 fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
+    match start_server(sock, !handed) {
+        Ok(s) => {
+            if !handed && let Some(id) = other_server(sock) {
+                drop(s);
+                return AutostartOutcome::HandOff(exec_server_binary(&id));
+            }
+            AutostartOutcome::Connected(s)
+        }
+        Err(e) => AutostartOutcome::Failed(e),
+    }
+}
+
+/// `nicely ensure`, for a supervisor: a server answers on `sock` afterwards. A live one is left
+/// alone, whatever its version (wrappers own upgrades); otherwise one starts as a wrapper's would.
+pub fn ensure(sock: &Path) -> i32 {
+    match ensure_with(sock, || start_server(sock, true)) {
+        Ok(started) => {
+            let how = if started { "started" } else { "running" };
+            println!("nicely: server {how} on {}", sock.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("nicely: can't start a server on {}: {e}", sock.display());
+            1
+        }
+    }
+}
+
+/// Whether `start` ran: only when no server answers on `sock`.
+fn ensure_with(sock: &Path, start: impl FnOnce() -> io::Result<UnixStream>) -> io::Result<bool> {
+    if UnixStream::connect(sock).is_ok() {
+        return Ok(false);
+    }
+    start().map(|_| true)
+}
+
+/// No server: start the user's newer default `nicely` (with `try_default`, if any) or our own
+/// binary detached, and connect once it listens. Serializes racing starters under `<sock>.start`;
+/// a server that started meanwhile is connected to as it is (43-1..43-15).
+fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStream> {
     use std::os::unix::fs::MetadataExt;
 
     let _ = std::fs::create_dir_all(runtime_dir());
-    let lock = match File::create(sock.with_extension("start")) {
-        Ok(f) => f,
-        Err(e) => return AutostartOutcome::Failed(e),
-    };
+    let lock = File::create(sock.with_extension("start"))?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return AutostartOutcome::Failed(io::Error::last_os_error());
+        return Err(io::Error::last_os_error());
     }
-    // Always check for a live socket first (43-13, 43-14): if another wrapper started a server
-    // while we waited on the lock, hand off to it unless we were already handed off.
+    // Always check for a live socket first (43-13, 43-14): another wrapper may have started a
+    // server while we waited on the lock.
     if let Ok(s) = UnixStream::connect(sock) {
-        drop(lock);
-        if !handed && let Some(id) = other_server(sock) {
-            drop(s);
-            return AutostartOutcome::HandOff(exec_server_binary(&id));
-        }
-        return AutostartOutcome::Connected(s);
+        return Ok(s);
     }
 
     let state = crate::state_dir();
-    if let Err(e) = std::fs::create_dir_all(&state) {
-        return AutostartOutcome::Failed(e);
-    }
+    std::fs::create_dir_all(&state)?;
     let log = state.join("serve.log");
     let args = crate::config::serve_args();
 
     // Try a newer default nicely first (unless already handed off or recently failed).
-    if !handed && let Some(cand) = find_default_binary(sock) {
+    if try_default && let Some(cand) = find_default_binary(sock) {
         let cand_key = std::fs::metadata(&cand)
             .ok()
             .map(|m| {
@@ -1087,37 +1162,13 @@ fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
 
         if !fail_marker_active(sock, &cand_key) {
             match spawn_and_wait(&cand, sock, &log, &args) {
-                Ok(s) => {
-                    drop(lock);
-                    // Hand off to the ACTUAL winning server's identity (ADR §8 #2).
-                    if let Some(id) = other_server(sock) {
-                        drop(s);
-                        return AutostartOutcome::HandOff(exec_server_binary(&id));
-                    }
-                    return AutostartOutcome::Connected(s);
-                }
-                Err(_) => {
-                    write_fail_marker(sock, &cand_key);
-                }
+                Ok(s) => return Ok(s),
+                Err(_) => write_fail_marker(sock, &cand_key),
             }
         }
     }
 
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => return AutostartOutcome::Failed(e),
-    };
-    match spawn_and_wait(&exe, sock, &log, &args) {
-        Ok(s) => {
-            drop(lock);
-            if !handed && let Some(id) = other_server(sock) {
-                drop(s);
-                return AutostartOutcome::HandOff(exec_server_binary(&id));
-            }
-            AutostartOutcome::Connected(s)
-        }
-        Err(e) => AutostartOutcome::Failed(e),
-    }
+    spawn_and_wait(&std::env::current_exe()?, sock, &log, &args)
 }
 
 /// CMD with `{cpus}` and `{workers}` replaced by the CPUs, `{mem}` by the MB.

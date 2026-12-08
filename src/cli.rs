@@ -1,4 +1,6 @@
 //! Option parsing for the named commands. The entry point owns legacy dispatch and exit codes.
+use std::net::SocketAddr;
+
 use clap::Parser;
 
 use crate::engine::types::SchedMode;
@@ -29,6 +31,8 @@ pub(crate) struct ServeOptions {
     pub charge_rule: Option<ChargeRule>,
     #[arg(long)]
     pub feedback: bool,
+    #[arg(long)]
+    pub status_http: Option<SocketAddr>,
     #[arg(long, requires = "feedback")]
     pub queue_aware_growth: bool,
 }

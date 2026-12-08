@@ -713,9 +713,25 @@ fn bench(iters: usize) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS]\n       nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR]\n       nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
+}
+
+pub(crate) fn short_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let raw = std::str::from_utf8(&buf[..len]).ok()?.trim();
+    let short = raw.split('.').next()?.trim();
+    (!short.is_empty()).then(|| short.to_string())
+}
+
+fn should_handoff_top(my_ver: &str, server: &identity::Identity) -> bool {
+    server.protocol != identity::PROTOCOL || identity::newer(&server.version, my_ver)
 }
 
 fn main() {
@@ -782,8 +798,24 @@ fn main() {
                 0
             };
 
+            if let Some(addr) = options.status_http
+                && !addr.ip().is_loopback()
+            {
+                eprintln!(
+                    "nicely serve: --status-http must bind to a loopback address (for example 127.0.0.1:9448 or [::1]:9448)"
+                );
+                exit(64);
+            }
+
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
-            match runtime::serve(cfg, sock_path(), runtime_dir(), state_dir(), log_path) {
+            match runtime::serve(
+                cfg,
+                sock_path(),
+                runtime_dir(),
+                state_dir(),
+                log_path,
+                options.status_http,
+            ) {
                 Ok(()) => {}
                 Err(ServeError::AlreadyRunning(e)) => {
                     eprintln!("nicely: {e}");
@@ -836,9 +868,18 @@ fn main() {
             exit(run(n, &options.class, machine_cpus, &options.command))
         }
         // The server's own binary reads its state: it speaks that server's protocol.
-        Some("status" | "top")
+        // For `top`, stay in the newer binary when the server speaks the same protocol so UI
+        // improvements work even while an older server is still busy.
+        Some("status")
             if std::env::var_os("NICELY_HANDOFF").is_none()
                 && let Some(id) = wrapper::other_server(&sock_path()) =>
+        {
+            exit(wrapper::exec_server_binary(&id))
+        }
+        Some("top")
+            if std::env::var_os("NICELY_HANDOFF").is_none()
+                && let Some(id) = wrapper::other_server(&sock_path())
+                && should_handoff_top(&identity::current_version(), &id) =>
         {
             exit(wrapper::exec_server_binary(&id))
         }
@@ -873,6 +914,9 @@ fn main() {
             }
         }
         Some("top") => exit(top::main()),
+        // For a supervisor: never hands off, whatever serves the socket, and whether or not
+        // this user governs; a server must be there for the status endpoint either way.
+        Some("ensure") if args.len() == 1 => exit(wrapper::ensure(&sock_path())),
         Some("status") => {
             let mut s = connect();
             writeln!(s, "STATUS").unwrap();

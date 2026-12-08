@@ -59,7 +59,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **additive-only, forever**
@@ -67,7 +67,7 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--cpus N\|A..B` | `1` | Whole CPU count (`4`, rigid) or work-conserving range (`2..6`). Choose the top near the task's scaling knee and the bottom as the narrowest width worth starting at. |
+| `--cpus N\|A..B\|A..\|A..all` | `1` | Whole CPU count (`4`, rigid), bounded work-conserving range (`2..6`), or open-ended range (`1..`, `1..all`) whose ceiling resolves to the machine's available CPUs (at least `A` when `A` exceeds available CPUs, matching `A..A`). Choose a bounded top near a known scaling knee, or use an open-ended range when the task scales to the machine. |
 | `--mem-per-worker SIZE` | `0` | Cold-start memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Replaced by measured history after a run completes. |
 | `--mem SIZE` | `0` | Cold-start fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
@@ -89,19 +89,19 @@ To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{
 - Always (both governed and off paths): `NICELY_CPUS`, `NICELY_WORKERS`, `NICELY_MEM_MB`.
 - When governed: `NICELY=1`, `NICELY_GROUP`, `NICELY_PARENT`, and `NICELY_PARENT_START`.
 
-**When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)`, `{mem}`
-becomes `mem_fixed + width * mem_per_worker`, and `nicely` calls `execv` directly (same PID,
-signals, exit code; no socket, server, output, or history).
+**When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
+`available_cpus` for open-ended `A..` / `A..all`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,
+and `nicely` calls `execv` directly (same PID, signals, exit code; no socket, server, output, or history).
 
 ## Server: `nicely serve`
 
-Wrappers start `nicely serve` automatically when needed, or you can run it directly (for example in
-a terminal or user service):
+Wrappers start `nicely serve` automatically when needed, `nicely ensure` starts it for a supervisor,
+or you can run it directly (for example in a terminal):
 
 ```sh
 nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] \
   [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] \
-  [--idle-exit SECS]
+  [--idle-exit SECS] [--status-http ADDR]
 ```
 
 | Flag | Default | Meaning |
@@ -115,10 +115,25 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
+| `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. |
 
 > [!TIP]
 > The deprecated `--floor` flag is accepted for compatibility and ignored with a warning; the
 > governed share floor is always `max(pool / 2, 1)`.
+
+### `nicely ensure`
+
+For a supervisor (see the README's "Running nicely supervised"): makes sure a server answers on the
+socket, and never owns it.
+
+- A server answers: print one line naming the socket and exit `0`. Nothing else: no hand-off to
+  the server's binary, no `SHUTDOWN_IF_IDLE`, whatever its version. Wrappers own upgrades.
+- No server: start one exactly as a wrapper auto-starts it (detached in its own session and, on
+  Linux unless `NICELY_CGROUP=0`, its own systemd user scope; a newer default `nicely` from
+  `mise which nicely` if there is one; the server auto-start flags above). Exit `0` once it answers,
+  else print the error and exit `1`.
+- Governing doesn't matter: it starts a server even when `NICELY`/`govern` leave governing off,
+  as `nicely status` and `nicely top` reach the server whatever it says.
 
 ## Watching and status
 
@@ -130,15 +145,19 @@ terminal's named palette so light and dark themes both read cleanly.
 
 | Key | Action |
 |---|---|
-| `↑` / `k`, `↓` / `j` | Move selection across running and queued tasks |
+| `↑` / `k`, `↓` / `j` | Move selection across visible running and queued tasks |
 | `Enter` | Toggle the detail modal for the selected task (PID, PGID, enforcement mode, history, CPU average, thread ID, blocking reason) |
 | `Esc` | Close the detail modal |
+| `1` / `2` / `3` / `4` | Toggle the `Runs`, `Running`, `Queue`, and `Events` panes |
+| `0` | Show all panes |
 | `q` / `Ctrl-C` | Quit |
 
 ### `nicely status [--brief|--json]`
 
-Both `nicely status` and `nicely top` check the socket's identity file and hand off to the running
-server's executable if it differs, so they always speak the running server's exact format.
+`nicely status` checks the socket's identity file and hands off to the running server's executable
+if it differs, so it always speaks the running server's exact format. `nicely top` hands off only on
+a protocol mismatch or when the running server is newer than `nicely top`, so a newer `nicely top`
+keeps its UI features against a busy older server and flags the server version in the title bar.
 
 - **`nicely status`** prints one line from the server plus this shell's governing state:
 
@@ -166,8 +185,10 @@ server's executable if it differs, so they always speak the running server's exa
     macOS, excluding background/maintenance QoS), both minus `--baseline`. Older servers omit
     `cpus_competing`; read `cpus_outside` as a fallback.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_pressure`, `mem_backstop`: memory
-    budget, reservations, OS available RAM, pressure label (`normal`/`warn`/`critical` on macOS,
-    `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants.
+    budget, reservations, OS available RAM, pressure label (`normal`/`warn`/`critical` on macOS;
+    `psi N%` on Linux, showing the higher of host `/proc/pressure/memory` and active `nicely` task
+    scope `memory.pressure` `some avg10`), and whether the memory-pressure backstop is pausing new
+    memory grants (see [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks, and queued tasks with `blocked`, `why`, `start_in_s`, and `start_at_least`.
 
@@ -228,6 +249,7 @@ copy into its prompt, without writing any files.
 | Code | Meaning |
 |---|---|
 | `0` | Success (or wrapped command exited `0`). |
+| `1` | `nicely ensure` could not start a server. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock`. |
@@ -239,12 +261,12 @@ copy into its prompt, without writing any files.
 | Variable | Read by | Meaning |
 |---|---|---|
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
-| `NICELY_SERVE_ARGS` | Wrapper (autostart) | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
+| `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
 | `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
-| `NICELY_CGROUP` | Wrapper (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
+| `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task scopes (relying on worker counts alone). |
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |

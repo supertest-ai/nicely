@@ -54,7 +54,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `run`, `task`, `thread`, `group` | Labels: `run` (`NICELY_LABEL`, else git branch, else directory basename), `task` (`MOON_TARGET`, else `--key`, else command basename), `thread` (`T3CODE_THREAD_ID` if set; stays local), and `group` (`NICELY_GROUP`, else nearest `moon` ancestor PID, else wrapper PID). |
 | `parent` | Nested tasks only: the task label of the wrapper whose grant it ran inside. Absent on top-level tasks. Stays local (not shipped by OTel). |
 | `class` | `interactive`, `gate`, or `background`. |
-| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb` | The request after task history was applied (`--cpus A..B` plus `--mem-per-worker` / `--mem`, with measured history replacing the declared memory when available). |
+| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb` | The request after task history was applied (`--cpus A..B`, `A..`, or `A..all`, with open-ended ceilings resolved to the machine's available CPUs, at least `A`, plus `--mem-per-worker` / `--mem` with measured history replacing declared memory when available). |
 | `est_ms`, `est_mem_mb` | History estimates when requested: expected duration in ms (`0` = unknown) and memory estimate in MB (per worker if `--mem-per-worker` was used, else whole task; `null` = no history). |
 | `enforce` | `cgroup` (Linux systemd user scope) or `watchdog` (polling on macOS, Linux with `NICELY_CGROUP=0`, or nested tasks). `null` only if omitted by an older wrapper. |
 | `ran` | `true` if granted and started; `false` if the wrapper exited or was killed while queued. |
