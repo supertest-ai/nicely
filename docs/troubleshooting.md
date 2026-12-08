@@ -56,7 +56,11 @@ whether another live executable is serving the socket:
 ```mermaid
 flowchart TD
     start["Governed wrapper starts"] --> check{"Live server on socket?"}
-    check -- "No" --> lock["Acquire socket start lock"]
+    check -- "No" --> sup{"supervised = true?"}
+    sup -- "No" --> lock["Acquire socket start lock"]
+    sup -- "Yes" --> wait{"Server answers within 30 s?"}
+    wait -- "Yes" --> connect
+    wait -- "No" --> off["Run ungoverned at the off width"]
     lock --> probe{"Newer default via mise which?"}
     probe -- "Yes" --> startNew["Start default binary serve"]
     probe -- "No or failed" --> startSelf["Start own binary serve"]
@@ -64,9 +68,9 @@ flowchart TD
     startSelf --> connect
 
     check -- "Yes, same binary" --> connect
-    check -- "Yes, other binary" --> newer{"Wrapper newer and server idle?"}
+    check -- "Yes, other binary" --> newer{"Wrapper newer, not supervised = true, and server idle and unsupervised?"}
     newer -- "Yes (SHUTDOWN_IF_IDLE -> BYE)" --> lock
-    newer -- "No (busy or same/older)" --> verify{"Verify server exe image"}
+    newer -- "No (busy, supervised, or same/older)" --> verify{"Verify server exe image"}
     verify -- "OK" --> handoff["Hand off with NICELY_HANDOFF=1"]
     verify -- "Missing or changed" --> fail["Exit 70 (never run ungoverned)"]
 ```
@@ -102,7 +106,7 @@ Common causes:
   server, it prints `nicely: no server at ...: running ungoverned with N CPUs`. Check
   `$XDG_STATE_HOME/nicely/serve.log` for why `nicely serve` exited. With `supervised = true` it says
   it waited for the supervised server: check the supervisor's unit (`systemctl --user status
-  nicely`, or its launchd or pitchfork log).
+  nicely`, or its launchd agent's or pitchfork's log).
 
 ### A task looks hung
 
