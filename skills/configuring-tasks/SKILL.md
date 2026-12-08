@@ -9,7 +9,7 @@ nicely governs a command through the line in front of it. The task syntax is pub
 additive-only, so a line written for nicely 0.5.0 keeps working with later versions:
 
 ```
-nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
 ```
 
 - In CMD, `{cpus}` and `{workers}` become the granted CPUs and `{mem}` the granted MB, anywhere in
@@ -110,6 +110,10 @@ To make a repository's tasks play nicely, when asked to:
   network: `--cpus 1`.
 - **A single width** (`--cpus 4`) asks for a fixed width up to what the machine can grant. Use it
   when the command has no useful range, and pass its grant to the worker knob when one exists.
+- **The task also runs where nothing governs** (CI hosts without a nicely server) and its width
+  there should differ from the governed ceiling: add `--off-cpus <CI value>`, for example
+  `--cpus 1..all --off-cpus 2`. Ungoverned, nicely runs at that width instead of the ceiling;
+  governed, it's ignored. Without it an open-ended range runs at every CPU of a shared CI host.
 
 ## Choosing memory
 

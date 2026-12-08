@@ -59,7 +59,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **additive-only, forever**
@@ -68,6 +68,7 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 | Flag | Default | Meaning |
 |---|---|---|
 | `--cpus N\|A..B\|A..\|A..all` | `1` | Whole CPU count (`4`, rigid), bounded work-conserving range (`2..6`), or open-ended range (`1..`, `1..all`) whose ceiling resolves to the machine's available CPUs (at least `A` when `A` exceeds available CPUs, matching `A..A`). Choose a bounded top near a known scaling knee, or use an open-ended range when the task scales to the machine. |
+| `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Cold-start memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Replaced by measured history after a run completes. |
 | `--mem SIZE` | `0` | Cold-start fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
@@ -90,7 +91,7 @@ To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{
 - When governed: `NICELY=1`, `NICELY_GROUP`, `NICELY_PARENT`, and `NICELY_PARENT_START`.
 
 **When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
-`available_cpus` for open-ended `A..` / `A..all`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,
+`available_cpus` for open-ended `A..` / `A..all`; `min(off_cpus, available_cpus)` with `--off-cpus`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,
 and `nicely` calls `execv` directly (same PID, signals, exit code; no socket, server, output, or history).
 
 ## Server: `nicely serve`

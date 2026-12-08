@@ -51,7 +51,8 @@ without changing behavior on machines that have not opted in.
 
 With `NICELY=0` (or with governing left off), `nicely` replaces itself directly with your command
 (`execv`) at the top of `--cpus`, capped at the CPUs available to the process (open-ended ranges
-like `--cpus 1..` or `--cpus 1..all` use all available CPUs as their ceiling). It contacts no
+like `--cpus 1..` or `--cpus 1..all` use all available CPUs as their ceiling; `--off-cpus N` sets
+that width instead, for hosts such as CI that nicely doesn't govern). It contacts no
 server, writes no history, and preserves the command's PID, signals, and exit code:
 
 ```sh
