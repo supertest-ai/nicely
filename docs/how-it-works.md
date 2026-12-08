@@ -20,7 +20,7 @@ until it exits:
   `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
   exits the wrapper stops the slice, and anything still running in it. (A wrapper that is killed
   with `SIGKILL` leaves its slice, limited, until it is stopped by hand.) Without `busctl` the limits
-  go on the scope, as before slices. `nicely` also hides the user D-Bus session bus from the
+  go on the scope. `nicely` also hides the user D-Bus session bus from the
   command (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`) so tools like Chromium cannot move
   themselves into a separate scope to escape limits. Past `MemoryMax`, the kernel OOM-kills inside
   the task and `nicely` prints why:

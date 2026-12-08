@@ -111,11 +111,19 @@ docker create --cgroup-parent "$NICELY_CGROUP_PARENT" ...   # or docker run
 ```
 
 With testcontainers, pass it as the container's `cgroup_parent` (the Docker API's
-`HostConfig.CgroupParent`) when the variable is set. Docker must use the systemd cgroup driver
-(rootless Docker on cgroup v2 does). `docker buildx` / BuildKit builds are not covered: they run
-inside the daemon, not in a container you create. The variable is unset on macOS, with
-`NICELY_CGROUP=0`, and when there is no systemd user manager; a nested task inherits its parent's,
-so its containers count in the parent's grant, as it does.
+`HostConfig.CgroupParent`) when the variable is set.
+
+Limits:
+
+- Only rootless Docker with the systemd cgroup driver (the default on cgroup v2) reaches the slice,
+  because the slice belongs to the user's systemd manager. Rootful Docker hands the name to the
+  system manager, which makes an unrelated, unlimited slice of that name.
+- `docker buildx` / BuildKit builds are not covered: they run inside the daemon, not in a container
+  you create.
+- The variable is unset on macOS, with `NICELY_CGROUP=0`, and when there is no systemd user
+  manager.
+- A nested task inherits its parent's value. Its containers then count in the parent's grant, like
+  the rest of the nested task's work.
 
 **When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
 `available_cpus` for open-ended `A..` / `A..all`; `min(off_cpus, available_cpus)` with `--off-cpus`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,

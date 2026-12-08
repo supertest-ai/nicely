@@ -249,12 +249,12 @@ When governing is on:
 3. **Jobserver leases** (`nicely run -n N -- CMD`) share the same unified server queue and millicore
    pool when run at top level, or create a private jobserver FIFO inside a live governed task.
 4. **Enforcement** keeps each task inside its grant: on Linux, each top-level task runs in a systemd
-   user slice of its own (`CPUQuota` and `MemoryMax` with swap off), which a task hands to Docker as
-   `docker create --cgroup-parent "$NICELY_CGROUP_PARENT"` (testcontainers: `cgroup_parent`) so
-   its containers are capped and counted too (not `docker buildx` / BuildKit builds, which run
-   inside the daemon; see [the reference](docs/reference.md)); on macOS, a 200 ms watchdog enforces the
-   same memory cap (`max(1.5× grant, grant + 256 MB)`). If a wrapper dies unexpectedly, the server
-   reclaims its grant when the socket closes and stops the task's process group.
+   user slice of its own (`CPUQuota` and `MemoryMax` with swap off). The slice also caps rootless
+   Docker containers given `--cgroup-parent "$NICELY_CGROUP_PARENT"` (see
+   [the reference](docs/reference.md)). On macOS, a 200 ms watchdog enforces the same memory cap
+   (`max(1.5× grant, grant + 256 MB)`). If a wrapper dies unexpectedly, the server reclaims its
+   grant when the socket closes and stops the task's process group. On Linux the task's slice, and
+   any container in it, keeps running within its limits until it is stopped by hand.
 
 ```mermaid
 flowchart LR

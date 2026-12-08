@@ -67,8 +67,8 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `backfill` | `true` if started ahead of the queue head via EASY backfilling. |
 | `arrival_ms`, `wait_ms`, `wait_by` | Arrival timestamp (epoch ms) and queued wait time (ms), total and split by blocking reason: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback or memory pressure), `priority` (higher class ahead), `unknown` (before the first scheduling pass), and `parent` (nested task waiting on its parent's grant). |
 | `start_ms`, `duration_ms` | Grant start timestamp (epoch ms) and wall duration holding the grant (ms). `null` when `ran` is `false`. |
-| `peak_mb` | Measured peak memory in MB (`memory.peak` in a Linux scope, else process-tree `phys_footprint`/RSS). Always an integer on top-level tasks (`0` if unmeasured); `null` on a nested task if no positive whole-MB peak was reported. |
-| `cpu_ms`, `peak_mc` | Task tree user + system CPU time in ms (`cpu.stat` on Linux scopes, else process tree including reaped children) and measured 1-second peak CPU in millicores (`peak_mc`). `cpu_ms / duration_ms` is average cores used. `null` when not measured. |
+| `peak_mb` | Measured peak memory in MB (`memory.peak` of a Linux task's slice, or its scope, else process-tree `phys_footprint`/RSS). Always an integer on top-level tasks (`0` if unmeasured); `null` on a nested task if no positive whole-MB peak was reported. |
+| `cpu_ms`, `peak_mc` | Task tree user + system CPU time in ms (`cpu.stat` of a Linux task's slice or scope, else process tree including reaped children) and measured 1-second peak CPU in millicores (`peak_mc`). `cpu_ms / duration_ms` is average cores used. `null` when not measured. |
 | `exit` | Command exit code (`128 + signal` if killed by a signal); `null` if the wrapper vanished without reporting. |
 | `oom` | `true` if killed for exceeding its memory cap. |
 | `clean`, `reclaimed` | `clean` is `true` if the wrapper sent `DONE`; `reclaimed` is `true` if the wrapper disconnected after a grant without `DONE` so the server reclaimed the grant and signalled the process group. |
