@@ -390,6 +390,15 @@ fn history_splits_each_run_into_serial_time_parallel_work_and_spread() {
 }
 
 #[test]
+fn an_unmeasured_run_is_recorded_as_such() {
+    // Last on the line, so an older binary reads the fields it knows.
+    let r = history::parse("8 900 5000 4000 3000 unmeasured").unwrap();
+    assert!(r.unmeasured && !r.killed && !r.failed);
+    assert_eq!((r.workers, r.mb, r.peak_mc), (8, 900, Some(3000)));
+    assert!(!history::parse("8 900 5000 4000 3000").unwrap().unmeasured);
+}
+
+#[test]
 fn a_run_that_failed_is_recorded_as_such() {
     // It leads the line, so an older binary, which reads its fields by position, skips it
     // rather than read it as a run that finished.

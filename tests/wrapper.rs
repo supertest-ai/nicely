@@ -722,6 +722,46 @@ fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_i
     }
 }
 
+#[test]
+fn an_unmeasured_task_is_granted_what_it_declared_whatever_its_history_says() {
+    // Its real work runs elsewhere (a `docker build`, in the daemon): what nicely measured of it
+    // neither sizes nor narrows it, and doesn't size the task's measured runs either.
+    let e = Env::new(
+        "unmeas",
+        &["--pool", "8", "--mem-budget", "4000", "--sched", "group"],
+    );
+    let run = |flags: &[&str], mb: u32, f: &str| {
+        let mut args = vec!["--cpus", "2..8", "--key", "u"];
+        args.extend(flags);
+        let script = format!(
+            "echo {{cpus}} {{mem}} > {f}; exec python3 -c \"{}\"",
+            hog(mb, 0.3)
+        );
+        args.extend(["--", "sh", "-c", &script]);
+        let out = e.nicely(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Vec<u64> = e
+            .read(f)
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        (got[0], got[1])
+    };
+    // A measured run: 300 MB, next to no CPU at 8 workers.
+    assert_eq!(run(&["--mem", "50M"], 300, "a").0, 8);
+    // Unmeasured: its whole declared width and memory, though history says 2 CPUs and more memory.
+    assert_eq!(run(&["--mem", "1G", "--unmeasured"], 900, "b"), (8, 1024));
+    // A measured run again: sized by the measured run alone (2 CPUs, the 300 MB), not the
+    // unmeasured one's 900 MB.
+    let (cpus, mem) = run(&["--mem", "50M"], 300, "c");
+    assert_eq!(cpus, 2);
+    assert!((300..900).contains(&mem), "{mem} MB");
+}
+
 /// The lines of the memory/duration history the wrapper keeps for `key` under the test's state dir.
 fn history(e: &Env, key: &str) -> Vec<String> {
     let dir = e.dir.join("nicely/mem");
