@@ -22,7 +22,8 @@ until it exits:
   with `--cgroup-parent "$NICELY_CGROUP_PARENT"`. The task's history reads the slice's
   `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
   exits the wrapper stops the slice, and anything still running in it. (A wrapper that is killed
-  with `SIGKILL` leaves its slice, limited, until it is stopped by hand.) Without `busctl` the limits
+  with `SIGKILL` leaves its slice, limited, until a server starts: `nicely serve` stops every slice
+  of the user's whose wrapper is gone.) Without `busctl` the limits
   go on the scope. `nicely` also hides the user D-Bus session bus from the
   command (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`) so tools like Chromium cannot move
   themselves into a separate scope to escape limits. Past `MemoryMax`, the kernel OOM-kills inside

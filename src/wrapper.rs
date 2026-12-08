@@ -624,9 +624,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             .unwrap_or(0)
     };
     // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
-    // container still running would go on using a grant that's been given back).
-    // shortcut: a SIGKILLed wrapper leaves its slice running (still limited); a sweep of slices
-    // whose wrapper is gone would collect it, if that turns up in practice.
+    // container still running would go on using a grant that's been given back). A SIGKILLed
+    // wrapper leaves its slice running (still limited) until a server starts (sweep_stale_slices).
     let slice_oom = sliced && {
         let cg = cgroup(true);
         let (ms, mb) = cgroup_usage(&cg);
@@ -1441,6 +1440,45 @@ fn stop_slice(name: &str) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// At server start: stops this user's task slices whose wrapper is gone (a SIGKILLed wrapper can't
+/// stop its own), and everything still running in them, as the wrapper would have.
+pub(crate) fn sweep_stale_slices() {
+    let uid = unsafe { libc::getuid() };
+    let slice = crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, 0);
+    let Some(dir) = slice.parent() else {
+        return;
+    };
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    // Any nicely process will do: a slice is created and stopped by its own wrapper.
+    let wrapper = |pid| crate::parent_and_name(pid).is_some_and(|(_, n)| n.starts_with("nicely"));
+    for name in stale_slices(names.iter().map(String::as_str), wrapper) {
+        let _ = std::fs::write(dir.join(name).join("cgroup.kill"), "1");
+        stop_slice(name);
+    }
+}
+
+/// The task slices among `names` (`nicely_<pid>.slice`) whose wrapper, by `wrapper(pid)`, is not
+/// running: no process has its pid, or one that isn't a nicely wrapper (the pid reused).
+fn stale_slices<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    wrapper: impl Fn(i32) -> bool,
+) -> Vec<&'a str> {
+    names
+        .into_iter()
+        .filter(|n| {
+            n.strip_prefix("nicely_")
+                .and_then(|n| n.strip_suffix(".slice"))
+                .and_then(|pid| pid.parse::<i32>().ok())
+                .is_some_and(|pid| pid > 0 && !wrapper(pid))
+        })
+        .collect()
 }
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's

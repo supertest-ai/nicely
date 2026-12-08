@@ -263,7 +263,7 @@ When governing is on:
    [the reference](docs/reference.md)). On macOS, a 200 ms watchdog enforces the same memory cap
    (`max(1.5× grant, grant + 256 MB)`), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
    grant when the socket closes and stops the task's process group. On Linux the task's slice, and
-   any container in it, keeps running within its limits until it is stopped by hand.
+   any container in it, keeps running within its limits until the next server start stops it.
 
 ```mermaid
 flowchart LR
