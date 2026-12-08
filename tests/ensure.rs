@@ -1,0 +1,312 @@
+//! `nicely ensure`, run by a supervisor every minute: a server answers on the socket afterwards,
+//! started exactly as a wrapper starts one, and a running server is left alone.
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+/// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
+const MACHINE: &str = "cpus=8,mem_avail=16000";
+
+/// A runtime, state and config dir with no server in it. Kills every server a test started there.
+struct Env {
+    dir: PathBuf,
+    /// A server this test started itself, not through `ensure`.
+    server: Option<Child>,
+}
+
+impl Env {
+    /// `serve` is the config file's `serve` line.
+    fn new(tag: &str, serve: &str) -> Env {
+        let dir = PathBuf::from("/tmp").join(format!("nen-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("config/nicely")).unwrap();
+        fs::write(
+            dir.join("config/nicely/config.toml"),
+            format!("serve = \"{serve}\"\n"),
+        )
+        .unwrap();
+        Env { dir, server: None }
+    }
+
+    /// Governing is off (no NICELY, no `govern` in the config file): ensure starts a server anyway.
+    fn nicely(&self, exe: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(exe);
+        c.args(args)
+            .env_remove("NICELY")
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("NICELY_SOCK", self.dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &self.dir)
+            .env("XDG_STATE_HOME", &self.dir)
+            .env("NICELY_CGROUP", "0")
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            // No `mise which nicely` lookup of the user's own default nicely.
+            .env("NICELY_TEST_MISE", self.dir.join("no-mise"))
+            .env_remove("NICELY_SERVE_ARGS")
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_GROUP")
+            .env_remove("NICELY_HANDOFF")
+            .env_remove("NICELY_TEST_VERSION")
+            .current_dir(&self.dir);
+        c
+    }
+
+    fn ensure(&self) -> Output {
+        self.nicely(Path::new(NICELY), &["ensure"])
+            .output()
+            .unwrap()
+    }
+
+    /// The pid of the server holding this socket's lock, if one started.
+    fn server_pid(&self) -> Option<i32> {
+        fs::read_to_string(self.dir.join("s.lock"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    fn status(&self) -> serde_json::Value {
+        let out = self
+            .nicely(Path::new(NICELY), &["status", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&ok(&out)).unwrap()
+    }
+
+    fn identity(&self) -> Option<serde_json::Value> {
+        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+    }
+
+    /// Rewrites one field of the running server's identity, as another version's would read.
+    fn pretend(&self, field: &str, value: &str) {
+        let mut id = self.identity().unwrap();
+        id[field] = value.into();
+        fs::write(self.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    }
+
+    /// Another copy of nicely: a different executable, as another version would be.
+    fn other(&self) -> PathBuf {
+        let other = self.dir.join("other-nicely");
+        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests'
+        // children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux).
+        assert!(
+            Command::new("cp")
+                .arg(NICELY)
+                .arg(&other)
+                .status()
+                .unwrap()
+                .success()
+        );
+        other
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.server.take() {
+            let _ = s.kill();
+            let _ = s.wait();
+        }
+        // A server ensure started is detached: stop it by its lock.
+        if let Some(pid) = self.server_pid() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn ok(out: &Output) -> Vec<u8> {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout.clone()
+}
+
+fn alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(60), "timed out: {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+/// Writes an executable script at `path`, from a child process (see `Env::other`).
+fn script(path: &Path, body: &str) {
+    let mut c = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(c.wait().unwrap().success());
+}
+
+#[test]
+fn ensure_starts_the_configured_server_once_and_then_leaves_it_alone() {
+    let e = Env::new("start", "--pool 3");
+    let out = e.ensure();
+    let said = String::from_utf8_lossy(&ok(&out)).into_owned();
+    assert!(
+        said.contains(&*e.dir.join("s").display().to_string()),
+        "names the socket: {said}"
+    );
+    let pid = e.server_pid().expect("a server holds the socket");
+    assert!(alive(pid), "the server exited with ensure");
+    // Started with the config file's `serve` arguments.
+    assert_eq!(e.status()["cpus_pool"], 3);
+
+    let again = e.ensure();
+    let said = String::from_utf8_lossy(&ok(&again)).into_owned();
+    assert!(
+        said.contains(&*e.dir.join("s").display().to_string()),
+        "names the socket: {said}"
+    );
+    assert_eq!(e.server_pid(), Some(pid), "the same server");
+    assert!(alive(pid));
+}
+
+#[test]
+fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
+    let mut e = Env::new("older", "--pool 3");
+    let other = e.other();
+    let mut serve = e.nicely(&other, &["serve", "--pool", "2", "--idle-exit", "0"]);
+    e.server = Some(serve.stderr(Stdio::null()).spawn().unwrap());
+    until("the other server listens with an identity", || {
+        e.identity().is_some() && e.dir.join("s").exists()
+    });
+    // An older version, and its binary says so if anything runs it.
+    let ran = e.dir.join("server-binary-ran");
+    let fake = e.dir.join("fake-server-binary");
+    script(&fake, &format!("#!/bin/sh\ntouch \"{}\"\n", ran.display()));
+    e.pretend("exe", &fake.display().to_string());
+    e.pretend("version", "0.0.1");
+
+    ok(&e.ensure());
+    assert!(!ran.exists(), "ensure ran the server's binary");
+    let server = e.server.as_mut().unwrap();
+    assert!(
+        server.try_wait().unwrap().is_none(),
+        "ensure retired the older server"
+    );
+    let pid = server.id() as i32;
+    assert_eq!(e.server_pid(), Some(pid));
+}
+
+#[test]
+fn ensure_prefers_a_newer_default_nicely_and_does_not_hand_off_to_it() {
+    let e = Env::new("default", "--pool 3");
+    let other = e.other();
+    let home = e.dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    // The newer default: the other copy, without this test's version override.
+    let cand = e.dir.join("cand-default");
+    script(
+        &cand,
+        &format!(
+            "#!/bin/sh\nunset NICELY_TEST_VERSION\nexec \"{}\" \"$@\"\n",
+            other.display()
+        ),
+    );
+    let mise = e.dir.join("fake-mise");
+    script(&mise, &format!("#!/bin/sh\necho \"{}\"\n", cand.display()));
+    let out = e
+        .nicely(Path::new(NICELY), &["ensure"])
+        .env("HOME", &home)
+        .env("NICELY_TEST_VERSION", "0.0.1")
+        .env("NICELY_TEST_MISE", &mise)
+        .env("NICELY_TEST_DEADLINE_MS", "15000")
+        .output()
+        .unwrap();
+    ok(&out);
+    let id = e.identity().expect("server identity");
+    assert_eq!(
+        id["exe"],
+        other.canonicalize().unwrap().display().to_string(),
+        "the default binary serves"
+    );
+}
+
+#[test]
+fn ensure_fails_loudly_when_no_server_can_start() {
+    let e = Env::new("fail", "--pool 3");
+    // The socket's directory doesn't exist, so neither a lock nor a server can be made there.
+    let sock = e.dir.join("missing/s");
+    let out = e
+        .nicely(Path::new(NICELY), &["ensure"])
+        .env("NICELY_SOCK", &sock)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&*sock.display().to_string()),
+        "names the socket: {err}"
+    );
+
+    // A server that exits at once (bad arguments in the config file) is a failure too.
+    let bad = Env::new("bad", "--no-such-flag");
+    let out = bad.ensure();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(bad.server_pid(), None, "no server holds the socket");
+}
+
+fn free_loopback_addr() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// `GET /v1/status`: its status line and body.
+fn get_status(addr: SocketAddr) -> (String, String) {
+    let mut s = TcpStream::connect(addr).expect("connect to status http");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let (head, body) = resp.split_once("\r\n\r\n").expect("http header/body split");
+    (head.lines().next().unwrap_or_default().into(), body.into())
+}
+
+#[test]
+fn a_supervisor_running_ensure_keeps_the_status_endpoint_up_across_a_crash() {
+    let addr = free_loopback_addr();
+    let e = Env::new(
+        "e2e",
+        &format!("--pool 2 --idle-exit 0 --status-http {addr}"),
+    );
+
+    ok(&e.ensure());
+    let first = e.server_pid().unwrap();
+    until("status http ready", || TcpStream::connect(addr).is_ok());
+    let (line, body) = get_status(addr);
+    assert!(line.contains(" 200 "), "{line}");
+    let snap: serde_json::Value = serde_json::from_str(&body).expect("status json");
+    assert_eq!(snap["cpus_pool"], 2);
+
+    // The server crashes; the supervisor's next run starts another.
+    unsafe { libc::kill(first, libc::SIGKILL) };
+    until("the server is gone", || !alive(first));
+    ok(&e.ensure());
+    let second = e.server_pid().unwrap();
+    assert_ne!(second, first);
+    until("status http ready again", || {
+        TcpStream::connect(addr).is_ok()
+    });
+    let (line, body) = get_status(addr);
+    assert!(line.contains(" 200 "), "{line}");
+    serde_json::from_str::<serde_json::Value>(&body).expect("status json");
+}

@@ -587,3 +587,34 @@ fn a_probe_that_floods_its_output_is_cut_off() {
     let deadline = Instant::now() + Duration::from_secs(5);
     assert_eq!(run_bounded_probe(c, deadline, PROBE_MAX_BYTES), None);
 }
+
+#[test]
+fn ensure_starts_a_server_only_when_none_answers() {
+    let d = tempfile::tempdir().unwrap();
+    let sock = d.path().join("s");
+
+    // Nothing answers: ensure starts one, and reports that it did.
+    let mut starts = 0;
+    let started = ensure_with(&sock, || {
+        starts += 1;
+        let listener = UnixListener::bind(&sock)?;
+        let s = UnixStream::connect(&sock);
+        drop(listener);
+        s
+    });
+    assert_eq!(starts, 1);
+    assert!(started.unwrap(), "it said no server was started");
+
+    // A server answers: ensure leaves it alone.
+    let _ = std::fs::remove_file(&sock);
+    let _live = UnixListener::bind(&sock).unwrap();
+    let started = ensure_with(&sock, || -> io::Result<UnixStream> {
+        panic!("started a server while one answered")
+    });
+    assert!(!started.unwrap(), "it said it started a server");
+
+    // A start that fails is the error, not success.
+    let gone = d.path().join("gone");
+    let failed = ensure_with(&gone, || Err(io::Error::other("no server")));
+    assert!(failed.is_err());
+}
