@@ -378,6 +378,7 @@ struct PrevSnapshot {
     busy: f64,
     table: HashMap<ProcKey, ProcEntry>,
     yielding: crate::Yields,
+    slices: HashMap<ProcKey, u64>,
 }
 
 impl Sampler {
@@ -394,6 +395,12 @@ impl Sampler {
 
         let cur_busy = crate::machine_busy();
         let cur_table = full_proc_table();
+        #[cfg(target_os = "linux")]
+        let cur_slices = task_slice_usec(roots, Path::new("/sys/fs/cgroup"), unsafe {
+            libc::getuid()
+        });
+        #[cfg(not(target_os = "linux"))]
+        let cur_slices = HashMap::new();
         let mut union_cur: HashSet<ProcKey> = HashSet::new();
         let mut per_root_cur: Vec<(SampleRoot, HashSet<ProcKey>)> = Vec::new();
         for r in roots {
@@ -438,7 +445,6 @@ impl Sampler {
                 }
                 let ours_cpu_s =
                     reconcile_set_cpu(&prev.table, &cur_table, &union_prev, &union_cur);
-                let ours_cores = (ours_cpu_s / dt_s).max(0.0);
                 let yielding_cores = crate::yielding_rate(&prev.yielding, &cur_yielding, dt_s);
 
                 // Per-root usage + overlap detection (ADR §5 P2 #5).
@@ -464,6 +470,8 @@ impl Sampler {
                         overlaps_surviving_root: overlaps,
                     });
                 }
+                let slice_ms = add_slice_cpu(roots, &mut per_root, &prev.slices, &cur_slices);
+                let ours_cores = ((ours_cpu_s + slice_ms as f64 / 1000.0) / dt_s).max(0.0);
 
                 (
                     dt_ms,
@@ -480,6 +488,7 @@ impl Sampler {
             busy: cur_busy,
             table: cur_table,
             yielding: cur_yielding,
+            slices: cur_slices,
         });
 
         let (mem_total_mb, mem_avail_mb) = crate::mem_mb();
@@ -542,13 +551,64 @@ fn linux_host_mem_scarce(mem_total_mb: usize, mem_avail_mb: usize) -> bool {
     (mem_avail_mb as u128) * 100 < (mem_total_mb as u128) * LINUX_HOST_MEM_RESERVE_PCT
 }
 
-/// True for a `nicely` task scope directory name (`nicely-<wrapper_pid>.scope`).
-/// Excludes server scopes (`nicely-serve-<pid>.scope`) and sibling cgroups (`app-t3code.slice`).
+/// True for a `nicely` task's cgroup directory name: its slice (`nicely_<wrapper_pid>.slice`),
+/// else its scope (`nicely-<wrapper_pid>.scope`). Excludes server scopes
+/// (`nicely-serve-<pid>.scope`) and sibling cgroups (`app-t3code.slice`).
 #[cfg(any(target_os = "linux", test))]
 fn is_nicely_task_scope(name: &str) -> bool {
     name.strip_prefix("nicely-")
         .and_then(|rest| rest.strip_suffix(".scope"))
+        .or_else(|| name.strip_prefix("nicely_")?.strip_suffix(".slice"))
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// CPU time (µs) so far of each task's slice (`nicely_<wrapper_pid>.slice`, Linux), by its wrapper.
+/// The slice holds the task's scope and work it handed to a daemon (a container given
+/// `--cgroup-parent`), which its process tree doesn't show. An older wrapper makes none.
+#[cfg(any(target_os = "linux", test))]
+fn task_slice_usec(roots: &[SampleRoot], cgroup_root: &Path, uid: u32) -> HashMap<ProcKey, u64> {
+    let user = cgroup_root
+        .join("user.slice")
+        .join(format!("user-{uid}.slice"))
+        .join(format!("user@{uid}.service"));
+    roots
+        .iter()
+        .filter(|r| matches!(r.id, crate::engine::types::OwnerId::Task(_)))
+        .filter_map(|r| {
+            let k = r.root_proc?;
+            let stat = std::fs::read_to_string(
+                user.join(format!("nicely_{}.slice", k.pid))
+                    .join("cpu.stat"),
+            )
+            .ok()?;
+            let usec = stat
+                .lines()
+                .find_map(|l| l.strip_prefix("usage_usec ")?.parse().ok())?;
+            Some((k, usec))
+        })
+        .collect()
+}
+
+/// Adds to each root what its task slice used beyond its process tree since the last sample (a
+/// slice new since then counts from zero); returns the total added (ms). The tree is in the slice,
+/// so the larger of the two is the task's.
+fn add_slice_cpu(
+    roots: &[SampleRoot],
+    per_root: &mut [RootUsage],
+    prev: &HashMap<ProcKey, u64>,
+    cur: &HashMap<ProcKey, u64>,
+) -> u64 {
+    let mut added = 0;
+    for (r, u) in roots.iter().zip(per_root) {
+        let Some(&now) = r.root_proc.and_then(|k| cur.get(&k)) else {
+            continue;
+        };
+        let before = r.root_proc.and_then(|k| prev.get(&k)).copied().unwrap_or(0);
+        let extra = (now.saturating_sub(before) / 1000).saturating_sub(u.cpu_ms);
+        u.cpu_ms += extra;
+        added += extra;
+    }
+    added
 }
 
 /// Extracts the `nicely-<pid>.scope` cgroup directory from `/proc/<pid>/cgroup` (cgroup v2 `0::`
