@@ -1984,3 +1984,178 @@ fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
         "3 600\n3 600\n3"
     );
 }
+
+#[test]
+fn without_a_task_slice_a_task_never_sees_a_cgroup_parent() {
+    // NICELY_CGROUP=0 (and macOS): no slice, so a stale value from the caller mustn't reach CMD,
+    // where `docker create --cgroup-parent` would put containers somewhere nobody measures.
+    let e = Env::new("nocgp", &["--pool", "2", "--mem-budget", "4000"]);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "echo \"${NICELY_CGROUP_PARENT-none}\" > cgp",
+        ])
+        .env("NICELY_CGROUP_PARENT", "stale.slice")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(e.read("cgp"), "none");
+}
+
+/// User + system seconds of a shell and its children, from `times` ("XmY.ZZs" each), in ms.
+#[cfg(target_os = "linux")]
+fn times_ms(times: &str) -> u64 {
+    let s: f64 = times
+        .split_whitespace()
+        .filter_map(|t| {
+            let (m, s) = t.strip_suffix('s')?.split_once('m')?;
+            Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+        })
+        .sum();
+    (s * 1000.0).round() as u64
+}
+
+/// CMD that starts SCRIPT as a systemd user service in the task's `$NICELY_CGROUP_PARENT`, the way
+/// dockerd starts a container given `--cgroup-parent`: outside CMD's process tree. With `wait`, CMD
+/// waits for it and fails with it.
+#[cfg(target_os = "linux")]
+fn in_cgroup_parent(script: &str, wait: bool) -> String {
+    format!(
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus exec systemd-run --user -q {} --slice=\"$NICELY_CGROUP_PARENT\" -- {script}",
+        if wait { "--wait" } else { "" }
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task() {
+    let e = Env::new("cgp", &["--pool", "4", "--mem-budget", "4000"]);
+    let burn = e.dir.join("burn");
+    // Two busy loops until `stop`; then their CPU time and the wall time they ran for.
+    fs::write(
+        &burn,
+        "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nb() { while [ ! -e stop ]; do :; done; }\nt0=$(date +%s%N)\nb & b & wait\nt1=$(date +%s%N)\necho $(( (t1 - t0) / 1000000 )) > wall\ntimes > svc\n",
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("755")
+        .arg(&burn)
+        .status()
+        .unwrap();
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            "outside",
+            "--",
+            "sh",
+            "-c",
+            &in_cgroup_parent(&burn.display().to_string(), true),
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    // The server charges the service's CPU to the task while it runs, though no process of the
+    // task's tree uses any.
+    until("the server to count the service's CPU for the task", || {
+        status_json(&e)["running"].as_array()?.first()?["cpu_ms"]
+            .as_u64()
+            .filter(|&ms| ms >= 1500)
+    });
+    e.go("stop");
+    assert!(finish(c).success());
+    let svc = times_ms(&e.read("svc"));
+    let wall: u64 = e.read("wall").parse().unwrap();
+    // Capped at the grant's 1 CPU: two loops got no more than one core's time.
+    assert!(
+        svc <= wall * 13 / 10 + 100,
+        "two loops used {svc} ms of CPU in {wall} ms under a 1-CPU grant"
+    );
+    // And counted in the task's history.
+    let line = history(&e, "outside").pop().unwrap();
+    let cpu: u64 = line
+        .split_whitespace()
+        .nth(3)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no CPU time in {line:?}"));
+    assert!(
+        cpu + 50 >= svc,
+        "recorded {cpu} ms, the service used {svc} ms"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_oom_kill_in_the_tasks_cgroup_parent_fails_the_task() {
+    let e = Env::new("cgp-oom", &["--pool", "2", "--mem-budget", "1000"]);
+    // Granted 100 MB (cap 356 MB, no swap); the service allocates 600 MB.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            &in_cgroup_parent(
+                "/usr/bin/env python3 -c 'b = bytearray(600 << 20); b[::4096] = b\"x\" * len(b[::4096])'",
+                true,
+            ),
+        ])
+        .env("NICELY_CGROUP", "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("nicely: killed, exceeded memory grant 100 MB"),
+        "{err}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
+    // A container still running when CMD exits would otherwise keep using a grant that's been
+    // given back.
+    let e = Env::new("cgp-left", &["--pool", "2", "--mem-budget", "4000"]);
+    let left = e.dir.join("left");
+    fs::write(
+        &left,
+        "#!/bin/sh\necho $$ > \"$(dirname \"$0\")/left.pid\"\nexec sleep 300\n",
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("755")
+        .arg(&left)
+        .status()
+        .unwrap();
+    let cmd = format!(
+        "({}) && while [ ! -s left.pid ]; do sleep 0.02; done",
+        in_cgroup_parent(&left.display().to_string(), false)
+    );
+    let out = e
+        .nicely(&["--cpus", "1", "--", "sh", "-c", &cmd])
+        .env("NICELY_CGROUP", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = e.pid("left.pid");
+    until("the service left behind to stop", || {
+        (unsafe { libc::kill(pid, 0) } != 0).then_some(())
+    });
+}
