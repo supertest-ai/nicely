@@ -1,6 +1,6 @@
 [package]
 name = "nicely"
-version = "0.8.9"
+version = "0.8.10"
 edition = "2024"
 description = "A per-machine CPU and memory governor for parallel test and build tasks"
 license = "MIT OR Apache-2.0"
