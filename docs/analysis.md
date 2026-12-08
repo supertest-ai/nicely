@@ -97,7 +97,9 @@ Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched`
 `group`), `charge_rule` (`v0_whole` or `v1_peak`), `feedback`, `reserve`, `baseline`,
 `mem_budget_mb`, `cpus_nominal`, `cpus_pool`, `pool_reason`, `governed_share_floor`,
 `idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and `ema_alpha`. The optional boolean
-`queue_aware_growth` appears when the daemon opts into the trial rule.
+`queue_aware_growth` appears when the daemon opts into the trial rule, and `supervised` when it runs
+as `nicely serve --supervised` (it then never idle-exits, whatever `idle_exit_s` says; the OTel
+recipe doesn't ship it).
 
 ## Offline replay
 

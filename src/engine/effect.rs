@@ -123,6 +123,9 @@ pub struct ServerStartRecord {
     pub feedback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_aware_growth: Option<bool>,
+    /// `Some(true)` for `nicely serve --supervised`, which never idle-exits whatever `idle_exit_s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervised: Option<bool>,
     pub reserve: usize,
     pub baseline: f64,
     pub mem_budget_mb: usize,
@@ -738,6 +741,7 @@ pub fn project_effects(
                 charge_rule: w.config.charge_rule,
                 feedback: w.config.feedback,
                 queue_aware_growth: w.config.queue_aware_growth.then_some(true),
+                supervised: w.config.supervised.then_some(true),
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,

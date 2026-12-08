@@ -1076,7 +1076,15 @@ fn a_supervised_server_says_so_in_its_status() {
     for supervised in [false, true] {
         let mut h = Harness::new(SchedMode::Easy, 4, 0, 1000);
         h.state.world.config.supervised = supervised;
-        h.step(WireKind::Tick);
+        let effs = h.step(WireKind::Tick);
+        let recorded = effs.iter().find_map(|e| match e {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::ServerStart(r) => Some(r.supervised.unwrap_or(false)),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(recorded, Some(supervised), "server_start record");
         assert_eq!(h.snapshot().supervised, supervised);
         let http = crate::engine::effect::build_http_status(&h.state.world, "host");
         assert_eq!(http.supervised, supervised);
