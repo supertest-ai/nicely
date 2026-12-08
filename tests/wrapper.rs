@@ -2174,6 +2174,14 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
         cpu + 50 >= svc,
         "recorded {cpu} ms, the service used {svc} ms"
     );
+    // So is the most it kept busy at once, which sizes its width (`history::cap`): about the one
+    // core it was held to, though the task's own processes kept none busy.
+    let peak_mc: u64 = line
+        .split_whitespace()
+        .nth(4)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no peak in {line:?}"));
+    assert!(peak_mc >= 500, "recorded a peak of {peak_mc} mc: {line:?}");
 }
 
 #[cfg(target_os = "linux")]
