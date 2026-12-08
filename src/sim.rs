@@ -591,21 +591,13 @@ fn scenario_fed(
 /// A request as the wrapper makes it: memory and duration from history, as the server takes it.
 fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
     let h = hist.get(spec.name).map(Vec::as_slice).unwrap_or_default();
-    let per_worker = spec.per > 0;
-    let mut want = pool::Want {
+    let declared = pool::Want {
         cpu_min: spec.lo,
         cpu_max: spec.hi,
         mem_per_worker: spec.per,
         mem_fixed: spec.fixed,
     };
-    let hist_mb = history::estimate(h, want.mem_fixed, want.mem_per_worker, want.cpu_max);
-    if let Some(mb) = hist_mb {
-        if per_worker {
-            want.mem_per_worker = mb;
-        } else {
-            want.mem_fixed = mb;
-        }
-    }
+    let (want, hist_mb) = crate::wrapper::sized(declared, h);
     let hist_peak_mc = h
         .iter()
         .filter(|r| !r.failed && !r.killed)

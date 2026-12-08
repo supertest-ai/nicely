@@ -54,9 +54,10 @@ last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 
 
 ### Memory learning
 
-- Declared `--mem` and `--mem-per-worker` are **cold-start defaults**.
+- Declared `--mem` and `--mem-per-worker` are **floors**: history raises them, never lowers them.
 - On later runs, `nicely` asks for the highest measured peak across recent runs **plus 25%
-  headroom**.
+  headroom**, or the declaration if that's more. A task that declares no memory asks for its
+  measured peak plus headroom.
 - If a task was OOM-killed at its cap, its recorded peak is doubled (`2 × max(peak, cap)`) so the
   next run jumps straight past the cap instead of creeping up 25% per crash. A later clean run at no
   more workers settles the doubled guess.

@@ -15,8 +15,8 @@
 //!
 //! Memory: each run records the task's measured peak (Linux: its cgroup's memory.peak; macOS: its
 //! process tree's phys_footprint) under the task's key (--key, else MOON_TARGET, else the command).
-//! The next grant asks for the highest of the last 10 runs plus 25%; a declared
-//! --mem-per-worker / --mem is only the cold-start default.
+//! The next grant asks for the highest of the last 10 runs plus 25%, or the declared
+//! --mem-per-worker / --mem if that's more: history raises a declaration, never lowers it.
 //!
 //! Linux: CMD runs in a systemd user scope in a slice of the task's own, nicely_<pid>.slice, sized to
 //! the grant: CPUQuota = cpus, MemoryMax = 1.5 x mem, MemorySwapMax = 0. CMD gets its name as
@@ -294,18 +294,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         &std::env::current_dir().unwrap_or_default(),
     );
 
-    // Memory: what this task measured on its recent runs beats what it declared.
+    // Memory: what it declared, raised to what this task measured on its recent runs.
     let key = key.or(moon_target).unwrap_or_else(|| cmd.join(" "));
     let hist = history::load(&key);
-    let per_worker = want.mem_per_worker > 0;
-    let hist_mb = history::estimate(&hist, want.mem_fixed, want.mem_per_worker, want.cpu_max);
-    if let Some(mb) = hist_mb {
-        if per_worker {
-            want.mem_per_worker = mb;
-        } else {
-            want.mem_fixed = mb;
-        }
-    }
+    let hist_mb;
+    (want, hist_mb) = sized(want, &hist);
 
     let group = std::env::var("NICELY_GROUP")
         .ok()
@@ -675,6 +668,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         },
     );
     rc
+}
+
+/// The request: the declaration, its memory raised to what the task's recent runs measured
+/// (`history::estimate`), which never lowers it. A task that declared no memory (0) asks for
+/// what it measured. Also the estimate itself, None without history.
+pub(crate) fn sized(mut want: Want, h: &[history::Run]) -> (Want, Option<usize>) {
+    let est = history::estimate(h, want.mem_fixed, want.mem_per_worker, want.cpu_max);
+    if let Some(mb) = est {
+        let mem = if want.mem_per_worker > 0 {
+            &mut want.mem_per_worker
+        } else {
+            &mut want.mem_fixed
+        };
+        *mem = (*mem).max(mb);
+    }
+    (want, est)
 }
 
 /// The WANT line's model key: " model=serial:work:spread,..." per run, or nothing.

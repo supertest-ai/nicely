@@ -121,8 +121,8 @@ To make a repository's tasks play nicely, when asked to:
 - `--mem-per-worker SIZE` is memory per worker. The grant's workers are min(CPUs, memory ÷
   per-worker), so when memory is short the task can get fewer CPUs than are free. With both flags,
   `--mem` is the fixed part.
-- Declare roughly the task's peak, a little high for a new task. The declaration is the cold-start
-  default: after a run, nicely sizes memory from the task's measured peaks. A task far past its
+- Declare roughly the task's peak, a little high for a new task. The declaration is a floor: after
+  a run, nicely raises memory to the task's measured peaks, never below what it declared. A task far past its
   grant is killed (`nicely: killed, exceeded memory grant …`), so an under-declared new task can
   fail its first run.
 
