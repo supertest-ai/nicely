@@ -45,8 +45,7 @@ until it exits:
   (`max(1.5 × host_grant, host_grant + 256 MB)`). When `--container-mem` booked the macOS Docker VM
   budget, `host_grant` is just the client's declared grant as before (and `--container-mem` alone
   does not add a host watchdog cap); when Docker is absent/off and `--container-mem` folded into the
-  host booking, `host_grant` is `granted + cmem_host`. Non-slice `NICELY_CONTAINER_ARGS` sets
-  `--memory` / `--memory-swap` to `cap_mb(cmem)` whenever `--container-mem` was declared.
+  host booking, `host_grant` is `granted + cmem_host`.
 
 - **No OS priority demotion:** Priority classes (`interactive`, `gate`, `background`) act strictly
   in the server's queue. Governed tasks keep their caller's OS scheduling priority (`nice` / QoS) so
@@ -69,11 +68,13 @@ last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 
 - On later runs, `nicely` asks for the highest measured peak across recent runs **plus 25%
   headroom**, or the declaration if that's more. A task that declares no memory asks for its
   measured peak plus headroom.
-- Each history line also records any container memory that was folded into the host booking for
-  that run (`cmem_host=<MB>`, omitted when `0`). When raising client memory from past peaks,
-  `nicely` uses `max(0, peak − cmem_host)` so a Linux slice peak that includes containers does not
-  inflate future client memory and double-count `--container-mem`. When nothing was folded (macOS
-  VM budget or no `--container-mem`), the peak is used as is.
+- When `--container-mem` was folded into the host booking on a Linux task slice, the wrapper records
+  `CMD`'s own scope peak (`nicely-<pid>.scope` inside the task slice, tracked by the 200 ms sampler)
+  in history so containers running in the slice do not inflate future client memory and double-count
+  `--container-mem`, while the task event's `peak_mb` keeps the full slice peak (containers
+  included). Without a slice, the process-tree peak is already client-only; when no container memory
+  was folded into the host booking, history keeps the slice peak so undeclared containers still
+  count via history.
 - If a task was OOM-killed at its cap, its recorded peak is doubled (`2 × max(peak, cap)`) so the
   next run jumps straight past the cap instead of creeping up 25% per crash. A later clean run at no
   more workers settles the doubled guess.
@@ -204,7 +205,8 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
     timelines, and safety invariants, clamping oversize requests to the host budget like any other
     host memory declaration. Tasks waiting on folded memory record `wait_by.mem`. The `GRANT` reply
     carries `cmem_host=<MB>` so the wrapper keeps `{mem}` and `NICELY_MEM_MB` at the client's own
-    share, sets the hard cap to `cap_mb(granted + cmem_host)`, and records `cmem_host` in history.
+    share, sets the hard cap to `cap_mb(granted + cmem_host)`, and records `CMD`'s own scope peak in
+    history on sliced runs (while keeping the full slice peak on the task event).
 - **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
   memory grants whenever at least one other task already holds memory (a lone task can still make
   progress):
