@@ -69,6 +69,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `start_ms`, `duration_ms` | Grant start timestamp (epoch ms) and wall duration holding the grant (ms). `null` when `ran` is `false`. |
 | `peak_mb` | Measured peak memory in MB (`memory.peak` of a Linux task's slice, or its scope, else process-tree `phys_footprint`/RSS). Always an integer on top-level tasks (`0` if unmeasured); `null` on a nested task if no positive whole-MB peak was reported. |
 | `cpu_ms`, `peak_mc` | Task tree user + system CPU time in ms (`cpu.stat` of a Linux task's slice or scope, else process tree including reaped children) and measured 1-second peak CPU in millicores (`peak_mc`). `cpu_ms / duration_ms` is average cores used. `null` when not measured. |
+| `throttled_usec` | Optional (Linux cgroup slice/scope runs only): cumulative `throttled_usec` from `cpu.stat`. Absent on macOS and non-cgroup runs. Stays local (not shipped by OTel). |
 | `exit` | Command exit code (`128 + signal` if killed by a signal); `null` if the wrapper vanished without reporting. |
 | `oom` | `true` if killed for exceeding its memory cap. |
 | `clean`, `reclaimed` | `clean` is `true` if the wrapper sent `DONE`; `reclaimed` is `true` if the wrapper disconnected after a grant without `DONE` so the server reclaimed the grant and signalled the process group. |

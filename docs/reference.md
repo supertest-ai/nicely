@@ -263,6 +263,118 @@ Key behavioral details:
   group without contacting the server. If `NICELY_PARENT` is stale, it logs a notice, clears
   `NICELY_PARENT`/`NICELY_PARENT_START`, and asks the server instead.
 
+## Sizing tasks: `nicely bench`
+
+```sh
+nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] \
+  [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] -- CMD... {cpus}
+```
+
+Sweeps rigid widths of one command as normal governed tasks (`NICELY_LABEL=bench-<sanitised key>-<unix ts>`),
+waits for the server to flush their `task` events to `events-YYYY-MM.jsonl`, joins `sample` events
+within each run's `[start, end]` window, fits the CPU scaling knee and upper memory envelope, and
+prints one JSON object on stdout (with progress lines on stderr). If any run fails, `nicely bench`
+still prints the JSON report and exits non-zero.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--key K` | required | Task key (`task` field in event records and history key passed to the wrapper). |
+| `--widths 1,2,4,8\|auto` | `auto` | Width ladder to sweep. `auto` doubles `1, 2, 4, …` up to the machine's cores, plus the machine's core count itself. Width `1` is always measured even when omitted. |
+| `--repeat N` | `3` | Number of runs per width (`>= 1`). |
+| `--knee-eff F` | `0.5` | Minimum marginal efficiency `(speedup(w) - speedup(prev)) / (w - prev)` to keep advancing the knee. |
+| `--target-cpus N` | unset | Size of the target hosts the declaration is for. For a `CENSORED` curve, limits the proposed CPU top to `2 × censored_at` when `target_cpus > machine_cpus` (or when `censored_at < machine_cpus`); otherwise proposes `1..all`. |
+| `--mem SIZE` | unset | Fixed memory flag forwarded to each governed run. |
+| `--mem-per-worker SIZE` | unset | Per-worker memory flag forwarded to each governed run. |
+
+Key behavioral details:
+
+- **Bisect step:** After the ladder completes, if the knee sits between a passing width `lo` and a
+  failing width `hi` with `hi - lo > 1`, `nicely bench` measures one midpoint width `(lo + hi) / 2`
+  so ladder gaps do not set the knee.
+- **Validity & noise:** A width is valid when every run exited `0`, `cpus_outside_max <= max(1, machine_cpus / 8)`,
+  and no sample in its window reported memory pressure (`mem_backstop` true, macOS pressure other
+  than `normal`/`unknown`, or Linux PSI `>= 10%`). A step whose duration spread (`max - min`)
+  exceeds half its gain (`T(prev) - T(w)`, floored at the gain needed to cross `--knee-eff`) is
+  marked `"noisy": true` and neither sets nor ends the knee; if the knee decision depends only on
+  noisy steps, the verdict is `INSUFFICIENT`.
+- **Overthreading (Linux):** Each run records cgroup `cpu.stat` `throttled_usec` (`null` elsewhere)
+  and `throttled_ratio = throttled_usec / (duration_ms * 1000)`. Widths with
+  `throttled_ratio > 0.2` get `"warning": "overthreaded"` and an entry in `notes` without being
+  invalidated.
+- **Memory fit:** Fits the upper envelope `peak_mb <= fixed + per_worker * w` over valid widths
+  (`per_worker = max_adj max(0, Δpeak / Δw)`, `fixed = max_w (peak - per_worker * w)`) with
+  history's 25% headroom (`1.25×`, rounded up), falling back to `"fixed_only"` when fewer than 2
+  valid widths exist or `per_worker == 0`. Memory never lowers `proposed.cpus`.
+
+**Output schema (`schema: 1`):**
+
+```json
+{
+  "schema": 1,
+  "key": "api:test",
+  "label": "bench-api_test-1796776272",
+  "cmd": ["cargo", "test", "-j", "{cpus}", "--", "--test-threads={cpus}"],
+  "host": { "name": "box", "cpus": 8, "mem_mb": 16384, "version": "0.8.10" },
+  "widths": [
+    {
+      "width": 1,
+      "valid": true,
+      "invalid_reason": null,
+      "noisy": false,
+      "warning": null,
+      "median_ms": 1000.0,
+      "speedup": 1.0,
+      "marginal_eff": null,
+      "util": 0.95,
+      "throttled_ratio": null,
+      "runs": [
+        {
+          "duration_ms": 1000,
+          "cpu_ms": 950,
+          "peak_mb": 300,
+          "peak_mc": 1000,
+          "exit": 0,
+          "cpus_outside_max": 0.0,
+          "cpus_outside_mean": 0.0,
+          "mem_pressure": false,
+          "throttled_usec": null,
+          "throttled_ratio": null
+        }
+      ]
+    }
+  ],
+  "knee": {
+    "width": 4,
+    "verdict": "FOUND",
+    "reason": "PARALLELISM",
+    "eff_threshold": 0.5,
+    "censored_at": null,
+    "remeasure": false
+  },
+  "mem": {
+    "fit": "per_worker",
+    "fixed_mb": 250,
+    "per_worker_mb": 125,
+    "max_peak_mb": 1000
+  },
+  "proposed": {
+    "cpus": "1..4",
+    "mem": "250M",
+    "mem_per_worker": "125M"
+  },
+  "notes": []
+}
+```
+
+- `invalid_reason`: `"outside_load"`, `"mem_pressure"`, `"failed"`, or `null`.
+- `knee.width`: integer `n`, `"all"` (for `CENSORED`), or `null` (for `INSUFFICIENT`).
+- `knee.verdict`: `"FOUND"`, `"CENSORED"`, `"SERIAL"`, or `"INSUFFICIENT"`.
+- `knee.reason`: `"PARALLELISM"` (`util < 0.6` at the first width past the knee), `"CONTENTION"`
+  (`util >= 0.6`), or `null` (for `CENSORED`/`INSUFFICIENT` or when CPU time was unmeasured).
+- `knee.censored_at` / `knee.remeasure`: widest passing width and `true` for `CENSORED`; `null` and
+  `false` otherwise.
+- `mem.fit`: `"per_worker"` or `"fixed_only"`.
+
 ## Agent guidance
 
 `nicely agent install codex` adds a marked block to the active user-level `AGENTS.md` or
@@ -285,7 +397,7 @@ copy into its prompt, without writing any files.
 | `nicely sample [SECS]` | Sample competing outside CPU cores once per second for `SECS` seconds (default `30`), printing `competing_cores`, `busy_cores`, `yielding_cores`, `psi_some10`, and final `median`, `p90`, `max`. Run while idle to choose `--baseline`. |
 | `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry, Replay & OpenTelemetry](analysis.md#offline-replay). |
 | `nicely cpu ROOT_PID...` | Every 5 s, print `busy ours outside` CPU core rates for one or more root PIDs until their trees stop reporting CPU time. |
-| `nicely bench [ITERS]` | Measure lease round-trip and jobserver token acquire/release latency in microseconds against a running server (default `1000` iterations). |
+| `nicely bench --key K [flags] -- CMD...` | Sweep task widths, bisect the scaling knee, fit fixed + per-worker memory, and print a JSON sizing report. See [Sizing tasks: `nicely bench`](#sizing-tasks-nicely-bench). |
 | `nicely --version` | Print `nicely X.Y.Z` (for example `nicely 0.6.0`). |
 
 ## Exit codes

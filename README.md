@@ -117,6 +117,22 @@ To adopt an existing repository's tasks (mise, Make, moon, `package.json`, or sh
 pick flags consistently, see the bundled agent skill
 [skills/configuring-tasks](skills/configuring-tasks/SKILL.md).
 
+## Sizing a task with `nicely bench`
+
+To pick portable `--cpus`, `--mem`, and `--mem-per-worker` declarations without guessing, sweep a
+task across widths with `nicely bench`:
+
+```sh
+nicely bench --key api:test -- cargo test -j {cpus} -- --test-threads={cpus}
+```
+
+`nicely bench` runs the command as a normal governed task at width `1`, then doubling widths up to
+the host's cores (`--repeat 3` by default), bisects the midpoint where scaling flattens, excludes
+runs hit by outside load or memory pressure, fits an upper memory envelope with 25% headroom, and
+prints one JSON report (`schema: 1`) with `knee`, `mem`, and `proposed` flags on stdout (progress
+on stderr). Memory never lowers the proposed CPU top. See
+[`nicely bench`](docs/reference.md#sizing-tasks-nicely-bench) for flags and the JSON schema.
+
 ## Use Nicely with coding agents
 
 On a machine where you've enabled governing, install the shared **Be nice** guidance for
@@ -286,7 +302,7 @@ flowchart LR
 
 | Guide | What you will find |
 |---|---|
-| [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
+| [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely bench`/`top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
 | [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, 0.6.0 fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
 | [Versions, Handoff & Troubleshooting](docs/troubleshooting.md) | Running multiple versions on one machine, verified binary handoff, autostart and idle upgrades, and diagnosing common issues (ungoverned runs, OOM kills, queue waits, server handoff errors). |
 | [Telemetry, Replay & OpenTelemetry](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, deterministic offline replay (`nicely replay` and `--events`), OTLP-JSON engine span export, and the privacy-preserving OpenTelemetry Collector recipe. |
