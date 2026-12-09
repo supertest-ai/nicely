@@ -1,9 +1,14 @@
 //! End-to-end tests of `nicely bench` against a real `nicely serve`.
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+use clap::CommandFactory;
+
+#[path = "../src/bench_cli.rs"]
+mod bench_cli;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
@@ -231,4 +236,207 @@ fn bench_adds_width_one_and_bisects_midpoint_between_passing_and_failing_widths(
     assert_eq!(v["knee"]["verdict"], "FOUND");
     assert_eq!(v["knee"]["width"], 2);
     assert_eq!(v["proposed"]["cpus"], "1..2");
+}
+
+fn find_task_events(state_dir: &Path, label: &str, key: &str) -> Vec<serde_json::Value> {
+    let nicely_dir = state_dir.join("nicely");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&nicely_dir).unwrap().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("events-") || !name.ends_with(".jsonl") {
+            continue;
+        }
+        let text = fs::read_to_string(entry.path()).unwrap();
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v["kind"] == "task"
+                && v["run"] == label
+                && v["task"] == key
+                && v.get("parent").is_none_or(serde_json::Value::is_null)
+            {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn bench_help_exits_zero_and_documents_every_parser_flag() {
+    let mut outputs = Vec::new();
+    for flag in ["--help", "-h"] {
+        let out = Command::new(NICELY)
+            .args(["bench", flag])
+            .env_remove("NICELY")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "bench {flag} should exit 0:\nstdout={stdout}\nstderr={stderr}"
+        );
+        assert!(stderr.is_empty(), "bench {flag} wrote stderr: {stderr}");
+        assert!(!stdout.trim().is_empty(), "bench {flag} wrote empty stdout");
+        outputs.push(stdout);
+    }
+    assert_eq!(
+        outputs[0], outputs[1],
+        "--help and -h should print identical help"
+    );
+
+    let help = &outputs[0];
+    let cmd = bench_cli::BenchOptions::command();
+    let mut flag_count = 0usize;
+    for arg in cmd.get_arguments() {
+        if let Some(long) = arg.get_long() {
+            flag_count += 1;
+            let token = format!("--{long}");
+            assert!(
+                help.contains(&token),
+                "bench --help is missing parser flag {token}:\n{help}"
+            );
+        }
+        if let Some(short) = arg.get_short() {
+            flag_count += 1;
+            let token = format!("-{short}");
+            assert!(
+                help.contains(&token),
+                "bench --help is missing parser short flag {token}:\n{help}"
+            );
+        }
+    }
+    assert!(flag_count > 0, "parser reported no flags");
+
+    for expected in [
+        "grant wait",
+        "{cpus}",
+        "NICELY_CPUS",
+        "duration_ms",
+        "median_ms",
+        "wait_ms",
+        "proposed",
+        "knee",
+    ] {
+        assert!(
+            help.contains(expected),
+            "bench --help is missing {expected:?}:\n{help}"
+        );
+    }
+
+    let bad = Command::new(NICELY)
+        .args(["bench", "--bogus"])
+        .env_remove("NICELY")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(64));
+    assert!(bad.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&bad.stderr).starts_with("usage: nicely bench"));
+}
+
+#[test]
+fn bench_class_reaches_task_events_and_rejects_invalid_class() {
+    let e = Env::new("class");
+
+    let gate = e
+        .bench(&[
+            "--widths",
+            "1",
+            "--repeat",
+            "1",
+            "--key",
+            "cls-gate",
+            "--class",
+            "gate",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} >/dev/null",
+        ])
+        .output()
+        .unwrap();
+    let gate_stdout = String::from_utf8_lossy(&gate.stdout);
+    let gate_stderr = String::from_utf8_lossy(&gate.stderr);
+    assert!(
+        gate.status.success(),
+        "bench --class gate failed:\nstdout={gate_stdout}\nstderr={gate_stderr}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&gate_stdout).unwrap();
+    let label = v["label"].as_str().unwrap();
+    let events = find_task_events(&e.dir, label, "cls-gate");
+    assert_eq!(events.len(), 1, "expected 1 task event, got {events:?}");
+    assert_eq!(events[0]["class"], "gate", "event={:?}", events[0]);
+    assert!(
+        !gate_stderr.contains("command has no {cpus}"),
+        "unexpected no-{{cpus}} warning:\n{gate_stderr}"
+    );
+    assert!(
+        gate_stderr.contains("wall (queued ") && gate_stderr.contains(", ran "),
+        "expected per-run wall/queued/ran progress line:\n{gate_stderr}"
+    );
+    assert!(
+        gate_stderr.contains("summary"),
+        "expected per-width timing summary:\n{gate_stderr}"
+    );
+
+    // Omitting --class leaves the default unchanged ("background"), and omitting {cpus} warns once.
+    let def = e
+        .bench(&[
+            "--widths",
+            "1,2",
+            "--repeat",
+            "1",
+            "--key",
+            "cls-default",
+            "--",
+            "sh",
+            "-c",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    let def_stdout = String::from_utf8_lossy(&def.stdout);
+    let def_stderr = String::from_utf8_lossy(&def.stderr);
+    assert!(
+        def.status.success(),
+        "bench default class failed:\nstdout={def_stdout}\nstderr={def_stderr}"
+    );
+    let dv: serde_json::Value = serde_json::from_str(&def_stdout).unwrap();
+    let dlabel = dv["label"].as_str().unwrap();
+    let devents = find_task_events(&e.dir, dlabel, "cls-default");
+    assert_eq!(devents.len(), 2, "expected 2 task events, got {devents:?}");
+    for ev in &devents {
+        assert_eq!(ev["class"], "background", "event={ev:?}");
+    }
+    let warn_count = def_stderr.matches("command has no {cpus}").count();
+    assert_eq!(
+        warn_count, 1,
+        "expected exactly one no-{{cpus}} warning:\n{def_stderr}"
+    );
+
+    // Invalid --class is rejected before running anything.
+    let bad = e
+        .bench(&[
+            "--widths",
+            "1",
+            "--repeat",
+            "1",
+            "--key",
+            "cls-bad",
+            "--class",
+            "bogus",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus}",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(64));
+    assert!(bad.stdout.is_empty());
 }

@@ -8,6 +8,7 @@
 //! The per-user config file supplies governing and autostart defaults.
 mod agent;
 mod bench;
+mod bench_cli;
 mod cli;
 mod config;
 mod engine;
@@ -681,7 +682,7 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }

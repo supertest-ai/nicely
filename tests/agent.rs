@@ -24,6 +24,12 @@ fn installs_the_printable_rule_for_each_agent_without_enabling_the_governor() {
     assert!(printed.status.success(), "{printed:?}");
     let guidance = String::from_utf8(printed.stdout).unwrap();
     assert!(!guidance.trim().is_empty());
+    assert!(
+        guidance.contains("nicely bench")
+            && guidance.contains("{cpus}")
+            && guidance.contains("proposed"),
+        "expected bench guidance in `nicely agent print`: {guidance}"
+    );
     assert_eq!(
         fs::read_dir(home).unwrap().count(),
         0,
