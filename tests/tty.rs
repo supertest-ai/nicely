@@ -39,8 +39,8 @@ impl Env {
             .unwrap();
         let e = Env { dir, server };
         wait_for(&e.dir.join("s"));
-        // Helper script used by tests to keep a wrapped CMD alive until the test creates a
-        // release file (`$1`, default `go`), exiting automatically if the test's temp dir is
+        // Helper script used by tests to keep a wrapped command (CMD) alive until the test creates
+        // a release file (`$1`, default `go`), exiting automatically if the test's temp dir is
         // removed so a failed test never leaves a stray sleeper behind.
         fs::write(
             e.dir.join("hold"),
@@ -638,6 +638,29 @@ finally:
     assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
 }
 
+fn proc_state(pid: i32) -> String {
+    let out = Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn wait_for_stopped(pid: i32) {
+    let t = Instant::now();
+    loop {
+        let st = proc_state(pid);
+        if st.starts_with('T') {
+            return;
+        }
+        assert!(
+            t.elapsed() < HANG_TIMEOUT,
+            "pid {pid} never entered stopped state: {st:?}"
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn non_tty_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
     let e = Env::new("nostop-mirror");
@@ -673,22 +696,7 @@ fn non_tty_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
 
     // Externally stop CMD's process group, wait until the OS reports it stopped, then resume it.
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGSTOP) }, 0);
-    let t = Instant::now();
-    loop {
-        let out = Command::new("ps")
-            .args(["-o", "state=", "-p", &cmd_pgid.to_string()])
-            .output()
-            .unwrap();
-        let st = String::from_utf8_lossy(&out.stdout);
-        if st.trim().starts_with('T') {
-            break;
-        }
-        assert!(
-            t.elapsed() < HANG_TIMEOUT,
-            "cmd never entered stopped state: {st:?}"
-        );
-        sleep(Duration::from_millis(20));
-    }
+    wait_for_stopped(cmd_pgid);
 
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGCONT) }, 0);
     fs::write(&go, "").unwrap();
@@ -701,6 +709,71 @@ fn non_tty_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
         "non-tty wrapper after SIGSTOP/SIGCONT on CMD",
     );
     assert_eq!(status.code(), Some(42), "status={status:?}");
+}
+
+#[test]
+fn pty_session_leader_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
+    let e = Env::new("sid-nostop");
+    let (mut master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let cmd_pid_path = e.dir.join("cmd.pid");
+    let ready = e.dir.join("sid-ready");
+    let go = e.dir.join("sid-go");
+    let script = format!(
+        "echo $$ > '{}'; touch '{}'; '{}' sid-go; read x; echo got:$x; exit 42",
+        cmd_pid_path.display(),
+        ready.display(),
+        e.dir.join("hold").display()
+    );
+    let mut c = e.nicely(&["--cpus", "1", "--", "sh", "-c", &script]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut wrapper = c.spawn().unwrap();
+    let wrapper_pid = wrapper.id() as i32;
+    drop(slave);
+
+    wait_for(&ready);
+    let cmd_pgid: i32 = fs::read_to_string(&cmd_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(cmd_pgid, wrapper_pid);
+
+    // Stop CMD's process group directly (e.g. kill -STOP / ^Z against CMD under a setsid'd agent pty).
+    assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGSTOP) }, 0);
+    wait_for_stopped(cmd_pgid);
+
+    // Give the wrapper a brief window to react if it wrongly waits with WSTOPPED, then verify it
+    // never entered state T; resume CMD and feed PTY input to prove foreground transfer still works.
+    let wrapper_state_while_cmd_stopped = proc_state(wrapper_pid);
+    assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGCONT) }, 0);
+    fs::write(&go, "").unwrap();
+    master.write_all(b"resumed\n").unwrap();
+    master.flush().unwrap();
+
+    let status = wait_bounded(
+        &mut wrapper,
+        Some(&master),
+        Duration::from_secs(5),
+        "pty session-leader wrapper after SIGSTOP/SIGCONT on CMD",
+    );
+    drop(master);
+    let output = drain.finish();
+
+    assert!(
+        !wrapper_state_while_cmd_stopped.starts_with('T'),
+        "session-leader wrapper entered stopped state {wrapper_state_while_cmd_stopped:?}"
+    );
+    assert_eq!(
+        status.code(),
+        Some(42),
+        "status={status:?}\noutput:\n{output}"
+    );
+    assert!(
+        output.contains("got:resumed"),
+        "expected session-leader foreground transfer to let CMD read pty, got:\n{output}"
+    );
 }
 
 #[test]
