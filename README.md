@@ -276,10 +276,10 @@ When governing is on:
    pool when run at top level, or create a private jobserver FIFO inside a live governed task.
 4. **Enforcement** keeps each task inside its grant: on Linux, each top-level task runs in a systemd
    user slice of its own (`CPUQuota`, and `MemoryMax` with swap off for a task that declared
-   memory; history only sizes the charge of one that didn't). The slice also caps rootless
-   Docker containers given `--cgroup-parent "$NICELY_CGROUP_PARENT"` (see
-   [the reference](docs/reference.md)). On macOS, a 200 ms watchdog enforces the same memory cap
-   (`max(1.5× grant, grant + 256 MB)`), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
+   memory; history only sizes the charge of one that didn't). Scripts that start containers should
+   pass `$NICELY_CONTAINER_ARGS` unquoted (`docker run $NICELY_CONTAINER_ARGS …`); what it limits
+   on each OS is in [the reference](docs/reference.md). On macOS, a 200 ms watchdog enforces
+   the same memory cap (`max(1.5× grant, grant + 256 MB)`), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
    grant when the socket closes and stops the task's process group. On Linux the task's slice, and
    any container in it, keeps running within its limits until the next server start stops it. When
    the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),

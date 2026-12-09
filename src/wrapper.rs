@@ -494,6 +494,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         }),
         Condvar::new(),
     ));
+    let governed = stream.is_some();
     let up = Up {
         stream: Arc::new(Mutex::new(stream)),
         parent: task_label,
@@ -567,6 +568,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env("NICELY_CGROUP_PARENT", &slice);
     } else if !nested {
         c.env_remove("NICELY_CGROUP_PARENT");
+    }
+    if !nested {
+        if governed {
+            c.env(
+                "NICELY_CONTAINER_ARGS",
+                container_args(sliced.then_some(slice.as_str()), cap, std::process::id()),
+            );
+        } else {
+            c.env_remove("NICELY_CONTAINER_ARGS");
+        }
     }
 
     // Every 200 ms: the task's memory (Linux: its slice's memory.peak, containers in it included,
@@ -1354,6 +1365,7 @@ fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
         .env("NICELY_CPUS", &n)
         .env("NICELY_WORKERS", &n)
         .env("NICELY_MEM_MB", &mem)
+        .env_remove("NICELY_CONTAINER_ARGS")
         .exec();
     eprintln!("nicely: {}: {e}", argv[0]);
     127
@@ -1532,6 +1544,20 @@ fn stale_slices<'a>(
 /// noise (an interpreter's start-up spike over a 25 MB grant) doesn't get it killed.
 fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
+}
+
+/// Docker flags for this task's containers, space-separated `--flag=value` so an unquoted
+/// `$NICELY_CONTAINER_ARGS` splits into one word per flag.
+/// - With a task slice: `--cgroup-parent=<slice>`; the slice's limits and accounting then cover them.
+/// - Otherwise: `--memory`/`--memory-swap` at the declared cap, if any. No `--cpus`: dockerd rejects
+///   one above its VM's CPU count, which the wrapper can't see.
+fn container_args(slice: Option<&str>, cap: usize, pid: u32) -> String {
+    let limits = match slice {
+        Some(s) => format!("--cgroup-parent={s} "),
+        None if cap > 0 => format!("--memory={cap}m --memory-swap={cap}m "),
+        None => String::new(),
+    };
+    format!("{limits}--label=nicely.task={pid}")
 }
 
 /// After the task: did the kernel OOM-kill in its scope? (systemd keeps a failed scope with

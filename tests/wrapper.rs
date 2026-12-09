@@ -2093,6 +2093,146 @@ fn without_a_task_slice_a_task_never_sees_a_cgroup_parent() {
     assert_eq!(e.read("cgp"), "none");
 }
 
+#[test]
+fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
+    let e = Env::new("cargs", &["--pool", "4", "--mem-budget", "4000"]);
+
+    // Without a task slice (`Env::nicely` sets NICELY_CGROUP=0), declared memory caps each
+    // container at the task's hard cap (100M -> max(150, 100 + 256) = 356m).
+    let child = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "echo \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(
+        args,
+        format!("--memory=356m --memory-swap=356m --label=nicely.task={pid}")
+    );
+
+    // Without declared memory there is no cap to pass.
+    let child = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "echo \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(args, format!("--label=nicely.task={pid}"));
+
+    // Nested governed task keeps its parent's NICELY_CONTAINER_ARGS.
+    let child = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            NICELY,
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "echo \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let outer_pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(
+        args,
+        format!("--memory=356m --memory-swap=356m --label=nicely.task={outer_pid}")
+    );
+
+    // Governing off (NICELY=0): unset, even if a stale value was in the caller's environment.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "echo \"${NICELY_CONTAINER_ARGS-unset}\"",
+        ])
+        .env("NICELY", "0")
+        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset");
+
+    // Ungoverned fallback (no server reachable): unset, clearing any stale value.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "echo \"${NICELY_CONTAINER_ARGS-unset}\"",
+        ])
+        .env("NICELY_SOCK", e.dir.join("missing.sock"))
+        .env("NICELY_SUPERVISED", "1")
+        .env("NICELY_TEST_START_MS", "50")
+        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset");
+}
+
 /// User + system seconds of a shell and its children, from `times` ("XmY.ZZs" each), in ms.
 #[cfg(target_os = "linux")]
 fn times_ms(times: &str) -> u64 {
@@ -2142,7 +2282,10 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
             "--",
             "sh",
             "-c",
-            &in_cgroup_parent(&burn.display().to_string(), true),
+            &format!(
+                "case \"$NICELY_CONTAINER_ARGS\" in \"--cgroup-parent=$NICELY_CGROUP_PARENT --label=nicely.task=\"[0-9]*) echo ok;; *) echo \"$NICELY_CONTAINER_ARGS\";; esac > cargs; {}",
+                in_cgroup_parent(&burn.display().to_string(), true)
+            ),
         ])
         .env("NICELY_CGROUP", "1")
         .spawn()
@@ -2156,6 +2299,8 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
     });
     e.go("stop");
     assert!(finish(c).success());
+    // Containers get the same slice through $NICELY_CONTAINER_ARGS.
+    assert_eq!(e.read("cargs"), "ok");
     let svc = times_ms(&e.read("svc"));
     let wall: u64 = e.read("wall").parse().unwrap();
     // Capped at the grant's 1 CPU: two loops got no more than one core's time.

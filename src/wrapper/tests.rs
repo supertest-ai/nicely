@@ -705,3 +705,16 @@ fn a_slice_is_stale_once_its_wrapper_is_gone() {
         ["nicely_20.slice", "nicely_30.slice"]
     );
 }
+
+#[test]
+fn container_args_use_the_slice_when_there_is_one_and_a_declared_memory_cap_otherwise() {
+    assert_eq!(
+        container_args(Some("nicely_42.slice"), 356, 42),
+        "--cgroup-parent=nicely_42.slice --label=nicely.task=42"
+    );
+    assert_eq!(
+        container_args(None, 356, 42),
+        "--memory=356m --memory-swap=356m --label=nicely.task=42"
+    );
+    assert_eq!(container_args(None, 0, 42), "--label=nicely.task=42");
+}
