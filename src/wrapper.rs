@@ -632,7 +632,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             over.clone(),
         );
         let cg = cgroup(sliced);
-        let scope_cg = sliced.then(|| scope_cgroup(true));
+        let scope_cg = sliced.then(scope_cgroup);
         move |pgid: i32| {
             // From launch, not from when the sampler first gets a CPU: a startup burst counts.
             let mut window = PeakWindow::new(std::time::Instant::now());
@@ -711,7 +711,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         let (ms, mb, thr) = cgroup_usage(&cg);
         cpu_ms.fetch_max(ms, Relaxed);
         peak.fetch_max(mb, Relaxed);
-        scope_peak.fetch_max(cgroup_mem_peak_mb(&scope_cgroup(true)), Relaxed);
         if let Some(us) = thr {
             throttled_usec.fetch_max(us, Relaxed);
             throttled_seen.store(true, Relaxed);
@@ -762,9 +761,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         up.send(&format!("THROTTLED_USEC {}", throttled_usec.load(Relaxed)));
     }
     up.send(&format!("EXIT {rc} {reported_peak}"));
-    // On sliced runs whose container memory went to the host booking, history records CMD's own
-    // scope peak so containers in the slice aren't double-counted as client memory, while the task
-    // event above keeps the full slice peak.
     let mb = history_peak_mb(
         sliced,
         cmem_host_mb,
@@ -1529,10 +1525,10 @@ fn cgroup(sliced: bool) -> String {
 }
 
 /// The cgroup of CMD's own scope (excluding sibling container units in a task slice).
-fn scope_cgroup(sliced: bool) -> String {
+fn scope_cgroup() -> String {
     let uid = unsafe { libc::getuid() };
     let pid = std::process::id() as i32;
-    task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, sliced)
+    task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, true)
         .display()
         .to_string()
 }
@@ -1560,14 +1556,10 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     (ms.unwrap_or(0), mb, throttled)
 }
 
-/// Memory peak (MB) recorded in history for a completed run.
-///
-/// On a sliced run whose container memory went to the host booking (`cmem_host_mb > 0`), uses
-/// CMD's own scope peak so containers inside the slice are not double-counted as client memory.
-/// Without a slice, `peak` is already client-only; when `cmem_host_mb == 0`, `peak` keeps the
-/// slice peak so undeclared containers still count via history. When killed at the cap, doubles
-/// the observed peak (at least the cap when the cap is client-only) so the next run fits instead
-/// of creeping up 25% per kill.
+/// Memory peak (MB) recorded in history for a completed run: the client's own when its container
+/// memory went to the host booking of a sliced run (the slice's peak includes the containers),
+/// else the observed peak. A killed run records at least twice the client's share of the cap, so
+/// the next run gets past it even when the sampler never saw the scope (gone once CMD exits).
 fn history_peak_mb(
     sliced: bool,
     cmem_host_mb: usize,
@@ -1577,7 +1569,12 @@ fn history_peak_mb(
     cap: usize,
 ) -> u64 {
     if sliced && cmem_host_mb > 0 {
-        if killed { scope_peak * 2 } else { scope_peak }
+        let client_cap = cap.saturating_sub(cmem_host_mb) as u64;
+        if killed {
+            scope_peak.max(client_cap) * 2
+        } else {
+            scope_peak
+        }
     } else if killed {
         peak.max(cap as u64) * 2
     } else {

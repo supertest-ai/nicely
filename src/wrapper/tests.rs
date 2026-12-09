@@ -728,7 +728,7 @@ fn history_uses_recorded_client_peak_without_subtracting_cmem_host_and_reads_leg
     let old_short = history::parse("2 350 killed").unwrap();
     assert_eq!((old_short.mb, old_short.killed), (350, true));
 
-    // Reviewer's example: non-sliced run with --container-mem 2G and a 1500 MB client peak
+    // Non-sliced run with --container-mem 2G and a 1500 MB client peak
     // (even if parsed from an older line with cmem_host=2048) charges ceil(1500 * 1.25) = 1875 MB
     // for the client on the next run, never subtracting 2048 down to 0.
     let legacy_cmem = history::parse("1 1500 5000 1200 1000 cmem_host=2048").unwrap();
@@ -795,8 +795,9 @@ fn scope_peak_helpers_locate_scope_read_peak_with_current_fallback_and_choose_hi
 
     // Sliced run with folded cmem_host > 0 writes CMD's scope peak to history (excluding containers).
     assert_eq!(history_peak_mb(true, 300, 380, 80, false, 600), 80);
-    // Killed sliced run with folded cmem_host doubles scope peak without attributing container cap.
-    assert_eq!(history_peak_mb(true, 300, 600, 80, true, 600), 160);
+    // Killed before the sampler saw much of the scope: at least twice the client's share of the cap.
+    assert_eq!(history_peak_mb(true, 300, 600, 80, true, 600), 600);
+    assert_eq!(history_peak_mb(true, 300, 600, 0, true, 600), 600);
     // Non-sliced run with folded cmem_host > 0 keeps full process-tree peak (already client-only).
     assert_eq!(history_peak_mb(false, 2048, 1500, 0, false, 3072), 1500);
     // Sliced run without folded cmem_host (cmem_host == 0) keeps the slice peak so undeclared
