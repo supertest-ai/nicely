@@ -36,12 +36,14 @@ pub fn assert_safety_invariants(
         w.config.reserve,
         w.debt_mc
     );
-    let mem_budget = w.config.mem_budget_mb;
+    let mem_budget = w.host_mem_budget_mb();
+    let allowed_mem = mem_budget.saturating_add(w.host_mem_debt_mb);
     assert!(
-        w.reserved_mem_mb() <= mem_budget,
-        "memory conservation violated: reserved={} > budget={}",
+        w.reserved_mem_mb() <= allowed_mem,
+        "memory conservation violated: reserved={} > budget={} (+ debt={})",
         w.reserved_mem_mb(),
-        mem_budget
+        mem_budget,
+        w.host_mem_debt_mb
     );
     if let Err(err) = w.check_invariants() {
         panic!("world invariant violated: {err}");
@@ -70,6 +72,12 @@ pub fn assert_safety_invariants(
                 t.cmem_vm_mb
             );
         } else {
+            assert!(
+                t.cmem_host_mb == 0 || t.cmem_vm_mb == 0,
+                "task {tid:?} double-booked container memory on host ({}) and VM ({})",
+                t.cmem_host_mb,
+                t.cmem_vm_mb
+            );
             assert!(
                 t.cmem_host_mb <= t.want.container_mem_mb,
                 "task {tid:?} host container booking {} exceeds declared {}",

@@ -828,6 +828,7 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
     let basic = |cpus, mem, cmem_host_mb| GrantReply {
         grant: Grant { cpus, mem },
         cmem_host_mb,
+        cmem_vm_mb: 0,
         alone: None,
         asked_client_mb: None,
         mem_ceiling_mb: None,
@@ -836,6 +837,13 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
     assert_eq!(
         parse_grant_line("GRANT 4 1200 cmem_host=300\n"),
         Some(basic(4, 1200, 300))
+    );
+    assert_eq!(
+        parse_grant_line("GRANT 4 1200 cmem_vm=2048\n"),
+        Some(GrantReply {
+            cmem_vm_mb: 2048,
+            ..basic(4, 1200, 0)
+        })
     );
     assert_eq!(
         parse_grant_line("GRANT 4 1200 future=1 cmem_host=300\n"),
@@ -851,6 +859,7 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
                 mem: 16_000,
             },
             cmem_host_mb: 0,
+            cmem_vm_mb: 0,
             alone: Some(crate::engine::types::OversizeKind::HostMem {
                 asked_mb: 20_000,
                 budget_mb: 16_000,
@@ -1104,6 +1113,7 @@ fn oversize_sliced_history_uses_unclamped_container_mem_when_client_fills_budget
             mem: 16_000,
         },
         cmem_host_mb: 0,
+        cmem_vm_mb: 0,
         alone: Some(crate::engine::types::OversizeKind::HostMem {
             asked_mb: 20_000,
             budget_mb: 16_000,
@@ -1124,6 +1134,7 @@ fn oversize_per_worker_container_mem_uses_unclamped_cmem_for_caps_and_history() 
     let reply = GrantReply {
         grant: Grant { cpus: 4, mem: 500 },
         cmem_host_mb: 3_500,
+        cmem_vm_mb: 0,
         alone: Some(crate::engine::types::OversizeKind::HostMem {
             asked_mb: 5_500,
             budget_mb: 4_000,

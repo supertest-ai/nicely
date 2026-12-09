@@ -271,6 +271,8 @@ pub enum ServerFrame {
         mem_mb: usize,
         #[serde(default, skip_serializing_if = "is_zero_usize")]
         cmem_host_mb: usize,
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        cmem_vm_mb: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alone: Option<OversizeKind>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -314,6 +316,7 @@ impl ServerFrame {
                 cpus,
                 mem_mb,
                 cmem_host_mb,
+                cmem_vm_mb,
                 alone,
                 asked_client_mb,
                 mem_ceiling_mb,
@@ -321,6 +324,9 @@ impl ServerFrame {
                 let mut s = format!("GRANT {cpus} {mem_mb}");
                 if *cmem_host_mb > 0 {
                     s.push_str(&format!(" cmem_host={cmem_host_mb}"));
+                }
+                if *cmem_vm_mb > 0 {
+                    s.push_str(&format!(" cmem_vm={cmem_vm_mb}"));
                 }
                 if let Some(kind) = alone {
                     match *kind {
@@ -730,6 +736,7 @@ mod tests {
                 cpus: 2,
                 mem_mb: 100,
                 cmem_host_mb: 0,
+                cmem_vm_mb: 0,
                 alone: None,
                 asked_client_mb: None,
                 mem_ceiling_mb: None,
@@ -742,12 +749,26 @@ mod tests {
                 cpus: 2,
                 mem_mb: 100,
                 cmem_host_mb: 300,
+                cmem_vm_mb: 0,
                 alone: None,
                 asked_client_mb: None,
                 mem_ceiling_mb: None,
             }
             .to_wire(),
             "GRANT 2 100 cmem_host=300\n"
+        );
+        assert_eq!(
+            ServerFrame::GrantTask {
+                cpus: 2,
+                mem_mb: 100,
+                cmem_host_mb: 0,
+                cmem_vm_mb: 2048,
+                alone: None,
+                asked_client_mb: None,
+                mem_ceiling_mb: None,
+            }
+            .to_wire(),
+            "GRANT 2 100 cmem_vm=2048\n"
         );
     }
 }

@@ -303,6 +303,11 @@ pub struct EngineConfig {
     pub queue_aware_growth: bool,
     pub baseline: f64,
     pub mem_budget_mb: usize,
+    /// True when `--mem-budget` was passed explicitly (stays fixed even when a macOS Docker VM
+    /// starts, stops, or resizes). When false, an active macOS Docker VM's RAM is deducted once
+    /// from the default host budget.
+    #[serde(default)]
+    pub mem_budget_explicit: bool,
     #[serde(default)]
     pub initial_mem_avail_mb: usize,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
@@ -346,6 +351,7 @@ impl EngineConfig {
             queue_aware_growth: false,
             baseline: 0.0,
             mem_budget_mb,
+            mem_budget_explicit: false,
             initial_mem_avail_mb: mem_budget_mb,
             mem_ceiling_cgroup: None,
             mem_ceiling_mb: None,

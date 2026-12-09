@@ -16,6 +16,10 @@ use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, Wo
 use crate::pool::{ChargeRule, DecideInput, Grant, PolicyBounds};
 use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Exhaustive set of IO intents executed by the thin runtime handlers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "effect", rename_all = "snake_case")]
@@ -134,6 +138,8 @@ pub struct ServerStartRecord {
     pub reserve: usize,
     pub baseline: f64,
     pub mem_budget_mb: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_budget_explicit: Option<bool>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_cgroup: Option<String>,
@@ -231,6 +237,8 @@ pub struct TaskRecord {
     pub container_mem_per_worker_mb: usize,
     #[serde(default)]
     pub container_mem_host_mb: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub container_mem_vm_mb: usize,
     pub est_ms: u64,
     pub est_mem_mb: Option<usize>,
     pub enforce: Option<String>,
@@ -363,6 +371,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         container_mem_mb: t.want.container_mem_mb,
         container_mem_per_worker_mb: t.want.container_mem_per_worker_mb,
         container_mem_host_mb: t.cmem_host_mb,
+        container_mem_vm_mb: t.cmem_vm_mb,
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
@@ -428,7 +437,7 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         cores_outside: (w.machine.busy_cores - w.machine.ours_cores).max(0.0),
         cores_yielding: w.machine.yielding_cores,
         cores_competing_ema: w.machine.competing_ema,
-        mem_budget_mb: w.config.mem_budget_mb,
+        mem_budget_mb: w.host_mem_budget_mb(),
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
         container_budget_mb,
@@ -649,7 +658,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         outside: w.machine.outside_ema,
         competing: Some(w.machine.competing_ema),
         used: used_cpus,
-        mem_budget: w.config.mem_budget_mb,
+        mem_budget: w.host_mem_budget_mb(),
         mem_reserved: w.reserved_mem_mb(),
         mem_avail: w.machine.mem_avail_mb,
         mem_ceiling_cgroup: w
@@ -725,7 +734,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         cpus_outside: finite(w.machine.outside_ema),
         cpus_competing: finite(w.machine.competing_ema),
         cores_busy: finite(w.machine.busy_cores),
-        mem_budget_mb: w.config.mem_budget_mb,
+        mem_budget_mb: w.host_mem_budget_mb(),
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
         mem_ceiling_cgroup: w
@@ -774,7 +783,7 @@ pub fn format_status_text(w: &WorldState) -> String {
         active_tasks,
         waiting_tasks,
         w.reserved_mem_mb(),
-        w.config.mem_budget_mb,
+        w.host_mem_budget_mb(),
         container,
         if w.config.supervised {
             " supervised=1"
@@ -813,6 +822,7 @@ pub fn project_effects(
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,
+                mem_budget_explicit: w.config.mem_budget_explicit.then_some(true),
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
                 container_budget_mb,
@@ -958,6 +968,7 @@ pub fn project_effects(
                 cpus: gt.grant.cpus,
                 mem_mb: gt.grant.mem,
                 cmem_host_mb: gt.cmem_host_mb,
+                cmem_vm_mb: gt.cmem_vm_mb,
                 alone: gt.alone,
                 asked_client_mb: gt.asked_client_mb,
                 mem_ceiling_mb: w.machine.mem_ceiling_mb.filter(|&c| c > 0),
@@ -980,6 +991,9 @@ pub fn project_effects(
         });
         if gt.cmem_host_mb > 0 {
             ev["cmem_host"] = gt.cmem_host_mb.into();
+        }
+        if gt.cmem_vm_mb > 0 {
+            ev["cmem_vm"] = gt.cmem_vm_mb.into();
         }
         if gt.alone.is_some() {
             ev["alone"] = true.into();

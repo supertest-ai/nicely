@@ -769,6 +769,7 @@ fn main() {
                 options.mem_budget.map(|n| n as usize),
             );
             let mut cfg = EngineConfig::new(pool, mem_budget);
+            cfg.mem_budget_explicit = options.mem_budget.is_some();
             cfg.pid = std::process::id();
             cfg.sched = options.sched.unwrap_or(SchedMode::Fifo);
             cfg.charge_rule = options.charge_rule.unwrap_or(ChargeRule::V1Peak);

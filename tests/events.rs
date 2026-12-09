@@ -652,11 +652,12 @@ fn write_fake_docker(dir: &std::path::Path, body: &str) -> PathBuf {
 }
 
 #[test]
-fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
+fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_host_budget() {
     let script_dir = tempfile::tempdir().unwrap();
     let probe_marker = script_dir.path().join("probe-ran");
     // 4 GiB Linux VM -> container budget = 3/4 * 4096 = 3072 MB.
-    // Default host budget on 16000 MB machine stays 3/4 * 16000 = 12000 MB (no VM deduction).
+    // Default host budget on 16000 MB machine is 3/4 * 16000 = 12000 MB before probe,
+    // and drops once by VM RAM to 12000 - 4096 = 7904 MB once the VM is discovered.
     let fake_docker = write_fake_docker(
         script_dir.path(),
         &format!(
@@ -712,8 +713,9 @@ fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
     assert!(sample0.get("container_budget_mb").is_none(), "{sample0}");
     assert!(sample0.get("container_reserved_mb").is_none(), "{sample0}");
 
-    // First --container-mem task triggers the probe, activates the VM budget, and books BOTH
-    // host (500 + 2048 = 2548 MB) and VM (2048 MB) budgets while host budget stays 12000 MB.
+    // First --container-mem task triggers the probe, activates the VM budget, deducts VM RAM from
+    // the default host budget (12000 - 4096 = 7904 MB), and books ONLY client (500 MB) on host and
+    // container (2048 MB) on VM.
     let first = e
         .nicely(&[
             "--cpus",
@@ -733,12 +735,12 @@ fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
         .unwrap();
     until(
         30,
-        "first cmem task runs and books both host and VM",
+        "first cmem task runs and books client on host and cmem on VM",
         || {
             let s = e.status();
             s["running"].as_array().is_some_and(|r| r.len() == 1)
                 && s["container_reserved_mb"] == 2048
-                && s["mem_reserved_mb"] == 2548
+                && s["mem_reserved_mb"] == 500
         },
     );
     assert!(
@@ -746,11 +748,11 @@ fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
         "first --container-mem task must trigger the docker info probe"
     );
     let st_active = e.status();
-    assert_eq!(st_active["mem_budget_mb"], 12_000, "{st_active}");
+    assert_eq!(st_active["mem_budget_mb"], 7_904, "{st_active}");
     assert_eq!(st_active["container_vm_mem_mb"], 4096, "{st_active}");
     assert_eq!(st_active["container_budget_mb"], 3072, "{st_active}");
     assert_eq!(st_active["container_reserved_mb"], 2048, "{st_active}");
-    assert_eq!(st_active["mem_reserved_mb"], 2548, "{st_active}");
+    assert_eq!(st_active["mem_reserved_mb"], 500, "{st_active}");
 
     let status_text = Command::new(NICELY)
         .arg("status")
@@ -798,10 +800,12 @@ fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
 
     let t1 = e.task("cmem-first");
     assert_eq!(t1["container_mem_mb"], 2048, "{t1}");
-    assert_eq!(t1["container_mem_host_mb"], 2048, "{t1}");
+    assert_eq!(t1["container_mem_host_mb"], 0, "{t1}");
+    assert_eq!(t1["container_mem_vm_mb"], 2048, "{t1}");
     let t2 = e.task("cmem-second");
     assert_eq!(t2["container_mem_mb"], 2048, "{t2}");
-    assert_eq!(t2["container_mem_host_mb"], 2048, "{t2}");
+    assert_eq!(t2["container_mem_host_mb"], 0, "{t2}");
+    assert_eq!(t2["container_mem_vm_mb"], 2048, "{t2}");
     assert!(
         t2["wait_by"]["container_mem"].as_u64().unwrap_or(0) >= 200,
         "expected wait_by.container_mem > 0: {t2}"
@@ -813,9 +817,9 @@ fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
 }
 
 #[test]
-fn vm_host_serialises_when_cmem_tasks_fit_vm_but_exceed_host_budget() {
+fn vm_host_serialises_when_client_mem_fits_vm_but_exceeds_explicit_host_budget() {
     let script_dir = tempfile::tempdir().unwrap();
-    // 8 GiB VM -> container budget = 6144 MB; explicit host budget = 4000 MB.
+    // 8 GiB VM -> container budget = 6144 MB; explicit host budget = 4000 MB (stays fixed).
     let fake_docker =
         write_fake_docker(script_dir.path(), "#!/bin/sh\necho \"8589934592 linux\"\n");
     let docker_str = fake_docker.to_string_lossy().into_owned();
@@ -830,7 +834,7 @@ fn vm_host_serialises_when_cmem_tasks_fit_vm_but_exceed_host_budget() {
             "--cpus",
             "1",
             "--mem",
-            "500M",
+            "2500M",
             "--container-mem",
             "2G",
             "--key",
@@ -842,21 +846,22 @@ fn vm_host_serialises_when_cmem_tasks_fit_vm_but_exceed_host_budget() {
         ])
         .spawn()
         .unwrap();
-    until(30, "first task runs on host+VM", || {
+    until(30, "first task runs booking client on host and cmem on VM", || {
         let s = e.status();
         s["running"].as_array().is_some_and(|r| r.len() == 1)
-            && s["mem_reserved_mb"] == 2548
+            && s["mem_budget_mb"] == 4000
+            && s["mem_reserved_mb"] == 2500
             && s["container_reserved_mb"] == 2048
     });
 
-    // Second task fits VM (2048 + 2048 = 4096 <= 6144) but exceeds host (2548 + 2548 = 5096 > 4000),
-    // so it serialises with blocked=mem.
+    // Second task fits VM (2048 + 2048 = 4096 <= 6144) but client exceeds explicit host budget
+    // (2500 + 2500 = 5000 > 4000), so it serialises with blocked=mem.
     let second = e
         .nicely(&[
             "--cpus",
             "1",
             "--mem",
-            "500M",
+            "2500M",
             "--container-mem",
             "2G",
             "--key",
@@ -884,7 +889,8 @@ fn vm_host_serialises_when_cmem_tasks_fit_vm_but_exceed_host_budget() {
 
     let t2 = e.task("host-tight-2");
     assert_eq!(t2["container_mem_mb"], 2048, "{t2}");
-    assert_eq!(t2["container_mem_host_mb"], 2048, "{t2}");
+    assert_eq!(t2["container_mem_host_mb"], 0, "{t2}");
+    assert_eq!(t2["container_mem_vm_mb"], 2048, "{t2}");
     assert!(
         t2["wait_by"]["mem"].as_u64().unwrap_or(0) >= 200,
         "expected wait_by.mem > 0 when host budget is tighter than VM: {t2}"
@@ -896,7 +902,7 @@ fn vm_host_serialises_when_cmem_tasks_fit_vm_but_exceed_host_budget() {
 }
 
 #[test]
-fn unavailable_docker_disables_container_budget_and_logs_once() {
+fn unavailable_docker_disables_container_budget_and_books_client_only_on_host() {
     let script_dir = tempfile::tempdir().unwrap();
     let probe_marker = script_dir.path().join("probe-ran");
     let fake_docker = write_fake_docker(
@@ -920,12 +926,14 @@ fn unavailable_docker_disables_container_budget_and_logs_once() {
         "unavailable docker must not be probed before any --container-mem task"
     );
 
-    // Without a container budget, --container-mem books the host memory budget (default
-    // 12000 MB on the 16000 MB test machine), so two 8G tasks run serially blocked on `mem`.
+    // On a VM host with Docker unavailable, no phantom host memory is booked for containers that
+    // cannot run; only client memory (512 MB) is booked on the host.
     let first = e
         .nicely(&[
             "--cpus",
             "1",
+            "--mem",
+            "512M",
             "--container-mem",
             "8G",
             "--key",
@@ -937,9 +945,11 @@ fn unavailable_docker_disables_container_budget_and_logs_once() {
         ])
         .spawn()
         .unwrap();
-    until(30, "first task runs with host reservation", || {
+    until(30, "first task runs booking client only on host", || {
         let st = e.status();
-        st["running"].as_array().is_some_and(|r| r.len() == 1) && st["mem_reserved_mb"] == 8192
+        st["running"].as_array().is_some_and(|r| r.len() == 1)
+            && st["mem_budget_mb"] == 12_000
+            && st["mem_reserved_mb"] == 512
     });
     assert!(probe_marker.exists(), "first cmem task must trigger probe");
     let stderr = fs::read_to_string(e.dir.join("server.stderr")).unwrap();
@@ -947,10 +957,14 @@ fn unavailable_docker_disables_container_budget_and_logs_once() {
         stderr.contains("container budget off"),
         "expected server log to report container budget off once: {stderr}"
     );
+    // Second task with 512M client + 8G container also fits concurrently because no phantom 8G was
+    // booked on the host.
     let second = e
         .nicely(&[
             "--cpus",
             "1",
+            "--mem",
+            "512M",
             "--container-mem",
             "8G",
             "--key",
@@ -960,27 +974,14 @@ fn unavailable_docker_disables_container_budget_and_logs_once() {
         ])
         .spawn()
         .unwrap();
-    until(30, "second task queued on host mem", || {
-        e.status()["queue"].as_array().is_some_and(|q| {
-            q.iter()
-                .any(|t| t["task"] == "cmem-off-2" && t["blocked"] == "mem")
-        })
-    });
+    assert!(second.wait_with_output().unwrap().status.success());
     fs::write(e.dir.join("go"), "").unwrap();
     assert!(first.wait_with_output().unwrap().status.success());
-    assert!(second.wait_with_output().unwrap().status.success());
 
     let t2 = e.task("cmem-off-2");
     assert_eq!(t2["container_mem_mb"], 8192, "{t2}");
-    assert_eq!(t2["container_mem_host_mb"], 8192, "{t2}");
-    assert!(
-        t2["wait_by"].get("container_mem").is_none(),
-        "host-only cmem must wait on host mem, not container_mem: {t2}"
-    );
-    assert!(
-        t2["wait_by"]["mem"].as_u64().unwrap_or(0) > 0,
-        "expected wait_by.mem > 0 when cmem books host budget: {t2}"
-    );
+    assert_eq!(t2["container_mem_host_mb"], 0, "{t2}");
+    assert_eq!(t2.get("container_mem_vm_mb"), None, "{t2}");
 }
 
 #[test]
@@ -1027,7 +1028,8 @@ fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
     assert_eq!(t["mem_mb"], 200, "{t}");
     assert_eq!(t["container_mem_mb"], 300, "{t}");
     assert_eq!(t["container_mem_per_worker_mb"], 500, "{t}");
-    assert_eq!(t["container_mem_host_mb"], 2800, "{t}");
+    assert_eq!(t["container_mem_host_mb"], 0, "{t}");
+    assert_eq!(t["container_mem_vm_mb"], 2800, "{t}");
 
     // Replay the monthly events log (`--events`) and verify it carries the per-worker term cleanly.
     let events_file = fs::read_dir(e.dir.join("nicely"))

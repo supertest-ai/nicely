@@ -148,6 +148,7 @@ pub struct GrantedTask {
     pub task: TaskId,
     pub grant: Grant,
     pub cmem_host_mb: usize,
+    pub cmem_vm_mb: usize,
     pub alone: Option<OversizeKind>,
     pub asked_client_mb: Option<usize>,
     pub ahead_of: Option<QueueId>,
@@ -258,7 +259,7 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
                 policy,
                 SimRoom {
                     free_mc: w.pool_mc(),
-                    free_mem: w.config.mem_budget_mb,
+                    free_mem: w.host_mem_budget_mb(),
                     reserved_cmem: 0,
                 },
                 0,
@@ -270,22 +271,23 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
     };
     let mem_cpus = pool::mem_width(&t.want.want, policy, w.config.cpus_nominal, credit, lo_cpus);
     let asked_client_mb = pool::mem_for(&t.want.want, mem_cpus);
-    let asked_host_mb = asked_client_mb.saturating_add(t.want.container_mem_at(mem_cpus));
+    let asked_host_mb = asked_client_mb.saturating_add(w.cmem_host_at(t, mem_cpus));
     let asked_cmem_vm_mb = w.cmem_vm_at(t, mem_cpus);
 
-    let over_host = asked_host_mb > w.config.mem_budget_mb;
+    let host_budget = w.host_mem_budget_mb();
+    let over_host = asked_host_mb > host_budget;
     let vm_budget = w.container_budget_mb();
     let over_vm = vm_budget.is_some_and(|b| asked_cmem_vm_mb > b);
     let oversize = match (over_host, over_vm) {
         (true, true) => Some(OversizeKind::Both {
             asked_host_mb,
-            host_budget_mb: w.config.mem_budget_mb,
+            host_budget_mb: host_budget,
             asked_vm_mb: asked_cmem_vm_mb,
             vm_budget_mb: vm_budget.unwrap(),
         }),
         (true, false) => Some(OversizeKind::HostMem {
             asked_mb: asked_host_mb,
-            budget_mb: w.config.mem_budget_mb,
+            budget_mb: host_budget,
         }),
         (false, true) => Some(OversizeKind::ContainerVm {
             asked_mb: asked_cmem_vm_mb,
@@ -731,6 +733,17 @@ fn task_decide_input(
     } else {
         0
     };
+    let (cmem_host_mb, cmem_host_per_worker_mb) = if w.books_cmem_on_host() {
+        (t.want.container_mem_mb, t.want.container_mem_per_worker_mb)
+    } else {
+        (0, 0)
+    };
+    let container_budget_mb = w.container_budget_mb();
+    let (cmem_vm_mb, cmem_vm_per_worker_mb) = if container_budget_mb.is_some() {
+        (t.want.container_mem_mb, t.want.container_mem_per_worker_mb)
+    } else {
+        (0, 0)
+    };
     DecideInput {
         want: t.want.want,
         policy,
@@ -740,15 +753,17 @@ fn task_decide_input(
         credit,
         free_mc: room.free_mc,
         free_mem_mb: room.free_mem,
-        mem_budget_mb: w.config.mem_budget_mb,
+        mem_budget_mb: w.host_mem_budget_mb(),
         behind,
         hist_cap: t.want.hist_cap,
         hist_peak_mc: t.want.hist_peak_mc,
         guard_cpu_mc: guard.map(|g| g.0),
         guard_mem_mb: guard.map(|g| g.1),
-        cmem_host_mb: t.want.container_mem_mb,
-        cmem_host_per_worker_mb: t.want.container_mem_per_worker_mb,
-        container_budget_mb: w.container_budget_mb(),
+        cmem_host_mb,
+        cmem_host_per_worker_mb,
+        cmem_vm_mb,
+        cmem_vm_per_worker_mb,
+        container_budget_mb,
         reserved_cmem_mb: room.reserved_cmem,
         guard_cmem_mb: guard.and_then(|g| g.2),
         run_alone: false,
@@ -880,7 +895,7 @@ pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBo
 }
 
 fn unhelpable_mem_why(w: &WorldState, need_host_mem: usize, free_mem_mb: usize) -> String {
-    let budget = w.config.mem_budget_mb;
+    let budget = w.host_mem_budget_mb();
     let outside_mb = budget.saturating_sub(w.max_free_mem_if_drained_mb());
     if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
         format!(
@@ -1584,6 +1599,7 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 task: adm.task,
                 grant: adm.grant,
                 cmem_host_mb: adm.cmem_host_mb,
+                cmem_vm_mb: adm.cmem_vm_mb,
                 alone: adm.alone,
                 asked_client_mb: adm.asked_client_mb,
                 ahead_of: adm.ahead_of,

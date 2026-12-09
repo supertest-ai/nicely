@@ -1015,7 +1015,7 @@ impl ContainerVmProbe {
                 if !self.logged_off {
                     self.logged_off = true;
                     eprintln!(
-                        "nicely: container budget off (docker info unavailable or unparseable); --container-mem will count against the host memory budget"
+                        "nicely: container budget off (docker info unavailable or unparseable); only client memory will count against the host memory budget"
                     );
                 }
             }
@@ -1083,7 +1083,7 @@ impl ContainerVmProbe {
         match transition {
             Some(ContainerVmTransition::SwitchedOff) => {
                 eprintln!(
-                    "nicely: container budget off (docker info failed {} consecutive refreshes); --container-mem will count against the host memory budget",
+                    "nicely: container budget off (docker info failed {} consecutive refreshes); only client memory will count against the host memory budget",
                     CONTAINER_VM_OFF_AFTER_FAILURES
                 );
             }

@@ -559,6 +559,10 @@ pub struct WorldState {
     /// already-running tasks; repaid as tasks finish.
     #[serde(default)]
     pub container_mem_debt_mb: usize,
+    /// Involuntary host-memory overshoot booked only when a Docker VM starts or grows and reduces
+    /// the default host memory budget below already-running host tasks; repaid as tasks finish.
+    #[serde(default)]
+    pub host_mem_debt_mb: usize,
     /// True once no initial `docker info` probe is pending (always true when container VM probing
     /// is disabled or a VM size was already configured; becomes true once the lazy probe completes).
     #[serde(default)]
@@ -616,6 +620,7 @@ impl WorldState {
             pool_cpus,
             debt_mc: 0,
             container_mem_debt_mb: 0,
+            host_mem_debt_mb: 0,
             container_vm_probed,
             container_vm_probe_op: None,
             ctl,
@@ -693,12 +698,45 @@ impl WorldState {
         self.pool_mc() - self.total_root_charge_mc() as i64
     }
 
+    /// Effective host memory budget (MB).
+    ///
+    /// On a macOS host with an active Docker VM (and without an explicit `--mem-budget`), the VM's
+    /// total RAM is deducted once from the default host budget so host tasks never oversubscribe
+    /// RAM reserved for the VM while container tasks book only the VM budget.
+    pub fn host_mem_budget_mb(&self) -> usize {
+        if self.config.mem_budget_explicit {
+            return self.config.mem_budget_mb;
+        }
+        match self.machine.container_vm_mem_mb {
+            Some(vm_mb) => self.config.mem_budget_mb.saturating_sub(vm_mb),
+            None => self.config.mem_budget_mb,
+        }
+    }
+
+    /// True when declared container memory is booked against the host memory budget (Linux, where
+    /// containers share host RAM). False on VM-hosted container platforms (macOS, or any host with
+    /// container VM probing enabled or an active VM size), where containers run inside a separate
+    /// VM and never book host memory.
+    pub fn books_cmem_on_host(&self) -> bool {
+        !self.config.container_vm_probe_enabled && self.machine.container_vm_mem_mb.is_none()
+    }
+
+    /// Container memory (MB) booked against the host budget for `t` at `width` (`0` on VM hosts).
+    pub fn cmem_host_at(&self, t: &TaskState, width: usize) -> usize {
+        if self.books_cmem_on_host() {
+            t.want.container_mem_at(width)
+        } else {
+            0
+        }
+    }
+
     /// Total host memory currently reserved by running (and cancelling) tasks (MB), including
     /// declared container memory booked on the host. An oversize run-alone task books the full
-    /// configured budget so nothing else is admitted alongside it while `reserved <= budget` holds.
+    /// effective host budget so nothing else is admitted alongside it while `reserved <= budget`
+    /// holds.
     pub fn reserved_mem_mb(&self) -> usize {
         if self.has_run_alone_active() {
-            return self.config.mem_budget_mb;
+            return self.host_mem_budget_mb();
         }
         self.tasks
             .values()
@@ -747,7 +785,7 @@ impl WorldState {
         if self.machine.mem_pressure && reserved > 0 {
             return 0;
         }
-        let budget_free = self.config.mem_budget_mb.saturating_sub(reserved);
+        let budget_free = self.host_mem_budget_mb().saturating_sub(reserved);
         budget_free.min(self.machine.mem_avail_mb)
     }
 
@@ -787,7 +825,7 @@ impl WorldState {
     /// `mem_pressure && reserved > 0` backstop) and OS `mem_avail_mb` rises by at most
     /// `releasable_host_mem_mb()`.
     pub fn max_free_mem_if_drained_mb(&self) -> usize {
-        self.config.mem_budget_mb.min(
+        self.host_mem_budget_mb().min(
             self.machine
                 .mem_avail_mb
                 .saturating_add(self.releasable_host_mem_mb()),
@@ -843,6 +881,13 @@ impl WorldState {
         };
     }
 
+    /// Books involuntary host-memory overshoot when a Docker VM starts or grows and lowers the
+    /// default host budget below already-running host reservations (never called during admission).
+    fn sync_host_mem_debt(&mut self) {
+        let budget = self.host_mem_budget_mb();
+        self.host_mem_debt_mb = self.reserved_mem_mb().saturating_sub(budget);
+    }
+
     /// True if nothing is granted, waiting, opening, or closing.
     pub fn is_idle(&self) -> bool {
         self.tasks.is_empty()
@@ -880,6 +925,12 @@ impl WorldState {
             _ => {
                 self.container_mem_debt_mb = 0;
             }
+        }
+        let over_host_mem = self
+            .reserved_mem_mb()
+            .saturating_sub(self.host_mem_budget_mb());
+        if self.host_mem_debt_mb > over_host_mem {
+            self.host_mem_debt_mb = over_host_mem;
         }
     }
 
@@ -1299,10 +1350,14 @@ impl WorldState {
                     self.container_vm_probe_op = None;
                 }
                 self.container_vm_probed = true;
+                let prev_host_budget = self.host_mem_budget_mb();
                 let prev_container_budget = self.container_budget_mb();
                 self.machine.container_vm_mem_mb = vm_mem_mb;
                 if self.container_budget_mb() != prev_container_budget {
                     self.sync_container_mem_debt();
+                }
+                if self.host_mem_budget_mb() != prev_host_budget {
+                    self.sync_host_mem_debt();
                 }
             }
             DomainFact::FifoMade { op, lease, path } => {
@@ -1437,6 +1492,7 @@ impl WorldState {
         self.machine.yielding_cores = yielding;
         self.machine.outside_ema += self.ctl.ema_alpha
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
+        let prev_host_budget = self.host_mem_budget_mb();
         let prev_container_budget = self.container_budget_mb();
         self.machine.mem_avail_mb = sample.mem_avail_mb;
         self.released_before_sample_mb = self.released_during_sample_mb;
@@ -1446,6 +1502,9 @@ impl WorldState {
             self.machine.container_vm_mem_mb = sample.container_vm_mem_mb;
             if self.container_budget_mb() != prev_container_budget {
                 self.sync_container_mem_debt();
+            }
+            if self.host_mem_budget_mb() != prev_host_budget {
+                self.sync_host_mem_debt();
             }
         }
         self.machine.mem_pressure = sample.mem_pressure;
@@ -1774,7 +1833,8 @@ impl WorldState {
                 self.debt_mc
             ));
         }
-        if self.reserved_mem_mb() > self.config.mem_budget_mb {
+        let host_budget = self.host_mem_budget_mb();
+        if self.reserved_mem_mb() > host_budget.saturating_add(self.host_mem_debt_mb) {
             return Err("granted memory exceeds the configured budget".into());
         }
         let running_tasks = self.tasks.values().filter(|t| t.grant.is_some()).count();
@@ -1854,6 +1914,12 @@ impl WorldState {
                     g.cpus,
                 );
                 let expected_cmem = t.want.container_mem_at(mem_w);
+                if t.cmem_host_mb > 0 && t.cmem_vm_mb > 0 {
+                    return Err(format!(
+                        "task {tid:?} double-booked container memory on both host ({}) and VM ({})",
+                        t.cmem_host_mb, t.cmem_vm_mb
+                    ));
+                }
                 if t.cmem_host_mb > expected_cmem {
                     return Err(format!(
                         "task {tid:?} host container booking {} exceeds declared {}",

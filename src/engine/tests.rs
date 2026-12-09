@@ -1766,7 +1766,7 @@ fn container_mem_tasks_exceeding_budget_run_serially_with_container_mem_wait() {
             "{sched:?}: first cmem task must be admitted"
         );
         assert_eq!(s.world.reserved_container_mem_mb(), 2_000);
-        assert_eq!(s.world.reserved_mem_mb(), 2_000);
+        assert_eq!(s.world.reserved_mem_mb(), 0);
 
         let e2 = request(
             &mut s,
@@ -1857,7 +1857,8 @@ fn container_mem_tasks_exceeding_budget_run_serially_with_container_mem_wait() {
             })
             .expect("task 2 record emitted");
         assert_eq!(rec.container_mem_mb, 2_000, "{sched:?}");
-        assert_eq!(rec.container_mem_host_mb, 2_000, "{sched:?}");
+        assert_eq!(rec.container_mem_host_mb, 0, "{sched:?}");
+        assert_eq!(rec.container_mem_vm_mb, 2_000, "{sched:?}");
         assert!(
             rec.wait_by.get("container_mem").copied().unwrap_or(0) > 0,
             "{sched:?}: expected wait_by.container_mem > 0, got {:?}",
@@ -2198,12 +2199,12 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
         assert_eq!(s_off.world.reserved_mem_mb(), 0, "{sched:?}");
         s_off.world.check_invariants().unwrap();
 
-        // With a container VM budget (4096 MB VM -> 3072 MB budget) and tight host budget (1000 MB),
-        // the exact same two tasks (200 MB client + 400 MB cmem = 600 MB host, 400 MB VM) book BOTH
-        // budgets: Task 1 reserves 600 MB host and 400 MB VM with GRANT cmem_host_mb=400, and
-        // Task 2 fits the VM (400+400 <= 3072) but exceeds the host (600+600 > 1000) so it waits
-        // on `mem`.
+        // With a container VM budget (4096 MB VM -> 3072 MB budget) and explicit host budget (1000 MB),
+        // containers book ONLY the VM budget (not host) while clients still book the host budget:
+        // two tasks each needing 200 MB client + 400 MB container both fit concurrently
+        // (host 200+200=400 <= 1000, VM 400+400=800 <= 3072), while a 700 MB client waits on host mem.
         let mut cfg_on = EngineConfig::new(8, 1_000);
+        cfg_on.mem_budget_explicit = true;
         cfg_on.sched = sched;
         cfg_on.container_vm_mem_mb = Some(4_096);
         let mut s_on = EngineState::new(cfg_on, 1_700_000_000_000);
@@ -2224,14 +2225,15 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
                     frame: ServerFrame::GrantTask {
                         cpus: 1,
                         mem_mb: 200,
-                        cmem_host_mb: 400,
+                        cmem_host_mb: 0,
+                        cmem_vm_mb: 400,
                         ..
                     }
                 }
             )),
-            "{sched:?}: on VM host task 1 must receive client mem=200 and cmem_host=400: {e_on1:?}"
+            "{sched:?}: on VM host task 1 must receive client mem=200, cmem_host=0, cmem_vm=400: {e_on1:?}"
         );
-        assert_eq!(s_on.world.reserved_mem_mb(), 600, "{sched:?}");
+        assert_eq!(s_on.world.reserved_mem_mb(), 200, "{sched:?}");
         assert_eq!(s_on.world.reserved_container_mem_mb(), 400, "{sched:?}");
 
         let e_on2 = request(
@@ -2242,22 +2244,48 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
             want_frame_mem_and_cmem(1, 1, 0, 200, 400, PriorityClass::Gate),
         );
         assert!(
-            !e_on2.iter().any(|ef| matches!(
+            e_on2.iter().any(|ef| matches!(
                 ef,
                 Effect::Send {
                     conn: ConnId(2),
+                    frame: ServerFrame::GrantTask {
+                        cpus: 1,
+                        mem_mb: 200,
+                        cmem_host_mb: 0,
+                        cmem_vm_mb: 400,
+                        ..
+                    }
+                }
+            )),
+            "{sched:?}: task 2 must run concurrently when client 200+200 <= 1000 and VM 400+400 <= 3072"
+        );
+        assert_eq!(s_on.world.reserved_mem_mb(), 400, "{sched:?}");
+        assert_eq!(s_on.world.reserved_container_mem_mb(), 800, "{sched:?}");
+
+        let e_on3 = request(
+            &mut s_on,
+            &mut seq_on,
+            ConnId(3),
+            None,
+            want_frame_mem_and_cmem(1, 1, 0, 700, 400, PriorityClass::Gate),
+        );
+        assert!(
+            !e_on3.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(3),
                     frame: ServerFrame::GrantTask { .. }
                 }
             )),
-            "{sched:?}: task 2 fits VM but must wait when host 600+600 > 1000"
+            "{sched:?}: task 3 fits VM but must wait when client 400+700 > 1000"
         );
         assert_eq!(
-            s_on.world.tasks[&TaskId(2)]
+            s_on.world.tasks[&TaskId(3)]
                 .last_blocked
                 .as_ref()
                 .map(|b| b.0),
             Some(crate::engine::types::BlockReason::Mem),
-            "{sched:?}: host-tight VM task must block on host mem"
+            "{sched:?}: client-tight VM task must block on host mem"
         );
         s_on.world.check_invariants().unwrap();
     }
@@ -2266,6 +2294,7 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
 #[test]
 fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministically() {
     let mut cfg = EngineConfig::new(8, 1_000);
+    cfg.mem_budget_explicit = true;
     cfg.sched = SchedMode::Group;
     cfg.initial_mem_avail_mb = 1_000;
     cfg.container_vm_mem_mb = None;
@@ -2725,9 +2754,9 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
             .any(|ef| matches!(ef, Effect::ProbeContainerVm { .. }))
     );
 
-    // 5. Probe completes with 4096 MB VM (3072 MB container budget): host budget stays 12000 MB,
-    //    Task 2 starts booking BOTH host (500 + 2000 = 2500, plus Task 1's 2000 = 4500) and VM
-    //    (2000), while Task 3 waits on container_mem (2000 + 2000 > 3072).
+    // 5. Probe completes with 4096 MB VM (3072 MB container budget): default host budget drops by
+    //    VM RAM to 12000 - 4096 = 7904 MB, Task 2 starts booking ONLY client (500) on host (plus
+    //    Task 1's 2000 = 2500) and 2000 on VM, while Task 3 waits on container_mem (2000+2000 > 3072).
     let e_probed = push(
         &mut s,
         100,
@@ -2737,7 +2766,7 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
         },
     );
     assert!(s.world.container_vm_probed);
-    assert_eq!(s.world.config.mem_budget_mb, 12_000);
+    assert_eq!(s.world.host_mem_budget_mb(), 7_904);
     assert_eq!(s.world.container_budget_mb(), Some(3_072));
     assert!(e_probed.iter().any(|ef| matches!(
         ef,
@@ -2745,7 +2774,8 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
             conn: ConnId(2),
             frame: ServerFrame::GrantTask {
                 mem_mb: 500,
-                cmem_host_mb: 2_000,
+                cmem_host_mb: 0,
+                cmem_vm_mb: 2_000,
                 ..
             }
         }
@@ -2757,7 +2787,7 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
             frame: ServerFrame::GrantTask { .. }
         }
     )));
-    assert_eq!(s.world.reserved_mem_mb(), 4_500);
+    assert_eq!(s.world.reserved_mem_mb(), 2_500);
     assert_eq!(s.world.reserved_container_mem_mb(), 2_000);
 
     // Deterministic replay reproduces exact state and outputs byte-for-byte.
@@ -2770,15 +2800,15 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
 }
 
 #[test]
-fn host_budget_stays_fixed_when_container_vm_changes_and_vm_shrink_tracks_container_debt() {
+fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt() {
     let mut cfg = EngineConfig::new(8, 12_000);
     cfg.sched = SchedMode::Group;
     cfg.initial_mem_avail_mb = 16_000;
-    cfg.container_vm_mem_mb = Some(8_192); // 6144 MB VM budget
+    cfg.container_vm_mem_mb = Some(8_192); // 6144 MB VM budget; host budget = 12000 - 8192 = 3808 MB
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq = 0u64;
 
-    // Two 2500 MB cmem tasks run concurrently (VM 5000 <= 6144, host 5000 <= 12000).
+    // Two 2500 MB cmem tasks run concurrently (VM 5000 <= 6144, host 0 <= 3808).
     for id in 1..=2 {
         let eff = request(
             &mut s,
@@ -2792,17 +2822,18 @@ fn host_budget_stays_fixed_when_container_vm_changes_and_vm_shrink_tracks_contai
             Effect::Send {
                 conn,
                 frame: ServerFrame::GrantTask {
-                    cmem_host_mb: 2_500,
+                    cmem_host_mb: 0,
+                    cmem_vm_mb: 2_500,
                     ..
                 }
             } if *conn == ConnId(id)
         )));
     }
-    assert_eq!(s.world.config.mem_budget_mb, 12_000);
-    assert_eq!(s.world.reserved_mem_mb(), 5_000);
+    assert_eq!(s.world.host_mem_budget_mb(), 3_808);
+    assert_eq!(s.world.reserved_mem_mb(), 0);
     assert_eq!(s.world.reserved_container_mem_mb(), 5_000);
 
-    // VM shrinks to 4096 MB (3072 MB VM budget) on a sample: host budget stays 12000 MB,
+    // VM shrinks to 4096 MB (3072 MB VM budget) on a sample: host budget rises to 12000 - 4096 = 7904 MB,
     // container_mem_debt_mb books the 1928 MB overshoot while both tasks keep running.
     let tick0 = send(&mut s, &mut seq, WireKind::Tick);
     let op = tick0
@@ -2834,7 +2865,7 @@ fn host_budget_stays_fixed_when_container_vm_changes_and_vm_shrink_tracks_contai
             },
         },
     );
-    assert_eq!(s.world.config.mem_budget_mb, 12_000);
+    assert_eq!(s.world.host_mem_budget_mb(), 7_904);
     assert_eq!(s.world.container_budget_mb(), Some(3_072));
     assert_eq!(s.world.container_mem_debt_mb, 1_928);
     s.world.check_invariants().unwrap();
@@ -2850,7 +2881,7 @@ fn host_budget_stays_fixed_when_container_vm_changes_and_vm_shrink_tracks_contai
     );
     send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
     assert_eq!(s.world.container_mem_debt_mb, 0);
-    assert_eq!(s.world.reserved_mem_mb(), 2_500);
+    assert_eq!(s.world.reserved_mem_mb(), 0);
     assert_eq!(s.world.reserved_container_mem_mb(), 2_500);
     s.world.check_invariants().unwrap();
 }
@@ -3046,7 +3077,6 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
         cfg.sched = sched;
         cfg.reserve = 0;
         cfg.initial_mem_avail_mb = 8_000;
-        cfg.container_vm_mem_mb = Some(8_000);
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0u64;
 
@@ -3105,7 +3135,7 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
                         per_root: vec![],
                         mem_avail_mb: 8_000,
                         mem_ceiling_mb: None,
-                        container_vm_mem_mb: Some(8_000),
+                        container_vm_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
@@ -4252,7 +4282,12 @@ fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
             "{sched:?}: oversize VM task must start once non-container task ends"
         );
         assert_eq!(s.world.tasks[&TaskId(2)].grant.map(|g| g.cpus), Some(1));
-        assert_eq!(s.world.reserved_mem_mb(), 16_000, "{sched:?}");
+        assert_eq!(
+            s.world.reserved_mem_mb(),
+            s.world.host_mem_budget_mb(),
+            "{sched:?}"
+        );
+        assert_eq!(s.world.host_mem_budget_mb(), 11_904, "{sched:?}");
 
         // Non-container task 3 arriving while oversize VM task runs alone must queue.
         let e3 = request(
@@ -4566,13 +4601,14 @@ fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
                         cpus,
                         mem_mb,
                         cmem_host_mb,
+                        cmem_vm_mb,
                         ..
                     },
-            } => Some((*cpus, *mem_mb, *cmem_host_mb)),
+            } => Some((*cpus, *mem_mb, *cmem_host_mb, *cmem_vm_mb)),
             _ => None,
         })
         .expect("task 1 granted after probe");
-    assert_eq!(g1, (4, 0, 2_000));
+    assert_eq!(g1, (4, 0, 0, 2_000));
     assert_eq!(s.world.reserved_container_mem_mb(), 2_000);
     s.world.check_invariants().unwrap();
 
@@ -4618,13 +4654,14 @@ fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
                         cpus,
                         mem_mb,
                         cmem_host_mb,
+                        cmem_vm_mb,
                         ..
                     },
-            } => Some((*cpus, *mem_mb, *cmem_host_mb)),
+            } => Some((*cpus, *mem_mb, *cmem_host_mb, *cmem_vm_mb)),
             _ => None,
         })
         .expect("backfill candidate narrowed by unused VM guard");
-    assert_eq!(g3, (2, 0, 2_500));
+    assert_eq!(g3, (2, 0, 0, 2_500));
     assert_eq!(s.world.reserved_container_mem_mb(), 4_500);
     s.world.check_invariants().unwrap();
 }
@@ -4886,7 +4923,7 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             (
                 4,
                 200,
-                4_500,
+                0,
                 Some(OversizeKind::ContainerVm {
                     asked_mb: 4_500,
                     budget_mb: 3_072,
@@ -4973,20 +5010,20 @@ fn macos_vm_present_books_container_on_vm_only_and_leaves_host_capacity_for_clie
         assert_eq!(s.world.reserved_container_mem_mb(), 2_048, "{sched:?}");
 
         // Host still has 7904 - 512 = 7392 MB free for client work (if cmem had been
-        // double-booked on host, only 5344 MB would remain and a 7000 MB client would block).
+        // double-booked on host, only 5344 MB would remain and a 6500 MB client would block).
         let e2 = request(
             &mut s,
             &mut seq,
             ConnId(2),
             None,
-            want_frame_mem(1, 1, PriorityClass::Gate, 7_000),
+            want_frame_mem(1, 1, PriorityClass::Gate, 6_500),
         );
         assert_eq!(
             granted_conns(&e2),
             vec![ConnId(2)],
-            "{sched:?}: 7000 MB client task must fit alongside 512 MB client + 2048 MB VM task: {e2:?}"
+            "{sched:?}: 6500 MB client task must fit alongside 512 MB client + 2048 MB VM task: {e2:?}"
         );
-        assert_eq!(s.world.reserved_mem_mb(), 7_512, "{sched:?}");
+        assert_eq!(s.world.reserved_mem_mb(), 7_012, "{sched:?}");
 
         // A second container task (512 MB client + 2048 MB VM) exceeds the 3072 MB VM budget
         // (2048 + 2048 > 3072) and waits on container_mem.

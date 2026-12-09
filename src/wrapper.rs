@@ -557,6 +557,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 GrantReply {
                     grant,
                     cmem_host_mb,
+                    cmem_vm_mb: 0,
                     alone: None,
                     asked_client_mb: None,
                     mem_ceiling_mb: None,
@@ -566,11 +567,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let grant = grant_reply.grant;
     let cmem_host_mb = grant_reply.cmem_host_mb;
+    let cmem_vm_mb = grant_reply.cmem_vm_mb;
     if std::env::var_os("NICELY_VERBOSE").is_some() {
         if cmem_host_mb > 0 {
             eprintln!(
                 "nicely: granted {} CPUs, {} MB (+ {} MB container) for {key:?}",
                 grant.cpus, grant.mem, cmem_host_mb
+            );
+        } else if cmem_vm_mb > 0 {
+            eprintln!(
+                "nicely: granted {} CPUs, {} MB (+ {} MB container VM) for {key:?}",
+                grant.cpus, grant.mem, cmem_vm_mb
             );
         } else {
             eprintln!(
@@ -584,11 +591,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::remove_file(&sub);
     sweep_private_fifos(&sub);
+    let nested_cmem_mb = cmem_host_mb.max(cmem_vm_mb);
     let nest = Arc::new((
         Mutex::new(Nested {
             free_cpu: grant.cpus,
             free_mem: grant.mem,
-            free_cmem: cmem_host_mb,
+            free_cmem: nested_cmem_mb,
             queue: VecDeque::new(),
             next: 0,
             open: 0,
@@ -602,7 +610,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     if let Ok(l) = UnixListener::bind(&sub) {
         let (nest, up) = (nest.clone(), up.clone());
-        thread::spawn(move || serve_nested(l, grant, cmem_host_mb, nest, up));
+        thread::spawn(move || serve_nested(l, grant, nested_cmem_mb, nest, up));
     }
 
     let n = grant.cpus.to_string();
@@ -702,7 +710,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if !nested {
         if governed {
             let cmem_for_cap = if container_mem_declared {
-                declared_cmem_at_grant.max(cap_cmem_host_mb)
+                declared_cmem_at_grant.max(cap_cmem_host_mb).max(cmem_vm_mb)
             } else {
                 0
             };
@@ -2046,12 +2054,13 @@ fn stale_slices<'a>(
 struct GrantReply {
     grant: Grant,
     cmem_host_mb: usize,
+    cmem_vm_mb: usize,
     alone: Option<crate::engine::types::OversizeKind>,
     asked_client_mb: Option<usize>,
     mem_ceiling_mb: Option<usize>,
 }
 
-/// Parses `GRANT <cpus> <mem> [cmem_host=<MB> alone=... asked_client=<MB> ceiling=<MB> ...]`.
+/// Parses `GRANT <cpus> <mem> [cmem_host=<MB> cmem_vm=<MB> alone=... asked_client=<MB> ceiling=<MB> ...]`.
 /// Unknown trailing key=value fields are ignored for additive wire compatibility.
 fn parse_grant_line(line: &str) -> Option<GrantReply> {
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -2061,6 +2070,7 @@ fn parse_grant_line(line: &str) -> Option<GrantReply> {
     let cpus = c.parse().ok()?;
     let mem = m.parse().ok()?;
     let mut cmem_host_mb = 0usize;
+    let mut cmem_vm_mb = 0usize;
     let mut alone_tag: Option<&str> = None;
     let mut asked: Option<usize> = None;
     let mut budget: Option<usize> = None;
@@ -2074,6 +2084,11 @@ fn parse_grant_line(line: &str) -> Option<GrantReply> {
             "cmem_host" => {
                 if let Ok(n) = v.parse::<usize>() {
                     cmem_host_mb = n;
+                }
+            }
+            "cmem_vm" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    cmem_vm_mb = n;
                 }
             }
             "alone" => alone_tag = Some(v),
@@ -2108,6 +2123,7 @@ fn parse_grant_line(line: &str) -> Option<GrantReply> {
     Some(GrantReply {
         grant: Grant { cpus, mem },
         cmem_host_mb,
+        cmem_vm_mb,
         alone,
         asked_client_mb,
         mem_ceiling_mb,

@@ -359,7 +359,7 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
         s["running"] == 0 && s["queued"] == 0
     });
     let on = get_status(addr);
-    assert_eq!(on["mem_budget_mb"], 12_000, "{on}");
+    assert_eq!(on["mem_budget_mb"], 3_808, "{on}");
     assert_eq!(on["mem_reserved_mb"], 0, "{on}");
     assert_eq!(on["container_vm_mem_mb"], 8192, "{on}");
     assert_eq!(on["container_budget_mb"], 6144, "{on}");
