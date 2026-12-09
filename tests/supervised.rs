@@ -332,3 +332,43 @@ fn a_newer_wrapper_is_governed_through_an_older_supervised_servers_binary() {
         assert_eq!(e.identity()["version"], older);
     }
 }
+
+#[test]
+fn a_queued_wrapper_requeues_on_the_server_that_replaces_a_stopped_one() {
+    // A supervisor restarts the server (an upgrade) while a task waits in its queue: the task is
+    // governed by the new server, not failed.
+    let mut e = Env::new("requeue", SUPERVISED);
+    let old = e.serve(Path::new(NICELY), &["--supervised", "--pool", "3"]);
+    let spawn = |args: &[&str]| {
+        e.nicely(Path::new(NICELY), args)
+            .env("NICELY", "1")
+            .env("NICELY_TEST_START_MS", "60000")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // Holds the whole pool, so the next task queues.
+    let holder = spawn(&["--cpus", "3", "--", "sleep", "2"]);
+    until("the holder is granted", || {
+        e.status()["running"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty())
+    });
+    let queued = spawn(TASK);
+    until("the task queues", || {
+        e.status()["queue"]
+            .as_array()
+            .is_some_and(|q| !q.is_empty())
+    });
+    unsafe { libc::kill(old, libc::SIGTERM) };
+    e.servers.pop().unwrap().wait().unwrap(); // reaped: the old server is gone
+    e.serve(Path::new(NICELY), &["--supervised", "--pool", "3"]);
+    let out = queued.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ok(&out)).trim(),
+        "3",
+        "governed by the new server"
+    );
+    ok(&holder.wait_with_output().unwrap());
+}
