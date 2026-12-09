@@ -450,7 +450,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -476,6 +476,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 } else {
                     String::new()
                 },
+                if unmeasured { " unmeasured=1" } else { "" },
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -875,19 +876,30 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let cpu_ms = cpu_ms.load(Relaxed).max(reaped_cpu);
     // A run shorter than a window is its own: its average.
     let peak_mc = peak_mc.load(Relaxed).max(cpu_ms * 1000 / dur_ms.max(1));
+    let scope_peak_mb = scope_peak.load(Relaxed);
+    let container_peak_mb =
+        observed_container_peak_mb(sliced, container_mem_declared, peak, scope_peak_mb);
     // Additive lines older hops ignore (CONTRIBUTING: versions on one machine).
     up.send(&format!("CPU {cpu_ms}"));
     up.send(&format!("PEAK_MC {peak_mc}"));
     if throttled_seen.load(Relaxed) {
         up.send(&format!("THROTTLED_USEC {}", throttled_usec.load(Relaxed)));
     }
+    if let Some(cmb) = container_peak_mb {
+        up.send(&format!("CONTAINER_PEAK_MB {cmb}"));
+    }
     up.send(&format!("EXIT {rc} {reported_peak}"));
+    let (daemon_peak_mb, daemon_shared) = if unmeasured && !nested {
+        up.finish_and_read_daemon_stats()
+    } else {
+        (None, None)
+    };
     let (mb, client_only) = history_for_run(
         sliced,
         &grant_reply,
         declared_cmem_at_grant,
         peak,
-        scope_peak.load(Relaxed),
+        scope_peak_mb,
         killed,
         cap,
     );
@@ -904,6 +916,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             dur_ms,
             cpu_ms: Some(cpu_ms),
             peak_mc: Some(peak_mc),
+            container_peak_mb,
+            daemon_peak_mb,
+            daemon_shared,
         },
     );
     rc
@@ -1852,6 +1867,21 @@ fn history_peak_mb(
 /// `--container-mem-per-worker`) and either the run has no Linux task slice (its process-tree peak
 /// already excludes containers) or the task slice booked container memory on the host
 /// (`cmem_host_mb > 0`, so `history_peak_mb` recorded the wrapped command's own cgroup scope peak).
+/// Observed container peak memory (MB) when measurable: on a Linux task slice with container
+/// memory declared and an observed client scope peak, the slice peak minus the client scope peak.
+/// Absent (`None`) on macOS (where `docker stats --no-stream` blocks ~1 s per container for its
+/// CPU window, omits cgroup v2 `memory.peak`, and misses short-lived `--rm` containers) and on
+/// unsliced Linux runs. Telemetry only: no sizing decision reads this value.
+fn observed_container_peak_mb(
+    sliced: bool,
+    container_mem_declared: bool,
+    slice_peak_mb: u64,
+    scope_peak_mb: u64,
+) -> Option<u64> {
+    (sliced && container_mem_declared && scope_peak_mb > 0)
+        .then(|| slice_peak_mb.saturating_sub(scope_peak_mb))
+}
+
 fn history_client_only(sliced: bool, container_mem_declared: bool, cmem_host_mb: usize) -> bool {
     container_mem_declared && (!sliced || cmem_host_mb > 0)
 }
@@ -2363,6 +2393,43 @@ impl Up {
             *guard = None;
         }
     }
+
+    /// Half-closes the upward socket after `EXIT` so the server can flush any final `DAEMON`
+    /// telemetry line before closing the connection. Returns `(dmb, dsh)` when received.
+    fn finish_and_read_daemon_stats(&self) -> (Option<u64>, Option<usize>) {
+        let stream = self.stream.lock().unwrap().take();
+        let Some(s) = stream else {
+            return (None, None);
+        };
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut r = BufReader::new(s);
+        let mut line = String::new();
+        while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+            if let Some(stats) = parse_daemon_stats_line(&line) {
+                return stats;
+            }
+            line.clear();
+        }
+        (None, None)
+    }
+}
+
+fn parse_daemon_stats_line(line: &str) -> Option<(Option<u64>, Option<usize>)> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let ["DAEMON", rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let mut dmb = None;
+    let mut dsh = None;
+    for (k, v) in rest.iter().filter_map(|f| f.split_once('=')) {
+        match k {
+            "dmb" => dmb = v.parse().ok(),
+            "dsh" => dsh = v.parse().ok(),
+            _ => {}
+        }
+    }
+    dmb.map(|m| (Some(m), dsh))
 }
 
 /// Grants nested wrappers parts of `total` (client CPUs and client memory) and `total_cmem`
@@ -2524,8 +2591,8 @@ fn nested(
         let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
     }
     let want_line = std::mem::take(&mut line);
-    let (mut exit, mut oom, mut peak, mut clean, mut cpu, mut peak_mc) =
-        (None, false, None, false, None, None);
+    let (mut exit, mut oom, mut peak, mut clean, mut cpu, mut peak_mc, mut container_peak_mb) =
+        (None, false, None, false, None, None, None);
     while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
         // PGID / DONE: the nested task is in our process tree anyway.
         if line.starts_with("NESTED ") {
@@ -2537,6 +2604,7 @@ fn nested(
             ["DONE"] => clean = true,
             ["CPU", ms] => cpu = ms.parse::<u64>().ok(),
             ["PEAK_MC", mc] => peak_mc = mc.parse::<u64>().ok(),
+            ["CONTAINER_PEAK_MB", mb] => container_peak_mb = mb.parse::<u64>().ok(),
             _ => {}
         }
         line.clear();
@@ -2554,6 +2622,7 @@ fn nested(
         exit,
         oom,
         peak,
+        container_peak_mb,
         clean,
         cpu,
         peak_mc,
@@ -2591,6 +2660,7 @@ struct Done {
     exit: Option<i32>,
     oom: bool,
     peak: Option<u64>,
+    container_peak_mb: Option<u64>,
     clean: bool,
     cpu: Option<u64>,
     peak_mc: Option<u64>,
@@ -2618,7 +2688,7 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
     let cmem_pw = kv("cmem_pw")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "run": kv("run").unwrap_or_default(), "task": kv("task").unwrap_or_default(),
         "thread": kv("thread"), "group": f.get(7), "class": f.get(5), "parent": parent,
         "cpus_min": num(1), "cpus_max": num(2),
@@ -2636,7 +2706,11 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
         "pool_at_grant": d.pool_at_grant, "free_at_grant": d.free_at_grant,
         "behind": d.behind, "room_cpus": d.free_at_grant, "mem_room_mb": d.mem_room_mb,
         "share": d.share, "cap": d.cap, "cap_reason": d.cap_reason,
-    })
+    });
+    if let Some(cmb) = d.container_peak_mb {
+        obj["container_peak_mb"] = cmb.into();
+    }
+    obj
 }
 
 /// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last
@@ -2672,7 +2746,7 @@ pub(crate) mod history {
     /// CPU time (None: recorded before it was), the most cores it kept busy at once, in thousandths
     /// (over `PEAK_WINDOW`; None: recorded before it was), and whether it was killed at its cap (then
     /// the peak is a guess: twice what was seen).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Run {
         pub workers: usize,
         pub mb: u64,
@@ -2689,9 +2763,17 @@ pub(crate) mod history {
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
         pub peak_mc: Option<u64>,
+        /// Observed container peak memory (MB) when measurable (`cmb=<MB>`). Telemetry only.
+        pub container_peak_mb: Option<u64>,
+        /// Max positive delta (MB) of the Linux Docker daemon cgroup over an `--unmeasured`
+        /// task's window (`dmb=<MB>`). Telemetry only.
+        pub daemon_peak_mb: Option<u64>,
+        /// Concurrent `--unmeasured` tasks sharing the Docker daemon (`dsh=<N>`; `1` is usable,
+        /// `>1` is an upper bound). Telemetry only.
+        pub daemon_shared: Option<usize>,
     }
 
-    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only]"
+    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only] [cmb=<MB>] [dmb=<MB>] [dsh=<N>]"
     /// (optional fields may be omitted). A reader that does not know a trailing token ignores it,
     /// and skips a `failed` line (its first field is not a number) rather than reading it as
     /// finished.
@@ -2711,6 +2793,15 @@ pub(crate) mod history {
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
+            container_peak_mb: f
+                .iter()
+                .find_map(|tok| tok.strip_prefix("cmb=")?.parse().ok()),
+            daemon_peak_mb: f
+                .iter()
+                .find_map(|tok| tok.strip_prefix("dmb=")?.parse().ok()),
+            daemon_shared: f
+                .iter()
+                .find_map(|tok| tok.strip_prefix("dsh=")?.parse().ok()),
         })
     }
 
@@ -3110,7 +3201,7 @@ pub(crate) mod history {
 
     fn format_line(r: &Run) -> String {
         format!(
-            "{}{} {} {}{}{}{}{}{}\n",
+            "{}{} {} {}{}{}{}{}{}{}{}{}\n",
             if r.failed && !r.killed { "failed " } else { "" },
             r.workers,
             r.mb,
@@ -3121,7 +3212,13 @@ pub(crate) mod history {
                 .map_or_else(String::new, |p| format!(" {p}")),
             if r.killed { " killed" } else { "" },
             if r.unmeasured { " unmeasured" } else { "" },
-            if r.client_only { " client_only" } else { "" }
+            if r.client_only { " client_only" } else { "" },
+            r.container_peak_mb
+                .map_or_else(String::new, |c| format!(" cmb={c}")),
+            r.daemon_peak_mb
+                .map_or_else(String::new, |d| format!(" dmb={d}")),
+            r.daemon_shared
+                .map_or_else(String::new, |s| format!(" dsh={s}")),
         )
     }
 

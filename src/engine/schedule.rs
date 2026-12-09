@@ -1582,6 +1582,7 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
     }
 
     // 3. Commit task admissions.
+    let mut admitted_unmeasured = false;
     for adm in &plan.task_admits {
         if let Some(t) = w.tasks.get_mut(&adm.task) {
             t.grant = Some(adm.grant);
@@ -1593,6 +1594,10 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             t.grant_ctx = Some(adm.ctx.clone());
             t.last_blocked = None;
             t.past_head = adm.past_head;
+            if t.want.unmeasured {
+                t.daemon_base_mb = w.machine.daemon_mem_mb;
+                admitted_unmeasured = true;
+            }
             let conn = t.conn;
             cdelta.granted_tasks.push(GrantedTask {
                 conn,
@@ -1609,6 +1614,18 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         for other in w.tasks.values_mut() {
             if other.past_head == Some(QueueId::Task(adm.task)) {
                 other.past_head = None;
+            }
+        }
+    }
+    if admitted_unmeasured {
+        let active_unmeasured = w
+            .tasks
+            .values()
+            .filter(|t| t.grant.is_some() && !t.done && t.want.unmeasured)
+            .count();
+        for t in w.tasks.values_mut() {
+            if t.grant.is_some() && !t.done && t.want.unmeasured {
+                t.daemon_shared_max = t.daemon_shared_max.max(active_unmeasured);
             }
         }
     }

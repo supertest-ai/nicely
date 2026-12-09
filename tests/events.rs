@@ -846,13 +846,17 @@ fn vm_host_serialises_when_client_mem_fits_vm_but_exceeds_explicit_host_budget()
         ])
         .spawn()
         .unwrap();
-    until(30, "first task runs booking client on host and cmem on VM", || {
-        let s = e.status();
-        s["running"].as_array().is_some_and(|r| r.len() == 1)
-            && s["mem_budget_mb"] == 4000
-            && s["mem_reserved_mb"] == 2500
-            && s["container_reserved_mb"] == 2048
-    });
+    until(
+        30,
+        "first task runs booking client on host and cmem on VM",
+        || {
+            let s = e.status();
+            s["running"].as_array().is_some_and(|r| r.len() == 1)
+                && s["mem_budget_mb"] == 4000
+                && s["mem_reserved_mb"] == 2500
+                && s["container_reserved_mb"] == 2048
+        },
+    );
 
     // Second task fits VM (2048 + 2048 = 4096 <= 6144) but client exceeds explicit host budget
     // (2500 + 2500 = 5000 > 4000), so it serialises with blocked=mem.

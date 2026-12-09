@@ -504,6 +504,7 @@ impl Sampler {
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
         let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) = self.sample_mem(host_avail_mb);
         let container_vm_mem_mb = self.container_vm.refresh_if_due(now);
+        let daemon_mem_mb = discover_docker_daemon_mem_mb();
         let (mem_pressure, pressure_label) =
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
         let load1 = os_load1();
@@ -518,6 +519,7 @@ impl Sampler {
             mem_avail_mb,
             mem_ceiling_mb,
             container_vm_mem_mb,
+            daemon_mem_mb,
             mem_pressure,
             pressure_label,
             load1,
@@ -774,6 +776,52 @@ fn parse_cgroup_reclaimable_bytes(stat_text: &str) -> u64 {
         }
     }
     reclaimable
+}
+
+/// Reads the Linux Docker daemon cgroup's `memory.current` (in MB), checking the user's rootless
+/// `docker.service` first and falling back to system `docker.service`. Telemetry only.
+#[cfg(any(target_os = "linux", test))]
+pub fn sample_docker_daemon_mem_mb(cgroup_root: &Path, uid: u32) -> Option<u64> {
+    let user_service = cgroup_root
+        .join("user.slice")
+        .join(format!("user-{uid}.slice"))
+        .join(format!("user@{uid}.service"));
+    let candidates = [
+        user_service
+            .join("app.slice")
+            .join("docker.service")
+            .join("memory.current"),
+        user_service.join("docker.service").join("memory.current"),
+        cgroup_root
+            .join("system.slice")
+            .join("docker.service")
+            .join("memory.current"),
+    ];
+    for path in &candidates {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(bytes) = text.trim().parse::<u64>()
+        {
+            return Some(bytes >> 20);
+        }
+    }
+    None
+}
+
+/// Samples the Linux Docker daemon cgroup's `memory.current` (MB) when on Linux outside
+/// `NICELY_TEST_MACHINE`. Returns `None` on macOS or when no daemon cgroup is readable.
+pub fn discover_docker_daemon_mem_mb() -> Option<u64> {
+    if machine::fixed().is_some() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = unsafe { libc::getuid() };
+        sample_docker_daemon_mem_mb(Path::new("/sys/fs/cgroup"), uid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Discovers the tightest Linux cgroup v2 ancestor `memory.max` once at server start.
@@ -2204,5 +2252,45 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         write_cg(cg, slice, "memory.max", "max\n");
         let (avail, limit, _) = sampler.sample_mem(25 * 1024);
         assert_eq!((avail, limit), (25 * 1024, None));
+    }
+
+    #[test]
+    fn docker_daemon_cgroup_prefers_rootless_then_falls_back_to_system_and_none_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+        let mib = 1024u64 * 1024;
+
+        // No daemon cgroup present -> None.
+        assert_eq!(sample_docker_daemon_mem_mb(cg, 1000), None);
+
+        // System rootful docker.service only -> reads system memory.current.
+        write_cg(
+            cg,
+            "system.slice/docker.service",
+            "memory.current",
+            &format!("{}\n", 512 * mib),
+        );
+        assert_eq!(sample_docker_daemon_mem_mb(cg, 1000), Some(512));
+
+        // Direct user rootless docker.service takes precedence over system docker.service.
+        write_cg(
+            cg,
+            "user.slice/user-1000.slice/user@1000.service/docker.service",
+            "memory.current",
+            &format!("{}\n", 320 * mib),
+        );
+        assert_eq!(sample_docker_daemon_mem_mb(cg, 1000), Some(320));
+
+        // Rootless docker.service under app.slice takes highest precedence.
+        write_cg(
+            cg,
+            "user.slice/user-1000.slice/user@1000.service/app.slice/docker.service",
+            "memory.current",
+            &format!("{}\n", 768 * mib),
+        );
+        assert_eq!(sample_docker_daemon_mem_mb(cg, 1000), Some(768));
+
+        // Another user without rootless docker still falls back to system docker.service.
+        assert_eq!(sample_docker_daemon_mem_mb(cg, 2000), Some(512));
     }
 }

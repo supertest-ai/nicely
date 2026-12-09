@@ -571,6 +571,7 @@ pub fn convert_events_jsonl_to_trace(
                         wait_updates: false,
                         container_mem_mb,
                         container_mem_per_worker_mb,
+                        unmeasured: false,
                     })),
                 },
             ));
@@ -666,6 +667,7 @@ pub fn convert_events_jsonl_to_trace(
                             .get("container_vm_mem_mb")
                             .and_then(|x| x.as_u64())
                             .map(|x| x as usize),
+                        daemon_mem_mb: None,
                         mem_pressure,
                         pressure_label,
                         load1,
@@ -871,6 +873,7 @@ mod tests {
                         wait_updates: false,
                         container_mem_mb: 0,
                         container_mem_per_worker_mb: 0,
+                        unmeasured: false,
                     })),
                 },
             },

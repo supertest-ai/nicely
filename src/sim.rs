@@ -337,6 +337,7 @@ fn scenario_fed(
                 dur_ms: (wall * 1000.0) as u64,
                 cpu_ms: Some((cpu * 1000.0) as u64),
                 peak_mc: Some((spec.model.peak(g.cpus) * 1000.0) as u64),
+                ..Default::default()
             });
             let h = hist.get_mut(spec.name).unwrap();
             if h.len() > 10 {
@@ -429,6 +430,7 @@ fn scenario_fed(
                         mem_avail_mb: 64_000,
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: ours + comp + y,
@@ -625,6 +627,7 @@ fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
         wait_updates: false,
         container_mem_mb: 0,
         container_mem_per_worker_mb: 0,
+        unmeasured: false,
     }
 }
 
@@ -824,6 +827,7 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
                 dur_ms: (wall * 1000.0) as u64,
                 cpu_ms: Some((cpu * 1000.0) as u64),
                 peak_mc: Some((model.peak(w) * 1000.0) as u64),
+                ..Default::default()
             });
             let h = hist.get_mut("suite").unwrap();
             if h.len() > 10 {
@@ -1147,6 +1151,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                                 wait_updates: false,
                                 container_mem_mb: 0,
                                 container_mem_per_worker_mb: 0,
+                                unmeasured: false,
                             })),
                         },
                     },
@@ -1224,6 +1229,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                     wait_updates: false,
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
+                    unmeasured: false,
                 })),
             },
         };
@@ -1287,6 +1293,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                     mem_avail_mb: 16_000,
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 6.0,

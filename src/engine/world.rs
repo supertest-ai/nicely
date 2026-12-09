@@ -208,6 +208,18 @@ pub struct TaskState {
     pub reported_peak_mc: Option<u64>,
     #[serde(default)]
     pub reported_throttled_usec: Option<u64>,
+    /// Observed container peak memory (MB) reported by the wrapper (Linux sliced only). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_container_peak_mb: Option<u64>,
+    /// Baseline Linux Docker daemon cgroup memory (MB) when this `--unmeasured` task started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_base_mb: Option<u64>,
+    /// Maximum positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_peak_mb: Option<u64>,
+    /// Maximum number of concurrent running `--unmeasured` tasks seen during this task's window.
+    #[serde(default)]
+    pub daemon_shared_max: usize,
     pub wait: WaitSplitMs,
     pub last_blocked: Option<(BlockReason, String)>,
     /// Historical fact: admitted as a spare-using backfill while this queue entry was head.
@@ -476,6 +488,8 @@ pub struct MachineFacts {
     pub mem_ceiling_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_mem_mb: Option<u64>,
     pub mem_pressure: bool,
     pub pressure_label: String,
     pub load1: f64,
@@ -494,6 +508,7 @@ impl MachineFacts {
             mem_avail_mb: mem_budget_mb,
             mem_ceiling_mb: None,
             container_vm_mem_mb: None,
+            daemon_mem_mb: None,
             mem_pressure: false,
             pressure_label: "normal".into(),
             load1: 0.0,
@@ -538,6 +553,7 @@ pub struct WorldDelta {
     pub taken_for_routing: Vec<(LeaseId, TakePurpose, usize)>,
     pub arrived_tasks: Vec<TaskId>,
     pub probe_container_vm: Option<OpId>,
+    pub daemon_stats: Vec<(ConnId, u64, usize)>,
     pub oom_events: Vec<(TaskId, usize, usize, usize)>,
 }
 
@@ -610,6 +626,7 @@ impl WorldState {
         let mut machine = MachineFacts::initial(init_avail);
         machine.mem_ceiling_mb = config.mem_ceiling_mb;
         machine.container_vm_mem_mb = config.container_vm_mem_mb;
+        machine.daemon_mem_mb = config.initial_daemon_mem_mb;
         Self {
             config,
             lifecycle: ServerLifecycle::Running,
@@ -1139,6 +1156,10 @@ impl WorldState {
                         peak_mc_observed: None,
                         reported_peak_mc: None,
                         reported_throttled_usec: None,
+                        reported_container_peak_mb: None,
+                        daemon_base_mb: None,
+                        daemon_peak_mb: None,
+                        daemon_shared_max: 0,
                         wait,
                         last_blocked: None,
                         past_head: None,
@@ -1171,6 +1192,13 @@ impl WorldState {
                 // so late CPU / PEAK_MC / EXIT / OOM frames arrive before sealing.
                 if let Some(t) = self.tasks.get_mut(&task) {
                     t.done = true;
+                    if t.want.unmeasured
+                        && let Some(peak_mb) = t.daemon_peak_mb
+                    {
+                        delta
+                            .daemon_stats
+                            .push((t.conn, peak_mb, t.daemon_shared_max.max(1)));
+                    }
                 } else {
                     self.dropped_results += 1;
                 }
@@ -1192,6 +1220,13 @@ impl WorldState {
             DomainFact::TaskThrottledUsec { task, us } => {
                 if let Some(t) = self.tasks.get_mut(&task) {
                     t.reported_throttled_usec = Some(us);
+                } else {
+                    self.dropped_results += 1;
+                }
+            }
+            DomainFact::TaskContainerPeakMb { task, mb } => {
+                if let Some(t) = self.tasks.get_mut(&task) {
+                    t.reported_container_peak_mb = Some(mb);
                 } else {
                     self.dropped_results += 1;
                 }
@@ -1508,6 +1543,25 @@ impl WorldState {
             }
         }
         self.machine.mem_pressure = sample.mem_pressure;
+        self.machine.daemon_mem_mb = sample.daemon_mem_mb;
+        if let Some(cur_mb) = sample.daemon_mem_mb {
+            let active_unmeasured = self
+                .tasks
+                .values()
+                .filter(|t| t.grant.is_some() && !t.done && t.want.unmeasured)
+                .count();
+            if active_unmeasured > 0 {
+                for t in self.tasks.values_mut() {
+                    if t.grant.is_some() && !t.done && t.want.unmeasured {
+                        let base = *t.daemon_base_mb.get_or_insert(cur_mb);
+                        let delta_mb = cur_mb.saturating_sub(base);
+                        t.daemon_peak_mb =
+                            Some(t.daemon_peak_mb.map_or(delta_mb, |p| p.max(delta_mb)));
+                        t.daemon_shared_max = t.daemon_shared_max.max(active_unmeasured);
+                    }
+                }
+            }
+        }
         self.machine.pressure_label = sample.pressure_label;
         self.machine.load1 = sample.load1;
         self.machine.psi_cpu_pct = sample.psi_cpu_pct;

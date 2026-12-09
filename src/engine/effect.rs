@@ -259,6 +259,21 @@ pub struct TaskRecord {
     /// Linux cgroup `cpu.stat` `throttled_usec` when the task ran in a slice/scope (stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throttled_usec: Option<u64>,
+    /// Observed container peak memory (MB) when measurable (Linux sliced: slice peak minus client
+    /// scope peak; absent on macOS and unsliced runs). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_peak_mb: Option<u64>,
+    /// Max positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's
+    /// window (`None` for measured tasks, on macOS, or when no daemon cgroup is readable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_peak_mb: Option<u64>,
+    /// Max concurrent `--unmeasured` tasks sharing the Docker daemon during this task's window
+    /// (`1` = usable figure; `>1` = upper bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_shared: Option<usize>,
+    /// Baseline Linux Docker daemon cgroup memory (MB) at the start of this `--unmeasured` task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_base_mb: Option<u64>,
     pub exit: Option<i32>,
     pub oom: bool,
     pub clean: bool,
@@ -392,6 +407,13 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
             .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms)),
         peak_mc: t.reported_peak_mc.or(t.peak_mc_observed),
         throttled_usec: t.reported_throttled_usec,
+        container_peak_mb: t.reported_container_peak_mb,
+        daemon_peak_mb: t.want.unmeasured.then_some(t.daemon_peak_mb).flatten(),
+        daemon_shared: (t.want.unmeasured && t.daemon_peak_mb.is_some())
+            .then_some(t.daemon_shared_max.max(1)),
+        daemon_base_mb: (t.want.unmeasured && t.daemon_peak_mb.is_some())
+            .then_some(t.daemon_base_mb)
+            .flatten(),
         exit: t.exit_rc,
         oom: t.oom,
         clean: t.done,
@@ -858,6 +880,12 @@ pub fn project_effects(
     // 2. Immediate teardown/cancellation effects from Layer 2.
     if let Some(op) = delta.probe_container_vm {
         effects.push(Effect::ProbeContainerVm { op });
+    }
+    for &(conn, peak_mb, shared) in &delta.daemon_stats {
+        effects.push(Effect::Send {
+            conn,
+            frame: ServerFrame::DaemonStats { peak_mb, shared },
+        });
     }
     for &lease in &delta.immediate_cancel_takers {
         effects.push(Effect::CancelTaker { lease });
@@ -1343,6 +1371,7 @@ mod tests {
                 thread: thread.map(str::to_string),
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
+                unmeasured: false,
             },
             arrival_mono_ms,
             arrival_wall_ms: 1_700_000_000_000,
@@ -1367,6 +1396,10 @@ mod tests {
             peak_mc_observed: None,
             reported_peak_mc: None,
             reported_throttled_usec: None,
+            reported_container_peak_mb: None,
+            daemon_base_mb: None,
+            daemon_peak_mb: None,
+            daemon_shared_max: 0,
             wait: WaitSplitMs::default(),
             last_blocked: None,
             past_head: None,
@@ -1550,6 +1583,7 @@ mod tests {
                         mem_avail_mb: 6_000,
                         mem_ceiling_mb: Some(16_384),
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1609,6 +1643,7 @@ mod tests {
                         mem_avail_mb: 25_000,
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1754,6 +1789,7 @@ mod tests {
                         mem_avail_mb: 16_000,
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,

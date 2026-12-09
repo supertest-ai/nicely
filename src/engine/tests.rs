@@ -43,6 +43,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         wait_updates: false,
         container_mem_mb: 0,
         container_mem_per_worker_mb: 0,
+        unmeasured: false,
     }))
 }
 
@@ -255,6 +256,7 @@ fn an_expired_group_starts_a_new_run_when_it_is_reused() {
                     mem_avail_mb: 8_000,
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
@@ -1703,6 +1705,7 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                         mem_avail_mb: 8_000,
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure,
                         pressure_label: if mem_pressure { "warn" } else { "normal" }.into(),
                         load1: competing as f64,
@@ -2429,6 +2432,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
                 mem_avail_mb: 1_000,
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: Some(4_096),
+                daemon_mem_mb: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
@@ -2568,6 +2572,7 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
                 mem_avail_mb: 16_000,
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: Some(8_192),
+                daemon_mem_mb: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
@@ -2857,6 +2862,7 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
                 mem_avail_mb: 16_000,
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: Some(4_096),
+                daemon_mem_mb: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
@@ -3047,6 +3053,7 @@ fn sample_mem(
                 mem_avail_mb,
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: state.world.machine.container_vm_mem_mb,
+                daemon_mem_mb: None,
                 mem_pressure,
                 pressure_label: if mem_pressure { "critical" } else { "normal" }.into(),
                 load1: 0.0,
@@ -3136,6 +3143,7 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
                         mem_avail_mb: 8_000,
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
@@ -3649,6 +3657,7 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
                     mem_avail_mb: 8_000,
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
@@ -5039,10 +5048,7 @@ fn macos_vm_present_books_container_on_vm_only_and_leaves_host_capacity_for_clie
             "{sched:?}: second 2048 MB VM task must wait on 3072 MB VM budget"
         );
         assert_eq!(
-            s.world.tasks[&TaskId(3)]
-                .last_blocked
-                .as_ref()
-                .map(|b| b.0),
+            s.world.tasks[&TaskId(3)].last_blocked.as_ref().map(|b| b.0),
             Some(crate::engine::types::BlockReason::ContainerMem),
             "{sched:?}: second VM task must block on container_mem"
         );
@@ -5144,6 +5150,7 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
                     mem_avail_mb: 8_000,
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: Some(4_096),
+                    daemon_mem_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
@@ -5220,13 +5227,311 @@ fn linux_container_mem_still_books_host_memory_regression() {
         );
         assert!(granted_conns(&e2).is_empty(), "{sched:?}");
         assert_eq!(
-            s.world.tasks[&TaskId(2)]
-                .last_blocked
-                .as_ref()
-                .map(|b| b.0),
+            s.world.tasks[&TaskId(2)].last_blocked.as_ref().map(|b| b.0),
             Some(crate::engine::types::BlockReason::Mem),
             "{sched:?}"
         );
         s.world.check_invariants().unwrap();
     }
+}
+
+#[test]
+fn container_peak_mb_is_mirrored_in_task_event_and_omitted_when_absent() {
+    let mut s = EngineState::new(EngineConfig::new(4, 8_000), 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    // Task 1 reports CONTAINER_PEAK_MB -> mirrored in TaskRecord.
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_frame_mem_and_cmem(1, 1, 0, 256, 1_024, PriorityClass::Gate),
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::ContainerPeakMb { mb: 840 },
+        },
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Exit {
+                rc: 0,
+                peak_mb: 1_100,
+            },
+        },
+    );
+    let e_close1 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let rec1 = e_close1
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("task 1 record");
+    assert_eq!(rec1.container_peak_mb, Some(840));
+    let j1 = serde_json::to_value(rec1).unwrap();
+    assert_eq!(j1["container_peak_mb"], 840);
+
+    // Task 2 does not report CONTAINER_PEAK_MB -> omitted from JSON.
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        None,
+        want_frame_mem(1, 1, PriorityClass::Gate, 256),
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    let e_close2 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    let rec2 = e_close2
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("task 2 record");
+    assert_eq!(rec2.container_peak_mb, None);
+    let j2 = serde_json::to_value(rec2).unwrap();
+    assert!(j2.get("container_peak_mb").is_none(), "{j2}");
+}
+
+#[test]
+fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only() {
+    let mut cfg = EngineConfig::new(8, 16_000);
+    cfg.initial_daemon_mem_mb = Some(200);
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let sample_daemon = |s: &mut EngineState, seq: &mut u64, daemon_mem_mb: Option<u64>| {
+        let tick = send(s, seq, WireKind::Tick);
+        let op = tick
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("sample op");
+        send(
+            s,
+            seq,
+            WireKind::Sampled {
+                op,
+                sample: crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 0,
+                    ours_mc: 0,
+                    yielding_mc: 0,
+                    per_root: Vec::new(),
+                    mem_avail_mb: 16_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    daemon_mem_mb,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 0.0,
+                    psi_cpu_pct: None,
+                    run_liveness: Vec::new(),
+                },
+            },
+        );
+    };
+
+    let want_unmeasured = || {
+        let mut f = want_frame_mem(1, 1, PriorityClass::Gate, 512);
+        if let ClientFrame::Want(ref mut w) = f {
+            w.unmeasured = true;
+        }
+        f
+    };
+
+    // 1. Lone --unmeasured task T1 (base=200) + concurrent measured task M1.
+    //    Daemon rises to 550 (+350), then drops to 400 (+200).
+    //    T1 gets DAEMON dmb=350 dsh=1 on DONE and records daemon_base_mb=200, daemon_peak_mb=350, daemon_shared=1.
+    //    M1 (measured) gets NO daemon telemetry.
+    request(&mut s, &mut seq, ConnId(1), None, want_unmeasured());
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        None,
+        want_frame_mem(1, 1, PriorityClass::Gate, 512),
+    );
+    sample_daemon(&mut s, &mut seq, Some(550));
+    sample_daemon(&mut s, &mut seq, Some(400));
+
+    let e_done1 = send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    assert!(
+        e_done1.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(1),
+                frame: ServerFrame::DaemonStats {
+                    peak_mb: 350,
+                    shared: 1,
+                }
+            }
+        )),
+        "expected DaemonStats dmb=350 dsh=1 on DONE for lone unmeasured task: {e_done1:?}"
+    );
+    let e_close1 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let rec1 = e_close1
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("task 1 record");
+    assert_eq!(rec1.daemon_base_mb, Some(200));
+    assert_eq!(rec1.daemon_peak_mb, Some(350));
+    assert_eq!(rec1.daemon_shared, Some(1));
+
+    let e_done_m = send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    assert!(
+        !e_done_m.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                frame: ServerFrame::DaemonStats { .. },
+                ..
+            }
+        )),
+        "measured task must not receive DaemonStats"
+    );
+    let e_close_m = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    let rec_m = e_close_m
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("measured task record");
+    let jm = serde_json::to_value(rec_m).unwrap();
+    assert!(jm.get("daemon_peak_mb").is_none(), "{jm}");
+    assert!(jm.get("daemon_shared").is_none(), "{jm}");
+    assert!(jm.get("daemon_base_mb").is_none(), "{jm}");
+
+    // 2. Two overlapping --unmeasured tasks (base=400); daemon spikes to 900 (+500).
+    //    Both record daemon_shared=2 (upper bound) and daemon_peak_mb=500.
+    request(&mut s, &mut seq, ConnId(3), None, want_unmeasured());
+    request(&mut s, &mut seq, ConnId(4), None, want_unmeasured());
+    sample_daemon(&mut s, &mut seq, Some(900));
+
+    for cid in [ConnId(3), ConnId(4)] {
+        let e_done = send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: cid,
+                frame: ClientFrame::Done,
+            },
+        );
+        assert!(
+            e_done.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn,
+                    frame: ServerFrame::DaemonStats {
+                        peak_mb: 500,
+                        shared: 2,
+                    }
+                } if *conn == cid
+            )),
+            "expected shared=2 upper bound for {cid:?}: {e_done:?}"
+        );
+        let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: cid });
+        let rec = e_close
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::Task(t) => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("unmeasured task record");
+        assert_eq!(rec.daemon_base_mb, Some(400));
+        assert_eq!(rec.daemon_peak_mb, Some(500));
+        assert_eq!(rec.daemon_shared, Some(2));
+    }
+
+    // 3. When daemon cgroup is absent (macOS / no docker.service), tokens/fields are absent.
+    sample_daemon(&mut s, &mut seq, None);
+    request(&mut s, &mut seq, ConnId(5), None, want_unmeasured());
+    sample_daemon(&mut s, &mut seq, None);
+    let e_done5 = send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(5),
+            frame: ClientFrame::Done,
+        },
+    );
+    assert!(!e_done5.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            frame: ServerFrame::DaemonStats { .. },
+            ..
+        }
+    )));
+    let e_close5 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(5) });
+    let rec5 = e_close5
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("task 5 record");
+    let j5 = serde_json::to_value(rec5).unwrap();
+    assert!(j5.get("daemon_peak_mb").is_none(), "{j5}");
+    assert!(j5.get("daemon_shared").is_none(), "{j5}");
+    assert!(j5.get("daemon_base_mb").is_none(), "{j5}");
 }

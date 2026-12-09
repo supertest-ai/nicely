@@ -315,9 +315,11 @@ pub fn serve(
         let mono_ms = start_mono.elapsed().as_millis() as u64;
         let wall_ms = now_wall_ms();
         let mut batch: Vec<WirePacket> = Vec::with_capacity(8);
+        let mut closed_conns: Vec<ConnId> = Vec::new();
 
         let mut push_msg = |msg: RuntimeMsg,
                             conns: &mut HashMap<ConnId, UnixStream>,
+                            closed_conns: &mut Vec<ConnId>,
                             batch: &mut Vec<WirePacket>| {
             let kind = match msg {
                 RuntimeMsg::Opened { conn, peer, stream } => {
@@ -327,7 +329,7 @@ pub fn serve(
                 RuntimeMsg::Wire(wk) => {
                     fifo_mgr.on_wire_result(&wk);
                     if let WireKind::ConnClosed { conn } = &wk {
-                        conns.remove(conn);
+                        closed_conns.push(*conn);
                     }
                     wk
                 }
@@ -342,10 +344,10 @@ pub fn serve(
             });
         };
 
-        push_msg(first, &mut conns, &mut batch);
+        push_msg(first, &mut conns, &mut closed_conns, &mut batch);
         while batch.len() < MAX_BATCH {
             match rx.try_recv() {
-                Ok(msg) => push_msg(msg, &mut conns, &mut batch),
+                Ok(msg) => push_msg(msg, &mut conns, &mut closed_conns, &mut batch),
                 Err(_) => break,
             }
         }
@@ -518,6 +520,10 @@ pub fn serve(
                     }
                 }
             }
+        }
+
+        for conn in closed_conns {
+            conns.remove(&conn);
         }
 
         if state.world.lifecycle == ServerLifecycle::Exited {

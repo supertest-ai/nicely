@@ -323,6 +323,10 @@ pub struct EngineConfig {
     /// Initial macOS container VM RAM (MB) when already known at start (`None` in normal lazy mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
+    /// Initial Linux Docker daemon cgroup `memory.current` (MB) at server start (`None` on macOS
+    /// or when no daemon cgroup is readable). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_daemon_mem_mb: Option<u64>,
     pub idle_exit_s: u64,
     /// Seconds an oversize task lets other work run before draining the machine to run alone.
     #[serde(default = "default_alone_grace_s")]
@@ -357,6 +361,7 @@ impl EngineConfig {
             mem_ceiling_mb: None,
             container_vm_probe_enabled: false,
             container_vm_mem_mb: None,
+            initial_daemon_mem_mb: None,
             idle_exit_s: 300,
             alone_grace_s: DEFAULT_ALONE_GRACE_S,
             supervised: false,
