@@ -68,6 +68,10 @@ pub(crate) struct RunRecord {
     pub mem_pressure: bool,
     /// Server samples covering the run; 0 means its outside load and memory pressure are unknown.
     pub samples: usize,
+    /// CPUs the server granted; below the width asked when the pool was short.
+    pub granted: Option<usize>,
+    /// Narrowest grant of a nested nicely task inside the run, which caps the run's real width.
+    pub nested_width_min: Option<usize>,
     pub throttled_usec: Option<u64>,
     pub throttled_ratio: Option<f64>,
 }
@@ -79,6 +83,8 @@ pub(crate) enum InvalidReason {
     MemPressure,
     Failed,
     Unsampled,
+    ShortGrant,
+    NestedClamp,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -184,6 +190,13 @@ pub(crate) fn analyze(
         .map(|(width, runs)| {
             let invalid_reason = if runs.is_empty() || runs.iter().any(|r| r.exit != Some(0)) {
                 Some(InvalidReason::Failed)
+            } else if runs.iter().any(|r| r.granted.is_some_and(|g| g < width)) {
+                Some(InvalidReason::ShortGrant)
+            } else if runs
+                .iter()
+                .any(|r| r.nested_width_min.is_some_and(|n| n < width))
+            {
+                Some(InvalidReason::NestedClamp)
             } else if runs.iter().any(|r| r.samples == 0) {
                 Some(InvalidReason::Unsampled)
             } else if runs.iter().any(|r| r.mem_pressure) {
@@ -358,6 +371,14 @@ pub(crate) fn analyze(
     };
 
     let mut notes = Vec::new();
+    if widths
+        .iter()
+        .any(|w| w.invalid_reason == Some(InvalidReason::NestedClamp))
+    {
+        notes.push(
+            "the command runs nicely tasks of its own, whose declarations cap it below some widths: bench the unwrapped inner command instead".into(),
+        );
+    }
     let overthreaded: Vec<String> = widths
         .iter()
         .filter(|w| w.warning == Some("overthreaded"))
@@ -592,6 +613,8 @@ pub(crate) fn sample_has_mem_pressure(mem_backstop: bool, pressure: &str) -> boo
 #[derive(Clone, Debug)]
 struct RawTaskEvent {
     requested_width: usize,
+    granted: Option<usize>,
+    nested_width_min: Option<usize>,
     start_ms: u64,
     end_ms: u64,
     duration_ms: u64,
@@ -623,6 +646,8 @@ fn read_matching_events(
 ) -> (Vec<RawTaskEvent>, Vec<RawSampleEvent>) {
     let mut tasks = Vec::new();
     let mut samples = Vec::new();
+    // (start_ms, granted width) of nested nicely tasks in this bench's runs.
+    let mut nested: Vec<(u64, usize)> = Vec::new();
     for path in paths {
         let Ok(file) = File::open(path) else {
             continue;
@@ -637,11 +662,20 @@ fn read_matching_events(
             };
             match v["kind"].as_str() {
                 Some("task") => {
-                    // Ignore nested tasks emitted by commands that themselves invoke `nicely`.
-                    if v.get("parent").is_some_and(|p| !p.is_null()) {
+                    if v["run"].as_str() != Some(label) {
                         continue;
                     }
-                    if v["run"].as_str() != Some(label) || v["task"].as_str() != Some(key) {
+                    // A command that itself invokes `nicely` runs nested tasks, attached to the
+                    // run they started in below.
+                    if v.get("parent").is_some_and(|p| !p.is_null()) {
+                        if let (Some(start), Some(w)) =
+                            (v["start_ms"].as_u64(), v["width"].as_u64())
+                        {
+                            nested.push((start, w as usize));
+                        }
+                        continue;
+                    }
+                    if v["task"].as_str() != Some(key) {
                         continue;
                     }
                     let t = v["t"].as_u64().unwrap_or(0);
@@ -662,6 +696,8 @@ fn read_matching_events(
                     };
                     tasks.push(RawTaskEvent {
                         requested_width,
+                        granted: v["width"].as_u64().map(|w| w as usize),
+                        nested_width_min: None,
                         start_ms,
                         end_ms,
                         duration_ms,
@@ -686,6 +722,13 @@ fn read_matching_events(
                 _ => {}
             }
         }
+    }
+    for task in &mut tasks {
+        task.nested_width_min = nested
+            .iter()
+            .filter(|(start, _)| (task.start_ms..=task.end_ms).contains(start))
+            .map(|&(_, w)| w)
+            .min();
     }
     (tasks, samples)
 }
@@ -737,6 +780,8 @@ fn join_runs(
             cpus_outside_mean: outside_mean,
             mem_pressure,
             samples: outside_count,
+            granted: task.granted,
+            nested_width_min: task.nested_width_min,
             throttled_usec: task.throttled_usec,
             throttled_ratio,
         };
@@ -977,6 +1022,8 @@ mod tests {
             cpus_outside_mean: 0.0,
             mem_pressure: false,
             samples: 1,
+            granted: None,
+            nested_width_min: None,
             throttled_usec: None,
             throttled_ratio: None,
         }
@@ -1445,5 +1492,48 @@ mod tests {
         );
         assert!(a.widths[0].valid);
         assert_eq!(a.widths[1].invalid_reason, Some(InvalidReason::Unsampled));
+    }
+
+    #[test]
+    fn a_width_granted_short_or_capped_by_a_nested_task_is_invalid() {
+        let mut short = ok_run(100, Some(100), 10);
+        short.granted = Some(7);
+        let mut nested = ok_run(100, Some(100), 10);
+        nested.nested_width_min = Some(4);
+        let mut wide_nested = ok_run(100, Some(100), 10);
+        wide_nested.granted = Some(8);
+        wide_nested.nested_width_min = Some(8);
+        let a = analyze(
+            &[(8, vec![short]), (8, vec![nested]), (8, vec![wide_nested])],
+            16,
+            0.5,
+            None,
+        );
+        assert_eq!(a.widths[0].invalid_reason, Some(InvalidReason::ShortGrant));
+        assert_eq!(a.widths[1].invalid_reason, Some(InvalidReason::NestedClamp));
+        assert!(a.widths[2].valid);
+        assert!(a.notes.iter().any(|n| n.contains("unwrapped")));
+    }
+
+    #[test]
+    fn event_reading_attaches_each_nested_task_to_the_run_it_started_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events-2026-12.jsonl");
+        let lines = [
+            r#"{"t":2000,"kind":"task","run":"bench-k-1","task":"k","cpus_min":8,"width":7,"ran":true,"start_ms":1000,"duration_ms":1000,"exit":0}"#,
+            r#"{"t":1900,"kind":"task","parent":"k","run":"bench-k-1","task":"inner","cpus_min":1,"width":4,"ran":true,"start_ms":1100,"duration_ms":800,"exit":0}"#,
+            r#"{"t":4000,"kind":"task","run":"bench-k-1","task":"k","cpus_min":8,"width":8,"ran":true,"start_ms":3000,"duration_ms":1000,"exit":0}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let (tasks, _) = read_matching_events(&[path], "bench-k-1", "k");
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(
+            (tasks[0].granted, tasks[0].nested_width_min),
+            (Some(7), Some(4))
+        );
+        assert_eq!(
+            (tasks[1].granted, tasks[1].nested_width_min),
+            (Some(8), None)
+        );
     }
 }

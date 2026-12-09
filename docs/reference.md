@@ -356,6 +356,8 @@ Key behavioral details:
           "cpus_outside_mean": 0.0,
           "mem_pressure": false,
           "samples": 1,
+          "granted": 1,
+          "nested_width_min": null,
           "throttled_usec": null,
           "throttled_ratio": null
         }
@@ -386,7 +388,10 @@ Key behavioral details:
 ```
 
 - `invalid_reason`: `"outside_load"`, `"mem_pressure"`, `"failed"`, `"unsampled"` (a run had no
-  covering server sample, so its outside load is unknown), or `null`.
+  covering server sample, so its outside load is unknown), `"short_grant"` (the server granted a
+  run fewer CPUs than the width, as when the pool was short), `"nested_clamp"` (a nicely task the
+  command ran inside a run got fewer CPUs than the width, so its own declaration, not the width,
+  set how many the run used; bench the unwrapped inner command), or `null`.
 - `knee.width`: integer `n`, `"all"` (for `CENSORED`), or `null` (for `INSUFFICIENT`).
 - `knee.verdict`: `"FOUND"`, `"CENSORED"`, `"SERIAL"`, or `"INSUFFICIENT"`.
 - `knee.reason`: `"PARALLELISM"` (`util < 0.6` at the first width past the knee), `"CONTENTION"`
