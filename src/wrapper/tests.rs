@@ -729,83 +729,44 @@ fn container_args_use_the_slice_when_there_is_one_and_a_declared_memory_cap_othe
 }
 
 #[test]
-fn history_deducts_folded_cmem_host_from_peak_and_keeps_old_lines_readable() {
-    // Old history lines without cmem_host still parse with cmem_host_mb = 0.
+fn history_uses_recorded_client_peak_without_subtracting_cmem_host_and_reads_legacy_lines() {
+    // Legacy history lines with or without trailing cmem_host=<MB> parse cleanly and never
+    // subtract cmem_host from the recorded peak.
     let old = history::parse("2 350 4000 1000 1000").unwrap();
-    assert_eq!(old.cmem_host_mb, 0);
+    assert_eq!((old.workers, old.mb, old.dur_ms), (2, 350, 4000));
     let old_short = history::parse("2 350 killed").unwrap();
-    assert_eq!((old_short.cmem_host_mb, old_short.killed), (0, true));
+    assert_eq!((old_short.mb, old_short.killed), (350, true));
 
-    // New lines with additive cmem_host=<MB> round-trip cleanly alongside flags.
-    let folded = history::Run {
-        workers: 1,
-        mb: 380,
-        killed: false,
-        failed: false,
-        unmeasured: false,
-        dur_ms: 5000,
-        cpu_ms: Some(1200),
-        peak_mc: Some(1000),
-        cmem_host_mb: 300,
-    };
-    let line = history::format_line(&folded);
-    assert!(line.contains("cmem_host=300"), "{line}");
-    let parsed = history::parse(&line).unwrap();
+    // Reviewer's example: non-sliced run with --container-mem 2G and a 1500 MB client peak
+    // (even if parsed from an older line with cmem_host=2048) charges ceil(1500 * 1.25) = 1875 MB
+    // for the client on the next run, never subtracting 2048 down to 0.
+    let legacy_cmem = history::parse("1 1500 5000 1200 1000 cmem_host=2048").unwrap();
     assert_eq!(
         (
-            parsed.workers,
-            parsed.mb,
-            parsed.dur_ms,
-            parsed.cpu_ms,
-            parsed.peak_mc,
-            parsed.cmem_host_mb
+            legacy_cmem.workers,
+            legacy_cmem.mb,
+            legacy_cmem.dur_ms,
+            legacy_cmem.cpu_ms,
+            legacy_cmem.peak_mc,
         ),
-        (1, 380, 5000, Some(1200), Some(1000), 300)
+        (1, 1500, 5000, Some(1200), Some(1000))
     );
-    let killed_line = history::parse("1 600 5000 1200 1000 killed cmem_host=300").unwrap();
-    assert_eq!((killed_line.killed, killed_line.cmem_host_mb), (true, 300));
+    let legacy_killed = history::parse("1 600 5000 1200 1000 killed cmem_host=300").unwrap();
+    assert_eq!((legacy_killed.mb, legacy_killed.killed), (600, true));
 
-    // Lines with cmem_host_mb = 0 omit cmem_host= to stay identical to legacy lines.
-    assert!(!history::format_line(&old).contains("cmem_host="));
-
-    // A run whose peak (380 MB) includes 300 MB of folded containers only used 80 MB for the
-    // client -> 80 * 1.25 = 100 MB, so a 100 MB declaration is not inflated by the containers.
-    let declared = Want {
+    let declared_none = Want {
         cpu_min: 1,
         cpu_max: 1,
         mem_per_worker: 0,
-        mem_fixed: 100,
+        mem_fixed: 0,
     };
-    let (next, est) = sized(declared, &[folded]);
-    assert_eq!(est, Some(100));
-    assert_eq!(next.mem_fixed, 100);
+    let (next, est) = sized(declared_none, &[legacy_cmem]);
+    assert_eq!(est, Some(1875));
+    assert_eq!(next.mem_fixed, 1875);
 
-    // Peak below cmem_host floors at 0 rather than underflowing.
-    let small_peak = history::Run { mb: 250, ..folded };
-    assert_eq!(history::estimate(&[small_peak], 100, 0, 1), Some(0));
-    assert_eq!(sized(declared, &[small_peak]).0.mem_fixed, 100);
-
-    // A genuinely higher client peak (500 - 300 = 200 -> 250 MB) still raises client memory.
-    let high_peak = history::Run { mb: 500, ..folded };
-    assert_eq!(history::estimate(&[high_peak], 100, 0, 1), Some(250));
-    assert_eq!(sized(declared, &[high_peak]).0.mem_fixed, 250);
-
-    // Per-worker mode deducts folded cmem before dividing by workers:
-    // (900 - 300) / 2 * 1.25 = 375 MB/worker.
-    let per_worker = history::Run {
-        workers: 2,
-        mb: 900,
-        cmem_host_mb: 300,
-        ..folded
-    };
+    // Per-worker mode uses the recorded client peak directly: 600 / 2 * 1.25 = 375 MB/worker.
+    let per_worker = history::parse("2 600 5000 1200 1000 cmem_host=300").unwrap();
     assert_eq!(history::estimate(&[per_worker], 0, 200, 4), Some(375));
-
-    // Without folded cmem (e.g. VM budget), the peak is used as is: 380 * 1.25 = 475 MB.
-    let vm_run = history::Run {
-        cmem_host_mb: 0,
-        ..folded
-    };
-    assert_eq!(history::estimate(&[vm_run], 100, 0, 1), Some(475));
 }
 
 #[test]
