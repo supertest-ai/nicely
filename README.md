@@ -288,8 +288,9 @@ When governing is on:
    pass `$NICELY_CONTAINER_ARGS` unquoted (`docker run $NICELY_CONTAINER_ARGS …`); what it limits
    on each OS is in [the reference](docs/reference.md). On macOS, a 200 ms watchdog enforces
    the same memory cap (`max(1.5× grant, grant + 256 MB)`), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
-   grant when the socket closes and stops the task's process group. On Linux the task's slice, and
-   any container in it, keeps running within its limits until the next server start stops it. When
+   grant when the socket closes and stops the task's process group. On Linux the server also kills
+   and stops the task's slice immediately, and `nicely serve` sweeps any stale slices at server
+   start. When
    the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),
    `nicely` derives its default memory budget from that ceiling and caps available memory by the
    ceiling's non-reclaimable headroom. Tasks that start containers declare `--container-mem SIZE`
@@ -318,6 +319,8 @@ flowchart LR
 |---|---|
 | [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely bench`/`top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
 | [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, 0.6.0 fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
+| [Governing Containers](docs/containers.md) | Client integration guide for container workloads: Linux task slices, `NICELY_CONTAINER_ARGS` and `NICELY_CGROUP_PARENT`, `--container-mem` / `--container-mem-per-worker`, macOS Docker VM budgets, platform enforcement, known gaps, and sizing. |
+| [Container Governing: Design History and Trade-offs](docs/container-design-history.md) | Multi-release design history (`v0.8.8`–`v0.8.21`), client-reported experiments and BuildKit spikes, accepted trade-offs, planned fixes, and open proposals. |
 | [Versions, Handoff & Troubleshooting](docs/troubleshooting.md) | Running multiple versions on one machine, verified binary handoff, autostart and idle upgrades, and diagnosing common issues (ungoverned runs, OOM kills, queue waits, server handoff errors). |
 | [Telemetry, Replay & OpenTelemetry](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, deterministic offline replay (`nicely replay` and `--events`), OTLP-JSON engine span export, and the privacy-preserving OpenTelemetry Collector recipe. |
 | [ADR 0001: Pure-step server engine](docs/adr/0001-pure-step-engine.md) | Historical architecture design record for the 0.6.0 engine rewrite and token-ownership model. |
