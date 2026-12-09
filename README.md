@@ -284,9 +284,12 @@ When governing is on:
    any container in it, keeps running within its limits until the next server start stops it. When
    the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),
    `nicely` derives its default memory budget from that ceiling and caps available memory by the
-   ceiling's non-reclaimable headroom. On macOS, `nicely serve` discovers the Docker/Colima Linux
-   VM's RAM via `docker info` (refreshed every 60 s), admits tasks declaring `--container-mem SIZE`
-   against 75% of that VM's RAM, and deducts the VM's RAM from the default host `--mem-budget`.
+   ceiling's non-reclaimable headroom. Tasks that start containers declare `--container-mem SIZE`
+   for the containers alongside `--mem` / `--mem-per-worker` for the client: on macOS, `nicely
+   serve` discovers the Docker/Colima Linux VM's RAM via `docker info` (refreshed every 60 s),
+   admits `--container-mem` against 75% of that VM's RAM, and deducts the VM's RAM from the default
+   host `--mem-budget`; on Linux (or macOS without a Docker VM), the server folds `--container-mem`
+   into the task's host memory booking and hard cap while keeping `{mem}` at the client's own share.
 
 ```mermaid
 flowchart LR

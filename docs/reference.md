@@ -79,7 +79,7 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises it after a run completes, never lowers it. |
 | `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises it, never lowers it. |
-| `--container-mem SIZE` | `0` | Memory for containers started by the task inside a macOS Docker/Colima Linux VM (same `SIZE` syntax as `--mem`). Sent to the server as an additive `cmem=<MB>` key and admitted against a separate container budget equal to 75% of the VM's RAM (a task exceeding the budget alone still runs when no other container-memory task is active). Ignored for admission on Linux (where containers share the host kernel and task slice) and whenever Docker is unavailable. Does not affect `{mem}` or the host memory cap. |
+| `--container-mem SIZE` | `0` | Memory of the containers started by the task (same `SIZE` syntax as `--mem`). Sent to the server as an additive `cmem=<MB>` key; the server decides where it lands. When a container VM budget is active (macOS with a reachable Docker/Colima Linux VM), it books that separate 75%-of-VM-RAM budget (`wait_by.container_mem`; a lone oversize task still runs when no other VM-booked task is active) and does not add to the host booking or host cap. When no container budget is active (Linux always, and macOS when Docker is absent or switched off), it is folded into the task's host memory booking (`granted + cmem_host`, reported on `GRANT` as `cmem_host=<MB>`, waiting on `mem` when host memory is short) and raises the host hard cap to `cap_mb(granted + cmem_host)`. Never added to `{mem}` or `NICELY_MEM_MB`, which stay the client's own share. |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
@@ -114,14 +114,18 @@ docker run $NICELY_CONTAINER_ARGS ...   # or docker create
 Every form ends with `--label=nicely.task=<wrapper pid>`.
 
 - **Linux with a task slice:** `--cgroup-parent=nicely_<pid>.slice`. The slice holds the task's
-  CPU limit (`CPUQuota`), its memory limit if it declared memory, and `CMD` itself. Its
-  containers share that one limit with the rest of the task, count in the task's history and as
-  its CPU, and stop with the slice when `CMD` exits.
-- **macOS, or Linux without a slice:** `--memory=<cap>m --memory-swap=<cap>m` when the task
-  declared memory, with the task's hard cap `max(1.5× grant, grant + 256 MB)`. Each container gets
-  that cap on its own, and none of its use is measured, so such a task still needs
-  `--unmeasured`. There is no `--cpus`: `dockerd` refuses one above its VM's CPU count, which
-  nicely can't see.
+  CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`, or
+  `--container-mem`, using `cap_mb(granted + cmem_host)` when `--container-mem` was folded into the
+  host booking), and `CMD` itself. Its containers share that one limit with the rest of the task,
+  count in the task's history (with each run's folded `cmem_host` deducted from the peak before
+  raising future client memory) and as its CPU, and stop with the slice when `CMD` exits.
+- **macOS, or Linux without a slice:** `--memory=<cap>m --memory-swap=<cap>m` when memory was
+  declared. When `--container-mem` was declared, `<cap>` is `cap_mb(cmem)` (`max(1.5× cmem, cmem +
+  256 MB)`) because those flags bound the containers themselves; otherwise it is the task's declared
+  client-memory hard cap `max(1.5× grant, grant + 256 MB)`. Each container gets that cap on its own,
+  and none of its use is measured, so such a task still needs `--unmeasured` if the containers do
+  its real work outside a Linux slice. There is no `--cpus`: `dockerd` refuses one above its VM's
+  CPU count, which nicely can't see.
 - **Off (`NICELY=0`) or no server:** unset, so `$NICELY_CONTAINER_ARGS` expands to nothing.
 - **Nested tasks:** inherit their parent's value. On Linux their containers share the parent's
   slice; elsewhere each gets the parent's cap.
@@ -244,13 +248,14 @@ keeps its UI features against a busy older server and flags the server version i
     `cpus_competing`; read `cpus_outside` as a fallback.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
     `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`,
-    `mem_pressure`, `mem_backstop`: memory budget, reservations, available RAM (capped by the
-    tightest Linux ancestor cgroup v2 `memory.max` when present), optional Linux ceiling cgroup path
-    and live limit in MB (omitted when uncapped), optional macOS container VM budget/reserved/total
-    RAM in MB (omitted when off; also included in `nicely status` text and `/v1/status`), pressure label
-    (`normal`/`warn`/`critical` on macOS; `psi N%` on Linux, showing the higher of host
-    `/proc/pressure/memory` and active `nicely` task scope `memory.pressure` `some avg10`), and
-    whether the memory-pressure backstop is pausing new memory grants (see
+    `mem_pressure`, `mem_backstop`: memory budget, host reservations (including `--container-mem`
+    folded into host bookings whenever no container VM budget is active), available RAM (capped by
+    the tightest Linux ancestor cgroup v2 `memory.max` when present), optional Linux ceiling cgroup
+    path and live limit in MB (omitted when uncapped), optional macOS container VM
+    budget/reserved/total RAM in MB (omitted when off; also included in `nicely status` text and
+    `/v1/status`), pressure label (`normal`/`warn`/`critical` on macOS; `psi N%` on Linux, showing
+    the higher of host `/proc/pressure/memory` and active `nicely` task scope `memory.pressure`
+    `some avg10`), and whether the memory-pressure backstop is pausing new memory grants (see
     [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks, and queued tasks with `blocked`, `why`, `start_in_s`, and `start_at_least`.

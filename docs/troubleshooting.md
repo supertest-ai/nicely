@@ -127,7 +127,7 @@ What the `blocked by` reason means:
 | Reason | What is holding the task |
 |---|---|
 | `cpu` | Waiting for free CPU capacity in the governed pool. |
-| `mem` | Waiting for memory budget (or OS available memory). |
+| `mem` | Waiting for host memory budget (or OS available memory), including `--container-mem` when no container VM budget is active. |
 | `container_mem` | Waiting for free capacity in the macOS Docker VM container memory budget (75% of the VM's RAM). |
 | `reservation` | Waiting behind the queue head's EASY reservation so it does not delay the head. |
 | `backstop` | Competing outside CPU load shrank the pool (`--feedback`), or OS memory pressure paused new memory grants (`mem_backstop`). |

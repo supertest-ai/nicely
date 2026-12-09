@@ -14,10 +14,13 @@ until it exits:
 
 - **Linux (systemd user slices):** Each top-level task runs inside a `systemd-run --user --scope`
   unit in a transient slice of its own, `nicely_<pid>.slice`, with `CPUQuota = cpus * 100%` (unless
-  `NICELY_CPU_LIMIT=none`), `MemoryMax = max(1.5 × grant, grant + 256 MB)`, and `MemorySwapMax = 0`.
-  The memory limits apply only to a task that declared memory (`--mem`, `--mem-per-worker`): a
-  task that declared none is charged what its history measured, with no memory limit, since a
-  measurement can miss its real work (a `docker build` measures only the client).
+  `NICELY_CPU_LIMIT=none`), `MemoryMax = max(1.5 × host_grant, host_grant + 256 MB)`, and
+  `MemorySwapMax = 0`. A task counts as having declared memory if it passed `--mem`,
+  `--mem-per-worker`, or `--container-mem`: when `--container-mem` was folded into the host booking
+  (always on Linux, where no VM container budget exists), `host_grant` is `granted + cmem_host`
+  while `{mem}` and `NICELY_MEM_MB` stay the client's own `granted` share. A task that declared no
+  memory is charged what its history measured, with no memory limit, since a measurement can miss
+  its real work (a `docker build` measures only the client).
   The limits hold for everything in the slice: the task's own processes, and containers it starts
   with `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`). The task's history
   reads the slice's `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
@@ -39,7 +42,11 @@ until it exits:
 - **macOS (200 ms watchdog):** macOS offers no unprivileged kernel memory limit (`EPERM` on
   `memorystatus_control` / `coalition_create`), so the wrapper polls the task's process tree and
   process group every 200 ms using `phys_footprint` and kills the group if it exceeds the same cap
-  (`max(1.5 × grant, grant + 256 MB)`), again only for a task that declared memory.
+  (`max(1.5 × host_grant, host_grant + 256 MB)`). When `--container-mem` booked the macOS Docker VM
+  budget, `host_grant` is just the client's declared grant as before (and `--container-mem` alone
+  does not add a host watchdog cap); when Docker is absent/off and `--container-mem` folded into the
+  host booking, `host_grant` is `granted + cmem_host`. Non-slice `NICELY_CONTAINER_ARGS` sets
+  `--memory` / `--memory-swap` to `cap_mb(cmem)` whenever `--container-mem` was declared.
 
 - **No OS priority demotion:** Priority classes (`interactive`, `gate`, `background`) act strictly
   in the server's queue. Governed tasks keep their caller's OS scheduling priority (`nice` / QoS) so
@@ -62,6 +69,11 @@ last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 
 - On later runs, `nicely` asks for the highest measured peak across recent runs **plus 25%
   headroom**, or the declaration if that's more. A task that declares no memory asks for its
   measured peak plus headroom.
+- Each history line also records any container memory that was folded into the host booking for
+  that run (`cmem_host=<MB>`, omitted when `0`). When raising client memory from past peaks,
+  `nicely` uses `max(0, peak − cmem_host)` so a Linux slice peak that includes containers does not
+  inflate future client memory and double-count `--container-mem`. When nothing was folded (macOS
+  VM budget or no `--container-mem`), the peak is used as is.
 - If a task was OOM-killed at its cap, its recorded peak is doubled (`2 × max(peak, cap)`) so the
   next run jumps straight past the cap instead of creeping up 25% per crash. A later clean run at no
   more workers settles the doubled guess.
@@ -166,24 +178,33 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
   explicit `--mem-budget`, the default budget is 75% of `min(physical RAM, ceiling memory.max)`.
   When every ancestor is `max` or cgroup v2 is unavailable, admission uses host `MemTotal` and
   `MemAvailable` unchanged.
-- **macOS container VM memory budget:** On macOS, Docker containers (Colima, Docker Desktop) run
-  inside a fixed-size Linux VM whose memory `nicely` cannot observe via host process trees. At
-  server start and every 60 seconds on the sampler thread (never blocking the engine), `nicely
-  serve` runs `docker info --format '{{.MemTotal}} {{.OSType}}'` with a 5-second timeout (killing
-  the probe on timeout). A refresh timeout keeps the last good reading so a busy VM never disables
-  gating; fast failures (non-zero exit, missing `docker`, unparseable output) switch the gate off
-  only after 3 consecutive failed refreshes. When a Linux VM is active, the server sets a second
-  admission budget equal to 75% of the VM's `MemTotal` (leaving 25% for `dockerd`, the VM kernel,
-  and page cache) and deducts the VM's full `MemTotal` from the default host `--mem-budget`
-  (`3/4 × (min(physical RAM, ceiling) − VM MemTotal)`). That host deduction follows the VM live as
-  it appears, resizes, or goes away (if the budget shrinks below already-running reservations,
-  existing grants keep running while new grants wait; an explicit `--mem-budget` always wins and
-  never changes). Tasks declaring `--container-mem SIZE` are admitted only when
-  `reserved + cmem ≤ container_budget`, with a lone-oversize rule (`cmem > container_budget` may
-  run when no other container-memory task is active) so nothing deadlocks. Tasks waiting on the
-  container budget record `wait_by.container_mem`. On Linux (where containers share the host kernel
-  and run in the task's slice) or when Docker is absent/stopped, the container budget stays off and
-  `--container-mem` does not gate admission.
+- **Container memory booking (`--container-mem`):** `--container-mem SIZE` always declares the
+  memory of the containers a task starts, and the server decides where it lands so one task line
+  works identically on macOS and Linux:
+  - **With a container VM budget (macOS with a Docker/Colima Linux VM):** Docker containers run
+    inside a fixed-size Linux VM whose memory `nicely` cannot observe via host process trees. At
+    server start and every 60 seconds on the sampler thread (never blocking the engine), `nicely
+    serve` runs `docker info --format '{{.MemTotal}} {{.OSType}}'` with a 5-second timeout (killing
+    the probe on timeout). A refresh timeout keeps the last good reading so a busy VM never disables
+    gating; fast failures (non-zero exit, missing `docker`, unparseable output) switch the gate off
+    only after 3 consecutive failed refreshes. When a Linux VM is active, the server sets a second
+    admission budget equal to 75% of the VM's `MemTotal` (leaving 25% for `dockerd`, the VM kernel,
+    and page cache) and deducts the VM's full `MemTotal` from the default host `--mem-budget`
+    (`3/4 × (min(physical RAM, ceiling) − VM MemTotal)`). That host deduction follows the VM live as
+    it appears, resizes, or goes away (if the budget shrinks below already-running reservations,
+    existing grants keep running while new grants wait; an explicit `--mem-budget` always wins and
+    never changes). Tasks declaring `--container-mem SIZE` book the container budget
+    (`reserved + cmem ≤ container_budget`, with a lone-oversize rule so a task above the budget runs
+    alone instead of deadlocking) and record `wait_by.container_mem` when waiting on it; their
+    container memory is not added to the host booking.
+  - **Without a container VM budget (Linux always; macOS when Docker is absent or switched off):**
+    containers use host RAM directly (even when rootful Docker or missing `$NICELY_CONTAINER_ARGS`
+    keeps them outside the task slice). The server folds `--container-mem` into the task's host
+    memory booking (`granted + cmem_host`) for admission, `mem_reserved_mb`, memory debt, EASY/group
+    timelines, and safety invariants, clamping oversize requests to the host budget like any other
+    host memory declaration. Tasks waiting on folded memory record `wait_by.mem`. The `GRANT` reply
+    carries `cmem_host=<MB>` so the wrapper keeps `{mem}` and `NICELY_MEM_MB` at the client's own
+    share, sets the hard cap to `cap_mb(granted + cmem_host)`, and records `cmem_host` in history.
 - **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
   memory grants whenever at least one other task already holds memory (a lone task can still make
   progress):
