@@ -101,28 +101,29 @@ To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{
   `NICELY_CONTAINER_ARGS` (below).
 - When governed on Linux in a systemd slice: `NICELY_CGROUP_PARENT` (below).
 
-**Docker and other daemons:** a container is started by `dockerd`, not by `CMD`, so it
-runs outside the task's cgroup or watchdog: unlimited and unmeasured. A governed top-level task
-exports `NICELY_CONTAINER_ARGS`, space-separated Docker flags in `--flag=value` form so POSIX
-shells can pass it unquoted on both Linux and macOS:
+**Docker and other daemons:** a container is started by `dockerd`, not by `CMD`, so it runs
+outside the task's process tree and cgroup. Neither the task's limits nor its measurements reach
+it. A governed top-level task exports `NICELY_CONTAINER_ARGS`, Docker flags in `--flag=value` form
+to pass unquoted:
 
 ```sh
 docker run $NICELY_CONTAINER_ARGS ...   # or docker create
 ```
 
-- **Linux with a task slice:** `--cgroup-parent=<slice> --label=nicely.task=<pid>`, where `<slice>`
-  is the task's systemd slice (`nicely_<pid>.slice`), which holds the grant's `CPUQuota`,
-  `MemoryMax` and `MemorySwapMax` (the memory limits only if the task declared memory) and `CMD`'s
-  scope. Containers in the slice are capped by the task's grant, counted in its history and by the
-  server as the task's CPU, and stopped with the slice when `CMD` exits.
-- **macOS, or Linux without a slice:** `--cpus=<cpus> --label=nicely.task=<pid>`, plus
-  `--memory=<cap>m --memory-swap=<cap>m` when the task declared memory (using the same hard cap
-  `max(1.5× grant, grant + 256 MB)` as `MemoryMax`, with swap disabled; history alone never sets a
-  hard limit).
-- **Ungoverned / off (`NICELY=0` or no server):** unset, so `$NICELY_CONTAINER_ARGS` expands to
-  nothing.
-- **Nested tasks:** inherit their parent's `NICELY_CONTAINER_ARGS` (and `NICELY_CGROUP_PARENT`) so
-  their containers stay bounded by the parent's grant.
+Every form ends with `--label=nicely.task=<wrapper pid>`.
+
+- **Linux with a task slice:** `--cgroup-parent=nicely_<pid>.slice`. The slice holds the task's
+  CPU limit (`CPUQuota`), its memory limit if it declared memory, and `CMD` itself. Its
+  containers share that one limit with the rest of the task, count in the task's history and as
+  its CPU, and stop with the slice when `CMD` exits.
+- **macOS, or Linux without a slice:** `--memory=<cap>m --memory-swap=<cap>m` when the task
+  declared memory, with the task's hard cap `max(1.5× grant, grant + 256 MB)`. Each container gets
+  that cap on its own, and none of its use is measured, so such a task still needs
+  `--unmeasured`. There is no `--cpus`: `dockerd` refuses one above its VM's CPU count, which
+  nicely can't see.
+- **Off (`NICELY=0`) or no server:** unset, so `$NICELY_CONTAINER_ARGS` expands to nothing.
+- **Nested tasks:** inherit their parent's value. On Linux their containers share the parent's
+  slice; elsewhere each gets the parent's cap.
 
 `NICELY_CGROUP_PARENT` stays exported on Linux (the slice name `nicely_<pid>.slice`) for
 compatibility and for API callers such as testcontainers that pass `HostConfig.CgroupParent`
@@ -140,8 +141,7 @@ Limits:
 - `docker buildx` / BuildKit builds are not covered: they run inside the daemon, not in a container
   you create.
 - `NICELY_CGROUP_PARENT` is unset on macOS, with `NICELY_CGROUP=0`, and when there is no systemd
-  user manager; `NICELY_CONTAINER_ARGS` still applies `--cpus`, `--memory`/`--memory-swap` (when
-  declared), and `--label=nicely.task=<pid>` there.
+  user manager.
 
 **When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
 `available_cpus` for open-ended `A..` / `A..all`; `min(off_cpus, available_cpus)` with `--off-cpus`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,
@@ -445,7 +445,7 @@ copy into its prompt, without writing any files.
 | `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
 | `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
-| `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Space-separated Docker flags in `--flag=value` form for unquoted `docker run $NICELY_CONTAINER_ARGS ...` on Linux and macOS (with slice: `--cgroup-parent=<slice> --label=nicely.task=<pid>`; otherwise `--cpus=<cpus>` plus `--memory=<cap>m --memory-swap=<cap>m` when memory was declared, and `--label=nicely.task=<pid>`). Inherited by nested tasks; unset when ungoverned/off. See "Docker and other daemons". |
+| `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
 | `NICELY_CGROUP_PARENT` | Exported to `CMD` (Linux) | The task's systemd slice (`nicely_<pid>.slice`), kept for compatibility and API callers (`HostConfig.CgroupParent`). Prefer `NICELY_CONTAINER_ARGS` in shell scripts. See "Docker and other daemons". |
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |

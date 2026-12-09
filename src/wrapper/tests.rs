@@ -707,56 +707,14 @@ fn a_slice_is_stale_once_its_wrapper_is_gone() {
 }
 
 #[test]
-fn container_args_uses_slice_on_linux_and_resource_flags_otherwise() {
-    // Linux with a task slice: the slice carries CPU and memory limits; containers only need
-    // --cgroup-parent and the task label, whether or not memory was declared.
+fn container_args_use_the_slice_when_there_is_one_and_a_declared_memory_cap_otherwise() {
     assert_eq!(
-        container_args(Some("nicely_42.slice"), 2, 356, 42),
+        container_args(Some("nicely_42.slice"), 356, 42),
         "--cgroup-parent=nicely_42.slice --label=nicely.task=42"
     );
     assert_eq!(
-        container_args(Some("nicely_42.slice"), 4, 0, 42),
-        "--cgroup-parent=nicely_42.slice --label=nicely.task=42"
+        container_args(None, 356, 42),
+        "--memory=356m --memory-swap=356m --label=nicely.task=42"
     );
-
-    // Without a slice (macOS, or Linux without a slice), declared memory sets both --memory and
-    // --memory-swap to the hard cap so swap cannot extend it (matching MemorySwapMax=0).
-    assert_eq!(
-        container_args(None, 2, 356, 42),
-        "--cpus=2 --memory=356m --memory-swap=356m --label=nicely.task=42"
-    );
-
-    // Without a slice and without declared memory (cap == 0): only --cpus and the task label.
-    assert_eq!(
-        container_args(None, 2, 0, 42),
-        "--cpus=2 --label=nicely.task=42"
-    );
-
-    // Every emitted token uses --flag=value form so POSIX sh word-splitting produces exact flags.
-    for out in [
-        container_args(Some("nicely_42.slice"), 2, 356, 42),
-        container_args(None, 2, 356, 42),
-        container_args(None, 2, 0, 42),
-    ] {
-        let tokens: Vec<&str> = out.split(' ').collect();
-        assert!(!tokens.is_empty());
-        for tok in tokens {
-            assert!(
-                tok.starts_with("--") && tok.contains('=') && !tok.chars().any(char::is_whitespace),
-                "bad token {tok:?} in {out:?}"
-            );
-        }
-    }
-}
-
-#[test]
-#[should_panic(expected = "slice name")]
-fn container_args_rejects_whitespace_in_slice_name() {
-    container_args(Some("nicely 42.slice"), 2, 356, 42);
-}
-
-#[test]
-#[should_panic(expected = "slice name")]
-fn container_args_rejects_empty_slice_name() {
-    container_args(Some(""), 2, 356, 42);
+    assert_eq!(container_args(None, 0, 42), "--label=nicely.task=42");
 }

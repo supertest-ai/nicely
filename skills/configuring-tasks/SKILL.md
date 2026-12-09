@@ -121,14 +121,13 @@ To make a repository's tasks play nicely, when asked to:
 - `--mem-per-worker SIZE` is memory per worker. The grant's workers are min(CPUs, memory ÷
   per-worker), so when memory is short the task can get fewer CPUs than are free. With both flags,
   `--mem` is the fixed part.
-- For `docker run` / `docker create`, pass `$NICELY_CONTAINER_ARGS` unquoted
-  (`docker run $NICELY_CONTAINER_ARGS …`) so containers are bounded by the task's grant on both
-  Linux (via its slice) and macOS (via `--cpus`, `--memory`, and `--memory-swap`), and expand to
-  nothing when governing is off (`NICELY_CGROUP_PARENT` stays available on Linux for compatibility).
-- A task whose work runs in a daemon outside the task's slice (`docker build`, or `docker run`
-  without `$NICELY_CONTAINER_ARGS` / `--cgroup-parent "$NICELY_CGROUP_PARENT"`) gets `--unmeasured`
-  and a declaration of what the daemon's work needs: nicely measures only the client, so it grants
-  exactly the declaration.
+- Scripts that run `docker run` or `docker create` pass `$NICELY_CONTAINER_ARGS` unquoted
+  (`docker run $NICELY_CONTAINER_ARGS …`). It is empty when governing is off.
+- `--unmeasured` tells nicely it can't measure the task's real work, so it grants exactly what was
+  declared and keeps no history. Use it, with a declaration of what the daemon's work needs, for
+  any task whose work runs in a Docker daemon: `docker build`, and `docker run` everywhere except
+  rootless Docker on Linux. There `$NICELY_CONTAINER_ARGS` puts the container in the task's own
+  systemd slice, where it is measured, so no `--unmeasured` is needed.
 - Declare roughly the task's peak, a little high for a new task. The declaration is a floor: after
   a run, nicely raises memory to the task's measured peaks, never below what it declared. A task far past its
   grant is killed (`nicely: killed, exceeded memory grant …`), so an under-declared new task can

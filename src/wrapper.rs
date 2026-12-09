@@ -573,12 +573,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         if governed {
             c.env(
                 "NICELY_CONTAINER_ARGS",
-                container_args(
-                    sliced.then_some(slice.as_str()),
-                    grant.cpus,
-                    cap,
-                    std::process::id(),
-                ),
+                container_args(sliced.then_some(slice.as_str()), cap, std::process::id()),
             );
         } else {
             c.env_remove("NICELY_CONTAINER_ARGS");
@@ -1551,28 +1546,18 @@ fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
 }
 
-/// Docker flags bounding a container to this task's grant, space-separated in `--flag=value` form
-/// so POSIX `sh` splits `$NICELY_CONTAINER_ARGS` into one word per flag.
-/// - Linux with a task slice (`slice` is `Some`): `--cgroup-parent=<slice> --label=nicely.task=<pid>`
-///   (the slice already holds `CPUQuota`, and `MemoryMax`/`MemorySwapMax` when memory was declared).
-/// - Otherwise (macOS, or Linux without a slice): `--cpus=<cpus>`, plus `--memory=<cap>m
-///   --memory-swap=<cap>m` when `cap > 0` (declared memory only; history never sets a hard limit),
-///   and `--label=nicely.task=<pid>`.
-fn container_args(slice: Option<&str>, cpus: usize, cap: usize, pid: u32) -> String {
-    if let Some(s) = slice {
-        assert!(
-            !s.is_empty() && !s.chars().any(char::is_whitespace),
-            "slice name must not be empty or contain whitespace: {s:?}"
-        );
-        return format!("--cgroup-parent={s} --label=nicely.task={pid}");
-    }
-    let mut parts = vec![format!("--cpus={cpus}")];
-    if cap > 0 {
-        parts.push(format!("--memory={cap}m"));
-        parts.push(format!("--memory-swap={cap}m"));
-    }
-    parts.push(format!("--label=nicely.task={pid}"));
-    parts.join(" ")
+/// Docker flags for this task's containers, space-separated `--flag=value` so an unquoted
+/// `$NICELY_CONTAINER_ARGS` splits into one word per flag.
+/// - With a task slice: `--cgroup-parent=<slice>`; the slice's limits and accounting then cover them.
+/// - Otherwise: `--memory`/`--memory-swap` at the declared cap, if any. No `--cpus`: dockerd rejects
+///   one above its VM's CPU count, which the wrapper can't see.
+fn container_args(slice: Option<&str>, cap: usize, pid: u32) -> String {
+    let limits = match slice {
+        Some(s) => format!("--cgroup-parent={s} "),
+        None if cap > 0 => format!("--memory={cap}m --memory-swap={cap}m "),
+        None => String::new(),
+    };
+    format!("{limits}--label=nicely.task={pid}")
 }
 
 /// After the task: did the kernel OOM-kill in its scope? (systemd keeps a failed scope with

@@ -2097,7 +2097,8 @@ fn without_a_task_slice_a_task_never_sees_a_cgroup_parent() {
 fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     let e = Env::new("cargs", &["--pool", "4", "--mem-budget", "4000"]);
 
-    // Governed with declared memory (100M -> cap = max(150, 356) = 356m), NICELY_CGROUP=0.
+    // Without a task slice (`Env::nicely` sets NICELY_CGROUP=0), declared memory caps each
+    // container at the task's hard cap (100M -> max(150, 100 + 256) = 356m).
     let child = e
         .nicely(&[
             "--cpus",
@@ -2123,10 +2124,10 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert_eq!(
         args,
-        format!("--cpus=2 --memory=356m --memory-swap=356m --label=nicely.task={pid}")
+        format!("--memory=356m --memory-swap=356m --label=nicely.task={pid}")
     );
 
-    // Governed without declared memory: no --memory or --memory-swap.
+    // Without declared memory there is no cap to pass.
     let child = e
         .nicely(&[
             "--cpus",
@@ -2148,8 +2149,7 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
         String::from_utf8_lossy(&out.stderr)
     );
     let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert_eq!(args, format!("--cpus=2 --label=nicely.task={pid}"));
-    assert!(!args.contains("--memory"), "{args}");
+    assert_eq!(args, format!("--label=nicely.task={pid}"));
 
     // Nested governed task keeps its parent's NICELY_CONTAINER_ARGS.
     let child = e
@@ -2181,7 +2181,7 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert_eq!(
         args,
-        format!("--cpus=2 --memory=356m --memory-swap=356m --label=nicely.task={outer_pid}")
+        format!("--memory=356m --memory-swap=356m --label=nicely.task={outer_pid}")
     );
 
     // Governing off (NICELY=0): unset, even if a stale value was in the caller's environment.
@@ -2282,7 +2282,10 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
             "--",
             "sh",
             "-c",
-            &in_cgroup_parent(&burn.display().to_string(), true),
+            &format!(
+                "case \"$NICELY_CONTAINER_ARGS\" in \"--cgroup-parent=$NICELY_CGROUP_PARENT --label=nicely.task=\"[0-9]*) echo ok;; *) echo \"$NICELY_CONTAINER_ARGS\";; esac > cargs; {}",
+                in_cgroup_parent(&burn.display().to_string(), true)
+            ),
         ])
         .env("NICELY_CGROUP", "1")
         .spawn()
@@ -2296,6 +2299,8 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
     });
     e.go("stop");
     assert!(finish(c).success());
+    // Containers get the same slice through $NICELY_CONTAINER_ARGS.
+    assert_eq!(e.read("cargs"), "ok");
     let svc = times_ms(&e.read("svc"));
     let wall: u64 = e.read("wall").parse().unwrap();
     // Capped at the grant's 1 CPU: two loops got no more than one core's time.
