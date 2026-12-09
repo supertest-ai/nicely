@@ -3446,23 +3446,13 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
     e.go("gonom");
     assert!(finish(clamped).success());
 
-    // 2. Nested clamp below lo: parent has 2 CPUs and 5000M; inner wants 4..8 with client 100M
-    //    and C(w) = 200 + 400*w -> clamped to w=2, books client 100M + C(2) 1000M = 1100M from
-    //    parent so a concurrent inner task wanting 4000M cannot start until the first exits.
+    // 2a. Nested clamp below lo: parent has 2 CPUs, 1000M client, 1500M container; inner wants
+    //     4..8 with client 100M and C(w) = 200 + 400*w -> clamped to w=2, books C(2) = 1000M.
     fs::write(
-        e.dir.join("nested-cmempw.sh"),
+        e.dir.join("nested-clamp.sh"),
         concat!(
-            "NICELY_VERBOSE=1 nicely --cpus 4..8 --mem 100M --container-mem 200M --container-mem-per-worker 400M --key nest-cmempw-1 -- ",
-            "sh -c 'printf \"%s|%s\" \"{cpus}\" \"{mem}\" > nest1.out; exec ./hold gonest1' 2>nest1.err &\n",
-            "p1=$!\n",
-            "while [ ! -s nest1.out ]; do sleep 0.02; done\n",
-            "nicely --cpus 1 --mem 4000M --key nest-cmempw-2 -- ",
-            "sh -c 'touch nest2.started' &\n",
-            "p2=$!\n",
-            "sleep 0.2\n",
-            "if [ -e nest2.started ]; then echo OVERBOOKED > nest.verdict; else echo SERIALIZED > nest.verdict; fi\n",
-            "touch gonest1\n",
-            "wait \"$p1\" \"$p2\"\n",
+            "NICELY_VERBOSE=1 nicely --cpus 4..8 --mem 100M --container-mem 200M --container-mem-per-worker 400M --key nest-cmempw-clamp -- ",
+            "sh -c 'printf \"%s|%s\" \"{cpus}\" \"{mem}\" > clamp.out' 2>clamp.err\n",
         ),
     )
     .unwrap();
@@ -3471,17 +3461,72 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
         Path::new(NICELY).parent().unwrap().display(),
         std::env::var("PATH").unwrap()
     );
-    let nest_out = e
+    let clamp_out = e
         .nicely(&[
             "--cpus",
             "2",
             "--mem",
-            "5000M",
+            "1000M",
+            "--container-mem",
+            "1500M",
             "--key",
-            "nest-cmempw-parent",
+            "nest-cmempw-clamp-parent",
             "--",
             "sh",
-            "nested-cmempw.sh",
+            "nested-clamp.sh",
+        ])
+        .env("PATH", &path_with_nicely)
+        .output()
+        .unwrap();
+    assert!(
+        clamp_out.status.success(),
+        "nested clamp stderr: {}",
+        String::from_utf8_lossy(&clamp_out.stderr)
+    );
+    assert_eq!(e.read("clamp.out"), "2|100");
+    let clamp_err = e.read("clamp.err");
+    assert!(
+        clamp_err.contains("granted 2 CPUs, 100 MB (+ 1000 MB container)"),
+        "expected nested clamp to book C(2)=1000 MB container: {clamp_err:?}"
+    );
+
+    // 2b. Nested container-memory accounting with spare CPUs and spare client memory (no sleep):
+    //     parent has 4 CPUs, 1000M client, 1500M container.
+    //     Inner 1 takes 2 CPUs (2 free), 100M client (900M free), C(2) = 1000M container (500M free).
+    //     Inner 2 wants 1..2 CPUs, 100M client, C(w) = 100 + 400*w: both CPUs (2) and client mem
+    //     (900M) fit w=2, so only the remaining 500M container budget narrows inner 2 to w=1 (C(1)=500M).
+    let e4 = Env::with_machine(
+        "cmempw-nest-cmem",
+        &["--pool", "4", "--mem-budget", "20000", "--reserve", "0"],
+        "cpus=4,mem_avail=24000",
+    );
+    fs::write(
+        e4.dir.join("nested-cmem-narrow.sh"),
+        concat!(
+            "NICELY_VERBOSE=1 nicely --cpus 2 --mem 100M --container-mem 200M --container-mem-per-worker 400M --key nest-cmem-1 -- ",
+            "sh -c 'printf \"%s|%s\" \"{cpus}\" \"{mem}\" > nest1.out; exec ./hold gonest1' 2>nest1.err &\n",
+            "p1=$!\n",
+            "while [ ! -s nest1.out ]; do sleep 0.02; done\n",
+            "NICELY_VERBOSE=1 nicely --cpus 1..2 --mem 100M --container-mem 100M --container-mem-per-worker 400M --key nest-cmem-2 -- ",
+            "sh -c 'printf \"%s|%s\" \"{cpus}\" \"{mem}\" > nest2.out' 2>nest2.err\n",
+            "touch gonest1\n",
+            "wait \"$p1\"\n",
+        ),
+    )
+    .unwrap();
+    let nest_out = e4
+        .nicely(&[
+            "--cpus",
+            "4",
+            "--mem",
+            "1000M",
+            "--container-mem",
+            "1500M",
+            "--key",
+            "nest-cmem-parent",
+            "--",
+            "sh",
+            "nested-cmem-narrow.sh",
         ])
         .env("PATH", &path_with_nicely)
         .output()
@@ -3491,12 +3536,12 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
         "nested stderr: {}",
         String::from_utf8_lossy(&nest_out.stderr)
     );
-    assert_eq!(e.read("nest1.out"), "2|100");
-    assert_eq!(e.read("nest.verdict"), "SERIALIZED");
-    let nest1_err = e.read("nest1.err");
+    assert_eq!(e4.read("nest1.out"), "2|100");
+    assert_eq!(e4.read("nest2.out"), "1|100");
+    let nest2_err = e4.read("nest2.err");
     assert!(
-        nest1_err.contains("granted 2 CPUs, 100 MB (+ 1000 MB container)"),
-        "expected nested clamp to book C(2)=1000 MB container: {nest1_err:?}"
+        nest2_err.contains("granted 1 CPUs, 100 MB (+ 500 MB container)"),
+        "expected container memory (not CPU or client mem) to narrow inner 2 to w=1: {nest2_err:?}"
     );
 
     // 3. No-server --off-cpus fallback: books C(off_cpus) = 200 + 400*3 = 1400M at off_cpus=3.
@@ -3597,6 +3642,109 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
     assert!(
         lines.last().is_some_and(|l| l.ends_with(" client_only")),
         "expected trailing `client_only` when only --container-mem-per-worker is set: {lines:?}"
+    );
+}
+
+#[test]
+fn nested_parent_container_mem_does_not_meter_or_expand_child_client_pool() {
+    let e = Env::with_machine(
+        "cmem-nest-iso",
+        &["--pool", "4", "--mem-budget", "20000", "--reserve", "0"],
+        "cpus=4,mem_avail=24000",
+    );
+    let path_with_nicely = format!(
+        "{}:{}",
+        Path::new(NICELY).parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+
+    // Parent shape 1: only `--container-mem 1000M` (no `--mem`, so grant.mem == 0).
+    // Child client pool stays unmetered (as on main): child 1 holding 700M client memory must NOT
+    // narrow concurrent child 2 (`1..2` at `200M/w`, needing 400M for w=2) down to w=1.
+    fs::write(
+        e.dir.join("cmem-only-parent.sh"),
+        concat!(
+            "nicely --cpus 1 --mem 700M --key iso-only-1 -- ",
+            "sh -c 'touch only1.ready; exec ./hold go-only1' &\n",
+            "p1=$!\n",
+            "while [ ! -e only1.ready ]; do sleep 0.02; done\n",
+            "nicely --cpus 1..2 --mem-per-worker 200M --key iso-only-2 -- ",
+            "sh -c 'printf \"%s|%s\" \"{cpus}\" \"{mem}\" > only2.out'\n",
+            "touch go-only1\n",
+            "wait \"$p1\"\n",
+        ),
+    )
+    .unwrap();
+    let out1 = e
+        .nicely(&[
+            "--cpus",
+            "4",
+            "--container-mem",
+            "1000M",
+            "--key",
+            "iso-parent-cmem-only",
+            "--",
+            "sh",
+            "cmem-only-parent.sh",
+        ])
+        .env("PATH", &path_with_nicely)
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "cmem-only parent stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(
+        e.read("only2.out"),
+        "2|400",
+        "parent with only --container-mem must keep child client pool unmetered"
+    );
+
+    // Parent shape 2: both `--mem 1000M` and `--container-mem 2000M`.
+    // Child client pool is metered strictly against `grant.mem` (1000M), never `grant.mem + cmem`:
+    // child 1 takes 600M (leaving 400M client, 3 spare CPUs), so child 2 (`1..3` at `400M/w`)
+    // must be narrowed to w=1 (400M) and must NOT spend the parent's 2000M container reservation.
+    fs::write(
+        e.dir.join("both-parent.sh"),
+        concat!(
+            "nicely --cpus 1 --mem 600M --key iso-both-1 -- ",
+            "sh -c 'touch both1.ready; exec ./hold go-both1' &\n",
+            "p1=$!\n",
+            "while [ ! -e both1.ready ]; do sleep 0.02; done\n",
+            "nicely --cpus 1..3 --mem-per-worker 400M --key iso-both-2 -- ",
+            "sh -c 'printf \"%s|%s\" \"{cpus}\" \"{mem}\" > both2.out'\n",
+            "touch go-both1\n",
+            "wait \"$p1\"\n",
+        ),
+    )
+    .unwrap();
+    let out2 = e
+        .nicely(&[
+            "--cpus",
+            "4",
+            "--mem",
+            "1000M",
+            "--container-mem",
+            "2000M",
+            "--key",
+            "iso-parent-both",
+            "--",
+            "sh",
+            "both-parent.sh",
+        ])
+        .env("PATH", &path_with_nicely)
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "both parent stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        e.read("both2.out"),
+        "1|400",
+        "child client memory must not spend the parent's container reservation"
     );
 }
 
