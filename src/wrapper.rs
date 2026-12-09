@@ -355,33 +355,38 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
     // A supervisor owns the server: nothing asks it to retire, and nothing starts one.
     let supervised = crate::config::supervised();
-    if !nested
-        && !handed
-        && !supervised
-        && let Some(rc) = hand_off(&target)
-    {
-        return rc;
-    }
-    let conn = match UnixStream::connect(&target) {
-        Err(_) if !nested && supervised => wait_for_server(&target),
-        conn => conn,
-    };
-    let conn = match conn {
-        Ok(s) if !nested && !handed => {
-            // A server may have started after the lookup above.
-            if let Some(id) = other_server(&target) {
-                drop(s);
-                return exec_server_binary(&id);
-            }
-            Ok(s)
+    let conn = loop {
+        if !nested
+            && !handed
+            && let Some(rc) = hand_off(&target, args, supervised)
+        {
+            return rc;
         }
-        Ok(s) => Ok(s),
-        Err(e) if nested || supervised => Err(e),
-        Err(_) => match autostart(&target, handed) {
-            AutostartOutcome::Connected(s) => Ok(s),
-            AutostartOutcome::HandOff(rc) => return rc,
-            AutostartOutcome::Failed(e) => Err(e),
-        },
+        let conn = match UnixStream::connect(&target) {
+            Err(_) if !nested && supervised => wait_for_server(&target),
+            conn => conn,
+        };
+        match conn {
+            Ok(s) if !nested && !handed => {
+                // A server may have started after the lookup above.
+                if let Some(id) = other_server(&target) {
+                    drop(s);
+                    if handoff::incompatible_flag(args, &id.version).is_some() {
+                        continue;
+                    }
+                    return exec_server_binary(&id);
+                }
+                break Ok(s);
+            }
+            Ok(s) => break Ok(s),
+            Err(e) if nested || supervised => break Err(e),
+            Err(_) => match autostart(&target, handed, args) {
+                AutostartOutcome::Connected(s) => break Ok(s),
+                AutostartOutcome::HandOff(rc) => return rc,
+                AutostartOutcome::Retry => continue,
+                AutostartOutcome::Failed(e) => break Err(e),
+            },
+        }
     };
     let (stream, grant, cmem_host_mb) = match conn {
         Ok(mut s) => {
@@ -434,15 +439,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                         eprintln!(
                             "nicely: the server went away while this task waited; asking again"
                         );
-                        s = match reconnect(&target, supervised, handed) {
-                            Ok(s) => s,
-                            Err(rc) => return rc,
+                        s = loop {
+                            let s = match reconnect(&target, supervised, handed, args) {
+                                Ok(s) => s,
+                                Err(rc) => return rc,
+                            };
+                            // Its replacement may be another version: let its binary ask, or
+                            // wait/retire if it predates a flag in this request.
+                            if other_server(&target).is_some() {
+                                drop(s);
+                                if let Some(rc) = hand_off(&target, args, supervised) {
+                                    return rc;
+                                }
+                                continue;
+                            }
+                            break s;
                         };
-                        // Its replacement may be another version: let its binary ask.
-                        if let Some(id) = other_server(&target) {
-                            drop(s);
-                            return exec_server_binary(&id);
-                        }
                         continue 'ask;
                     }
                     match line.split_whitespace().collect::<Vec<_>>().as_slice() {
@@ -895,29 +907,52 @@ pub fn took_over(sock: &Path) -> bool {
     true
 }
 
-/// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it
-/// stays: busy, or a version that doesn't know the request.
-fn retired(sock: &Path) -> bool {
+pub(super) enum RetireOutcome {
+    /// Server replied `BYE` and released its lock.
+    Retired,
+    /// Server replied `BUSY`: tasks or other clients are still active.
+    Busy,
+    /// Could not connect or peer closed without a reply (server exiting or gone).
+    Disconnected,
+    /// Server refused permanently (`SUPERVISED` or a version that doesn't know `SHUTDOWN_IF_IDLE`).
+    Refused,
+}
+
+/// Asks the server to exit if it's idle, and waits until it has (its lock is free) on `BYE`.
+pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
     let Ok(mut s) = UnixStream::connect(sock) else {
-        return false;
+        return RetireOutcome::Disconnected;
     };
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = writeln!(s, "SHUTDOWN_IF_IDLE");
+    if writeln!(s, "SHUTDOWN_IF_IDLE").is_err() {
+        return RetireOutcome::Disconnected;
+    }
     let mut reply = String::new();
-    let _ = BufReader::new(s).read_line(&mut reply);
-    if reply.trim() != "BYE" {
-        return false;
+    if BufReader::new(s).read_line(&mut reply).unwrap_or(0) == 0 {
+        return RetireOutcome::Disconnected;
     }
-    // Its lock is released when its process ends; then a new server can take it.
-    if let Ok(lock) = File::open(sock.with_extension("lock")) {
-        let t = Instant::now();
-        while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
-            && t.elapsed() < Duration::from_secs(30)
-        {
-            thread::sleep(Duration::from_millis(20));
+    match reply.trim() {
+        "BYE" => {
+            // Its lock is released when its process ends; then a new server can take it.
+            if let Ok(lock) = File::open(sock.with_extension("lock")) {
+                let t = Instant::now();
+                while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
+                    && t.elapsed() < Duration::from_secs(30)
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            RetireOutcome::Retired
         }
+        "BUSY" => RetireOutcome::Busy,
+        _ => RetireOutcome::Refused,
     }
-    true
+}
+
+/// Asks the server to exit if it's idle, and waits until it has (its lock is free). False if it
+/// stays: busy, supervised, or a version that doesn't know the request.
+fn retired(sock: &Path) -> bool {
+    matches!(try_retire(sock), RetireOutcome::Retired)
 }
 
 const PROBE_MAX_BYTES: usize = 64 * 1024;
@@ -1238,6 +1273,9 @@ fn find_default_binary(sock: &Path) -> Option<PathBuf> {
 enum AutostartOutcome {
     Connected(UnixStream),
     HandOff(i32),
+    /// Another older server won the start race and predates a flag in this request; loop back
+    /// through `hand_off` to wait/retire or refuse instead of handing off.
+    Retry,
     Failed(io::Error),
 }
 
@@ -1307,12 +1345,16 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result
 }
 
 /// No server: start one ([`start_server`]), and hand off to it when another binary serves the
-/// socket, unless this wrapper was already handed off (ADR §8 #2).
-fn autostart(sock: &Path, handed: bool) -> AutostartOutcome {
+/// socket, unless this wrapper was already handed off (ADR §8 #2) or that server predates a flag
+/// in `args`.
+fn autostart(sock: &Path, handed: bool, args: &[String]) -> AutostartOutcome {
     match start_server(sock, !handed) {
         Ok(s) => {
             if !handed && let Some(id) = other_server(sock) {
                 drop(s);
+                if handoff::incompatible_flag(args, &id.version).is_some() {
+                    return AutostartOutcome::Retry;
+                }
                 return AutostartOutcome::HandOff(exec_server_binary(&id));
             }
             AutostartOutcome::Connected(s)
@@ -1791,18 +1833,31 @@ const REQUEUES: usize = 3;
 
 /// A connection to the server that replaces one that went away while this task waited, or the
 /// exit code to fail with. Supervised: the supervisor brings it back. Otherwise one may start.
-fn reconnect(sock: &Path, supervised: bool, handed: bool) -> Result<UnixStream, i32> {
-    let err = match wait_for_server(sock) {
-        Ok(s) => return Ok(s),
-        Err(_) if !supervised => match autostart(sock, handed) {
-            AutostartOutcome::Connected(s) => return Ok(s),
-            AutostartOutcome::HandOff(rc) => return Err(rc),
-            AutostartOutcome::Failed(e) => e,
-        },
-        Err(e) => e,
-    };
-    eprintln!("nicely: the server went away while this task waited, and none came back: {err}");
-    Err(70)
+fn reconnect(
+    sock: &Path,
+    supervised: bool,
+    handed: bool,
+    args: &[String],
+) -> Result<UnixStream, i32> {
+    loop {
+        let err = match wait_for_server(sock) {
+            Ok(s) => return Ok(s),
+            Err(_) if !supervised => match autostart(sock, handed, args) {
+                AutostartOutcome::Connected(s) => return Ok(s),
+                AutostartOutcome::HandOff(rc) => return Err(rc),
+                AutostartOutcome::Retry => {
+                    if let Some(rc) = hand_off(sock, args, supervised) {
+                        return Err(rc);
+                    }
+                    continue;
+                }
+                AutostartOutcome::Failed(e) => e,
+            },
+            Err(e) => e,
+        };
+        eprintln!("nicely: the server went away while this task waited, and none came back: {err}");
+        return Err(70);
+    }
 }
 
 fn refused(line: &str) -> i32 {

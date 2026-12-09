@@ -185,7 +185,8 @@ supervised = true   # NICELY_SUPERVISED=1 or 0, when set, wins
 ```
 
 A supervised server never idle-exits and refuses a newer wrapper's request to retire; that wrapper
-runs the request through the server's binary instead. With `supervised = true`, no wrapper and no
+runs the request through the server's binary instead (or refuses with exit `76` if the request uses
+a flag newer than the supervised server's version). With `supervised = true`, no wrapper and no
 `nicely ensure` ever starts a server: a wrapper that finds none waits up to 30 s for the supervisor
 to bring it back, then runs ungoverned. At start, `serve --supervised` takes over from an idle
 server a wrapper or `nicely ensure` started; if that server is busy it exits 75, and the
@@ -270,8 +271,10 @@ When governing is on:
 
 1. **Top-level wrappers** connect to the per-user Unix socket (`$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`).
    If another `nicely` binary already serves that socket, the wrapper hands off to the server's
-   executable (or retires an idle older server so a newer binary can take over). If no server is
-   running, the wrapper starts one automatically, unless a supervisor owns it (`supervised = true`).
+   executable (or retires an idle older server so a newer binary can take over; when a busy older
+   server predates a flag in the request, the wrapper waits for it to go idle and replaces it rather
+   than handing off, or refuses with exit `76` if waiting is unsafe). If no server is running, the
+   wrapper starts one automatically, unless a supervisor owns it (`supervised = true`).
 2. **Nested wrappers** (a `nicely` command launched inside an already-governed task) talk to their
    parent wrapper's socket (`NICELY_PARENT`) and subdivide the parent's grant instead of waiting on
    the machine pool, so nesting cannot deadlock.

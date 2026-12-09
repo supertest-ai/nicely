@@ -30,9 +30,22 @@ whether another live executable is serving the socket:
    starts a new server. A **busy** server is never restarted, and neither is a supervised one
    (`nicely serve --supervised` replies `SUPERVISED`). With `supervised = true` in `config.toml`,
    the wrapper doesn't ask at all.
-3. **Different executable (same/older wrapper, or busy older server):** The client **hands off** to
-   the server's executable with the exact same arguments and `NICELY_HANDOFF=1` (stripped before
-   `CMD` runs), so client and server always speak the exact same wire protocol.
+3. **Different executable (same/older wrapper, or busy older server):**
+   - **Compatible request:** When the request uses no flag newer than the running server's version,
+     the client **hands off** to the server's executable with the exact same arguments and
+     `NICELY_HANDOFF=1` (stripped before `CMD` runs), so client and server always speak the exact
+     same wire protocol.
+   - **Flag newer than the older server:** When the request uses a task-wrapper flag the older
+     server predates (`--off-cpus` ≥ `0.8.6`, `--unmeasured` ≥ `0.8.9`, `--container-mem` ≥
+     `0.8.14`, or any of those against an unknown/unparsable server version), the wrapper **never
+     hands off** (the old binary would reject the flag with exit `64`). Instead it prints one line
+     to stderr (`nicely: server <pid> is <old-ver>, older than this request needs (<flag> ≥
+     <min-ver>); waiting for it to go idle to replace it`), waits for the old server to go idle (or
+     exit), and retires it through the existing idle-replace path. If waiting is unsafe — because
+     the server is supervised (`--supervised` or `supervised = true`), does not support
+     `SHUTDOWN_IF_IDLE`, or this wrapper is running inside one of the busy server's own tasks or
+     leases (which would self-deadlock) — the wrapper prints the same message ending `; refusing`
+     and exits `76`.
    - **Verified handoff (0.6.0):** When `<SOCK>.identity.json` includes `(exe_dev, exe_ino)`, the
      client verifies the loaded image matches before running a single instruction of it—via
      `fexecve` on Linux, and via suspended `posix_spawn` + `PROC_PIDREGIONPATHINFO` (with foreground
@@ -70,7 +83,11 @@ flowchart TD
     check -- "Yes, same binary" --> connect
     check -- "Yes, other binary" --> newer{"Wrapper newer, not supervised = true, and server idle and unsupervised?"}
     newer -- "Yes (SHUTDOWN_IF_IDLE -> BYE)" --> lock
-    newer -- "No (busy, supervised, or same/older)" --> verify{"Verify server exe image"}
+    newer -- "No (busy, supervised, or same/older)" --> flagSkew{"Request uses flag newer than server?"}
+    flagSkew -- "No" --> verify{"Verify server exe image"}
+    flagSkew -- "Yes, safe to wait" --> waitIdle["Print notice once, wait for idle, retire"]
+    waitIdle --> lock
+    flagSkew -- "Yes, unsafe (supervised / self-deadlock)" --> refuse["Print refusing and exit 76"]
     verify -- "OK" --> handoff["Hand off with NICELY_HANDOFF=1"]
     verify -- "Missing or changed" --> fail["Exit 70 (never run ungoverned)"]
 ```
