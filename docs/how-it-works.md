@@ -198,9 +198,9 @@ only when waiting for running `nicely` work to end could actually make the head 
 
 - For host memory, the server computes the drained ceiling `min(mem_budget, mem_avail + releasable)`,
   where `releasable` is the conservative upper bound on host memory held by running, cancelling, and
-  recently exited (not yet resampled) `nicely` tasks (`max(grant, sampled RSS) + host container
-  memory`). CPU and container VM memory are checked at their drained ceilings (`pool` and `0`
-  reserved container memory) as well.
+  recently exited (not yet resampled) `nicely` tasks (`max(grant, sampled RSS, reported peak) + host
+  container memory`). CPU and container VM memory are checked at their drained ceilings (`pool` and
+  `0` reserved container memory) as well.
 - If the head still cannot fit even at those drained ceilings—for example, outside processes hold
   enough RAM that `mem_avail + releasable` stays below the head's minimum—it does **not** block the
   queue or reclaim/cap leases. Tasks behind it that fit now are admitted under the normal policy,
