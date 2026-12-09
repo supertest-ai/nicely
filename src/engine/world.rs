@@ -708,15 +708,6 @@ impl WorldState {
     /// Conservative upper bound on host memory (MB) that running, cancelling, and
     /// recently-exited (not yet reflected in a fresh `Sampled`) nicely tasks could release back to
     /// OS `mem_avail_mb`.
-    ///
-    /// OS `mem_avail_mb` already reflects actual memory consumed by running tasks (plus outside
-    /// processes), not reservations. Per running task we take `max(grant.mem, sampled_rss_mb,
-    /// peak_mb) + cmem_host_mb`: at least the reservation (covering newly-started tasks before
-    /// their first sample and container memory invisible to client-tree RSS) and at least observed
-    /// RSS or reported EXIT/OOM peak (covering undeclared tasks or tasks bursting above their
-    /// grant). Pending task cancellations contribute `releasable_mem_mb.max(mem_mb)`, and exits
-    /// since the last fresh sample started keep their released figure until a sample taken after
-    /// the exit settles.
     pub fn releasable_host_mem_mb(&self) -> usize {
         let active: usize = self
             .tasks

@@ -208,8 +208,6 @@ only when waiting for running `nicely` work to end could actually make the head 
 - The unhelpable task stays queued at the front, reports its need, free memory, and outside budget
   usage in `nicely status`, `nicely top`, and periodic `NICELY_WAIT_EVERY` reminders, and resumes
   normal head admission as soon as available memory recovers.
-- Whenever waiting for running tasks, leases, pending kills, or the initial container VM probe *can*
-  help the head fit, head blocking and anti-starvation behavior remain unchanged.
 
 ### Runs and priority classes
 
