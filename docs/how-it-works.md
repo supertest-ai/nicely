@@ -63,14 +63,19 @@ until it exits:
   affecting the caller. The wrapper forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to that
   process group, and if the command leader dies from an external cancellation signal it signals
   surviving group members with `SIGTERM` before reaping (`waitid(WNOWAIT)`). When the wrapper
-  currently owns the controlling terminal's foreground (`tcgetpgrp(/dev/tty) == getpgrp()`), it
-  transfers foreground ownership to `CMD`'s process group (masking `SIGTTOU`) before `exec` so
-  interactive tools or PTY-backed runners that read stdin or call `tcsetattr` do not stop on
-  `SIGTTIN`/`SIGTTOU`. If `CMD` stops (`WSTOPPED`), the wrapper restores foreground ownership to
-  its caller and stops itself (`SIGSTOP`), re-transferring foreground ownership (if the caller
-  still owns it) and sending `SIGCONT` to the group on resume; foreground ownership is always
-  restored on exit, including when the wrapper itself is signalled. When the wrapper is not the
-  foreground group or has no controlling terminal, the terminal is never touched.
+  owns the controlling terminal's foreground alone—`tcgetpgrp(/dev/tty) == getpgrp()` and all
+  three standard descriptors (fds 0, 1, and 2) are that controlling terminal—it transfers
+  foreground ownership to `CMD`'s process group (masking `SIGTTOU`) before `exec` so interactive
+  tools or PTY-backed runners that read stdin or call `tcsetattr` do not stop on
+  `SIGTTIN`/`SIGTTOU`. Only when the terminal was transferred does the wrapper wait with
+  `WSTOPPED` and mirror job-control stops: it restores foreground ownership to its caller and
+  stops itself (`SIGSTOP`). On resume, it re-transfers foreground ownership (if the caller still
+  owns it) and sends `SIGCONT` to the group. Foreground ownership is always restored on exit,
+  including when the wrapper itself is signalled. When the wrapper is in the background, has no
+  controlling terminal, or has any of stdin/stdout/stderr piped or redirected (for example a
+  shell pipeline such as `nicely … | less`, or output redirected to a file), the terminal is never
+  taken and the wrapper keeps the `WEXITED`-only wait. Known limit: with redirected output or
+  input, a `CMD` that reads `/dev/tty` directly can still stop on `SIGTTIN`, the same as before.
 
 - **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
   Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` to the task's process group
