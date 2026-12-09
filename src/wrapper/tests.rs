@@ -827,13 +827,20 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
     );
     assert_eq!(parse_grant_line("ERR bad\n"), None);
 
-    // No memory declared and no folded cmem -> no cap even if history sized grant_mem.
-    assert_eq!(hard_cap_mb(false, 500, 0), 0);
-    // Client declared memory, VM budget (cmem_host = 0) -> cap_mb(grant_mem) as before.
-    assert_eq!(hard_cap_mb(true, 100, 0), cap_mb(100));
-    // Client declared memory + folded cmem -> cap_mb(grant_mem + cmem_host).
-    assert_eq!(hard_cap_mb(true, 100, 300), cap_mb(400));
-    // Only --container-mem declared + folded cmem -> counts as declared memory, cap_mb(grant_mem + cmem_host).
-    assert_eq!(hard_cap_mb(false, 0, 300), cap_mb(300));
-    assert_eq!(hard_cap_mb(false, 100, 300), cap_mb(400));
+    // Linux task slice (`sliced = true`): slice encloses client + containers, so --container-mem
+    // counts as declared memory and the cap is cap_mb(grant_mem + cmem_host).
+    assert_eq!(hard_cap_mb(true, false, 500, 0), 0);
+    assert_eq!(hard_cap_mb(true, true, 100, 0), cap_mb(100));
+    assert_eq!(hard_cap_mb(true, true, 100, 300), cap_mb(400));
+    assert_eq!(hard_cap_mb(true, false, 0, 300), cap_mb(300));
+    assert_eq!(hard_cap_mb(true, false, 100, 300), cap_mb(400));
+
+    // Non-sliced (`sliced = false`: macOS watchdog, or Linux without a slice): enforcement covers
+    // only the client's process tree while containers get `--memory` via NICELY_CONTAINER_ARGS,
+    // so the client cap stays cap_mb(grant_mem) when client memory was declared, and 0 otherwise.
+    assert_eq!(hard_cap_mb(false, false, 500, 0), 0);
+    assert_eq!(hard_cap_mb(false, true, 100, 0), cap_mb(100));
+    assert_eq!(hard_cap_mb(false, true, 100, 300), cap_mb(100));
+    assert_eq!(hard_cap_mb(false, false, 0, 300), 0);
+    assert_eq!(hard_cap_mb(false, false, 100, 300), 0);
 }

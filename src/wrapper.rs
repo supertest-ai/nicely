@@ -528,11 +528,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let mem = grant.mem.to_string();
     let mut argv = substitute(cmd, &n, &mem);
     let unit = format!("nicely-{}", std::process::id());
-    // The hard memory limit, MB; 0: none. When container memory was folded into the host booking,
-    // the cap covers client grant + folded container memory; when it went to a VM budget, the cap
-    // covers only declared client memory as before.
+    // The hard memory limit, MB; 0: none.
+    // On a Linux task slice, client processes and containers share the slice's MemoryMax, so the
+    // slice cap covers client grant + host-booked container memory (`cap_mb(client + cmem_host)`).
+    // Without a slice (macOS watchdog, or Linux without a slice), enforcement covers only the
+    // client's process tree while containers get their own `--memory` cap via
+    // `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(client)`.
     let host_grant_mb = grant.mem.saturating_add(cmem_host_mb);
-    let cap = hard_cap_mb(client_mem_declared, grant.mem, cmem_host_mb);
+    let slice_cap = hard_cap_mb(true, client_mem_declared, grant.mem, cmem_host_mb);
     // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
     // count alone, so a task may use cores that sit idle.
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
@@ -540,7 +543,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
     // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
     let slice = format!("nicely_{}.slice", std::process::id());
-    let sliced = scoped && start_slice(&slice, grant.cpus, cap, cpu_limit);
+    let sliced = scoped && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
+    let (cap, cap_grant_mb) = if sliced {
+        (slice_cap, host_grant_mb)
+    } else {
+        (
+            hard_cap_mb(false, client_mem_declared, grant.mem, cmem_host_mb),
+            grant.mem,
+        )
+    };
     if scoped {
         let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
             .map(String::from)
@@ -740,11 +751,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             format!(">= {cap} MB")
         };
         eprintln!(
-            "nicely: killed, exceeded memory grant {host_grant_mb} MB (cap {cap} MB, peak {shown})"
+            "nicely: killed, exceeded memory grant {cap_grant_mb} MB (cap {cap} MB, peak {shown})"
         );
         rc = if rc == 0 { 137 } else { rc };
         up.send(&format!(
-            "OOM {host_grant_mb} {cap} {}",
+            "OOM {cap_grant_mb} {cap} {}",
             peak.max(cap as u64)
         ));
     }
@@ -1689,13 +1700,30 @@ fn parse_grant_line(line: &str) -> Option<(Grant, usize)> {
     Some((Grant { cpus, mem }, cmem_host_mb))
 }
 
-/// Hard host memory cap (MB), or `0` when no host memory was declared.
-/// A task counts as having declared host memory when it declared `--mem`/`--mem-per-worker` or
-/// when the server folded `--container-mem` into its host booking (`cmem_host_mb > 0`).
-fn hard_cap_mb(client_mem_declared: bool, grant_mem: usize, cmem_host_mb: usize) -> usize {
-    let host_grant_mb = grant_mem.saturating_add(cmem_host_mb);
-    if (client_mem_declared || cmem_host_mb > 0) && host_grant_mb > 0 {
-        cap_mb(host_grant_mb)
+/// Hard host memory cap (MB), or `0` when no memory was declared for the enforced domain.
+///
+/// - On a Linux task slice (`sliced == true`), the slice encloses both the client and its
+///   containers, so `--container-mem` counts as declared memory and the cap is
+///   `cap_mb(grant_mem + cmem_host_mb)`.
+/// - Without a slice (`sliced == false`: macOS watchdog, or Linux without a task slice), the cap
+///   enforces only the client's own process tree while containers get `--memory` via
+///   `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(grant_mem)` when client memory was
+///   declared (and `0` otherwise).
+fn hard_cap_mb(
+    sliced: bool,
+    client_mem_declared: bool,
+    grant_mem: usize,
+    cmem_host_mb: usize,
+) -> usize {
+    if sliced {
+        let host_grant_mb = grant_mem.saturating_add(cmem_host_mb);
+        if (client_mem_declared || cmem_host_mb > 0) && host_grant_mb > 0 {
+            cap_mb(host_grant_mb)
+        } else {
+            0
+        }
+    } else if client_mem_declared && grant_mem > 0 {
+        cap_mb(grant_mem)
     } else {
         0
     }
