@@ -195,6 +195,8 @@ pub struct TaskState {
     pub sampled_rss_mb: u64,
     pub peak_mc_observed: Option<u64>,
     pub reported_peak_mc: Option<u64>,
+    #[serde(default)]
+    pub reported_throttled_usec: Option<u64>,
     pub wait: WaitSplitMs,
     pub last_blocked: Option<(BlockReason, String)>,
     /// Historical fact: admitted as a spare-using backfill while this queue entry was head.
@@ -853,6 +855,7 @@ impl WorldState {
                         sampled_rss_mb: 0,
                         peak_mc_observed: None,
                         reported_peak_mc: None,
+                        reported_throttled_usec: None,
                         wait,
                         last_blocked: None,
                         past_head: None,
@@ -893,6 +896,13 @@ impl WorldState {
             DomainFact::TaskPeakMc { task, mc } => {
                 if let Some(t) = self.tasks.get_mut(&task) {
                     t.reported_peak_mc = Some(mc);
+                } else {
+                    self.dropped_results += 1;
+                }
+            }
+            DomainFact::TaskThrottledUsec { task, us } => {
+                if let Some(t) = self.tasks.get_mut(&task) {
+                    t.reported_throttled_usec = Some(us);
                 } else {
                     self.dropped_results += 1;
                 }

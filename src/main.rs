@@ -7,6 +7,7 @@
 //!
 //! The per-user config file supplies governing and autostart defaults.
 mod agent;
+mod bench;
 mod cli;
 mod config;
 mod engine;
@@ -44,7 +45,7 @@ use crate::runtime::ServeError;
 
 /// (physical, available now) memory in MB.
 #[allow(deprecated)]
-fn mem_mb() -> (usize, usize) {
+pub(crate) fn mem_mb() -> (usize, usize) {
     // A test's fixed machine: its RAM is what's available.
     if let Some(m) = machine::fixed() {
         return (m.mem_avail, m.mem_avail);
@@ -678,42 +679,9 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() as f64 - 1.0) * p).round() as usize]
 }
 
-/// Lease round-trip (connect, REQ, GRANT, close) and, inside a lease, token acquire+release latency.
-fn bench(iters: usize) {
-    let mut rt = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t = Instant::now();
-        let (s, _, _) = request(2, "background");
-        drop(s);
-        rt.push(t.elapsed().as_secs_f64() * 1e6);
-    }
-    println!(
-        "lease round-trip us: p50 {:.0} p99 {:.0} max {:.0}",
-        pct(&mut rt, 0.5),
-        pct(&mut rt, 0.99),
-        pct(&mut rt, 1.0)
-    );
-    let (_s, _, path) = request(2, "background");
-    unsafe { std::env::set_var("MAKEFLAGS", format!("-j --jobserver-auth=fifo:{path}")) };
-    let client = unsafe { jobserver::Client::from_env() }.expect("jobserver from env");
-    let mut acq = Vec::with_capacity(iters);
-    for _ in 0..iters {
-        let t = Instant::now();
-        let tok = client.acquire().unwrap();
-        drop(tok);
-        acq.push(t.elapsed().as_secs_f64() * 1e6);
-    }
-    println!(
-        "token acquire+release us: p50 {:.1} p99 {:.1} max {:.1}",
-        pct(&mut acq, 0.5),
-        pct(&mut acq, 0.99),
-        pct(&mut acq, 1.0)
-    );
-}
-
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench [ITERS]\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }
@@ -1011,7 +979,7 @@ fn main() {
                 pct(&mut v, 1.0)
             );
         }
-        Some("bench") => bench(args.get(1).and_then(|v| v.parse().ok()).unwrap_or(1000)),
+        Some("bench") => exit(bench::main(&args[1..], nproc)),
         _ => usage(),
     }
 }

@@ -85,6 +85,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             sampled_rss_mb: 0,
             peak_mc_observed: None,
             reported_peak_mc: None,
+            reported_throttled_usec: None,
             wait: WaitSplitMs::default(),
             last_blocked: None,
             past_head: None,

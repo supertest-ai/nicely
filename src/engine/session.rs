@@ -90,6 +90,10 @@ pub enum DomainFact {
         task: TaskId,
         mc: u64,
     },
+    TaskThrottledUsec {
+        task: TaskId,
+        us: u64,
+    },
     TaskExit {
         task: TaskId,
         rc: i32,
@@ -337,6 +341,12 @@ pub fn project_wire(
                 },
                 ClientFrame::PeakMc { mc } => match entry.role {
                     ConnRole::Task(task) => out.push(DomainFact::TaskPeakMc { task, mc: *mc }),
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::ThrottledUsec { us } => match entry.role {
+                    ConnRole::Task(task) => {
+                        out.push(DomainFact::TaskThrottledUsec { task, us: *us })
+                    }
                     _ => sessions.rejected_frames += 1,
                 },
                 ClientFrame::Exit { rc, peak_mb } => match entry.role {

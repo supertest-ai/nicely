@@ -63,7 +63,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// "1.5G", "300M", "512K", or plain MB.
-fn size_mb(v: &str) -> Option<usize> {
+pub(crate) fn size_mb(v: &str) -> Option<usize> {
     let (num, mul) = match v.chars().last()? {
         'G' | 'g' => (&v[..v.len() - 1], 1024.0),
         'M' | 'm' => (&v[..v.len() - 1], 1.0),
@@ -577,10 +577,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let peak = Arc::new(AtomicU64::new(0));
     let cpu_ms = Arc::new(AtomicU64::new(0));
     let peak_mc = Arc::new(AtomicU64::new(0));
+    let throttled_usec = Arc::new(AtomicU64::new(0));
+    let throttled_seen = Arc::new(AtomicBool::new(false));
     let over = Arc::new(AtomicBool::new(false));
     let watch = {
-        let (peak, cpu_ms, peak_mc, over) =
-            (peak.clone(), cpu_ms.clone(), peak_mc.clone(), over.clone());
+        let (peak, cpu_ms, peak_mc, throttled_usec, throttled_seen, over) = (
+            peak.clone(),
+            cpu_ms.clone(),
+            peak_mc.clone(),
+            throttled_usec.clone(),
+            throttled_seen.clone(),
+            over.clone(),
+        );
         let cg = cgroup(sliced);
         move |pgid: i32| {
             // From launch, not from when the sampler first gets a CPU: a startup burst counts.
@@ -588,8 +596,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             thread::spawn(move || {
                 loop {
                     let mb = if scoped {
-                        let (ms, mb) = cgroup_usage(&cg);
+                        let (ms, mb, thr) = cgroup_usage(&cg);
                         cpu_ms.fetch_max(ms, Relaxed);
+                        if let Some(us) = thr {
+                            throttled_usec.fetch_max(us, Relaxed);
+                            throttled_seen.store(true, Relaxed);
+                        }
                         mb
                     } else {
                         let (kb, cpu, pids) = task_usage(pgid);
@@ -650,9 +662,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // wrapper leaves its slice running (still limited) until a server starts (sweep_stale_slices).
     let slice_oom = sliced && {
         let cg = cgroup(true);
-        let (ms, mb) = cgroup_usage(&cg);
+        let (ms, mb, thr) = cgroup_usage(&cg);
         cpu_ms.fetch_max(ms, Relaxed);
         peak.fetch_max(mb, Relaxed);
+        if let Some(us) = thr {
+            throttled_usec.fetch_max(us, Relaxed);
+            throttled_seen.store(true, Relaxed);
+        }
         let oom = std::fs::read_to_string(format!("{cg}/memory.events")).is_ok_and(|v| {
             v.lines()
                 .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
@@ -693,6 +709,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Additive lines older hops ignore (CONTRIBUTING: versions on one machine).
     up.send(&format!("CPU {cpu_ms}"));
     up.send(&format!("PEAK_MC {peak_mc}"));
+    if throttled_seen.load(Relaxed) {
+        up.send(&format!("THROTTLED_USEC {}", throttled_usec.load(Relaxed)));
+    }
     up.send(&format!("EXIT {rc} {reported_peak}"));
     // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
     // cap) so the next run fits, instead of creeping up 25% per kill.
@@ -1381,6 +1400,12 @@ fn cpu_stat_ms(stat: &str) -> Option<u64> {
         .map(|us| us / 1000)
 }
 
+/// A cgroup's CPU throttled time (microseconds) from its `cpu.stat` (`throttled_usec`).
+fn cpu_stat_throttled_usec(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|l| l.strip_prefix("throttled_usec ")?.parse::<u64>().ok())
+}
+
 /// User + system CPU time (ms) of this process's reaped children and the descendants they reaped.
 fn reaped_cpu_ms() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -1404,16 +1429,16 @@ fn cgroup(sliced: bool) -> String {
     dir.display().to_string()
 }
 
-/// A cgroup's CPU time (ms) and memory high-water mark (MB) so far; 0 once it's gone.
-fn cgroup_usage(cg: &str) -> (u64, u64) {
-    let ms = std::fs::read_to_string(format!("{cg}/cpu.stat"))
-        .ok()
-        .and_then(|v| cpu_stat_ms(&v));
+/// A cgroup's CPU time (ms), memory high-water mark (MB), and `throttled_usec` so far.
+fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
+    let stat = std::fs::read_to_string(format!("{cg}/cpu.stat")).ok();
+    let ms = stat.as_deref().and_then(cpu_stat_ms);
+    let throttled = stat.as_deref().and_then(cpu_stat_throttled_usec);
     let mb = std::fs::read_to_string(format!("{cg}/memory.peak"))
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map_or(0, |b| b >> 20);
-    (ms.unwrap_or(0), mb)
+    (ms.unwrap_or(0), mb, throttled)
 }
 
 /// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:
