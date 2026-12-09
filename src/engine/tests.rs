@@ -2979,3 +2979,558 @@ fn unclean_task_close_emits_stop_slice_only_when_granted_without_done_and_not_wa
     );
     s.world.check_invariants().unwrap();
 }
+
+fn sample_mem(
+    state: &mut EngineState,
+    seq: &mut u64,
+    mem_avail_mb: usize,
+    mem_pressure: bool,
+    per_root: Vec<crate::engine::wire::RootUsage>,
+) -> Vec<Effect> {
+    let tick = send(state, seq, WireKind::Tick);
+    let op = tick
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("tick requests a machine sample");
+    send(
+        state,
+        seq,
+        WireKind::Sampled {
+            op,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc: 0,
+                ours_mc: 0,
+                yielding_mc: 0,
+                per_root,
+                mem_avail_mb,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: state.world.machine.container_vm_mem_mb,
+                mem_pressure,
+                pressure_label: if mem_pressure { "critical" } else { "normal" }.into(),
+                load1: 0.0,
+                psi_cpu_pct: None,
+                run_liveness: vec![],
+            },
+        },
+    )
+}
+
+fn granted_conns(effects: &[Effect]) -> Vec<ConnId> {
+    effects
+        .iter()
+        .filter_map(|ef| match ef {
+            Effect::Send {
+                conn,
+                frame: ServerFrame::GrantTask { .. },
+            } => Some(*conn),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 12_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 8_000;
+        cfg.container_vm_mem_mb = Some(8_000);
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Live-bug shape: head wants 3..6 CPUs, 5200M client + 6600M container = 11800M host,
+        // while 0 tasks are running and OS reports only 8000M available.
+        let mut head = want_frame_mem_and_cmem(3, 6, 0, 5_200, 6_600, PriorityClass::Gate);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "big:e2e".into();
+            w.run = "feat".into();
+            w.group = "g-head".into();
+            w.wait_updates = true;
+        }
+        let e_head = request(&mut s, &mut seq, ConnId(1), None, head);
+        assert!(
+            granted_conns(&e_head).is_empty(),
+            "{sched:?}: head must wait while mem_avail is 8000M < 11800M"
+        );
+
+        // Waiting reminder on Tick names need (11800 MB), free memory (8000 MB), and outside usage (4000 MB).
+        let tick_eff = send(&mut s, &mut seq, WireKind::Tick);
+        let wait_raw = tick_eff
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Send {
+                    conn: ConnId(1),
+                    frame: ServerFrame::Wait { line },
+                } => Some(line.clone()),
+                _ => None,
+            })
+            .expect("WAIT line emitted to head");
+        let kv: Vec<&str> = wait_raw.split_whitespace().collect();
+        let rendered = crate::wrapper::wait_line(&kv);
+        assert!(
+            rendered.contains("11800 MB")
+                && rendered.contains("8000")
+                && rendered.contains("4000 MB")
+                && rendered.contains("outside"),
+            "{sched:?}: reminder must name need, free memory, and outside usage: {rendered}"
+        );
+        assert!(
+            rendered.contains("expected start unknown"),
+            "{sched:?}: unhelpable head has no start estimate: {rendered}"
+        );
+        // Settle the pending sample op triggered by the tick above so later ticks sample cleanly.
+        if let Some(op) = s.world.last_sample_op {
+            send(
+                &mut s,
+                &mut seq,
+                WireKind::Sampled {
+                    op,
+                    sample: crate::engine::wire::MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: 0,
+                        ours_mc: 0,
+                        yielding_mc: 0,
+                        per_root: vec![],
+                        mem_avail_mb: 8_000,
+                        mem_ceiling_mb: None,
+                        container_vm_mem_mb: Some(8_000),
+                        mem_pressure: false,
+                        pressure_label: "normal".into(),
+                        load1: 0.0,
+                        psi_cpu_pct: None,
+                        run_liveness: vec![],
+                    },
+                },
+            );
+        }
+
+        // Small task behind the unhelpable head MUST be admitted immediately.
+        let mut small = want_frame_mem(1, 1, PriorityClass::Background, 500);
+        if let ClientFrame::Want(w) = &mut small {
+            w.task = "small:lint".into();
+            w.group = "g-small".into();
+        }
+        let e_small = request(&mut s, &mut seq, ConnId(2), None, small);
+        assert_eq!(
+            granted_conns(&e_small),
+            vec![ConnId(2)],
+            "{sched:?}: small task behind unhelpable head must be admitted"
+        );
+
+        // Head remains queued at position 0, and snapshot has no blocking head reservation.
+        let watch = request(&mut s, &mut seq, ConnId(99), None, ClientFrame::Watch);
+        let snap = watch
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::StartWatch {
+                    initial_snapshot, ..
+                } => Some(initial_snapshot),
+                _ => None,
+            })
+            .expect("snapshot");
+        assert_eq!(snap.queue.len(), 1, "{sched:?}: only head stays queued");
+        assert_eq!(snap.queue[0].task, "big:e2e");
+        assert_eq!(
+            snap.head, None,
+            "{sched:?}: unhelpable head holds no reservation"
+        );
+        assert_eq!(snap.queue[0].start_in_s, None);
+        s.world.check_invariants().unwrap();
+
+        // Finish small task; head still waits while mem_avail is 8000M.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+        assert!(
+            granted_conns(&e_close).is_empty(),
+            "{sched:?}: head still cannot fit at 8000M"
+        );
+
+        // Once mem_avail recovers to 12000M, head is admitted!
+        let e_rec = sample_mem(&mut s, &mut seq, 12_000, false, vec![]);
+        assert_eq!(
+            granted_conns(&e_rec),
+            vec![ConnId(1)],
+            "{sched:?}: head must be admitted once mem_avail recovers"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn helpable_head_still_blocks_backfill_and_fifo_as_today() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 12_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 12_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Running task holds 5000M; OS mem_avail drops to 8000M (so 8000 + 5000 >= 12000 budget).
+        let mut runner = want_frame_mem(2, 2, PriorityClass::Gate, 5_000);
+        if let ClientFrame::Want(w) = &mut runner {
+            w.est_ms = 0; // unknown duration -> no on-time backfill
+            w.group = "g-run".into();
+        }
+        let e_run = request(&mut s, &mut seq, ConnId(1), None, runner);
+        assert_eq!(granted_conns(&e_run), vec![ConnId(1)]);
+
+        sample_mem(&mut s, &mut seq, 8_000, false, vec![]);
+
+        // Head needs 11500M: cannot fit now (free = min(7000, 8000) = 7000), CAN fit once runner
+        // ends (min(12000, 8000 + 5000) = 12000 >= 11500).
+        let mut head = want_frame_mem(3, 3, PriorityClass::Gate, 11_500);
+        if let ClientFrame::Want(w) = &mut head {
+            w.est_ms = 30_000;
+            w.group = "g-head".into();
+        }
+        let e_head = request(&mut s, &mut seq, ConnId(2), None, head);
+        assert!(granted_conns(&e_head).is_empty());
+
+        // Task behind head needs 2000M (more than the 500M spare left by head, unknown duration):
+        // MUST be blocked by the helpable head!
+        let mut behind = want_frame_mem(1, 1, PriorityClass::Gate, 2_000);
+        if let ClientFrame::Want(w) = &mut behind {
+            w.est_ms = 0;
+            w.group = "g-behind".into();
+        }
+        let e_behind = request(&mut s, &mut seq, ConnId(3), None, behind);
+        assert!(
+            granted_conns(&e_behind).is_empty(),
+            "{sched:?}: helpable head must still block task behind it"
+        );
+
+        // When runner finishes and mem_avail recovers to 12000M, head starts before behind.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        let e_rec = sample_mem(&mut s, &mut seq, 12_000, false, vec![]);
+        assert_eq!(
+            granted_conns(&e_rec),
+            vec![ConnId(2)],
+            "{sched:?}: head must win once runner ends and mem recovers"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(2, 12_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 8_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // 1. Unhelpable head (needs 11800M, mem_avail 8000M, 0 running).
+        let mut unhelpable = want_frame_mem(2, 2, PriorityClass::Gate, 11_800);
+        if let ClientFrame::Want(w) = &mut unhelpable {
+            w.task = "unhelpable".into();
+            w.group = "g1".into();
+        }
+        request(&mut s, &mut seq, ConnId(1), None, unhelpable);
+
+        // 2. Small task fills both CPUs (est 10s, 500M).
+        let mut s1 = want_frame_mem(2, 2, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut s1 {
+            w.task = "runner".into();
+            w.group = "g2".into();
+            w.est_ms = 10_000;
+        }
+        let e1 = request(&mut s, &mut seq, ConnId(2), None, s1);
+        assert_eq!(
+            granted_conns(&e1),
+            vec![ConnId(2)],
+            "{sched:?}: runner admitted"
+        );
+
+        // 3. Second small task waits on CPUs -> becomes the real blocking/reserved head.
+        let mut s2 = want_frame_mem(2, 2, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut s2 {
+            w.task = "reserved_head".into();
+            w.group = "g3".into();
+            w.est_ms = 10_000;
+        }
+        let e2 = request(&mut s, &mut seq, ConnId(3), None, s2);
+        assert!(granted_conns(&e2).is_empty());
+
+        // 4. Third small task waits behind reserved_head.
+        let mut s3 = want_frame_mem(1, 1, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut s3 {
+            w.task = "tail_waiter".into();
+            w.group = "g4".into();
+            w.est_ms = 20_000;
+        }
+        let e3 = request(&mut s, &mut seq, ConnId(4), None, s3);
+        assert!(granted_conns(&e3).is_empty());
+
+        let watch = request(&mut s, &mut seq, ConnId(99), None, ClientFrame::Watch);
+        let snap = watch
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::StartWatch {
+                    initial_snapshot, ..
+                } => Some(initial_snapshot),
+                _ => None,
+            })
+            .expect("snapshot");
+
+        // Queue order preserves unhelpable at front, followed by reserved_head and tail_waiter.
+        let names: Vec<&str> = snap.queue.iter().map(|t| t.task.as_str()).collect();
+        assert_eq!(names, vec!["unhelpable", "reserved_head", "tail_waiter"]);
+
+        // HeadView points to reserved_head (TaskId(3)), NOT unhelpable.
+        let head = snap
+            .head
+            .as_ref()
+            .expect("reserved_head is the blocking head");
+        assert_eq!(
+            head.id, 3,
+            "{sched:?}: HeadView must point to reserved_head"
+        );
+
+        // Unhelpable reports mem + outside usage (not masked by 0 free CPUs!) and no start_in_s.
+        let u = &snap.queue[0];
+        assert_eq!(u.blocked.as_deref(), Some("mem"), "{sched:?}: {u:?}");
+        let u_why = u.why.as_deref().unwrap_or("");
+        assert!(
+            u_why.contains("11800 MB") && u_why.contains("outside"),
+            "{sched:?}: unhelpable why must stay truthful even with 0 CPUs free: {u_why}"
+        );
+        assert_eq!(
+            (u.start_in_s, u.start_at_least),
+            (None, false),
+            "{sched:?}: unhelpable must not inherit reserved_head's reservation"
+        );
+
+        // reserved_head gets its reservation (in EASY/Group); tail_waiter waits behind reserved_head.
+        let r = &snap.queue[1];
+        let tw = &snap.queue[2];
+        assert_eq!(
+            tw.blocked.as_deref(),
+            Some("reservation"),
+            "{sched:?}: {tw:?}"
+        );
+        if sched != SchedMode::Fifo {
+            assert!(r.start_in_s.is_some() && !r.start_at_least);
+            assert!(tw.start_in_s.is_some() && tw.start_at_least);
+        }
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn unhelpable_head_does_not_reclaim_tokens_from_a_running_lease() {
+    let mut cfg = EngineConfig::new(4, 12_000);
+    cfg.sched = SchedMode::Group;
+    cfg.reserve = 0;
+    cfg.initial_mem_avail_mb = 8_000;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let l_peer = ProcKey {
+        pid: 500,
+        start_time: 1,
+    };
+    let e_req = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some(l_peer),
+        req_frame(4, PriorityClass::Background, l_peer, vec![]),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e_req);
+    assert_eq!(s.world.leases[&LeaseId(1)].root_charge_mc, 4_000);
+
+    // Unhelpable head arrives needing 11800M while mem_avail is 8000M: reclaiming CPU tokens from
+    // the lease cannot help it, so the lease must keep its tokens without TakeTokens thrash.
+    let e_head = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        None,
+        want_frame_mem(3, 4, PriorityClass::Gate, 11_800),
+    );
+    assert!(
+        !e_head
+            .iter()
+            .any(|ef| matches!(ef, Effect::TakeTokens { .. })),
+        "unhelpable head must not reclaim tokens from active lease: {e_head:?}"
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn unhelpable_head_with_small_running_task_still_admits_tasks_behind_it() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 12_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 12_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Running task holds 2000M; outside usage pushes mem_avail down to 5000M.
+        // Even if the 2000M runner finishes, max free is min(12000, 5000 + 2000) = 7000M < 11800M.
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 2_000),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)]);
+        sample_mem(&mut s, &mut seq, 5_000, false, vec![]);
+
+        let e_head = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem(2, 2, PriorityClass::Gate, 11_800),
+        );
+        assert!(granted_conns(&e_head).is_empty());
+
+        let e_small = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Background, 1_000),
+        );
+        assert_eq!(
+            granted_conns(&e_small),
+            vec![ConnId(3)],
+            "{sched:?}: small task behind unhelpable head must run even when another small task runs"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn undeclared_running_task_with_high_sampled_rss_keeps_head_helpable_and_blocking() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 12_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 12_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Running undeclared task (grant.mem = 0) actually uses 5000M RSS, dropping mem_avail to 8000M.
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 0),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)]);
+        sample_mem(
+            &mut s,
+            &mut seq,
+            8_000,
+            false,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(TaskId(1)),
+                cpu_ms: 500,
+                rss_kb: 5_000 * 1024,
+                overlaps_surviving_root: false,
+            }],
+        );
+
+        // Head needs 11500M: ending TaskId(1) could free 5000M -> ceiling 12000M >= 11500M -> helpable!
+        let e_head = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem(2, 2, PriorityClass::Gate, 11_500),
+        );
+        assert!(granted_conns(&e_head).is_empty());
+
+        // Task behind head must NOT bypass the helpable head (L7 protection preserved).
+        let e_behind = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Background, 500),
+        );
+        assert!(
+            granted_conns(&e_behind).is_empty(),
+            "{sched:?}: helpable head (blocker has 5000M RSS) must block task behind it"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn lease_holding_cpus_keeps_cpu_blocked_head_helpable_and_l7_blocking() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(4, 12_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 12_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let l_peer = ProcKey {
+            pid: 600,
+            start_time: 1,
+        };
+        let e_req = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            Some(l_peer),
+            req_frame(3, PriorityClass::Background, l_peer, vec![]),
+        );
+        drive_fifo_effects(&mut s, &mut seq, e_req);
+        assert_eq!(s.world.leases[&LeaseId(1)].root_charge_mc, 3_000);
+
+        // Head wants 2 CPUs (1 CPU free; lease holds 3 CPUs -> waiting on lease CAN help head).
+        let e_head = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame(2, 2, PriorityClass::Gate, None),
+        );
+        assert!(granted_conns(&e_head).is_empty());
+
+        // Small 1-CPU task behind head MUST NOT backfill (L7: lease holds tokens, no backfill or Grow).
+        let e_behind = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame(1, 1, PriorityClass::Background, None),
+        );
+        assert!(
+            granted_conns(&e_behind).is_empty(),
+            "{sched:?}: L7 must block backfill when head waits on active lease"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
