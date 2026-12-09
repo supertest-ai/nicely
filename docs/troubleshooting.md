@@ -45,10 +45,10 @@ whether another live executable is serving the socket:
      the wait never looks hung. The wait has no time limit: if other wrappers keep feeding
      compatible requests to the older server, the waiting request can be starved until traffic lulls
      or you stop the older server (`kill <pid>`). If waiting is unsafe — because the server is
-     supervised (`--supervised` or `supervised = true`), does not support `SHUTDOWN_IF_IDLE`, or
-     this wrapper is running inside one of the busy server's own tasks or a `nicely run` grant
-     (which would self-deadlock) — the wrapper prints the same message ending `; refusing` and exits
-     `76`.
+     supervised (`--supervised` or `supervised = true`), predates `SHUTDOWN_IF_IDLE` (older than
+     `0.2.0`), or this wrapper is running inside one of the busy server's own tasks or a `nicely
+     run` grant (which would self-deadlock) — the wrapper prints the same message ending `; refusing`
+     and exits `76`.
    - **Verified handoff (0.6.0):** When `<SOCK>.identity.json` includes `(exe_dev, exe_ino)`, the
      client verifies the loaded image matches before running a single instruction of it—via
      `fexecve` on Linux, and via suspended `posix_spawn` + `PROC_PIDREGIONPATHINFO` (with foreground

@@ -29,6 +29,18 @@ const SKEW_WAIT_POLL: Duration = Duration::from_millis(50);
 /// Maximum frequency for repeating the waiting notice while waiting for an older server to go idle.
 const SKEW_WAIT_REMIND: Duration = Duration::from_secs(60);
 
+/// First release whose server answers `SHUTDOWN_IF_IDLE` (commit `43eab91d`, tag `v0.2.0`).
+const SHUTDOWN_IF_IDLE_MIN_VERSION: &str = "0.2.0";
+
+/// Returns `true` when `server_version` parses as a semver older than `0.2.0`, the first release
+/// that answers `SHUTDOWN_IF_IDLE`. Unknown or unparsable versions return `false` so the wrapper
+/// still probes and keeps waiting on a slow reply instead of refusing on guesswork.
+pub(crate) fn server_predates_shutdown_if_idle(server_version: &str) -> bool {
+    let min = crate::identity::parse_version(SHUTDOWN_IF_IDLE_MIN_VERSION)
+        .expect("SHUTDOWN_IF_IDLE_MIN_VERSION must be valid semver");
+    crate::identity::parse_version(server_version).is_some_and(|sv| sv < min)
+}
+
 /// Minimum server version required by a task-wrapper flag in the current request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MinServerVersion {
@@ -221,20 +233,20 @@ fn waiting_is_unsafe(sock: &Path, server_pid: i32) -> bool {
 /// Checks whether another `nicely` binary is serving `sock` and handles version skew before the
 /// wrapper connects directly.
 ///
-/// - If no other binary serves `sock`, returns `None` so the caller connects (or autostarts)
-///   normally.
-/// - If the request is compatible with the running server: a newer wrapper tries to retire an
-///   idle unsupervised server via [`try_retire`] and returns `None` if it retired; otherwise
-///   runs this request through the server's own binary with the same arguments.
-/// - If the request uses a CLI flag newer than the running server (`required_ver`): never hands
-///   off. Instead polls [`try_retire`] until the older server retires or exits (returning `None`
-///   so the caller can start and connect to its own binary), or prints a notice and returns
-///   `Some(EXIT_SERVER_TOO_OLD)` if waiting is unsafe (supervised server, unsupported
-///   `SHUTDOWN_IF_IDLE`, or self-deadlock).
+/// - If no other binary serves `sock`, returns `None` so the caller connects or starts its own
+///   server.
+/// - If the running server supports every flag in this request, a newer wrapper tries to retire
+///   an idle unsupervised server via [`try_retire`] and returns `None` if it retired. Otherwise
+///   it hands the request off to the server's own binary.
+/// - If the request uses a CLI flag that the running server predates (`required_ver`), it never
+///   hands off. It polls [`try_retire`] until the older server retires or exits, then returns
+///   `None` so the caller can start its own server. If waiting cannot end safely — because the
+///   server is supervised, predates `SHUTDOWN_IF_IDLE` (the request asking an idle server to exit
+///   so a newer one can replace it), or this process runs inside one of the server's active tasks
+///   — it prints a notice and returns `Some(EXIT_SERVER_TOO_OLD)`.
 ///
-/// Returns `Some(exit_code)` when the request was handled by a hand-off, failed verification,
-/// or was refused — the caller must exit with that code and never fall through to an ungoverned
-/// run. Returns `None` when the caller should proceed to connect to (or start) its own server.
+/// Returns `Some(exit_code)` when the request was handed off, failed verification, or was refused.
+/// The caller must exit with that code and never run ungoverned.
 pub(super) fn hand_off(
     sock: &Path,
     required_ver: Option<MinServerVersion>,
@@ -244,11 +256,10 @@ pub(super) fn hand_off(
     let mut last_announced: Option<Instant> = None;
     let mut checked_pid: Option<i32> = None;
 
-    // shortcut: the wait loop has no deadline and polls `SHUTDOWN_IF_IDLE` without stopping
-    // compatible hand-offs, so continuous compatible traffic from other wrappers can keep an
-    // older server busy and starve a waiting newer-flag request indefinitely (re-announcing at
-    // most every 60 s so the wait stays visible). Upgrade this if mixed-version build traffic
-    // causes real starvation — e.g. by adding a server-side draining state or a wait deadline.
+    // shortcut: the wait loop has no deadline and does not pause compatible hand-offs, so steady
+    // traffic from other wrappers can keep an older server busy and starve a waiting request.
+    // Upgrade by adding a server draining state or a wait deadline if mixed-version traffic causes
+    // starvation.
     loop {
         let id = other_server(sock)?;
         let Some(req) = incompatible_flag(required_ver, &id.version) else {
@@ -259,7 +270,7 @@ pub(super) fn hand_off(
             return Some(exec_server_binary(&id));
         };
 
-        if supervised || id.supervised {
+        if supervised || id.supervised || server_predates_shutdown_if_idle(&id.version) {
             eprintln!(
                 "{}",
                 skew_message(id.pid, &id.version, req.flag, req.version, true)
@@ -287,7 +298,7 @@ pub(super) fn hand_off(
                 }
                 thread::sleep(SKEW_WAIT_POLL);
             }
-            RetireOutcome::Busy => {
+            RetireOutcome::Busy | RetireOutcome::TimedOut => {
                 if checked_pid != Some(id.pid) {
                     if waiting_is_unsafe(sock, id.pid) {
                         eprintln!(
@@ -594,9 +605,10 @@ mod tests {
 
     use clap::Parser;
 
-    fn req(args: &[&str], server_version: &str) -> Option<MinServerVersion> {
-        let opts = super::super::TaskOptions::try_parse_from(args).unwrap();
-        incompatible_flag(opts.required_server_version(), server_version)
+    fn required(args: &[&str]) -> Option<MinServerVersion> {
+        super::super::TaskOptions::try_parse_from(args)
+            .unwrap()
+            .required_server_version()
     }
 
     fn min(flag: &'static str, version: &'static str) -> Option<MinServerVersion> {
@@ -604,105 +616,154 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_flag_checks_versions_and_flag_forms() {
-        // Compatible requests: no newer flags.
-        assert_eq!(req(&["--cpus", "2", "--", "echo", "hi"], "0.8.0"), None);
+    fn required_server_version_maps_each_flag_and_picks_highest() {
+        // Compatible requests using only v0.8.0 flags need no minimum version.
         assert_eq!(
-            req(
-                &[
-                    "--cpus", "2", "--mem", "1G", "--class", "gate", "--", "echo"
-                ],
-                "0.8.5"
-            ),
+            required(&[
+                "--cpus", "2", "--mem", "1G", "--class", "gate", "--", "echo"
+            ]),
             None
         );
 
-        // Both `--flag value` and `--flag=value` forms.
+        // Each newer task flag maps to the release that introduced it.
         assert_eq!(
-            req(&["--container-mem", "2G", "--", "echo"], "0.8.13"),
-            min("--container-mem", "0.8.14")
-        );
-        assert_eq!(
-            req(&["--container-mem=2G", "--", "echo"], "0.8.13"),
-            min("--container-mem", "0.8.14")
-        );
-        assert_eq!(
-            req(&["--container-mem", "2G", "--", "echo"], "0.8.14"),
-            None
-        );
-        assert_eq!(req(&["--container-mem=2G", "--", "echo"], "0.9.0"), None);
-
-        // --off-cpus (0.8.6) and --unmeasured (0.8.9).
-        assert_eq!(
-            req(&["--off-cpus", "2", "--", "echo"], "0.8.5"),
+            required(&["--off-cpus", "2", "--", "echo"]),
             min("--off-cpus", "0.8.6")
         );
         assert_eq!(
-            req(&["--off-cpus=2", "--", "echo"], "0.8.5"),
-            min("--off-cpus", "0.8.6")
-        );
-        assert_eq!(req(&["--off-cpus", "2", "--", "echo"], "0.8.6"), None);
-        assert_eq!(
-            req(&["--unmeasured", "--", "echo"], "0.8.8"),
+            required(&["--unmeasured", "--", "echo"]),
             min("--unmeasured", "0.8.9")
         );
-        assert_eq!(req(&["--unmeasured", "--", "echo"], "0.8.9"), None);
-
-        // Multiple newer flags: reports the highest minimum version needed.
         assert_eq!(
-            req(
-                &[
-                    "--off-cpus",
-                    "2",
-                    "--unmeasured",
-                    "--container-mem=1G",
-                    "--",
-                    "echo"
-                ],
-                "0.8.5"
-            ),
+            required(&["--container-mem", "2G", "--", "echo"]),
+            min("--container-mem", "0.8.14")
+        );
+
+        // Multiple flags pick the highest semver numerically (0.8.14 > 0.8.9 > 0.8.6).
+        assert_eq!(
+            required(&[
+                "--off-cpus",
+                "2",
+                "--unmeasured",
+                "--container-mem",
+                "1G",
+                "--",
+                "echo"
+            ]),
             min("--container-mem", "0.8.14")
         );
         assert_eq!(
-            req(&["--off-cpus=2", "--unmeasured", "--", "echo"], "0.8.7"),
+            required(&["--off-cpus", "2", "--unmeasured", "--", "echo"]),
             min("--unmeasured", "0.8.9")
         );
+    }
 
-        // Arguments after `--` and values of other flags are ignored.
-        assert_eq!(
-            req(
-                &[
-                    "--cpus",
-                    "2",
-                    "--",
-                    "tool",
-                    "--container-mem",
-                    "2G",
-                    "--unmeasured"
-                ],
-                "0.8.0"
-            ),
-            None
-        );
-        assert_eq!(
-            req(&["--key", "--container-mem", "--", "echo"], "0.8.0"),
-            None
-        );
-        assert_eq!(req(&["--key=--container-mem", "--", "echo"], "0.8.0"), None);
+    #[test]
+    fn incompatible_flag_compares_versions_numerically_and_handles_unparsable() {
+        let off_cpus = min("--off-cpus", "0.8.6");
+        let unmeasured = min("--unmeasured", "0.8.9");
+        let container_mem = min("--container-mem", "0.8.14");
 
-        // Unknown or unparsable old version: too old only if a newer flag is used.
+        // Compatible requests stay compatible regardless of server version.
+        assert_eq!(incompatible_flag(None, "0.8.0"), None);
+
+        // Exact boundary checks.
+        assert_eq!(incompatible_flag(off_cpus, "0.8.5"), off_cpus);
+        assert_eq!(incompatible_flag(off_cpus, "0.8.6"), None);
+        assert_eq!(incompatible_flag(unmeasured, "0.8.8"), unmeasured);
+        assert_eq!(incompatible_flag(unmeasured, "0.8.9"), None);
+        assert_eq!(incompatible_flag(container_mem, "0.8.13"), container_mem);
+        assert_eq!(incompatible_flag(container_mem, "0.8.14"), None);
+        assert_eq!(incompatible_flag(container_mem, "0.9.0"), None);
+
+        // Numerical semver order, not text order ("0.8.9" < "0.8.14", "0.8.10" > "0.8.9").
+        assert_eq!(incompatible_flag(container_mem, "0.8.9"), container_mem);
+        assert_eq!(incompatible_flag(unmeasured, "0.8.10"), None);
+
+        // Unknown or unparsable server version: too old only if a newer flag is required.
         for bad_ver in ["", "garbage", "0.8", "unknown"] {
             assert_eq!(
-                req(&["--cpus", "2", "--", "echo"], bad_ver),
+                incompatible_flag(None, bad_ver),
                 None,
                 "unparsable {bad_ver:?} with no newer flag keeps hand-off"
             );
             assert_eq!(
-                req(&["--container-mem", "2G", "--", "echo"], bad_ver),
-                min("--container-mem", "0.8.14"),
+                incompatible_flag(container_mem, bad_ver),
+                container_mem,
                 "unparsable {bad_ver:?} with newer flag is treated as too old"
             );
         }
+    }
+
+    #[test]
+    fn server_predates_shutdown_if_idle_checks_version_numerically() {
+        assert!(server_predates_shutdown_if_idle("0.1.0"));
+        assert!(server_predates_shutdown_if_idle("0.1.9"));
+        assert!(!server_predates_shutdown_if_idle("0.2.0"));
+        assert!(!server_predates_shutdown_if_idle("0.8.13"));
+        assert!(!server_predates_shutdown_if_idle("0.10.0"));
+
+        // Unknown or unparsable versions do not refuse before probing; they keep waiting on timeout.
+        for bad_ver in ["", "garbage", "0.2", "unknown"] {
+            assert!(
+                !server_predates_shutdown_if_idle(bad_ver),
+                "unparsable {bad_ver:?} must not refuse before probing"
+            );
+        }
+    }
+
+    #[test]
+    fn try_retire_distinguishes_timeout_busy_refused_and_bye() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        assert_eq!(super::super::RETIRE_READ_TIMEOUT, Duration::from_secs(30));
+
+        let dir = std::env::temp_dir().join(format!("nicely-retire-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            let mut held = Vec::new();
+            for reply in [None, Some("BUSY\n"), Some("SUPERVISED\n"), Some("BYE\n")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                assert_eq!(line.trim(), "SHUTDOWN_IF_IDLE");
+                if let Some(resp) = reply {
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    held.push(stream);
+                }
+            }
+            let _ = release_rx.recv();
+        });
+
+        assert_eq!(
+            super::super::try_retire_with_timeout(&sock, Duration::from_millis(50)),
+            RetireOutcome::TimedOut
+        );
+        assert_eq!(
+            super::super::try_retire_with_timeout(&sock, Duration::from_secs(2)),
+            RetireOutcome::Busy
+        );
+        assert_eq!(
+            super::super::try_retire_with_timeout(&sock, Duration::from_secs(2)),
+            RetireOutcome::Refused
+        );
+        assert_eq!(
+            super::super::try_retire_with_timeout(&sock, Duration::from_secs(2)),
+            RetireOutcome::Retired
+        );
+
+        let _ = release_tx.send(());
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

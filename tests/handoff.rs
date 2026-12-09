@@ -690,8 +690,11 @@ fn hold(e: &Env, exe: &Path) -> Child {
     child
 }
 
+// Version-skew tests below check requests that use a CLI flag added after the running server's
+// version (such as `--container-mem`, added in 0.8.14, or `--unmeasured`, added in 0.8.9).
+
 #[test]
-fn a_busy_older_server_waits_for_idle_instead_of_handing_off_a_newer_flag() {
+fn a_busy_older_server_waits_for_idle_instead_of_handing_off_a_flag_it_predates() {
     use std::io::{BufRead, BufReader, Read};
 
     let mut e = Env::new("skew-wait");
@@ -842,7 +845,7 @@ fn waiting_for_an_older_server_proceeds_when_the_old_server_exits_on_its_own() {
 }
 
 #[test]
-fn an_older_supervised_server_refuses_a_newer_flag() {
+fn an_older_supervised_server_refuses_a_flag_it_predates() {
     let mut e = Env::new("skew-sup");
     let other = e.other.clone();
     let old_pid = serve_version(&mut e, &other, "0.8.13", &["--supervised"]);
@@ -869,17 +872,18 @@ fn an_older_supervised_server_refuses_a_newer_flag() {
 }
 
 #[test]
-fn a_descendant_of_a_busy_old_server_task_refuses_a_newer_flag_instead_of_deadlocking() {
+fn a_descendant_of_a_busy_old_server_task_refuses_a_flag_it_predates_instead_of_deadlocking() {
     let mut e = Env::new("skew-deadlock");
     let other = e.other.clone();
     let old_pid = serve_version(&mut e, &other, "0.8.13", &[]);
 
     let handoff_log = spy_exe(&e);
 
-    // Run a task under the old server that clears NICELY_PARENT — the environment variable that
-    // normally routes inner wrappers to their parent's grant socket — so the inner wrapper
-    // connects directly to the machine server instead, modelling a subprocess that scrubs its
-    // environment and then invokes a newer `nicely` with a newer flag.
+    // Normally, a nested `nicely` wrapper uses NICELY_PARENT to talk to its parent wrapper's
+    // local socket instead of the shared server. Clear NICELY_PARENT here so the inner wrapper
+    // talks directly to the shared server while its parent task is still holding a grant. That
+    // models a subprocess that scrubs its environment and runs `nicely` with a flag the older
+    // server predates.
     let inner_err = e.dir.join("inner.err");
     let inner_rc = e.dir.join("inner.rc");
     let cmd = format!(
@@ -912,16 +916,72 @@ fn a_descendant_of_a_busy_old_server_task_refuses_a_newer_flag_instead_of_deadlo
 }
 
 #[test]
-fn a_server_ignoring_shutdown_if_idle_refuses_a_newer_flag() {
-    use std::io::{BufRead, BufReader};
+fn a_server_predating_shutdown_if_idle_refuses_without_probing() {
+    use std::io;
     use std::os::unix::net::UnixListener;
-    use std::sync::mpsc;
 
-    let mut e = Env::new("skew-ignore");
+    let mut e = Env::new("skew-pre-retire");
     let sock = e.dir.join("s");
     let listener = UnixListener::bind(&sock).unwrap();
 
     // Dummy live process whose PID appears in server.json; Env::drop kills and reaps it.
+    let dummy = Command::new("sleep")
+        .arg("60")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let old_pid = dummy.id() as i32;
+    e.server = Some(dummy);
+
+    fs::create_dir_all(e.dir.join("nicely")).unwrap();
+    let id = serde_json::json!({
+        "pid": old_pid,
+        "version": "0.1.0",
+        "protocol": 1,
+        "exe": e.other.display().to_string(),
+        "sock": sock.display().to_string(),
+    });
+    fs::write(e.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    let handoff_log = spy_exe(&e);
+
+    let out = e
+        .nicely(
+            Path::new(NICELY),
+            &["--cpus", "1", "--container-mem", "1G", "--", "touch", "ran"],
+        )
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(76), "{out:?}");
+    assert!(!e.dir.join("ran").exists(), "command must not run");
+    assert!(!handoff_log.exists(), "old binary must never receive argv");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        format!(
+            "nicely: server {old_pid} is 0.1.0, older than this request needs (--container-mem ≥ 0.8.14); refusing"
+        )
+    );
+
+    // The wrapper decided from the server's version alone and sent no SHUTDOWN_IF_IDLE probe.
+    listener.set_nonblocking(true).unwrap();
+    let accept_err = listener
+        .accept()
+        .expect_err("wrapper must not connect to a pre-0.2.0 server");
+    assert_eq!(accept_err.kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn a_slow_shutdown_if_idle_reply_keeps_waiting_instead_of_refusing() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    let mut e = Env::new("skew-slow");
+    let sock = e.dir.join("s");
+    let id_path = e.dir.join("nicely/server.json");
+    let listener = UnixListener::bind(&sock).unwrap();
+
     let dummy = Command::new("sleep")
         .arg("60")
         .stdout(Stdio::null())
@@ -939,44 +999,96 @@ fn a_server_ignoring_shutdown_if_idle_refuses_a_newer_flag() {
         "exe": e.other.display().to_string(),
         "sock": sock.display().to_string(),
     });
-    fs::write(e.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    fs::write(&id_path, id.to_string()).unwrap();
     let handoff_log = spy_exe(&e);
 
-    // Model an older server that parses `SHUTDOWN_IF_IDLE` as an unknown frame and drops it
-    // silently without replying or closing the connection (see `src/engine/session.rs`).
-    let (done_tx, done_rx) = mpsc::channel::<()>();
+    // Model a loaded 0.8.13 server: the first SHUTDOWN_IF_IDLE probe times out without a reply,
+    // subsequent probes reply BUSY while busy, and once unblocked it removes its socket and
+    // replies BYE so the wrapper can replace it.
+    let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+    let srv_sock = sock.clone();
+    let srv_id_path = id_path.clone();
     let srv = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "SHUTDOWN_IF_IDLE");
-        let _ = done_rx.recv();
+        let mut held = Vec::new();
+        let mut timed_out_once = false;
+        let mut unblocked = false;
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            match line.trim() {
+                "SHUTDOWN_IF_IDLE" => {
+                    if !timed_out_once {
+                        timed_out_once = true;
+                        held.push(stream);
+                        continue;
+                    }
+                    if !unblocked && unblock_rx.try_recv().is_ok() {
+                        unblocked = true;
+                    }
+                    if unblocked {
+                        let _ = fs::remove_file(&srv_sock);
+                        let _ = fs::remove_file(&srv_id_path);
+                        let _ = stream.write_all(b"BYE\n");
+                        break;
+                    }
+                    let _ = stream.write_all(b"BUSY\n");
+                }
+                "WATCH" => {
+                    let _ =
+                        stream.write_all(b"{\"snapshot\":{\"supervised\":false,\"running\":[]}}\n");
+                }
+                other => panic!("unexpected probe frame: {other:?}"),
+            }
+        }
     });
 
-    let t0 = Instant::now();
-    let out = e
+    let mut waiter = e
         .nicely(
             Path::new(NICELY),
-            &["--cpus", "1", "--container-mem", "1G", "--", "touch", "ran"],
+            &[
+                "--cpus",
+                "1",
+                "--container-mem",
+                "1G",
+                "--",
+                "echo",
+                "ran-after-slow-reply",
+            ],
         )
-        .output()
+        .env("NICELY_TEST_RETIRE_MS", "50")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let elapsed = t0.elapsed();
-    let _ = done_tx.send(());
+
+    let mut err_reader = BufReader::new(waiter.stderr.take().unwrap());
+    let mut first_line = String::new();
+    err_reader.read_line(&mut first_line).unwrap();
+    assert_eq!(
+        first_line.trim(),
+        format!(
+            "nicely: server {old_pid} is 0.8.13, older than this request needs (--container-mem ≥ 0.8.14); waiting for it to go idle to replace it"
+        ),
+        "slow reply must keep waiting rather than refuse: {first_line:?}"
+    );
+
+    unblock_tx.send(()).unwrap();
     srv.join().unwrap();
 
-    assert_eq!(out.status.code(), Some(76), "{out:?}");
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "probe should refuse promptly after short read timeout, took {elapsed:?}"
-    );
-    assert!(!e.dir.join("ran").exists(), "command must not run");
-    assert!(!handoff_log.exists(), "old binary must never receive argv");
+    let mut rest_err = String::new();
+    err_reader.read_to_string(&mut rest_err).unwrap();
+    let out = waiter.wait_with_output().unwrap();
+    assert!(out.status.success(), "rest stderr: {rest_err}");
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim(),
-        format!(
-            "nicely: server {old_pid} is 0.8.13, older than this request needs (--container-mem ≥ 0.8.14); refusing"
-        )
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "ran-after-slow-reply"
     );
+    assert!(rest_err.trim().is_empty(), "extra stderr: {rest_err:?}");
+    assert!(!handoff_log.exists(), "old binary must never receive argv");
+    let new_id = e.identity().expect("replacement server identity");
+    assert_ne!(new_id["pid"], old_pid);
+    assert_eq!(new_id["exe"], canonical(Path::new(NICELY)));
 }

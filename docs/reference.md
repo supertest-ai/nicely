@@ -464,7 +464,7 @@ copy into its prompt, without writing any files.
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
-| `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, unsupported `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call). |
+| `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call). |
 | `127` | Wrapped command could not be executed or spawned. |
 | `128 + sig` | Command terminated by signal `sig` (memory cap kills exit `137` if the command returned `0`, otherwise preserve its nonzero exit code). |
 

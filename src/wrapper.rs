@@ -480,9 +480,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                                 Ok(s) => s,
                                 Err(rc) => return rc,
                             };
-                            // The replacement server may be a different `nicely` binary: hand this
-                            // request off to that binary if compatible, or wait to retire it (or
-                            // exit 76) if the server is older than a CLI flag used in this request.
+                            // The replacement server may be a different `nicely` binary. If it
+                            // supports every flag in this request, hand off to it. Otherwise wait
+                            // for it to go idle so we can replace it, or exit 76 (EX_PROTOCOL:
+                            // server too old and cannot safely be replaced).
                             if other_server(&target).is_some() {
                                 drop(s);
                                 if let Some(rc) = hand_off(&target, required_ver, supervised) {
@@ -944,31 +945,46 @@ pub fn took_over(sock: &Path) -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RetireOutcome {
     /// Server replied `BYE` and released its lock.
     Retired,
     /// Server replied `BUSY`: tasks or other clients are still active.
     Busy,
+    /// Read timed out before the server replied (for example, a heavily loaded server).
+    TimedOut,
     /// Could not connect or peer closed without a reply (server exiting or gone).
     Disconnected,
-    /// Server refused permanently (`SUPERVISED` or a version that doesn't know `SHUTDOWN_IF_IDLE`).
+    /// Server refused permanently (`SUPERVISED` or another unexpected reply).
     Refused,
 }
 
-/// Read timeout for the `SHUTDOWN_IF_IDLE` probe. Short enough that a pre-`SHUTDOWN_IF_IDLE`
-/// server (which drops unknown frames silently without replying) resolves to
-/// [`RetireOutcome::Refused`] promptly rather than stalling the caller.
-const RETIRE_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const RETIRE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn retire_read_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("NICELY_TEST_RETIRE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    RETIRE_READ_TIMEOUT
+}
 
 /// Sends `SHUTDOWN_IF_IDLE` to the server on `sock`. If the server replies `BYE`, waits for its
 /// process to exit and release `<sock>.lock` before returning [`RetireOutcome::Retired`].
-/// Returns [`RetireOutcome::Refused`] on `SUPERVISED`, any unknown reply, or a read timeout
-/// (servers that predate `SHUTDOWN_IF_IDLE` drop unknown frames without replying).
+/// Returns [`RetireOutcome::TimedOut`] when the read times out so callers can keep waiting on a
+/// loaded server, and [`RetireOutcome::Refused`] on `SUPERVISED` or any unknown reply.
 pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
+    try_retire_with_timeout(sock, retire_read_timeout())
+}
+
+fn try_retire_with_timeout(sock: &Path, timeout: Duration) -> RetireOutcome {
     let Ok(mut s) = UnixStream::connect(sock) else {
         return RetireOutcome::Disconnected;
     };
-    let _ = s.set_read_timeout(Some(RETIRE_READ_TIMEOUT));
+    let _ = s.set_read_timeout(Some(timeout));
     if writeln!(s, "SHUTDOWN_IF_IDLE").is_err() {
         return RetireOutcome::Disconnected;
     }
@@ -982,7 +998,7 @@ pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ) =>
         {
-            return RetireOutcome::Refused;
+            return RetireOutcome::TimedOut;
         }
         Err(_) => return RetireOutcome::Disconnected,
     }
@@ -1400,10 +1416,13 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result
     }
 }
 
-/// Starts a server via [`start_server`] when none is listening. If a different binary ends up
-/// serving the socket, hands off to it — unless this wrapper was already handed off once (to
-/// prevent a hand-off loop) or that server is older than a CLI flag in `required_ver` (in which
-/// case returns [`AutostartOutcome::Retry`] so the caller loops back through [`hand_off`]).
+/// Starts a server via [`start_server`] when none is listening.
+///
+/// If another binary won the race and now serves the socket, this wrapper normally hands off to
+/// it. Two cases skip hand-off: if `handed` is true, we already handed off once and connect
+/// directly to avoid a loop; if the winning server is older than `required_ver`, we return
+/// [`AutostartOutcome::Retry`] so the caller goes back through [`hand_off`] to wait, replace, or
+/// refuse.
 fn autostart(
     sock: &Path,
     handed: bool,
