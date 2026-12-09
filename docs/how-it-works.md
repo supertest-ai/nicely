@@ -65,23 +65,31 @@ until it exits:
   signals surviving group members with `SIGTERM` before reaping (`waitid(WNOWAIT)`).
 
   The wrapper transfers controlling-terminal foreground ownership to `CMD`'s process group
-  (masking `SIGTTOU`) before `exec` only when it owns the foreground alone:
-  `tcgetpgrp(/dev/tty) == getpgrp()` and fds 0, 1, and 2 are all that controlling terminal. This
-  keeps interactive tools and PTY-backed runners from stopping on `SIGTTIN`/`SIGTTOU` when they
-  read stdin or call `tcsetattr`. Foreground ownership is restored on every exit path, including
-  when the wrapper itself is signalled. When the wrapper is in the background, has no controlling
-  terminal, or has any standard descriptor piped or redirected (such as `nicely … | less` or
-  `> out.log`), the terminal is never taken; sibling pipeline stages keep the foreground. Known
-  limit: with redirected output or input, a `CMD` that reads `/dev/tty` directly can still stop
-  on `SIGTTIN`.
+  (masking `SIGTTOU`) before `exec` only when it is the foreground job on its own: the wrapper is
+  its own process-group leader (`getpgrp() == getpid()`), that process group owns the controlling
+  terminal's foreground (`tcgetpgrp(/dev/tty) == getpgrp()`), and all three standard descriptors
+  (0, 1, and 2) refer to that controlling terminal. This keeps interactive tools and PTY-backed
+  runners from stopping on `SIGTTIN`/`SIGTTOU` when they read stdin or call `tcsetattr`.
+  Foreground ownership is restored on every exit path, including when the wrapper itself is
+  signalled. When the wrapper is in the background, has no controlling terminal, shares its
+  parent's process group (such as a nested `nicely` under a non-`exec` parent or recipes under
+  `make -j`), or has any standard descriptor piped or redirected (such as `nicely … | less` or
+  `> out.log`), the terminal is never taken; sibling processes in the enclosing group keep the
+  foreground and `Ctrl-Z` stops the enclosing job. Known limit: when any standard descriptor is
+  redirected or piped (for example stdout redirected to a file while stdin remains on the
+  terminal), or when a wrapper shares its parent's process group, a `CMD` that reads from stdin or
+  `/dev/tty` or calls `tcsetattr` on a descriptor attached to the controlling terminal can still
+  stop on `SIGTTIN`/`SIGTTOU`.
 
-  Stop mirroring (`waitid(WSTOPPED)` → restore foreground → `SIGSTOP`, then re-transfer if still
-  owned and `SIGCONT` the group on resume) is enabled only when the terminal was transferred and
-  a job-control parent in the same session can resume the wrapper (`getsid(0) != getpid()`,
-  `getsid(getppid()) == getsid(0)`, and `getpgid(getppid()) != getpgrp()`). Session-leader
-  wrappers (such as under a `setsid`'d agent PTY) and non-TTY/redirected wrappers keep the
-  `WEXITED`-only wait so an external `SIGSTOP`/`SIGCONT` on `CMD` cannot leave the wrapper
-  stopped forever.
+  When the wrapper transfers foreground ownership and a job-control parent in the same session can
+  resume it (`getsid(0) != getpid()`, `getsid(getppid()) == getsid(0)`, and
+  `getpgid(getppid()) != getpgrp()`), the wrapper also forwards job-control stops to that parent.
+  It waits with `waitid(WSTOPPED)`; if `CMD` stops, it restores foreground ownership and stops
+  itself with `SIGSTOP` so the parent shell regains control. On `SIGCONT`, it re-transfers
+  foreground ownership if it still owns the terminal and sends `SIGCONT` to `CMD`'s process group.
+  Session-leader wrappers (such as under a `setsid`'d PTY) and wrappers that do not transfer
+  foreground ownership use a `WEXITED`-only wait so an external `SIGSTOP`/`SIGCONT` on `CMD`
+  cannot leave the wrapper stopped forever.
 
 - **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
   Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` to the task's process group

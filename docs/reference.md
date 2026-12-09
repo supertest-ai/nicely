@@ -169,7 +169,7 @@ Limits:
 
 **Process group, signals, and controlling terminal:** when governing is on, `nicely` runs `CMD` in
 its own process group and handles signal forwarding, controlling-terminal foreground transfer, and
-job-control stop mirroring as described in
+job-control stop forwarding as described in
 [Enforcement and crash recovery](how-it-works.md#1-enforcement-and-crash-recovery).
 
 **When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
