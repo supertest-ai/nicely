@@ -238,8 +238,9 @@ must neither starve forever nor silently block the whole queue from the moment i
 - **Caps and watchdog:** A job is never killed for exceeding a booking the machine could not hold.
   When running alone, its client memory cap (`hard_cap_mb`, macOS watchdog, and Linux scope) and its
   container `--memory` flag are computed from what it **asked** for at its lowest width
-  (`cap_mb(asked)`), not from the clamped grant. On Linux with a hard cgroup memory ceiling, the task
-  slice `MemoryMax` is additionally bounded by that ceiling.
+  (`cap_mb(asked)`), not from the clamped grant. On Linux with a hard cgroup memory ceiling, those
+  caps (slice `MemoryMax`, scope/watchdog cap, and `NICELY_CONTAINER_ARGS --memory`) are
+  additionally bounded by that ceiling.
 - **Hard-ceiling hosts (Linux refusal):** On a Linux host with a hard cgroup v2 `memory.max` ceiling
   (where the default budget is 75% of `min(physical RAM, ceiling)`), the server also checks the
   lowest-width host booking against the ceiling itself:

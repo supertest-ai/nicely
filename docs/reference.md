@@ -52,7 +52,7 @@ alone_grace_s = 600                               # seconds an oversize job wait
 **Oversize run-alone grace (`alone_grace_s`):**
 
 1. `--alone-grace SECS` on `nicely serve`, if passed.
-2. Otherwise `NICELY_ALONE_GRACE_S` in the server's environment, if set and valid.
+2. Otherwise `NICELY_ALONE_GRACE_S` in the server's environment, if set (an invalid value is a usage error and exits `64`).
 3. Otherwise `alone_grace_s` in `config.toml`, if set.
 4. Otherwise `600` seconds (10 minutes).
 
@@ -489,7 +489,7 @@ copy into its prompt, without writing any files.
 |---|---|---|
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
 | `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
-| `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`). |
+| `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`; an invalid value exits `64`). |
 | `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
