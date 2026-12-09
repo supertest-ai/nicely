@@ -188,6 +188,22 @@ pub fn container_budget_from_vm_mb(vm_mem_mb: usize) -> usize {
     vm_mem_mb.saturating_mul(CONTAINER_BUDGET_NUM) / CONTAINER_BUDGET_DEN
 }
 
+/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` minus any
+/// container VM reservation (macOS Docker VM RAM is already taken from the host).
+/// An explicit `--mem-budget` always wins.
+pub fn default_mem_budget_mb(
+    phys_mb: usize,
+    ceiling_limit_mb: Option<usize>,
+    container_vm_mem_mb: Option<usize>,
+    explicit_budget_mb: Option<usize>,
+) -> usize {
+    explicit_budget_mb.unwrap_or_else(|| {
+        let cap = ceiling_limit_mb.map_or(phys_mb, |limit| phys_mb.min(limit));
+        let host_mb = cap.saturating_sub(container_vm_mem_mb.unwrap_or(0));
+        host_mb.saturating_mul(3) / 4
+    })
+}
+
 /// Why a waiting task is blocked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

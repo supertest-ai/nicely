@@ -446,7 +446,7 @@ fn task_decide_input(
         credit,
         free_mc,
         free_mem_mb,
-        mem_budget_mb: w.config.mem_budget_mb,
+        mem_budget_mb: w.mem_budget_mb(),
         behind,
         hist_cap: t.want.hist_cap,
         hist_peak_mc: t.want.hist_peak_mc,
@@ -463,14 +463,14 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
     };
     let free_cpu = w.free_mc();
     let free_mem = w.free_mem_mb();
-    let cbudget = w.container_budget_mb();
+    let container_budget = w.container_budget_mb();
     let reserved_cmem = w.reserved_container_mem_mb();
     w.tasks
         .values()
         .filter(|t| {
             t.grant.is_none()
                 && !t.done
-                && container_mem_fits(cbudget, reserved_cmem, t.want.container_mem_mb)
+                && container_mem_fits(container_budget, reserved_cmem, t.want.container_mem_mb)
         })
         .any(|t| {
             let mut input = task_decide_input(w, t, policy, free_cpu, free_mem, 0, None);
@@ -581,21 +581,21 @@ fn shortfall_for_task(
         });
     }
     let cmem = t.want.container_mem_mb;
-    if let Some(cbudget) = w.container_budget_mb()
-        && !container_mem_fits(Some(cbudget), reserved_cmem, cmem)
+    if let Some(container_budget) = w.container_budget_mb()
+        && !container_mem_fits(Some(container_budget), reserved_cmem, cmem)
     {
-        let cfree = cbudget.saturating_sub(reserved_cmem);
-        return Some(if cmem > cbudget {
+        let cfree = container_budget.saturating_sub(reserved_cmem);
+        return Some(if cmem > container_budget {
             (
                 BlockReason::ContainerMem,
                 format!(
-                    "needs {cmem} MB container mem (exceeds {cbudget} MB container budget; waiting for other container tasks)"
+                    "needs {cmem} MB container mem (exceeds {container_budget} MB container budget; waiting for other container tasks)"
                 ),
             )
         } else {
             (
                 BlockReason::ContainerMem,
-                format!("needs {cmem} MB container mem, {cfree} free of {cbudget} MB"),
+                format!("needs {cmem} MB container mem, {cfree} free of {container_budget} MB"),
             )
         });
     }

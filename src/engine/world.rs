@@ -539,10 +539,22 @@ impl WorldState {
     pub fn new(config: EngineConfig, start_wall_ms: u64) -> Self {
         let ctl = Ctl::from_config(&config);
         let pool_cpus = config.cpus_nominal;
+        let init_mem_budget = if !config.mem_budget_explicit
+            && let Some(phys_mb) = config.mem_phys_mb
+        {
+            crate::engine::types::default_mem_budget_mb(
+                phys_mb,
+                config.mem_ceiling_mb,
+                config.container_vm_mem_mb,
+                None,
+            )
+        } else {
+            config.mem_budget_mb
+        };
         let init_avail = if config.initial_mem_avail_mb > 0 {
             config.initial_mem_avail_mb
         } else {
-            config.mem_budget_mb
+            init_mem_budget
         };
         let mut machine = MachineFacts::initial(init_avail);
         machine.mem_ceiling_mb = config.mem_ceiling_mb;
@@ -635,8 +647,23 @@ impl WorldState {
     }
 
     /// Current host memory budget (MB).
+    ///
+    /// When `--mem-budget` was not explicit and host physical RAM is known, follows the current
+    /// machine facts (`3/4 * (min(phys_mb, ceiling) - container_vm_mem_mb)`). Otherwise stays
+    /// fixed at `config.mem_budget_mb`.
     pub fn mem_budget_mb(&self) -> usize {
-        self.config.mem_budget_mb
+        if !self.config.mem_budget_explicit
+            && let Some(phys_mb) = self.config.mem_phys_mb
+        {
+            crate::engine::types::default_mem_budget_mb(
+                phys_mb,
+                self.machine.mem_ceiling_mb,
+                self.machine.container_vm_mem_mb,
+                None,
+            )
+        } else {
+            self.config.mem_budget_mb
+        }
     }
 
     /// Free memory available for new grants (MB), respecting memory backstop and OS available RAM.
@@ -647,7 +674,7 @@ impl WorldState {
         if self.machine.mem_pressure && reserved > 0 {
             return 0;
         }
-        let budget_free = self.config.mem_budget_mb.saturating_sub(reserved);
+        let budget_free = self.mem_budget_mb().saturating_sub(reserved);
         budget_free.min(self.machine.mem_avail_mb)
     }
 
@@ -678,6 +705,12 @@ impl WorldState {
                 .pending_task_cancellations()
                 .filter(|&(_, _, cmem)| cmem > 0)
                 .count()
+    }
+
+    /// Books involuntary host-memory overshoot when a live budget refresh drops below
+    /// already-running reservations (never called during admission).
+    fn sync_mem_debt(&mut self) {
+        self.mem_debt_mb = self.reserved_mem_mb().saturating_sub(self.mem_budget_mb());
     }
 
     /// Books involuntary container-memory overshoot when a live budget refresh drops below
@@ -717,6 +750,10 @@ impl WorldState {
             .saturating_sub(self.pool_mc().max(0) as u64);
         if self.debt_mc > over_pool {
             self.debt_mc = over_pool;
+        }
+        let over_mem = self.reserved_mem_mb().saturating_sub(self.mem_budget_mb());
+        if self.mem_debt_mb > over_mem {
+            self.mem_debt_mb = over_mem;
         }
         match self.container_budget_mb() {
             Some(budget) if self.granted_container_mem_count() > 1 => {
@@ -1247,12 +1284,16 @@ impl WorldState {
         self.machine.yielding_cores = yielding;
         self.machine.outside_ema += self.ctl.ema_alpha
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
+        let prev_mem_budget = self.mem_budget_mb();
+        let prev_container_budget = self.container_budget_mb();
         self.machine.mem_avail_mb = sample.mem_avail_mb;
         self.machine.mem_ceiling_mb = sample.mem_ceiling_mb;
-        let prev_cbudget = self.container_budget_mb();
         self.machine.container_vm_mem_mb = sample.container_vm_mem_mb;
-        if self.container_budget_mb() != prev_cbudget {
+        if self.container_budget_mb() != prev_container_budget {
             self.sync_container_mem_debt();
+        }
+        if self.mem_budget_mb() != prev_mem_budget {
+            self.sync_mem_debt();
         }
         self.machine.mem_pressure = sample.mem_pressure;
         self.machine.pressure_label = sample.pressure_label;
@@ -1520,13 +1561,14 @@ impl WorldState {
                 self.debt_mc
             ));
         }
-        if self.reserved_mem_mb() > self.config.mem_budget_mb {
+        let allowed_mem = self.mem_budget_mb().saturating_add(self.mem_debt_mb);
+        if self.reserved_mem_mb() > allowed_mem {
             return Err("granted memory exceeds the configured budget".into());
         }
-        if let Some(cbudget) = self.container_budget_mb() {
-            let creserved = self.reserved_container_mem_mb();
-            let allowed = cbudget.saturating_add(self.container_mem_debt_mb);
-            if creserved > allowed && self.granted_container_mem_count() > 1 {
+        if let Some(container_budget) = self.container_budget_mb() {
+            let container_reserved = self.reserved_container_mem_mb();
+            let allowed = container_budget.saturating_add(self.container_mem_debt_mb);
+            if container_reserved > allowed && self.granted_container_mem_count() > 1 {
                 return Err("granted container memory exceeds the configured budget".into());
             }
         }

@@ -36,19 +36,22 @@ pub fn assert_safety_invariants(
         w.config.reserve,
         w.debt_mc
     );
+    let mem_budget = w.mem_budget_mb();
+    let allowed_mem = mem_budget.saturating_add(w.mem_debt_mb);
     assert!(
-        w.reserved_mem_mb() <= w.config.mem_budget_mb,
-        "memory conservation violated: reserved={} > budget={}",
+        w.reserved_mem_mb() <= allowed_mem,
+        "memory conservation violated: reserved={} > budget={} (+ debt={})",
         w.reserved_mem_mb(),
-        w.config.mem_budget_mb
+        mem_budget,
+        w.mem_debt_mb
     );
-    if let Some(cbudget) = w.container_budget_mb() {
-        let creserved = w.reserved_container_mem_mb();
+    if let Some(container_budget) = w.container_budget_mb() {
+        let container_reserved = w.reserved_container_mem_mb();
         let ccount = w.granted_container_mem_count();
-        let allowed = cbudget.saturating_add(w.container_mem_debt_mb);
+        let allowed = container_budget.saturating_add(w.container_mem_debt_mb);
         assert!(
-            creserved <= allowed || ccount <= 1,
-            "container memory conservation violated: reserved={creserved} > budget={cbudget} (+ debt={}) with {ccount} cmem tasks",
+            container_reserved <= allowed || ccount <= 1,
+            "container memory conservation violated: reserved={container_reserved} > budget={container_budget} (+ debt={}) with {ccount} cmem tasks",
             w.container_mem_debt_mb
         );
     }
@@ -187,12 +190,18 @@ enum Action {
         op_idx: usize,
         partial: bool,
         fail: bool,
+        sample_vm_mb: Option<usize>,
     },
     Tick {
         busy_mc: u64,
         mem_pressure: bool,
+        sample_vm_mb: Option<usize>,
     },
     BogusOpResult,
+}
+
+fn vm_mb_strategy() -> impl Strategy<Value = Option<usize>> {
+    prop_oneof![Just(None), Just(Some(2_000usize)), Just(Some(4_000usize))]
 }
 
 fn class_strategy() -> impl Strategy<Value = PriorityClass> {
@@ -225,10 +234,19 @@ fn action_strategy() -> impl Strategy<Value = Action> {
             .prop_map(|(want, class, nest_under_idx)| Action::OpenLease { want, class, nest_under_idx }),
         2 => (0usize..12).prop_map(|conn_idx| Action::SendDone { conn_idx }),
         3 => (0usize..12).prop_map(|conn_idx| Action::CloseConn { conn_idx }),
-        6 => (0usize..8, any::<bool>(), prop::bool::weighted(0.15))
-            .prop_map(|(op_idx, partial, fail)| Action::SettlePendingOp { op_idx, partial, fail }),
-        2 => (0u64..=8_000, prop::bool::weighted(0.1))
-            .prop_map(|(busy_mc, mem_pressure)| Action::Tick { busy_mc, mem_pressure }),
+        6 => (0usize..8, any::<bool>(), prop::bool::weighted(0.15), vm_mb_strategy())
+            .prop_map(|(op_idx, partial, fail, sample_vm_mb)| Action::SettlePendingOp {
+                op_idx,
+                partial,
+                fail,
+                sample_vm_mb,
+            }),
+        2 => (0u64..=8_000, prop::bool::weighted(0.1), vm_mb_strategy())
+            .prop_map(|(busy_mc, mem_pressure, sample_vm_mb)| Action::Tick {
+                busy_mc,
+                mem_pressure,
+                sample_vm_mb,
+            }),
         1 => Just(Action::BogusOpResult),
     ]
 }
@@ -242,14 +260,24 @@ proptest! {
         pool in 1usize..=6,
         reserve in 0usize..=2,
         fractional in any::<bool>(),
-        container_vm_mb in prop::option::of(Just(4_000usize)),
+        explicit_mem_budget in any::<bool>(),
+        container_vm_mb in vm_mb_strategy(),
         actions in prop::collection::vec(action_strategy(), 10..60),
     ) {
         let sched = [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group][sched_idx];
-        let mut cfg = EngineConfig::new(pool, 4_000);
+        let phys_mb = 8_000usize;
+        let init_budget = crate::engine::types::default_mem_budget_mb(
+            phys_mb,
+            None,
+            container_vm_mb,
+            explicit_mem_budget.then_some(4_000),
+        );
+        let mut cfg = EngineConfig::new(pool, init_budget);
         cfg.sched = sched;
         cfg.reserve = reserve;
         cfg.charge_rule = if fractional { ChargeRule::V1Peak } else { ChargeRule::V0Whole };
+        cfg.mem_phys_mb = Some(phys_mb);
+        cfg.mem_budget_explicit = explicit_mem_budget;
         cfg.container_vm_mem_mb = container_vm_mb;
         cfg.idle_exit_s = 0; // disable idle exit during fuzzing
         let start_wall = 1_700_000_000_000u64;
@@ -359,7 +387,7 @@ proptest! {
                         push_step(&mut state, WireKind::ConnClosed { conn }, 5);
                     }
                 }
-                Action::SettlePendingOp { op_idx, partial, fail } => {
+                Action::SettlePendingOp { op_idx, partial, fail, sample_vm_mb } => {
                     let ops: Vec<(OpId, PendingOp)> = state
                         .world
                         .pending_ops
@@ -402,9 +430,9 @@ proptest! {
                                         ours_mc: 500,
                                         yielding_mc: 0,
                                         per_root: vec![],
-                                        mem_avail_mb: 4_000,
+                                        mem_avail_mb: 6_000,
                                         mem_ceiling_mb: None,
-                                        container_vm_mem_mb: container_vm_mb,
+                                        container_vm_mem_mb: sample_vm_mb,
                                         mem_pressure: false,
                                         pressure_label: "normal".into(),
                                         load1: 0.5,
@@ -421,7 +449,7 @@ proptest! {
                         push_step(&mut state, kind, 10);
                     }
                 }
-                Action::Tick { busy_mc, mem_pressure } => {
+                Action::Tick { busy_mc, mem_pressure, sample_vm_mb } => {
                     push_step(&mut state, WireKind::Tick, 1_000);
                     if let Some(op) = state.world.last_sample_op {
                         let ours_mc = state.world.total_root_charge_mc().min(busy_mc);
@@ -435,9 +463,9 @@ proptest! {
                                     ours_mc,
                                     yielding_mc: 0,
                                     per_root: vec![],
-                                    mem_avail_mb: if mem_pressure { 0 } else { 4_000 },
+                                    mem_avail_mb: if mem_pressure { 0 } else { 6_000 },
                                     mem_ceiling_mb: None,
-                                    container_vm_mem_mb: container_vm_mb,
+                                    container_vm_mem_mb: sample_vm_mb,
                                     mem_pressure,
                                     pressure_label: if mem_pressure {
                                         "warn".into()

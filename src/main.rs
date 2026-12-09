@@ -776,6 +776,8 @@ fn main() {
                 exit(64);
             }
             cfg.initial_mem_avail_mb = avail_mb;
+            cfg.mem_phys_mb = Some(phys_mb);
+            cfg.mem_budget_explicit = options.mem_budget.is_some();
             cfg.mem_ceiling_cgroup = ceiling.as_ref().map(|c| c.cgroup.clone());
             cfg.mem_ceiling_mb = ceiling_limit_mb;
             cfg.container_vm_mem_mb = container_vm.vm_mem_mb();

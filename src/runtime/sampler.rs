@@ -1067,21 +1067,7 @@ impl ContainerVmProbe {
     }
 }
 
-/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` minus any
-/// container VM reservation (macOS Docker VM RAM is already taken from the host).
-/// An explicit `--mem-budget` always wins.
-pub fn default_mem_budget_mb(
-    phys_mb: usize,
-    ceiling_limit_mb: Option<usize>,
-    container_vm_mem_mb: Option<usize>,
-    explicit_budget_mb: Option<usize>,
-) -> usize {
-    explicit_budget_mb.unwrap_or_else(|| {
-        let cap = ceiling_limit_mb.map_or(phys_mb, |limit| phys_mb.min(limit));
-        let host_mb = cap.saturating_sub(container_vm_mem_mb.unwrap_or(0));
-        host_mb * 3 / 4
-    })
-}
+pub use crate::engine::types::default_mem_budget_mb;
 
 /// Returns true when available memory is below the 20% scarcity reserve on either the host
 /// (`MemAvailable < 20%` of `MemTotal`) or the ceiling cgroup (`ceiling_avail < 20%` of
