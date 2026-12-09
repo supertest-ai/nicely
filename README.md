@@ -187,7 +187,7 @@ runs the request through the server's binary instead. With `supervised = true`, 
 to bring it back, then runs ungoverned. At start, `serve --supervised` takes over from an idle
 server a wrapper or `nicely ensure` started; if that server is busy it exits 75, and the
 supervisor's restart tries again. Upgrade by restarting the unit: a task still queued asks the
-server that replaces it (up to 3 times), so it keeps its turn instead of failing. A running task
+server that replaces it (up to 3 times), joining its queue afresh instead of failing. A running task
 carries on, uncounted until it ends.
 
 Linux, as a systemd user unit (`~/.config/systemd/user/nicely.service`, then
