@@ -1056,5 +1056,34 @@ mod tests {
             )),
             "expected full 7000 MB client + 2000 MB cmem_host under fixed 12000 MB budget: {effects:?}"
         );
+        // Task `b` carries container_mem_per_worker_mb=600 through events conversion and books
+        // client(8)=1000 MB + C(8)=300+600*8=5100 MB (fits 6144 MB VM and 12000 MB host).
+        assert!(
+            packets.iter().any(|p| matches!(
+                &p.kind,
+                WireKind::Frame {
+                    frame: ClientFrame::Want(w),
+                    ..
+                } if w.task == "b"
+                    && w.container_mem_mb == 300
+                    && w.container_mem_per_worker_mb == 600
+            )),
+            "expected converted WantFrame for task b to carry container_mem_per_worker_mb=600"
+        );
+        assert!(
+            effects.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    frame: crate::engine::wire::ServerFrame::GrantTask {
+                        cpus: 8,
+                        mem_mb: 1_000,
+                        cmem_host_mb: 5_100,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "expected task b replay grant with client 1000 MB + C(8) 5100 MB: {effects:?}"
+        );
     }
 }

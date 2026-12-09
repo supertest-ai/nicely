@@ -189,10 +189,40 @@ pub(crate) fn mem_for(w: &Want, cpus: usize) -> usize {
         .saturating_add(cpus.saturating_mul(w.mem_per_worker))
 }
 
+/// Effective memory-booking width for `want` at granted/candidate `cpus` under `policy`.
+///
+/// When the pool is shrunk below `cpu_min`, memory stays at the declared floor
+/// `min(cpu_min, nominal [+ credit])` (FIFO includes interactive credit; EASY/group uses
+/// `nominal` alone) so tools that ignore a narrowed `{cpus}` do not OOM.
+pub fn mem_width(
+    want: &Want,
+    policy: PolicyBounds,
+    nominal: usize,
+    credit: usize,
+    cpus: usize,
+) -> usize {
+    let cap = match policy {
+        PolicyBounds::Fifo => nominal.saturating_add(credit),
+        PolicyBounds::EasyOrGroup => nominal,
+    };
+    let floor = want.cpu_min.min(cap).max(1);
+    cpus.max(floor)
+}
+
+/// Effective memory-booking width for `inp` at granted/candidate `cpus`.
+pub fn mem_width_for(inp: &DecideInput, cpus: usize) -> usize {
+    mem_width(&inp.want, inp.policy, inp.nominal, inp.credit, cpus)
+}
+
 /// Declared container memory (MB) at width `cpus`: `C(w) = cmem_host_mb + cmem_host_per_worker_mb * w`.
 pub fn cmem_for(inp: &DecideInput, cpus: usize) -> usize {
     inp.cmem_host_mb
         .saturating_add(cpus.saturating_mul(inp.cmem_host_per_worker_mb))
+}
+
+/// Container memory (MB) booked at the effective memory width for `inp` at `cpus`.
+pub fn cmem_at_mem_width(inp: &DecideInput, cpus: usize) -> usize {
+    cmem_for(inp, mem_width_for(inp, cpus))
 }
 
 fn cmem_vm_for(inp: &DecideInput, cpus: usize) -> usize {
@@ -268,7 +298,7 @@ fn max_workers_for_vm(inp: &DecideInput) -> Option<usize> {
 pub fn fifo_clamped(inp: &DecideInput) -> Option<(Grant, usize, CapReason, usize)> {
     let w = &inp.want;
     let pool_plus_credit = inp.pool.saturating_add(inp.credit);
-    let declared = w.cpu_min.min(inp.nominal.saturating_add(inp.credit)).max(1);
+    let declared = mem_width(w, PolicyBounds::Fifo, inp.nominal, inp.credit, 1);
     let raw_host_mem = host_mem_for(inp, declared);
     let over_pool = w.cpu_min > pool_plus_credit;
     let over_mem = raw_host_mem > inp.mem_budget_mb;
@@ -338,8 +368,7 @@ fn decide_fifo(
     }
 
     if let Some((clamped_grant, cmem_host_mb, reason, mem_floor_cpus)) = fifo_clamped(inp) {
-        let declared = w.cpu_min.min(nominal_plus_credit).max(1);
-        let cmem_vm_mb = cmem_vm_for(inp, declared);
+        let cmem_vm_mb = cmem_vm_for(inp, mem_width_for(inp, clamped_grant.cpus));
         let need_mc = charge_mc(clamped_grant.cpus, inp.hist_peak_mc, inp.rule);
         let host_mem = clamped_grant.mem.saturating_add(cmem_host_mb);
         if effective_mc < need_mc
@@ -475,8 +504,7 @@ pub fn easy_widths(inp: &DecideInput) -> (usize, usize, CapReason) {
 /// Memory for a task granted `cpus` workers in EASY/group mode (clamping oversized minimum host
 /// memory to `mem_budget_mb` just like v0.5.0 `Server::grant_at`). Returns `(client_grant, cmem_host_mb)`.
 pub fn easy_grant_at(inp: &DecideInput, cpus: usize) -> (Grant, usize) {
-    let floor = inp.want.cpu_min.min(inp.nominal);
-    let (grant_mem, cmem_host_mb) = split_host_mem(inp, cpus.max(floor));
+    let (grant_mem, cmem_host_mb) = split_host_mem(inp, mem_width_for(inp, cpus));
     (
         Grant {
             cpus,
@@ -495,11 +523,11 @@ fn decide_easy_or_group(
 ) -> Option<DecideOutput> {
     let w = &inp.want;
     let (lo, hi, base_cap_reason) = easy_widths(inp);
-    let floor = w.cpu_min.min(inp.nominal).max(1);
+    let lo_mem_w = mem_width_for(inp, lo);
 
     if inp.run_alone {
         let (grant, cmem_host_mb) = easy_grant_at(inp, lo);
-        let cmem_vm_mb = cmem_vm_for(inp, lo.max(floor));
+        let cmem_vm_mb = cmem_vm_for(inp, lo_mem_w);
         let c_mc = charge_mc(lo, inp.hist_peak_mc, inp.rule);
         if c_mc > effective_mc {
             return None;
@@ -525,14 +553,13 @@ fn decide_easy_or_group(
     }
 
     // Host-oversize tasks must enter via the unified run-alone admission path (`run_alone = true`).
-    if host_mem_for(inp, floor) > inp.mem_budget_mb {
+    if host_mem_for(inp, lo_mem_w) > inp.mem_budget_mb {
         return None;
     }
-
     let mut picked = None;
     for cpus in (lo..=hi).rev() {
         let (g, cmem_host_mb) = easy_grant_at(inp, cpus);
-        let mem_w = cpus.max(floor);
+        let mem_w = mem_width_for(inp, cpus);
         let cmem_vm_mb = cmem_vm_for(inp, mem_w);
         let host_mem = g.mem.saturating_add(cmem_host_mb);
         let c_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
@@ -570,7 +597,8 @@ fn decide_easy_or_group(
         room_cpus,
         room_mc,
         mem_floor_cpus: inp.nominal,
-        clamped: lo < w.cpu_min || host_mem_for(inp, grant.cpus.max(floor)) > inp.mem_budget_mb,
+        clamped: lo < w.cpu_min
+            || host_mem_for(inp, mem_width_for(inp, grant.cpus)) > inp.mem_budget_mb,
     })
 }
 

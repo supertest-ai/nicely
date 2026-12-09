@@ -584,14 +584,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::remove_file(&sub);
     sweep_private_fifos(&sub);
-    let nested_total = Grant {
-        cpus: grant.cpus,
-        mem: grant.mem.saturating_add(cmem_host_mb),
-    };
     let nest = Arc::new((
         Mutex::new(Nested {
-            free_cpu: nested_total.cpus,
-            free_mem: nested_total.mem,
+            free_cpu: grant.cpus,
+            free_mem: grant.mem,
+            free_cmem: cmem_host_mb,
             queue: VecDeque::new(),
             next: 0,
             open: 0,
@@ -605,7 +602,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     if let Ok(l) = UnixListener::bind(&sub) {
         let (nest, up) = (nest.clone(), up.clone());
-        thread::spawn(move || serve_nested(l, nested_total, nest, up));
+        thread::spawn(move || serve_nested(l, grant, cmem_host_mb, nest, up));
     }
 
     let n = grant.cpus.to_string();
@@ -2313,6 +2310,7 @@ fn refused(line: &str) -> i32 {
 struct Nested {
     free_cpu: usize,
     free_mem: usize,
+    free_cmem: usize,
     queue: VecDeque<u64>,
     next: u64,
     /// Nested connections not yet done (their records not yet sent up).
@@ -2363,20 +2361,34 @@ impl Up {
     }
 }
 
-/// Grants nested wrappers parts of `total`, in arrival order, by the same rules as the server.
-fn serve_nested(listener: UnixListener, total: Grant, st: Arc<(Mutex<Nested>, Condvar)>, up: Up) {
+/// Grants nested wrappers parts of `total` (client CPUs and client memory) and `total_cmem`
+/// (container memory, tracked separately so a parent's container reservation never alters or
+/// expands child client-memory metering), in arrival order, by the same rules as the server.
+fn serve_nested(
+    listener: UnixListener,
+    total: Grant,
+    total_cmem: usize,
+    st: Arc<(Mutex<Nested>, Condvar)>,
+    up: Up,
+) {
     for conn in listener.incoming().flatten() {
         st.0.lock().unwrap().open += 1;
         let (st, up) = (st.clone(), up.clone());
         thread::spawn(move || {
-            nested(conn, &st, total, &up);
+            nested(conn, &st, total, total_cmem, &up);
             st.0.lock().unwrap().open -= 1;
             st.1.notify_all();
         });
     }
 }
 
-fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up: &Up) {
+fn nested(
+    mut conn: UnixStream,
+    st: &(Mutex<Nested>, Condvar),
+    total: Grant,
+    total_cmem: usize,
+    up: &Up,
+) {
     let asked = Instant::now();
     let mut r = BufReader::new(conn.try_clone().unwrap());
     let mut line = String::new();
@@ -2411,19 +2423,29 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     // Never more than the parent holds: a request that can't ever fit is cut down, not left waiting.
     w.cpu_max = w.cpu_max.min(total.cpus);
     w.cpu_min = w.cpu_min.min(w.cpu_max);
-    let fit_want = Want {
-        cpu_min: w.cpu_min,
-        cpu_max: w.cpu_max,
-        mem_per_worker: w.mem_per_worker.saturating_add(cmem_pw),
-        mem_fixed: w.mem_fixed.saturating_add(cmem_fixed),
-    };
-    let mut metered = total.mem > 0; // the parent declared no memory: don't count it here either
-    if metered && pool::fit(&fit_want, total.cpus, total.mem, 0).is_none() {
+    // Client memory metering depends solely on the parent's client grant (`total.mem`), never on
+    // the parent's container reservation.
+    let mut client_metered = total.mem > 0;
+    if client_metered && pool::fit(&w, total.cpus, total.mem, 0).is_none() {
         eprintln!(
             "nicely: nested request needs more memory than its parent's {} MB; not metered",
             total.mem
         );
-        metered = false;
+        client_metered = false;
+    }
+    let cmem_want = Want {
+        cpu_min: w.cpu_min,
+        cpu_max: w.cpu_max,
+        mem_per_worker: cmem_pw,
+        mem_fixed: cmem_fixed,
+    };
+    let mut cmem_metered = total_cmem > 0 && (cmem_fixed > 0 || cmem_pw > 0);
+    if cmem_metered && pool::fit(&cmem_want, total.cpus, total_cmem, 0).is_none() {
+        eprintln!(
+            "nicely: nested request needs more container memory than its parent's {} MB; not metered",
+            total_cmem
+        );
+        cmem_metered = false;
     }
     let (lock, cv) = st;
     let mut g = lock.lock().unwrap();
@@ -2433,8 +2455,8 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     let (grant, cmem_host_mb, free_at_grant, mem_room_mb, behind) = loop {
         if g.queue.front() == Some(&id) {
             let behind = g.queue.len().saturating_sub(1);
-            let fitted = if metered {
-                pool::fit(&fit_want, g.free_cpu, g.free_mem, behind)
+            let client_fit = if client_metered {
+                pool::fit(&w, g.free_cpu, g.free_mem, behind)
             } else {
                 pool::fit(
                     &Want {
@@ -2447,18 +2469,25 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
                     behind,
                 )
             };
-            if let Some(x) = fitted {
-                let cpus = x.cpus;
+            let cmem_fit = if cmem_metered {
+                pool::fit(&cmem_want, g.free_cpu, g.free_cmem, behind)
+            } else {
+                client_fit
+            };
+            if let (Some(cf), Some(cmf)) = (client_fit, cmem_fit) {
+                let cpus = cf.cpus.min(cmf.cpus);
                 let client_mem = w
                     .mem_fixed
                     .saturating_add(cpus.saturating_mul(w.mem_per_worker));
                 let child_cmem_host = container_mem_at(cmem_fixed, cmem_pw, cpus);
-                let booked_host = client_mem.saturating_add(child_cmem_host);
                 let free_before = g.free_cpu;
-                let mem_before = metered.then_some(g.free_mem);
+                let mem_before = client_metered.then_some(g.free_mem);
                 g.free_cpu -= cpus;
-                if metered {
-                    g.free_mem = g.free_mem.saturating_sub(booked_host);
+                if client_metered {
+                    g.free_mem = g.free_mem.saturating_sub(client_mem);
+                }
+                if cmem_metered {
+                    g.free_cmem = g.free_cmem.saturating_sub(child_cmem_host);
                 }
                 g.queue.pop_front();
                 cv.notify_all();
@@ -2538,8 +2567,11 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     ));
     let mut g = lock.lock().unwrap();
     g.free_cpu += grant.cpus;
-    if metered {
-        g.free_mem += grant.mem.saturating_add(cmem_host_mb);
+    if client_metered {
+        g.free_mem += grant.mem;
+    }
+    if cmem_metered {
+        g.free_cmem += cmem_host_mb;
     }
     cv.notify_all();
 }

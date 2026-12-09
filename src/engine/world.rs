@@ -1834,20 +1834,26 @@ impl WorldState {
         }
         for (&tid, t) in &self.tasks {
             if let Some(g) = t.grant {
-                let credit = if self.config.sched == crate::engine::types::SchedMode::Fifo
-                    && t.want.class == PriorityClass::Interactive
-                {
+                let policy = match self.config.sched {
+                    crate::engine::types::SchedMode::Fifo => crate::pool::PolicyBounds::Fifo,
+                    crate::engine::types::SchedMode::Easy
+                    | crate::engine::types::SchedMode::Group => {
+                        crate::pool::PolicyBounds::EasyOrGroup
+                    }
+                };
+                let credit = if t.want.class == PriorityClass::Interactive {
                     self.config.reserve
                 } else {
                     0
                 };
-                let floor = t
-                    .want
-                    .want
-                    .cpu_min
-                    .min(self.config.cpus_nominal.saturating_add(credit))
-                    .max(1);
-                let expected_cmem = t.want.container_mem_at(g.cpus.max(floor));
+                let mem_w = crate::pool::mem_width(
+                    &t.want.want,
+                    policy,
+                    self.config.cpus_nominal,
+                    credit,
+                    g.cpus,
+                );
+                let expected_cmem = t.want.container_mem_at(mem_w);
                 if t.cmem_host_mb > expected_cmem {
                     return Err(format!(
                         "task {tid:?} host container booking {} exceeds declared {}",

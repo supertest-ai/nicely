@@ -849,11 +849,34 @@ fn an_older_supervised_server_refuses_a_flag_it_predates() {
     );
 }
 
+/// Reads `CONTAINER_MEM_PER_WORKER_MIN_VERSION` from `src/wrapper.rs` and returns `(min, prev)`
+/// where `prev` is the immediately preceding version so tests never duplicate the release literal.
+fn container_mem_per_worker_versions() -> (&'static str, String) {
+    let min = include_str!("../src/wrapper.rs")
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = \"")?
+                .strip_suffix("\";")
+        })
+        .expect("CONTAINER_MEM_PER_WORKER_MIN_VERSION in src/wrapper.rs");
+    let parts: Vec<u64> = min.split('.').map(|p| p.parse().unwrap()).collect();
+    let prev = if parts[2] > 0 {
+        format!("{}.{}.{}", parts[0], parts[1], parts[2] - 1)
+    } else if parts[1] > 0 {
+        format!("{}.{}.99", parts[0], parts[1] - 1)
+    } else {
+        format!("{}.99.99", parts[0] - 1)
+    };
+    (min, prev)
+}
+
 #[test]
 fn supervised_older_server_exits_76_for_container_mem_per_worker() {
+    let (min_ver, older_ver) = container_mem_per_worker_versions();
     let mut e = Env::new("skew-sup-cmempw");
     let other = e.other.clone();
-    let old_pid = serve_version(&mut e, &other, "0.8.19", &["--supervised"]);
+    let old_pid = serve_version(&mut e, &other, &older_ver, &["--supervised"]);
 
     let handoff_log = spy_exe(&e);
 
@@ -879,7 +902,7 @@ fn supervised_older_server_exits_76_for_container_mem_per_worker() {
     assert_eq!(
         String::from_utf8_lossy(&out.stderr).trim(),
         format!(
-            "nicely: server {old_pid} is 0.8.19, older than this request needs (--container-mem-per-worker ≥ 0.8.20); refusing"
+            "nicely: server {old_pid} is {older_ver}, older than this request needs (--container-mem-per-worker ≥ {min_ver}); refusing"
         )
     );
 }
@@ -888,9 +911,10 @@ fn supervised_older_server_exits_76_for_container_mem_per_worker() {
 fn busy_older_server_waits_for_idle_for_container_mem_per_worker() {
     use std::io::{BufRead, BufReader, Read};
 
+    let (min_ver, older_ver) = container_mem_per_worker_versions();
     let mut e = Env::new("skew-wait-cmempw");
     let other = e.other.clone();
-    let old_pid = serve_version(&mut e, &other, "0.8.19", &[]);
+    let old_pid = serve_version(&mut e, &other, &older_ver, &[]);
 
     let holder = hold(&e, &other);
     let handoff_log = spy_exe(&e);
@@ -925,7 +949,7 @@ fn busy_older_server_waits_for_idle_for_container_mem_per_worker() {
     assert_eq!(
         first_line.trim(),
         format!(
-            "nicely: server {old_pid} is 0.8.19, older than this request needs (--container-mem-per-worker ≥ 0.8.20); waiting for it to go idle to replace it"
+            "nicely: server {old_pid} is {older_ver}, older than this request needs (--container-mem-per-worker ≥ {min_ver}); waiting for it to go idle to replace it"
         ),
         "unexpected waiting line: {first_line:?}"
     );

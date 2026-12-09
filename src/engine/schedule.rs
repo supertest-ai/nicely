@@ -245,12 +245,11 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
     } else {
         0
     };
-    let (lo_cpus, mem_cpus) = match policy {
+    let lo_cpus = match policy {
         PolicyBounds::Fifo => {
             let pool_plus_credit = w.pool_cpus.saturating_add(credit);
-            let nominal_plus_credit = w.config.cpus_nominal.saturating_add(credit);
-            let declared = t.want.want.cpu_min.min(nominal_plus_credit).max(1);
-            (declared.min(pool_plus_credit).max(1), declared)
+            let declared = pool::mem_width(&t.want.want, policy, w.config.cpus_nominal, credit, 1);
+            declared.min(pool_plus_credit).max(1)
         }
         PolicyBounds::EasyOrGroup => {
             let inp = task_decide_input(
@@ -266,10 +265,10 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
                 None,
             );
             let (lo, _, _) = pool::easy_widths(&inp);
-            let floor = t.want.want.cpu_min.min(w.config.cpus_nominal).max(1);
-            (lo, floor)
+            lo
         }
     };
+    let mem_cpus = pool::mem_width(&t.want.want, policy, w.config.cpus_nominal, credit, lo_cpus);
     let asked_client_mb = pool::mem_for(&t.want.want, mem_cpus);
     let asked_host_mb = asked_client_mb.saturating_add(t.want.container_mem_at(mem_cpus));
     let asked_cmem_vm_mb = w.cmem_vm_at(t, mem_cpus);

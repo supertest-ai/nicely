@@ -1593,20 +1593,34 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
 }
 
 #[test]
-fn hard_cap_and_client_only_compose_client_and_per_worker_container_memory() {
-    // Sliced hard cap uses cap_mb(client(w) + C(w)) even when only Cpw was declared (client=0).
-    assert_eq!(hard_cap_mb(true, false, 0, 2400, None), cap_mb(2400));
-    assert_eq!(hard_cap_mb(true, true, 600, 2400, None), cap_mb(3000));
-    // Non-sliced cap covers client only when declared.
-    assert_eq!(hard_cap_mb(false, false, 0, 2400, None), 0);
-    assert_eq!(hard_cap_mb(false, true, 600, 2400, None), cap_mb(600));
-
-    // client_only marking holds when only --container-mem-per-worker is declared:
-    // true unsliced, true sliced when cmem_host > 0, false sliced when cmem_host == 0.
-    assert!(history_client_only(false, true, 0));
-    assert!(history_client_only(true, true, 1200));
-    assert!(!history_client_only(true, true, 0));
-    assert!(!history_client_only(false, false, 0));
+fn container_mem_per_worker_composes_linear_cap_and_client_only_history() {
+    // Evaluate C(w) = Cfix + Cpw*w across widths (both Cpw-only and Cfix+Cpw) and verify
+    // sliced hard_cap_mb uses cap_mb(client(w) + C(w)) while non-sliced stays client-only.
+    let client_w = |w: usize| 200 + 100 * w;
+    for (cfix, cpw, client_declared) in [(0, 600, false), (400, 600, true)] {
+        for w in [1usize, 6, 12] {
+            let cmem = container_mem_at(cfix, cpw, w);
+            assert_eq!(cmem, cfix + cpw * w);
+            let client = if client_declared { client_w(w) } else { 0 };
+            assert_eq!(
+                hard_cap_mb(true, client_declared, client, cmem, None),
+                cap_mb(client + cmem),
+                "sliced cap at w={w} ({cfix}+{cpw}*w)"
+            );
+            assert_eq!(
+                hard_cap_mb(false, client_declared, client, cmem, None),
+                if client_declared { cap_mb(client) } else { 0 },
+                "unsliced cap at w={w} ({cfix}+{cpw}*w)"
+            );
+            // Both Cpw-only and Cfix+Cpw mark history client_only and record scope_peak when sliced.
+            let declared = cfix > 0 || cpw > 0;
+            assert!(history_client_only(true, declared, cmem));
+            assert_eq!(
+                history_peak_mb(true, cmem, 4500, 180, false, cap_mb(client + cmem), client),
+                180
+            );
+        }
+    }
 }
 
 mod fit_proptests {

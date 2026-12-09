@@ -95,16 +95,10 @@ pub(super) fn plan_fifo_walk(
                             )
                         },
                         |(g, cmem_host, _, _)| {
-                            let declared = t
-                                .want
-                                .want
-                                .cpu_min
-                                .min(inp.nominal.saturating_add(inp.credit))
-                                .max(1);
                             (
                                 g.cpus,
                                 g.mem.saturating_add(cmem_host),
-                                pool::cmem_for(&inp, declared),
+                                pool::cmem_at_mem_width(&inp, g.cpus),
                             )
                         },
                     );
@@ -373,8 +367,7 @@ pub(super) fn plan_easy_walk(
                     let (lo, _, _) = pool::easy_widths(&inp);
                     let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
                     let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
-                    let mem_w = lo.max(t.want.want.cpu_min.min(w.config.cpus_nominal));
-                    let need_cmem = t.want.container_mem_at(mem_w);
+                    let need_cmem = pool::cmem_at_mem_width(&inp, lo);
                     let reason = unhelpable_shortfall_for_task(
                         w,
                         t,
@@ -398,8 +391,7 @@ pub(super) fn plan_easy_walk(
                     let (lo, _, _) = pool::easy_widths(&inp);
                     let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
                     let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
-                    let mem_w = lo.max(t.want.want.cpu_min.min(w.config.cpus_nominal));
-                    let need_cmem = t.want.container_mem_at(mem_w);
+                    let need_cmem = pool::cmem_at_mem_width(&inp, lo);
                     let reason =
                         shortfall_for_task(w, t, min_g.cpus, min_host_mem, need_cmem, *room)
                             .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
@@ -430,8 +422,7 @@ pub(super) fn plan_easy_walk(
                     let (lo, _, _) = pool::easy_widths(&inp);
                     let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
                     let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
-                    let mem_w = lo.max(lt.want.want.cpu_min.min(w.config.cpus_nominal));
-                    let need_cmem = lt.want.container_mem_at(mem_w);
+                    let need_cmem = pool::cmem_at_mem_width(&inp, lo);
                     let b =
                         match shortfall_for_task(w, lt, min_g.cpus, min_host_mem, need_cmem, *room)
                         {
@@ -523,8 +514,8 @@ pub(super) fn plan_easy_walk(
                 let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
                 let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
                 let min_mc = pool::charge_mc(lo, t.want.hist_peak_mc, w.config.charge_rule);
-                let mem_w = lo.max(t.want.want.cpu_min.min(w.config.cpus_nominal));
-                let need_cmem = t.want.container_mem_at(mem_w);
+                let mem_w = pool::mem_width_for(&inp, lo);
+                let need_cmem = pool::cmem_for(&inp, mem_w);
                 let reason = shortfall_for_task(w, t, min_g.cpus, min_host_mem, need_cmem, *room)
                     .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
                 plan.blocked.insert(tid, reason);
@@ -592,8 +583,7 @@ pub(super) fn plan_easy_walk(
                         let (lo, _, _) = pool::easy_widths(&inp_wide);
                         let (min_g, min_cmem_host) = pool::easy_grant_at(&inp_wide, lo);
                         let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
-                        let mem_w = lo.max(t.want.want.cpu_min.min(w.config.cpus_nominal));
-                        let need_cmem = t.want.container_mem_at(mem_w);
+                        let need_cmem = pool::cmem_at_mem_width(&inp_wide, lo);
                         let b = match shortfall_for_task(
                             w,
                             t,
