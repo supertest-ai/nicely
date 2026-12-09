@@ -187,9 +187,6 @@ pub struct TaskState {
     /// ungranted, undeclared, or no container VM budget is active).
     #[serde(default)]
     pub cmem_vm_mb: usize,
-    /// True when admitted via the oversize run-alone rule (exclusive machine occupancy).
-    #[serde(default)]
-    pub run_alone: bool,
     /// Which budget(s) this task exceeded when admitted via the oversize run-alone rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alone_kind: Option<OversizeKind>,
@@ -222,6 +219,11 @@ pub struct TaskState {
 }
 
 impl TaskState {
+    /// True when admitted via the oversize run-alone rule (exclusive machine occupancy).
+    pub fn run_alone(&self) -> bool {
+        self.alone_kind.is_some()
+    }
+
     /// Anchored wall timestamp for start (`arrival_ms <= start_ms` even across NTP steps).
     pub fn start_wall_ms(&self) -> Option<u64> {
         let st = self.start_mono_ms?;
@@ -719,7 +721,7 @@ impl WorldState {
     pub fn has_run_alone_active(&self) -> bool {
         self.tasks
             .values()
-            .any(|t| t.grant.is_some() && t.run_alone)
+            .any(|t| t.grant.is_some() && t.run_alone())
             || self.pending_ops.values().any(|op| {
                 matches!(
                     op,
@@ -734,10 +736,7 @@ impl WorldState {
 
     /// The oversize kind of the currently running run-alone task, if any.
     pub fn active_run_alone_kind(&self) -> Option<OversizeKind> {
-        self.tasks
-            .values()
-            .find(|t| t.grant.is_some() && t.run_alone)
-            .and_then(|t| t.alone_kind)
+        self.tasks.values().find_map(|t| t.grant.and(t.alone_kind))
     }
 
     /// Free memory available for new grants (MB), respecting memory backstop and OS available RAM.
@@ -1071,7 +1070,6 @@ impl WorldState {
                         grant: None,
                         cmem_host_mb: 0,
                         cmem_vm_mb: 0,
-                        run_alone: false,
                         alone_kind: None,
                         charge_mc: 0,
                         start_mono_ms: None,
@@ -1595,7 +1593,7 @@ impl WorldState {
                     mem_mb: t.host_reserved_mem_mb(),
                     releasable_mem_mb: t.releasable_host_mem_mb(),
                     container_mem_mb: t.cmem_vm_mb,
-                    run_alone: t.run_alone,
+                    run_alone: t.run_alone(),
                 },
             );
         } else {
@@ -1751,7 +1749,7 @@ impl WorldState {
         let running_alone_tasks = self
             .tasks
             .values()
-            .filter(|t| t.grant.is_some() && t.run_alone)
+            .filter(|t| t.grant.is_some() && t.run_alone())
             .count();
         let killing_alone_tasks = self
             .pending_ops

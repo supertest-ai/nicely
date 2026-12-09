@@ -72,7 +72,6 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             grant: Some(Grant { cpus: 1, mem: 0 }),
             cmem_host_mb: 0,
             cmem_vm_mb: 0,
-            run_alone: false,
             alone_kind: None,
             charge_mc: 1_000,
             start_mono_ms: Some(0),

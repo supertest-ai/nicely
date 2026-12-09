@@ -30,24 +30,15 @@ pub(super) fn plan_fifo_walk(
                 if container_vm_ready(w, t) {
                     let lb = lowest_booking(w, t, PolicyBounds::Fifo);
                     if let Some(kind) = lb.oversize {
-                        let machine_clear = w.nothing_running()
-                            && plan.task_admits.is_empty()
-                            && plan.lease_admits.is_empty();
-                        if machine_clear
-                            && alone_host_ready_now(w, lb)
-                            && plan_admit_alone(w, t, PolicyBounds::Fifo, lb, kind, room, plan)
-                        {
-                            let alone_end =
-                                expected_ms(t, lb.cpus).map(|d| w.now_mono_ms.saturating_add(d));
-                            block_remaining_behind_alone(
-                                w,
-                                &queue[idx + 1..],
-                                PolicyBounds::Fifo,
-                                Some(kind),
-                                alone_end,
-                                *room,
-                                plan,
-                            );
+                        if try_run_alone(
+                            w,
+                            t,
+                            PolicyBounds::Fifo,
+                            lb,
+                            &queue[idx + 1..],
+                            room,
+                            plan,
+                        ) {
                             *grow_cap_mc = Some(0);
                             return;
                         }
@@ -143,16 +134,8 @@ pub(super) fn plan_fifo_walk(
                     });
                     for &later in &queue[idx + 1..] {
                         if let QueueId::Task(ltid) = later {
-                            let lt = &w.tasks[&ltid];
-                            if container_vm_ready(w, lt) {
-                                let llb = lowest_booking(w, lt, PolicyBounds::Fifo);
-                                if let Some(kind) = llb.oversize {
-                                    plan.blocked.insert(
-                                        ltid,
-                                        oversize_blocked_reason(w, lt, llb, kind, *room),
-                                    );
-                                    continue;
-                                }
+                            if oversize_block(w, ltid, PolicyBounds::Fifo, *room, plan) {
+                                continue;
                             }
                             let b = held_reason(w, q, ltid, "waits behind the head (FIFO)".into());
                             plan.blocked.insert(ltid, b);
@@ -191,16 +174,8 @@ pub(super) fn plan_fifo_walk(
                     });
                     for &later in &queue[idx + 1..] {
                         if let QueueId::Task(ltid) = later {
-                            let lt = &w.tasks[&ltid];
-                            if container_vm_ready(w, lt) {
-                                let llb = lowest_booking(w, lt, PolicyBounds::Fifo);
-                                if let Some(kind) = llb.oversize {
-                                    plan.blocked.insert(
-                                        ltid,
-                                        oversize_blocked_reason(w, lt, llb, kind, *room),
-                                    );
-                                    continue;
-                                }
+                            if oversize_block(w, ltid, PolicyBounds::Fifo, *room, plan) {
+                                continue;
                             }
                             let b = held_reason(w, q, ltid, "waits behind the head (FIFO)".into());
                             plan.blocked.insert(ltid, b);
@@ -259,23 +234,7 @@ pub(super) fn plan_easy_walk(
             if container_vm_ready(w, t) {
                 let lb = lowest_booking(w, t, PolicyBounds::EasyOrGroup);
                 if let Some(kind) = lb.oversize {
-                    let machine_clear = w.nothing_running()
-                        && plan.task_admits.is_empty()
-                        && plan.lease_admits.is_empty();
-                    if machine_clear
-                        && alone_host_ready_now(w, lb)
-                        && plan_admit_alone(w, t, PolicyBounds::EasyOrGroup, lb, kind, room, plan)
-                    {
-                        let alone_end = expected_ms(t, lb.cpus).map(|d| now.saturating_add(d));
-                        block_remaining_behind_alone(
-                            w,
-                            tail,
-                            PolicyBounds::EasyOrGroup,
-                            Some(kind),
-                            alone_end,
-                            *room,
-                            plan,
-                        );
+                    if try_run_alone(w, t, PolicyBounds::EasyOrGroup, lb, tail, room, plan) {
                         *grow_cap_mc = Some(0);
                         return;
                     }
@@ -485,15 +444,10 @@ pub(super) fn plan_easy_walk(
             }
             for &later in tail {
                 if let QueueId::Task(ltid) = later {
-                    let lt = &w.tasks[&ltid];
-                    if container_vm_ready(w, lt) {
-                        let llb = lowest_booking(w, lt, PolicyBounds::EasyOrGroup);
-                        if let Some(kind) = llb.oversize {
-                            plan.blocked
-                                .insert(ltid, oversize_blocked_reason(w, lt, llb, kind, *room));
-                            continue;
-                        }
+                    if oversize_block(w, ltid, PolicyBounds::EasyOrGroup, *room, plan) {
+                        continue;
                     }
+                    let lt = &w.tasks[&ltid];
                     let inp = task_decide_input(
                         w,
                         lt,
@@ -668,15 +622,10 @@ pub(super) fn plan_easy_walk(
             };
             match cand {
                 QueueId::Task(tid) => {
-                    let t = &w.tasks[&tid];
-                    if container_vm_ready(w, t) {
-                        let llb = lowest_booking(w, t, PolicyBounds::EasyOrGroup);
-                        if let Some(kind) = llb.oversize {
-                            plan.blocked
-                                .insert(tid, oversize_blocked_reason(w, t, llb, kind, *room));
-                            continue;
-                        }
+                    if oversize_block(w, tid, PolicyBounds::EasyOrGroup, *room, plan) {
+                        continue;
                     }
+                    let t = &w.tasks[&tid];
                     let cand_cmem_vm = w.cmem_vm_for(t);
                     let inp_wide = task_decide_input(
                         w,

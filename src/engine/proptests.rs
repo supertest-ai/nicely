@@ -43,70 +43,8 @@ pub fn assert_safety_invariants(
         w.reserved_mem_mb(),
         mem_budget
     );
-    let running_tasks = w.tasks.values().filter(|t| t.grant.is_some()).count();
-    let running_alone_tasks = w
-        .tasks
-        .values()
-        .filter(|t| t.grant.is_some() && t.run_alone)
-        .count();
-    let killing_alone_tasks = w
-        .pending_ops
-        .values()
-        .filter(|op| {
-            matches!(
-                op,
-                PendingOp::Kill {
-                    target: OwnerId::Task(_),
-                    run_alone: true,
-                    ..
-                }
-            )
-        })
-        .count();
-    if running_alone_tasks > 0 {
-        let live_root_leases = w
-            .leases
-            .values()
-            .filter(|l| l.owner.is_none() && !l.is_waiting())
-            .count();
-        let pending_task_kills = w
-            .pending_ops
-            .values()
-            .filter(|op| {
-                matches!(
-                    op,
-                    PendingOp::Kill {
-                        target: OwnerId::Task(_),
-                        ..
-                    }
-                )
-            })
-            .count();
-        assert!(
-            running_tasks == 1 && live_root_leases == 0 && pending_task_kills == 0,
-            "run-alone exclusivity violated: running_tasks={running_tasks}, live_root_leases={live_root_leases}, pending_task_kills={pending_task_kills}"
-        );
-        assert_eq!(
-            w.reserved_mem_mb(),
-            mem_budget,
-            "run-alone task must book full mem_budget_mb"
-        );
-    }
-    if killing_alone_tasks > 0 {
-        let non_closing_root_leases = w
-            .leases
-            .values()
-            .filter(|l| l.owner.is_none() && !l.is_waiting() && !l.is_closing())
-            .count();
-        assert!(
-            running_tasks == 0 && non_closing_root_leases == 0,
-            "run-alone kill exclusivity violated: running_tasks={running_tasks}, non_closing_root_leases={non_closing_root_leases}"
-        );
-        assert_eq!(
-            w.reserved_mem_mb(),
-            mem_budget,
-            "pending run-alone kill must hold full mem_budget_mb"
-        );
+    if let Err(err) = w.check_invariants() {
+        panic!("world invariant violated: {err}");
     }
     assert!(
         w.container_vm_probed || w.machine.container_vm_mem_mb.is_none(),

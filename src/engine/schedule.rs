@@ -150,7 +150,6 @@ pub struct GrantedTask {
     pub cmem_host_mb: usize,
     pub alone: Option<OversizeKind>,
     pub asked_client_mb: Option<usize>,
-    pub mem_ceiling_mb: Option<usize>,
     pub ahead_of: Option<QueueId>,
 }
 
@@ -209,11 +208,8 @@ pub(crate) fn container_mem_fits(
 pub(crate) struct LowestBooking {
     pub cpus: usize,
     pub asked_client_mb: usize,
-    pub asked_cmem_host_mb: usize,
     pub asked_host_mb: usize,
     pub asked_cmem_vm_mb: usize,
-    pub clamped_client_mb: usize,
-    pub clamped_cmem_host_mb: usize,
     pub oversize: Option<OversizeKind>,
 }
 
@@ -231,14 +227,14 @@ impl LowestBooking {
 }
 
 /// True when host memory permits admitting an oversize task right now (once the machine is clear).
-pub(super) fn alone_host_ready_now(w: &WorldState, lb: LowestBooking) -> bool {
+fn alone_host_ready_now(w: &WorldState, lb: LowestBooking) -> bool {
     lb.is_host_oversize() || w.free_mem_mb() >= lb.asked_host_mb
 }
 
 /// True when draining running nicely work can make host memory fit this oversize task.
 /// Host-oversize tasks ignore `mem_avail`, so draining always helps them; VM-only oversize tasks
 /// fit inside the host budget and therefore only drain when outside usage does not block host RAM.
-pub(super) fn alone_host_helpable(w: &WorldState, lb: LowestBooking) -> bool {
+fn alone_host_helpable(w: &WorldState, lb: LowestBooking) -> bool {
     lb.is_host_oversize() || w.max_free_mem_if_drained_mb() >= lb.asked_host_mb
 }
 
@@ -263,13 +259,8 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
         }
     };
     let asked_client_mb = pool::mem_for(&t.want.want, mem_cpus);
-    let asked_cmem_host_mb = t.want.container_mem_mb;
-    let asked_host_mb = asked_client_mb.saturating_add(asked_cmem_host_mb);
+    let asked_host_mb = asked_client_mb.saturating_add(t.want.container_mem_mb);
     let asked_cmem_vm_mb = w.cmem_vm_for(t);
-
-    let clamped_total = asked_host_mb.min(w.config.mem_budget_mb);
-    let clamped_client_mb = asked_client_mb.min(clamped_total);
-    let clamped_cmem_host_mb = clamped_total.saturating_sub(clamped_client_mb);
 
     let over_host = asked_host_mb > w.config.mem_budget_mb;
     let vm_budget = w.container_budget_mb();
@@ -295,11 +286,8 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
     LowestBooking {
         cpus: lo_cpus,
         asked_client_mb,
-        asked_cmem_host_mb,
         asked_host_mb,
         asked_cmem_vm_mb,
-        clamped_client_mb,
-        clamped_cmem_host_mb,
         oversize,
     }
 }
@@ -356,15 +344,47 @@ pub(super) fn oversize_blocked_reason(
     oversize_wait_reason(w, t, kind)
 }
 
-pub(super) fn plan_admit_alone(
+/// If `tid` is ready for container-VM checks and oversize under `policy`, records its oversize
+/// block reason in `plan` and returns `true`.
+pub(super) fn oversize_block(
+    w: &WorldState,
+    tid: TaskId,
+    policy: PolicyBounds,
+    room: SimRoom,
+    plan: &mut SchedulePlan,
+) -> bool {
+    let t = &w.tasks[&tid];
+    if !container_vm_ready(w, t) {
+        return false;
+    }
+    let lb = lowest_booking(w, t, policy);
+    let Some(kind) = lb.oversize else {
+        return false;
+    };
+    plan.blocked
+        .insert(tid, oversize_blocked_reason(w, t, lb, kind, room));
+    true
+}
+
+/// If the machine is clear and host memory permits, admits oversize task `t` to run alone,
+/// blocks every entry in `remaining` behind it, and returns `true`.
+pub(super) fn try_run_alone(
     w: &WorldState,
     t: &TaskState,
     policy: PolicyBounds,
     lb: LowestBooking,
-    kind: OversizeKind,
+    remaining: &[QueueId],
     room: &mut SimRoom,
     plan: &mut SchedulePlan,
 ) -> bool {
+    let Some(kind) = lb.oversize else {
+        return false;
+    };
+    let machine_clear =
+        w.nothing_running() && plan.task_admits.is_empty() && plan.lease_admits.is_empty();
+    if !machine_clear || !alone_host_ready_now(w, lb) {
+        return false;
+    }
     let mut inp = task_decide_input(w, t, policy, room.free_mc, room.free_mem, 0, None);
     inp.run_alone = true;
     let Some(out) = pool::decide_mc(&inp) else {
@@ -395,10 +415,12 @@ pub(super) fn plan_admit_alone(
         alone: Some(kind),
         asked_client_mb: Some(lb.asked_client_mb),
     });
+    let alone_end = expected_ms(t, lb.cpus).map(|d| w.now_mono_ms.saturating_add(d));
+    block_remaining_behind_alone(w, remaining, policy, Some(kind), alone_end, *room, plan);
     true
 }
 
-pub(super) fn block_remaining_behind_alone(
+fn block_remaining_behind_alone(
     w: &WorldState,
     remaining: &[QueueId],
     policy: PolicyBounds,
@@ -1001,7 +1023,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let mut queue = Vec::with_capacity(raw_queue.len());
     for q in raw_queue {
         if let QueueId::Task(tid) = q
-            && let Some(ceiling) = w.machine.mem_ceiling_mb
+            && let Some(ceiling) = w.machine.mem_ceiling_mb.filter(|&c| c > 0)
         {
             let t = &w.tasks[&tid];
             let lb = lowest_booking(w, t, sched_policy);
@@ -1332,7 +1354,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let mut grow_cap_mc: Option<u64> = None; // None = unlimited (no blocked head); Some(c) = cap.
     if w.has_run_alone_active() {
         let alone_end_mono_ms = w.tasks.values().find_map(|t| {
-            let g = t.grant.filter(|_| t.run_alone)?;
+            let g = t.grant.filter(|_| t.run_alone())?;
             t.start_mono_ms
                 .zip(expected_ms(t, g.cpus))
                 .map(|(st, d)| st.saturating_add(d))
@@ -1369,33 +1391,16 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         ordered.insert(0, entry);
         plan.queue_order = ordered.clone();
 
-        let machine_clear =
-            w.nothing_running() && plan.task_admits.is_empty() && plan.lease_admits.is_empty();
         let dt = &w.tasks[&drain_tid];
-        if machine_clear
-            && alone_host_ready_now(w, drain_lb)
-            && plan_admit_alone(
-                w,
-                dt,
-                sched_policy,
-                drain_lb,
-                drain_kind,
-                &mut room,
-                &mut plan,
-            )
-        {
-            let alone_end = expected_ms(dt, drain_lb.cpus).map(|d| w.now_mono_ms.saturating_add(d));
-            block_remaining_behind_alone(
-                w,
-                &ordered[1..],
-                sched_policy,
-                Some(drain_kind),
-                alone_end,
-                room,
-                &mut plan,
-            );
-            grow_cap_mc = Some(0);
-        } else {
+        if !try_run_alone(
+            w,
+            dt,
+            sched_policy,
+            drain_lb,
+            &ordered[1..],
+            &mut room,
+            &mut plan,
+        ) {
             // Draining head (L7 blocking): admit nothing and allow no Grow until everything
             // running ends, then this oversize job runs alone.
             plan.blocked
@@ -1417,8 +1422,8 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                     plan.blocked.insert(ltid, b);
                 }
             }
-            grow_cap_mc = Some(0);
         }
+        grow_cap_mc = Some(0);
     } else {
         match w.config.sched {
             SchedMode::Fifo => {
@@ -1563,13 +1568,11 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
     }
 
     // 3. Commit task admissions.
-    let mem_ceiling_mb = w.machine.mem_ceiling_mb;
     for adm in &plan.task_admits {
         if let Some(t) = w.tasks.get_mut(&adm.task) {
             t.grant = Some(adm.grant);
             t.cmem_host_mb = adm.cmem_host_mb;
             t.cmem_vm_mb = adm.cmem_vm_mb;
-            t.run_alone = adm.alone.is_some();
             t.alone_kind = adm.alone;
             t.charge_mc = adm.charge_mc;
             t.start_mono_ms = Some(now);
@@ -1584,7 +1587,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 cmem_host_mb: adm.cmem_host_mb,
                 alone: adm.alone,
                 asked_client_mb: adm.asked_client_mb,
-                mem_ceiling_mb,
                 ahead_of: adm.ahead_of,
             });
         }

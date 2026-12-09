@@ -4332,6 +4332,33 @@ fn hard_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling(
 }
 
 #[test]
+fn zero_mem_ceiling_never_refuses_tasks() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 8_000;
+        cfg.mem_ceiling_mb = Some(0);
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 2, PriorityClass::Gate, 1_000),
+        );
+        assert_eq!(
+            granted_conns(&e),
+            vec![ConnId(1)],
+            "{sched:?}: a 0 MB ceiling must never refuse tasks: {e:?}"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
 fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_grow() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         let mut cfg = EngineConfig::new(4, 8_000);

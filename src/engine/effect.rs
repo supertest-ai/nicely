@@ -955,7 +955,7 @@ pub fn project_effects(
                 cmem_host_mb: gt.cmem_host_mb,
                 alone: gt.alone,
                 asked_client_mb: gt.asked_client_mb,
-                mem_ceiling_mb: gt.mem_ceiling_mb,
+                mem_ceiling_mb: w.machine.mem_ceiling_mb.filter(|&c| c > 0),
             },
         });
         let t = &w.tasks[&gt.task];
@@ -1329,7 +1329,6 @@ mod tests {
             grant,
             cmem_host_mb: 0,
             cmem_vm_mb: 0,
-            run_alone: false,
             alone_kind: None,
             charge_mc,
             start_mono_ms: grant.map(|_| arrival_mono_ms),

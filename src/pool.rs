@@ -179,7 +179,7 @@ fn host_mem_for(inp: &DecideInput, cpus: usize) -> usize {
 
 /// Splits a task's clamped host memory booking into `(client_grant_mem, cmem_host_booked)` such
 /// that `client_grant_mem + cmem_host_booked == min(client + cmem_host_mb, mem_budget_mb)`.
-pub(crate) fn split_host_mem(inp: &DecideInput, cpus: usize) -> (usize, usize) {
+fn split_host_mem(inp: &DecideInput, cpus: usize) -> (usize, usize) {
     let client = mem_for(&inp.want, cpus);
     let total = client
         .saturating_add(inp.cmem_host_mb)
