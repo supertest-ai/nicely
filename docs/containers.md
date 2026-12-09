@@ -134,6 +134,10 @@ Notes on `NICELY_CONTAINER_ARGS`:
   `--container-mem-per-worker` was declared (using lowest-width asked `C(w)` when running alone),
   or `cap_mb(asked_client)` when only `--mem` / `--mem-per-worker` was declared, bounded by any
   Linux cgroup ceiling.
+- The sliced form caps containers only under rootless Docker with the systemd cgroup driver.
+  Rootful `dockerd` creates `nicely_<pid>.slice` as an unrelated, unlimited system slice, so its
+  containers get no CPU or memory cap; set `NICELY_CGROUP=0` on such hosts to get the `--memory`
+  form instead.
 - No form emits `--cpus`: `dockerd` rejects a `--cpus` value above its VM's CPU count, which the
   wrapper does not see.
 - `NICELY_CGROUP_PARENT` is exported alongside `NICELY_CONTAINER_ARGS` on sliced Linux runs so
@@ -215,7 +219,8 @@ Relevant exit codes for container tasks:
   - **Container caveat:** `nicely bench` accepts `--mem` and `--mem-per-worker`, not
     `--container-mem` or `--container-mem-per-worker`. On sliced Linux with rootless Docker, it
     measures whole-slice `peak_mb` (client plus containers combined) into a single combined memory
-    proposal; on macOS or unsliced Linux, it cannot see container memory inside the VM.
+    proposal. Elsewhere it cannot see container memory: on macOS the containers run inside the VM,
+    and on rootful or unsliced Linux they run outside the task's cgroup.
 
 ## Client integration checklist
 
@@ -248,12 +253,21 @@ Code that talks to the Docker API directly (such as testcontainers) cannot shell
 non-empty (optionally forwarding the `nicely.task` label from `NICELY_CONTAINER_ARGS` for
 diagnostics or cleanup):
 
-```ts
-const cgroupParent = process.env.NICELY_CGROUP_PARENT;
-if (cgroupParent) {
-  container.withHostConfig({ CgroupParent: cgroupParent });
+With testcontainers-go, set it through `HostConfigModifier`:
+
+```go
+req := testcontainers.ContainerRequest{
+	Image: "my-test-image",
+	HostConfigModifier: func(hc *container.HostConfig) {
+		if p := os.Getenv("NICELY_CGROUP_PARENT"); p != "" {
+			hc.CgroupParent = p
+		}
+	},
 }
 ```
+
+Other clients use their equivalent hook: `withCreateContainerCmdModifier` in testcontainers-java,
+or `HostConfig: { CgroupParent }` in a direct dockerode `createContainer` call.
 
 ### 3. Forward `{cpus}` into the container command as its worker count
 
@@ -330,16 +344,20 @@ docker run -d $NICELY_CONTAINER_ARGS --label "client.run=$run_id" my-service
 
 ## Enforcement by platform
 
-| Aspect | Linux (rootless Docker + systemd driver, sliced) | Linux (rootful Docker, or unsliced / no `busctl`) | macOS (Docker VM) |
-|---|---|---|---|
-| Host memory booking | `client(w) + C(w)` | `client(w) + C(w)` | `client(w) + C(w)` (known double count alongside VM booking) |
-| VM container budget | None (host kernel) | None (host kernel) | `C(w)` booked against `75%` of VM `MemTotal` (lazy `docker info` probe) |
-| Client CPU cap | `CPUQuota = cpus * 100%` on slice (unless `NICELY_CPU_LIMIT=none`; no `CPUWeight`) | `CPUQuota` on scope if `systemd-run` present, else none | None |
-| Container CPU cap | Shares slice `CPUQuota` with `CMD` (cgroup v2 hierarchical `cpu.max`) | None (rootful Docker puts `--cgroup-parent` in an unrelated system slice; unsliced emits no `--cpus`) | None (no `--cpus` emitted) |
-| Client memory cap | Slice `MemoryMax = cap_mb(asked_client + C(w))`, `MemorySwapMax = 0` when **any** of `--mem`, `--mem-per-worker`, `--container-mem`, or `--container-mem-per-worker` is declared (bounded by ancestor cgroup ceiling); none if no memory flag is declared | Scope `MemoryMax` or 200 ms watchdog at `cap_mb(asked_client)` only when `--mem` or `--mem-per-worker` is declared (bounded by ceiling) | 200 ms watchdog (`phys_footprint`) at `cap_mb(asked_client)` only when `--mem` or `--mem-per-worker` is declared; none if only container memory is declared |
-| Container memory cap | Shares slice `MemoryMax` + `MemorySwapMax = 0` with `CMD` | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (`cap_mb(C(w))` if container memory declared, else `cap_mb(asked_client)`, bounded by ceiling) | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (`cap_mb(C(w))` if container memory declared, else `cap_mb(asked_client)`). Each container gets that cap individually, not as a shared group cap |
-| Container measurement | Included in slice `memory.peak`, `cpu.stat`, `memory.pressure`, and event `peak_mb`; history records `CMD`'s scope peak (`client_only`) when container memory is declared | Not measured (needs `--unmeasured` if containers do the real work) | Not measured inside VM (client tree only) |
-| Container cleanup on exit / wrapper `SIGKILL` | Killed via `cgroup.kill` and stopped via `systemctl --user stop` | Not stopped by `nicely` | Not stopped by `nicely` |
+Linux splits three ways. *Sliced* means `systemd-run` and `busctl` are present, `NICELY_CGROUP`
+is not `0`, and the task is top-level. nicely cannot tell rootless from rootful Docker, so a sliced
+task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
+
+| Aspect | Linux, sliced, rootless Docker (systemd driver) | Linux, sliced, rootful Docker | Linux, unsliced (`NICELY_CGROUP=0` or no `busctl`) | macOS (Docker VM) |
+|---|---|---|---|---|
+| Host memory booking | `client(w) + C(w)` | `client(w) + C(w)` | `client(w) + C(w)` | `client(w) + C(w)` (known double count alongside VM booking) |
+| VM container budget | None (host kernel) | None (host kernel) | None (host kernel) | `C(w)` booked against `75%` of VM `MemTotal` (lazy `docker info` probe) |
+| Client CPU cap | `CPUQuota = cpus * 100%` on the slice (unless `NICELY_CPU_LIMIT=none`; no `CPUWeight`) | Same as rootless: `CPUQuota` on the slice | `CPUQuota` on the scope if `systemd-run` is present, else none | None |
+| Container CPU cap | Shares the slice `CPUQuota` with `CMD` (cgroup v2 hierarchical `cpu.max`) | None: rootful `dockerd` creates the `--cgroup-parent` name as an unrelated, unlimited system slice | None (no `--cpus` emitted) | None (no `--cpus` emitted) |
+| Client memory cap | Slice `MemoryMax = cap_mb(asked_client + C(w))`, `MemorySwapMax = 0` when **any** of `--mem`, `--mem-per-worker`, `--container-mem`, or `--container-mem-per-worker` is declared (bounded by the ancestor cgroup ceiling); none if no memory flag is declared | Same as rootless: slice `MemoryMax` on `CMD` | Scope `MemoryMax` or 200 ms watchdog at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared (bounded by the ceiling) | 200 ms watchdog (`phys_footprint`) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared |
+| Container memory cap | Shares the slice `MemoryMax` + `MemorySwapMax = 0` with `CMD` | None: `$NICELY_CONTAINER_ARGS` carries `--cgroup-parent`, not `--memory`, and the system slice is unlimited. Set `NICELY_CGROUP=0` to get per-container `--memory` instead | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (`cap_mb(C(w))` if container memory is declared, else `cap_mb(asked_client)`, bounded by the ceiling) | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (same figure). Each container gets that cap individually, not as a shared group cap |
+| Container measurement | Included in slice `memory.peak`, `cpu.stat`, `memory.pressure`, and event `peak_mb`; history records `CMD`'s scope peak (`client_only`) when container memory is declared | Not measured | Not measured (use `--unmeasured` if containers do the real work) | Not measured inside the VM (client tree only) |
+| Container cleanup on exit / wrapper `SIGKILL` | Killed via `cgroup.kill` and stopped via `systemctl --user stop` | Not stopped by `nicely` | Not stopped by `nicely` | Not stopped by `nicely` |
 
 ## What is not covered and known gaps
 
