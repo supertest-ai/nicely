@@ -168,15 +168,9 @@ Limits:
   user manager.
 
 **Process group, signals, and controlling terminal:** when governing is on, `nicely` runs `CMD` in
-its own process group and forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to that group. If
-the wrapper owns the controlling terminal's foreground alone (`tcgetpgrp(/dev/tty) == getpgrp()`
-and fds 0, 1, and 2 are all that controlling terminal), it hands foreground ownership to `CMD`'s
-process group while masking `SIGTTOU`, mirrors job-control stops (`WSTOPPED` → restore foreground
-→ `SIGSTOP`, then re-transfer and `SIGCONT` on resume), and restores foreground ownership to the
-caller on every exit path. When running in the background, without a controlling terminal, or with
-any standard descriptor piped or redirected (such as a shell pipeline or file redirect), `nicely`
-never takes the terminal and keeps its `WEXITED`-only wait (so with redirected output, a `CMD`
-that reads `/dev/tty` can still stop, the same as before).
+its own process group and handles signal forwarding, controlling-terminal foreground transfer, and
+job-control stop mirroring as described in
+[Enforcement and crash recovery](how-it-works.md#1-enforcement-and-crash-recovery).
 
 **When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
 `available_cpus` for open-ended `A..` / `A..all`; `min(off_cpus, available_cpus)` with `--off-cpus`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,
