@@ -142,11 +142,18 @@ fn bench_runs_both_widths_waits_for_events_and_outputs_json_verdict() {
     assert_eq!(v["knee"]["eff_threshold"], 0.5);
     assert!(v["knee"].get("censored_at").is_some());
     assert!(v["knee"]["remeasure"].is_boolean());
-    assert!(matches!(
-        v["mem"]["fit"].as_str(),
-        Some("per_worker" | "fixed_only")
-    ));
-    assert!(v["proposed"].is_object());
+    // `sleep 0.2` ends before the 200 ms memory sampler can be trusted, so its peaks aren't
+    // evidence and nothing is proposed for memory (unless load stretched every run past 400 ms).
+    let all_short = widths
+        .iter()
+        .flat_map(|w| w["runs"].as_array().unwrap())
+        .all(|r| r["duration_ms"].as_u64().unwrap_or(0) < 400);
+    if all_short {
+        assert_eq!(v["mem"]["fit"], "unmeasured", "{v}");
+        assert!(v["proposed"]["mem"].is_null(), "{v}");
+    } else {
+        assert!(v["mem"]["fit"].is_string(), "{v}");
+    }
     assert!(v["notes"].is_array());
 }
 
