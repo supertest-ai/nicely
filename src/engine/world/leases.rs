@@ -62,13 +62,20 @@ impl WorldState {
             return;
         }
 
-        // Determine surviving direct children of `lease`.
+        // Determine surviving direct children of `lease`, including any already-closing direct
+        // children whose implicit slot was spliced away so they are reparented/promoted along
+        // with their teardown and in-flight PutTokens accounting instead of being stranded.
         let mut all_children: BTreeSet<LeaseId> = BTreeSet::new();
         if let ImplicitSlot::LentTo(g) = implicit {
             all_children.insert(g);
         }
         all_children.extend(lent_implicit_from_explicit.iter().copied());
         all_children.extend(lent_bytes.keys().copied());
+        for (&clid, cl) in &self.leases {
+            if cl.owner == Some(OwnerId::Lease(lease)) && cl.is_closing() {
+                all_children.insert(clid);
+            }
+        }
 
         // Handle ownership tree transition (splicing vs. root promotion vs. deferring implicit
         // slot release until teardown settles).
@@ -184,7 +191,10 @@ impl WorldState {
                     for &ch in &all_children {
                         if let Some(cl) = self.leases.get_mut(&ch) {
                             cl.owner = Some(OwnerId::Task(task_id));
-                            let mut ch_tokens = 1 + lent_bytes.get(&ch).copied().unwrap_or(0);
+                            let ch_holds_implicit = implicit == ImplicitSlot::LentTo(ch)
+                                || lent_implicit_from_explicit.contains(&ch);
+                            let mut ch_tokens = usize::from(ch_holds_implicit)
+                                + lent_bytes.get(&ch).copied().unwrap_or(0);
                             for op in self.pending_ops.values_mut() {
                                 if let PendingOp::PutTokens {
                                     target,
@@ -207,8 +217,10 @@ impl WorldState {
                                     }
                                 }
                             }
-                            *t.legacy_children.entry(ch).or_default() += ch_tokens;
-                            transferred += ch_tokens;
+                            if ch_tokens > 0 {
+                                *t.legacy_children.entry(ch).or_default() += ch_tokens;
+                                transferred += ch_tokens;
+                            }
                         }
                     }
                     let retiring = reserved.saturating_sub(transferred);
@@ -263,7 +275,12 @@ impl WorldState {
                             _ => None,
                         })
                         .sum();
-                    let ch_tokens = 1 + ch_explicit + ch_teardown_tokens + ch_pending_puts;
+                    let ch_holds_implicit = implicit == ImplicitSlot::LentTo(ch)
+                        || lent_implicit_from_explicit.contains(&ch);
+                    let ch_tokens = usize::from(ch_holds_implicit)
+                        + ch_explicit
+                        + ch_teardown_tokens
+                        + ch_pending_puts;
                     let transfer = ((ch_tokens as u64) * 1000).min(remaining_charge);
                     remaining_charge = remaining_charge.saturating_sub(transfer);
                     if let Some(cl) = self.leases.get_mut(&ch) {

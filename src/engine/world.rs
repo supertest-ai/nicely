@@ -1605,6 +1605,39 @@ impl WorldState {
                 cl.owner = None;
             }
         }
+        // Promote any remaining already-closing child leases that had already transferred all
+        // their slots to spliced children (leaving `t.legacy_children`) so they are never
+        // stranded under the removed task.
+        let remaining_closing: Vec<LeaseId> = self
+            .leases
+            .iter()
+            .filter_map(|(&clid, cl)| {
+                (cl.owner == Some(OwnerId::Task(task)) && cl.is_closing()).then_some(clid)
+            })
+            .collect();
+        for clid in remaining_closing {
+            if let Some(cl) = self.leases.get_mut(&clid) {
+                cl.owner = None;
+                if let LeasePhase::Closing(ref mut cs) = cl.phase {
+                    for (src, _) in &mut cs.teardown_tokens {
+                        if *src == TokenSource::BorrowedFrom(OwnerId::Task(task)) {
+                            *src = TokenSource::PoolRoot(clid);
+                        }
+                    }
+                }
+            }
+            for op in self.pending_ops.values_mut() {
+                if let PendingOp::PutTokens { target, source, .. } = op
+                    && *target == clid
+                    && *source == TokenSource::BorrowedFrom(OwnerId::Task(task))
+                {
+                    *source = TokenSource::PoolRoot(clid);
+                }
+            }
+            if t.cancelled {
+                self.begin_close_lease(clid, true, delta);
+            }
+        }
 
         // Update run stats and seal task record.
         let run_id = RunId(if t.want.group.is_empty() {
@@ -1837,10 +1870,8 @@ impl WorldState {
                                 "lease {lid:?} stranded under missing lease {plid:?}"
                             ));
                         };
-                        if !l.is_closing() && pl.is_closing() {
-                            return Err(format!(
-                                "live lease {lid:?} owned by closing lease {plid:?}"
-                            ));
+                        if pl.is_closing() {
+                            return Err(format!("lease {lid:?} owned by closing lease {plid:?}"));
                         }
                     }
                 }
