@@ -302,10 +302,17 @@ pub(crate) fn compute_lease_targets(w: &WorldState, queue: &[QueueId]) -> BTreeM
     let task_tokens = (task_mc.div_ceil(1000)) as usize;
     let debt_tokens = (w.debt_mc.div_ceil(1000)) as usize;
 
-    // If the queue head is a waiting task (or tasks ahead of leases need tokens), reserve their
-    // minimum from the lease budget so idle explicit FIFO bytes get reclaimed for the task queue!
+    // If the first helpable queue entry is a waiting task, reserve its minimum from the lease
+    // budget so idle explicit FIFO bytes get reclaimed for it. Skip unhelpable tasks: reclaiming
+    // CPU tokens from active leases cannot help a task that still won't fit once drained.
+    let policy = match w.config.sched {
+        SchedMode::Fifo => PolicyBounds::Fifo,
+        SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
+    };
     let mut task_head_demand = 0usize;
-    if let Some(&QueueId::Task(head_tid)) = queue.first() {
+    if let Some(&QueueId::Task(head_tid)) =
+        queue.iter().find(|&&q| can_head_be_helped(w, q, policy))
+    {
         let t = &w.tasks[&head_tid];
         let min_w = t.want.want.cpu_min.min(w.pool_cpus).max(1);
         task_head_demand = min_w;
@@ -535,6 +542,90 @@ fn build_grant_ctx(
     }
 }
 
+/// True if `head` could fit once every running nicely task, root lease, and pending task
+/// cancellation released what it holds.
+///
+/// Checks CPU (`w.pool_mc()`), host memory (`w.max_free_mem_if_drained_mb()`), and container VM
+/// memory (`reserved_cmem == 0`). While the one-time lazy `ProbeContainerVm` op is in flight,
+/// waiting helps the task so this returns `true`.
+pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBounds) -> bool {
+    match head {
+        QueueId::Task(tid) => {
+            let t = &w.tasks[&tid];
+            if !container_vm_ready(w, t) {
+                return true;
+            }
+            if !container_mem_fits(w.container_budget_mb(), 0, w.cmem_vm_for(t)) {
+                return false;
+            }
+            let inp = task_decide_input(
+                w,
+                t,
+                policy,
+                w.pool_mc(),
+                w.max_free_mem_if_drained_mb(),
+                0,
+                None,
+            );
+            pool::decide_mc(&inp).is_some()
+        }
+        QueueId::Lease(lid) => {
+            let l = &w.leases[&lid];
+            let credit_mc = if l.class == PriorityClass::Interactive {
+                w.reserve_mc()
+            } else {
+                0
+            };
+            let avail_tokens = ((w.pool_mc() + credit_mc).max(0) / 1000) as usize;
+            avail_tokens >= 1
+        }
+    }
+}
+
+fn unhelpable_mem_why(w: &WorldState, need_host_mem: usize, free_mem_mb: usize) -> String {
+    let budget = w.config.mem_budget_mb;
+    let outside_mb = budget.saturating_sub(w.max_free_mem_if_drained_mb());
+    if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
+        format!(
+            "needs {need_host_mem} MB, {free_mem_mb} MB free; {outside_mb} MB of {budget} MB budget used outside nicely; memory pressure"
+        )
+    } else {
+        format!(
+            "needs {need_host_mem} MB, {free_mem_mb} MB free; {outside_mb} MB of {budget} MB budget used outside nicely"
+        )
+    }
+}
+
+/// Shortfall explanation for a task that cannot be helped even if every running nicely task ends.
+/// Checks host-memory outside usage before transient CPU saturation so tasks admitted past the
+/// unhelpable head never mask why it is waiting.
+pub(super) fn unhelpable_shortfall_for_task(
+    w: &WorldState,
+    t: &TaskState,
+    need_cpus: usize,
+    need_host_mem: usize,
+    free_mc: i64,
+    free_mem_mb: usize,
+    reserved_cmem: usize,
+) -> (BlockReason, String) {
+    if need_host_mem > w.max_free_mem_if_drained_mb() {
+        return (
+            BlockReason::Mem,
+            unhelpable_mem_why(w, need_host_mem, free_mem_mb),
+        );
+    }
+    shortfall_for_task(
+        w,
+        t,
+        need_cpus,
+        need_host_mem,
+        free_mc,
+        free_mem_mb,
+        reserved_cmem,
+    )
+    .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()))
+}
+
 fn shortfall_for_task(
     w: &WorldState,
     t: &TaskState,
@@ -571,7 +662,12 @@ fn shortfall_for_task(
         });
     }
     if need_host_mem > free_mem_mb {
-        return Some(if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
+        return Some(if need_host_mem > w.max_free_mem_if_drained_mb() {
+            (
+                BlockReason::Mem,
+                unhelpable_mem_why(w, need_host_mem, free_mem_mb),
+            )
+        } else if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
             (
                 BlockReason::Backstop,
                 format!("needs {need_host_mem} MB: memory pressure, no new memory grants"),
@@ -887,8 +983,14 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     // ------------------------------------------------------------------
     // Sub-pass 1: Unified Reclaim (across parents AND nested children).
     // ------------------------------------------------------------------
+    let sched_policy = match w.config.sched {
+        SchedMode::Fifo => PolicyBounds::Fifo,
+        SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
+    };
     let queue_needy = w.debt_mc > 0
-        || !queue.is_empty()
+        || queue
+            .iter()
+            .any(|&q| can_head_be_helped(w, q, sched_policy))
         || w.leases.values().any(|l| {
             l.owner.is_none()
                 && !l.is_closing()

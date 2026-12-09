@@ -3534,3 +3534,105 @@ fn lease_holding_cpus_keeps_cpu_blocked_head_helpable_and_l7_blocking() {
         s.world.check_invariants().unwrap();
     }
 }
+
+#[test]
+fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_settles() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 12_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 12_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Running task holds 5000M; mem_avail drops to 8000M.
+        let mut runner = want_frame_mem(2, 2, PriorityClass::Gate, 5_000);
+        if let ClientFrame::Want(w) = &mut runner {
+            w.est_ms = 0;
+            w.group = "g-run".into();
+        }
+        assert_eq!(
+            granted_conns(&request(&mut s, &mut seq, ConnId(1), None, runner)),
+            vec![ConnId(1)]
+        );
+        sample_mem(&mut s, &mut seq, 8_000, false, vec![]);
+
+        let mut head = want_frame_mem(3, 3, PriorityClass::Gate, 11_500);
+        if let ClientFrame::Want(w) = &mut head {
+            w.est_ms = 30_000;
+            w.group = "g-head".into();
+        }
+        assert!(granted_conns(&request(&mut s, &mut seq, ConnId(2), None, head)).is_empty());
+
+        let mut behind = want_frame_mem(1, 1, PriorityClass::Gate, 2_000);
+        if let ClientFrame::Want(w) = &mut behind {
+            w.est_ms = 0;
+            w.group = "g-behind".into();
+        }
+        assert!(granted_conns(&request(&mut s, &mut seq, ConnId(3), None, behind)).is_empty());
+
+        // Start a SampleMachine BEFORE runner exits (in-flight sample).
+        let tick1 = send(&mut s, &mut seq, WireKind::Tick);
+        let op1 = tick1
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("op1");
+
+        // Runner exits while op1 is in flight -> head stays protected (behind must NOT jump ahead).
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert!(
+            granted_conns(&e_close).is_empty(),
+            "{sched:?}: behind must not jump ahead before post-exit sample arrives"
+        );
+
+        // Stale in-flight op1 settles with pre-exit 8000M -> head STILL protected until a sample
+        // started AFTER the exit settles.
+        let e_stale = send(
+            &mut s,
+            &mut seq,
+            WireKind::Sampled {
+                op: op1,
+                sample: crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 0,
+                    ours_mc: 0,
+                    yielding_mc: 0,
+                    per_root: vec![],
+                    mem_avail_mb: 8_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 0.0,
+                    psi_cpu_pct: None,
+                    run_liveness: vec![],
+                },
+            },
+        );
+        assert!(
+            granted_conns(&e_stale).is_empty(),
+            "{sched:?}: stale in-flight sample must not mark head unhelpable"
+        );
+
+        // Fresh post-exit sample confirms mem_avail is STILL 8000M (outside usage!) -> now head
+        // is truly unhelpable and behind is admitted!
+        let e_fresh = sample_mem(&mut s, &mut seq, 8_000, false, vec![]);
+        assert_eq!(
+            granted_conns(&e_fresh),
+            vec![ConnId(3)],
+            "{sched:?}: fresh post-exit sample showing low mem_avail unblocks behind"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}

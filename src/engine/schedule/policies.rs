@@ -10,8 +10,20 @@ pub(super) fn plan_fifo_walk(
     grow_cap_mc: &mut Option<u64>,
 ) {
     let container_budget = w.container_budget_mb();
+    let helpable: Vec<bool> = queue
+        .iter()
+        .map(|&q| can_head_be_helped(w, q, PolicyBounds::Fifo))
+        .collect();
+    let mut helpable_behind = vec![0usize; queue.len()];
+    let mut seen_helpable = 0usize;
+    for i in (0..queue.len()).rev() {
+        helpable_behind[i] = seen_helpable;
+        if helpable[i] {
+            seen_helpable += 1;
+        }
+    }
     for (idx, &q) in queue.iter().enumerate() {
-        let behind = queue.len().saturating_sub(idx + 1);
+        let behind = helpable_behind[idx];
         match q {
             QueueId::Task(tid) => {
                 let t = &w.tasks[&tid];
@@ -68,6 +80,19 @@ pub(super) fn plan_fifo_walk(
                         ),
                         |(g, cmem_host, _, _)| (g.cpus, g.mem.saturating_add(cmem_host)),
                     );
+                    if !helpable[idx] {
+                        let reason = unhelpable_shortfall_for_task(
+                            w,
+                            t,
+                            need_cpus,
+                            need_host_mem,
+                            room.free_mc,
+                            room.free_mem,
+                            room.reserved_cmem,
+                        );
+                        plan.blocked.insert(tid, reason);
+                        continue;
+                    }
                     let reason = shortfall_for_task(
                         w,
                         t,
@@ -113,6 +138,9 @@ pub(super) fn plan_fifo_walk(
                         kind: LeaseAdmitKind::Root { tokens: give },
                     });
                 } else {
+                    if !helpable[idx] {
+                        continue;
+                    }
                     plan.head = Some(HeadView {
                         id: q,
                         reservation_mono_ms: None,
@@ -293,8 +321,41 @@ pub(super) fn plan_easy_walk(
         let (Some((k, need_cpus, need_host_mem, need_mc, need_out)), Some(_)) =
             (&shown.1, &other.1)
         else {
-            // Head can't fit even once every running task ends (waiting on lease, pool shrink,
-            // or memory pressure): block everyone behind and allow NO backfill or Grow (39-12/L7).
+            if !can_head_be_helped(w, head, PolicyBounds::EasyOrGroup) {
+                // Waiting for running nicely work to end cannot make the head fit (e.g. outside
+                // memory usage keeps `mem_avail + releasable < need`). Leave the head queued at
+                // the front without blocking tasks behind it or Grow.
+                if let QueueId::Task(tid) = head {
+                    let t = &w.tasks[&tid];
+                    let inp = task_decide_input(
+                        w,
+                        t,
+                        PolicyBounds::EasyOrGroup,
+                        room.free_mc,
+                        room.free_mem,
+                        0,
+                        None,
+                    );
+                    let (lo, _, _) = pool::easy_widths(&inp);
+                    let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
+                    let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
+                    let reason = unhelpable_shortfall_for_task(
+                        w,
+                        t,
+                        min_g.cpus,
+                        min_host_mem,
+                        room.free_mc,
+                        room.free_mem,
+                        room.reserved_cmem,
+                    );
+                    plan.blocked.insert(tid, reason);
+                }
+                rest = tail;
+                continue;
+            }
+            // Head CAN be helped by waiting (waiting on lease, pending kill, sampled RSS,
+            // memory-pressure backstop, or initial container probe): block everyone behind and
+            // allow NO backfill or Grow (39-12/L7).
             match head {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];

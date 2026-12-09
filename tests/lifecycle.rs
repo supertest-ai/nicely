@@ -631,7 +631,10 @@ fn admission_follows_the_test_machine_not_the_host() {
     assert!(hold.wait_with_output().unwrap().status.success());
     assert_eq!(
         (queued["blocked"].as_str(), queued["why"].as_str()),
-        (Some("mem"), Some("needs 500 MB, 400 free")),
+        (
+            Some("mem"),
+            Some("needs 500 MB, 400 MB free; 1550 MB of 2000 MB budget used outside nicely")
+        ),
         "{queued}"
     );
 }

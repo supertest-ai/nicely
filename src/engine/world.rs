@@ -235,6 +235,18 @@ impl TaskState {
             .map_or(0, |g| g.mem.saturating_add(self.cmem_host_mb))
     }
 
+    /// Conservative upper bound on host memory (MB) this task could release back to OS
+    /// `mem_avail_mb` when it exits (`max(grant.mem, sampled_rss_mb) + cmem_host_mb`, `0` if
+    /// ungranted).
+    pub fn releasable_host_mem_mb(&self) -> usize {
+        self.grant.map_or(0, |g| {
+            let client = g
+                .mem
+                .max(usize::try_from(self.sampled_rss_mb).unwrap_or(usize::MAX));
+            client.saturating_add(self.cmem_host_mb)
+        })
+    }
+
     pub fn legacy_lent_total(&self) -> usize {
         self.legacy_children.values().sum()
     }
@@ -549,6 +561,17 @@ pub struct WorldState {
     pub pending_ops: BTreeMap<OpId, PendingOp>,
     pub last_sample_record_wall_ms: Option<u64>,
     pub last_sample_op: Option<OpId>,
+    /// Host memory (MB) released by exited/killed tasks before the current in-flight
+    /// `SampleMachine` started (or while no sample is in flight). Cleared once the next fresh
+    /// `Sampled` arrives so stale pre-exit `mem_avail_mb` cannot falsely mark a helpable head
+    /// unhelpable between `ConnClosed`/`KillDone` and the next 1 s sample.
+    #[serde(default)]
+    pub released_before_sample_mb: usize,
+    /// Host memory (MB) released by tasks that exited while a `SampleMachine` was already in
+    /// flight; promoted to `released_before_sample_mb` when that in-flight sample settles so it
+    /// stays accounted for until one sample starts and completes after the exit.
+    #[serde(default)]
+    pub released_during_sample_mb: usize,
     pub idle_since_mono_ms: Option<u64>,
     pub leave_in_flight: Option<OpId>,
     pub dropped_results: u64,
@@ -590,6 +613,8 @@ impl WorldState {
             pending_ops: BTreeMap::new(),
             last_sample_record_wall_ms: None,
             last_sample_op: None,
+            released_before_sample_mb: 0,
+            released_during_sample_mb: 0,
             idle_since_mono_ms: None,
             leave_in_flight: None,
             dropped_results: 0,
@@ -668,6 +693,54 @@ impl WorldState {
         }
         let budget_free = self.config.mem_budget_mb.saturating_sub(reserved);
         budget_free.min(self.machine.mem_avail_mb)
+    }
+
+    /// Conservative upper bound on host memory (MB) that running, cancelling, and
+    /// recently-exited (not yet reflected in a fresh `Sampled`) nicely tasks could release back to
+    /// OS `mem_avail_mb`.
+    ///
+    /// OS `mem_avail_mb` already reflects actual memory consumed by running tasks (plus outside
+    /// processes), not reservations. Per running task we take `max(grant.mem, sampled_rss_mb) +
+    /// cmem_host_mb`: at least the reservation (covering newly-started tasks before their first
+    /// sample and container memory invisible to client-tree RSS) and at least observed RSS
+    /// (covering undeclared tasks or tasks bursting above their grant). Pending task cancellations
+    /// contribute their booked `mem_mb`, and exits since the last fresh sample started keep their
+    /// released figure until a sample taken after the exit settles.
+    pub fn releasable_host_mem_mb(&self) -> usize {
+        let active: usize = self
+            .tasks
+            .values()
+            .map(TaskState::releasable_host_mem_mb)
+            .chain(self.pending_task_cancellations().map(|(_, mem, _)| mem))
+            .sum();
+        active
+            .saturating_add(self.released_before_sample_mb)
+            .saturating_add(self.released_during_sample_mb)
+    }
+
+    fn record_released_mem(&mut self, mem_mb: usize) {
+        if mem_mb == 0 {
+            return;
+        }
+        if self.last_sample_op.is_some() {
+            self.released_during_sample_mb = self.released_during_sample_mb.saturating_add(mem_mb);
+        } else {
+            self.released_before_sample_mb = self.released_before_sample_mb.saturating_add(mem_mb);
+        }
+    }
+
+    /// The most free host memory (MB) available for admission if every running and cancelling
+    /// nicely task ended and released what it holds.
+    ///
+    /// When all tasks finish, `reserved_mem_mb()` drops to `0` (lifting the
+    /// `mem_pressure && reserved > 0` backstop) and OS `mem_avail_mb` rises by at most
+    /// `releasable_host_mem_mb()`.
+    pub fn max_free_mem_if_drained_mb(&self) -> usize {
+        self.config.mem_budget_mb.min(
+            self.machine
+                .mem_avail_mb
+                .saturating_add(self.releasable_host_mem_mb()),
+        )
     }
 
     /// Container memory budget (MB) derived from the discovered VM memory (`None` when off).
@@ -1188,12 +1261,21 @@ impl WorldState {
                 self.apply_fifo_removed(op, lease, delta);
             }
             DomainFact::KillDone { op, target, .. } => {
-                if !matches!(self.pending_ops.get(&op), Some(PendingOp::Kill { target: expected, .. }) if *expected == target)
-                {
-                    self.dropped_results += 1;
-                    return;
-                }
+                let mem_mb = match self.pending_ops.get(&op) {
+                    Some(PendingOp::Kill {
+                        target: expected,
+                        mem_mb,
+                        ..
+                    }) if *expected == target => *mem_mb,
+                    _ => {
+                        self.dropped_results += 1;
+                        return;
+                    }
+                };
                 self.pending_ops.remove(&op);
+                if matches!(target, OwnerId::Task(_)) {
+                    self.record_released_mem(mem_mb);
+                }
                 if let OwnerId::Lease(lid) = target {
                     if let Some(l) = self.leases.get_mut(&lid)
                         && let LeasePhase::Closing(ref mut cs) = l.phase
@@ -1299,6 +1381,8 @@ impl WorldState {
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
         let prev_container_budget = self.container_budget_mb();
         self.machine.mem_avail_mb = sample.mem_avail_mb;
+        self.released_before_sample_mb = self.released_during_sample_mb;
+        self.released_during_sample_mb = 0;
         self.machine.mem_ceiling_mb = sample.mem_ceiling_mb;
         if self.container_vm_probed {
             self.machine.container_vm_mem_mb = sample.container_vm_mem_mb;
@@ -1452,6 +1536,8 @@ impl WorldState {
                     container_mem_mb: t.cmem_vm_mb,
                 },
             );
+        } else {
+            self.record_released_mem(t.releasable_host_mem_mb());
         }
         // Release any local-queued waiters to become top-level waiting leases.
         for clid in t.local_queue.drain(..) {
@@ -1542,7 +1628,10 @@ impl WorldState {
                 }
                 self.try_finalize_closing_lease(lease, delta);
             }
-            PendingOp::Kill { target, .. } => {
+            PendingOp::Kill { target, mem_mb, .. } => {
+                if matches!(target, OwnerId::Task(_)) {
+                    self.record_released_mem(mem_mb);
+                }
                 if let OwnerId::Lease(lid) = target {
                     if let Some(l) = self.leases.get_mut(&lid)
                         && let LeasePhase::Closing(ref mut cs) = l.phase
@@ -1558,6 +1647,10 @@ impl WorldState {
                 if self.last_sample_op == Some(op) {
                     self.last_sample_op = None;
                 }
+                self.released_before_sample_mb = self
+                    .released_before_sample_mb
+                    .saturating_add(self.released_during_sample_mb);
+                self.released_during_sample_mb = 0;
             }
             PendingOp::ProbeContainerVm => {
                 if self.container_vm_probe_op == Some(op) {
