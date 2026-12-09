@@ -63,7 +63,6 @@ fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
         mb,
         killed,
         dur_ms: 0,
-        cmem_host_mb: 0,
     };
     assert_eq!(history::estimate(&[], 0, 1, 1), None);
     assert_eq!(history::estimate(&[run(4, 800, false)], 0, 1, 1), Some(250));
@@ -96,7 +95,6 @@ fn history_raises_a_declaration_but_never_lowers_it() {
         mb,
         killed: false,
         dur_ms: 0,
-        cmem_host_mb: 0,
     };
     let declared = |mem_fixed, mem_per_worker| Want {
         cpu_min: 1,
@@ -135,7 +133,6 @@ fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
         mb,
         killed: false,
         dur_ms: 0,
-        cmem_host_mb: 0,
     };
     // `--mem 3000M --mem-per-worker 100M`: a 3500 MB peak at 2 workers is 250 MB each beyond
     // the 3000 fixed, so 313 with the quarter, not 1750 each on top of the 3000 again.
@@ -171,7 +168,6 @@ fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
         mb,
         killed,
         dur_ms: 0,
-        cmem_host_mb: 0,
     };
     // 3000 MB at 8 workers, then killed at 2 (its guess: twice the 1407 MB cap). Per worker,
     // the run at 8 says nothing about 2: its footprint needn't shrink with its workers.
@@ -214,7 +210,6 @@ fn expected_duration_is_the_longest_recent_clean_run() {
         mb: 1,
         killed,
         dur_ms,
-        cmem_host_mb: 0,
     };
     assert_eq!(history::duration(&[]), 0); // unknown
     assert_eq!(history::duration(&[run(0, false)]), 0); // recorded before durations were
@@ -248,7 +243,6 @@ fn history_learns_average_cores_as_cpu_time_over_wall_time_plus_a_quarter() {
         dur_ms,
         cpu_ms,
         peak_mc: None,
-        cmem_host_mb: 0,
     };
     assert_eq!(history::cores(&[]), None);
     // Recorded before CPU time was, or too short to say.
@@ -288,7 +282,6 @@ fn peaked(workers: usize, peak_mc: u64) -> history::Run {
         dur_ms: 10_000,
         cpu_ms: Some(peak_mc * 5),
         peak_mc: Some(peak_mc),
-        cmem_host_mb: 0,
     }
 }
 
@@ -360,7 +353,6 @@ fn history_splits_each_run_into_serial_time_parallel_work_and_spread() {
         dur_ms,
         cpu_ms: Some(cpu_ms),
         peak_mc: Some(peak_mc),
-        cmem_host_mb: 0,
     };
     let m = |h: &[history::Run]| history::model(h);
     assert_eq!(m(&[]), vec![]);
@@ -453,7 +445,6 @@ fn duration_is_the_longest_run_that_finished() {
         dur_ms,
         cpu_ms: Some(dur_ms),
         peak_mc: None,
-        cmem_host_mb: 0,
     };
     assert_eq!(history::duration(&[]), 0);
     assert_eq!(
@@ -767,6 +758,43 @@ fn history_uses_recorded_client_peak_without_subtracting_cmem_host_and_reads_leg
     // Per-worker mode uses the recorded client peak directly: 600 / 2 * 1.25 = 375 MB/worker.
     let per_worker = history::parse("2 600 5000 1200 1000 cmem_host=300").unwrap();
     assert_eq!(history::estimate(&[per_worker], 0, 200, 4), Some(375));
+}
+
+#[test]
+fn scope_peak_helpers_locate_scope_read_peak_with_current_fallback_and_choose_history_mb() {
+    let root = Path::new("/sys/fs/cgroup");
+    assert_eq!(
+        task_scope_dir(root, 1000, 42, true),
+        PathBuf::from(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/nicely_42.slice/nicely-42.scope"
+        )
+    );
+    assert_eq!(
+        task_scope_dir(root, 1000, 42, false),
+        PathBuf::from(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/nicely-42.scope"
+        )
+    );
+
+    // cgroup_mem_peak_mb prefers memory.peak, falls back to memory.current, and returns 0 if absent.
+    let dir = tempfile::tempdir().unwrap();
+    let cg = dir.path().display().to_string();
+    assert_eq!(cgroup_mem_peak_mb(&cg), 0);
+    std::fs::write(dir.path().join("memory.current"), format!("{}\n", 80u64 << 20)).unwrap();
+    assert_eq!(cgroup_mem_peak_mb(&cg), 80);
+    std::fs::write(dir.path().join("memory.peak"), format!("{}\n", 120u64 << 20)).unwrap();
+    assert_eq!(cgroup_mem_peak_mb(&cg), 120);
+
+    // Sliced run with folded cmem_host > 0 writes CMD's scope peak to history (excluding containers).
+    assert_eq!(history_peak_mb(true, 300, 380, 80, false, 600), 80);
+    // Killed sliced run with folded cmem_host doubles scope peak without attributing container cap.
+    assert_eq!(history_peak_mb(true, 300, 600, 80, true, 600), 160);
+    // Non-sliced run with folded cmem_host > 0 keeps full process-tree peak (already client-only).
+    assert_eq!(history_peak_mb(false, 2048, 1500, 0, false, 3072), 1500);
+    // Sliced run without folded cmem_host (cmem_host == 0) keeps the slice peak so undeclared
+    // containers still count via history.
+    assert_eq!(history_peak_mb(true, 0, 500, 80, false, 750), 500);
+    assert_eq!(history_peak_mb(true, 0, 500, 80, true, 750), 1500);
 }
 
 #[test]

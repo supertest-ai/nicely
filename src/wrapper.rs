@@ -609,19 +609,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
 
     // Every 200 ms: the task's memory (Linux: its slice's memory.peak, containers in it included,
-    // else its scope's, which is gone with the scope; otherwise its process tree plus process group,
-    // phys_footprint on macOS). Without a cgroup this is also the enforcement: past the cap the whole
-    // task is killed. Its CPU time likewise: the slice's or scope's cpu.stat, else the tree's own
-    // plus reaped children's time.
+    // plus CMD's scope peak so folded --container-mem history stays client-only, else its scope's,
+    // which is gone with the scope; otherwise its process tree plus process group, phys_footprint
+    // on macOS). Without a cgroup this is also the enforcement: past the cap the whole task is
+    // killed. Its CPU time likewise: the slice's or scope's cpu.stat, else the tree's own plus
+    // reaped children's time.
     let peak = Arc::new(AtomicU64::new(0));
+    let scope_peak = Arc::new(AtomicU64::new(0));
     let cpu_ms = Arc::new(AtomicU64::new(0));
     let peak_mc = Arc::new(AtomicU64::new(0));
     let throttled_usec = Arc::new(AtomicU64::new(0));
     let throttled_seen = Arc::new(AtomicBool::new(false));
     let over = Arc::new(AtomicBool::new(false));
     let watch = {
-        let (peak, cpu_ms, peak_mc, throttled_usec, throttled_seen, over) = (
+        let (peak, scope_peak, cpu_ms, peak_mc, throttled_usec, throttled_seen, over) = (
             peak.clone(),
+            scope_peak.clone(),
             cpu_ms.clone(),
             peak_mc.clone(),
             throttled_usec.clone(),
@@ -629,6 +632,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             over.clone(),
         );
         let cg = cgroup(sliced);
+        let scope_cg = sliced.then(|| scope_cgroup(true));
         move |pgid: i32| {
             // From launch, not from when the sampler first gets a CPU: a startup burst counts.
             let mut window = PeakWindow::new(std::time::Instant::now());
@@ -640,6 +644,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                         if let Some(us) = thr {
                             throttled_usec.fetch_max(us, Relaxed);
                             throttled_seen.store(true, Relaxed);
+                        }
+                        if let Some(ref scg) = scope_cg {
+                            scope_peak.fetch_max(cgroup_mem_peak_mb(scg), Relaxed);
                         }
                         mb
                     } else {
@@ -704,6 +711,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         let (ms, mb, thr) = cgroup_usage(&cg);
         cpu_ms.fetch_max(ms, Relaxed);
         peak.fetch_max(mb, Relaxed);
+        scope_peak.fetch_max(cgroup_mem_peak_mb(&scope_cgroup(true)), Relaxed);
         if let Some(us) = thr {
             throttled_usec.fetch_max(us, Relaxed);
             throttled_seen.store(true, Relaxed);
@@ -754,13 +762,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         up.send(&format!("THROTTLED_USEC {}", throttled_usec.load(Relaxed)));
     }
     up.send(&format!("EXIT {rc} {reported_peak}"));
-    // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
-    // cap) so the next run fits, instead of creeping up 25% per kill.
-    let mb = if killed {
-        peak.max(cap as u64) * 2
-    } else {
-        peak
-    };
+    // On sliced runs whose container memory went to the host booking, history records CMD's own
+    // scope peak so containers in the slice aren't double-counted as client memory, while the task
+    // event above keeps the full slice peak.
+    let mb = history_peak_mb(
+        sliced,
+        cmem_host_mb,
+        peak,
+        scope_peak.load(Relaxed),
+        killed,
+        cap,
+    );
     let workers = grant.cpus;
     history::record(
         &key,
@@ -773,7 +785,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             dur_ms,
             cpu_ms: Some(cpu_ms),
             peak_mc: Some(peak_mc),
-            cmem_host_mb: cmem_host_mb as u64,
         },
     );
     rc
@@ -1493,19 +1504,51 @@ fn reaped_cpu_ms() -> u64 {
     ms(ru.ru_utime) + ms(ru.ru_stime)
 }
 
+/// The cgroup directory of CMD's own scope: inside `nicely_<pid>.slice` when `sliced`, else under
+/// `app.slice`.
+fn task_scope_dir(cgroup_root: &Path, uid: u32, pid: i32, sliced: bool) -> PathBuf {
+    let slice = crate::runtime::sampler::task_slice_dir(cgroup_root, uid, pid);
+    let parent = if sliced {
+        slice
+    } else {
+        slice.with_file_name("app.slice")
+    };
+    parent.join(format!("nicely-{pid}.scope"))
+}
+
 /// The cgroup a task's usage is read from: its slice, else its scope.
 fn cgroup(sliced: bool) -> String {
     let uid = unsafe { libc::getuid() };
     let pid = std::process::id() as i32;
-    let slice = crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid);
     let dir = if sliced {
-        slice
+        crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid)
     } else {
-        slice
-            .with_file_name("app.slice")
-            .join(format!("nicely-{pid}.scope"))
+        task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, false)
     };
     dir.display().to_string()
+}
+
+/// The cgroup of CMD's own scope (excluding sibling container units in a task slice).
+fn scope_cgroup(sliced: bool) -> String {
+    let uid = unsafe { libc::getuid() };
+    let pid = std::process::id() as i32;
+    task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, sliced)
+        .display()
+        .to_string()
+}
+
+/// A cgroup's memory high-water mark (MB): `memory.peak` (Linux 5.19+), falling back to
+/// `memory.current` when `memory.peak` is unavailable. Returns `0` if the cgroup does not exist.
+fn cgroup_mem_peak_mb(cg: &str) -> u64 {
+    let read_mb = |file: &str| {
+        std::fs::read_to_string(format!("{cg}/{file}"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|b| b >> 20)
+    };
+    read_mb("memory.peak")
+        .or_else(|| read_mb("memory.current"))
+        .unwrap_or(0)
 }
 
 /// A cgroup's CPU time (ms), memory high-water mark (MB), and `throttled_usec` so far.
@@ -1513,11 +1556,33 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     let stat = std::fs::read_to_string(format!("{cg}/cpu.stat")).ok();
     let ms = stat.as_deref().and_then(cpu_stat_ms);
     let throttled = stat.as_deref().and_then(cpu_stat_throttled_usec);
-    let mb = std::fs::read_to_string(format!("{cg}/memory.peak"))
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(0, |b| b >> 20);
+    let mb = cgroup_mem_peak_mb(cg);
     (ms.unwrap_or(0), mb, throttled)
+}
+
+/// Memory peak (MB) recorded in history for a completed run.
+///
+/// On a sliced run whose container memory went to the host booking (`cmem_host_mb > 0`), uses
+/// CMD's own scope peak so containers inside the slice are not double-counted as client memory.
+/// Without a slice, `peak` is already client-only; when `cmem_host_mb == 0`, `peak` keeps the
+/// slice peak so undeclared containers still count via history. When killed at the cap, doubles
+/// the observed peak (at least the cap when the cap is client-only) so the next run fits instead
+/// of creeping up 25% per kill.
+fn history_peak_mb(
+    sliced: bool,
+    cmem_host_mb: usize,
+    peak: u64,
+    scope_peak: u64,
+    killed: bool,
+    cap: usize,
+) -> u64 {
+    if sliced && cmem_host_mb > 0 {
+        if killed { scope_peak * 2 } else { scope_peak }
+    } else if killed {
+        peak.max(cap as u64) * 2
+    } else {
+        peak
+    }
 }
 
 /// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:
@@ -1998,14 +2063,12 @@ pub(crate) mod history {
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
         pub peak_mc: Option<u64>,
-        /// Container memory (MB) folded into the host booking for this run (0 when booked on a VM
-        /// budget or undeclared).
-        pub cmem_host_mb: u64,
     }
 
-    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [cmem_host=MB]"
-    /// (older lines have fewer). An older binary reads the fields it knows and `killed`, so it ignores the
-    /// rest, and skips a failed run's line (its first field isn't a number) rather than read it as finished.
+    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured]"
+    /// (older lines have fewer; legacy trailing key=value tokens such as `cmem_host=MB` are
+    /// ignored). An older binary reads the fields it knows and `killed`, so it ignores the rest,
+    /// and skips a failed run's line (its first field isn't a number) rather than read it as finished.
     pub fn parse(l: &str) -> Option<Run> {
         let mut f: Vec<&str> = l.split_whitespace().collect();
         let failed = f.first() == Some(&"failed");
@@ -2021,10 +2084,6 @@ pub(crate) mod history {
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
-            cmem_host_mb: f
-                .iter()
-                .find_map(|tok| tok.strip_prefix("cmem_host=")?.parse().ok())
-                .unwrap_or(0),
         })
     }
 
@@ -2075,15 +2134,14 @@ pub(crate) mod history {
             .enumerate()
             .filter(|&(i, r)| !r.killed || !settled(i))
             .map(|(_, r)| {
-                let client_mb = r.mb.saturating_sub(r.cmem_host_mb);
                 if per_worker {
                     // Its real fixed part is somewhere up to the declared one: the most each
                     // worker may then need at any width up to `hi`.
                     let w = r.workers.max(1);
                     // (Below the width it ran at, its fixed part may be all that's declared.)
-                    (client_mb as f64 / w as f64 - fixed as f64 / hi.max(w) as f64).max(0.0)
+                    (r.mb as f64 / w as f64 - fixed as f64 / hi.max(w) as f64).max(0.0)
                 } else {
-                    client_mb as f64
+                    r.mb as f64
                 }
             })
             .max_by(f64::total_cmp)
@@ -2186,7 +2244,7 @@ pub(crate) mod history {
 
     pub fn format_line(r: &Run) -> String {
         format!(
-            "{}{} {} {}{}{}{}{}{}\n",
+            "{}{} {} {}{}{}{}{}\n",
             if r.failed && !r.killed { "failed " } else { "" },
             r.workers,
             r.mb,
@@ -2197,11 +2255,6 @@ pub(crate) mod history {
                 .map_or_else(String::new, |p| format!(" {p}")),
             if r.killed { " killed" } else { "" },
             if r.unmeasured { " unmeasured" } else { "" },
-            if r.cmem_host_mb > 0 {
-                format!(" cmem_host={}", r.cmem_host_mb)
-            } else {
-                String::new()
-            }
         )
     }
 

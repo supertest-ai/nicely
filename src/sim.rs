@@ -336,7 +336,6 @@ fn scenario_fed(
                 dur_ms: (wall * 1000.0) as u64,
                 cpu_ms: Some((cpu * 1000.0) as u64),
                 peak_mc: Some((spec.model.peak(g.cpus) * 1000.0) as u64),
-                cmem_host_mb: 0,
             });
             let h = hist.get_mut(spec.name).unwrap();
             if h.len() > 10 {
@@ -823,7 +822,6 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
                 dur_ms: (wall * 1000.0) as u64,
                 cpu_ms: Some((cpu * 1000.0) as u64),
                 peak_mc: Some((model.peak(w) * 1000.0) as u64),
-                cmem_host_mb: 0,
             });
             let h = hist.get_mut("suite").unwrap();
             if h.len() > 10 {
