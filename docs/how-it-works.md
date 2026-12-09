@@ -359,6 +359,14 @@ test calling `cargo build` via `nicely run`):
   locally instead of queueing on the global server, preventing hold-and-wait deadlocks. Their
   completed records are forwarded up (`NESTED <json>`) to the server's monthly event log with
   `parent` set to the enclosing task's label.
+- **Nested container memory:** A parent that declares container memory (`--container-mem` or
+  `--container-mem-per-worker`) now meters its children's declared container memory against its
+  own container booking, because they share its slice. Children whose container memory together
+  exceeds it run one after another, and a per-worker child narrows to the width that fits. A single
+  child declaring more than the whole booking runs unmetered with a warning. Before 0.8.20, nested
+  container memory was not metered. A parent with no container memory still leaves its children's
+  container memory unmetered. Client memory (`--mem`, `--mem-per-worker`) is metered against the
+  parent's client grant only, as before.
 - **Nested `nicely run`:** Inside a live governed task, `nicely run -n N` creates a private
   jobserver FIFO capped at `min(N, NICELY_CPUS)` without contacting the server.
 - **Server-tracked nested leases:** A `nicely run` inside another `nicely run` lease (or a legacy

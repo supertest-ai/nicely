@@ -145,7 +145,9 @@ Every form ends with `--label=nicely.task=<wrapper pid>`.
   CPU count, which nicely can't see.
 - **Off (`NICELY=0`) or no server:** unset, so `$NICELY_CONTAINER_ARGS` expands to nothing.
 - **Nested tasks:** inherit their parent's value. On Linux their containers share the parent's
-  slice; elsewhere each gets the parent's cap.
+  slice; elsewhere each gets the parent's cap. Since 0.8.20, a parent that declares container
+  memory meters its children's container memory against that booking; see
+  [how it works](how-it-works.md).
 
 `NICELY_CGROUP_PARENT` stays exported on Linux (the slice name `nicely_<pid>.slice`) for
 compatibility and for API callers such as testcontainers that pass `HostConfig.CgroupParent`
