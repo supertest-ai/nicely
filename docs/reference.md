@@ -67,7 +67,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **additive-only, forever**
@@ -79,6 +79,7 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises it after a run completes, never lowers it. |
 | `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises it, never lowers it. |
+| `--container-mem SIZE` | `0` | Memory for containers started by the task inside a macOS Docker/Colima Linux VM (same `SIZE` syntax as `--mem`). Sent to the server as an additive `cmem=<MB>` key and admitted against a separate container budget equal to 75% of the VM's RAM (a task exceeding the budget alone still runs when no other container-memory task is active). Ignored for admission on Linux (where containers share the host kernel and task slice) and whenever Docker is unavailable. Does not affect `{mem}` or the host memory cap. |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
@@ -165,7 +166,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--feedback` | Off | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). |
 | `--queue-aware-growth` | Off | With `--feedback`, add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
 | `--baseline B` | `0.0` | Competing outside cores ignored by `--feedback` as idle machine noise. Measure with `nicely sample`. |
-| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` when an ancestor cgroup v2 sets `memory.max`) | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory and, on Linux, the ceiling cgroup's non-reclaimable headroom). An explicit `--mem-budget` always wins. |
+| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` when an ancestor cgroup v2 sets `memory.max`; on macOS, 75% of `physical RAM − VM MemTotal` when a Docker Linux VM is reachable) | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory and, on Linux, the ceiling cgroup's non-reclaimable headroom). An explicit `--mem-budget` always wins. |
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
@@ -242,9 +243,11 @@ keeps its UI features against a busy older server and flags the server version i
     macOS, excluding background/maintenance QoS), both minus `--baseline`. Older servers omit
     `cpus_competing`; read `cpus_outside` as a fallback.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
+    `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`,
     `mem_pressure`, `mem_backstop`: memory budget, reservations, available RAM (capped by the
     tightest Linux ancestor cgroup v2 `memory.max` when present), optional Linux ceiling cgroup path
-    and live limit in MB (omitted when uncapped; also included in `/v1/status`), pressure label
+    and live limit in MB (omitted when uncapped), optional macOS container VM budget/reserved/total
+    RAM in MB (omitted when off; also included in `nicely status` text and `/v1/status`), pressure label
     (`normal`/`warn`/`critical` on macOS; `psi N%` on Linux, showing the higher of host
     `/proc/pressure/memory` and active `nicely` task scope `memory.pressure` `some avg10`), and
     whether the memory-pressure backstop is pausing new memory grants (see

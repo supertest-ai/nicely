@@ -54,7 +54,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `run`, `task`, `thread`, `group` | Labels: `run` (`NICELY_LABEL`, else git branch, else directory basename), `task` (`MOON_TARGET`, else `--key`, else command basename), `thread` (`T3CODE_THREAD_ID` if set; stays local), and `group` (`NICELY_GROUP`, else nearest `moon` ancestor PID, else wrapper PID). |
 | `parent` | Nested tasks only: the task label of the wrapper whose grant it ran inside. Absent on top-level tasks. Stays local (not shipped by OTel). |
 | `class` | `interactive`, `gate`, or `background`. |
-| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb` | The request after task history was applied (`--cpus A..B`, `A..`, or `A..all`, with open-ended ceilings resolved to the machine's available CPUs, at least `A`, plus `--mem-per-worker` / `--mem` with measured history replacing declared memory when available). |
+| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb`, `container_mem_mb` | The request after task history was applied (`--cpus A..B`, `A..`, or `A..all`, with open-ended ceilings resolved to the machine's available CPUs, at least `A`, plus `--mem-per-worker` / `--mem` with measured history replacing declared memory when available, and declared `--container-mem` in MB, `0` when omitted; `container_mem_mb` stays local until added to the OTel allowlist). |
 | `est_ms`, `est_mem_mb` | History estimates when requested: expected duration in ms (`0` = unknown) and memory estimate in MB (per worker if `--mem-per-worker` was used, else whole task; `null` = no history). |
 | `enforce` | `cgroup` (Linux systemd user scope) or `watchdog` (polling on macOS, Linux with `NICELY_CGROUP=0`, or nested tasks). `null` only if omitted by an older wrapper. |
 | `ran` | `true` if granted and started; `false` if the wrapper exited or was killed while queued. |
@@ -65,7 +65,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `decision` | Exact `DecideInput` struct passed to `pool::decide_mc` so the granted width and memory can be reproduced from the record alone. `null` for nested or unrun tasks. Stays local (not shipped by OTel). |
 | `model` | Per-run Amdahl duration triples `[[serial_ms, parallel_cpu_ms, spread_cores], ...]` (up to 10 finished runs) sent by the wrapper on `WANT`. `null` when absent or nested (may still be present on an unrun top-level task if sent on `WANT`). Stays local (not shipped by OTel). |
 | `backfill` | `true` if started ahead of the queue head via EASY backfilling. |
-| `arrival_ms`, `wait_ms`, `wait_by` | Arrival timestamp (epoch ms) and queued wait time (ms), total and split by blocking reason: `cpu`, `mem`, `reservation` (waiting for the head), `backstop` (CPU feedback or memory pressure), `priority` (higher class ahead), `unknown` (before the first scheduling pass), and `parent` (nested task waiting on its parent's grant). |
+| `arrival_ms`, `wait_ms`, `wait_by` | Arrival timestamp (epoch ms) and queued wait time (ms), total and split by blocking reason: `cpu`, `mem`, `container_mem` (waiting on the macOS container VM memory budget), `reservation` (waiting for the head), `backstop` (CPU feedback or memory pressure), `priority` (higher class ahead), `unknown` (before the first scheduling pass), and `parent` (nested task waiting on its parent's grant). |
 | `start_ms`, `duration_ms` | Grant start timestamp (epoch ms) and wall duration holding the grant (ms). `null` when `ran` is `false`. |
 | `peak_mb` | Measured peak memory in MB (`memory.peak` of a Linux task's slice, or its scope, else process-tree `phys_footprint`/RSS). Always an integer on top-level tasks (`0` if unmeasured); `null` on a nested task if no positive whole-MB peak was reported. |
 | `cpu_ms`, `peak_mc` | Task tree user + system CPU time in ms (`cpu.stat` of a Linux task's slice or scope, else process tree including reaped children) and measured 1-second peak CPU in millicores (`peak_mc`). `cpu_ms / duration_ms` is average cores used. `null` when not measured. |
@@ -89,7 +89,7 @@ A run corresponds to a scheduling group (one `moon run` or one `NICELY_GROUP`):
 |---|---|
 | Pool & controller | `cpus_nominal`, `cpus_pool`, `cpus_granted` (rounded committed millicore charge across tasks and top-level leases), `pool_target`, `pool_reason` (`nominal`, `competing_share`, `floor`, `band_hold`), `pool_dwell` |
 | CPU load | `cores_busy` (machine-wide), `cores_ours` (governed trees), `cores_outside`, `cores_yielding` (macOS background/maintenance QoS outside governed trees, not held against the pool), `cores_competing_ema` |
-| Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
+| Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb` (macOS when a Docker VM is reachable, omitted when off; not shipped by the OTel recipe), `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
 | Queue counts | `running`, `queued` |
 
 ### `server_start`: once when the server starts
@@ -100,8 +100,10 @@ Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched`
 `idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and `ema_alpha`. The optional boolean
 `queue_aware_growth` appears when the daemon opts into the trial rule, `supervised` when it runs
 as `nicely serve --supervised` (it then never idle-exits, whatever `idle_exit_s` says; the OTel
-recipe doesn't ship it), and on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
-cgroup v2 sets `memory.max` (not shipped by the OTel recipe).
+recipe doesn't ship it), on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
+cgroup v2 sets `memory.max` (not shipped by the OTel recipe), and on macOS `container_budget_mb`,
+`container_reserved_mb`, and `container_vm_mem_mb` when a Docker Linux VM is reachable (omitted when
+off; not shipped by the OTel recipe).
 
 ## Offline replay
 
@@ -275,6 +277,7 @@ How to read it:
 
 - Mostly `cpu` or `reservation`: the CPU pool is the bottleneck.
 - `mem`: the memory budget or overestimated memory grants (check Query 2).
+- `container_mem`: the macOS Docker VM memory budget (75% of the VM's `MemTotal`).
 - `backstop`: competing outside CPU load or OS memory pressure.
 - `priority`: higher classes kept lower classes waiting.
 
