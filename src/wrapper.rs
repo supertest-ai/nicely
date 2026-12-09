@@ -935,7 +935,7 @@ pub fn took_over(sock: &Path) -> bool {
     let Some(id) = crate::identity::live(sock) else {
         return false;
     };
-    if id.supervised || !retired(sock) {
+    if id.supervised || handoff::server_predates_shutdown_if_idle(&id.version) || !retired(sock) {
         return false;
     }
     eprintln!(
@@ -945,7 +945,6 @@ pub fn took_over(sock: &Path) -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RetireOutcome {
     /// Server replied `BYE` and released its lock.
     Retired,
@@ -959,8 +958,6 @@ pub(super) enum RetireOutcome {
     Refused,
 }
 
-const RETIRE_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
 fn retire_read_timeout() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(ms) = std::env::var("NICELY_TEST_RETIRE_MS")
@@ -969,7 +966,7 @@ fn retire_read_timeout() -> Duration {
     {
         return Duration::from_millis(ms);
     }
-    RETIRE_READ_TIMEOUT
+    Duration::from_secs(30)
 }
 
 /// Sends `SHUTDOWN_IF_IDLE` to the server on `sock`. If the server replies `BYE`, waits for its
@@ -977,14 +974,10 @@ fn retire_read_timeout() -> Duration {
 /// Returns [`RetireOutcome::TimedOut`] when the read times out so callers can keep waiting on a
 /// loaded server, and [`RetireOutcome::Refused`] on `SUPERVISED` or any unknown reply.
 pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
-    try_retire_with_timeout(sock, retire_read_timeout())
-}
-
-fn try_retire_with_timeout(sock: &Path, timeout: Duration) -> RetireOutcome {
     let Ok(mut s) = UnixStream::connect(sock) else {
         return RetireOutcome::Disconnected;
     };
-    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_read_timeout(Some(retire_read_timeout()));
     if writeln!(s, "SHUTDOWN_IF_IDLE").is_err() {
         return RetireOutcome::Disconnected;
     }

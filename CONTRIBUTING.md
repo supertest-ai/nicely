@@ -46,9 +46,7 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
 - `SHUTDOWN_IF_IDLE` is honoured only with nothing granted or waiting and no other client
   connected or connecting (a `WATCH`er doesn't count);
 - for compatible requests, a wrapper hands off with its arguments unchanged and never runs
-  ungoverned when it can't. When a request uses a flag that the running server predates, the wrapper
-  waits to replace the older server instead of handing off, or exits `76` (`EX_PROTOCOL`: server
-  too old for this request and waiting can't end);
+  ungoverned when it can't;
 - every new task-wrapper flag added to `TaskOptions` in `src/wrapper.rs` must be mapped in
   `TaskOptions::required_server_version` with the release version that introduces it, so an older
   busy server is never handed a flag it cannot parse (the exhaustive destructuring in

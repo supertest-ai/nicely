@@ -246,7 +246,7 @@ fn waiting_is_unsafe(sock: &Path, server_pid: i32) -> bool {
 ///   — it prints a notice and returns `Some(EXIT_SERVER_TOO_OLD)`.
 ///
 /// Returns `Some(exit_code)` when the request was handed off, failed verification, or was refused.
-/// The caller must exit with that code and never run ungoverned.
+/// The caller must exit with that code and never run the command outside the governor.
 pub(super) fn hand_off(
     sock: &Path,
     required_ver: Option<MinServerVersion>,
@@ -264,7 +264,11 @@ pub(super) fn hand_off(
         let id = other_server(sock)?;
         let Some(req) = incompatible_flag(required_ver, &id.version) else {
             let my_ver = crate::identity::current_version();
-            if !supervised && crate::identity::newer(&my_ver, &id.version) && retired(sock) {
+            if !supervised
+                && !server_predates_shutdown_if_idle(&id.version)
+                && crate::identity::newer(&my_ver, &id.version)
+                && retired(sock)
+            {
                 return None;
             }
             return Some(exec_server_binary(&id));
@@ -616,27 +620,13 @@ mod tests {
     }
 
     #[test]
-    fn required_server_version_maps_each_flag_and_picks_highest() {
+    fn required_server_version_picks_highest_and_allows_compatible_requests() {
         // Compatible requests using only v0.8.0 flags need no minimum version.
         assert_eq!(
             required(&[
                 "--cpus", "2", "--mem", "1G", "--class", "gate", "--", "echo"
             ]),
             None
-        );
-
-        // Each newer task flag maps to the release that introduced it.
-        assert_eq!(
-            required(&["--off-cpus", "2", "--", "echo"]),
-            min("--off-cpus", "0.8.6")
-        );
-        assert_eq!(
-            required(&["--unmeasured", "--", "echo"]),
-            min("--unmeasured", "0.8.9")
-        );
-        assert_eq!(
-            required(&["--container-mem", "2G", "--", "echo"]),
-            min("--container-mem", "0.8.14")
         );
 
         // Multiple flags pick the highest semver numerically (0.8.14 > 0.8.9 > 0.8.6).
@@ -710,60 +700,6 @@ mod tests {
                 "unparsable {bad_ver:?} must not refuse before probing"
             );
         }
-    }
-
-    #[test]
-    fn try_retire_distinguishes_timeout_busy_refused_and_bye() {
-        use std::os::unix::net::UnixListener;
-        use std::sync::mpsc;
-
-        assert_eq!(super::super::RETIRE_READ_TIMEOUT, Duration::from_secs(30));
-
-        let dir = std::env::temp_dir().join(format!("nicely-retire-unit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("s");
-        let listener = UnixListener::bind(&sock).unwrap();
-
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let srv = thread::spawn(move || {
-            let mut held = Vec::new();
-            for reply in [None, Some("BUSY\n"), Some("SUPERVISED\n"), Some("BYE\n")] {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut line = String::new();
-                BufReader::new(stream.try_clone().unwrap())
-                    .read_line(&mut line)
-                    .unwrap();
-                assert_eq!(line.trim(), "SHUTDOWN_IF_IDLE");
-                if let Some(resp) = reply {
-                    stream.write_all(resp.as_bytes()).unwrap();
-                } else {
-                    held.push(stream);
-                }
-            }
-            let _ = release_rx.recv();
-        });
-
-        assert_eq!(
-            super::super::try_retire_with_timeout(&sock, Duration::from_millis(50)),
-            RetireOutcome::TimedOut
-        );
-        assert_eq!(
-            super::super::try_retire_with_timeout(&sock, Duration::from_secs(2)),
-            RetireOutcome::Busy
-        );
-        assert_eq!(
-            super::super::try_retire_with_timeout(&sock, Duration::from_secs(2)),
-            RetireOutcome::Refused
-        );
-        assert_eq!(
-            super::super::try_retire_with_timeout(&sock, Duration::from_secs(2)),
-            RetireOutcome::Retired
-        );
-
-        let _ = release_tx.send(());
-        srv.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

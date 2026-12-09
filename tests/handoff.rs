@@ -264,7 +264,7 @@ fn a_newer_wrapper_replaces_an_idle_older_server() {
     let mut e = Env::new("idle");
     let other = e.other.clone();
     e.serve(&other);
-    e.pretend("version", "0.0.1");
+    e.pretend("version", "0.2.0");
     let old = e.server.take().unwrap();
     let old_pid = old.id() as i32;
     // Reap it when it exits, as init would for a detached server.
@@ -304,7 +304,7 @@ fn a_busy_older_server_is_handed_off_to_not_restarted() {
         .spawn()
         .unwrap();
     until("the holder runs", || e.dir.join("running").exists());
-    e.pretend("version", "0.0.1");
+    e.pretend("version", "0.2.0");
     let pid = e.server_pid();
 
     let out = ok(&show(&e, Path::new(NICELY)).output().unwrap());
@@ -968,6 +968,65 @@ fn a_server_predating_shutdown_if_idle_refuses_without_probing() {
     let accept_err = listener
         .accept()
         .expect_err("wrapper must not connect to a pre-0.2.0 server");
+    assert_eq!(accept_err.kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probing() {
+    use std::io;
+    use std::os::unix::net::UnixListener;
+
+    let mut e = Env::new("compat-pre-retire");
+    let sock = e.dir.join("s");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    // Dummy live process whose PID appears in server.json; Env::drop kills and reaps it.
+    let dummy = Command::new("sleep")
+        .arg("60")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let old_pid = dummy.id() as i32;
+    e.server = Some(dummy);
+
+    let handoff_log = e.dir.join("handoff.log");
+    let fake_old = e.dir.join("other/fake-old");
+    script(
+        &fake_old,
+        &format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"${{NICELY_HANDOFF-unset}}\" \"$*\" > \"{}\"\necho handed-off\n",
+            handoff_log.display()
+        ),
+    );
+
+    fs::create_dir_all(e.dir.join("nicely")).unwrap();
+    let id = serde_json::json!({
+        "pid": old_pid,
+        "version": "0.1.0",
+        "protocol": 1,
+        "exe": fake_old.display().to_string(),
+        "sock": sock.display().to_string(),
+    });
+    fs::write(e.dir.join("nicely/server.json"), id.to_string()).unwrap();
+
+    let out = e
+        .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "hi"])
+        .output()
+        .unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "handed-off");
+    assert_eq!(
+        fs::read_to_string(&handoff_log).unwrap().trim(),
+        "1|--cpus 1 -- echo hi"
+    );
+
+    // Compatible hand-off to a pre-0.2.0 server skips the SHUTDOWN_IF_IDLE probe completely.
+    listener.set_nonblocking(true).unwrap();
+    let accept_err = listener
+        .accept()
+        .expect_err("wrapper must not connect to a pre-0.2.0 server for a retire probe");
     assert_eq!(accept_err.kind(), io::ErrorKind::WouldBlock);
 }
 
