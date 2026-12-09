@@ -2128,7 +2128,7 @@ fn container_mem_folds_into_host_budget_when_container_budget_is_off_and_uses_vm
             rec.wait_by
         );
         assert!(
-            rec.wait_by.get("container_mem").is_none(),
+            !rec.wait_by.contains_key("container_mem"),
             "{sched:?}: unexpected wait_by.container_mem: {:?}",
             rec.wait_by
         );
