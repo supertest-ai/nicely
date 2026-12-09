@@ -326,8 +326,8 @@ flowchart LR
 ## Compatibility and threat model
 
 - **Additive-only task syntax, forever.** The task-side syntax (`--cpus`, `--off-cpus`,
-  `--mem-per-worker`, `--mem`, `--container-mem`, `--class`, `--key`, `--unmeasured`, `--`, and
-  `{cpus}`, `{workers}`, `{mem}`) only ever grows. Task
+  `--mem-per-worker`, `--mem`, `--container-mem`, `--container-mem-per-worker`, `--class`, `--key`,
+  `--unmeasured`, `--`, and `{cpus}`, `{workers}`, `{mem}`) only ever grows. Task
   definitions committed on older branches keep working with newer binaries, and older binaries
   stay safe when governing is off. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Per-user threat model.** `nicely` governs one user's own tasks; it is not a security boundary
