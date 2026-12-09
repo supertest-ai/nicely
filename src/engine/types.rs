@@ -197,6 +197,70 @@ pub fn default_mem_budget_mb(
     })
 }
 
+/// Default seconds an oversize task lets other work run before draining the machine to run alone.
+pub const DEFAULT_ALONE_GRACE_S: u64 = 600;
+
+pub const fn default_alone_grace_s() -> u64 {
+    DEFAULT_ALONE_GRACE_S
+}
+
+/// Which budget(s) an oversize task exceeds at its lowest width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OversizeKind {
+    HostMem {
+        asked_mb: usize,
+        budget_mb: usize,
+    },
+    ContainerVm {
+        asked_mb: usize,
+        budget_mb: usize,
+    },
+    Both {
+        asked_host_mb: usize,
+        host_budget_mb: usize,
+        asked_vm_mb: usize,
+        vm_budget_mb: usize,
+    },
+}
+
+impl OversizeKind {
+    /// Shared text naming what the job asked for at its lowest width, the machine's budget, and
+    /// that it runs alone. Used identically by the wrapper's grant-time warning and the server's
+    /// status/wait reason.
+    pub fn summary(self) -> String {
+        match self {
+            Self::HostMem {
+                asked_mb,
+                budget_mb,
+            } => format!(
+                "needs {asked_mb} MB at lowest width, exceeds {budget_mb} MB budget; running alone"
+            ),
+            Self::ContainerVm {
+                asked_mb,
+                budget_mb,
+            } => format!(
+                "needs {asked_mb} MB container mem at lowest width, exceeds {budget_mb} MB container budget; running alone"
+            ),
+            Self::Both {
+                asked_host_mb,
+                host_budget_mb,
+                asked_vm_mb,
+                vm_budget_mb,
+            } => format!(
+                "needs {asked_host_mb} MB at lowest width (exceeds {host_budget_mb} MB budget) and {asked_vm_mb} MB container mem (exceeds {vm_budget_mb} MB container budget); running alone"
+            ),
+        }
+    }
+
+    pub fn block_reason(self) -> BlockReason {
+        match self {
+            Self::ContainerVm { .. } => BlockReason::ContainerMem,
+            Self::HostMem { .. } | Self::Both { .. } => BlockReason::Mem,
+        }
+    }
+}
+
 /// Why a waiting task is blocked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -255,6 +319,9 @@ pub struct EngineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
     pub idle_exit_s: u64,
+    /// Seconds an oversize task lets other work run before draining the machine to run alone.
+    #[serde(default = "default_alone_grace_s")]
+    pub alone_grace_s: u64,
     /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
     pub supervised: bool,
@@ -285,6 +352,7 @@ impl EngineConfig {
             container_vm_probe_enabled: false,
             container_vm_mem_mb: None,
             idle_exit_s: 300,
+            alone_grace_s: DEFAULT_ALONE_GRACE_S,
             supervised: false,
             governed_share_floor: (cpus_nominal / 2).max(1),
             shrink_dwell: 5,

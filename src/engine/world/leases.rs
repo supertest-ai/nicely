@@ -369,6 +369,7 @@ impl WorldState {
                         mem_mb: 0,
                         releasable_mem_mb: 0,
                         container_mem_mb: 0,
+                        run_alone: false,
                     },
                 );
                 cs.awaiting_kill = Some(kill_op);
@@ -430,6 +431,7 @@ impl WorldState {
                         mem_mb: 0,
                         releasable_mem_mb: 0,
                         container_mem_mb: 0,
+                        run_alone: false,
                     },
                 );
                 if let Some(l) = self.leases.get_mut(&lease)

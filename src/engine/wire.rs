@@ -3,7 +3,9 @@
 //! Only `WirePacket` crosses the dispatcher FIFO and gets logged to `inputs-*.jsonl`.
 use serde::{Deserialize, Serialize};
 
-use crate::engine::types::{ConnId, LeaseId, OpId, OwnerId, PriorityClass, ProcKey, RunId};
+use crate::engine::types::{
+    ConnId, LeaseId, OpId, OversizeKind, OwnerId, PriorityClass, ProcKey, RunId,
+};
 use crate::pool::Want;
 
 /// Maximum runs retained from a `WANT` line's `model=` field (#45-9).
@@ -253,6 +255,12 @@ pub enum ServerFrame {
         mem_mb: usize,
         #[serde(default, skip_serializing_if = "is_zero_usize")]
         cmem_host_mb: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alone: Option<OversizeKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_client_mb: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mem_ceiling_mb: Option<usize>,
     },
     GrantLease {
         tokens: usize,
@@ -269,6 +277,13 @@ pub enum ServerFrame {
     /// `SHUTDOWN_IF_IDLE` refused: a supervisor owns this server. Older wrappers read any reply
     /// but `BYE` as "the server stays".
     Supervised,
+    /// Refusal for an unavailable host resource (for example, lowest-width booking exceeds the
+    /// Linux cgroup hard memory ceiling). Serializes as `ERR unavailable <message>\n`: new
+    /// wrappers exit 69 (EX_UNAVAILABLE); older wrappers treat any non-WAIT/non-GRANT line as
+    /// refusal and exit 70 without hanging.
+    RefuseUnavailable {
+        message: String,
+    },
     Err {
         message: String,
     },
@@ -283,12 +298,52 @@ impl ServerFrame {
                 cpus,
                 mem_mb,
                 cmem_host_mb,
+                alone,
+                asked_client_mb,
+                mem_ceiling_mb,
             } => {
+                let mut s = format!("GRANT {cpus} {mem_mb}");
                 if *cmem_host_mb > 0 {
-                    format!("GRANT {cpus} {mem_mb} cmem_host={cmem_host_mb}\n")
-                } else {
-                    format!("GRANT {cpus} {mem_mb}\n")
+                    s.push_str(&format!(" cmem_host={cmem_host_mb}"));
                 }
+                if let Some(kind) = alone {
+                    match *kind {
+                        OversizeKind::HostMem {
+                            asked_mb,
+                            budget_mb,
+                        } => {
+                            s.push_str(&format!(" alone=host asked={asked_mb} budget={budget_mb}"));
+                        }
+                        OversizeKind::ContainerVm {
+                            asked_mb,
+                            budget_mb,
+                        } => {
+                            s.push_str(&format!(
+                                " alone=vm vm_asked={asked_mb} vm_budget={budget_mb}"
+                            ));
+                        }
+                        OversizeKind::Both {
+                            asked_host_mb,
+                            host_budget_mb,
+                            asked_vm_mb,
+                            vm_budget_mb,
+                        } => {
+                            s.push_str(&format!(
+                                " alone=both asked={asked_host_mb} budget={host_budget_mb} vm_asked={asked_vm_mb} vm_budget={vm_budget_mb}"
+                            ));
+                        }
+                    }
+                }
+                if let Some(ac) = asked_client_mb
+                    && *ac > *mem_mb
+                {
+                    s.push_str(&format!(" asked_client={ac}"));
+                }
+                if let Some(ceil) = mem_ceiling_mb {
+                    s.push_str(&format!(" ceiling={ceil}"));
+                }
+                s.push('\n');
+                s
             }
             Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
             Self::Wait { line } => format!("WAIT {line}\n"),
@@ -296,6 +351,7 @@ impl ServerFrame {
             Self::Bye => "BYE\n".into(),
             Self::Busy => "BUSY\n".into(),
             Self::Supervised => "SUPERVISED\n".into(),
+            Self::RefuseUnavailable { message } => format!("ERR unavailable {message}\n"),
             Self::Err { message } => format!("ERR {message}\n"),
         }
     }
@@ -612,6 +668,9 @@ mod tests {
                 cpus: 2,
                 mem_mb: 100,
                 cmem_host_mb: 0,
+                alone: None,
+                asked_client_mb: None,
+                mem_ceiling_mb: None,
             }
             .to_wire(),
             "GRANT 2 100\n"
@@ -621,6 +680,9 @@ mod tests {
                 cpus: 2,
                 mem_mb: 100,
                 cmem_host_mb: 300,
+                alone: None,
+                asked_client_mb: None,
+                mem_ceiling_mb: None,
             }
             .to_wire(),
             "GRANT 2 100 cmem_host=300\n"

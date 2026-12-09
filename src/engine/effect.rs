@@ -6,15 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::schedule::{CommitDelta, SchedulePlan, expected_ms};
+use crate::engine::schedule::{CommitDelta, SchedulePlan, expected_ms, lowest_booking};
 use crate::engine::session::SessionState;
 use crate::engine::types::{
-    ConnId, LeaseId, OpId, OwnerId, PriorityClass, ProcKey, QueueId, RunId, SchedMode, TaskId,
-    WatcherId,
+    ConnId, LeaseId, OpId, OwnerId, ProcKey, QueueId, RunId, SchedMode, TaskId, WatcherId,
 };
 use crate::engine::wire::{RawNested, SampleRoot, ServerFrame};
 use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, WorldState};
-use crate::pool::{self, ChargeRule, DecideInput, Grant, PolicyBounds};
+use crate::pool::{ChargeRule, DecideInput, Grant, PolicyBounds};
 use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
 
 /// Exhaustive set of IO intents executed by the thin runtime handlers.
@@ -500,57 +499,10 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                     SchedMode::Fifo => PolicyBounds::Fifo,
                     SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
                 };
-                let cmem_host_mb = t.want.container_mem_mb;
-                let inp = DecideInput {
-                    want: t.want.want,
-                    policy,
-                    rule: w.config.charge_rule,
-                    nominal: w.config.cpus_nominal,
-                    pool: w.pool_cpus,
-                    credit: if t.want.class == PriorityClass::Interactive {
-                        w.config.reserve
-                    } else {
-                        0
-                    },
-                    free_mc: w.free_mc(),
-                    free_mem_mb: w.free_mem_mb(),
-                    mem_budget_mb: w.config.mem_budget_mb,
-                    behind: 0,
-                    hist_cap: t.want.hist_cap,
-                    hist_peak_mc: t.want.hist_peak_mc,
-                    guard_cpu_mc: None,
-                    guard_mem_mb: None,
-                    cmem_host_mb,
-                };
-                match policy {
-                    PolicyBounds::EasyOrGroup => {
-                        let (lo, _, _) = pool::easy_widths(&inp);
-                        let (g, ch) = pool::easy_grant_at(&inp, lo);
-                        Grant {
-                            cpus: g.cpus,
-                            mem: g.mem.saturating_add(ch),
-                        }
-                    }
-                    PolicyBounds::Fifo => pool::fifo_clamped(&inp).map_or(
-                        Grant {
-                            cpus: t.want.want.cpu_min,
-                            mem: t
-                                .want
-                                .want
-                                .mem_fixed
-                                .saturating_add(
-                                    t.want
-                                        .want
-                                        .cpu_min
-                                        .saturating_mul(t.want.want.mem_per_worker),
-                                )
-                                .saturating_add(cmem_host_mb),
-                        },
-                        |(g, ch, _, _)| Grant {
-                            cpus: g.cpus,
-                            mem: g.mem.saturating_add(ch),
-                        },
-                    ),
+                let lb = lowest_booking(w, t, policy);
+                Grant {
+                    cpus: lb.cpus,
+                    mem: lb.asked_host_mb,
                 }
             }
         };
@@ -979,35 +931,55 @@ pub fn project_effects(
         effects.push(Effect::Publish { line: watch_line });
     }
 
-    // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).
-    for &(conn, tid, grant, cmem_host_mb, ahead_of) in &commit.granted_tasks {
+    // 2c. Hard-ceiling task refusals committed by Layer 3b.
+    for (conn, message, t) in &commit.refused_tasks {
         effects.push(Effect::Send {
-            conn,
-            frame: ServerFrame::GrantTask {
-                cpus: grant.cpus,
-                mem_mb: grant.mem,
-                cmem_host_mb,
+            conn: *conn,
+            frame: ServerFrame::RefuseUnavailable {
+                message: message.clone(),
             },
         });
-        let t = &w.tasks[&tid];
+        effects.push(Effect::Close { conn: *conn });
+        effects.push(Effect::Record {
+            record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
+        });
+    }
+
+    // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).
+    for gt in &commit.granted_tasks {
+        effects.push(Effect::Send {
+            conn: gt.conn,
+            frame: ServerFrame::GrantTask {
+                cpus: gt.grant.cpus,
+                mem_mb: gt.grant.mem,
+                cmem_host_mb: gt.cmem_host_mb,
+                alone: gt.alone,
+                asked_client_mb: gt.asked_client_mb,
+                mem_ceiling_mb: gt.mem_ceiling_mb,
+            },
+        });
+        let t = &w.tasks[&gt.task];
         let mut ev = serde_json::json!({
             "t": w.now_wall_ms,
             "ev": "grant",
-            "id": tid.0,
+            "id": gt.task.0,
             "run": t.want.run,
             "task": t.want.task,
             "class": t.want.class.as_str(),
-            "cpus": grant.cpus,
-            "mem": grant.mem,
+            "cpus": gt.grant.cpus,
+            "mem": gt.grant.mem,
             "waited_ms": w.now_mono_ms.saturating_sub(t.arrival_mono_ms),
             "est_ms": t.want.est_ms,
-            "backfill": ahead_of.is_some(),
+            "backfill": gt.ahead_of.is_some(),
             "free": w.free_mc() / 1000,
         });
-        if cmem_host_mb > 0 {
-            ev["cmem_host"] = cmem_host_mb.into();
+        if gt.cmem_host_mb > 0 {
+            ev["cmem_host"] = gt.cmem_host_mb.into();
         }
-        if let Some(QueueId::Task(htid)) = ahead_of {
+        if gt.alone.is_some() {
+            ev["alone"] = true.into();
+        }
+        if let Some(QueueId::Task(htid)) = gt.ahead_of {
             ev["ahead_of"] = htid.0.into();
             if let Some(ht) = w.tasks.get(&htid) {
                 ev["ahead_of_task"] = ht.want.task.clone().into();
@@ -1280,7 +1252,7 @@ pub fn project_effects(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::types::EngineConfig;
+    use crate::engine::types::{EngineConfig, PriorityClass};
     use crate::engine::wire::WantFrame;
     use crate::engine::world::{RunState, WaitSplitMs};
     use crate::pool::Want;
@@ -1357,6 +1329,8 @@ mod tests {
             grant,
             cmem_host_mb: 0,
             cmem_vm_mb: 0,
+            run_alone: false,
+            alone_kind: None,
             charge_mc,
             start_mono_ms: grant.map(|_| arrival_mono_ms),
             grant_ctx: None,

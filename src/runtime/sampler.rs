@@ -527,7 +527,12 @@ impl Sampler {
     }
 
     fn sample_mem(&self, host_avail_mb: usize) -> (usize, Option<usize>, Option<CeilingSample>) {
-        // (No ceiling under a test's fixed machine: discover_mem_ceiling returns None there.)
+        if let Some(m) = machine::fixed() {
+            if let Some(c) = m.mem_ceiling {
+                return (host_avail_mb.min(c), Some(c), None);
+            }
+            return (host_avail_mb, None, None);
+        }
         let ceiling_sample = self
             .ceiling
             .as_ref()

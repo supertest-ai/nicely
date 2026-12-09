@@ -7,6 +7,7 @@
 //! govern = true                                     # NICELY, when set, wins
 //! serve = "--sched group --feedback --idle-exit 0"  # NICELY_SERVE_ARGS, when set, wins
 //! supervised = true                                 # NICELY_SUPERVISED, when set, wins
+//! alone_grace_s = 600                               # NICELY_ALONE_GRACE_S, when set, wins
 //! ```
 //!
 //! `supervised` says this host has a supervisor running `nicely serve --supervised`: no wrapper
@@ -27,6 +28,8 @@ pub struct Config {
     /// Arguments for the server a wrapper starts, split on whitespace like NICELY_SERVE_ARGS.
     pub serve: Option<String>,
     pub supervised: Option<bool>,
+    /// Seconds an oversize task lets other work run before draining the machine to run alone.
+    pub alone_grace_s: Option<u64>,
 }
 
 /// What decided whether the wrapper governs.
@@ -122,6 +125,25 @@ pub fn supervised() -> bool {
     .0
 }
 
+fn alone_grace_s_from(env: Option<OsString>, file: Option<u64>) -> Result<u64, String> {
+    if let Some(raw) = env {
+        let s = raw.to_string_lossy();
+        return s.trim().parse::<u64>().map_err(|_| {
+            format!("NICELY_ALONE_GRACE_S={s:?}: expected a non-negative integer (seconds)")
+        });
+    }
+    Ok(file.unwrap_or(crate::engine::types::DEFAULT_ALONE_GRACE_S))
+}
+
+/// Seconds an oversize job lets other work run before draining the machine to run alone:
+/// `NICELY_ALONE_GRACE_S` when set, else `alone_grace_s` in `config.toml`, else `600`.
+pub fn alone_grace_s() -> Result<u64, String> {
+    alone_grace_s_from(
+        std::env::var_os("NICELY_ALONE_GRACE_S"),
+        load().alone_grace_s,
+    )
+}
+
 /// For `nicely status`: `{"on", "from"}` for `--json`, and a line of text.
 pub fn report() -> (serde_json::Value, String) {
     let (on, from) = current();
@@ -162,12 +184,13 @@ mod tests {
         assert_eq!(parse(""), Ok(Config::default()));
         assert_eq!(
             parse(
-                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nlater = 3\n[table]\nk = 1\n"
+                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\nlater = 3\n[table]\nk = 1\n"
             ),
             Ok(Config {
                 govern: Some(true),
                 serve: Some("--sched group --idle-exit 0".into()),
                 supervised: Some(true),
+                alone_grace_s: Some(120),
             })
         );
         assert_eq!(
@@ -188,6 +211,8 @@ mod tests {
         assert!(parse("govern = \"yes\"").is_err());
         assert!(parse("serve = [\"--pool\", \"2\"]").is_err());
         assert!(parse("supervised = 1").is_err());
+        assert!(parse("alone_grace_s = -1").is_err());
+        assert!(parse("alone_grace_s = \"soon\"").is_err());
     }
 
     #[test]
@@ -208,5 +233,15 @@ mod tests {
         assert_eq!(setting(None, || Some(true)), (true, Source::Config));
         assert_eq!(setting(None, || Some(false)), (false, Source::Config));
         assert_eq!(setting(None, || None), (false, Source::Default));
+    }
+
+    #[test]
+    fn alone_grace_prefers_env_then_config_then_default() {
+        assert_eq!(alone_grace_s_from(Some("0".into()), Some(120)), Ok(0));
+        assert_eq!(alone_grace_s_from(Some("45".into()), None), Ok(45));
+        assert_eq!(alone_grace_s_from(None, Some(120)), Ok(120));
+        assert_eq!(alone_grace_s_from(None, None), Ok(600));
+        assert!(alone_grace_s_from(Some("-5".into()), None).is_err());
+        assert!(alone_grace_s_from(Some("abc".into()), None).is_err());
     }
 }

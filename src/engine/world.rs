@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::session::DomainFact;
 use crate::engine::types::{
-    BackfillKind, BlockReason, ConnId, EngineConfig, LeaseId, OpId, OwnerId, PoolReason,
-    PriorityClass, ProcKey, QueueId, RunId, TaskId, WatcherId,
+    BackfillKind, BlockReason, ConnId, EngineConfig, LeaseId, OpId, OversizeKind, OwnerId,
+    PoolReason, PriorityClass, ProcKey, QueueId, RunId, TaskId, WatcherId,
 };
 use crate::engine::wire::{LeaveOutcome, MachineSample, RawNested, WantFrame};
 use crate::pool::{CapReason, ChargeRule, DecideInput, Grant, ceil50};
@@ -187,6 +187,12 @@ pub struct TaskState {
     /// ungranted, undeclared, or no container VM budget is active).
     #[serde(default)]
     pub cmem_vm_mb: usize,
+    /// True when admitted via the oversize run-alone rule (exclusive machine occupancy).
+    #[serde(default)]
+    pub run_alone: bool,
+    /// Which budget(s) this task exceeded when admitted via the oversize run-alone rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alone_kind: Option<OversizeKind>,
     pub charge_mc: u64,
     pub start_mono_ms: Option<u64>,
     pub grant_ctx: Option<GrantContext>,
@@ -429,6 +435,8 @@ pub enum PendingOp {
         releasable_mem_mb: usize,
         #[serde(default)]
         container_mem_mb: usize,
+        #[serde(default)]
+        run_alone: bool,
     },
     SampleMachine {
         roots: Vec<OwnerId>,
@@ -684,13 +692,52 @@ impl WorldState {
     }
 
     /// Total host memory currently reserved by running (and cancelling) tasks (MB), including
-    /// declared container memory booked on the host.
+    /// declared container memory booked on the host. An oversize run-alone task books the full
+    /// configured budget so nothing else is admitted alongside it while `reserved <= budget` holds.
     pub fn reserved_mem_mb(&self) -> usize {
+        if self.has_run_alone_active() {
+            return self.config.mem_budget_mb;
+        }
         self.tasks
             .values()
             .map(TaskState::host_reserved_mem_mb)
             .chain(self.pending_task_cancellations().map(|(_, mem, _, _)| mem))
             .sum()
+    }
+
+    /// True if no task is running, no lease holds or is settling resources, and no kill is pending.
+    pub fn nothing_running(&self) -> bool {
+        !self.tasks.values().any(|t| t.grant.is_some())
+            && !self.leases.values().any(|l| !l.is_waiting())
+            && !self
+                .pending_ops
+                .values()
+                .any(|op| matches!(op, PendingOp::Kill { .. }))
+    }
+
+    /// True if an oversize run-alone task is currently running or still settling its unclean kill.
+    pub fn has_run_alone_active(&self) -> bool {
+        self.tasks
+            .values()
+            .any(|t| t.grant.is_some() && t.run_alone)
+            || self.pending_ops.values().any(|op| {
+                matches!(
+                    op,
+                    PendingOp::Kill {
+                        target: OwnerId::Task(_),
+                        run_alone: true,
+                        ..
+                    }
+                )
+            })
+    }
+
+    /// The oversize kind of the currently running run-alone task, if any.
+    pub fn active_run_alone_kind(&self) -> Option<OversizeKind> {
+        self.tasks
+            .values()
+            .find(|t| t.grant.is_some() && t.run_alone)
+            .and_then(|t| t.alone_kind)
     }
 
     /// Free memory available for new grants (MB), respecting memory backstop and OS available RAM.
@@ -1024,6 +1071,8 @@ impl WorldState {
                         grant: None,
                         cmem_host_mb: 0,
                         cmem_vm_mb: 0,
+                        run_alone: false,
+                        alone_kind: None,
                         charge_mc: 0,
                         start_mono_ms: None,
                         grant_ctx: None,
@@ -1202,6 +1251,7 @@ impl WorldState {
                             mem_mb: 0,
                             releasable_mem_mb: 0,
                             container_mem_mb: 0,
+                            run_alone: false,
                         },
                     );
                     if let Some(l) = self.leases.get_mut(&lease)
@@ -1545,6 +1595,7 @@ impl WorldState {
                     mem_mb: t.host_reserved_mem_mb(),
                     releasable_mem_mb: t.releasable_host_mem_mb(),
                     container_mem_mb: t.cmem_vm_mb,
+                    run_alone: t.run_alone,
                 },
             );
         } else {
@@ -1695,6 +1746,51 @@ impl WorldState {
         }
         if self.reserved_mem_mb() > self.config.mem_budget_mb {
             return Err("granted memory exceeds the configured budget".into());
+        }
+        let running_tasks = self.tasks.values().filter(|t| t.grant.is_some()).count();
+        let running_alone_tasks = self
+            .tasks
+            .values()
+            .filter(|t| t.grant.is_some() && t.run_alone)
+            .count();
+        let killing_alone_tasks = self
+            .pending_ops
+            .values()
+            .filter(|op| {
+                matches!(
+                    op,
+                    PendingOp::Kill {
+                        target: OwnerId::Task(_),
+                        run_alone: true,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if running_alone_tasks > 0 {
+            let live_root_leases = self
+                .leases
+                .values()
+                .filter(|l| l.owner.is_none() && !l.is_waiting())
+                .count();
+            let pending_task_kills = self.pending_task_cancellations().count();
+            if running_tasks != 1 || live_root_leases > 0 || pending_task_kills > 0 {
+                return Err(format!(
+                    "run-alone invariant violated: running_tasks={running_tasks}, live_root_leases={live_root_leases}, pending_task_kills={pending_task_kills}"
+                ));
+            }
+        }
+        if killing_alone_tasks > 0 {
+            let non_closing_root_leases = self
+                .leases
+                .values()
+                .filter(|l| l.owner.is_none() && !l.is_waiting() && !l.is_closing())
+                .count();
+            if running_tasks > 0 || non_closing_root_leases > 0 {
+                return Err(format!(
+                    "run-alone kill invariant violated: running_tasks={running_tasks}, non_closing_root_leases={non_closing_root_leases}"
+                ));
+            }
         }
         if !self.container_vm_probed && self.machine.container_vm_mem_mb.is_some() {
             return Err("container VM memory set before initial probe completed".into());
