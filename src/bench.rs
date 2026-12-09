@@ -696,8 +696,15 @@ fn join_runs(
         let mut outside_sum = 0.0_f64;
         let mut outside_count = 0usize;
         let mut mem_pressure = false;
+        // A sample covers the interval before it, so the first one after the run covers its tail
+        // (and, for a run shorter than the sampling interval, all of it).
+        let tail = samples
+            .iter()
+            .filter(|s| s.t > task.end_ms)
+            .map(|s| s.t)
+            .min();
         for s in samples {
-            if s.t >= task.start_ms && s.t <= task.end_ms {
+            if (s.t >= task.start_ms && s.t <= task.end_ms) || Some(s.t) == tail {
                 outside_max = outside_max.max(s.cores_outside);
                 outside_sum += s.cores_outside;
                 outside_count += 1;
@@ -1394,5 +1401,24 @@ mod tests {
         assert!(!r.mem_pressure);
         assert_eq!(r.throttled_usec, Some(300_000));
         assert!((r.throttled_ratio.unwrap() - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_run_shorter_than_the_sampling_interval_is_judged_by_the_sample_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events-2026-12.jsonl");
+        let lines = [
+            r#"{"t":900,"kind":"sample","cores_outside":0.1,"pressure":"normal","mem_backstop":false}"#,
+            r#"{"t":1100,"kind":"task","run":"bench-k-1","task":"k","cpus_min":1,"width":1,"ran":true,"start_ms":1000,"duration_ms":100,"cpu_ms":90,"peak_mb":10,"peak_mc":900,"exit":0}"#,
+            r#"{"t":10900,"kind":"sample","cores_outside":6.0,"pressure":"critical","mem_backstop":true}"#,
+            r#"{"t":20900,"kind":"sample","cores_outside":9.0,"pressure":"normal","mem_backstop":false}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let (tasks, samples) = read_matching_events(&[path], "bench-k-1", "k");
+        let joined = join_runs(&tasks, &samples, &[1]);
+        let r = &joined[0].1[0];
+        // The sample covering the run counts; the one before and the later one don't.
+        assert!((r.cpus_outside_max - 6.0).abs() < 1e-9);
+        assert!(r.mem_pressure);
     }
 }
