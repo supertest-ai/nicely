@@ -2474,20 +2474,23 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
         "history should not write cmem_host=: {hist_lines:?}"
     );
 
-    // Passing --container-mem alone counts as declared memory when folded into the host booking:
-    // the watchdog enforces cap_mb(0 + 100) = 356 MB.
+    // Non-sliced watchdog caps only the client's own process tree (containers get their own cap via
+    // NICELY_CONTAINER_ARGS): `--mem 100M --container-mem 500M` enforces cap_mb(100) = 356 MB on
+    // the client (not cap_mb(600) = 900 MB).
     let oom_out = e
         .nicely(&[
             "--cpus",
             "1",
-            "--container-mem",
+            "--mem",
             "100M",
+            "--container-mem",
+            "500M",
             "--key",
-            "cmem-only-oom",
+            "cmem-client-cap-oom",
             "--",
             "python3",
             "-c",
-            &hog(600, 10.0),
+            &hog(450, 10.0),
         ])
         .output()
         .unwrap();
