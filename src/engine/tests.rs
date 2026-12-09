@@ -4628,3 +4628,305 @@ fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
     assert_eq!(s.world.reserved_container_mem_mb(), 4_500);
     s.world.check_invariants().unwrap();
 }
+
+#[test]
+fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling_refusal() {
+    use crate::engine::types::OversizeKind;
+
+    let want_cmem_pw =
+        |cpu_min: usize, cpu_max: usize, mem_fixed: usize, cmem_fixed: usize, cmem_pw: usize| {
+            let mut f = want_frame_mem_and_cmem(
+                cpu_min,
+                cpu_max,
+                0,
+                mem_fixed,
+                cmem_fixed,
+                PriorityClass::Gate,
+            );
+            if let ClientFrame::Want(w) = &mut f {
+                w.container_mem_per_worker_mb = cmem_pw;
+            }
+            f
+        };
+
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        // 1. Host-oversize ONLY because of `per_worker * lo`:
+        //    budget = 4000 MB, cpus = 4..8, mem_fixed = 500, cmem_fixed = 1000, cmem_pw = 1000.
+        //    Fixed-only booking would be 1500 <= 4000, but lowest width booking is
+        //    500 + (1000 + 1000 * 4) = 5500 > 4000 -> must classify as HostMem oversize,
+        //    wait non-blocking during grace, drain after grace, and run alone at lo=4.
+        let mut cfg = EngineConfig::new(8, 4_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.alone_grace_s = 10;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+        let mut at = |s: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+            seq += 1;
+            let eff = step(s, &make_pkt(seq, mono_ms, kind));
+            s.world.check_invariants().unwrap();
+            eff
+        };
+
+        at(
+            &mut s,
+            100,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: None,
+            },
+        );
+        let e1 = at(
+            &mut s,
+            100,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: want_frame_mem(1, 1, PriorityClass::Gate, 500),
+            },
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
+
+        at(
+            &mut s,
+            1_000,
+            WireKind::ConnOpened {
+                conn: ConnId(2),
+                peer: None,
+            },
+        );
+        let e2 = at(
+            &mut s,
+            1_000,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: want_cmem_pw(4, 8, 500, 1_000, 1_000),
+            },
+        );
+        assert!(
+            granted_conns(&e2).is_empty(),
+            "{sched:?}: host-oversize cmem_pw task must wait while task 1 runs"
+        );
+        let why_grace = s.world.tasks[&TaskId(2)]
+            .last_blocked
+            .as_ref()
+            .map(|b| b.1.clone())
+            .unwrap_or_default();
+        assert!(
+            why_grace.contains("5500")
+                && why_grace.contains("4000")
+                && why_grace.contains("draining in"),
+            "{sched:?}: expected grace reason naming lowest booking 5500/4000, got {why_grace:?}"
+        );
+
+        // During grace (t=5s), a small task 3 passes without being blocked.
+        at(
+            &mut s,
+            5_000,
+            WireKind::ConnOpened {
+                conn: ConnId(3),
+                peer: None,
+            },
+        );
+        let e3 = at(
+            &mut s,
+            5_000,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: want_frame_mem(1, 1, PriorityClass::Gate, 500),
+            },
+        );
+        assert_eq!(
+            granted_conns(&e3),
+            vec![ConnId(3)],
+            "{sched:?}: small task must pass during grace"
+        );
+
+        // After grace (t=12s), draining blocks a new small task 4.
+        at(
+            &mut s,
+            12_000,
+            WireKind::ConnOpened {
+                conn: ConnId(4),
+                peer: None,
+            },
+        );
+        let e4 = at(
+            &mut s,
+            12_000,
+            WireKind::Frame {
+                conn: ConnId(4),
+                frame: want_frame_mem(1, 1, PriorityClass::Gate, 500),
+            },
+        );
+        assert!(
+            granted_conns(&e4).is_empty(),
+            "{sched:?}: draining cmem_pw oversize task must block new admissions"
+        );
+
+        // Finish tasks 1 and 3 -> task 2 runs alone at lo=4 with clamped host mem (500 + 3500 = 4000).
+        for conn in [ConnId(1), ConnId(3)] {
+            at(
+                &mut s,
+                13_000,
+                WireKind::Frame {
+                    conn,
+                    frame: ClientFrame::Done,
+                },
+            );
+        }
+        at(&mut s, 13_000, WireKind::ConnClosed { conn: ConnId(1) });
+        let e_alone = at(&mut s, 13_000, WireKind::ConnClosed { conn: ConnId(3) });
+        let grant = e_alone
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Send {
+                    conn: ConnId(2),
+                    frame:
+                        ServerFrame::GrantTask {
+                            cpus,
+                            mem_mb,
+                            cmem_host_mb,
+                            alone,
+                            asked_client_mb,
+                            ..
+                        },
+                } => Some((*cpus, *mem_mb, *cmem_host_mb, *alone, *asked_client_mb)),
+                _ => None,
+            })
+            .expect("cmem_pw oversize task must be granted to run alone once machine clears");
+        assert_eq!(
+            grant,
+            (
+                4,
+                500,
+                3_500,
+                Some(OversizeKind::HostMem {
+                    asked_mb: 5_500,
+                    budget_mb: 4_000,
+                }),
+                Some(500),
+            ),
+            "{sched:?}"
+        );
+
+        // 2. Container-VM oversize ONLY because of `per_worker * lo`:
+        //    host budget = 16000 MB, VM budget = 3072 MB (4096 * 75%),
+        //    cpus = 4..8, mem_fixed = 200, cmem_fixed = 500, cmem_pw = 1000.
+        //    Fixed-only VM booking would be 500 <= 3072, but lowest-width C(4) = 4500 > 3072!
+        let mut vm_cfg = EngineConfig::new(8, 16_000);
+        vm_cfg.sched = sched;
+        vm_cfg.reserve = 0;
+        vm_cfg.container_vm_mem_mb = Some(4_096); // VM budget = 3072 MB
+        let mut s_vm = EngineState::new(vm_cfg, 1_700_000_000_000);
+        let mut seq_vm = 0u64;
+
+        let e_bg = request(
+            &mut s_vm,
+            &mut seq_vm,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 500),
+        );
+        assert_eq!(granted_conns(&e_bg), vec![ConnId(1)], "{sched:?}");
+
+        let e_vm_wait = request(
+            &mut s_vm,
+            &mut seq_vm,
+            ConnId(2),
+            None,
+            want_cmem_pw(4, 8, 200, 500, 1_000),
+        );
+        assert!(
+            granted_conns(&e_vm_wait).is_empty(),
+            "{sched:?}: VM-oversize cmem_pw task must wait for non-container task too"
+        );
+        let why_vm = s_vm.world.tasks[&TaskId(2)]
+            .last_blocked
+            .as_ref()
+            .map(|b| b.1.clone())
+            .unwrap_or_default();
+        assert!(
+            why_vm.contains("4500") && why_vm.contains("3072"),
+            "{sched:?}: expected VM oversize reason naming 4500/3072, got {why_vm:?}"
+        );
+
+        send(
+            &mut s_vm,
+            &mut seq_vm,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_vm_alone = send(
+            &mut s_vm,
+            &mut seq_vm,
+            WireKind::ConnClosed { conn: ConnId(1) },
+        );
+        let vm_grant = e_vm_alone
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Send {
+                    conn: ConnId(2),
+                    frame:
+                        ServerFrame::GrantTask {
+                            cpus,
+                            mem_mb,
+                            cmem_host_mb,
+                            alone,
+                            asked_client_mb,
+                            ..
+                        },
+                } => Some((*cpus, *mem_mb, *cmem_host_mb, *alone, *asked_client_mb)),
+                _ => None,
+            })
+            .expect("VM-oversize cmem_pw task must run alone once machine clears");
+        assert_eq!(
+            vm_grant,
+            (
+                4,
+                200,
+                4_500,
+                Some(OversizeKind::ContainerVm {
+                    asked_mb: 4_500,
+                    budget_mb: 3_072,
+                }),
+                Some(200),
+            ),
+            "{sched:?}"
+        );
+        assert_eq!(s_vm.world.reserved_container_mem_mb(), 4_500, "{sched:?}");
+        s_vm.world.check_invariants().unwrap();
+
+        // 3. Hard memory ceiling refusal ONLY because of `per_worker * lo`:
+        //    ceiling = 5000 MB, budget = 4000 MB, lowest host booking = 500 + (1000 + 1000*4) = 5500 > 5000.
+        let mut ceil_cfg = EngineConfig::new(8, 4_000);
+        ceil_cfg.sched = sched;
+        ceil_cfg.reserve = 0;
+        ceil_cfg.mem_ceiling_mb = Some(5_000);
+        let mut s_ceil = EngineState::new(ceil_cfg, 1_700_000_000_000);
+        let mut seq_ceil = 0u64;
+
+        let e_refuse = request(
+            &mut s_ceil,
+            &mut seq_ceil,
+            ConnId(1),
+            None,
+            want_cmem_pw(4, 8, 500, 1_000, 1_000),
+        );
+        let err_wire = e_refuse.iter().find_map(|ef| match ef {
+            Effect::Send {
+                conn: ConnId(1),
+                frame,
+            } => Some(frame.to_wire()),
+            _ => None,
+        });
+        assert!(
+            err_wire.as_deref().is_some_and(|w| {
+                w.starts_with("ERR unavailable ") && w.contains("5500") && w.contains("5000")
+            }),
+            "{sched:?}: expected ERR unavailable naming 5500 and ceiling 5000, got {e_refuse:?}"
+        );
+        assert!(s_ceil.world.is_idle(), "{sched:?}");
+    }
+}

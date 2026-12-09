@@ -618,8 +618,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Without a slice (macOS watchdog, or Linux without a slice), enforcement covers only the
     // client's process tree while containers get their own `--memory` cap via
     // `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(asked_client)`.
+    let declared_cmem_at_grant =
+        container_mem_at(container_mem_mb, container_mem_per_worker_mb, grant.cpus);
     let (cap_client_mb, cap_cmem_host_mb) =
-        effective_grant_mem(&grant_reply, container_mem_mb, container_mem_per_worker_mb);
+        effective_grant_mem(&grant_reply, declared_cmem_at_grant);
     let cap_host_mb = cap_client_mb.saturating_add(cap_cmem_host_mb);
     let slice_cap = hard_cap_mb(
         true,
@@ -700,8 +702,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if !nested {
         if governed {
             let cmem_for_cap = if container_mem_declared {
-                container_mem_at(container_mem_mb, container_mem_per_worker_mb, grant.cpus)
-                    .max(cap_cmem_host_mb)
+                declared_cmem_at_grant.max(cap_cmem_host_mb)
             } else {
                 0
             };
@@ -876,8 +877,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let (mb, client_only) = history_for_run(
         sliced,
         &grant_reply,
-        container_mem_mb,
-        container_mem_per_worker_mb,
+        declared_cmem_at_grant,
         peak,
         scope_peak.load(Relaxed),
         killed,
@@ -1759,18 +1759,13 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     (ms.unwrap_or(0), mb, throttled)
 }
 
-fn effective_grant_mem(
-    reply: &GrantReply,
-    container_mem_mb: usize,
-    container_mem_per_worker_mb: usize,
-) -> (usize, usize) {
+fn effective_grant_mem(reply: &GrantReply, declared_cmem_at_grant: usize) -> (usize, usize) {
     let cap_client_mb = reply
         .asked_client_mb
         .unwrap_or(reply.grant.mem)
         .max(reply.grant.mem);
     let cap_cmem_host_mb = if let Some(kind) = reply.alone {
-        let container_mem_declared = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
-        let asked_cmem_mb = if container_mem_declared {
+        let asked_cmem_mb = if declared_cmem_at_grant > 0 {
             let from_kind = match kind {
                 crate::engine::types::OversizeKind::HostMem { asked_mb, .. } => {
                     asked_mb.saturating_sub(cap_client_mb)
@@ -1782,11 +1777,7 @@ fn effective_grant_mem(
                     ..
                 } => asked_vm_mb.max(asked_host_mb.saturating_sub(cap_client_mb)),
             };
-            from_kind.max(container_mem_at(
-                container_mem_mb,
-                container_mem_per_worker_mb,
-                reply.grant.cpus,
-            ))
+            from_kind.max(declared_cmem_at_grant)
         } else {
             0
         };
@@ -1800,16 +1791,13 @@ fn effective_grant_mem(
 fn history_for_run(
     sliced: bool,
     reply: &GrantReply,
-    container_mem_mb: usize,
-    container_mem_per_worker_mb: usize,
+    declared_cmem_at_grant: usize,
     peak: u64,
     scope_peak: u64,
     killed: bool,
     cap: usize,
 ) -> (u64, bool) {
-    let container_mem_declared = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
-    let (cap_client_mb, cap_cmem_host_mb) =
-        effective_grant_mem(reply, container_mem_mb, container_mem_per_worker_mb);
+    let (cap_client_mb, cap_cmem_host_mb) = effective_grant_mem(reply, declared_cmem_at_grant);
     let mb = history_peak_mb(
         sliced,
         cap_cmem_host_mb,
@@ -1819,7 +1807,7 @@ fn history_for_run(
         cap,
         cap_client_mb,
     );
-    let client_only = history_client_only(sliced, container_mem_declared, cap_cmem_host_mb);
+    let client_only = history_client_only(sliced, declared_cmem_at_grant > 0, cap_cmem_host_mb);
     (mb, client_only)
 }
 

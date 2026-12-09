@@ -1111,8 +1111,39 @@ fn oversize_sliced_history_uses_unclamped_container_mem_when_client_fills_budget
         asked_client_mb: Some(16_000),
         mem_ceiling_mb: Some(24_000),
     };
-    let (mb, client_only) = history_for_run(true, &reply, 4_000, 0, 5_000, 1_200, false, 24_000);
+    let (mb, client_only) = history_for_run(true, &reply, 4_000, 5_000, 1_200, false, 24_000);
     assert_eq!(mb, 1_200);
+    assert!(client_only);
+}
+
+#[test]
+fn oversize_per_worker_container_mem_uses_unclamped_cmem_for_caps_and_history() {
+    // Oversize task with --cpus 4 --mem 500M --container-mem 1000M --container-mem-per-worker 1000M
+    // on a 4000 MB budget / 8000 MB ceiling: lowest booking is 500 + (1000 + 1000*4) = 5500 MB,
+    // clamped grant is client 500 MB + cmem_host 3500 MB (or 0 when client fills budget).
+    let reply = GrantReply {
+        grant: Grant { cpus: 4, mem: 500 },
+        cmem_host_mb: 3_500,
+        alone: Some(crate::engine::types::OversizeKind::HostMem {
+            asked_mb: 5_500,
+            budget_mb: 4_000,
+        }),
+        asked_client_mb: Some(500),
+        mem_ceiling_mb: Some(8_000),
+    };
+    let declared_cmem = container_mem_at(1_000, 1_000, reply.grant.cpus);
+    let (cap_client, cap_cmem) = effective_grant_mem(&reply, declared_cmem);
+    assert_eq!((cap_client, cap_cmem), (500, 5_000));
+    assert_eq!(
+        hard_cap_mb(true, true, cap_client, cap_cmem, reply.mem_ceiling_mb),
+        8_000 // cap_mb(5500) = 8250, bounded by ceiling 8000
+    );
+    assert_eq!(
+        container_cap_mb(cap_cmem, 0, reply.mem_ceiling_mb),
+        cap_mb(5_000) // 7500 <= 8000 ceiling
+    );
+    let (mb, client_only) = history_for_run(true, &reply, declared_cmem, 4_800, 420, false, 8_000);
+    assert_eq!(mb, 420);
     assert!(client_only);
 }
 

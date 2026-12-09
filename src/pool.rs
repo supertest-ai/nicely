@@ -371,9 +371,7 @@ fn decide_fifo(
         let cmem_vm_mb = cmem_vm_for(inp, mem_width_for(inp, clamped_grant.cpus));
         let need_mc = charge_mc(clamped_grant.cpus, inp.hist_peak_mc, inp.rule);
         let host_mem = clamped_grant.mem.saturating_add(cmem_host_mb);
-        if effective_mc < need_mc
-            || effective_mem < host_mem
-            || !container_vm_fits(inp, cmem_vm_mb)
+        if effective_mc < need_mc || effective_mem < host_mem || !container_vm_fits(inp, cmem_vm_mb)
         {
             return None;
         }
