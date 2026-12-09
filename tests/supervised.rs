@@ -317,7 +317,7 @@ fn a_newer_wrapper_is_governed_through_an_older_supervised_servers_binary() {
     for config in ["govern = true\n", SUPERVISED] {
         let mut e = Env::new("newer", config);
         let other = e.other();
-        let older = "0.0.1";
+        let older = "0.2.0";
         let mut serve = e.nicely(&other, &["serve", "--supervised", "--pool", "3"]);
         serve.env("NICELY_TEST_VERSION", older);
         e.servers.push(serve.stderr(Stdio::null()).spawn().unwrap());

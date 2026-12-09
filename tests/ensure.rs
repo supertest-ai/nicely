@@ -191,7 +191,7 @@ fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
     let fake = e.dir.join("fake-server-binary");
     script(&fake, &format!("#!/bin/sh\ntouch \"{}\"\n", ran.display()));
     e.pretend("exe", &fake.display().to_string());
-    e.pretend("version", "0.0.1");
+    e.pretend("version", "0.2.0");
 
     ok(&e.ensure());
     assert!(!ran.exists(), "ensure ran the server's binary");

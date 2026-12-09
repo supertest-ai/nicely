@@ -184,8 +184,10 @@ govern = true
 supervised = true   # NICELY_SUPERVISED=1 or 0, when set, wins
 ```
 
-A supervised server never idle-exits and refuses a newer wrapper's request to retire; that wrapper
-runs the request through the server's binary instead. With `supervised = true`, no wrapper and no
+A supervised server never idle-exits and refuses a newer wrapper's request to retire. A newer
+wrapper hands compatible requests off to the supervised server's binary instead. If a request uses a
+flag the supervised server predates, the wrapper refuses to run it and exits
+[`76`](docs/reference.md#exit-codes). With `supervised = true`, no wrapper and no
 `nicely ensure` ever starts a server: a wrapper that finds none waits up to 30 s for the supervisor
 to bring it back, then runs ungoverned. At start, `serve --supervised` takes over from an idle
 server a wrapper or `nicely ensure` started; if that server is busy it exits 75, and the
@@ -269,9 +271,12 @@ touching a socket or state file.
 When governing is on:
 
 1. **Top-level wrappers** connect to the per-user Unix socket (`$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`).
-   If another `nicely` binary already serves that socket, the wrapper hands off to the server's
-   executable (or retires an idle older server so a newer binary can take over). If no server is
-   running, the wrapper starts one automatically, unless a supervisor owns it (`supervised = true`).
+   If another `nicely` binary already serves that socket, a newer wrapper retires an idle older
+   server so a newer binary can take over; otherwise it hands compatible requests off to the
+   server's executable. When a busy older server predates a flag in the request, the wrapper does
+   not hand off: it waits for the older server to go idle and replaces it, or exits
+   [`76`](docs/reference.md#exit-codes) when waiting is unsafe. If no server is running, the wrapper
+   starts one automatically, unless a supervisor owns it (`supervised = true`).
 2. **Nested wrappers** (a `nicely` command launched inside an already-governed task) talk to their
    parent wrapper's socket (`NICELY_PARENT`) and subdivide the parent's grant instead of waiting on
    the machine pool, so nesting cannot deadlock.
