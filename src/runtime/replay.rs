@@ -321,8 +321,6 @@ pub fn convert_events_jsonl_to_trace(
 
     let mut cpus_nominal: Option<usize> = None;
     let mut mem_budget_mb: Option<usize> = None;
-    let mut mem_phys_mb: Option<usize> = None;
-    let mut mem_budget_explicit = false;
     let mut mem_ceiling_cgroup: Option<String> = None;
     let mut mem_ceiling_mb: Option<usize> = None;
     let mut container_vm_mem_mb: Option<usize> = None;
@@ -356,14 +354,6 @@ pub fn convert_events_jsonl_to_trace(
                     .get("mem_budget_mb")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
-                mem_phys_mb = v
-                    .get("mem_phys_mb")
-                    .and_then(|x| x.as_u64())
-                    .map(|x| x as usize);
-                mem_budget_explicit = v
-                    .get("mem_budget_explicit")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false);
                 mem_ceiling_cgroup = v
                     .get("mem_ceiling_cgroup")
                     .and_then(|x| x.as_str())
@@ -413,8 +403,6 @@ pub fn convert_events_jsonl_to_trace(
     cfg.sched = sched;
     cfg.feedback = feedback;
     cfg.queue_aware_growth = queue_aware_growth;
-    cfg.mem_phys_mb = mem_phys_mb;
-    cfg.mem_budget_explicit = mem_budget_explicit;
     cfg.mem_ceiling_cgroup = mem_ceiling_cgroup;
     cfg.mem_ceiling_mb = mem_ceiling_mb;
     cfg.container_vm_mem_mb = container_vm_mem_mb;
@@ -1002,22 +990,22 @@ mod tests {
     }
 
     #[test]
-    fn events_jsonl_replay_reconstructs_dynamic_host_budget_from_server_start() {
+    fn events_jsonl_replay_keeps_host_budget_fixed_when_container_vm_appears() {
         let dir = tempfile::tempdir().unwrap();
         let ev_path = dir.path().join("events-2026-12.jsonl");
         let lines = [
             serde_json::json!({
                 "t": 1_700_000_000_000u64, "kind": "server_start",
-                "version": "0.8.11", "protocol": 1, "pid": 42, "sched": "group",
+                "version": "0.8.12", "protocol": 1, "pid": 42, "sched": "group",
                 "charge_rule": "v1_peak", "feedback": false, "reserve": 1, "baseline": 0.0,
-                "mem_budget_mb": 12000, "mem_phys_mb": 16000,
+                "mem_budget_mb": 12000,
                 "cpus_nominal": 8, "cpus_pool": 8, "pool_reason": "nominal",
                 "governed_share_floor": 4, "idle_exit_s": 600,
                 "shrink_dwell": 5, "grow_dwell": 15, "band": 2, "ema_alpha": 0.095
             }),
             serde_json::json!({
                 "t": 1_700_000_001_000u64, "kind": "sample",
-                "cpus_nominal": 8, "cpus_pool": 8, "mem_budget_mb": 5856,
+                "cpus_nominal": 8, "cpus_pool": 8, "mem_budget_mb": 12000,
                 "container_vm_mem_mb": 8192, "container_budget_mb": 6144, "container_reserved_mb": 0,
                 "cores_busy": 0.0, "cores_ours": 0.0, "cores_yielding": 0.0,
                 "mem_avail_mb": 16000, "mem_backstop": false, "load1": 0.5, "pressure": "normal"
@@ -1026,6 +1014,7 @@ mod tests {
                 "t": 1_700_000_005_000u64, "kind": "task",
                 "run": "r", "task": "a", "group": "g1", "class": "gate",
                 "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 7000,
+                "container_mem_mb": 2000,
                 "width": 1, "wait_ms": 0, "duration_ms": 3000, "start_ms": 1_700_000_002_000u64,
                 "est_ms": 3000, "cpu_ms": 1000, "exit": 0, "peak_mb": 500
             }),
@@ -1034,60 +1023,24 @@ mod tests {
         std::fs::write(&ev_path, body).unwrap();
 
         let (header, packets, truth) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
-        assert_eq!(header.config.mem_phys_mb, Some(16_000));
-        assert!(!header.config.mem_budget_explicit);
-
         let (effects, report) =
             run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
         assert!(report.deterministic);
         assert!(report.invariant_violations.is_empty(), "{report:?}");
+        // Host budget stays 12000 MB when VM appears, and the task books client 7000 + cmem 2000.
         assert!(
             effects.iter().any(|ef| matches!(
                 ef,
                 Effect::Send {
-                    frame: crate::engine::wire::ServerFrame::GrantTask { mem_mb: 5_856, .. },
+                    frame: crate::engine::wire::ServerFrame::GrantTask {
+                        mem_mb: 7_000,
+                        cmem_host_mb: 2_000,
+                        ..
+                    },
                     ..
                 }
             )),
-            "expected task grant clamped to lowered 5856 MB budget after VM sample: {effects:?}"
-        );
-
-        // Explicit --mem-budget in server_start stays fixed at 10000 MB even when VM appears.
-        let exp_path = dir.path().join("events-explicit.jsonl");
-        let exp_lines = [
-            serde_json::json!({
-                "t": 1_700_000_000_000u64, "kind": "server_start",
-                "version": "0.8.11", "protocol": 1, "pid": 42, "sched": "group",
-                "charge_rule": "v1_peak", "feedback": false, "reserve": 1, "baseline": 0.0,
-                "mem_budget_mb": 10000, "mem_phys_mb": 16000, "mem_budget_explicit": true,
-                "cpus_nominal": 8, "cpus_pool": 8, "pool_reason": "nominal",
-                "governed_share_floor": 4, "idle_exit_s": 600,
-                "shrink_dwell": 5, "grow_dwell": 15, "band": 2, "ema_alpha": 0.095
-            }),
-            lines[1].clone(),
-            lines[2].clone(),
-        ];
-        let exp_body: String = exp_lines.iter().map(|v| format!("{v}\n")).collect();
-        std::fs::write(&exp_path, exp_body).unwrap();
-        let (exp_header, exp_packets, exp_truth) =
-            convert_events_jsonl_to_trace(&exp_path, None).unwrap();
-        assert!(exp_header.config.mem_budget_explicit);
-        let (exp_effects, exp_report) = run_checked_replay(
-            EngineState::from_header(&exp_header),
-            &exp_packets,
-            true,
-            &exp_truth,
-        );
-        assert!(exp_report.invariant_violations.is_empty(), "{exp_report:?}");
-        assert!(
-            exp_effects.iter().any(|ef| matches!(
-                ef,
-                Effect::Send {
-                    frame: crate::engine::wire::ServerFrame::GrantTask { mem_mb: 7_000, .. },
-                    ..
-                }
-            )),
-            "expected explicit 10000 MB budget to grant full 7000 MB: {exp_effects:?}"
+            "expected full 7000 MB client + 2000 MB cmem_host under fixed 12000 MB budget: {effects:?}"
         );
     }
 }

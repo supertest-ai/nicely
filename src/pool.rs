@@ -116,8 +116,7 @@ pub struct DecideInput {
     pub guard_cpu_mc: Option<u64>,
     /// Optional EASY/group backfill memory cap from the head's guards (MB).
     pub guard_mem_mb: Option<usize>,
-    /// Container memory (MB) folded into host memory booking (`0` when booked against a container
-    /// VM budget or undeclared).
+    /// Container memory (MB) booked on the host alongside client memory (`0` when undeclared).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub cmem_host_mb: usize,
 }
@@ -126,8 +125,8 @@ pub struct DecideInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideOutput {
     pub grant: Grant,
-    /// Container memory (MB) booked on the host alongside `grant.mem` (`0` when booked on a VM or
-    /// undeclared).
+    /// Container memory (MB) booked on the host alongside `grant.mem` (`0` when undeclared or
+    /// clamped to `0` because `grant.mem` alone filled `mem_budget_mb`).
     pub cmem_host_mb: usize,
     pub charge_mc: u64,
     pub cap: usize,

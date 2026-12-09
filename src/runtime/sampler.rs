@@ -392,6 +392,10 @@ impl Sampler {
         }
     }
 
+    pub fn probe_container_vm(&mut self) -> Option<usize> {
+        self.container_vm.probe_initial(Instant::now())
+    }
+
     pub fn sample(&mut self, roots: &[SampleRoot], run_pids: &[RunId]) -> MachineSample {
         let now = Instant::now();
         let run_liveness: Vec<(RunId, bool)> = run_pids
@@ -915,25 +919,28 @@ pub fn probe_docker_vm_mem_mb(docker_cmd: &OsStr, timeout: Duration) -> DockerPr
     }
 }
 
-/// Cached container VM memory probe run at server start and refreshed periodically on the sampler.
+/// Cached container VM memory probe activated lazily on the first `--container-mem` task and
+/// refreshed periodically on the sampler thread thereafter.
 #[derive(Clone, Debug)]
 pub struct ContainerVmProbe {
     docker_cmd: Option<OsString>,
     timeout: Duration,
     refresh_interval: Duration,
-    last_checked: Instant,
+    active: bool,
+    last_checked: Option<Instant>,
     cached_vm_mem_mb: Option<usize>,
     consecutive_failures: u32,
     logged_off: bool,
 }
 
 impl ContainerVmProbe {
-    /// Discovers the container VM memory at server start.
+    /// Configures lazy container VM probing without executing `docker info` at server start.
     ///
-    /// On macOS (outside `NICELY_TEST_MACHINE`), probes `docker info`. On Linux, stays off because
-    /// containers share the host kernel and cgroups. In debug/test builds, `NICELY_TEST_DOCKER`
-    /// overrides the docker command path so tests can inject a fake script deterministically.
-    pub fn discover() -> Self {
+    /// On macOS (outside `NICELY_TEST_MACHINE`), arms `docker info` probing for the first
+    /// `--container-mem` task. On Linux, stays disabled because containers share the host kernel
+    /// and cgroups. In debug/test builds, `NICELY_TEST_DOCKER` overrides the docker command path
+    /// so tests can inject a fake script deterministically.
+    pub fn configured() -> Self {
         #[cfg(debug_assertions)]
         let test_docker = std::env::var_os("NICELY_TEST_DOCKER");
         #[cfg(not(debug_assertions))]
@@ -946,56 +953,71 @@ impl ContainerVmProbe {
         } else {
             Some(OsString::from("docker"))
         };
-        Self::new_with(
+        Self::new_lazy(
             docker_cmd,
             DOCKER_INFO_TIMEOUT,
             CONTAINER_VM_REFRESH_INTERVAL,
-            Instant::now(),
         )
+    }
+
+    /// True if this server has a docker command configured for lazy probing.
+    pub fn is_enabled(&self) -> bool {
+        self.docker_cmd.is_some()
     }
 
     #[cfg(test)]
     pub fn disabled() -> Self {
-        Self::new_with(
-            None,
-            DOCKER_INFO_TIMEOUT,
-            CONTAINER_VM_REFRESH_INTERVAL,
-            Instant::now(),
-        )
+        Self::new_lazy(None, DOCKER_INFO_TIMEOUT, CONTAINER_VM_REFRESH_INTERVAL)
     }
 
-    pub fn new_with(
+    pub fn new_lazy(
         docker_cmd: Option<OsString>,
         timeout: Duration,
         refresh_interval: Duration,
-        now: Instant,
     ) -> Self {
-        let mut logged_off = false;
-        let cached_vm_mem_mb = if let Some(ref cmd) = docker_cmd {
-            match probe_docker_vm_mem_mb(cmd, timeout) {
-                DockerProbeResult::Ok(mb) => Some(mb),
-                DockerProbeResult::TimedOut | DockerProbeResult::Failed => {
-                    eprintln!(
-                        "nicely: container budget off (docker info unavailable or unparseable); --container-mem will count against the host memory budget"
-                    );
-                    logged_off = true;
-                    None
-                }
-            }
-        } else {
-            None
-        };
         Self {
             docker_cmd,
             timeout,
             refresh_interval,
-            last_checked: now,
-            cached_vm_mem_mb,
+            active: false,
+            last_checked: None,
+            cached_vm_mem_mb: None,
             consecutive_failures: 0,
-            logged_off,
+            logged_off: false,
         }
     }
 
+    /// Runs the initial `docker info` probe on the first `--container-mem` task and arms
+    /// subsequent 60 s refreshes.
+    pub fn probe_initial(&mut self, now: Instant) -> Option<usize> {
+        self.active = true;
+        self.last_checked = Some(now);
+        self.consecutive_failures = 0;
+        let Some(ref cmd) = self.docker_cmd else {
+            self.cached_vm_mem_mb = None;
+            return None;
+        };
+        match probe_docker_vm_mem_mb(cmd, self.timeout) {
+            DockerProbeResult::Ok(mb) => {
+                self.cached_vm_mem_mb = Some(mb);
+                self.logged_off = false;
+                let budget = crate::engine::types::container_budget_from_vm_mb(mb);
+                eprintln!("nicely: container budget on (docker VM {mb} MB, budget {budget} MB)");
+            }
+            DockerProbeResult::TimedOut | DockerProbeResult::Failed => {
+                self.cached_vm_mem_mb = None;
+                if !self.logged_off {
+                    self.logged_off = true;
+                    eprintln!(
+                        "nicely: container budget off (docker info unavailable or unparseable); --container-mem will count against the host memory budget"
+                    );
+                }
+            }
+        }
+        self.cached_vm_mem_mb
+    }
+
+    #[cfg(test)]
     pub fn vm_mem_mb(&self) -> Option<usize> {
         self.cached_vm_mem_mb
     }
@@ -1037,13 +1059,19 @@ impl ContainerVmProbe {
         &mut self,
         now: Instant,
     ) -> (Option<usize>, Option<ContainerVmTransition>) {
+        if !self.active {
+            return (None, None);
+        }
         let Some(ref cmd) = self.docker_cmd else {
             return (None, None);
         };
-        if now.saturating_duration_since(self.last_checked) < self.refresh_interval {
+        if self
+            .last_checked
+            .is_some_and(|t| now.saturating_duration_since(t) < self.refresh_interval)
+        {
             return (self.cached_vm_mem_mb, None);
         }
-        self.last_checked = now;
+        self.last_checked = Some(now);
         let res = probe_docker_vm_mem_mb(cmd, self.timeout);
         let transition = self.apply_refresh(res);
         match transition {
@@ -1062,7 +1090,7 @@ impl ContainerVmProbe {
         (self.cached_vm_mem_mb, transition)
     }
 
-    /// Refreshes the cached VM memory if `refresh_interval` has elapsed since `last_checked`.
+    /// Refreshes the cached VM memory if active and `refresh_interval` has elapsed since `last_checked`.
     pub fn refresh_if_due(&mut self, now: Instant) -> Option<usize> {
         self.refresh_if_due_inner(now).0
     }
@@ -1740,10 +1768,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         );
 
         assert_eq!(effective_mem_mb(18_000, None), (18_000, None));
-        assert_eq!(
-            default_mem_budget_mb(29_696, None, None, None),
-            29_696 * 3 / 4
-        );
+        assert_eq!(default_mem_budget_mb(29_696, None, None), 29_696 * 3 / 4);
     }
 
     #[test]
@@ -1821,41 +1846,24 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let ceiling = 24 * 1024;
         // 3/4 of min(29 GiB, 24 GiB) = 18 GiB.
         assert_eq!(
-            default_mem_budget_mb(host_phys, Some(ceiling), None, None),
+            default_mem_budget_mb(host_phys, Some(ceiling), None),
             18 * 1024
         );
+        // Without a ceiling: 3/4 of physical RAM.
+        assert_eq!(default_mem_budget_mb(64 * 1024, None, None), 48 * 1024);
         // When physical RAM is tighter than the ceiling, physical RAM wins.
         assert_eq!(
-            default_mem_budget_mb(16 * 1024, Some(ceiling), None, None),
+            default_mem_budget_mb(16 * 1024, Some(ceiling), None),
             12 * 1024
         );
         // Explicit --mem-budget always wins, whether above or below the ceiling-derived default.
         assert_eq!(
-            default_mem_budget_mb(host_phys, Some(ceiling), None, Some(20_000)),
+            default_mem_budget_mb(host_phys, Some(ceiling), Some(20_000)),
             20_000
         );
         assert_eq!(
-            default_mem_budget_mb(host_phys, Some(ceiling), None, Some(10_000)),
+            default_mem_budget_mb(host_phys, Some(ceiling), Some(10_000)),
             10_000
-        );
-    }
-
-    #[test]
-    fn default_mem_budget_deducts_container_vm_mem_unless_explicit() {
-        // 64 GiB Mac with 16 GiB Docker VM -> 3/4 * (64 - 16) = 36 GiB.
-        assert_eq!(
-            default_mem_budget_mb(64 * 1024, None, Some(16 * 1024), None),
-            36 * 1024
-        );
-        // Explicit --mem-budget still wins over the VM deduction.
-        assert_eq!(
-            default_mem_budget_mb(64 * 1024, None, Some(16 * 1024), Some(40_000)),
-            40_000
-        );
-        // VM larger than physical RAM saturates cleanly to 0.
-        assert_eq!(
-            default_mem_budget_mb(8 * 1024, None, Some(16 * 1024), None),
-            0
         );
     }
 
@@ -1952,23 +1960,35 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
     }
 
     #[test]
-    fn container_vm_probe_refreshes_only_when_interval_elapses() {
+    fn container_vm_probe_stays_dormant_until_initial_probe_then_refreshes_on_interval() {
         let tmp = tempfile::tempdir().unwrap();
         let state_file = tmp.path().join("vm-bytes");
+        let marker = tmp.path().join("ran");
         std::fs::write(&state_file, "4294967296 linux\n").unwrap();
         let docker = tmp.path().join("docker-dyn");
         script(
             &docker,
-            &format!("#!/bin/sh\ncat \"{}\"\n", state_file.display()),
+            &format!(
+                "#!/bin/sh\ntouch \"{}\"\ncat \"{}\"\n",
+                marker.display(),
+                state_file.display()
+            ),
         );
 
         let t0 = Instant::now();
-        let mut probe = ContainerVmProbe::new_with(
+        let mut probe = ContainerVmProbe::new_lazy(
             Some(docker.into_os_string()),
             Duration::from_secs(2),
             Duration::from_secs(60),
-            t0,
         );
+        assert_eq!(probe.vm_mem_mb(), None);
+        // Before probe_initial, refresh_if_due never executes docker even after the interval.
+        assert_eq!(probe.refresh_if_due(t0 + Duration::from_secs(120)), None);
+        assert!(!marker.exists(), "dormant probe must not invoke docker");
+
+        // First --container-mem task triggers probe_initial.
+        assert_eq!(probe.probe_initial(t0), Some(4096));
+        assert!(marker.exists());
         assert_eq!(probe.vm_mem_mb(), Some(4096));
 
         // Update underlying value; before 60 s elapses, cached value stays.
@@ -2002,29 +2022,24 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let interval = Duration::from_secs(60);
         let timeout = Duration::from_millis(300);
 
-        // Startup with no prior value stays off on fast failure or timeout.
+        // Initial probe with no prior value stays off on fast failure or timeout.
         std::fs::write(&mode_file, "fail\n").unwrap();
-        let startup_fail = ContainerVmProbe::new_with(
-            Some(docker.clone().into_os_string()),
-            timeout,
-            interval,
-            t0,
-        );
+        let mut startup_fail =
+            ContainerVmProbe::new_lazy(Some(docker.clone().into_os_string()), timeout, interval);
+        assert_eq!(startup_fail.probe_initial(t0), None);
         assert_eq!(startup_fail.vm_mem_mb(), None);
 
         std::fs::write(&mode_file, "timeout\n").unwrap();
-        let startup_timeout = ContainerVmProbe::new_with(
-            Some(docker.clone().into_os_string()),
-            timeout,
-            interval,
-            t0,
-        );
+        let mut startup_timeout =
+            ContainerVmProbe::new_lazy(Some(docker.clone().into_os_string()), timeout, interval);
+        assert_eq!(startup_timeout.probe_initial(t0), None);
         assert_eq!(startup_timeout.vm_mem_mb(), None);
 
-        // Start healthy at 8192 MB.
+        // Initial probe healthy at 8192 MB.
         std::fs::write(&mode_file, "8589934592 linux\n").unwrap();
         let mut probe =
-            ContainerVmProbe::new_with(Some(docker.into_os_string()), timeout, interval, t0);
+            ContainerVmProbe::new_lazy(Some(docker.into_os_string()), timeout, interval);
+        assert_eq!(probe.probe_initial(t0), Some(8192));
         assert_eq!(probe.vm_mem_mb(), Some(8192));
 
         let mut step = 0u64;

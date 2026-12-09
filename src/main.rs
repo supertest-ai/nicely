@@ -756,11 +756,10 @@ fn main() {
                     }
                     None => (None, None, host_avail_mb),
                 };
-            let container_vm = runtime::sampler::ContainerVmProbe::discover();
+            let container_vm = runtime::sampler::ContainerVmProbe::configured();
             let mem_budget = engine::types::default_mem_budget_mb(
                 phys_mb,
                 ceiling_limit_mb,
-                container_vm.vm_mem_mb(),
                 options.mem_budget.map(|n| n as usize),
             );
             let mut cfg = EngineConfig::new(pool, mem_budget);
@@ -776,11 +775,9 @@ fn main() {
                 exit(64);
             }
             cfg.initial_mem_avail_mb = avail_mb;
-            cfg.mem_phys_mb = Some(phys_mb);
-            cfg.mem_budget_explicit = options.mem_budget.is_some();
             cfg.mem_ceiling_cgroup = ceiling.as_ref().map(|c| c.cgroup.clone());
             cfg.mem_ceiling_mb = ceiling_limit_mb;
-            cfg.container_vm_mem_mb = container_vm.vm_mem_mb();
+            cfg.container_vm_probe_enabled = container_vm.is_enabled();
             let idle_exit = options.idle_exit.unwrap_or(600.0);
             cfg.idle_exit_s = if idle_exit > 0.0 {
                 idle_exit.round().max(1.0) as u64

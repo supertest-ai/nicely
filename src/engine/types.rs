@@ -184,19 +184,16 @@ pub fn container_budget_from_vm_mb(vm_mem_mb: usize) -> usize {
     vm_mem_mb.saturating_mul(3) / 4
 }
 
-/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` minus any
-/// container VM reservation (macOS Docker VM RAM is already taken from the host).
+/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` on every OS.
 /// An explicit `--mem-budget` always wins.
 pub fn default_mem_budget_mb(
     phys_mb: usize,
     ceiling_limit_mb: Option<usize>,
-    container_vm_mem_mb: Option<usize>,
     explicit_budget_mb: Option<usize>,
 ) -> usize {
     explicit_budget_mb.unwrap_or_else(|| {
         let cap = ceiling_limit_mb.map_or(phys_mb, |limit| phys_mb.min(limit));
-        let host_mb = cap.saturating_sub(container_vm_mem_mb.unwrap_or(0));
-        host_mb.saturating_mul(3) / 4
+        cap.saturating_mul(3) / 4
     })
 }
 
@@ -242,13 +239,6 @@ pub struct EngineConfig {
     pub queue_aware_growth: bool,
     pub baseline: f64,
     pub mem_budget_mb: usize,
-    /// Host physical RAM (MB) discovered at server start, used to recompute the default host
-    /// memory budget when `container_vm_mem_mb` changes (`None` when fixed / legacy trace).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mem_phys_mb: Option<usize>,
-    /// True when `--mem-budget` was passed explicitly on the CLI so the host budget stays fixed.
-    #[serde(default)]
-    pub mem_budget_explicit: bool,
     #[serde(default)]
     pub initial_mem_avail_mb: usize,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
@@ -257,7 +247,11 @@ pub struct EngineConfig {
     /// Initial `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
-    /// Initial macOS container VM RAM (MB) discovered at server start (`None` when off).
+    /// True when the runtime can lazily probe a container VM (`docker info`) on the first
+    /// `--container-mem` task (macOS, or debug builds with `NICELY_TEST_DOCKER`).
+    #[serde(default)]
+    pub container_vm_probe_enabled: bool,
+    /// Initial macOS container VM RAM (MB) when already known at start (`None` in normal lazy mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
     pub idle_exit_s: u64,
@@ -285,11 +279,10 @@ impl EngineConfig {
             queue_aware_growth: false,
             baseline: 0.0,
             mem_budget_mb,
-            mem_phys_mb: None,
-            mem_budget_explicit: false,
             initial_mem_avail_mb: mem_budget_mb,
             mem_ceiling_cgroup: None,
             mem_ceiling_mb: None,
+            container_vm_probe_enabled: false,
             container_vm_mem_mb: None,
             idle_exit_s: 300,
             supervised: false,

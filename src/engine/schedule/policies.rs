@@ -25,7 +25,8 @@ pub(super) fn plan_fifo_walk(
                     None,
                 );
                 let cmem_vm = w.cmem_vm_for(t);
-                let cmem_ok = container_mem_fits(container_budget, room.reserved_cmem, cmem_vm);
+                let cmem_ok = container_vm_ready(w, t)
+                    && container_mem_fits(container_budget, room.reserved_cmem, cmem_vm);
                 if cmem_ok && let Some(out) = pool::decide_mc(&inp) {
                     let ctx = build_grant_ctx(
                         w,
@@ -209,25 +210,17 @@ pub(super) fn plan_easy_walk(
                 room.free_mem,
                 room.reserved_cmem,
             )];
-            let mut rem_mem_debt = w.reserved_mem_mb().saturating_sub(w.mem_budget_mb());
             for (_, end, _, mc, mem, cmem) in ends {
                 let end = end.filter(|&e| e > now);
-                let freed_mem = if rem_mem_debt > 0 {
-                    let paid = mem.min(rem_mem_debt);
-                    rem_mem_debt -= paid;
-                    mem - paid
-                } else {
-                    mem
-                };
                 let n = points.len();
                 let (at, cur_mc, cur_mem, cur_cmem) = points.last_mut().unwrap();
                 if n > 1 && end.is_some() && *at == end {
                     *cur_mc += mc as i64;
-                    *cur_mem += freed_mem;
+                    *cur_mem += mem;
                     *cur_cmem = cur_cmem.saturating_sub(cmem);
                 } else {
                     let next_mc = *cur_mc + mc as i64;
-                    let next_mem = *cur_mem + freed_mem;
+                    let next_mem = *cur_mem + mem;
                     let next_cmem = cur_cmem.saturating_sub(cmem);
                     points.push((end, next_mc, next_mem, next_cmem));
                 }
@@ -241,6 +234,9 @@ pub(super) fn plan_easy_walk(
                     match head {
                         QueueId::Task(tid) => {
                             let t = &w.tasks[&tid];
+                            if !container_vm_ready(w, t) {
+                                return None;
+                            }
                             let head_cmem_vm = w.cmem_vm_for(t);
                             if !container_mem_fits(container_budget, pt_cmem, head_cmem_vm) {
                                 return None;
@@ -527,8 +523,8 @@ pub(super) fn plan_easy_walk(
                         0,
                         None,
                     );
-                    let cmem_now_ok =
-                        container_mem_fits(container_budget, room.reserved_cmem, cand_cmem_vm);
+                    let cmem_now_ok = container_vm_ready(w, t)
+                        && container_mem_fits(container_budget, room.reserved_cmem, cand_cmem_vm);
                     let widest = if cmem_now_ok {
                         pool::decide_mc(&inp_wide)
                     } else {

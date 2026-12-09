@@ -179,12 +179,12 @@ pub struct TaskState {
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
     pub grant: Option<Grant>,
-    /// Container memory (MB) folded into this task's host memory booking at grant time (`0` when
-    /// ungranted, undeclared, or booked against a container VM budget).
+    /// Container memory (MB) booked on the host alongside `grant.mem` at grant time (`0` when
+    /// ungranted, undeclared, or clamped to 0 because `grant.mem` filled `mem_budget_mb`).
     #[serde(default)]
     pub cmem_host_mb: usize,
     /// Container memory (MB) booked against the container VM budget at grant time (`0` when
-    /// ungranted, undeclared, or folded into the host booking).
+    /// ungranted, undeclared, or no container VM budget is active).
     #[serde(default)]
     pub cmem_vm_mb: usize,
     pub charge_mc: u64,
@@ -417,6 +417,7 @@ pub enum PendingOp {
     SampleMachine {
         roots: Vec<OwnerId>,
     },
+    ProbeContainerVm,
     Leave {
         requester: Option<ConnId>,
     },
@@ -509,6 +510,7 @@ pub struct WorldDelta {
     pub immediate_grants: Vec<(ConnId, LeaseId, usize, String)>,
     pub taken_for_routing: Vec<(LeaseId, TakePurpose, usize)>,
     pub arrived_tasks: Vec<TaskId>,
+    pub probe_container_vm: Option<OpId>,
     pub oom_events: Vec<(TaskId, usize, usize, usize)>,
 }
 
@@ -526,14 +528,17 @@ pub struct WorldState {
     /// Involuntary millicore debt (from pool shrinks, burst ratchets, or legacy task-borrow
     /// upgrades). Excluded from spendable capacity and repaid first.
     pub debt_mc: u64,
-    /// Involuntary host-memory overshoot booked only when a live budget refresh shrinks below
-    /// already-running reservations; repaid as tasks finish.
-    #[serde(default)]
-    pub mem_debt_mb: usize,
-    /// Involuntary container-memory overshoot booked only when a budget refresh shrinks below
+    /// Involuntary container-memory overshoot booked only when a VM budget refresh shrinks below
     /// already-running tasks; repaid as tasks finish.
     #[serde(default)]
     pub container_mem_debt_mb: usize,
+    /// True once no initial `docker info` probe is pending (always true when container VM probing
+    /// is disabled or a VM size was already configured; becomes true once the lazy probe completes).
+    #[serde(default)]
+    pub container_vm_probed: bool,
+    /// In-flight initial `ProbeContainerVm` operation triggered by the first `--container-mem` task.
+    #[serde(default)]
+    pub container_vm_probe_op: Option<OpId>,
     pub ctl: Ctl,
     pub machine: MachineFacts,
     pub tasks: BTreeMap<TaskId, TaskState>,
@@ -553,23 +558,13 @@ impl WorldState {
     pub fn new(config: EngineConfig, start_wall_ms: u64) -> Self {
         let ctl = Ctl::from_config(&config);
         let pool_cpus = config.cpus_nominal;
-        let init_mem_budget = if !config.mem_budget_explicit
-            && let Some(phys_mb) = config.mem_phys_mb
-        {
-            crate::engine::types::default_mem_budget_mb(
-                phys_mb,
-                config.mem_ceiling_mb,
-                config.container_vm_mem_mb,
-                None,
-            )
-        } else {
-            config.mem_budget_mb
-        };
         let init_avail = if config.initial_mem_avail_mb > 0 {
             config.initial_mem_avail_mb
         } else {
-            init_mem_budget
+            config.mem_budget_mb
         };
+        let container_vm_probed =
+            !config.container_vm_probe_enabled || config.container_vm_mem_mb.is_some();
         let mut machine = MachineFacts::initial(init_avail);
         machine.mem_ceiling_mb = config.mem_ceiling_mb;
         machine.container_vm_mem_mb = config.container_vm_mem_mb;
@@ -582,8 +577,9 @@ impl WorldState {
             next_op_id: 1,
             pool_cpus,
             debt_mc: 0,
-            mem_debt_mb: 0,
             container_mem_debt_mb: 0,
+            container_vm_probed,
+            container_vm_probe_op: None,
             ctl,
             machine,
             tasks: BTreeMap::new(),
@@ -652,7 +648,7 @@ impl WorldState {
     }
 
     /// Total host memory currently reserved by running (and cancelling) tasks (MB), including
-    /// container memory folded into host bookings when no container VM budget is active.
+    /// declared container memory booked on the host.
     pub fn reserved_mem_mb(&self) -> usize {
         self.tasks
             .values()
@@ -661,24 +657,10 @@ impl WorldState {
             .sum()
     }
 
-    /// Current host memory budget (MB).
-    ///
-    /// When `--mem-budget` was not explicit and host physical RAM is known, follows the current
-    /// machine facts (`3/4 * (min(phys_mb, ceiling) - container_vm_mem_mb)`). Otherwise stays
-    /// fixed at `config.mem_budget_mb`.
+    /// Configured host memory budget (MB): fixed at server start (3/4 of `min(RAM, ceiling)` by
+    /// default, or explicit `--mem-budget`).
     pub fn mem_budget_mb(&self) -> usize {
-        if !self.config.mem_budget_explicit
-            && let Some(phys_mb) = self.config.mem_phys_mb
-        {
-            crate::engine::types::default_mem_budget_mb(
-                phys_mb,
-                self.machine.mem_ceiling_mb,
-                self.machine.container_vm_mem_mb,
-                None,
-            )
-        } else {
-            self.config.mem_budget_mb
-        }
+        self.config.mem_budget_mb
     }
 
     /// Free memory available for new grants (MB), respecting memory backstop and OS available RAM.
@@ -709,13 +691,10 @@ impl WorldState {
         }
     }
 
-    /// Container memory (MB) folded into the host memory booking for `t` (`0` when VM budget on).
+    /// Container memory (MB) booked against the host memory budget for `t`.
+    /// Container memory always books host RAM (both on VM hosts and non-VM hosts).
     pub fn cmem_host_for(&self, t: &TaskState) -> usize {
-        if self.container_budget_mb().is_none() {
-            t.want.container_mem_mb
-        } else {
-            0
-        }
+        t.want.container_mem_mb
     }
 
     /// Total container memory (MB) currently reserved against the container VM budget by running
@@ -735,12 +714,6 @@ impl WorldState {
                 .pending_task_cancellations()
                 .filter(|&(_, _, cmem)| cmem > 0)
                 .count()
-    }
-
-    /// Books involuntary host-memory overshoot when a live budget refresh drops below
-    /// already-running reservations (never called during admission).
-    fn sync_mem_debt(&mut self) {
-        self.mem_debt_mb = self.reserved_mem_mb().saturating_sub(self.mem_budget_mb());
     }
 
     /// Books involuntary container-memory overshoot when a live budget refresh drops below
@@ -780,10 +753,6 @@ impl WorldState {
             .saturating_sub(self.pool_mc().max(0) as u64);
         if self.debt_mc > over_pool {
             self.debt_mc = over_pool;
-        }
-        let over_mem = self.reserved_mem_mb().saturating_sub(self.mem_budget_mb());
-        if self.mem_debt_mb > over_mem {
-            self.mem_debt_mb = over_mem;
         }
         match self.container_budget_mb() {
             Some(budget) if self.granted_container_mem_count() > 1 => {
@@ -971,6 +940,7 @@ impl WorldState {
 
                 let mut wait = WaitSplitMs::default();
                 wait.charge(None, self.now_mono_ms);
+                let cmem = want.container_mem_mb;
                 self.tasks.insert(
                     task,
                     TaskState {
@@ -1008,6 +978,12 @@ impl WorldState {
                         local_queue: VecDeque::new(),
                     },
                 );
+                if cmem > 0 && !self.container_vm_probed && self.container_vm_probe_op.is_none() {
+                    let op = self.alloc_op();
+                    self.container_vm_probe_op = Some(op);
+                    self.pending_ops.insert(op, PendingOp::ProbeContainerVm);
+                    delta.probe_container_vm = Some(op);
+                }
                 delta.arrived_tasks.push(task);
             }
             DomainFact::TaskPgid {
@@ -1194,6 +1170,22 @@ impl WorldState {
             DomainFact::MachineSampled { op, sample } => {
                 self.apply_sample(op, *sample, delta);
             }
+            DomainFact::ContainerVmProbed { op, vm_mem_mb } => {
+                if !matches!(self.pending_ops.get(&op), Some(PendingOp::ProbeContainerVm)) {
+                    self.dropped_results += 1;
+                    return;
+                }
+                self.pending_ops.remove(&op);
+                if self.container_vm_probe_op == Some(op) {
+                    self.container_vm_probe_op = None;
+                }
+                self.container_vm_probed = true;
+                let prev_container_budget = self.container_budget_mb();
+                self.machine.container_vm_mem_mb = vm_mem_mb;
+                if self.container_budget_mb() != prev_container_budget {
+                    self.sync_container_mem_debt();
+                }
+            }
             DomainFact::FifoMade { op, lease, path } => {
                 self.apply_fifo_made(op, lease, path, delta);
             }
@@ -1316,16 +1308,14 @@ impl WorldState {
         self.machine.yielding_cores = yielding;
         self.machine.outside_ema += self.ctl.ema_alpha
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
-        let prev_mem_budget = self.mem_budget_mb();
         let prev_container_budget = self.container_budget_mb();
         self.machine.mem_avail_mb = sample.mem_avail_mb;
         self.machine.mem_ceiling_mb = sample.mem_ceiling_mb;
-        self.machine.container_vm_mem_mb = sample.container_vm_mem_mb;
-        if self.container_budget_mb() != prev_container_budget {
-            self.sync_container_mem_debt();
-        }
-        if self.mem_budget_mb() != prev_mem_budget {
-            self.sync_mem_debt();
+        if self.container_vm_probed {
+            self.machine.container_vm_mem_mb = sample.container_vm_mem_mb;
+            if self.container_budget_mb() != prev_container_budget {
+                self.sync_container_mem_debt();
+            }
         }
         self.machine.mem_pressure = sample.mem_pressure;
         self.machine.pressure_label = sample.pressure_label;
@@ -1570,6 +1560,12 @@ impl WorldState {
                     self.last_sample_op = None;
                 }
             }
+            PendingOp::ProbeContainerVm => {
+                if self.container_vm_probe_op == Some(op) {
+                    self.container_vm_probe_op = None;
+                }
+                self.container_vm_probed = true;
+            }
             PendingOp::Leave { .. } => {
                 if self.leave_in_flight == Some(op) {
                     self.leave_in_flight = None;
@@ -1589,9 +1585,11 @@ impl WorldState {
                 self.debt_mc
             ));
         }
-        let allowed_mem = self.mem_budget_mb().saturating_add(self.mem_debt_mb);
-        if self.reserved_mem_mb() > allowed_mem {
+        if self.reserved_mem_mb() > self.config.mem_budget_mb {
             return Err("granted memory exceeds the configured budget".into());
+        }
+        if !self.container_vm_probed && self.machine.container_vm_mem_mb.is_some() {
+            return Err("container VM memory set before initial probe completed".into());
         }
         if let Some(container_budget) = self.container_budget_mb() {
             let container_reserved = self.reserved_container_mem_mb();
@@ -1601,13 +1599,23 @@ impl WorldState {
             }
         }
         for (&tid, t) in &self.tasks {
-            if t.grant.is_none() && (t.cmem_host_mb > 0 || t.cmem_vm_mb > 0) {
-                return Err(format!("ungranted task {tid:?} holds container memory"));
-            }
-            if t.cmem_host_mb > 0 && t.cmem_vm_mb > 0 {
-                return Err(format!(
-                    "task {tid:?} booked container memory on both host and VM"
-                ));
+            if t.grant.is_none() {
+                if t.cmem_host_mb > 0 || t.cmem_vm_mb > 0 {
+                    return Err(format!("ungranted task {tid:?} holds container memory"));
+                }
+            } else {
+                if t.cmem_host_mb > t.want.container_mem_mb {
+                    return Err(format!(
+                        "task {tid:?} host container booking {} exceeds declared {}",
+                        t.cmem_host_mb, t.want.container_mem_mb
+                    ));
+                }
+                if t.cmem_vm_mb != 0 && t.cmem_vm_mb != t.want.container_mem_mb {
+                    return Err(format!(
+                        "task {tid:?} VM container booking {} disagrees with declared {}",
+                        t.cmem_vm_mb, t.want.container_mem_mb
+                    ));
+                }
             }
         }
         // Every non-root lease must have a live owner, and ownership cannot cycle.

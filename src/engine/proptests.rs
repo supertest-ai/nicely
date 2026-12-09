@@ -37,13 +37,16 @@ pub fn assert_safety_invariants(
         w.debt_mc
     );
     let mem_budget = w.mem_budget_mb();
-    let allowed_mem = mem_budget.saturating_add(w.mem_debt_mb);
     assert!(
-        w.reserved_mem_mb() <= allowed_mem,
-        "memory conservation violated: reserved={} > budget={} (+ debt={})",
+        w.reserved_mem_mb() <= mem_budget,
+        "memory conservation violated: reserved={} > budget={}",
         w.reserved_mem_mb(),
-        mem_budget,
-        w.mem_debt_mb
+        mem_budget
+    );
+    assert!(
+        w.container_vm_probed || w.machine.container_vm_mem_mb.is_none(),
+        "container VM memory set before initial probe completed: {:?}",
+        w.machine.container_vm_mem_mb
     );
     if let Some(container_budget) = w.container_budget_mb() {
         let container_reserved = w.reserved_container_mem_mb();
@@ -56,18 +59,27 @@ pub fn assert_safety_invariants(
         );
     }
     for (&tid, t) in &w.tasks {
-        assert!(
-            !(t.grant.is_none() && (t.cmem_host_mb > 0 || t.cmem_vm_mb > 0)),
-            "ungranted task {tid:?} holds container memory (host={}, vm={})",
-            t.cmem_host_mb,
-            t.cmem_vm_mb
-        );
-        assert!(
-            !(t.cmem_host_mb > 0 && t.cmem_vm_mb > 0),
-            "task {tid:?} booked container memory on both host ({}) and VM ({})",
-            t.cmem_host_mb,
-            t.cmem_vm_mb
-        );
+        if t.grant.is_none() {
+            assert!(
+                t.cmem_host_mb == 0 && t.cmem_vm_mb == 0,
+                "ungranted task {tid:?} holds container memory (host={}, vm={})",
+                t.cmem_host_mb,
+                t.cmem_vm_mb
+            );
+        } else {
+            assert!(
+                t.cmem_host_mb <= t.want.container_mem_mb,
+                "task {tid:?} host container booking {} exceeds declared {}",
+                t.cmem_host_mb,
+                t.want.container_mem_mb
+            );
+            assert!(
+                t.cmem_vm_mb == 0 || t.cmem_vm_mb == t.want.container_mem_mb,
+                "task {tid:?} VM container booking {} disagrees with declared {}",
+                t.cmem_vm_mb,
+                t.want.container_mem_mb
+            );
+        }
     }
 
     // 2. Ownership tree integrity: no stranded children, no double-lent implicit slots, no retired
@@ -274,25 +286,19 @@ proptest! {
         pool in 1usize..=6,
         reserve in 0usize..=2,
         fractional in any::<bool>(),
-        explicit_mem_budget in any::<bool>(),
+        lazy_probe in any::<bool>(),
         container_vm_mb in vm_mb_strategy(),
         actions in prop::collection::vec(action_strategy(), 10..60),
     ) {
         let sched = [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group][sched_idx];
         let phys_mb = 8_000usize;
-        let init_budget = crate::engine::types::default_mem_budget_mb(
-            phys_mb,
-            None,
-            container_vm_mb,
-            explicit_mem_budget.then_some(4_000),
-        );
+        let init_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
         let mut cfg = EngineConfig::new(pool, init_budget);
         cfg.sched = sched;
         cfg.reserve = reserve;
         cfg.charge_rule = if fractional { ChargeRule::V1Peak } else { ChargeRule::V0Whole };
-        cfg.mem_phys_mb = Some(phys_mb);
-        cfg.mem_budget_explicit = explicit_mem_budget;
-        cfg.container_vm_mem_mb = container_vm_mb;
+        cfg.container_vm_probe_enabled = lazy_probe;
+        cfg.container_vm_mem_mb = if lazy_probe { None } else { container_vm_mb };
         cfg.idle_exit_s = 0; // disable idle exit during fuzzing
         let start_wall = 1_700_000_000_000u64;
         let header = ServerStartHeader {
@@ -453,6 +459,10 @@ proptest! {
                                         psi_cpu_pct: None,
                                         run_liveness: vec![],
                                     },
+                                },
+                                PendingOp::ProbeContainerVm => WireKind::ContainerVmProbed {
+                                    op: *op,
+                                    vm_mem_mb: sample_vm_mb,
                                 },
                                 PendingOp::Leave { .. } => WireKind::LeaveResult {
                                     op: *op,

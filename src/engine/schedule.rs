@@ -164,6 +164,11 @@ struct Guard {
     spare_cmem: usize,
 }
 
+/// True when `t` does not need to wait on the initial lazy `docker info` probe.
+pub(super) fn container_vm_ready(w: &WorldState, t: &TaskState) -> bool {
+    t.want.container_mem_mb == 0 || w.container_vm_probed
+}
+
 /// True if `cmem` MB of container memory fits alongside `reserved_cmem` MB under `budget_mb`.
 pub(crate) fn container_mem_fits(
     budget_mb: Option<usize>,
@@ -469,6 +474,7 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
         .filter(|t| {
             t.grant.is_none()
                 && !t.done
+                && container_vm_ready(w, t)
                 && container_mem_fits(container_budget, reserved_cmem, w.cmem_vm_for(t))
         })
         .any(|t| {
@@ -578,6 +584,9 @@ fn shortfall_for_task(
         });
     }
     let cmem = t.want.container_mem_mb;
+    if cmem > 0 && !w.container_vm_probed {
+        return Some((BlockReason::ContainerMem, "probing Docker VM memory".into()));
+    }
     if let Some(container_budget) = w.container_budget_mb()
         && !container_mem_fits(Some(container_budget), reserved_cmem, cmem)
     {

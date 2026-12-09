@@ -62,6 +62,9 @@ pub enum Effect {
         snapshot_roots: Vec<SampleRoot>,
         run_pids: Vec<RunId>,
     },
+    ProbeContainerVm {
+        op: OpId,
+    },
     Record {
         record: Box<EventRecord>,
     },
@@ -129,13 +132,6 @@ pub struct ServerStartRecord {
     pub reserve: usize,
     pub baseline: f64,
     pub mem_budget_mb: usize,
-    /// Host physical RAM (MB) at server start (used by replay when the default host budget tracks
-    /// `container_vm_mem_mb`; omitted when unavailable).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mem_phys_mb: Option<usize>,
-    /// `Some(true)` when `--mem-budget` was set explicitly on the CLI.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mem_budget_explicit: Option<bool>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_cgroup: Option<String>,
@@ -846,8 +842,6 @@ pub fn project_effects(
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.mem_budget_mb(),
-                mem_phys_mb: w.config.mem_phys_mb,
-                mem_budget_explicit: w.config.mem_budget_explicit.then_some(true),
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
                 container_budget_mb,
@@ -881,6 +875,9 @@ pub fn project_effects(
     }
 
     // 2. Immediate teardown/cancellation effects from Layer 2.
+    if let Some(op) = delta.probe_container_vm {
+        effects.push(Effect::ProbeContainerVm { op });
+    }
     for &lease in &delta.immediate_cancel_takers {
         effects.push(Effect::CancelTaker { lease });
     }

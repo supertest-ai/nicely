@@ -43,6 +43,10 @@ pub enum WireKind {
         op: OpId,
         sample: MachineSample,
     },
+    ContainerVmProbed {
+        op: OpId,
+        vm_mem_mb: Option<usize>,
+    },
     FifoMade {
         op: OpId,
         lease: LeaseId,

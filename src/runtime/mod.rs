@@ -73,6 +73,11 @@ enum RuntimeMsg {
     Wire(WireKind),
 }
 
+enum SamplerMsg {
+    Sample(SampleJob),
+    ProbeContainerVm(OpId),
+}
+
 struct SampleJob {
     op: OpId,
     roots: Vec<SampleRoot>,
@@ -171,19 +176,27 @@ pub fn serve(
     }
 
     // Dedicated sampler worker thread.
-    let (sample_tx, sample_rx) = mpsc::channel::<SampleJob>();
+    let (sample_tx, sample_rx) = mpsc::channel::<SamplerMsg>();
     {
         let wire_tx = wire_tx.clone();
         thread::spawn(move || {
             let mut sampler = Sampler::new(ceiling, container_vm);
-            for SampleJob {
-                op,
-                roots,
-                run_pids,
-            } in sample_rx
-            {
-                let sample = sampler.sample(&roots, &run_pids);
-                if wire_tx.send(WireKind::Sampled { op, sample }).is_err() {
+            for msg in sample_rx {
+                let wk = match msg {
+                    SamplerMsg::Sample(SampleJob {
+                        op,
+                        roots,
+                        run_pids,
+                    }) => {
+                        let sample = sampler.sample(&roots, &run_pids);
+                        WireKind::Sampled { op, sample }
+                    }
+                    SamplerMsg::ProbeContainerVm(op) => {
+                        let vm_mem_mb = sampler.probe_container_vm();
+                        WireKind::ContainerVmProbed { op, vm_mem_mb }
+                    }
+                };
+                if wire_tx.send(wk).is_err() {
                     return;
                 }
             }
@@ -229,18 +242,12 @@ pub fn serve(
     };
 
     let governed_floor = (state.world.config.cpus_nominal / 2).max(1);
-    let container_note = state
-        .world
-        .container_budget_mb()
-        .zip(state.world.machine.container_vm_mem_mb)
-        .map(|(budget, vm)| format!(", container budget {budget} MB (VM {vm} MB)"))
-        .unwrap_or_default();
     let http_note = status_http_server
         .as_ref()
         .map(|s| format!(", status http http://{}/v1/status", s.bound_addr()))
         .unwrap_or_default();
     eprintln!(
-        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {}{container_note}{http_note})",
+        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {}{http_note})",
         state.world.config.cpus_nominal,
         sock.display(),
         state.world.config.reserve,
@@ -400,11 +407,14 @@ pub fn serve(
                     snapshot_roots,
                     run_pids,
                 } => {
-                    let _ = sample_tx.send(SampleJob {
+                    let _ = sample_tx.send(SamplerMsg::Sample(SampleJob {
                         op,
                         roots: snapshot_roots,
                         run_pids,
-                    });
+                    }));
+                }
+                Effect::ProbeContainerVm { op } => {
+                    let _ = sample_tx.send(SamplerMsg::ProbeContainerVm(op));
                 }
                 Effect::Record { record } => {
                     append_event_record(&state_dir, &record);
@@ -548,6 +558,7 @@ fn effect_name(eff: &Effect) -> &'static str {
         Effect::CancelTaker { .. } => "cancel_taker",
         Effect::RemoveFifo { .. } => "remove_fifo",
         Effect::SampleMachine { .. } => "sample_machine",
+        Effect::ProbeContainerVm { .. } => "probe_container_vm",
         Effect::Record { .. } => "record",
         Effect::DebugLog { .. } => "debug_log",
         Effect::Publish { .. } => "publish",
