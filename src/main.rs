@@ -23,6 +23,7 @@ mod snapshot;
 mod supervise;
 use supervise::supervise;
 mod top;
+mod tty;
 mod wrapper;
 
 use std::collections::{HashMap, HashSet};

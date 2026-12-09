@@ -236,7 +236,13 @@ assert r.returncode == 0, f"normal run rc={r.returncode}"
 fg_after_normal = os.tcgetpgrp(0)
 assert fg_after_normal == caller_pgrp, f"after normal exit fg={fg_after_normal} != {caller_pgrp}"
 
-# 2. Signalling the wrapper itself restores foreground to caller_pgrp.
+# 2. Failed exec (exit 127) restores foreground to caller_pgrp.
+missing = subprocess.run([nicely, "--cpus", "1", "--", "/nonexistent-nicely-cmd-test"])
+assert missing.returncode == 127, f"expected 127, got {missing.returncode}"
+fg_after_missing = os.tcgetpgrp(0)
+assert fg_after_missing == caller_pgrp, f"after missing cmd fg={fg_after_missing} != {caller_pgrp}"
+
+# 3. Signalling the wrapper itself restores foreground to caller_pgrp.
 ready = os.path.join(work, "sig-ready")
 proc = subprocess.Popen([
     nicely, "--cpus", "1", "--", "sh", "-c",
@@ -488,4 +494,34 @@ with open(result_path, "w") as f:
 
     assert!(status.success(), "status={status:?}\noutput:\n{output}");
     assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
+}
+
+#[test]
+fn detached_wrapper_without_controlling_tty_runs_unchanged() {
+    let e = Env::new("no-ctty");
+    let mut c = e.nicely(&["--cpus", "1", "--", "sh", "-c", "read x; echo got:$x"]);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        c.pre_exec(|| {
+            // Detach from any controlling terminal so opening /dev/tty fails with ENXIO.
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = c.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"piped\n").unwrap();
+    let status = wait_bounded(&mut child, HANG_TIMEOUT, "detached wrapper without ctty");
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert!(status.success(), "status={status:?}");
+    assert_eq!(out.trim(), "got:piped");
 }

@@ -6,10 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 
+use crate::tty::PendingTtyForeground;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WaitNoWait {
     Exited,
     Signaled(i32),
+    Stopped,
 }
 
 fn is_cancellation_signal(sig: i32) -> bool {
@@ -22,10 +25,15 @@ fn is_cancellation_signal(sig: i32) -> bool {
 fn wait_exited_nowait_with(
     pid: i32,
     mut wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
+    mut on_stop: impl FnMut(),
 ) -> Result<WaitNoWait, i32> {
     loop {
         match wait_fn(pid) {
             Err(e) if e == libc::EINTR => continue,
+            Ok(WaitNoWait::Stopped) => {
+                on_stop();
+                continue;
+            }
             other => return other,
         }
     }
@@ -38,7 +46,7 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
             libc::P_PID,
             pid as libc::id_t,
             &mut si,
-            libc::WEXITED | libc::WNOWAIT,
+            libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT,
         )
     };
     if rc != 0 {
@@ -47,6 +55,25 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
             .unwrap_or(libc::EINVAL));
     }
     let code = si.si_code;
+    if code == libc::CLD_STOPPED {
+        // Consume the stop status without WEXITED so an exited/killed leader is never reaped
+        // here, and so the next waitid(WEXITED | WSTOPPED | WNOWAIT) waits for a new event.
+        let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let crc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut consume,
+                    libc::WSTOPPED | libc::WNOHANG,
+                )
+            };
+            if crc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+        return Ok(WaitNoWait::Stopped);
+    }
     if code == libc::CLD_KILLED || code == libc::CLD_DUMPED {
         #[cfg(target_os = "macos")]
         let sig = si.si_status;
@@ -58,8 +85,9 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
     }
 }
 
-/// Runs the command in its own process group, reports `PGID`, forwards signals, stops any
-/// surviving group members on external cancellation before reaping (`waitid(WNOWAIT)`), and
+/// Runs the command in its own process group, transfers controlling-terminal foreground ownership
+/// when the wrapper owns it, mirrors job-control stops, reports `PGID`, forwards signals, stops
+/// any surviving group members on external cancellation before reaping (`waitid(WNOWAIT)`), and
 /// sends `DONE` before reaping the leader.
 pub(crate) fn supervise(
     c: Command,
@@ -76,13 +104,24 @@ pub(super) fn supervise_with_waiter(
     wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
 ) -> (i32, bool) {
     // Caught from before it starts, so a signal while it does is passed on, not lost.
-    let mut signals =
-        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP]).unwrap();
-    let mut child = c.process_group(0).spawn().unwrap_or_else(|e| {
-        eprintln!("nicely: {:?}: {e}", c.get_program());
-        exit(127)
-    });
+    let mut signals = signal_hook::iterator::Signals::new([
+        libc::SIGINT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGQUIT,
+    ])
+    .unwrap();
+    let pending_tty = PendingTtyForeground::prepare(&mut c);
+    let mut child = match c.process_group(0).spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            drop(pending_tty);
+            eprintln!("nicely: {:?}: {e}", c.get_program());
+            exit(127)
+        }
+    };
     let pgid = child.id() as i32;
+    let tty = pending_tty.attach(pgid);
     // Emit protocol-1 `PGID <pgid>` so both v0.5.0 and newer servers register crash cleanup;
     // newer servers resolve `leader_start_time` at their runtime boundary on receipt.
     report(&format!("PGID {pgid}"));
@@ -102,7 +141,14 @@ pub(super) fn supervise_with_waiter(
     });
 
     let mut was_stopped = false;
-    let status = match wait_exited_nowait_with(pgid, wait_fn) {
+    let status = match wait_exited_nowait_with(pgid, wait_fn, || {
+        tty.restore();
+        // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
+        unsafe { libc::raise(libc::SIGSTOP) };
+        // On resume: recheck foreground ownership before transferring back to child.
+        tty.reacquire();
+        unsafe { libc::killpg(pgid, libc::SIGCONT) };
+    }) {
         Ok(res) => {
             if let WaitNoWait::Signaled(sig) = res
                 && is_cancellation_signal(sig)
@@ -113,6 +159,7 @@ pub(super) fn supervise_with_waiter(
                 unsafe { libc::killpg(pgid, libc::SIGTERM) };
                 was_stopped = true;
             }
+            tty.restore();
             was_stopped |= stopped.load(Ordering::Relaxed);
             report("DONE");
             child.wait().unwrap()
@@ -120,15 +167,38 @@ pub(super) fn supervise_with_waiter(
         Err(_) => {
             // Fallback: reap first so DONE never precedes command exit.
             let st = child.wait().unwrap();
+            tty.restore();
             was_stopped = stopped.load(Ordering::Relaxed);
             report("DONE");
             st
         }
     };
+    drop(tty);
     let rc = match (status.code(), status.signal()) {
         (Some(c), _) => c,
         (None, Some(sig)) => 128 + sig,
         _ => 1,
     };
     (rc, was_stopped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_exited_nowait_handles_eintr_and_stopped_before_exit() {
+        let mut events = [
+            Err(libc::EINTR),
+            Ok(WaitNoWait::Stopped),
+            Err(libc::EINTR),
+            Ok(WaitNoWait::Stopped),
+            Ok(WaitNoWait::Exited),
+        ]
+        .into_iter();
+        let mut stops = 0;
+        let res = wait_exited_nowait_with(123, |_| events.next().unwrap(), || stops += 1);
+        assert_eq!(res, Ok(WaitNoWait::Exited));
+        assert_eq!(stops, 2);
+    }
 }

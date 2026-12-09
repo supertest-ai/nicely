@@ -3,9 +3,8 @@ use super::{RetireOutcome, retired, try_retire};
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::fs::File;
-#[cfg(target_os = "macos")]
-use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Write};
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -396,20 +395,6 @@ fn verified_handoff(
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn tcsetpgrp_masked(tty_fd: i32, pgrp: libc::pid_t) -> bool {
-    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-    let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGTTOU);
-        libc::sigprocmask(libc::SIG_BLOCK, &set, &mut old);
-        let ok = libc::tcsetpgrp(tty_fd, pgrp) == 0;
-        libc::sigprocmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
-        ok
-    }
-}
-
-#[cfg(target_os = "macos")]
 fn verified_handoff(
     id: &crate::identity::Identity,
     exp_dev: u64,
@@ -513,17 +498,7 @@ fn verified_handoff(
     };
 
     // Transfer foreground controlling terminal (if owned by caller) before resuming child.
-    let tty_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .ok();
-    let tty_fd = tty_file.as_ref().map_or(-1, |f| f.as_raw_fd());
-    let caller_pgrp = unsafe { libc::getpgrp() };
-    let mut transferred_tty = false;
-    if tty_fd >= 0 && unsafe { libc::tcgetpgrp(tty_fd) } == caller_pgrp {
-        transferred_tty = unsafe { tcsetpgrp_masked(tty_fd, child_pid) };
-    }
+    let tty = crate::tty::TtyForeground::acquire(child_pid);
 
     // Forward termination signals to the child's process group.
     if let Ok(mut sigs) = signal_hook::iterator::Signals::new([
@@ -542,12 +517,6 @@ fn verified_handoff(
     // Resume the verified child.
     unsafe { libc::kill(-child_pid, libc::SIGCONT) };
 
-    let restore_tty = |transferred: bool, fd: i32, cpid: libc::pid_t, caller: libc::pid_t| {
-        if transferred && fd >= 0 && unsafe { libc::tcgetpgrp(fd) } == cpid {
-            let _ = unsafe { tcsetpgrp_masked(fd, caller) };
-        }
-    };
-
     loop {
         let mut st: libc::c_int = 0;
         let w = unsafe { libc::waitpid(child_pid, &mut st, libc::WUNTRACED) };
@@ -555,21 +524,19 @@ fn verified_handoff(
             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            restore_tty(transferred_tty, tty_fd, child_pid, caller_pgrp);
+            tty.restore();
             return Ok(1);
         }
         if libc::WIFSTOPPED(st) {
-            restore_tty(transferred_tty, tty_fd, child_pid, caller_pgrp);
+            tty.restore();
             // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
             unsafe { libc::raise(libc::SIGSTOP) };
             // On resume: recheck foreground ownership before transferring back to child.
-            if transferred_tty && tty_fd >= 0 && unsafe { libc::tcgetpgrp(tty_fd) } == caller_pgrp {
-                let _ = unsafe { tcsetpgrp_masked(tty_fd, child_pid) };
-            }
+            tty.reacquire();
             unsafe { libc::kill(-child_pid, libc::SIGCONT) };
             continue;
         }
-        restore_tty(transferred_tty, tty_fd, child_pid, caller_pgrp);
+        tty.restore();
         if libc::WIFEXITED(st) {
             return Ok(libc::WEXITSTATUS(st));
         }
