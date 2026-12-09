@@ -2422,14 +2422,19 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_without_restarting_the_s
         // Place the long-running child in a sibling scope under `$NICELY_CGROUP_PARENT`, in its
         // own session (`setsid`, so CMD's pgid SIGTERM cannot reach it) and ignoring SIGTERM
         // (like a container PID 1), so only the server's slice reap can kill and remove it.
-        let cmd = format!(concat!(
-            "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice-{tag}.tmp && mv slice-{tag}.tmp slice-{tag}; ",
-            "( DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$(id -u)/bus\" ",
-            "exec setsid systemd-run --user --scope -q --unit=\"{unit}\" --slice=\"$NICELY_CGROUP_PARENT\" ",
-            "-- sh -c 'trap \"\" TERM; echo $$ > sib-{tag}.pid.tmp && mv sib-{tag}.pid.tmp sib-{tag}.pid; exec sleep 300' ",
-            ") </dev/null >/dev/null 2>sib-{tag}.err & ",
-            "exec ./hold {hold_file}"
-        ));
+        let cmd = format!(
+            concat!(
+                "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice-{tag}.tmp && mv slice-{tag}.tmp slice-{tag}; ",
+                "( DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$(id -u)/bus\" ",
+                "exec setsid systemd-run --user --scope -q --unit=\"{unit}\" --slice=\"$NICELY_CGROUP_PARENT\" ",
+                "-- sh -c 'trap \"\" TERM; echo $$ > sib-{tag}.pid.tmp && mv sib-{tag}.pid.tmp sib-{tag}.pid; exec sleep 300' ",
+                ") </dev/null >/dev/null 2>sib-{tag}.err & ",
+                "exec ./hold {hold_file}"
+            ),
+            tag = tag,
+            unit = unit,
+            hold_file = hold_file
+        );
         e.nicely(&[
             "--cpus",
             "1",
