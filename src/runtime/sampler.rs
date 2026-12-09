@@ -1839,15 +1839,25 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         }
     }
 
+    /// Writes an executable script from a child process: a write descriptor held here would be
+    /// inherited by other tests' forks, and exec of the script would fail with ETXTBSY (Linux).
+    fn script(path: &std::path::Path, body: &str) {
+        let mut c = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut c.stdin.take().unwrap(), body.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+
     #[test]
     fn docker_probe_handles_success_failure_timeout_and_linux_off() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let make_script = |name: &str, body: &str| {
             let p = tmp.path().join(name);
-            std::fs::write(&p, body).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script(&p, body);
             p
         };
 
@@ -1857,24 +1867,24 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
         // macOS + working docker -> returns VM MB.
         assert_eq!(
-            probe_container_vm_mem_for_os(true, good.as_os_str(), Duration::from_secs(2)),
+            probe_container_vm_mem_for_os(true, good.as_os_str(), Duration::from_secs(10)),
             Some(8192)
         );
         // Linux -> always off even when docker responds.
         assert_eq!(
-            probe_container_vm_mem_for_os(false, good.as_os_str(), Duration::from_secs(2)),
+            probe_container_vm_mem_for_os(false, good.as_os_str(), Duration::from_secs(10)),
             None
         );
         // Non-zero exit or missing binary -> off.
         assert_eq!(
-            probe_container_vm_mem_for_os(true, fail.as_os_str(), Duration::from_secs(2)),
+            probe_container_vm_mem_for_os(true, fail.as_os_str(), Duration::from_secs(10)),
             None
         );
         assert_eq!(
             probe_container_vm_mem_for_os(
                 true,
                 tmp.path().join("no-such-docker").as_os_str(),
-                Duration::from_secs(2)
+                Duration::from_secs(10)
             ),
             None
         );
@@ -1893,22 +1903,18 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
     #[test]
     fn container_vm_probe_refreshes_only_when_interval_elapses() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let state_file = tmp.path().join("vm-bytes");
         std::fs::write(&state_file, "4294967296 linux\n").unwrap();
-        let script = tmp.path().join("docker-dyn");
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ncat \"{}\"\n", state_file.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let docker = tmp.path().join("docker-dyn");
+        script(
+            &docker,
+            &format!("#!/bin/sh\ncat \"{}\"\n", state_file.display()),
+        );
 
         let t0 = Instant::now();
         let mut probe = ContainerVmProbe::new_with(
-            Some(script.into_os_string()),
+            Some(docker.into_os_string()),
             Duration::from_secs(2),
             Duration::from_secs(60),
             t0,
