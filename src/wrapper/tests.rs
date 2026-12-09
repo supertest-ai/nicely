@@ -882,6 +882,16 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
     assert_eq!(hard_cap_mb(false, true, 100, 300, None), cap_mb(100));
     assert_eq!(hard_cap_mb(false, false, 0, 300, None), 0);
     assert_eq!(hard_cap_mb(false, false, 100, 300, None), 0);
+    // Non-sliced client cap and container cap are both bounded by a positive ceiling, never by 0.
+    assert_eq!(hard_cap_mb(false, true, 1_800, 0, Some(2_000)), 2_000);
+    assert_eq!(hard_cap_mb(false, true, 1_800, 0, Some(0)), cap_mb(1_800));
+    assert_eq!(container_cap_mb(6_500, 0, Some(8_000)), 8_000);
+    assert_eq!(container_cap_mb(6_500, 0, None), cap_mb(6_500));
+    assert_eq!(container_cap_mb(0, 2_000, Some(2_000)), 2_000);
+    assert_eq!(
+        parse_grant_line("GRANT 1 1000 ceiling=0\n"),
+        Some(basic(1, 1000, 0))
+    );
 }
 
 #[test]
@@ -1080,6 +1090,30 @@ fn recorded_line_sets_client_only_iff_recorded_peak_excludes_containers() {
             "unsliced container_mem_mb={container_mem_mb} cmem_host_mb={cmem_host_mb} line={line:?}"
         );
     }
+}
+
+#[test]
+fn oversize_sliced_history_uses_unclamped_container_mem_when_client_fills_budget() {
+    // Oversize sliced Linux task: budget 16000 MB, asked 16000 MB client + 4000 MB container.
+    // The clamped grant fills the budget with client memory so reply.cmem_host_mb is 0, while
+    // container_mem_mb is 4000. History must still record the client's scope peak (1200 MB) with
+    // client_only = true rather than the combined slice peak (5000 MB) with client_only = false.
+    let reply = GrantReply {
+        grant: Grant {
+            cpus: 1,
+            mem: 16_000,
+        },
+        cmem_host_mb: 0,
+        alone: Some(crate::engine::types::OversizeKind::HostMem {
+            asked_mb: 20_000,
+            budget_mb: 16_000,
+        }),
+        asked_client_mb: Some(16_000),
+        mem_ceiling_mb: Some(24_000),
+    };
+    let (mb, client_only) = history_for_run(true, &reply, 4_000, 5_000, 1_200, false, 24_000);
+    assert_eq!(mb, 1_200);
+    assert!(client_only);
 }
 
 fn clean_run(workers: usize, mb: u64, dur_ms: u64) -> history::Run {

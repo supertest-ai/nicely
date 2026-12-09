@@ -3231,3 +3231,75 @@ fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
     );
     assert!(finish(small).success());
 }
+
+#[test]
+fn non_scoped_wrapper_bounds_client_cap_and_container_args_by_ceiling() {
+    // Ceiling 2000 MB, budget 1500 MB. Asking 1800 MB gives cap_mb(1800) = 2700 MB (> 2000 MB).
+    // Even without systemd-run scoping (NICELY_CGROUP=0), the client cap and NICELY_CONTAINER_ARGS
+    // must be bounded by the 2000 MB ceiling, never 2700 MB.
+    let e = Env::with_machine(
+        "ceil-unscoped",
+        &["--pool", "4", "--mem-budget", "1500", "--reserve", "0"],
+        "cpus=4,mem_avail=1000,mem_ceiling=2000",
+    );
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "1800M",
+            "--",
+            "sh",
+            "-c",
+            "printf 'CARGS=%s\\n' \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .env("NICELY_CGROUP", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected task between budget and ceiling to run alone; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("--memory=2000m --memory-swap=2000m"),
+        "unscoped NICELY_CONTAINER_ARGS must bound cap_mb(1800)=2700m by ceiling 2000m: {stdout:?}"
+    );
+}
+
+#[test]
+fn non_sliced_wrapper_bounds_container_mem_cap_by_ceiling() {
+    // Ceiling 8000 MB, budget 6000 MB. Asking --container-mem 6500M gives cap_mb(6500) = 9750 MB
+    // (> 8000 MB ceiling). Without a slice (NICELY_CGROUP=0), NICELY_CONTAINER_ARGS --memory must
+    // be bounded by the 8000 MB ceiling, never 9750 MB.
+    let e = Env::with_machine(
+        "ceil-cmem",
+        &["--pool", "4", "--mem-budget", "6000", "--reserve", "0"],
+        "cpus=4,mem_avail=6000,mem_ceiling=8000",
+    );
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "6500M",
+            "--",
+            "sh",
+            "-c",
+            "printf 'CARGS=%s\\n' \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .env("NICELY_CGROUP", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected oversize container task within ceiling to run alone; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("--memory=8000m --memory-swap=8000m"),
+        "non-sliced NICELY_CONTAINER_ARGS must bound cap_mb(6500)=9750m by ceiling 8000m: {stdout:?}"
+    );
+}

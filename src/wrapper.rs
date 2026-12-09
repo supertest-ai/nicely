@@ -584,15 +584,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Without a slice (macOS watchdog, or Linux without a slice), enforcement covers only the
     // client's process tree while containers get their own `--memory` cap via
     // `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(asked_client)`.
-    let cap_client_mb = grant_reply
-        .asked_client_mb
-        .unwrap_or(grant.mem)
-        .max(grant.mem);
-    let cap_cmem_host_mb = if grant_reply.alone.is_some() {
-        cmem_host_mb.max(container_mem_mb)
-    } else {
-        cmem_host_mb
-    };
+    let (cap_client_mb, cap_cmem_host_mb) = effective_grant_mem(&grant_reply, container_mem_mb);
     let cap_host_mb = cap_client_mb.saturating_add(cap_cmem_host_mb);
     let slice_cap = hard_cap_mb(
         true,
@@ -618,7 +610,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 client_mem_declared,
                 cap_client_mb,
                 cap_cmem_host_mb,
-                scoped.then_some(grant_reply.mem_ceiling_mb).flatten(),
+                grant_reply.mem_ceiling_mb,
             ),
             cap_client_mb,
         )
@@ -672,11 +664,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     if !nested {
         if governed {
-            let container_cap = if container_mem_mb > 0 {
-                cap_mb(container_mem_mb)
-            } else {
-                cap
-            };
+            let container_cap = container_cap_mb(container_mem_mb, cap, grant_reply.mem_ceiling_mb);
             c.env(
                 "NICELY_CONTAINER_ARGS",
                 container_args(
@@ -844,16 +832,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         up.send(&format!("THROTTLED_USEC {}", throttled_usec.load(Relaxed)));
     }
     up.send(&format!("EXIT {rc} {reported_peak}"));
-    let mb = history_peak_mb(
+    let (mb, client_only) = history_for_run(
         sliced,
-        cmem_host_mb,
+        &grant_reply,
+        container_mem_mb,
         peak,
         scope_peak.load(Relaxed),
         killed,
         cap,
-        cap_client_mb,
     );
-    let client_only = history_client_only(sliced, container_mem_mb, cmem_host_mb);
     let workers = grant.cpus;
     history::record(
         &key,
@@ -1719,6 +1706,42 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     (ms.unwrap_or(0), mb, throttled)
 }
 
+fn effective_grant_mem(reply: &GrantReply, container_mem_mb: usize) -> (usize, usize) {
+    let cap_client_mb = reply
+        .asked_client_mb
+        .unwrap_or(reply.grant.mem)
+        .max(reply.grant.mem);
+    let cap_cmem_host_mb = if reply.alone.is_some() {
+        reply.cmem_host_mb.max(container_mem_mb)
+    } else {
+        reply.cmem_host_mb
+    };
+    (cap_client_mb, cap_cmem_host_mb)
+}
+
+fn history_for_run(
+    sliced: bool,
+    reply: &GrantReply,
+    container_mem_mb: usize,
+    peak: u64,
+    scope_peak: u64,
+    killed: bool,
+    cap: usize,
+) -> (u64, bool) {
+    let (cap_client_mb, cap_cmem_host_mb) = effective_grant_mem(reply, container_mem_mb);
+    let mb = history_peak_mb(
+        sliced,
+        cap_cmem_host_mb,
+        peak,
+        scope_peak,
+        killed,
+        cap,
+        cap_client_mb,
+    );
+    let client_only = history_client_only(sliced, container_mem_mb, cap_cmem_host_mb);
+    (mb, client_only)
+}
+
 /// Memory peak (MB) recorded in history for a completed run: the client's own when its container
 /// memory went to the host booking of a sliced run (the slice's peak includes the containers),
 /// else the observed peak. A killed run records at least twice the client's own cap
@@ -1990,7 +2013,7 @@ fn parse_grant_line(line: &str) -> Option<GrantReply> {
             "vm_asked" => vm_asked = v.parse().ok(),
             "vm_budget" => vm_budget = v.parse().ok(),
             "asked_client" => asked_client_mb = v.parse().ok(),
-            "ceiling" => mem_ceiling_mb = v.parse().ok(),
+            "ceiling" => mem_ceiling_mb = v.parse::<usize>().ok().filter(|&c| c > 0),
             _ => {}
         }
     }
@@ -2053,10 +2076,30 @@ fn hard_cap_mb(
     } else {
         0
     };
+    bound_by_ceiling(raw, ceiling_mb)
+}
+
+fn bound_by_ceiling(cap: usize, ceiling_mb: Option<usize>) -> usize {
     match ceiling_mb {
-        Some(c) if raw > 0 => raw.min(c),
-        _ => raw,
+        Some(c) if c > 0 && cap > 0 => cap.min(c),
+        _ => cap,
     }
+}
+
+/// Hard memory cap (MB) for `NICELY_CONTAINER_ARGS --memory` when no task slice is active:
+/// `cap_mb(container_mem_mb)` when `--container-mem` was declared, else the client `cap`, bounded
+/// by any positive hard memory ceiling.
+fn container_cap_mb(
+    container_mem_mb: usize,
+    client_cap: usize,
+    ceiling_mb: Option<usize>,
+) -> usize {
+    let raw = if container_mem_mb > 0 {
+        cap_mb(container_mem_mb)
+    } else {
+        client_cap
+    };
+    bound_by_ceiling(raw, ceiling_mb)
 }
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's

@@ -339,7 +339,7 @@ impl ServerFrame {
                 {
                     s.push_str(&format!(" asked_client={ac}"));
                 }
-                if let Some(ceil) = mem_ceiling_mb {
+                if let Some(ceil) = mem_ceiling_mb.filter(|&c| c > 0) {
                     s.push_str(&format!(" ceiling={ceil}"));
                 }
                 s.push('\n');
