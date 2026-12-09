@@ -39,20 +39,26 @@ Either flag may be given alone. At candidate or granted width `w`, container mem
 
 ```text
 C(w) = Cfix + Cpw · w
-booking(w) = client(w) + C(w)
 ```
+
+- **Linux (shared host kernel):** Host booking is `client(w) + C(w)`.
+- **macOS (Docker VM):** Host booking is `client(w)` only; `C(w)` books against the VM budget when
+  a Docker VM is reachable, while the VM's `MemTotal` is subtracted once from the default host
+  `--mem-budget` (an explicit `--mem-budget` stays fixed). When the VM is down or cold, only
+  `client(w)` is booked on the host.
 
 `C(w)` acts as a floor at every width `1..=hi`:
 
-- **Normal grants:** Width `w` narrows until `client(w) + C(w)` fits host memory and (on a macOS
-  Docker VM host) `C(w)` fits the VM budget.
+- **Normal grants:** Width `w` narrows until the host booking (`client(w) + C(w)` on Linux,
+  `client(w)` on macOS) fits host memory and (on a macOS Docker VM host) `C(w)` fits the VM budget.
 - **Clamped grants:** When a shrunk pool forces `w < cpus_min`, memory stays at the effective
   memory width `w_mem = max(w, min(cpus_min, nominal [+ reserve in FIFO]))`, keeping `C(w_mem)`
   booked.
 - **No-server fallback:** When governing is on but no server is reachable, the fallback grant books
   `C(off_cpus)`.
 - **Nested wrappers:** A parent wrapper that declares container memory meters its children's
-  declared container memory separately against its own container booking (`cmem_host_mb`),
+  declared container memory separately against its own granted container booking (`cmem_host_mb` on
+  Linux, `cmem_vm_mb` on macOS),
   narrowing per-worker children or serializing concurrent children that would exceed it (a single
   child asking for more than the parent's whole container booking runs unmetered with a warning). A
   parent that declares no container memory leaves children's container memory unmetered.
@@ -68,7 +74,9 @@ When a task declares container memory (`Cfix > 0` or `Cpw > 0`), `nicely` keeps 
 separate from `CMD`'s learned client memory:
 
 - On a Linux task slice, the wrapper records `CMD`'s own scope peak (`nicely-<pid>.scope`) in
-  history with a trailing `client_only` token, while the server's `events-YYYY-MM.jsonl` `task`
+  history with a trailing `client_only` token and appends `cmb=<MB>` (the slice peak minus the
+  client scope peak, mirrored as `container_peak_mb` in the server `task` event; telemetry-only),
+  while the server's `events-YYYY-MM.jsonl` `task`
   record keeps the full slice `peak_mb` (client plus containers). If the slice is OOM-killed,
   history floors the killed run at `2 × cap_mb(client_mem)` so container memory does not inflate
   future client bookings.
@@ -154,12 +162,22 @@ arrives.
 - **Probe command:** Runs `docker info --format '{{.MemTotal}} {{.OSType}}'` on the sampler thread
   (never blocking the scheduling loop) with a 5-second timeout that kills the probe's process group
   on expiry, accepting `<bytes> linux` (`>= 1 MB`).
-- **VM budget:** `75%` (`3/4`) of the VM's `MemTotal`, leaving `25%` for `dockerd`, the VM kernel,
-  and page cache. Default host `--mem-budget` stays `75%` of host RAM.
-- **Refresh and resilience:** Refreshes every 60 seconds once active. A refresh timeout preserves
-  the last good reading so a busy VM never disables gating. Fast failures (non-zero exit, missing
-  `docker`, unparseable output, or non-Linux `OSType`) switch the VM budget off only after 3
-  consecutive failed refreshes, falling back to host-only booking.
+- **VM budget and host deduction:** While a VM of size `V` (`MemTotal`) is active, the VM budget is
+  `75%` (`3/4`) of `V` (leaving `25%` for `dockerd`, the VM kernel, and page cache), and the
+  default host `--mem-budget` is reduced once by `V` (`75% × host_RAM − V`; an explicit
+  `--mem-budget` stays fixed). Host free memory is `min(host_budget − reserved_client, mem_avail)`,
+  so `V` is deducted once from the static budget while the VM's live RSS sits inside `mem_avail`
+  without double-counting. Container-memory tasks book `client(w)` on the host and `C(w)` on the VM
+  budget.
+- **Refresh, resilience, and VM lifecycle:** Refreshes every 60 seconds once active. A refresh
+  timeout preserves the last good reading so a busy VM never disables gating. Fast failures
+  (non-zero exit, missing `docker`, unparseable output, or non-Linux `OSType`) switch the VM budget
+  off after 3 consecutive failed refreshes. When the VM is down or cold, the host budget stays at
+  the full default (`75% × host_RAM`), the VM budget is omitted, and container-memory tasks book
+  only `client(w)` on the host (`cmem_host = 0`, `cmem_vm = 0`). If the VM starts, stops, or
+  resizes while the server is running, the default host budget and VM budget update live on the
+  next probe/refresh, and any temporary overshoot over a shrunk budget is held as involuntary debt
+  until running tasks finish.
 
 ### Linux ancestor cgroup memory ceiling
 
@@ -209,7 +227,10 @@ Relevant exit codes for container tasks:
   `nicely`'s measurement (such as `docker build` / BuildKit, or containers left outside a Linux
   slice). The task is granted the top of `--cpus` (rigid, waiting for all of it) and its declared
   memory with no learned memory, width cap, or fractional peak CPU charging (wall duration
-  informs `est_ms`). Its runs are recorded with `unmeasured` so they never size measured runs.
+  informs `est_ms`). Its runs are recorded with `unmeasured` so they never size measured runs. On
+  Linux, when the server can read the Docker daemon cgroup's `memory.current` (`docker.service`
+  rootless or system), it also records telemetry-only daemon memory deltas (`dmb=<MB>`, `dsh=<N>` in
+  history; `daemon_peak_mb`, `daemon_shared`, `daemon_base_mb` in the `task` event).
 - **`nicely bench`:** Sweeps rigid widths (`1, 2, 4, …` up to host cores plus host cores, or
   `--widths`), repeats `--repeat 3` times by default, bisects one midpoint where marginal
   efficiency drops below `--knee-eff` (`0.5`), excludes widths affected by outside load, memory
@@ -350,13 +371,13 @@ task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
 
 | Aspect | Linux, sliced, rootless Docker (systemd driver) | Linux, sliced, rootful Docker | Linux, unsliced (`NICELY_CGROUP=0` or no `busctl`) | macOS (Docker VM) |
 |---|---|---|---|---|
-| Host memory booking | `client(w) + C(w)` | `client(w) + C(w)` | `client(w) + C(w)` | `client(w) + C(w)` (known double count alongside VM booking) |
-| VM container budget | None (host kernel) | None (host kernel) | None (host kernel) | `C(w)` booked against `75%` of VM `MemTotal` (lazy `docker info` probe) |
+| Host memory booking | `client(w) + C(w)` | `client(w) + C(w)` | `client(w) + C(w)` | `client(w)` only; while a VM is active, its `MemTotal` is subtracted once from the default host `--mem-budget` (explicit `--mem-budget` stays fixed). When the VM is down or cold, `client(w)` only against the full default host budget |
+| VM container budget | None (host kernel) | None (host kernel) | None (host kernel) | `C(w)` booked against `75%` of VM `MemTotal` (lazy `docker info` probe); omitted when the VM is down or cold |
 | Client CPU cap | `CPUQuota = cpus * 100%` on the slice (unless `NICELY_CPU_LIMIT=none`; no `CPUWeight`) | Same as rootless: `CPUQuota` on the slice | `CPUQuota` on the scope when `NICELY_CGROUP` is not `0` and `systemd-run` is present (unless `NICELY_CPU_LIMIT=none`); none with `NICELY_CGROUP=0` | None |
 | Container CPU cap | Shares the slice `CPUQuota` with `CMD` (cgroup v2 hierarchical `cpu.max`) | None: rootful `dockerd` creates the `--cgroup-parent` name as an unrelated, unlimited system slice | None (no `--cpus` emitted) | None (no `--cpus` emitted) |
 | Client memory cap | Slice `MemoryMax = cap_mb(asked_client + C(w))`, `MemorySwapMax = 0` when **any** of `--mem`, `--mem-per-worker`, `--container-mem`, or `--container-mem-per-worker` is declared (bounded by the ancestor cgroup ceiling); none if no memory flag is declared | Same as rootless: slice `MemoryMax` on `CMD` | Scope `MemoryMax` (no `busctl`, `systemd-run` present) or the 200 ms watchdog (`NICELY_CGROUP=0`) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared (bounded by the ceiling) | 200 ms watchdog (`phys_footprint`) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared |
 | Container memory cap | Shares the slice `MemoryMax` + `MemorySwapMax = 0` with `CMD` | None: `$NICELY_CONTAINER_ARGS` carries `--cgroup-parent`, not `--memory`, and the system slice is unlimited. Set `NICELY_CGROUP=0` to get per-container `--memory` instead | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (`cap_mb(C(w))` if container memory is declared, else `cap_mb(asked_client)`, bounded by the ceiling) | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (same figure). Each container gets that cap individually, not as a shared group cap |
-| Container measurement | Included in slice `memory.peak`, `cpu.stat`, `memory.pressure`, and event `peak_mb`; history records `CMD`'s scope peak (`client_only`) when container memory is declared | Not measured | Not measured (use `--unmeasured` if containers do the real work) | Not measured inside the VM (client tree only) |
+| Container measurement | Included in slice `memory.peak`, `cpu.stat`, `memory.pressure`, and event `peak_mb`; when container memory is declared, history records `CMD`'s scope peak (`client_only`) plus telemetry-only `cmb=` (slice peak minus scope peak, mirrored as `container_peak_mb`) | Not measured (`docker.service` cgroup delta recorded as telemetry-only `dmb=`/`dsh=` for `--unmeasured` tasks) | Not measured (use `--unmeasured` if containers do the real work; `docker.service` cgroup delta recorded as telemetry-only `dmb=`/`dsh=` for `--unmeasured` tasks) | Not measured inside the VM (client tree only; `cmb=`, `dmb=`, `dsh=` omitted) |
 | Container cleanup on exit / wrapper `SIGKILL` | Killed via `cgroup.kill` and stopped via `systemctl --user stop` | Not stopped by `nicely` | Not stopped by `nicely` | Not stopped by `nicely` |
 
 ## What is not covered and known gaps
@@ -366,20 +387,16 @@ task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
   `NICELY_CONTAINER_ARGS`. Govern them with `--unmeasured` stand-in declarations (`--cpus`, `--mem`)
   so admission accounts for the machine's share even though usage is not measured.
 - **Docker daemon memory:** `dockerd`, `containerd`, and BuildKit cache overhead outside task
-  containers are not measured or booked by `nicely` (on macOS, the `25%` headroom outside the VM's
-  `75%` container budget absorbs daemon and kernel overhead).
+  containers are not booked by `nicely` (on macOS, the `25%` headroom outside the VM's `75%`
+  container budget absorbs daemon and kernel overhead). On Linux, the server samples the
+  `docker.service` cgroup's `memory.current` as telemetry only (`daemon_peak_mb`, `daemon_shared`,
+  `daemon_base_mb` / `dmb=`, `dsh=`) for `--unmeasured` tasks; it is not used for sizing or
+  admission.
 - **Nested container-memory child under an older parent wrapper:** A nested wrapper (`NICELY_PARENT`
   set) skips the top-level server version check (`hand_off`). If a nested child passes
   `--container-mem-per-worker` (or `--container-mem`) under a parent wrapper older than `0.8.21`,
   the older parent ignores `cmem=` and `cmem_pw=`, books `0` container MB, and lets the child run
   and exit `0`. Upgrade wrappers on the host before nesting container-memory tasks.
-- **VM-only oversize tasks on macOS under low host `mem_avail_mb`:** Because macOS books
-  `client(w) + C(w)` on the host in addition to `C(w)` on the VM, a task whose lowest-width `C(w)`
-  exceeds the VM budget while `client(w) + C(w)` fits inside `mem_budget_mb` is classified as
-  VM-only oversize and continues to respect host `mem_avail_mb`. When host `mem_avail_mb` is below
-  `client(w) + C(w)` (for example because the Docker VM already holds that RAM on the host), the
-  task does not block or drain other tasks in the queue, and waits without starting until host
-  `mem_avail_mb` rises to at least `client(w) + C(w)`.
 
 ## Sizing a container lane
 
