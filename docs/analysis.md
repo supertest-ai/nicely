@@ -54,7 +54,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `run`, `task`, `thread`, `group` | Labels: `run` (`NICELY_LABEL`, else git branch, else directory basename), `task` (`MOON_TARGET`, else `--key`, else command basename), `thread` (`T3CODE_THREAD_ID` if set; stays local), and `group` (`NICELY_GROUP`, else nearest `moon` ancestor PID, else wrapper PID). |
 | `parent` | Nested tasks only: the task label of the wrapper whose grant it ran inside. Absent on top-level tasks. Stays local (not shipped by OTel). |
 | `class` | `interactive`, `gate`, or `background`. |
-| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb`, `container_mem_mb`, `container_mem_host_mb` | The request after task history was applied (`--cpus A..B`, `A..`, or `A..all`, with open-ended ceilings resolved to the machine's available CPUs, at least `A`, plus `--mem-per-worker` / `--mem` with measured history replacing declared memory when available, declared `--container-mem` in MB, `0` when omitted, and `container_mem_host_mb`, how much container memory was folded into the host memory booking for this run—`0` when booked on a macOS Docker VM budget, undeclared, or unrun; both container fields stay local until added to the OTel allowlist). |
+| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb`, `container_mem_mb`, `container_mem_host_mb` | The request after task history was applied (`--cpus A..B`, `A..`, or `A..all`, with open-ended ceilings resolved to the machine's available CPUs, at least `A`, plus `--mem-per-worker` / `--mem` with measured history replacing declared memory when available, declared `--container-mem` in MB, `0` when omitted, and `container_mem_host_mb`, how much container memory was booked on the host for this run—equal to declared `--container-mem` clamped to `mem_budget_mb` on every OS once run, or `0` when undeclared/unrun; both container fields stay local until added to the OTel allowlist). |
 | `est_ms`, `est_mem_mb` | History estimates when requested: expected duration in ms (`0` = unknown) and memory estimate in MB (per worker if `--mem-per-worker` was used, else whole task; `null` = no history). |
 | `enforce` | `cgroup` (Linux systemd user scope) or `watchdog` (polling on macOS, Linux with `NICELY_CGROUP=0`, or nested tasks). `null` only if omitted by an older wrapper. |
 | `ran` | `true` if granted and started; `false` if the wrapper exited or was killed while queued. |
@@ -89,7 +89,7 @@ A run corresponds to a scheduling group (one `moon run` or one `NICELY_GROUP`):
 |---|---|
 | Pool & controller | `cpus_nominal`, `cpus_pool`, `cpus_granted` (rounded committed millicore charge across tasks and top-level leases), `pool_target`, `pool_reason` (`nominal`, `competing_share`, `floor`, `band_hold`), `pool_dwell` |
 | CPU load | `cores_busy` (machine-wide), `cores_ours` (governed trees), `cores_outside`, `cores_yielding` (macOS background/maintenance QoS outside governed trees, not held against the pool), `cores_competing_ema` |
-| Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb` (macOS when a Docker VM is reachable, omitted when off; not shipped by the OTel recipe), `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
+| Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb` (macOS once a `--container-mem` task activates the probe and a Docker VM is reachable, omitted before then and when off; not shipped by the OTel recipe), `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
 | Queue counts | `running`, `queued` |
 
 ### `server_start`: once when the server starts
@@ -100,12 +100,10 @@ Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched`
 `idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and `ema_alpha`. The optional boolean
 `queue_aware_growth` appears when the daemon opts into the trial rule, `supervised` when it runs
 as `nicely serve --supervised` (it then never idle-exits, whatever `idle_exit_s` says; the OTel
-recipe doesn't ship it), `mem_phys_mb` (host physical RAM in MB) and `mem_budget_explicit` (present
-when `--mem-budget` was set explicitly, so replay knows whether the host budget tracks container VM
-changes; neither is shipped by the OTel recipe), on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb`
-when an ancestor cgroup v2 sets `memory.max` (not shipped by the OTel recipe), and on macOS
-`container_budget_mb`, `container_reserved_mb`, and `container_vm_mem_mb` when a Docker Linux VM is
-reachable (omitted when off; not shipped by the OTel recipe).
+recipe doesn't ship it), and on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
+cgroup v2 sets `memory.max` (not shipped by the OTel recipe). Container VM fields
+(`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`) are omitted at server start
+because `docker info` is probed lazily on the first `--container-mem` task.
 
 ## Offline replay
 

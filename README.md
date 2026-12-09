@@ -156,7 +156,7 @@ Use these commands any time to inspect the shared pool, active runs, and queue:
 | `nicely top` | Live terminal dashboard: CPU and memory bars, runs, running tasks (peak vs grant, average cores vs grant, elapsed vs expected), queue with blocking reasons and start estimates, and recent events. Use `↑`/`↓` (`k`/`j`) to select a task, `Enter` for details, `Esc` to close details, `1`–`4` to toggle panes (`0` to show all), `q` to quit. |
 | `nicely status --brief` | Compact multi-line summary of the machine, runs, running tasks, and queued tasks (easy to read or paste into an agent's context). |
 | `nicely status` | One-line pool summary plus whether **this shell** governs and why (`NICELY=...`, `config.toml`, or `default`). |
-| `nicely status --json` | Machine-readable snapshot (`schema: 1`) including `governing`, `cpus_used`, `cpus_outside`, `cpus_competing`, `mem_ceiling_cgroup`/`mem_ceiling_mb` (Linux when capped), `container_budget_mb`/`container_reserved_mb`/`container_vm_mem_mb` (macOS when a Docker VM is reachable), `runs`, `running`, and `queue`. |
+| `nicely status --json` | Machine-readable snapshot (`schema: 1`) including `governing`, `cpus_used`, `cpus_outside`, `cpus_competing`, `mem_ceiling_cgroup`/`mem_ceiling_mb` (Linux when capped), `container_budget_mb`/`container_reserved_mb`/`container_vm_mem_mb` (macOS once a `--container-mem` task activates the Docker VM probe), `runs`, `running`, and `queue`. |
 
 If a wrapped command waits in the queue for more than 15 seconds (configurable with
 `NICELY_WAIT_EVERY`), the wrapper prints its position, blocking reason, and estimated start time to
@@ -285,9 +285,10 @@ When governing is on:
    the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),
    `nicely` derives its default memory budget from that ceiling and caps available memory by the
    ceiling's non-reclaimable headroom. Tasks that start containers declare `--container-mem SIZE`
-   alongside `--mem` for the client; the server books it against the macOS Docker VM budget when
-   one exists or folds it into the host booking otherwise (see
-   [how-it-works.md](docs/how-it-works.md#4-machine-backstops)).
+   alongside `--mem` for the client; the server books it against both the host budget and the macOS
+   Docker VM budget on a VM host (probing `docker info` lazily on the first `--container-mem` task,
+   leaving the default ¾·RAM host budget unchanged everywhere) and against the host budget only
+   elsewhere (see [how-it-works.md](docs/how-it-works.md#4-machine-backstops)).
 
 ```mermaid
 flowchart LR

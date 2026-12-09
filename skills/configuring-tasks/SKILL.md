@@ -131,7 +131,9 @@ To make a repository's tasks play nicely, when asked to:
   systemd slice, where it is measured, so no `--unmeasured` is needed.
 - `--container-mem SIZE` declares the memory of Docker containers the task starts (testcontainers,
   compose stacks, integration suites). Declare `--mem` (or `--mem-per-worker`) for the client and
-  `--container-mem` for the containers, on every OS, in the same line.
+  `--container-mem` for the containers, on every OS, in the same line. On a macOS Docker VM host it
+  books both the host budget and the VM budget (probed lazily on the first `--container-mem` task,
+  with the default host budget staying ¾·RAM); elsewhere it books the host budget only.
 - Declare roughly the task's peak, a little high for a new task. The declaration is a floor: after
   a run, nicely raises memory to the task's measured peaks, never below what it declared. A task far past its
   grant is killed (`nicely: killed, exceeded memory grant …`), so an under-declared new task can

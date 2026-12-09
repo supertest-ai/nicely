@@ -79,7 +79,7 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises it after a run completes, never lowers it. |
 | `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises it, never lowers it. |
-| `--container-mem SIZE` | `0` | Memory of the containers the task starts (same `SIZE` syntax as `--mem`); booked on the macOS Docker VM budget when one exists, otherwise added to the host booking, while `{mem}` and `NICELY_MEM_MB` stay the client's share (see [how-it-works.md](how-it-works.md#4-machine-backstops)). |
+| `--container-mem SIZE` | `0` | Memory of the containers the task starts (same `SIZE` syntax as `--mem`); books both the host budget and the macOS Docker VM budget on a VM host (probing `docker info` lazily on the first `--container-mem` task), and the host budget only elsewhere, while `{mem}` and `NICELY_MEM_MB` stay the client's share (see [how-it-works.md](how-it-works.md#4-machine-backstops)). |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
@@ -115,11 +115,11 @@ Every form ends with `--label=nicely.task=<wrapper pid>`.
 
 - **Linux with a task slice:** `--cgroup-parent=nicely_<pid>.slice`. The slice holds the task's
   CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`, or
-  `--container-mem`, using `cap_mb(granted + cmem_host)` when `--container-mem` was folded into the
-  host booking), and `CMD` itself. Its containers share that one limit with the rest of the task,
-  count as its CPU and in task event peaks (history records `CMD`'s own scope peak when
-  `--container-mem` was folded into the host booking so containers are not double-counted, or the
-  slice peak otherwise), and stop with the slice when `CMD` exits.
+  `--container-mem`, using `cap_mb(granted + cmem_host)` when `--container-mem` was declared), and
+  `CMD` itself. Its containers share that one limit with the rest of the task, count as its CPU and
+  in task event peaks (history records `CMD`'s own scope peak when `--container-mem` was declared
+  so containers are not double-counted, or the slice peak otherwise), and stop with the slice when
+  `CMD` exits.
 - **macOS, or Linux without a slice:** `--memory=<cap>m --memory-swap=<cap>m` when memory was
   declared. When `--container-mem` was declared, `<cap>` is `cap_mb(cmem)` (`max(1.5× cmem, cmem +
   256 MB)`) because those flags bound the containers themselves; otherwise it is the task's declared
@@ -171,7 +171,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--feedback` | Off | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). |
 | `--queue-aware-growth` | Off | With `--feedback`, add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
 | `--baseline B` | `0.0` | Competing outside cores ignored by `--feedback` as idle machine noise. Measure with `nicely sample`. |
-| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` when an ancestor cgroup v2 sets `memory.max`; on macOS, 75% of `physical RAM − VM MemTotal` while a Docker Linux VM is active, updating as the VM appears, resizes, or goes away) | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory and, on Linux, the ceiling cgroup's non-reclaimable headroom). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime. |
+| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` when an ancestor cgroup v2 sets `memory.max`) | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory and, on Linux, the ceiling cgroup's non-reclaimable headroom). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime. |
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
@@ -249,11 +249,11 @@ keeps its UI features against a busy older server and flags the server version i
     `cpus_competing`; read `cpus_outside` as a fallback.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
     `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`,
-    `mem_pressure`, `mem_backstop`: memory budget, host reservations (including `--container-mem`
-    folded into host bookings whenever no container VM budget is active), available RAM (capped by
-    the tightest Linux ancestor cgroup v2 `memory.max` when present), optional Linux ceiling cgroup
-    path and live limit in MB (omitted when uncapped), optional macOS container VM
-    budget/reserved/total RAM in MB (omitted when off; also included in `nicely status` text and
+    `mem_pressure`, `mem_backstop`: memory budget, host reservations (including declared
+    `--container-mem`), available RAM (capped by the tightest Linux ancestor cgroup v2 `memory.max`
+    when present), optional Linux ceiling cgroup path and live limit in MB (omitted when uncapped),
+    optional macOS container VM budget/reserved/total RAM in MB (omitted until a `--container-mem`
+    task activates the probe and while Docker is off; also included in `nicely status` text and
     `/v1/status`), pressure label (`normal`/`warn`/`critical` on macOS; `psi N%` on Linux, showing
     the higher of host `/proc/pressure/memory` and active `nicely` task scope `memory.pressure`
     `some avg10`), and whether the memory-pressure backstop is pausing new memory grants (see
