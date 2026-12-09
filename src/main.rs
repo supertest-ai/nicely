@@ -682,7 +682,7 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }
@@ -747,15 +747,19 @@ fn main() {
             }
             let (phys_mb, host_avail_mb) = mem_mb();
             let (ceiling, ceiling_limit_mb, avail_mb) =
-                match runtime::sampler::discover_mem_ceiling() {
-                    Some((ceiling, discovered_limit_mb)) => {
-                        let sample = runtime::sampler::sample_mem_ceiling(&ceiling.dir);
-                        let (avail_mb, sampled_limit_mb) =
-                            runtime::sampler::effective_mem_mb(host_avail_mb, sample);
-                        let limit_mb = sampled_limit_mb.unwrap_or(discovered_limit_mb);
-                        (Some(ceiling), Some(limit_mb), avail_mb)
+                if let Some(limit_mb) = machine::fixed().and_then(|m| m.mem_ceiling) {
+                    (None, Some(limit_mb), host_avail_mb.min(limit_mb))
+                } else {
+                    match runtime::sampler::discover_mem_ceiling() {
+                        Some((ceiling, discovered_limit_mb)) => {
+                            let sample = runtime::sampler::sample_mem_ceiling(&ceiling.dir);
+                            let (avail_mb, sampled_limit_mb) =
+                                runtime::sampler::effective_mem_mb(host_avail_mb, sample);
+                            let limit_mb = sampled_limit_mb.unwrap_or(discovered_limit_mb);
+                            (Some(ceiling), Some(limit_mb), avail_mb)
+                        }
+                        None => (None, None, host_avail_mb),
                     }
-                    None => (None, None, host_avail_mb),
                 };
             let container_vm = runtime::sampler::ContainerVmProbe::configured();
             let mem_budget = engine::types::default_mem_budget_mb(
@@ -784,6 +788,16 @@ fn main() {
                 idle_exit.round().max(1.0) as u64
             } else {
                 0
+            };
+            cfg.alone_grace_s = match options.alone_grace {
+                Some(s) => s,
+                None => match config::alone_grace_s() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("nicely serve: {e}");
+                        exit(64);
+                    }
+                },
             };
             cfg.supervised = options.supervised;
 

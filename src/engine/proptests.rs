@@ -43,6 +43,9 @@ pub fn assert_safety_invariants(
         w.reserved_mem_mb(),
         mem_budget
     );
+    if let Err(err) = w.check_invariants() {
+        panic!("world invariant violated: {err}");
+    }
     assert!(
         w.container_vm_probed || w.machine.container_vm_mem_mb.is_none(),
         "container VM memory set before initial probe completed: {:?}",
@@ -174,18 +177,21 @@ pub fn assert_safety_invariants(
         }
     }
 
-    // 4. At-most-once GRANT per connection across the whole trace.
+    // 4. At-most-once terminal admission/refusal reply per connection across the whole trace.
     for ef in effects {
         if let Effect::Send {
             conn,
-            frame: ServerFrame::GrantTask { .. } | ServerFrame::GrantLease { .. },
+            frame:
+                ServerFrame::GrantTask { .. }
+                | ServerFrame::GrantLease { .. }
+                | ServerFrame::RefuseUnavailable { .. },
         } = ef
         {
             let count = grants_seen.entry(*conn).or_default();
             *count += 1;
             assert!(
                 *count <= 1,
-                "connection {conn:?} received more than one GRANT ({count})"
+                "connection {conn:?} received more than one GRANT/REFUSE ({count})"
             );
         }
     }
@@ -251,8 +257,15 @@ fn action_strategy() -> impl Strategy<Value = Action> {
             1usize..=4,
             1usize..=4,
             0usize..=2,
-            prop_oneof![Just(0usize), Just(1_000), Just(3_500), Just(5_500)],
-            prop_oneof![Just(0usize), Just(500), Just(1_500), Just(3_500)],
+            prop_oneof![
+                Just(0usize),
+                Just(1_000),
+                Just(3_500),
+                Just(5_500),
+                Just(7_500),
+                Just(9_500),
+            ],
+            prop_oneof![Just(0usize), Just(500), Just(1_500), Just(3_500), Just(4_500)],
             class_strategy(),
             prop::option::of(50u64..=1500),
         )
@@ -299,15 +312,19 @@ proptest! {
         fractional in any::<bool>(),
         lazy_probe in any::<bool>(),
         container_vm_mb in vm_mb_strategy(),
+        alone_grace_s in prop_oneof![Just(0u64), Just(2u64), Just(600u64)],
+        mem_ceiling_mb in prop_oneof![Just(None), Just(Some(8_000usize))],
         actions in prop::collection::vec(action_strategy(), 10..60),
     ) {
         let sched = [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group][sched_idx];
         let phys_mb = 8_000usize;
-        let init_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
+        let init_budget = crate::engine::types::default_mem_budget_mb(phys_mb, mem_ceiling_mb, None);
         let mut cfg = EngineConfig::new(pool, init_budget);
         cfg.sched = sched;
         cfg.reserve = reserve;
         cfg.charge_rule = if fractional { ChargeRule::V1Peak } else { ChargeRule::V0Whole };
+        cfg.mem_ceiling_mb = mem_ceiling_mb;
+        cfg.alone_grace_s = alone_grace_s;
         cfg.container_vm_probe_enabled = lazy_probe;
         cfg.container_vm_mem_mb = if lazy_probe { None } else { container_vm_mb };
         cfg.idle_exit_s = 0; // disable idle exit during fuzzing
@@ -462,7 +479,7 @@ proptest! {
                                         yielding_mc: 0,
                                         per_root: vec![],
                                         mem_avail_mb,
-                                        mem_ceiling_mb: None,
+                                        mem_ceiling_mb,
                                         container_vm_mem_mb: sample_vm_mb,
                                         mem_pressure: false,
                                         pressure_label: "normal".into(),
@@ -499,7 +516,7 @@ proptest! {
                                     yielding_mc: 0,
                                     per_root: vec![],
                                     mem_avail_mb: if mem_pressure { 0 } else { mem_avail_mb },
-                                    mem_ceiling_mb: None,
+                                    mem_ceiling_mb,
                                     container_vm_mem_mb: sample_vm_mb,
                                     mem_pressure,
                                     pressure_label: if mem_pressure {

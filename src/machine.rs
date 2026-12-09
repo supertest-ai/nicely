@@ -4,11 +4,13 @@
 
 use std::sync::OnceLock;
 
-/// The machine a test fixes: its cores and the memory the OS reports available, MB.
+/// The machine a test fixes: its cores, the memory the OS reports available (MB), and an optional
+/// hard memory ceiling (MB, simulating a Linux cgroup `memory.max` ceiling).
 #[derive(Debug, PartialEq)]
 pub struct Fixed {
     pub cpus: usize,
     pub mem_avail: usize,
+    pub mem_ceiling: Option<usize>,
 }
 
 const VAR: &str = "NICELY_TEST_MACHINE";
@@ -36,9 +38,10 @@ pub fn from_env() -> Result<Option<&'static Fixed>, String> {
     }
 }
 
-/// Parses `cpus=N,mem_avail=MB`: both keys, once each, positive integers, nothing else.
+/// Parses `cpus=N,mem_avail=MB[,mem_ceiling=MB]`: `cpus` and `mem_avail` required, optional
+/// `mem_ceiling`, each at most once, positive integers, nothing else.
 pub fn parse(v: &str) -> Result<Fixed, String> {
-    let (mut cpus, mut mem_avail) = (None, None);
+    let (mut cpus, mut mem_avail, mut mem_ceiling) = (None, None, None);
     for kv in v.split(',') {
         let (k, n) = kv
             .split_once('=')
@@ -46,23 +49,26 @@ pub fn parse(v: &str) -> Result<Fixed, String> {
         let slot = match k {
             "cpus" => &mut cpus,
             "mem_avail" => &mut mem_avail,
+            "mem_ceiling" => &mut mem_ceiling,
             _ => {
                 return Err(format!(
-                    "unknown key {k:?}; the keys are cpus and mem_avail"
+                    "unknown key {k:?}; the keys are cpus, mem_avail, and optional mem_ceiling"
                 ));
             }
         };
-        let n = n
-            .parse()
-            .ok()
-            .filter(|&n: &usize| n > 0)
-            .ok_or_else(|| format!("{k} must be a positive integer (mem_avail in MB)"))?;
+        let n = n.parse().ok().filter(|&n: &usize| n > 0).ok_or_else(|| {
+            format!("{k} must be a positive integer (mem_avail and mem_ceiling in MB)")
+        })?;
         if slot.replace(n).is_some() {
             return Err(format!("{k} is given twice"));
         }
     }
     match (cpus, mem_avail) {
-        (Some(cpus), Some(mem_avail)) => Ok(Fixed { cpus, mem_avail }),
+        (Some(cpus), Some(mem_avail)) => Ok(Fixed {
+            cpus,
+            mem_avail,
+            mem_ceiling,
+        }),
         _ => Err("both cpus=N and mem_avail=MB are needed".into()),
     }
 }
@@ -77,14 +83,24 @@ mod tests {
             parse("cpus=8,mem_avail=6000"),
             Ok(Fixed {
                 cpus: 8,
-                mem_avail: 6000
+                mem_avail: 6000,
+                mem_ceiling: None,
             })
         );
         assert_eq!(
             parse("mem_avail=500,cpus=3"),
             Ok(Fixed {
                 cpus: 3,
-                mem_avail: 500
+                mem_avail: 500,
+                mem_ceiling: None,
+            })
+        );
+        assert_eq!(
+            parse("cpus=4,mem_avail=6000,mem_ceiling=8000"),
+            Ok(Fixed {
+                cpus: 4,
+                mem_avail: 6000,
+                mem_ceiling: Some(8000),
             })
         );
         for bad in [

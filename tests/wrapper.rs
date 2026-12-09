@@ -2988,3 +2988,318 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
         "expected non-`--container-mem` history line to omit `client_only`, got {lines:?}"
     );
 }
+
+#[test]
+fn oversize_wrapper_warns_with_figures_and_uses_asked_cap_not_clamped() {
+    // Budget 100 MB, task asks 300 MB at lowest width: clamped grant is 100 MB (old cap 356 MB),
+    // but asked cap is cap_mb(300) = 556 MB. Allocating 420 MB for 0.6 s must NOT be killed by the
+    // watchdog, NICELY_CONTAINER_ARGS must carry --memory=556m, and stderr must warn with the
+    // asked (300) and budget (100) figures and that it is running alone.
+    let e = Env::with_machine(
+        "oversize-cap",
+        &["--pool", "4", "--mem-budget", "100", "--reserve", "0"],
+        "cpus=4,mem_avail=100",
+    );
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "300M",
+            "--key",
+            "oversize-cap-job",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "printf 'CPUS=%s CARGS=%s\\n' \"$NICELY_CPUS\" \"$NICELY_CONTAINER_ARGS\"; python3 -c \"{}\"",
+                hog(420, 0.6)
+            ),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "oversize task using 420 MB under cap_mb(300)=556 MB must not be killed; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("CPUS=1 "),
+        "oversize task must run at lowest width (1): {stdout:?}"
+    );
+    assert!(
+        stdout.contains("--memory=556m --memory-swap=556m"),
+        "NICELY_CONTAINER_ARGS must use asked cap_mb(300)=556m, not clamped 356m: {stdout:?}"
+    );
+    assert!(
+        stderr.contains("300") && stderr.contains("100") && stderr.contains("alone"),
+        "wrapper stderr must warn with asked (300), budget (100), and running alone: {stderr:?}"
+    );
+}
+
+#[test]
+fn ceiling_refusal_wrapper_exits_69_with_message() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let d = PathBuf::from("/tmp").join(format!("lw-ceil-refuse-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let sock = d.join("s");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let _ = writeln!(
+                stream,
+                "ERR unavailable needs 26000 MB at lowest width, exceeds this host's 24000 MB memory ceiling"
+            );
+        }
+    });
+
+    let out = Command::new(NICELY)
+        .args(["--cpus", "1", "--mem", "26000M", "--", "true"])
+        .env("NICELY", "1")
+        .env("NICELY_SOCK", &sock)
+        .env("NICELY_CGROUP", "0")
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_PARENT_START")
+        .env_remove("NICELY_SUPERVISED")
+        .env("XDG_CONFIG_HOME", &d)
+        .env("XDG_STATE_HOME", &d)
+        .env("XDG_RUNTIME_DIR", &d)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&d);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(69),
+        "ceiling refusal must exit 69 (EX_UNAVAILABLE), got {:?}; stderr={stderr:?}",
+        out.status.code()
+    );
+    assert!(
+        stderr.contains("26000") && stderr.contains("24000"),
+        "ceiling refusal message must name asked (26000) and ceiling (24000): {stderr:?}"
+    );
+}
+
+#[test]
+fn real_server_with_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling() {
+    // Ceiling 2000 MB -> default budget = 3/4 * 2000 = 1500 MB; mem_avail = 1000 MB (outside usage).
+    let e = Env::with_machine(
+        "ceil-e2e",
+        &["--pool", "4", "--mem-budget", "1500", "--reserve", "0"],
+        "cpus=4,mem_avail=1000,mem_ceiling=2000",
+    );
+
+    // Asking 2500 MB (> 2000 MB ceiling) must be refused with exit 69 naming 2500 and 2000.
+    let refused = e
+        .nicely(&["--cpus", "1", "--mem", "2500M", "--", "true"])
+        .output()
+        .unwrap();
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(69),
+        "expected exit 69 for above-ceiling request; stderr={refused_err:?}"
+    );
+    assert!(
+        refused_err.contains("2500") && refused_err.contains("2000"),
+        "expected asked (2500) and ceiling (2000) in stderr: {refused_err:?}"
+    );
+
+    // Asking 1800 MB (above 1500 MB budget, within 2000 MB ceiling, even with mem_avail=1000)
+    // runs alone at lowest width with the warning line.
+    let alone = e
+        .nicely(&[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1800M",
+            "--",
+            "sh",
+            "-c",
+            "echo CPUS=$NICELY_CPUS",
+        ])
+        .output()
+        .unwrap();
+    let alone_out = String::from_utf8_lossy(&alone.stdout);
+    let alone_err = String::from_utf8_lossy(&alone.stderr);
+    assert!(
+        alone.status.success(),
+        "request between budget and ceiling must run alone; stdout={alone_out:?} stderr={alone_err:?}"
+    );
+    assert_eq!(alone_out.trim(), "CPUS=1");
+    assert!(
+        alone_err.contains("1800") && alone_err.contains("1500") && alone_err.contains("alone"),
+        "expected warning naming 1800, 1500, and alone: {alone_err:?}"
+    );
+}
+
+#[test]
+fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
+    let e = Env::with_machine(
+        "alone-grace",
+        &[
+            "--pool",
+            "4",
+            "--mem-budget",
+            "1000",
+            "--reserve",
+            "0",
+            "--alone-grace",
+            "0",
+        ],
+        "cpus=4,mem_avail=600",
+    );
+
+    // Holder occupies 1 CPU / 100 MB.
+    let holder = e
+        .nicely(&[
+            "--cpus", "1", "--mem", "100M", "--key", "holder", "--", "./hold",
+        ])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "holder");
+
+    // Oversize job arrives with alone_grace=0 -> immediately draining!
+    let big = e
+        .nicely(&[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1500M",
+            "--key",
+            "big-job",
+            "--",
+            "sh",
+            "-c",
+            "touch big-ran",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "big-job");
+    let why = q["why"].as_str().unwrap_or("");
+    assert!(
+        why.contains("1500")
+            && why.contains("1000")
+            && why.contains("draining for an oversize job"),
+        "status must report figures and draining for an oversize job: {q}"
+    );
+
+    // Small job arriving behind the draining head must stay queued until big-job finishes.
+    let small = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "50M",
+            "--key",
+            "behind-drain",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    let q_small = until_listed(&e, "queue", "behind-drain");
+    assert!(
+        q_small["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("draining for an oversize job")),
+        "task behind draining head must report draining: {q_small}"
+    );
+
+    // Release holder -> big-job runs alone and warns on stderr with the same summary text, then
+    // small runs.
+    e.go("go");
+    assert!(finish(holder).success());
+    let big_out = big.wait_with_output().unwrap();
+    assert!(big_out.status.success());
+    let big_err = String::from_utf8_lossy(&big_out.stderr);
+    assert!(
+        big_err.contains("1500") && big_err.contains("1000") && big_err.contains("alone"),
+        "expected grant warning with figures: {big_err:?}"
+    );
+    assert!(finish(small).success());
+}
+
+#[test]
+fn non_scoped_wrapper_bounds_client_cap_and_container_args_by_ceiling() {
+    // Ceiling 2000 MB, budget 1500 MB. Asking 1800 MB gives cap_mb(1800) = 2700 MB (> 2000 MB).
+    // Even without systemd-run scoping (NICELY_CGROUP=0), the client cap and NICELY_CONTAINER_ARGS
+    // must be bounded by the 2000 MB ceiling, never 2700 MB.
+    let e = Env::with_machine(
+        "ceil-unscoped",
+        &["--pool", "4", "--mem-budget", "1500", "--reserve", "0"],
+        "cpus=4,mem_avail=1000,mem_ceiling=2000",
+    );
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "1800M",
+            "--",
+            "sh",
+            "-c",
+            "printf 'CARGS=%s\\n' \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .env("NICELY_CGROUP", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected task between budget and ceiling to run alone; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("--memory=2000m --memory-swap=2000m"),
+        "unscoped NICELY_CONTAINER_ARGS must bound cap_mb(1800)=2700m by ceiling 2000m: {stdout:?}"
+    );
+}
+
+#[test]
+fn non_sliced_wrapper_bounds_container_mem_cap_by_ceiling() {
+    // Ceiling 8000 MB, budget 6000 MB. Asking --container-mem 6500M gives cap_mb(6500) = 9750 MB
+    // (> 8000 MB ceiling). Without a slice (NICELY_CGROUP=0), NICELY_CONTAINER_ARGS --memory must
+    // be bounded by the 8000 MB ceiling, never 9750 MB.
+    let e = Env::with_machine(
+        "ceil-cmem",
+        &["--pool", "4", "--mem-budget", "6000", "--reserve", "0"],
+        "cpus=4,mem_avail=6000,mem_ceiling=8000",
+    );
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "6500M",
+            "--",
+            "sh",
+            "-c",
+            "printf 'CARGS=%s\\n' \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .env("NICELY_CGROUP", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected oversize container task within ceiling to run alone; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("--memory=8000m --memory-swap=8000m"),
+        "non-sliced NICELY_CONTAINER_ARGS must bound cap_mb(6500)=9750m by ceiling 8000m: {stdout:?}"
+    );
+}

@@ -527,7 +527,12 @@ impl Sampler {
     }
 
     fn sample_mem(&self, host_avail_mb: usize) -> (usize, Option<usize>, Option<CeilingSample>) {
-        // (No ceiling under a test's fixed machine: discover_mem_ceiling returns None there.)
+        if let Some(m) = machine::fixed() {
+            if let Some(c) = m.mem_ceiling {
+                return (host_avail_mb.min(c), Some(c), None);
+            }
+            return (host_avail_mb, None, None);
+        }
         let ceiling_sample = self
             .ceiling
             .as_ref()
@@ -750,7 +755,8 @@ fn parse_cgroup_memory_max(text: &str) -> Option<u64> {
     if s.is_empty() || s == "max" {
         return None;
     }
-    s.parse::<u64>().ok()
+    let bytes = s.parse::<u64>().ok()?;
+    (bytes_to_mb(bytes) > 0).then_some(bytes)
 }
 
 fn parse_cgroup_reclaimable_bytes(stat_text: &str) -> u64 {
@@ -861,8 +867,8 @@ pub fn effective_mem_mb(
     ceiling: Option<CeilingSample>,
 ) -> (usize, Option<usize>) {
     match ceiling {
-        Some(c) => (host_avail_mb.min(c.avail_mb), Some(c.limit_mb)),
-        None => (host_avail_mb, None),
+        Some(c) if c.limit_mb > 0 => (host_avail_mb.min(c.avail_mb), Some(c.limit_mb)),
+        _ => (host_avail_mb, None),
     }
 }
 
@@ -1838,6 +1844,39 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         // Lifting memory.max back to `max` disables the ceiling on the next sample.
         write_cg(cg, slice, "memory.max", "max\n");
         assert_eq!(sample_mem_ceiling(&dir), None);
+    }
+
+    #[test]
+    fn zero_or_sub_mib_cgroup_memory_max_is_treated_as_no_ceiling() {
+        assert_eq!(parse_cgroup_memory_max("0\n"), None);
+        assert_eq!(parse_cgroup_memory_max("524288\n"), None);
+        assert_eq!(
+            parse_cgroup_memory_max(&format!("{}\n", (1u64 << 20) - 1)),
+            None
+        );
+        assert_eq!(
+            parse_cgroup_memory_max(&format!("{}\n", 1u64 << 20)),
+            Some(1u64 << 20)
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+        let proc_cgroup = "0::/user.slice/user-900.slice\n";
+        write_cg(cg, "/user.slice", "memory.max", "0\n");
+        write_cg(cg, "/user.slice/user-900.slice", "memory.max", "524288\n");
+        write_cg(cg, "/user.slice/user-900.slice", "memory.current", "0\n");
+        assert_eq!(discover_mem_ceiling_from_str(proc_cgroup, cg), None);
+        assert_eq!(
+            sample_mem_ceiling(&cg.join("user.slice/user-900.slice")),
+            None
+        );
+
+        // A 0 or <1 MiB inner memory.max must not shadow a valid outer ceiling.
+        let gib = 1024u64 * 1024 * 1024;
+        write_cg(cg, "/user.slice", "memory.max", &format!("{}\n", 24 * gib));
+        let (_, limit_mb) =
+            discover_mem_ceiling_from_str(proc_cgroup, cg).expect("outer 24 GiB ceiling found");
+        assert_eq!(limit_mb, 24 * 1024);
     }
 
     #[test]

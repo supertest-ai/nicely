@@ -1872,6 +1872,7 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         let mut cfg = EngineConfig::new(8, 16_000);
         cfg.sched = sched;
+        cfg.alone_grace_s = 0; // test immediate draining once an oversize VM head waits
         cfg.container_vm_mem_mb = Some(4_096); // budget = 3072 MB
         let mut s = EngineState::new(cfg, 1_700_000_000_000);
         let mut seq = 0;
@@ -2074,6 +2075,7 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
                         cpus: 1,
                         mem_mb: 200,
                         cmem_host_mb: 400,
+                        ..
                     }
                 }
             )),
@@ -2139,6 +2141,7 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
                         cpus: 1,
                         mem_mb: 200,
                         cmem_host_mb: 400,
+                        ..
                     }
                 }
             )),
@@ -2221,6 +2224,7 @@ fn container_mem_books_both_host_and_vm_on_vm_host_and_host_only_without_vm() {
                         cpus: 1,
                         mem_mb: 200,
                         cmem_host_mb: 400,
+                        ..
                     }
                 }
             )),
@@ -2319,6 +2323,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
                     cpus: 3,
                     mem_mb: 700,
                     cmem_host_mb: 300,
+                    ..
                 }
             }
         )),
@@ -2362,6 +2367,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
                     cpus: 1,
                     mem_mb: 0,
                     cmem_host_mb: 1_000,
+                    ..
                 }
             }
         )),
@@ -3907,6 +3913,596 @@ fn subsecond_undeclared_task_exit_peak_mb_keeps_head_helpable_until_post_exit_sa
             granted_conns(&e_rec),
             vec![ConnId(2)],
             "{sched:?}: head must be admitted once post-exit sample sees freed memory"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn oversize_head_with_outside_usage_and_empty_machine_runs_alone_at_lo() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 10_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Outside usage pushes mem_avail below budget and even triggers memory pressure.
+        sample_mem(&mut s, &mut seq, 10_000, true, vec![]);
+
+        // Oversize task asking 2..8 CPUs at 10000 MB/worker (20000 MB at lo=2 > 16000 MB budget).
+        // Nothing is running, so it must be admitted alone at lo=2 despite mem_avail < budget and
+        // memory pressure.
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem_and_cmem(2, 8, 10_000, 0, 0, PriorityClass::Gate),
+        );
+        let granted = e.iter().find_map(|ef| match ef {
+            Effect::Send {
+                conn: ConnId(1),
+                frame: ServerFrame::GrantTask { cpus, mem_mb, .. },
+            } => Some((*cpus, *mem_mb)),
+            _ => None,
+        });
+        assert_eq!(
+            granted,
+            Some((2, 16_000)),
+            "{sched:?}: oversize head on empty machine must run alone at lo=2 even with outside usage: {e:?}"
+        );
+        assert_eq!(s.world.reserved_mem_mb(), 16_000, "{sched:?}");
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn task_arriving_while_oversize_runs_alone_queues_even_with_zero_mem() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 16_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Oversize task (1 CPU, 20000 MB > 16000 MB) runs alone.
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 20_000),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
+
+        // A 0-MB task and a 100-MB task arriving while oversize runs alone must both queue.
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame(1, 1, PriorityClass::Interactive, None),
+        );
+        assert!(
+            granted_conns(&e2).is_empty(),
+            "{sched:?}: 0-MB task must queue while oversize task runs alone: {e2:?}"
+        );
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 100),
+        );
+        assert!(
+            granted_conns(&e3).is_empty(),
+            "{sched:?}: small memory task must queue while oversize task runs alone: {e3:?}"
+        );
+        s.world.check_invariants().unwrap();
+
+        // When oversize finishes, queued tasks start.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert_eq!(
+            granted_conns(&e_rel),
+            vec![ConnId(2), ConnId(3)],
+            "{sched:?}: queued tasks must start once oversize finishes"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 10_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let mut at = |s: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+            seq += 1;
+            let eff = step(s, &make_pkt(seq, mono_ms, kind));
+            s.world.check_invariants().unwrap();
+            eff
+        };
+
+        // Running small task 1 at t=100 ms.
+        at(
+            &mut s,
+            100,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: None,
+            },
+        );
+        let e1 = at(
+            &mut s,
+            100,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: want_frame_mem(1, 1, PriorityClass::Gate, 1_000),
+            },
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
+
+        // Oversize task 2 arrives at t=1_000 ms asking 2..4 CPUs, 20000 MB fixed (> 16000 MB).
+        at(
+            &mut s,
+            1_000,
+            WireKind::ConnOpened {
+                conn: ConnId(2),
+                peer: None,
+            },
+        );
+        let e2 = at(
+            &mut s,
+            1_000,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: want_frame_mem(2, 4, PriorityClass::Background, 20_000),
+            },
+        );
+        assert!(granted_conns(&e2).is_empty(), "{sched:?}");
+
+        // Status within grace period names asked (20000), budget (16000), running alone, and
+        // remaining grace time.
+        let why_grace = s.world.tasks[&TaskId(2)]
+            .last_blocked
+            .as_ref()
+            .map(|b| b.1.clone())
+            .unwrap_or_default();
+        assert!(
+            why_grace.contains("20000")
+                && why_grace.contains("16000")
+                && why_grace.contains("alone")
+                && why_grace.contains("draining in"),
+            "{sched:?}: expected grace status with figures and countdown, got {why_grace:?}"
+        );
+
+        // Within grace period (t=10_000 ms), smaller task 3 is admitted without being blocked.
+        at(
+            &mut s,
+            10_000,
+            WireKind::ConnOpened {
+                conn: ConnId(3),
+                peer: None,
+            },
+        );
+        let e3 = at(
+            &mut s,
+            10_000,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: want_frame_mem(1, 1, PriorityClass::Background, 1_000),
+            },
+        );
+        assert_eq!(
+            granted_conns(&e3),
+            vec![ConnId(3)],
+            "{sched:?}: smaller task must be admitted while oversize waits within grace period"
+        );
+
+        // Advance past default 600 s grace period (t=602_000 ms).
+        at(&mut s, 602_000, WireKind::Tick);
+        let why_drain = s.world.tasks[&TaskId(2)]
+            .last_blocked
+            .as_ref()
+            .map(|b| b.1.clone())
+            .unwrap_or_default();
+        assert!(
+            why_drain.contains("draining for an oversize job"),
+            "{sched:?}: expected draining status after grace expiry, got {why_drain:?}"
+        );
+
+        // Even a higher-class small task 4 arriving while draining must NOT be admitted.
+        at(
+            &mut s,
+            603_000,
+            WireKind::ConnOpened {
+                conn: ConnId(4),
+                peer: None,
+            },
+        );
+        let e4 = at(
+            &mut s,
+            603_000,
+            WireKind::Frame {
+                conn: ConnId(4),
+                frame: want_frame_mem(1, 1, PriorityClass::Gate, 500),
+            },
+        );
+        assert!(
+            granted_conns(&e4).is_empty(),
+            "{sched:?}: new task must be blocked while draining for oversize head: {e4:?}"
+        );
+
+        // Task 1 finishes; task 3 still runs -> oversize still waits.
+        at(
+            &mut s,
+            604_000,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_c1 = at(&mut s, 604_000, WireKind::ConnClosed { conn: ConnId(1) });
+        assert!(
+            granted_conns(&e_c1).is_empty(),
+            "{sched:?}: oversize must wait until all running tasks finish"
+        );
+
+        // Task 3 finishes -> machine is now empty -> oversize task 2 runs alone at lo=2!
+        at(
+            &mut s,
+            605_000,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_c3 = at(&mut s, 605_000, WireKind::ConnClosed { conn: ConnId(3) });
+        assert_eq!(
+            granted_conns(&e_c3),
+            vec![ConnId(2)],
+            "{sched:?}: draining oversize head must run alone once machine drains"
+        );
+        assert_eq!(s.world.tasks[&TaskId(2)].grant.map(|g| g.cpus), Some(2));
+        assert_eq!(s.world.reserved_mem_mb(), 16_000);
+
+        // Task 2 finishes -> queued task 4 finally starts.
+        at(
+            &mut s,
+            606_000,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_c2 = at(&mut s, 606_000, WireKind::ConnClosed { conn: ConnId(2) });
+        assert_eq!(
+            granted_conns(&e_c2),
+            vec![ConnId(4)],
+            "{sched:?}: queued task must start after oversize finishes"
+        );
+    }
+}
+
+#[test]
+fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.container_vm_mem_mb = Some(4_096); // VM budget = 3072 MB
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Non-container task 1 is running (cmem = 0).
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 500),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
+
+        // Oversize VM task 2 (cmem=5000 > 3072, fits 16000 host budget) arrives: must wait for
+        // non-container task 1 too (not run alongside it).
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem_and_cmem(1, 4, 0, 100, 5_000, PriorityClass::Gate),
+        );
+        assert!(
+            granted_conns(&e2).is_empty(),
+            "{sched:?}: oversize VM task must wait for non-container tasks too: {e2:?}"
+        );
+
+        // When non-container task 1 finishes, oversize VM task 2 runs alone at lo=1 with full
+        // host budget booked.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert_eq!(
+            granted_conns(&e_rel),
+            vec![ConnId(2)],
+            "{sched:?}: oversize VM task must start once non-container task ends"
+        );
+        assert_eq!(s.world.tasks[&TaskId(2)].grant.map(|g| g.cpus), Some(1));
+        assert_eq!(s.world.reserved_mem_mb(), 16_000, "{sched:?}");
+
+        // Non-container task 3 arriving while oversize VM task runs alone must queue.
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame(1, 1, PriorityClass::Gate, None),
+        );
+        assert!(
+            granted_conns(&e3).is_empty(),
+            "{sched:?}: non-container task must queue while oversize VM task runs alone"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn hard_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        // Hard ceiling 24000 MB -> budget 18000 MB, mem_avail 12000 MB.
+        let mut cfg = EngineConfig::new(8, 18_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 12_000;
+        cfg.mem_ceiling_mb = Some(24_000);
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Task asking 26000 MB (> 24000 MB ceiling) must be refused with ERR unavailable naming
+        // both 26000 and 24000, and closed immediately.
+        let e_refuse = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 2, PriorityClass::Gate, 26_000),
+        );
+        let err_wire = e_refuse.iter().find_map(|ef| match ef {
+            Effect::Send {
+                conn: ConnId(1),
+                frame,
+            } => Some(frame.to_wire()),
+            _ => None,
+        });
+        assert!(
+            err_wire.as_deref().is_some_and(|w| {
+                w.starts_with("ERR unavailable ") && w.contains("26000") && w.contains("24000")
+            }),
+            "{sched:?}: expected ERR unavailable naming asked (26000) and ceiling (24000), got {e_refuse:?}"
+        );
+        assert!(
+            e_refuse
+                .iter()
+                .any(|ef| matches!(ef, Effect::Close { conn: ConnId(1) })),
+            "{sched:?}: refused connection must be closed: {e_refuse:?}"
+        );
+        assert!(
+            s.world.is_idle(),
+            "{sched:?}: refused task must not remain queued"
+        );
+
+        // Task asking 20000 MB (above 18000 MB budget, within 24000 MB ceiling) runs alone.
+        let e_alone = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem(1, 2, PriorityClass::Gate, 20_000),
+        );
+        assert_eq!(
+            granted_conns(&e_alone),
+            vec![ConnId(2)],
+            "{sched:?}: task between budget and ceiling must run alone: {e_alone:?}"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn zero_mem_ceiling_never_refuses_tasks() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 8_000;
+        cfg.mem_ceiling_mb = Some(0);
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 2, PriorityClass::Gate, 1_000),
+        );
+        assert_eq!(
+            granted_conns(&e),
+            vec![ConnId(1)],
+            "{sched:?}: a 0 MB ceiling must never refuse tasks: {e:?}"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_grow() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(4, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.alone_grace_s = 10;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Task 1 starts and registers a pgid, then disconnects uncleanly -> PendingOp::Kill.
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 1_000),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)]);
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Pgid {
+                    pgid: 9001,
+                    leader_start_time: None,
+                },
+            },
+        );
+        let e_kill = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        let (kill_op, kill_target) = e_kill
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Kill { op, target, .. } => Some((*op, *target)),
+                _ => None,
+            })
+            .expect("pending kill emitted");
+
+        // Oversize task 2 arrives while PendingOp::Kill is active -> must wait until KillDone.
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem(1, 2, PriorityClass::Gate, 10_000),
+        );
+        assert!(
+            granted_conns(&e2).is_empty(),
+            "{sched:?}: oversize must wait while PendingOp::Kill is pending"
+        );
+        s.world.check_invariants().unwrap();
+
+        // KillDone settles -> machine is clear -> oversize task 2 runs alone.
+        let e_done = send(
+            &mut s,
+            &mut seq,
+            WireKind::KillDone {
+                op: kill_op,
+                target: kill_target,
+                killed: true,
+            },
+        );
+        assert_eq!(
+            granted_conns(&e_done),
+            vec![ConnId(2)],
+            "{sched:?}: oversize must start once pending kill settles"
+        );
+        s.world.check_invariants().unwrap();
+
+        // Finish task 2.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::Done,
+            },
+        );
+        send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+
+        // Active root lease holds 2 of 4 tokens (wants 4, capped by another task initially).
+        let e_hold = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame(2, 2, PriorityClass::Gate, None),
+        );
+        assert_eq!(granted_conns(&e_hold), vec![ConnId(3)]);
+
+        let l_peer = ProcKey {
+            pid: 700,
+            start_time: 1,
+        };
+        let e_lease = request(
+            &mut s,
+            &mut seq,
+            ConnId(4),
+            Some(l_peer),
+            req_frame(4, PriorityClass::Background, l_peer, vec![]),
+        );
+        drive_fifo_effects(&mut s, &mut seq, e_lease);
+        assert_eq!(s.world.leases[&LeaseId(1)].root_charge_mc, 2_000);
+
+        // Oversize task 5 arrives while lease + task 3 run.
+        let e5 = request(
+            &mut s,
+            &mut seq,
+            ConnId(5),
+            None,
+            want_frame_mem(1, 2, PriorityClass::Background, 10_000),
+        );
+        assert!(granted_conns(&e5).is_empty());
+
+        // Advance past alone_grace_s (10 s) so task 5 becomes a draining head.
+        seq += 1;
+        let _ = step(&mut s, &make_pkt(seq, 20_000, WireKind::Tick));
+
+        // Task 3 finishes, freeing 2 CPUs: lease wants 4 tokens, but draining oversize head must
+        // prevent Grow (no PutTokens) AND task 5 must still wait for the active lease.
+        seq += 1;
+        let _ = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                20_100,
+                WireKind::Frame {
+                    conn: ConnId(3),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        seq += 1;
+        let e_c3 = step(
+            &mut s,
+            &make_pkt(seq, 20_100, WireKind::ConnClosed { conn: ConnId(3) }),
+        );
+        assert!(
+            !e_c3.iter().any(|ef| matches!(ef, Effect::PutTokens { .. })),
+            "{sched:?}: draining oversize head must block lease Grow: {e_c3:?}"
+        );
+        assert!(
+            granted_conns(&e_c3).is_empty(),
+            "{sched:?}: oversize must still wait for active lease"
         );
         s.world.check_invariants().unwrap();
     }

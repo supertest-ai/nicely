@@ -12,8 +12,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::types::{
-    BackfillKind, BlockReason, ConnId, LeaseId, OpId, OwnerId, PriorityClass, QueueId, RunId,
-    SchedMode, TaskId,
+    BackfillKind, BlockReason, ConnId, LeaseId, OpId, OversizeKind, OwnerId, PriorityClass,
+    QueueId, RunId, SchedMode, TaskId,
 };
 use crate::engine::world::{
     GrantContext, ImplicitSlot, LeasePhase, LeaseState, PendingOp, TakePurpose, TaskState,
@@ -76,6 +76,8 @@ pub struct PlannedTaskAdmit {
     pub ctx: GrantContext,
     pub ahead_of: Option<QueueId>,
     pub past_head: Option<QueueId>,
+    pub alone: Option<OversizeKind>,
+    pub asked_client_mb: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +133,7 @@ pub struct SchedulePlan {
     pub queue_order: Vec<QueueId>,
     pub head: Option<HeadView>,
     pub routed_takes: Vec<RoutedTakeAction>,
+    pub task_refusals: Vec<(TaskId, String)>,
     pub task_admits: Vec<PlannedTaskAdmit>,
     pub lease_admits: Vec<PlannedLeaseAdmit>,
     pub takes: Vec<PlannedTake>,
@@ -138,10 +141,23 @@ pub struct SchedulePlan {
     pub blocked: BTreeMap<TaskId, (BlockReason, String)>,
 }
 
+/// Committed task admission passed from Layer 3b to Layer 4.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantedTask {
+    pub conn: ConnId,
+    pub task: TaskId,
+    pub grant: Grant,
+    pub cmem_host_mb: usize,
+    pub alone: Option<OversizeKind>,
+    pub asked_client_mb: Option<usize>,
+    pub ahead_of: Option<QueueId>,
+}
+
 /// Committed transitions produced by `commit_plan`, consumed by Layer 4 to emit effects.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommitDelta {
-    pub granted_tasks: Vec<(ConnId, TaskId, Grant, usize, Option<QueueId>)>,
+    pub granted_tasks: Vec<GrantedTask>,
+    pub refused_tasks: Vec<(ConnId, String, TaskState)>,
     pub make_fifos: Vec<(OpId, LeaseId, usize)>,
     pub take_tokens: Vec<(OpId, LeaseId, usize)>,
     pub put_tokens: Vec<(OpId, LeaseId, usize)>,
@@ -170,6 +186,8 @@ pub(super) fn container_vm_ready(w: &WorldState, t: &TaskState) -> bool {
 }
 
 /// True if `cmem` MB of container memory fits alongside `reserved_cmem` MB under `budget_mb`.
+/// Oversize container VM requests (`cmem > budget`) return `false` here and are handled by the
+/// unified run-alone path alongside oversize host-memory requests.
 pub(crate) fn container_mem_fits(
     budget_mb: Option<usize>,
     reserved_cmem: usize,
@@ -181,11 +199,269 @@ pub(crate) fn container_mem_fits(
     if cmem == 0 {
         return true;
     }
-    if cmem > budget {
-        // Lone oversize task runs alone so the queue can't deadlock.
-        reserved_cmem == 0
+    reserved_cmem.saturating_add(cmem) <= budget
+}
+
+/// Lowest-width booking and oversize classification for a task under `policy`.
+/// Keeps host-memory and container-VM oversize rules in one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LowestBooking {
+    pub cpus: usize,
+    pub asked_client_mb: usize,
+    pub asked_host_mb: usize,
+    pub asked_cmem_vm_mb: usize,
+    pub oversize: Option<OversizeKind>,
+}
+
+impl LowestBooking {
+    /// True when the lowest-width host booking exceeds `mem_budget_mb` (`HostMem` or `Both`).
+    /// Host-oversize tasks ignore OS `mem_avail` and memory pressure once the machine is clear;
+    /// VM-only oversize tasks (`ContainerVm`) still fit inside the host budget, so they continue
+    /// to respect host `mem_avail` and outside-usage checks before starting or draining.
+    pub(crate) fn is_host_oversize(&self) -> bool {
+        matches!(
+            self.oversize,
+            Some(OversizeKind::HostMem { .. } | OversizeKind::Both { .. })
+        )
+    }
+}
+
+/// True when host memory permits admitting an oversize task right now (once the machine is clear).
+fn alone_host_ready_now(w: &WorldState, lb: LowestBooking) -> bool {
+    lb.is_host_oversize() || w.free_mem_mb() >= lb.asked_host_mb
+}
+
+/// True when draining running nicely work can make host memory fit this oversize task.
+/// Host-oversize tasks ignore `mem_avail`, so draining always helps them; VM-only oversize tasks
+/// fit inside the host budget and therefore only drain when outside usage does not block host RAM.
+fn alone_host_helpable(w: &WorldState, lb: LowestBooking) -> bool {
+    lb.is_host_oversize() || w.max_free_mem_if_drained_mb() >= lb.asked_host_mb
+}
+
+pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds) -> LowestBooking {
+    let credit = if t.want.class == PriorityClass::Interactive {
+        w.config.reserve
     } else {
-        reserved_cmem.saturating_add(cmem) <= budget
+        0
+    };
+    let (lo_cpus, mem_cpus) = match policy {
+        PolicyBounds::Fifo => {
+            let pool_plus_credit = w.pool_cpus.saturating_add(credit);
+            let nominal_plus_credit = w.config.cpus_nominal.saturating_add(credit);
+            let declared = t.want.want.cpu_min.min(nominal_plus_credit).max(1);
+            (declared.min(pool_plus_credit).max(1), declared)
+        }
+        PolicyBounds::EasyOrGroup => {
+            let inp = task_decide_input(w, t, policy, w.pool_mc(), w.config.mem_budget_mb, 0, None);
+            let (lo, _, _) = pool::easy_widths(&inp);
+            let floor = t.want.want.cpu_min.min(w.config.cpus_nominal).max(1);
+            (lo, floor)
+        }
+    };
+    let asked_client_mb = pool::mem_for(&t.want.want, mem_cpus);
+    let asked_host_mb = asked_client_mb.saturating_add(t.want.container_mem_mb);
+    let asked_cmem_vm_mb = w.cmem_vm_for(t);
+
+    let over_host = asked_host_mb > w.config.mem_budget_mb;
+    let vm_budget = w.container_budget_mb();
+    let over_vm = vm_budget.is_some_and(|b| asked_cmem_vm_mb > b);
+    let oversize = match (over_host, over_vm) {
+        (true, true) => Some(OversizeKind::Both {
+            asked_host_mb,
+            host_budget_mb: w.config.mem_budget_mb,
+            asked_vm_mb: asked_cmem_vm_mb,
+            vm_budget_mb: vm_budget.unwrap(),
+        }),
+        (true, false) => Some(OversizeKind::HostMem {
+            asked_mb: asked_host_mb,
+            budget_mb: w.config.mem_budget_mb,
+        }),
+        (false, true) => Some(OversizeKind::ContainerVm {
+            asked_mb: asked_cmem_vm_mb,
+            budget_mb: vm_budget.unwrap(),
+        }),
+        (false, false) => None,
+    };
+
+    LowestBooking {
+        cpus: lo_cpus,
+        asked_client_mb,
+        asked_host_mb,
+        asked_cmem_vm_mb,
+        oversize,
+    }
+}
+
+/// Returns `(draining, remaining_grace_ms)` for a waiting oversize task.
+pub(super) fn oversize_grace_state(w: &WorldState, t: &TaskState) -> (bool, u64) {
+    let waited_ms = w.now_mono_ms.saturating_sub(t.arrival_mono_ms);
+    let grace_ms = w.config.alone_grace_s.saturating_mul(1000);
+    (waited_ms >= grace_ms, grace_ms.saturating_sub(waited_ms))
+}
+
+/// Wait/status reason for a waiting oversize task, sharing the exact same `OversizeKind::summary()`
+/// text that the wrapper prints at grant time, plus remaining grace countdown or draining notice.
+pub(super) fn oversize_wait_reason(
+    w: &WorldState,
+    t: &TaskState,
+    kind: OversizeKind,
+) -> (BlockReason, String) {
+    let (draining, remaining_ms) = oversize_grace_state(w, t);
+    let base = kind.summary();
+    let why = if draining {
+        format!("{base}; draining for an oversize job")
+    } else {
+        let rem_s = remaining_ms.div_ceil(1000) as f64;
+        format!(
+            "{base} once machine is idle (draining in {})",
+            crate::snapshot::dur(rem_s)
+        )
+    };
+    (kind.block_reason(), why)
+}
+
+/// Wait/status reason for a waiting oversize task: if it is VM-only oversize and outside host
+/// usage currently prevents its host booking from fitting even after draining, report the host
+/// outside-usage shortfall; otherwise share `OversizeKind::summary()` plus grace/draining status.
+pub(super) fn oversize_blocked_reason(
+    w: &WorldState,
+    t: &TaskState,
+    lb: LowestBooking,
+    kind: OversizeKind,
+    room: SimRoom,
+) -> (BlockReason, String) {
+    if !alone_host_helpable(w, lb) {
+        return unhelpable_shortfall_for_task(
+            w,
+            t,
+            lb.cpus,
+            lb.asked_host_mb,
+            room.free_mc,
+            room.free_mem,
+            room.reserved_cmem,
+        );
+    }
+    oversize_wait_reason(w, t, kind)
+}
+
+/// If `tid` is ready for container-VM checks and oversize under `policy`, records its oversize
+/// block reason in `plan` and returns `true`.
+pub(super) fn oversize_block(
+    w: &WorldState,
+    tid: TaskId,
+    policy: PolicyBounds,
+    room: SimRoom,
+    plan: &mut SchedulePlan,
+) -> bool {
+    let t = &w.tasks[&tid];
+    if !container_vm_ready(w, t) {
+        return false;
+    }
+    let lb = lowest_booking(w, t, policy);
+    let Some(kind) = lb.oversize else {
+        return false;
+    };
+    plan.blocked
+        .insert(tid, oversize_blocked_reason(w, t, lb, kind, room));
+    true
+}
+
+/// If the machine is clear and host memory permits, admits oversize task `t` to run alone,
+/// blocks every entry in `remaining` behind it, and returns `true`.
+pub(super) fn try_run_alone(
+    w: &WorldState,
+    t: &TaskState,
+    policy: PolicyBounds,
+    lb: LowestBooking,
+    remaining: &[QueueId],
+    room: &mut SimRoom,
+    plan: &mut SchedulePlan,
+) -> bool {
+    let Some(kind) = lb.oversize else {
+        return false;
+    };
+    let machine_clear =
+        w.nothing_running() && plan.task_admits.is_empty() && plan.lease_admits.is_empty();
+    if !machine_clear || !alone_host_ready_now(w, lb) {
+        return false;
+    }
+    let mut inp = task_decide_input(w, t, policy, room.free_mc, room.free_mem, 0, None);
+    inp.run_alone = true;
+    let Some(out) = pool::decide_mc(&inp) else {
+        return false;
+    };
+    let ctx = build_grant_ctx(
+        w,
+        t,
+        &out,
+        GrantMeta {
+            decision: inp,
+            backfill_kind: None,
+            head_reserved_mono_ms: None,
+        },
+    );
+    room.free_mc -= out.charge_mc as i64;
+    room.free_mem = 0;
+    room.reserved_cmem = room.reserved_cmem.saturating_add(lb.asked_cmem_vm_mb);
+    plan.task_admits.push(PlannedTaskAdmit {
+        task: t.id,
+        grant: out.grant,
+        cmem_host_mb: out.cmem_host_mb,
+        cmem_vm_mb: lb.asked_cmem_vm_mb,
+        charge_mc: out.charge_mc,
+        ctx,
+        ahead_of: None,
+        past_head: None,
+        alone: Some(kind),
+        asked_client_mb: Some(lb.asked_client_mb),
+    });
+    let alone_end = expected_ms(t, lb.cpus).map(|d| w.now_mono_ms.saturating_add(d));
+    block_remaining_behind_alone(w, remaining, policy, Some(kind), alone_end, *room, plan);
+    true
+}
+
+fn block_remaining_behind_alone(
+    w: &WorldState,
+    remaining: &[QueueId],
+    policy: PolicyBounds,
+    alone_kind: Option<OversizeKind>,
+    alone_end_mono_ms: Option<u64>,
+    room: SimRoom,
+    plan: &mut SchedulePlan,
+) {
+    let block_reason = alone_kind.map_or(BlockReason::Mem, OversizeKind::block_reason);
+    for &q in remaining {
+        if let QueueId::Task(tid) = q {
+            let t = &w.tasks[&tid];
+            if !container_vm_ready(w, t) {
+                plan.blocked.insert(
+                    tid,
+                    (BlockReason::ContainerMem, "probing Docker VM memory".into()),
+                );
+                continue;
+            }
+            let lb = lowest_booking(w, t, policy);
+            if let Some(k) = lb.oversize {
+                plan.blocked
+                    .insert(tid, oversize_blocked_reason(w, t, lb, k, room));
+            } else {
+                plan.blocked.insert(
+                    tid,
+                    (
+                        block_reason,
+                        "waiting for an oversize job running alone".into(),
+                    ),
+                );
+                if plan.head.is_none() {
+                    plan.head = Some(HeadView {
+                        id: q,
+                        reservation_mono_ms: alone_end_mono_ms,
+                        need_cpus: lb.cpus,
+                        need_mem: lb.asked_host_mb,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -463,15 +739,28 @@ fn task_decide_input(
         guard_cpu_mc: guard.map(|g| g.0),
         guard_mem_mb: guard.map(|g| g.1),
         cmem_host_mb,
+        run_alone: false,
     }
 }
 
 /// Use the same width, reserve and memory rules as the task admission path.
 pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
+    if w.has_run_alone_active() {
+        return false;
+    }
     let policy = match w.config.sched {
         SchedMode::Fifo => PolicyBounds::Fifo,
         SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
     };
+    if w.tasks.values().any(|t| {
+        if t.grant.is_some() || t.done || !container_vm_ready(w, t) {
+            return false;
+        }
+        let lb = lowest_booking(w, t, policy);
+        lb.oversize.is_some() && alone_host_helpable(w, lb) && oversize_grace_state(w, t).0
+    }) {
+        return false;
+    }
     let free_cpu = w.free_mc();
     let free_mem = w.free_mem_mb();
     let container_budget = w.container_budget_mb();
@@ -688,12 +977,11 @@ fn shortfall_for_task(
     {
         let cfree = container_budget.saturating_sub(reserved_cmem);
         return Some(if cmem > container_budget {
-            (
-                BlockReason::ContainerMem,
-                format!(
-                    "needs {cmem} MB container mem (exceeds {container_budget} MB container budget; waiting for other container tasks)"
-                ),
-            )
+            let kind = OversizeKind::ContainerVm {
+                asked_mb: cmem,
+                budget_mb: container_budget,
+            };
+            (kind.block_reason(), kind.summary())
         } else {
             (
                 BlockReason::ContainerMem,
@@ -724,7 +1012,35 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         return plan;
     }
 
-    let queue = unified_queue(w);
+    let raw_queue = unified_queue(w);
+    let sched_policy = match w.config.sched {
+        SchedMode::Fifo => PolicyBounds::Fifo,
+        SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
+    };
+
+    // Hard-ceiling refusal: if a waiting task's lowest-width host booking exceeds the host's hard
+    // memory ceiling, running alone would be OOM-killed for certain. Refuse immediately.
+    let mut queue = Vec::with_capacity(raw_queue.len());
+    for q in raw_queue {
+        if let QueueId::Task(tid) = q
+            && let Some(ceiling) = w.machine.mem_ceiling_mb.filter(|&c| c > 0)
+        {
+            let t = &w.tasks[&tid];
+            let lb = lowest_booking(w, t, sched_policy);
+            if lb.asked_host_mb > ceiling {
+                plan.task_refusals.push((
+                    tid,
+                    format!(
+                        "needs {} MB at lowest width, exceeds this host's {ceiling} MB memory ceiling",
+                        lb.asked_host_mb
+                    ),
+                ));
+                continue;
+            }
+        }
+        queue.push(q);
+    }
+
     plan.queue_order = queue.clone();
     let targets = compute_lease_targets(w, &queue);
 
@@ -983,10 +1299,6 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     // ------------------------------------------------------------------
     // Sub-pass 1: Unified Reclaim (across parents AND nested children).
     // ------------------------------------------------------------------
-    let sched_policy = match w.config.sched {
-        SchedMode::Fifo => PolicyBounds::Fifo,
-        SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
-    };
     let queue_needy = w.debt_mc > 0
         || queue
             .iter()
@@ -1036,15 +1348,90 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     }
 
     // ------------------------------------------------------------------
-    // Sub-pass 2: Unified Queue Walk (FIFO vs. EASY / group).
+    // Sub-pass 2: Unified Queue Walk (run-alone exclusivity, draining oversize head,
+    //             then FIFO vs. EASY / group).
     // ------------------------------------------------------------------
     let mut grow_cap_mc: Option<u64> = None; // None = unlimited (no blocked head); Some(c) = cap.
-    match w.config.sched {
-        SchedMode::Fifo => {
-            plan_fifo_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
+    if w.has_run_alone_active() {
+        let alone_end_mono_ms = w.tasks.values().find_map(|t| {
+            let g = t.grant.filter(|_| t.run_alone())?;
+            t.start_mono_ms
+                .zip(expected_ms(t, g.cpus))
+                .map(|(st, d)| st.saturating_add(d))
+        });
+        block_remaining_behind_alone(
+            w,
+            &queue,
+            sched_policy,
+            w.active_run_alone_kind(),
+            alone_end_mono_ms,
+            room,
+            &mut plan,
+        );
+        grow_cap_mc = Some(0);
+    } else if let Some((drain_idx, drain_tid, drain_lb, drain_kind)) =
+        queue.iter().enumerate().find_map(|(idx, &q)| {
+            let QueueId::Task(tid) = q else {
+                return None;
+            };
+            let t = &w.tasks[&tid];
+            if !container_vm_ready(w, t) {
+                return None;
+            }
+            let lb = lowest_booking(w, t, sched_policy);
+            let kind = lb.oversize?;
+            (alone_host_helpable(w, lb) && oversize_grace_state(w, t).0)
+                .then_some((idx, tid, lb, kind))
+        })
+    {
+        // Promote the draining oversize task to the front of queue_order so status/WAIT show it
+        // as position #1.
+        let mut ordered = queue.clone();
+        let entry = ordered.remove(drain_idx);
+        ordered.insert(0, entry);
+        plan.queue_order = ordered.clone();
+
+        let dt = &w.tasks[&drain_tid];
+        if !try_run_alone(
+            w,
+            dt,
+            sched_policy,
+            drain_lb,
+            &ordered[1..],
+            &mut room,
+            &mut plan,
+        ) {
+            // Draining head (L7 blocking): admit nothing and allow no Grow until everything
+            // running ends, then this oversize job runs alone.
+            plan.blocked
+                .insert(drain_tid, oversize_wait_reason(w, dt, drain_kind));
+            plan.head = Some(HeadView {
+                id: QueueId::Task(drain_tid),
+                reservation_mono_ms: None,
+                need_cpus: drain_lb.cpus,
+                need_mem: drain_lb.asked_host_mb,
+            });
+            for &later in &ordered[1..] {
+                if let QueueId::Task(ltid) = later {
+                    let b = held_reason(
+                        w,
+                        QueueId::Task(drain_tid),
+                        ltid,
+                        "draining for an oversize job".into(),
+                    );
+                    plan.blocked.insert(ltid, b);
+                }
+            }
         }
-        SchedMode::Easy | SchedMode::Group => {
-            plan_easy_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
+        grow_cap_mc = Some(0);
+    } else {
+        match w.config.sched {
+            SchedMode::Fifo => {
+                plan_fifo_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
+            }
+            SchedMode::Easy | SchedMode::Group => {
+                plan_easy_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
+            }
         }
     }
 
@@ -1165,21 +1552,43 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         }
     }
 
+    // 2b. Commit hard-ceiling task refusals (remove immediately so refused tasks don't stay idle/queued).
+    for (tid, message) in &plan.task_refusals {
+        if let Some(mut t) = w.tasks.remove(tid) {
+            for other in w.tasks.values_mut() {
+                if other.past_head == Some(QueueId::Task(*tid)) {
+                    other.past_head = None;
+                }
+            }
+            let reason = t.last_blocked.as_ref().map(|b| b.0);
+            t.wait.charge(reason, now);
+            let conn = t.conn;
+            cdelta.refused_tasks.push((conn, message.clone(), t));
+        }
+    }
+
     // 3. Commit task admissions.
     for adm in &plan.task_admits {
         if let Some(t) = w.tasks.get_mut(&adm.task) {
             t.grant = Some(adm.grant);
             t.cmem_host_mb = adm.cmem_host_mb;
             t.cmem_vm_mb = adm.cmem_vm_mb;
+            t.alone_kind = adm.alone;
             t.charge_mc = adm.charge_mc;
             t.start_mono_ms = Some(now);
             t.grant_ctx = Some(adm.ctx.clone());
             t.last_blocked = None;
             t.past_head = adm.past_head;
             let conn = t.conn;
-            cdelta
-                .granted_tasks
-                .push((conn, adm.task, adm.grant, adm.cmem_host_mb, adm.ahead_of));
+            cdelta.granted_tasks.push(GrantedTask {
+                conn,
+                task: adm.task,
+                grant: adm.grant,
+                cmem_host_mb: adm.cmem_host_mb,
+                alone: adm.alone,
+                asked_client_mb: adm.asked_client_mb,
+                ahead_of: adm.ahead_of,
+            });
         }
         // Clear any `past_head` on other running tasks that referenced this newly started task.
         for other in w.tasks.values_mut() {

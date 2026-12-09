@@ -119,6 +119,9 @@ pub struct DecideInput {
     /// Container memory (MB) booked on the host alongside client memory (`0` when undeclared).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub cmem_host_mb: usize,
+    /// True when admitted via the oversize run-alone rule (grants lowest width, ignoring `free_mem_mb`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_alone: bool,
 }
 
 /// Result of [`decide_mc`].
@@ -165,7 +168,7 @@ pub fn decide_mc(inp: &DecideInput) -> Option<DecideOutput> {
     }
 }
 
-fn mem_for(w: &Want, cpus: usize) -> usize {
+pub(crate) fn mem_for(w: &Want, cpus: usize) -> usize {
     w.mem_fixed
         .saturating_add(cpus.saturating_mul(w.mem_per_worker))
 }
@@ -235,6 +238,41 @@ fn decide_fifo(
     let w = &inp.want;
     let pool_plus_credit = inp.pool.saturating_add(inp.credit);
     let nominal_plus_credit = inp.nominal.saturating_add(inp.credit);
+    let declared = w.cpu_min.min(nominal_plus_credit).max(1);
+
+    if inp.run_alone {
+        let cpus = declared.min(pool_plus_credit).max(1);
+        let (grant_mem, cmem_host_mb) = split_host_mem(inp, declared);
+        let need_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
+        if effective_mc < need_mc {
+            return None;
+        }
+        let reason = if w.cpu_min > pool_plus_credit {
+            CapReason::Pool
+        } else {
+            CapReason::MemoryFunded
+        };
+        return Some(DecideOutput {
+            grant: Grant {
+                cpus,
+                mem: grant_mem,
+            },
+            cmem_host_mb,
+            charge_mc: need_mc,
+            cap: cpus,
+            cap_reason: reason,
+            share: None,
+            room_cpus,
+            room_mc,
+            mem_floor_cpus: nominal_plus_credit,
+            clamped: true,
+        });
+    }
+
+    // Host-oversize tasks must enter via the unified run-alone admission path (`run_alone = true`).
+    if host_mem_for(inp, declared) > inp.mem_budget_mb {
+        return None;
+    }
 
     if let Some((clamped_grant, cmem_host_mb, reason, mem_floor_cpus)) = fifo_clamped(inp) {
         let need_mc = charge_mc(clamped_grant.cpus, inp.hist_peak_mc, inp.rule);
@@ -385,6 +423,38 @@ fn decide_easy_or_group(
 ) -> Option<DecideOutput> {
     let w = &inp.want;
     let (lo, hi, base_cap_reason) = easy_widths(inp);
+    let floor = w.cpu_min.min(inp.nominal).max(1);
+
+    if inp.run_alone {
+        let (grant, cmem_host_mb) = easy_grant_at(inp, lo);
+        let c_mc = charge_mc(lo, inp.hist_peak_mc, inp.rule);
+        if c_mc > effective_mc {
+            return None;
+        }
+        let cap_reason = if lo < w.cpu_min {
+            base_cap_reason
+        } else {
+            CapReason::MemoryFunded
+        };
+        return Some(DecideOutput {
+            grant,
+            cmem_host_mb,
+            charge_mc: c_mc,
+            cap: lo,
+            cap_reason,
+            share: None,
+            room_cpus,
+            room_mc,
+            mem_floor_cpus: inp.nominal,
+            clamped: true,
+        });
+    }
+
+    // Host-oversize tasks must enter via the unified run-alone admission path (`run_alone = true`).
+    if host_mem_for(inp, floor) > inp.mem_budget_mb {
+        return None;
+    }
+
     let mut picked = None;
     for cpus in (lo..=hi).rev() {
         let (g, cmem_host_mb) = easy_grant_at(inp, cpus);
@@ -477,6 +547,7 @@ mod tests {
             guard_cpu_mc: None,
             guard_mem_mb: None,
             cmem_host_mb: 0,
+            run_alone: false,
         }
     }
 

@@ -23,6 +23,8 @@ pub(crate) struct ServeOptions {
     pub mem_budget: Option<f64>,
     #[arg(long, allow_hyphen_values = true)]
     pub idle_exit: Option<f64>,
+    #[arg(long)]
+    pub alone_grace: Option<u64>,
     #[arg(long, allow_hyphen_values = true, hide = true)]
     pub floor: Vec<f64>,
     #[arg(long, value_parser = scheduler)]

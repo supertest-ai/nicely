@@ -27,6 +27,7 @@ Example `config.toml`:
 govern = true                                     # wrappers ask the server when NICELY is unset
 serve = "--sched group --feedback --idle-exit 0"  # flags for a server auto-started by a wrapper
 supervised = true                                 # a supervisor runs `nicely serve --supervised`
+alone_grace_s = 600                               # seconds an oversize job waits before draining
 ```
 
 ### Precedence rules
@@ -47,6 +48,13 @@ supervised = true                                 # a supervisor runs `nicely se
    used as `nicely serve` arguments.
 2. Otherwise, if `serve` is set in `config.toml`, it is split on whitespace and used.
 3. Otherwise, `nicely serve` starts with its built-in defaults.
+
+**Oversize run-alone grace (`alone_grace_s`):**
+
+1. `--alone-grace SECS` on `nicely serve`, if passed.
+2. Otherwise `NICELY_ALONE_GRACE_S` in the server's environment, if set (an invalid value is a usage error and exits `64`).
+3. Otherwise `alone_grace_s` in `config.toml`, if set.
+4. Otherwise `600` seconds (10 minutes).
 
 **Supervised** (`NICELY_SUPERVISED`, when set, wins: `1` is on, anything else off; else
 `supervised` in `config.toml`; else off): this host has a supervisor running
@@ -117,7 +125,9 @@ Every form ends with `--label=nicely.task=<wrapper pid>`.
 
 - **Linux with a task slice:** `--cgroup-parent=nicely_<pid>.slice`. The slice holds the task's
   CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`, or
-  `--container-mem`, using `cap_mb(granted + cmem_host)` when `--container-mem` was declared), and
+  `--container-mem`, using `cap_mb(asked_client + cmem)` when `--container-mem` was declared, and
+  for oversize jobs running alone using what was asked at lowest width bounded by any host cgroup
+  memory ceiling), and
   `CMD` itself. Its containers share that limit with `CMD`, count toward the task's CPU usage and
   task-event memory peaks, and stop with the slice when `CMD` exits (or when the wrapper disconnects
   uncleanly, in which case the server stops the slice). For what the wrapper records
@@ -125,7 +135,8 @@ Every form ends with `--label=nicely.task=<wrapper pid>`.
 - **macOS, or Linux without a slice:** `--memory=<cap>m --memory-swap=<cap>m` when memory was
   declared. When `--container-mem` was declared, `<cap>` is `cap_mb(cmem)` (`max(1.5× cmem, cmem +
   256 MB)`) because those flags bound the containers themselves; otherwise it is the task's declared
-  client-memory hard cap `max(1.5× grant, grant + 256 MB)`. Each container gets that cap on its own,
+  client-memory hard cap `max(1.5× asked_client, asked_client + 256 MB)` (using what was asked at
+  lowest width when running alone, never a clamped grant). Each container gets that cap on its own,
   and none of its use is measured, so such a task still needs `--unmeasured` if the containers do
   its real work outside a Linux slice. There is no `--cpus`: `dockerd` refuses one above its VM's
   CPU count, which nicely can't see.
@@ -162,7 +173,7 @@ or you can run it directly (for example in a terminal):
 
 ```sh
 nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] \
-  [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] \
+  [--mem-budget MB] [--alone-grace SECS] [--sched fifo|easy|group] [--charge-rule whole|peak] \
   [--idle-exit SECS] [--status-http ADDR] [--supervised]
 ```
 
@@ -174,6 +185,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--queue-aware-growth` | Off | With `--feedback`, add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
 | `--baseline B` | `0.0` | Competing outside cores ignored by `--feedback` as idle machine noise. Measure with `nicely sample`. |
 | `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` when an ancestor cgroup v2 sets `memory.max`) | Maximum memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory and, on Linux, the ceiling cgroup's non-reclaimable headroom). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime. |
+| `--alone-grace SECS` | `NICELY_ALONE_GRACE_S`, else `alone_grace_s` in `config.toml`, else `600` | Seconds an oversize job waits without blocking smaller tasks before draining the machine to run alone (`0` drains immediately). |
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
@@ -464,6 +476,7 @@ copy into its prompt, without writing any files.
 | `0` | Success (or wrapped command exited `0`). |
 | `1` | `nicely ensure` could not start a server, or (supervised) found none. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
+| `69` | Host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call). |
@@ -476,6 +489,7 @@ copy into its prompt, without writing any files.
 |---|---|---|
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
 | `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
+| `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`; an invalid value exits `64`). |
 | `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
@@ -498,7 +512,7 @@ copy into its prompt, without writing any files.
 
 | Location | Contents |
 |---|---|
-| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve` and `supervised` defaults (default `~/.config/nicely/config.toml`). |
+| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve`, `supervised`, and `alone_grace_s` defaults (default `~/.config/nicely/config.toml`). |
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
 | `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay` (pruned after 14 days). |

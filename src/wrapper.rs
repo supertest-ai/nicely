@@ -425,7 +425,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             },
         }
     };
-    let (stream, grant, cmem_host_mb) = match conn {
+    let (stream, grant_reply) = match conn {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
@@ -490,19 +490,25 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                             }
                         }
                         ["GRANT", ..] => match parse_grant_line(&line) {
-                            Some((grant, cmem_host_mb)) => {
+                            Some(reply) => {
+                                if let Some(kind) = reply.alone {
+                                    eprintln!("nicely: warning: {}", kind.summary());
+                                }
                                 if said.is_some() {
                                     eprintln!(
                                         "nicely: granted {} cpu{} after {}",
-                                        grant.cpus,
-                                        snapshot::mem(grant.mem.saturating_add(cmem_host_mb)),
+                                        reply.grant.cpus,
+                                        snapshot::mem(
+                                            reply.grant.mem.saturating_add(reply.cmem_host_mb)
+                                        ),
                                         snapshot::dur(asked.elapsed().as_secs_f64())
                                     );
                                 }
-                                break 'ask (Some(s), grant, cmem_host_mb);
+                                break 'ask (Some(s), reply);
                             }
                             None => return refused(&line),
                         },
+                        ["ERR", "unavailable", ..] => return unavailable(&line),
                         _ => return refused(&line),
                     }
                 }
@@ -513,9 +519,20 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 "nicely: no server at {} ({e}): running ungoverned with {off_cpus} CPUs",
                 target.display(),
             );
-            (None, fallback_grant(&want, &declared, off_cpus), 0)
+            (
+                None,
+                GrantReply {
+                    grant: fallback_grant(&want, &declared, off_cpus),
+                    cmem_host_mb: 0,
+                    alone: None,
+                    asked_client_mb: None,
+                    mem_ceiling_mb: None,
+                },
+            )
         }
     };
+    let grant = grant_reply.grant;
+    let cmem_host_mb = grant_reply.cmem_host_mb;
     if std::env::var_os("NICELY_VERBOSE").is_some() {
         if cmem_host_mb > 0 {
             eprintln!(
@@ -559,13 +576,23 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let mut argv = substitute(cmd, &n, &mem);
     let unit = format!("nicely-{}", std::process::id());
     // The hard memory limit, MB; 0: none.
+    // Never kill a job for exceeding a booking the machine couldn't hold: when an oversize job
+    // runs alone and its grant was clamped to the budget, compute its cap from what it ASKED for
+    // at its lowest width, bounded on Linux by the host's hard memory ceiling if one exists.
     // On a Linux task slice, client processes and containers share the slice's MemoryMax, so the
-    // slice cap covers client grant + host-booked container memory (`cap_mb(client + cmem_host)`).
+    // slice cap covers client + host-booked container memory (`cap_mb(asked_client + asked_cmem)`).
     // Without a slice (macOS watchdog, or Linux without a slice), enforcement covers only the
     // client's process tree while containers get their own `--memory` cap via
-    // `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(client)`.
-    let host_grant_mb = grant.mem.saturating_add(cmem_host_mb);
-    let slice_cap = hard_cap_mb(true, client_mem_declared, grant.mem, cmem_host_mb);
+    // `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(asked_client)`.
+    let (cap_client_mb, cap_cmem_host_mb) = effective_grant_mem(&grant_reply, container_mem_mb);
+    let cap_host_mb = cap_client_mb.saturating_add(cap_cmem_host_mb);
+    let slice_cap = hard_cap_mb(
+        true,
+        client_mem_declared,
+        cap_client_mb,
+        cap_cmem_host_mb,
+        grant_reply.mem_ceiling_mb,
+    );
     // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
     // count alone, so a task may use cores that sit idle.
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
@@ -575,11 +602,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let slice = format!("nicely_{}.slice", std::process::id());
     let sliced = scoped && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
     let (cap, cap_grant_mb) = if sliced {
-        (slice_cap, host_grant_mb)
+        (slice_cap, cap_host_mb)
     } else {
         (
-            hard_cap_mb(false, client_mem_declared, grant.mem, cmem_host_mb),
-            grant.mem,
+            hard_cap_mb(
+                false,
+                client_mem_declared,
+                cap_client_mb,
+                cap_cmem_host_mb,
+                grant_reply.mem_ceiling_mb,
+            ),
+            cap_client_mb,
         )
     };
     if scoped {
@@ -631,11 +664,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     if !nested {
         if governed {
-            let container_cap = if container_mem_mb > 0 {
-                cap_mb(container_mem_mb)
-            } else {
-                cap
-            };
+            let container_cap = container_cap_mb(container_mem_mb, cap, grant_reply.mem_ceiling_mb);
             c.env(
                 "NICELY_CONTAINER_ARGS",
                 container_args(
@@ -803,16 +832,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         up.send(&format!("THROTTLED_USEC {}", throttled_usec.load(Relaxed)));
     }
     up.send(&format!("EXIT {rc} {reported_peak}"));
-    let mb = history_peak_mb(
+    let (mb, client_only) = history_for_run(
         sliced,
-        cmem_host_mb,
+        &grant_reply,
+        container_mem_mb,
         peak,
         scope_peak.load(Relaxed),
         killed,
         cap,
-        grant.mem,
     );
-    let client_only = history_client_only(sliced, container_mem_mb, cmem_host_mb);
     let workers = grant.cpus;
     history::record(
         &key,
@@ -1678,6 +1706,42 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     (ms.unwrap_or(0), mb, throttled)
 }
 
+fn effective_grant_mem(reply: &GrantReply, container_mem_mb: usize) -> (usize, usize) {
+    let cap_client_mb = reply
+        .asked_client_mb
+        .unwrap_or(reply.grant.mem)
+        .max(reply.grant.mem);
+    let cap_cmem_host_mb = if reply.alone.is_some() {
+        reply.cmem_host_mb.max(container_mem_mb)
+    } else {
+        reply.cmem_host_mb
+    };
+    (cap_client_mb, cap_cmem_host_mb)
+}
+
+fn history_for_run(
+    sliced: bool,
+    reply: &GrantReply,
+    container_mem_mb: usize,
+    peak: u64,
+    scope_peak: u64,
+    killed: bool,
+    cap: usize,
+) -> (u64, bool) {
+    let (cap_client_mb, cap_cmem_host_mb) = effective_grant_mem(reply, container_mem_mb);
+    let mb = history_peak_mb(
+        sliced,
+        cap_cmem_host_mb,
+        peak,
+        scope_peak,
+        killed,
+        cap,
+        cap_client_mb,
+    );
+    let client_only = history_client_only(sliced, container_mem_mb, cap_cmem_host_mb);
+    (mb, client_only)
+}
+
 /// Memory peak (MB) recorded in history for a completed run: the client's own when its container
 /// memory went to the host booking of a sliced run (the slice's peak includes the containers),
 /// else the observed peak. A killed run records at least twice the client's own cap
@@ -1908,50 +1972,134 @@ fn stale_slices<'a>(
         .collect()
 }
 
-/// Parses `GRANT <cpus> <mem> [cmem_host=<MB> ...]` into `(Grant, cmem_host_mb)`.
+/// Parsed `GRANT <cpus> <mem> [key=value ...]` response from the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GrantReply {
+    grant: Grant,
+    cmem_host_mb: usize,
+    alone: Option<crate::engine::types::OversizeKind>,
+    asked_client_mb: Option<usize>,
+    mem_ceiling_mb: Option<usize>,
+}
+
+/// Parses `GRANT <cpus> <mem> [cmem_host=<MB> alone=... asked_client=<MB> ceiling=<MB> ...]`.
 /// Unknown trailing key=value fields are ignored for additive wire compatibility.
-fn parse_grant_line(line: &str) -> Option<(Grant, usize)> {
+fn parse_grant_line(line: &str) -> Option<GrantReply> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     let ["GRANT", c, m, rest @ ..] = parts.as_slice() else {
         return None;
     };
     let cpus = c.parse().ok()?;
     let mem = m.parse().ok()?;
-    let cmem_host_mb = rest
-        .iter()
-        .filter_map(|f| f.split_once('='))
-        .find_map(|(k, v)| (k == "cmem_host").then(|| v.parse::<usize>().ok())?)
-        .unwrap_or(0);
-    Some((Grant { cpus, mem }, cmem_host_mb))
+    let mut cmem_host_mb = 0usize;
+    let mut alone_tag: Option<&str> = None;
+    let mut asked: Option<usize> = None;
+    let mut budget: Option<usize> = None;
+    let mut vm_asked: Option<usize> = None;
+    let mut vm_budget: Option<usize> = None;
+    let mut asked_client_mb: Option<usize> = None;
+    let mut mem_ceiling_mb: Option<usize> = None;
+
+    for (k, v) in rest.iter().filter_map(|f| f.split_once('=')) {
+        match k {
+            "cmem_host" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    cmem_host_mb = n;
+                }
+            }
+            "alone" => alone_tag = Some(v),
+            "asked" => asked = v.parse().ok(),
+            "budget" => budget = v.parse().ok(),
+            "vm_asked" => vm_asked = v.parse().ok(),
+            "vm_budget" => vm_budget = v.parse().ok(),
+            "asked_client" => asked_client_mb = v.parse().ok(),
+            "ceiling" => mem_ceiling_mb = v.parse::<usize>().ok().filter(|&c| c > 0),
+            _ => {}
+        }
+    }
+
+    let alone = match alone_tag {
+        Some("host") => Some(crate::engine::types::OversizeKind::HostMem {
+            asked_mb: asked?,
+            budget_mb: budget?,
+        }),
+        Some("vm") => Some(crate::engine::types::OversizeKind::ContainerVm {
+            asked_mb: vm_asked?,
+            budget_mb: vm_budget?,
+        }),
+        Some("both") => Some(crate::engine::types::OversizeKind::Both {
+            asked_host_mb: asked?,
+            host_budget_mb: budget?,
+            asked_vm_mb: vm_asked?,
+            vm_budget_mb: vm_budget?,
+        }),
+        _ => None,
+    };
+
+    Some(GrantReply {
+        grant: Grant { cpus, mem },
+        cmem_host_mb,
+        alone,
+        asked_client_mb,
+        mem_ceiling_mb,
+    })
 }
 
 /// Hard host memory cap (MB), or `0` when no memory was declared for the enforced domain.
 ///
 /// - On a Linux task slice (`sliced == true`), the slice encloses both the client and its
 ///   containers, so `--container-mem` counts as declared memory and the cap is
-///   `cap_mb(grant_mem + cmem_host_mb)`.
+///   `cap_mb(client_mem + cmem_host_mb)` (computed from what the job asked for, not a clamped
+///   grant).
 /// - Without a slice (`sliced == false`: macOS watchdog, or Linux without a task slice), the cap
 ///   enforces only the client's own process tree while containers get `--memory` via
-///   `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(grant_mem)` when client memory was
+///   `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(client_mem)` when client memory was
 ///   declared (and `0` otherwise).
+/// - When `ceiling_mb` is `Some(c)` (Linux cgroup hard ceiling), the cap is additionally bounded
+///   by `c`.
 fn hard_cap_mb(
     sliced: bool,
     client_mem_declared: bool,
-    grant_mem: usize,
+    client_mem: usize,
     cmem_host_mb: usize,
+    ceiling_mb: Option<usize>,
 ) -> usize {
-    if sliced {
-        let host_grant_mb = grant_mem.saturating_add(cmem_host_mb);
-        if (client_mem_declared || cmem_host_mb > 0) && host_grant_mb > 0 {
-            cap_mb(host_grant_mb)
+    let raw = if sliced {
+        let host_mb = client_mem.saturating_add(cmem_host_mb);
+        if (client_mem_declared || cmem_host_mb > 0) && host_mb > 0 {
+            cap_mb(host_mb)
         } else {
             0
         }
-    } else if client_mem_declared && grant_mem > 0 {
-        cap_mb(grant_mem)
+    } else if client_mem_declared && client_mem > 0 {
+        cap_mb(client_mem)
     } else {
         0
+    };
+    bound_by_ceiling(raw, ceiling_mb)
+}
+
+fn bound_by_ceiling(cap: usize, ceiling_mb: Option<usize>) -> usize {
+    match ceiling_mb {
+        Some(c) if c > 0 && cap > 0 => cap.min(c),
+        _ => cap,
     }
+}
+
+/// Hard memory cap (MB) for `NICELY_CONTAINER_ARGS --memory` when no task slice is active:
+/// `cap_mb(container_mem_mb)` when `--container-mem` was declared, else the client `cap`, bounded
+/// by any positive hard memory ceiling.
+fn container_cap_mb(
+    container_mem_mb: usize,
+    client_cap: usize,
+    ceiling_mb: Option<usize>,
+) -> usize {
+    let raw = if container_mem_mb > 0 {
+        cap_mb(container_mem_mb)
+    } else {
+        client_cap
+    };
+    bound_by_ceiling(raw, ceiling_mb)
 }
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
@@ -2058,6 +2206,19 @@ fn reconnect(
         eprintln!("nicely: the server went away while this task waited, and none came back: {err}");
         return Err(70);
     }
+}
+
+/// Exit code when the host cannot satisfy the request even alone (for example, it exceeds a Linux
+/// cgroup memory ceiling). Matches BSD `EX_UNAVAILABLE` (69).
+pub(crate) const EXIT_UNAVAILABLE: i32 = 69;
+
+fn unavailable(line: &str) -> i32 {
+    let msg = line
+        .trim()
+        .strip_prefix("ERR unavailable ")
+        .unwrap_or_else(|| line.trim());
+    eprintln!("nicely: refused: {msg}");
+    EXIT_UNAVAILABLE
 }
 
 fn refused(line: &str) -> i32 {

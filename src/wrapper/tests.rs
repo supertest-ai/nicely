@@ -825,36 +825,73 @@ fn scope_peak_helpers_locate_scope_read_peak_with_current_fallback_and_choose_hi
 
 #[test]
 fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
-    assert_eq!(
-        parse_grant_line("GRANT 4 1200\n"),
-        Some((Grant { cpus: 4, mem: 1200 }, 0))
-    );
+    let basic = |cpus, mem, cmem_host_mb| GrantReply {
+        grant: Grant { cpus, mem },
+        cmem_host_mb,
+        alone: None,
+        asked_client_mb: None,
+        mem_ceiling_mb: None,
+    };
+    assert_eq!(parse_grant_line("GRANT 4 1200\n"), Some(basic(4, 1200, 0)));
     assert_eq!(
         parse_grant_line("GRANT 4 1200 cmem_host=300\n"),
-        Some((Grant { cpus: 4, mem: 1200 }, 300))
+        Some(basic(4, 1200, 300))
     );
     assert_eq!(
         parse_grant_line("GRANT 4 1200 future=1 cmem_host=300\n"),
-        Some((Grant { cpus: 4, mem: 1200 }, 300))
+        Some(basic(4, 1200, 300))
+    );
+    assert_eq!(
+        parse_grant_line(
+            "GRANT 2 16000 alone=host asked=20000 budget=16000 asked_client=20000 ceiling=24000\n"
+        ),
+        Some(GrantReply {
+            grant: Grant {
+                cpus: 2,
+                mem: 16_000,
+            },
+            cmem_host_mb: 0,
+            alone: Some(crate::engine::types::OversizeKind::HostMem {
+                asked_mb: 20_000,
+                budget_mb: 16_000,
+            }),
+            asked_client_mb: Some(20_000),
+            mem_ceiling_mb: Some(24_000),
+        })
     );
     assert_eq!(parse_grant_line("ERR bad\n"), None);
 
     // Linux task slice (`sliced = true`): slice encloses client + containers, so --container-mem
-    // counts as declared memory and the cap is cap_mb(grant_mem + cmem_host).
-    assert_eq!(hard_cap_mb(true, false, 500, 0), 0);
-    assert_eq!(hard_cap_mb(true, true, 100, 0), cap_mb(100));
-    assert_eq!(hard_cap_mb(true, true, 100, 300), cap_mb(400));
-    assert_eq!(hard_cap_mb(true, false, 0, 300), cap_mb(300));
-    assert_eq!(hard_cap_mb(true, false, 100, 300), cap_mb(400));
+    // counts as declared memory and the cap is cap_mb(client_mem + cmem_host), bounded by any
+    // configured hard ceiling.
+    assert_eq!(hard_cap_mb(true, false, 500, 0, None), 0);
+    assert_eq!(hard_cap_mb(true, true, 100, 0, None), cap_mb(100));
+    assert_eq!(hard_cap_mb(true, true, 100, 300, None), cap_mb(400));
+    assert_eq!(hard_cap_mb(true, false, 0, 300, None), cap_mb(300));
+    assert_eq!(hard_cap_mb(true, false, 100, 300, None), cap_mb(400));
+    // Ceiling bounds slice cap when cap_mb(asked) exceeds ceiling, never below asked.
+    assert_eq!(hard_cap_mb(true, true, 20_000, 0, Some(24_000)), 24_000);
+    assert_eq!(hard_cap_mb(true, true, 12_000, 8_000, Some(24_000)), 24_000);
+    assert_eq!(hard_cap_mb(true, true, 20_000, 0, None), cap_mb(20_000));
 
     // Non-sliced (`sliced = false`: macOS watchdog, or Linux without a slice): enforcement covers
     // only the client's process tree while containers get `--memory` via NICELY_CONTAINER_ARGS,
-    // so the client cap stays cap_mb(grant_mem) when client memory was declared, and 0 otherwise.
-    assert_eq!(hard_cap_mb(false, false, 500, 0), 0);
-    assert_eq!(hard_cap_mb(false, true, 100, 0), cap_mb(100));
-    assert_eq!(hard_cap_mb(false, true, 100, 300), cap_mb(100));
-    assert_eq!(hard_cap_mb(false, false, 0, 300), 0);
-    assert_eq!(hard_cap_mb(false, false, 100, 300), 0);
+    // so the client cap stays cap_mb(client_mem) when client memory was declared, and 0 otherwise.
+    assert_eq!(hard_cap_mb(false, false, 500, 0, None), 0);
+    assert_eq!(hard_cap_mb(false, true, 100, 0, None), cap_mb(100));
+    assert_eq!(hard_cap_mb(false, true, 100, 300, None), cap_mb(100));
+    assert_eq!(hard_cap_mb(false, false, 0, 300, None), 0);
+    assert_eq!(hard_cap_mb(false, false, 100, 300, None), 0);
+    // Non-sliced client cap and container cap are both bounded by a positive ceiling, never by 0.
+    assert_eq!(hard_cap_mb(false, true, 1_800, 0, Some(2_000)), 2_000);
+    assert_eq!(hard_cap_mb(false, true, 1_800, 0, Some(0)), cap_mb(1_800));
+    assert_eq!(container_cap_mb(6_500, 0, Some(8_000)), 8_000);
+    assert_eq!(container_cap_mb(6_500, 0, None), cap_mb(6_500));
+    assert_eq!(container_cap_mb(0, 2_000, Some(2_000)), 2_000);
+    assert_eq!(
+        parse_grant_line("GRANT 1 1000 ceiling=0\n"),
+        Some(basic(1, 1000, 0))
+    );
 }
 
 #[test]
@@ -1053,6 +1090,30 @@ fn recorded_line_sets_client_only_iff_recorded_peak_excludes_containers() {
             "unsliced container_mem_mb={container_mem_mb} cmem_host_mb={cmem_host_mb} line={line:?}"
         );
     }
+}
+
+#[test]
+fn oversize_sliced_history_uses_unclamped_container_mem_when_client_fills_budget() {
+    // Oversize sliced Linux task: budget 16000 MB, asked 16000 MB client + 4000 MB container.
+    // The clamped grant fills the budget with client memory so reply.cmem_host_mb is 0, while
+    // container_mem_mb is 4000. History must still record the client's scope peak (1200 MB) with
+    // client_only = true rather than the combined slice peak (5000 MB) with client_only = false.
+    let reply = GrantReply {
+        grant: Grant {
+            cpus: 1,
+            mem: 16_000,
+        },
+        cmem_host_mb: 0,
+        alone: Some(crate::engine::types::OversizeKind::HostMem {
+            asked_mb: 20_000,
+            budget_mb: 16_000,
+        }),
+        asked_client_mb: Some(16_000),
+        mem_ceiling_mb: Some(24_000),
+    };
+    let (mb, client_only) = history_for_run(true, &reply, 4_000, 5_000, 1_200, false, 24_000);
+    assert_eq!(mb, 1_200);
+    assert!(client_only);
 }
 
 fn clean_run(workers: usize, mb: u64, dur_ms: u64) -> history::Run {

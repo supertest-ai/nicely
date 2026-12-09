@@ -21,7 +21,11 @@ until it exits:
   memory is charged what its history measured, with no memory limit, since a measurement can miss
   its real work (a `docker build` measures only the client).
   The limits hold for everything in the slice: the task's own processes, and containers it starts
-  with `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`). The task's history
+  with `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`). For an oversize job
+  running alone (see [Oversize jobs](#oversize-jobs-running-alone-grace-draining-and-ceiling-refusal)),
+  the cap uses what the job **asked** for at its lowest width rather than the clamped host booking,
+  and on a Linux slice is additionally bounded by the host's hard cgroup memory ceiling if one is
+  configured. The task's history
   reads the slice's `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
   exits the wrapper stops the slice, and anything still running in it. If the wrapper disconnects
   uncleanly (for example `SIGKILL`), the server kills and stops that task's slice immediately without
@@ -209,6 +213,48 @@ only when waiting for running `nicely` work to end could actually make the head 
   usage in `nicely status`, `nicely top`, and periodic `NICELY_WAIT_EVERY` reminders, and resumes
   normal head admission as soon as available memory recovers.
 
+### Oversize jobs: running alone, grace draining, and ceiling refusal
+
+A job is **oversize** when its lowest-width booking exceeds what the machine can ever budget for it:
+either the host memory budget (`mem_budget_mb`), or on macOS the container VM budget. An oversize job
+must neither starve forever nor silently block the whole queue from the moment it arrives:
+
+- **Admission and exclusivity:** An oversize job waits until no other `nicely` task, pending kill,
+  or live lease holds anything on the machine, then runs **alone** at its lowest width. Host-oversize
+  jobs ignore `mem_avail` and memory pressure once the machine is clear (a container-VM-only oversize
+  job whose host booking still fits inside `mem_budget_mb` continues to respect host `mem_avail` so
+  it does not bypass outside host memory usage). While running alone, the job's host booking is
+  recorded as the full `mem_budget_mb` and every other task or lease queues normally behind it.
+- **Warning and status text:** At grant time the wrapper prints a clear warning on stderr naming what
+  the job asked for at its lowest width, the machine's budget, and that it is running alone. While
+  queued, `nicely status`, `nicely top`, and `WAIT` reminders use the same description.
+- **Grace period and draining (starvation prevention):** While an oversize job waits within
+  `NICELY_ALONE_GRACE_S` (default `600` s; configurable via `--alone-grace`, `NICELY_ALONE_GRACE_S`,
+  or `alone_grace_s` in `config.toml`), it follows the non-blocking rule above so smaller jobs keep
+  running, and status shows the remaining grace countdown. Once it has waited `NICELY_ALONE_GRACE_S`,
+  it becomes a **draining** head (`draining for an oversize job`): the server admits no new tasks or
+  backfills and caps lease growth at zero until everything running finishes, then runs the oversize
+  job alone.
+- **Caps and watchdog:** A job is never killed for exceeding a booking the machine could not hold.
+  When running alone, its client memory cap (`hard_cap_mb`, macOS watchdog, and Linux scope) and its
+  container `--memory` flag are computed from what it **asked** for at its lowest width
+  (`cap_mb(asked)`), not from the clamped grant. On Linux with a hard cgroup memory ceiling, those
+  caps (slice `MemoryMax`, scope/watchdog cap, and `NICELY_CONTAINER_ARGS --memory`) are
+  additionally bounded by that ceiling.
+- **Hard-ceiling hosts (Linux refusal):** On a Linux host with a hard cgroup v2 `memory.max` ceiling
+  (where the default budget is 75% of `min(physical RAM, ceiling)`), the server also checks the
+  lowest-width host booking against the ceiling itself:
+  - If it **exceeds the ceiling**, running alone would OOM-kill for certain. The server refuses the
+    request immediately (`ERR unavailable <message>`) and the wrapper exits `69` (`EX_UNAVAILABLE`)
+    with a message naming what was asked and the ceiling.
+  - If it exceeds the 75% budget but **fits under the ceiling**, it runs alone as above.
+  - macOS and uncapped Linux hosts always run alone and never refuse.
+- **Version skew:** The extra `GRANT` fields (`alone`, `asked_client_mb`, `mem_ceiling_mb`) are
+  additive `key=value` tokens that older wrappers ignore. If an older wrapper receives
+  `ERR unavailable <message>` from a newer server, it hits its existing refusal path (prints
+  `nicely: refused: ...` and exits `70`) instead of hanging; compatible wrappers also hand off to
+  the running server's binary when available.
+
 ### Runs and priority classes
 
 - **Runs (`--sched group`):** Every `moon run` (or shared `NICELY_GROUP`) forms a run. Runs finish
@@ -258,10 +304,12 @@ only when waiting for running `nicely` work to end could actually make the head 
   - **With a container VM budget (macOS with a reachable Docker/Colima Linux VM):** the server sets
     a second admission budget equal to 75% of the VM's `MemTotal` (leaving 25% for `dockerd`, the
     VM kernel, and page cache). Because VM memory is host RAM in the end, a `--container-mem` task
-    books **both** budgets: `client + cmem` against the host budget (clamped to `mem_budget_mb` if
-    oversize) and `cmem` against the VM budget (`reserved + cmem ≤ container_budget`, with a
-    lone-oversize rule so a task above the VM budget runs alone instead of deadlocking). Waiting on
-    host memory records `wait_by.mem`; waiting on the VM budget records `wait_by.container_mem`.
+    books **both** budgets: `client + cmem` against the host budget and `cmem` against the VM budget
+    (`reserved + cmem ≤ container_budget`). A task whose `--container-mem` exceeds the VM budget
+    follows the unified [run-alone rule](#oversize-jobs-running-alone-grace-draining-and-ceiling-refusal)
+    (waiting for all tasks and leases, not just other container tasks, with the same grace period
+    and draining, and sizing container `--memory` from what it asked for). Waiting on host memory
+    records `wait_by.mem`; waiting on the VM budget records `wait_by.container_mem`.
   - **Without a container VM budget (Linux always; macOS when Docker is absent or switched off):**
     `--container-mem` books the host budget only (`client + cmem`), using the same host clamping,
     `mem_reserved_mb`, EASY/group timelines, and `wait_by.mem` rules.

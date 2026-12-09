@@ -27,6 +27,26 @@ pub(super) fn plan_fifo_walk(
         match q {
             QueueId::Task(tid) => {
                 let t = &w.tasks[&tid];
+                if container_vm_ready(w, t) {
+                    let lb = lowest_booking(w, t, PolicyBounds::Fifo);
+                    if let Some(kind) = lb.oversize {
+                        if try_run_alone(
+                            w,
+                            t,
+                            PolicyBounds::Fifo,
+                            lb,
+                            &queue[idx + 1..],
+                            room,
+                            plan,
+                        ) {
+                            *grow_cap_mc = Some(0);
+                            return;
+                        }
+                        plan.blocked
+                            .insert(tid, oversize_blocked_reason(w, t, lb, kind, *room));
+                        continue;
+                    }
+                }
                 let inp = task_decide_input(
                     w,
                     t,
@@ -62,6 +82,8 @@ pub(super) fn plan_fifo_walk(
                         ctx,
                         ahead_of: None,
                         past_head: None,
+                        alone: None,
+                        asked_client_mb: None,
                     });
                 } else {
                     let (need_cpus, need_host_mem) = pool::fifo_clamped(&inp).map_or(
@@ -112,6 +134,9 @@ pub(super) fn plan_fifo_walk(
                     });
                     for &later in &queue[idx + 1..] {
                         if let QueueId::Task(ltid) = later {
+                            if oversize_block(w, ltid, PolicyBounds::Fifo, *room, plan) {
+                                continue;
+                            }
                             let b = held_reason(w, q, ltid, "waits behind the head (FIFO)".into());
                             plan.blocked.insert(ltid, b);
                         }
@@ -149,6 +174,9 @@ pub(super) fn plan_fifo_walk(
                     });
                     for &later in &queue[idx + 1..] {
                         if let QueueId::Task(ltid) = later {
+                            if oversize_block(w, ltid, PolicyBounds::Fifo, *room, plan) {
+                                continue;
+                            }
                             let b = held_reason(w, q, ltid, "waits behind the head (FIFO)".into());
                             plan.blocked.insert(ltid, b);
                         }
@@ -201,6 +229,22 @@ pub(super) fn plan_easy_walk(
     // as releasing before a reservation unless they already exited (ADR §3: if a lease holds tokens
     // so the head cannot fit even after all running tasks end, no backfill or Grow is allowed!).
     while let Some((&head, tail)) = rest.split_first() {
+        if let QueueId::Task(tid) = head {
+            let t = &w.tasks[&tid];
+            if container_vm_ready(w, t) {
+                let lb = lowest_booking(w, t, PolicyBounds::EasyOrGroup);
+                if let Some(kind) = lb.oversize {
+                    if try_run_alone(w, t, PolicyBounds::EasyOrGroup, lb, tail, room, plan) {
+                        *grow_cap_mc = Some(0);
+                        return;
+                    }
+                    plan.blocked
+                        .insert(tid, oversize_blocked_reason(w, t, lb, kind, *room));
+                    rest = tail;
+                    continue;
+                }
+            }
+        }
         let head_credit_mc = match head {
             QueueId::Task(tid) if w.tasks[&tid].want.class == PriorityClass::Interactive => {
                 w.reserve_mc()
@@ -400,6 +444,9 @@ pub(super) fn plan_easy_walk(
             }
             for &later in tail {
                 if let QueueId::Task(ltid) = later {
+                    if oversize_block(w, ltid, PolicyBounds::EasyOrGroup, *room, plan) {
+                        continue;
+                    }
                     let lt = &w.tasks[&ltid];
                     let inp = task_decide_input(
                         w,
@@ -482,6 +529,8 @@ pub(super) fn plan_easy_walk(
                         ctx,
                         ahead_of: None,
                         past_head: None,
+                        alone: None,
+                        asked_client_mb: None,
                     });
                 }
                 QueueId::Lease(lid) => {
@@ -573,6 +622,9 @@ pub(super) fn plan_easy_walk(
             };
             match cand {
                 QueueId::Task(tid) => {
+                    if oversize_block(w, tid, PolicyBounds::EasyOrGroup, *room, plan) {
+                        continue;
+                    }
                     let t = &w.tasks[&tid];
                     let cand_cmem_vm = w.cmem_vm_for(t);
                     let inp_wide = task_decide_input(
@@ -694,6 +746,8 @@ pub(super) fn plan_easy_walk(
                             ctx,
                             ahead_of: Some(head),
                             past_head: past.then_some(head),
+                            alone: None,
+                            asked_client_mb: None,
                         });
                     } else {
                         let gd = guards
