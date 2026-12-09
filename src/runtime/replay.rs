@@ -988,4 +988,45 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn events_jsonl_replay_reconstructs_dynamic_host_budget_from_server_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-2026-12.jsonl");
+        let lines = [
+            serde_json::json!({
+                "t": 1_700_000_000_000u64, "kind": "server_start",
+                "version": "0.8.11", "protocol": 1, "pid": 42, "sched": "group",
+                "charge_rule": "v1_peak", "feedback": false, "reserve": 1, "baseline": 0.0,
+                "mem_budget_mb": 12000, "mem_phys_mb": 16000,
+                "cpus_nominal": 8, "cpus_pool": 8, "pool_reason": "nominal",
+                "governed_share_floor": 4, "idle_exit_s": 600,
+                "shrink_dwell": 5, "grow_dwell": 15, "band": 2, "ema_alpha": 0.095
+            }),
+            serde_json::json!({
+                "t": 1_700_000_001_000u64, "kind": "sample",
+                "cpus_nominal": 8, "cpus_pool": 8, "mem_budget_mb": 5856,
+                "container_vm_mem_mb": 8192, "container_budget_mb": 6144, "container_reserved_mb": 0,
+                "cores_busy": 0.0, "cores_ours": 0.0, "cores_yielding": 0.0,
+                "mem_avail_mb": 16000, "mem_backstop": false, "load1": 0.5, "pressure": "normal"
+            }),
+            serde_json::json!({
+                "t": 1_700_000_005_000u64, "kind": "task",
+                "run": "r", "task": "a", "group": "g1", "class": "gate",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 7000,
+                "width": 1, "wait_ms": 0, "duration_ms": 3000, "start_ms": 1_700_000_002_000u64,
+                "est_ms": 3000, "cpu_ms": 1000, "exit": 0, "peak_mb": 500
+            }),
+        ];
+        let body: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        std::fs::write(&ev_path, body).unwrap();
+
+        let (header, packets, _) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        assert_eq!(header.config.mem_phys_mb, Some(16_000));
+        assert!(!header.config.mem_budget_explicit);
+
+        let (final_state, _) = engine::replay(&header, &packets);
+        assert_eq!(final_state.world.mem_budget_mb(), 5_856);
+        final_state.world.check_invariants().unwrap();
+    }
 }

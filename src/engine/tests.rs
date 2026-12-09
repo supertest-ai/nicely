@@ -2122,3 +2122,355 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
         serde_json::to_string(&live_outputs).unwrap()
     );
 }
+
+fn want_frame_mem(min: usize, max: usize, class: PriorityClass, mem_fixed: usize) -> ClientFrame {
+    let mut f = want_frame(min, max, class, None);
+    if let ClientFrame::Want(ref mut w) = f {
+        w.want.mem_fixed = mem_fixed;
+    }
+    f
+}
+
+#[test]
+fn host_default_mem_budget_follows_container_vm_and_replays_deterministically() {
+    let mut cfg = EngineConfig::new(8, 12_000);
+    cfg.sched = SchedMode::Group;
+    cfg.mem_phys_mb = Some(16_000);
+    cfg.mem_budget_explicit = false;
+    cfg.initial_mem_avail_mb = 16_000;
+    cfg.container_vm_mem_mb = None;
+    let start_wall = 1_700_000_000_000;
+    let header = crate::engine::types::ServerStartHeader {
+        trace_schema_version: TRACE_SCHEMA_VERSION,
+        scheduler_version: cfg.version.clone(),
+        charge_rule: cfg.charge_rule,
+        start_wall_ms: start_wall,
+        config: cfg,
+    };
+    let mut s = EngineState::from_header(&header);
+    let mut packets = Vec::new();
+    let mut live_outputs = Vec::new();
+    let mut seq = 0u64;
+    let mut push = |s: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+        seq += 1;
+        let pkt = WirePacket {
+            seq,
+            batch_id: seq,
+            mono_ms,
+            wall_ms: start_wall + mono_ms,
+            kind,
+        };
+        let eff = step(s, &pkt);
+        s.world.check_invariants().unwrap();
+        packets.push(pkt);
+        live_outputs.push(eff.clone());
+        eff
+    };
+
+    // Initial tick emits server_start with mem_phys_mb and default mem_budget_mb (12000).
+    let tick0 = push(&mut s, 0, WireKind::Tick);
+    let start_rec = tick0
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::ServerStart(r) => Some(r),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("server_start emitted");
+    assert_eq!(start_rec.mem_budget_mb, 12_000);
+    assert_eq!(start_rec.mem_phys_mb, Some(16_000));
+    assert_eq!(start_rec.mem_budget_explicit, None);
+
+    // Task 1 (10000 MB) fits in the 12000 MB budget before any VM appears.
+    push(
+        &mut s,
+        10,
+        WireKind::ConnOpened {
+            conn: ConnId(1),
+            peer: None,
+        },
+    );
+    let e1 = push(
+        &mut s,
+        20,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: want_frame_mem(1, 1, PriorityClass::Gate, 10_000),
+        },
+    );
+    assert!(e1.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(1),
+            frame: ServerFrame::GrantTask { mem_mb: 10_000, .. }
+        }
+    )));
+
+    // VM appears (8192 MB) -> default host budget drops to 3/4 * (16000 - 8192) = 5856 MB.
+    // Existing Task 1 (10000 MB) keeps running via involuntary host memory debt.
+    let op1 = tick0
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("sample op");
+    push(
+        &mut s,
+        1_000,
+        WireKind::Sampled {
+            op: op1,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc: 0,
+                ours_mc: 0,
+                yielding_mc: 0,
+                per_root: Vec::new(),
+                mem_avail_mb: 16_000,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: Some(8_192),
+                mem_pressure: false,
+                pressure_label: "normal".into(),
+                load1: 0.0,
+                psi_cpu_pct: None,
+                run_liveness: Vec::new(),
+            },
+        },
+    );
+    assert_eq!(s.world.mem_budget_mb(), 5_856);
+    assert_eq!(s.world.reserved_mem_mb(), 10_000);
+    assert_eq!(s.world.mem_debt_mb, 4_144);
+    assert_eq!(s.world.free_mem_mb(), 0);
+
+    // Task 2 (1000 MB) must wait while reserved > shrunk budget.
+    push(
+        &mut s,
+        1_010,
+        WireKind::ConnOpened {
+            conn: ConnId(2),
+            peer: None,
+        },
+    );
+    let e2 = push(
+        &mut s,
+        1_020,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: want_frame_mem(1, 1, PriorityClass::Gate, 1_000),
+        },
+    );
+    assert!(!e2.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(2),
+            frame: ServerFrame::GrantTask { .. }
+        }
+    )));
+    assert_eq!(
+        s.world.tasks[&TaskId(2)].last_blocked.as_ref().map(|b| b.0),
+        Some(crate::engine::types::BlockReason::Mem)
+    );
+
+    // Task 1 finishes -> debt repays to 0, Task 2 (1000 MB) starts.
+    push(
+        &mut s,
+        1_100,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    let e_rel = push(&mut s, 1_110, WireKind::ConnClosed { conn: ConnId(1) });
+    assert!(e_rel.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(2),
+            frame: ServerFrame::GrantTask { mem_mb: 1_000, .. }
+        }
+    )));
+    assert_eq!(s.world.mem_debt_mb, 0);
+
+    // Task 3 (6000 MB) would have fit in the original 12000 MB budget (12000 - 1000 = 11000),
+    // but must wait under the lowered 5856 MB budget (free = 4856).
+    push(
+        &mut s,
+        1_120,
+        WireKind::ConnOpened {
+            conn: ConnId(3),
+            peer: None,
+        },
+    );
+    let e3 = push(
+        &mut s,
+        1_130,
+        WireKind::Frame {
+            conn: ConnId(3),
+            frame: want_frame_mem(1, 1, PriorityClass::Gate, 6_000),
+        },
+    );
+    assert!(!e3.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(3),
+            frame: ServerFrame::GrantTask { .. }
+        }
+    )));
+
+    // VM shrinks to 4096 MB -> host budget rises to 3/4 * (16000 - 4096) = 8928 MB -> Task 3 starts!
+    let tick2 = push(&mut s, 2_000, WireKind::Tick);
+    let op2 = tick2
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("second sample op");
+    let e_grow = push(
+        &mut s,
+        2_050,
+        WireKind::Sampled {
+            op: op2,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc: 0,
+                ours_mc: 0,
+                yielding_mc: 0,
+                per_root: Vec::new(),
+                mem_avail_mb: 16_000,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: Some(4_096),
+                mem_pressure: false,
+                pressure_label: "normal".into(),
+                load1: 0.0,
+                psi_cpu_pct: None,
+                run_liveness: Vec::new(),
+            },
+        },
+    );
+    assert_eq!(s.world.mem_budget_mb(), 8_928);
+    assert!(e_grow.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(3),
+            frame: ServerFrame::GrantTask { mem_mb: 6_000, .. }
+        }
+    )));
+
+    // VM goes away -> host budget returns to 12000 MB.
+    let tick3 = push(&mut s, 3_000, WireKind::Tick);
+    let op3 = tick3
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("third sample op");
+    push(
+        &mut s,
+        3_050,
+        WireKind::Sampled {
+            op: op3,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc: 0,
+                ours_mc: 0,
+                yielding_mc: 0,
+                per_root: Vec::new(),
+                mem_avail_mb: 16_000,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: None,
+                mem_pressure: false,
+                pressure_label: "normal".into(),
+                load1: 0.0,
+                psi_cpu_pct: None,
+                run_liveness: Vec::new(),
+            },
+        },
+    );
+    assert_eq!(s.world.mem_budget_mb(), 12_000);
+
+    // Deterministic replay reproduces exact state and outputs byte-for-byte.
+    let (replayed_state, replayed_outputs) = replay(&header, &packets);
+    assert_eq!(replayed_state, s);
+    assert_eq!(
+        serde_json::to_string(&replayed_outputs).unwrap(),
+        serde_json::to_string(&live_outputs).unwrap()
+    );
+}
+
+#[test]
+fn explicit_mem_budget_stays_fixed_when_container_vm_changes() {
+    let mut cfg = EngineConfig::new(8, 10_000);
+    cfg.sched = SchedMode::Group;
+    cfg.mem_phys_mb = Some(16_000);
+    cfg.mem_budget_explicit = true;
+    cfg.initial_mem_avail_mb = 16_000;
+    cfg.container_vm_mem_mb = None;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let tick0 = send(&mut s, &mut seq, WireKind::Tick);
+    let start_rec = tick0
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::ServerStart(r) => Some(r),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("server_start emitted");
+    assert_eq!(start_rec.mem_budget_mb, 10_000);
+    assert_eq!(start_rec.mem_budget_explicit, Some(true));
+
+    let op = tick0
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("sample op");
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Sampled {
+            op,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc: 0,
+                ours_mc: 0,
+                yielding_mc: 0,
+                per_root: Vec::new(),
+                mem_avail_mb: 16_000,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: Some(8_192),
+                mem_pressure: false,
+                pressure_label: "normal".into(),
+                load1: 0.0,
+                psi_cpu_pct: None,
+                run_liveness: Vec::new(),
+            },
+        },
+    );
+    // Explicit budget never changes when VM appears.
+    assert_eq!(s.world.mem_budget_mb(), 10_000);
+
+    // A 9000 MB task still fits (would have been gated if budget had dropped to 5856 MB).
+    let eff = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_frame_mem(1, 1, PriorityClass::Gate, 9_000),
+    );
+    assert!(eff.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(1),
+            frame: ServerFrame::GrantTask { mem_mb: 9_000, .. }
+        }
+    )));
+    s.world.check_invariants().unwrap();
+}

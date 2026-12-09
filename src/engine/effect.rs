@@ -129,6 +129,13 @@ pub struct ServerStartRecord {
     pub reserve: usize,
     pub baseline: f64,
     pub mem_budget_mb: usize,
+    /// Host physical RAM (MB) at server start (used by replay when the default host budget tracks
+    /// `container_vm_mem_mb`; omitted when unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_phys_mb: Option<usize>,
+    /// `Some(true)` when `--mem-budget` was set explicitly on the CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_budget_explicit: Option<bool>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_cgroup: Option<String>,
@@ -820,6 +827,8 @@ pub fn project_effects(
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,
+                mem_phys_mb: None,
+                mem_budget_explicit: None,
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
                 container_budget_mb,

@@ -512,6 +512,10 @@ pub struct WorldState {
     /// Involuntary millicore debt (from pool shrinks, burst ratchets, or legacy task-borrow
     /// upgrades). Excluded from spendable capacity and repaid first.
     pub debt_mc: u64,
+    /// Involuntary host-memory overshoot booked only when a live budget refresh shrinks below
+    /// already-running reservations; repaid as tasks finish.
+    #[serde(default)]
+    pub mem_debt_mb: usize,
     /// Involuntary container-memory overshoot booked only when a budget refresh shrinks below
     /// already-running tasks; repaid as tasks finish.
     #[serde(default)]
@@ -552,6 +556,7 @@ impl WorldState {
             next_op_id: 1,
             pool_cpus,
             debt_mc: 0,
+            mem_debt_mb: 0,
             container_mem_debt_mb: 0,
             ctl,
             machine,
@@ -627,6 +632,11 @@ impl WorldState {
             .filter_map(|t| t.grant.map(|g| g.mem))
             .chain(self.pending_task_cancellations().map(|(_, mem, _)| mem))
             .sum()
+    }
+
+    /// Current host memory budget (MB).
+    pub fn mem_budget_mb(&self) -> usize {
+        self.config.mem_budget_mb
     }
 
     /// Free memory available for new grants (MB), respecting memory backstop and OS available RAM.

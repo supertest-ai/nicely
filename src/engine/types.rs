@@ -230,6 +230,13 @@ pub struct EngineConfig {
     pub queue_aware_growth: bool,
     pub baseline: f64,
     pub mem_budget_mb: usize,
+    /// Host physical RAM (MB) discovered at server start, used to recompute the default host
+    /// memory budget when `container_vm_mem_mb` changes (`None` when fixed / legacy trace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_phys_mb: Option<usize>,
+    /// True when `--mem-budget` was passed explicitly on the CLI so the host budget stays fixed.
+    #[serde(default)]
+    pub mem_budget_explicit: bool,
     #[serde(default)]
     pub initial_mem_avail_mb: usize,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
@@ -266,6 +273,8 @@ impl EngineConfig {
             queue_aware_growth: false,
             baseline: 0.0,
             mem_budget_mb,
+            mem_phys_mb: None,
+            mem_budget_explicit: false,
             initial_mem_avail_mb: mem_budget_mb,
             mem_ceiling_cgroup: None,
             mem_ceiling_mb: None,
