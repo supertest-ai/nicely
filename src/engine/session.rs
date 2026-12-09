@@ -510,6 +510,7 @@ mod tests {
                     model: vec![],
                     wait_updates: false,
                     container_mem_mb: 0,
+                    container_mem_per_worker_mb: 0,
                 })),
             }),
             "0.5.0",

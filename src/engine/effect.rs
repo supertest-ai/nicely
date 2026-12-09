@@ -228,6 +228,8 @@ pub struct TaskRecord {
     #[serde(default)]
     pub container_mem_mb: usize,
     #[serde(default)]
+    pub container_mem_per_worker_mb: usize,
+    #[serde(default)]
     pub container_mem_host_mb: usize,
     pub est_ms: u64,
     pub est_mem_mb: Option<usize>,
@@ -359,6 +361,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         mem_per_worker_mb: t.want.want.mem_per_worker,
         mem_fixed_mb: t.want.want.mem_fixed,
         container_mem_mb: t.want.container_mem_mb,
+        container_mem_per_worker_mb: t.want.container_mem_per_worker_mb,
         container_mem_host_mb: t.cmem_host_mb,
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
@@ -537,6 +540,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             cpus,
             mem,
             container_mem_mb: (t.want.container_mem_mb > 0).then_some(t.want.container_mem_mb),
+            container_mem_per_worker_mb: (t.want.container_mem_per_worker_mb > 0)
+                .then_some(t.want.container_mem_per_worker_mb),
             peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
             cpu_ms,
             cores: cpu_ms
@@ -1323,6 +1328,7 @@ mod tests {
                 wait_updates: false,
                 thread: thread.map(str::to_string),
                 container_mem_mb: 0,
+                container_mem_per_worker_mb: 0,
             },
             arrival_mono_ms,
             arrival_wall_ms: 1_700_000_000_000,

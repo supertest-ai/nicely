@@ -472,6 +472,10 @@ pub fn convert_events_jsonl_to_trace(
                 ev.v.get("container_mem_mb")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0) as usize;
+            let container_mem_per_worker_mb =
+                ev.v.get("container_mem_per_worker_mb")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as usize;
             let class =
                 ev.v.get("class")
                     .and_then(|x| x.as_str())
@@ -556,6 +560,7 @@ pub fn convert_events_jsonl_to_trace(
                         model: Vec::new(),
                         wait_updates: false,
                         container_mem_mb,
+                        container_mem_per_worker_mb,
                     })),
                 },
             ));
@@ -855,6 +860,7 @@ mod tests {
                         model: Vec::new(),
                         wait_updates: false,
                         container_mem_mb: 0,
+                        container_mem_per_worker_mb: 0,
                     })),
                 },
             },
@@ -1018,6 +1024,14 @@ mod tests {
                 "width": 1, "wait_ms": 0, "duration_ms": 3000, "start_ms": 1_700_000_002_000u64,
                 "est_ms": 3000, "cpu_ms": 1000, "exit": 0, "peak_mb": 500
             }),
+            serde_json::json!({
+                "t": 1_700_000_009_000u64, "kind": "task",
+                "run": "r", "task": "b", "group": "g2", "class": "gate",
+                "cpus_min": 1, "cpus_max": 8, "mem_per_worker_mb": 100, "mem_fixed_mb": 200,
+                "container_mem_mb": 300, "container_mem_per_worker_mb": 600,
+                "width": 8, "wait_ms": 0, "duration_ms": 3000, "start_ms": 1_700_000_006_000u64,
+                "est_ms": 3000, "cpu_ms": 2000, "exit": 0, "peak_mb": 500
+            }),
         ];
         let body: String = lines.iter().map(|v| format!("{v}\n")).collect();
         std::fs::write(&ev_path, body).unwrap();
@@ -1041,6 +1055,35 @@ mod tests {
                 }
             )),
             "expected full 7000 MB client + 2000 MB cmem_host under fixed 12000 MB budget: {effects:?}"
+        );
+        // Task `b` carries container_mem_per_worker_mb=600 through events conversion and books
+        // client(8)=1000 MB + C(8)=300+600*8=5100 MB (fits 6144 MB VM and 12000 MB host).
+        assert!(
+            packets.iter().any(|p| matches!(
+                &p.kind,
+                WireKind::Frame {
+                    frame: ClientFrame::Want(w),
+                    ..
+                } if w.task == "b"
+                    && w.container_mem_mb == 300
+                    && w.container_mem_per_worker_mb == 600
+            )),
+            "expected converted WantFrame for task b to carry container_mem_per_worker_mb=600"
+        );
+        assert!(
+            effects.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    frame: crate::engine::wire::ServerFrame::GrantTask {
+                        cpus: 8,
+                        mem_mb: 1_000,
+                        cmem_host_mb: 5_100,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "expected task b replay grant with client 1000 MB + C(8) 5100 MB: {effects:?}"
         );
     }
 }

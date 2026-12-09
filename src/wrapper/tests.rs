@@ -1066,7 +1066,7 @@ fn recorded_line_sets_client_only_iff_recorded_peak_excludes_containers() {
         );
         let line = record_line(
             mb,
-            history_client_only(true, container_mem_mb, cmem_host_mb),
+            history_client_only(true, container_mem_mb > 0, cmem_host_mb),
         );
         assert_eq!(
             line.split_whitespace().last() == Some("client_only"),
@@ -1076,13 +1076,13 @@ fn recorded_line_sets_client_only_iff_recorded_peak_excludes_containers() {
     }
 
     // Without a Linux task slice, `history_peak_mb` records the process-tree peak, which excludes
-    // containers. The written line ends with `client_only` when `--container-mem` was declared.
+    // containers. The written line ends with `client_only` when container memory was declared.
     for (container_mem_mb, cmem_host_mb) in [(200, 200), (200, 0), (0, 0)] {
         let mb = history_peak_mb(false, cmem_host_mb, process_tree_peak, 0, false, 1000, 300);
         assert_eq!(mb, process_tree_peak);
         let line = record_line(
             mb,
-            history_client_only(false, container_mem_mb, cmem_host_mb),
+            history_client_only(false, container_mem_mb > 0, cmem_host_mb),
         );
         assert_eq!(
             line.split_whitespace().last() == Some("client_only"),
@@ -1113,6 +1113,37 @@ fn oversize_sliced_history_uses_unclamped_container_mem_when_client_fills_budget
     };
     let (mb, client_only) = history_for_run(true, &reply, 4_000, 5_000, 1_200, false, 24_000);
     assert_eq!(mb, 1_200);
+    assert!(client_only);
+}
+
+#[test]
+fn oversize_per_worker_container_mem_uses_unclamped_cmem_for_caps_and_history() {
+    // Oversize task with --cpus 4 --mem 500M --container-mem 1000M --container-mem-per-worker 1000M
+    // on a 4000 MB budget / 8000 MB ceiling: lowest booking is 500 + (1000 + 1000*4) = 5500 MB,
+    // clamped grant is client 500 MB + cmem_host 3500 MB (or 0 when client fills budget).
+    let reply = GrantReply {
+        grant: Grant { cpus: 4, mem: 500 },
+        cmem_host_mb: 3_500,
+        alone: Some(crate::engine::types::OversizeKind::HostMem {
+            asked_mb: 5_500,
+            budget_mb: 4_000,
+        }),
+        asked_client_mb: Some(500),
+        mem_ceiling_mb: Some(8_000),
+    };
+    let declared_cmem = container_mem_at(1_000, 1_000, reply.grant.cpus);
+    let (cap_client, cap_cmem) = effective_grant_mem(&reply, declared_cmem);
+    assert_eq!((cap_client, cap_cmem), (500, 5_000));
+    assert_eq!(
+        hard_cap_mb(true, true, cap_client, cap_cmem, reply.mem_ceiling_mb),
+        8_000 // cap_mb(5500) = 8250, bounded by ceiling 8000
+    );
+    assert_eq!(
+        container_cap_mb(cap_cmem, 0, reply.mem_ceiling_mb),
+        cap_mb(5_000) // 7500 <= 8000 ceiling
+    );
+    let (mb, client_only) = history_for_run(true, &reply, declared_cmem, 4_800, 420, false, 8_000);
+    assert_eq!(mb, 420);
     assert!(client_only);
 }
 
@@ -1531,8 +1562,9 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
     };
     let steep_runs = [clean_run(4, 1600, 10_000), clean_run(8, 3200, 10_000)];
     let (steep_sized, _) = sized(steep_decl, &steep_runs, false);
-    let below = fallback_grant(&steep_sized, &steep_decl, 1);
+    let (below, below_cmem) = fallback_grant(&steep_sized, &steep_decl, 200, 400, 1);
     assert_eq!(below.cpus, 1);
+    assert_eq!(below_cmem, 600);
     assert!(
         below.mem >= booking(steep_decl, 1),
         "fallback below lo dropped under declared: {below:?}"
@@ -1548,8 +1580,9 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
     };
     let flat_runs = [clean_run(2, 2000, 10_000), clean_run(4, 2000, 10_000)];
     let (flat_sized, _) = sized(flat_decl, &flat_runs, false);
-    let above_flat = fallback_grant(&flat_sized, &flat_decl, 16);
+    let (above_flat, above_flat_cmem) = fallback_grant(&flat_sized, &flat_decl, 300, 500, 16);
     assert_eq!(above_flat.cpus, 16);
+    assert_eq!(above_flat_cmem, 300 + 500 * 16);
     assert!(
         above_flat.mem >= booking(flat_decl, 16),
         "fallback above hi (flat fit) dropped under declared: {above_flat:?}"
@@ -1565,8 +1598,9 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
     };
     let cross_runs = [clean_run(4, 2000, 10_000), clean_run(6, 2000, 10_000)];
     let (cross_sized, _) = sized(cross_decl, &cross_runs, false);
-    let above_cross = fallback_grant(&cross_sized, &cross_decl, 12);
+    let (above_cross, above_cross_cmem) = fallback_grant(&cross_sized, &cross_decl, 0, 250, 12);
     assert_eq!(above_cross.cpus, 12);
+    assert_eq!(above_cross_cmem, 250 * 12);
     assert!(
         above_cross.mem >= booking(cross_decl, 12),
         "fallback above hi (crossing secant) dropped under declared: {above_cross:?}"
@@ -1582,10 +1616,42 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
     };
     let growing_runs = [clean_run(2, 800, 10_000), clean_run(4, 1600, 10_000)];
     let (growing_sized, _) = sized(small_decl, &growing_runs, false);
-    let above_growing = fallback_grant(&growing_sized, &small_decl, 8);
+    let (above_growing, above_growing_cmem) = fallback_grant(&growing_sized, &small_decl, 0, 0, 8);
     assert_eq!(above_growing.cpus, 8);
+    assert_eq!(above_growing_cmem, 0);
     assert!(above_growing.mem >= booking(growing_sized, 8));
     assert!(above_growing.mem > booking(small_decl, 8));
+}
+
+#[test]
+fn container_mem_per_worker_composes_linear_cap_and_client_only_history() {
+    // Evaluate C(w) = Cfix + Cpw*w across widths (both Cpw-only and Cfix+Cpw) and verify
+    // sliced hard_cap_mb uses cap_mb(client(w) + C(w)) while non-sliced stays client-only.
+    let client_w = |w: usize| 200 + 100 * w;
+    for (cfix, cpw, client_declared) in [(0, 600, false), (400, 600, true)] {
+        for w in [1usize, 6, 12] {
+            let cmem = container_mem_at(cfix, cpw, w);
+            assert_eq!(cmem, cfix + cpw * w);
+            let client = if client_declared { client_w(w) } else { 0 };
+            assert_eq!(
+                hard_cap_mb(true, client_declared, client, cmem, None),
+                cap_mb(client + cmem),
+                "sliced cap at w={w} ({cfix}+{cpw}*w)"
+            );
+            assert_eq!(
+                hard_cap_mb(false, client_declared, client, cmem, None),
+                if client_declared { cap_mb(client) } else { 0 },
+                "unsliced cap at w={w} ({cfix}+{cpw}*w)"
+            );
+            // Both Cpw-only and Cfix+Cpw mark history client_only and record scope_peak when sliced.
+            let declared = cfix > 0 || cpw > 0;
+            assert!(history_client_only(true, declared, cmem));
+            assert_eq!(
+                history_peak_mb(true, cmem, 4500, 180, false, cap_mb(client + cmem), client),
+                180
+            );
+        }
+    }
 }
 
 mod fit_proptests {

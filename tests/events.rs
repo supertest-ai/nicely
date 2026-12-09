@@ -982,3 +982,109 @@ fn unavailable_docker_disables_container_budget_and_logs_once() {
         "expected wait_by.mem > 0 when cmem books host budget: {t2}"
     );
 }
+
+#[test]
+fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
+    let script_dir = tempfile::tempdir().unwrap();
+    // 4 GiB Docker VM -> container budget = 3/4 * 4096 = 3072 MB.
+    // With C(w) = 300 + 500*w: w=5 needs 2800 <= 3072, w=6 needs 3300 > 3072 -> VM narrows width to 5.
+    let fake_docker = write_fake_docker(script_dir.path(), "#!/bin/sh\necho '4294967296 linux'\n");
+    let docker_str = fake_docker.to_string_lossy().into_owned();
+    let e = Env::new_with_env(
+        "cmempw-ev",
+        &["--pool", "8", "--reserve", "0"],
+        &[("NICELY_TEST_DOCKER", &docker_str)],
+    );
+
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1..8",
+            "--mem",
+            "200M",
+            "--container-mem",
+            "300M",
+            "--container-mem-per-worker",
+            "500M",
+            "--key",
+            "cmempw-vm-narrow",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "5 200");
+
+    let t = e.task("cmempw-vm-narrow");
+    assert_eq!(t["width"], 5, "{t}");
+    assert_eq!(t["mem_mb"], 200, "{t}");
+    assert_eq!(t["container_mem_mb"], 300, "{t}");
+    assert_eq!(t["container_mem_per_worker_mb"], 500, "{t}");
+    assert_eq!(t["container_mem_host_mb"], 2800, "{t}");
+
+    // Replay the monthly events log (`--events`) and verify it carries the per-worker term cleanly.
+    let events_file = fs::read_dir(e.dir.join("nicely"))
+        .unwrap()
+        .flatten()
+        .map(|ent| ent.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl"))
+        })
+        .expect("events file");
+    let replay_ev = Command::new(NICELY)
+        .args(["replay"])
+        .arg(&events_file)
+        .arg("--events")
+        .output()
+        .unwrap();
+    assert!(
+        replay_ev.status.success(),
+        "events replay failed: {}",
+        String::from_utf8_lossy(&replay_ev.stderr)
+    );
+    let rep_ev: serde_json::Value = serde_json::from_slice(&replay_ev.stdout).unwrap();
+    assert_eq!(rep_ev["deterministic"], true, "{rep_ev}");
+    assert_eq!(
+        rep_ev["invariant_violations"].as_array().map(Vec::len),
+        Some(0),
+        "{rep_ev}"
+    );
+
+    // Replay the native input trace (`inputs-*.jsonl`) as well.
+    let inputs_file = fs::read_dir(e.dir.join("nicely"))
+        .unwrap()
+        .flatten()
+        .map(|ent| ent.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("inputs-") && n.ends_with(".jsonl"))
+        })
+        .expect("inputs trace file");
+    let replay_in = Command::new(NICELY)
+        .args(["replay"])
+        .arg(&inputs_file)
+        .output()
+        .unwrap();
+    assert!(
+        replay_in.status.success(),
+        "inputs replay failed: {}",
+        String::from_utf8_lossy(&replay_in.stderr)
+    );
+    let rep_in: serde_json::Value = serde_json::from_slice(&replay_in.stdout).unwrap();
+    assert_eq!(rep_in["deterministic"], true, "{rep_in}");
+    assert_eq!(
+        rep_in["invariant_violations"].as_array().map(Vec::len),
+        Some(0),
+        "{rep_in}"
+    );
+}

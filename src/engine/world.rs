@@ -801,10 +801,10 @@ impl WorldState {
             .map(crate::engine::types::container_budget_from_vm_mb)
     }
 
-    /// Container memory (MB) booked against the container VM budget for `t` (`0` when off).
-    pub fn cmem_vm_for(&self, t: &TaskState) -> usize {
+    /// Container memory (MB) booked against the container VM budget for `t` at `width` (`0` when off).
+    pub fn cmem_vm_at(&self, t: &TaskState, width: usize) -> usize {
         if self.container_budget_mb().is_some() {
-            t.want.container_mem_mb
+            t.want.container_mem_at(width)
         } else {
             0
         }
@@ -1056,7 +1056,7 @@ impl WorldState {
 
                 let mut wait = WaitSplitMs::default();
                 wait.charge(None, self.now_mono_ms);
-                let cmem = want.container_mem_mb;
+                let has_cmem = want.has_container_mem();
                 self.tasks.insert(
                     task,
                     TaskState {
@@ -1095,7 +1095,7 @@ impl WorldState {
                         local_queue: VecDeque::new(),
                     },
                 );
-                if cmem > 0 && !self.container_vm_probed && self.container_vm_probe_op.is_none() {
+                if has_cmem && !self.container_vm_probed && self.container_vm_probe_op.is_none() {
                     let op = self.alloc_op();
                     self.container_vm_probe_op = Some(op);
                     self.pending_ops.insert(op, PendingOp::ProbeContainerVm);
@@ -1833,23 +1833,41 @@ impl WorldState {
             }
         }
         for (&tid, t) in &self.tasks {
-            if t.grant.is_none() {
-                if t.cmem_host_mb > 0 || t.cmem_vm_mb > 0 {
-                    return Err(format!("ungranted task {tid:?} holds container memory"));
-                }
-            } else {
-                if t.cmem_host_mb > t.want.container_mem_mb {
+            if let Some(g) = t.grant {
+                let policy = match self.config.sched {
+                    crate::engine::types::SchedMode::Fifo => crate::pool::PolicyBounds::Fifo,
+                    crate::engine::types::SchedMode::Easy
+                    | crate::engine::types::SchedMode::Group => {
+                        crate::pool::PolicyBounds::EasyOrGroup
+                    }
+                };
+                let credit = if t.want.class == PriorityClass::Interactive {
+                    self.config.reserve
+                } else {
+                    0
+                };
+                let mem_w = crate::pool::mem_width(
+                    &t.want.want,
+                    policy,
+                    self.config.cpus_nominal,
+                    credit,
+                    g.cpus,
+                );
+                let expected_cmem = t.want.container_mem_at(mem_w);
+                if t.cmem_host_mb > expected_cmem {
                     return Err(format!(
                         "task {tid:?} host container booking {} exceeds declared {}",
-                        t.cmem_host_mb, t.want.container_mem_mb
+                        t.cmem_host_mb, expected_cmem
                     ));
                 }
-                if t.cmem_vm_mb != 0 && t.cmem_vm_mb != t.want.container_mem_mb {
+                if t.cmem_vm_mb != 0 && t.cmem_vm_mb != expected_cmem {
                     return Err(format!(
                         "task {tid:?} VM container booking {} disagrees with declared {}",
-                        t.cmem_vm_mb, t.want.container_mem_mb
+                        t.cmem_vm_mb, expected_cmem
                     ));
                 }
+            } else if t.cmem_host_mb > 0 || t.cmem_vm_mb > 0 {
+                return Err(format!("ungranted task {tid:?} holds container memory"));
             }
         }
         // Every non-root lease must have a live owner, and ownership cannot cycle.

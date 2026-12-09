@@ -624,6 +624,7 @@ fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
         model: history::model(h),
         wait_updates: false,
         container_mem_mb: 0,
+        container_mem_per_worker_mb: 0,
     }
 }
 
@@ -1145,6 +1146,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                                 model: Vec::new(),
                                 wait_updates: false,
                                 container_mem_mb: 0,
+                                container_mem_per_worker_mb: 0,
                             })),
                         },
                     },
@@ -1221,6 +1223,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                     model: Vec::new(),
                     wait_updates: false,
                     container_mem_mb: 0,
+                    container_mem_per_worker_mb: 0,
                 })),
             },
         };

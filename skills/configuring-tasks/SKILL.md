@@ -9,7 +9,7 @@ nicely governs a command through the line in front of it. The task syntax is pub
 additive-only, so a line written for nicely 0.5.0 keeps working with later versions:
 
 ```
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] -- CMD...
 ```
 
 - In CMD, `{cpus}` and `{workers}` become the granted CPUs and `{mem}` the granted MB, anywhere in
@@ -37,6 +37,7 @@ nicely --cpus 1..8 --mem-per-worker 500M --key nicely:test -- cargo test -j {cpu
 nicely --cpus 1..8 --mem-per-worker 250M --key api:test -- pytest -n {cpus}
 nicely --cpus 1 --mem 1G --key web:typecheck -- tsc --noEmit
 nicely --cpus 1..4 --mem 1G --container-mem 2G --key api:integration -- pytest -n {cpus} tests/integration
+nicely --cpus 1..12 --mem 500M --container-mem 1G --container-mem-per-worker 750M --key web:e2e -- playwright test --workers={cpus}
 ```
 
 | Tool | Knob |
@@ -129,11 +130,14 @@ To make a repository's tasks play nicely, when asked to:
   any task whose work runs in a Docker daemon: `docker build`, and `docker run` everywhere except
   rootless Docker on Linux. There `$NICELY_CONTAINER_ARGS` puts the container in the task's own
   systemd slice, where it is measured, so no `--unmeasured` is needed.
-- `--container-mem SIZE` declares the memory of Docker containers the task starts (testcontainers,
-  compose stacks, integration suites). Declare `--mem` (or `--mem-per-worker`) for the client and
-  `--container-mem` for the containers, on every OS, in the same line. On a macOS Docker VM host it
-  books both the host budget and the VM budget (probed lazily on the first `--container-mem` task,
-  with the default host budget staying ¾·RAM); elsewhere it books the host budget only.
+- `--container-mem SIZE` (fixed) and `--container-mem-per-worker SIZE` (per worker) declare the
+  memory of Docker containers the task starts (testcontainers, compose stacks, integration suites)
+  as `C(w) = Cfix + Cpw·w` at the granted width `w`. Either flag may be given alone; use
+  `--container-mem-per-worker` when each worker spawns its own containers or browsers so narrower
+  grants are not over-booked. Declare `--mem` (or `--mem-per-worker`) for the client and container
+  flags for the containers, on every OS, in the same line. On a macOS Docker VM host it books both
+  the host budget and the VM budget (probed lazily on the first container-memory task, with the
+  default host budget staying ¾·RAM); elsewhere it books the host budget only.
 - Declare roughly the task's peak, a little high for a new task. The declaration is a floor: after
   a run, nicely raises memory to the task's measured peaks, never below what it declared. A task far past its
   grant is killed (`nicely: killed, exceeded memory grant …`), so an under-declared new task can

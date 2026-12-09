@@ -391,6 +391,7 @@ proptest! {
                             model: vec![],
                             wait_updates: false,
                             container_mem_mb: cmem,
+                            container_mem_per_worker_mb: 0,
                         })),
                     }, 5);
                 }
@@ -746,6 +747,7 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
                 model: vec![],
                 wait_updates: false,
                 container_mem_mb: 0,
+                container_mem_per_worker_mb: 0,
             })),
         },
     );
@@ -1151,6 +1153,7 @@ fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
                             model: vec![],
                             wait_updates: false,
                             container_mem_mb: 0,
+                            container_mem_per_worker_mb: 0,
                         })),
                     },
                 )
@@ -1235,6 +1238,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
             model: vec![],
             wait_updates: false,
             container_mem_mb: 0,
+            container_mem_per_worker_mb: 0,
         }))
     };
 
@@ -1392,6 +1396,7 @@ impl LeaseHarness {
                 model: vec![],
                 wait_updates: false,
                 container_mem_mb: 0,
+                container_mem_per_worker_mb: 0,
             })),
         });
         let task = self

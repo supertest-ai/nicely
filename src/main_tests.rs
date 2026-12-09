@@ -142,6 +142,7 @@ impl Harness {
                 model: Vec::new(),
                 wait_updates: false,
                 container_mem_mb: 0,
+                container_mem_per_worker_mb: 0,
             })),
         })
     }
@@ -689,6 +690,7 @@ fn easy_respects_priority_classes() {
                     model: Vec::new(),
                     wait_updates: false,
                     container_mem_mb: 0,
+                    container_mem_per_worker_mb: 0,
                 })),
             },
         },
@@ -716,6 +718,7 @@ fn easy_respects_priority_classes() {
                     model: Vec::new(),
                     wait_updates: false,
                     container_mem_mb: 0,
+                    container_mem_per_worker_mb: 0,
                 })),
             },
         },

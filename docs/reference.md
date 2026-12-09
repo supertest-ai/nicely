@@ -77,7 +77,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **additive-only, forever**
@@ -89,7 +89,8 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises bookings above the declared floor at every width (including clamped `< lo` grants and `--off-cpus` fallbacks) and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
 | `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises bookings above the declared floor and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
-| `--container-mem SIZE` | `0` | Memory of the containers the task starts (same `SIZE` syntax as `--mem`). Books both the host budget and the macOS Docker VM budget on a VM host (probing `docker info` lazily on the first `--container-mem` task), and the host budget only elsewhere. `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own memory, and history learns `CMD`'s memory separately (see [Memory learning](how-it-works.md#memory-learning) and [Machine backstops](how-it-works.md#4-machine-backstops)). |
+| `--container-mem SIZE` | `0` | Fixed memory of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.14`). Combines with `--container-mem-per-worker` as `C(w) = Cfix + Cpw·w` at the granted width `w`; either may be given alone. Books both the host budget and the macOS Docker VM budget on a VM host (probing `docker info` lazily on the first container-memory task), and the host budget only elsewhere. `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own memory, and history learns `CMD`'s memory separately (see [Memory learning](how-it-works.md#memory-learning) and [Machine backstops](how-it-works.md#4-machine-backstops)). |
+| `--container-mem-per-worker SIZE` | `0` | Per-worker memory of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.21`). Adds a slope to `--container-mem` so container memory scales with the granted width `w`: `C(w) = Cfix + Cpw·w`, acting as a floor at every width `1..=hi` (including clamped grants and `--off-cpus` fallbacks). Either flag may be given alone; on an older server the wrapper waits to replace it or exits `76` when waiting is unsafe (see [Exit codes](#exit-codes)). |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
@@ -124,25 +125,29 @@ docker run $NICELY_CONTAINER_ARGS ...   # or docker create
 Every form ends with `--label=nicely.task=<wrapper pid>`.
 
 - **Linux with a task slice:** `--cgroup-parent=nicely_<pid>.slice`. The slice holds the task's
-  CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`, or
-  `--container-mem`, using `cap_mb(asked_client + cmem)` when `--container-mem` was declared, and
-  for oversize jobs running alone using what was asked at lowest width bounded by any host cgroup
-  memory ceiling), and
+  CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`,
+  `--container-mem`, or `--container-mem-per-worker`, using `cap_mb(asked_client + C(w))` at the
+  granted width `w` when container memory was declared, and for oversize jobs running alone using
+  what was asked at lowest width bounded by any host cgroup memory ceiling), and
   `CMD` itself. Its containers share that limit with `CMD`, count toward the task's CPU usage and
   task-event memory peaks, and stop with the slice when `CMD` exits (or when the wrapper disconnects
   uncleanly, in which case the server stops the slice). For what the wrapper records
   in memory history, see [Memory learning](how-it-works.md#memory-learning).
 - **macOS, or Linux without a slice:** `--memory=<cap>m --memory-swap=<cap>m` when memory was
-  declared. When `--container-mem` was declared, `<cap>` is `cap_mb(cmem)` (`max(1.5× cmem, cmem +
-  256 MB)`) because those flags bound the containers themselves; otherwise it is the task's declared
-  client-memory hard cap `max(1.5× asked_client, asked_client + 256 MB)` (using what was asked at
-  lowest width when running alone, never a clamped grant). Each container gets that cap on its own,
+  declared. When `--container-mem` or `--container-mem-per-worker` was declared, `<cap>` is
+  `cap_mb(C(w))` (`max(1.5× C(w), C(w) + 256 MB)`) at the granted width `w` (or what was asked at
+  lowest width when running alone, bounded by any host cgroup memory ceiling) because those flags
+  bound the containers themselves; otherwise it is the task's declared client-memory hard cap
+  `max(1.5× asked_client, asked_client + 256 MB)` (using what was asked at lowest width when running
+  alone, never a clamped grant). Each container gets that cap on its own,
   and none of its use is measured, so such a task still needs `--unmeasured` if the containers do
   its real work outside a Linux slice. There is no `--cpus`: `dockerd` refuses one above its VM's
   CPU count, which nicely can't see.
 - **Off (`NICELY=0`) or no server:** unset, so `$NICELY_CONTAINER_ARGS` expands to nothing.
 - **Nested tasks:** inherit their parent's value. On Linux their containers share the parent's
-  slice; elsewhere each gets the parent's cap.
+  slice; elsewhere each gets the parent's cap. Since 0.8.21, a parent that declares container
+  memory meters its children's container memory against that booking; see
+  [how it works](how-it-works.md).
 
 `NICELY_CGROUP_PARENT` stays exported on Linux (the slice name `nicely_<pid>.slice`) for
 compatibility and for API callers such as testcontainers that pass `HostConfig.CgroupParent`
