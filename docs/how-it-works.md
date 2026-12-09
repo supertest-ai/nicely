@@ -60,7 +60,11 @@ until it exits:
 
 After each run, the wrapper records a compact line under `$XDG_STATE_HOME/nicely/mem/` (keeping the
 last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 1-second CPU load
-(`peak_mc`, in millicores), and whether the run failed or was OOM-killed.
+(`peak_mc`, in millicores), and optional trailing markers (`killed`, `unmeasured`, or `client_only`),
+plus a leading `failed` marker when the run exited nonzero or on a signal.
+
+In this section, **`CMD`** is the wrapped command, a **client-only peak** is `CMD`'s own memory
+without its containers, and a **marked** entry is a history line ending in `client_only`.
 
 ### Memory learning
 
@@ -68,18 +72,25 @@ last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 
 - On later runs, `nicely` asks for the highest measured peak across recent runs **plus 25%
   headroom**, or the declaration if that's more. A task that declares no memory asks for its
   measured peak plus headroom.
-- When `--container-mem` was declared on a Linux task slice, the wrapper records `CMD`'s own scope
-  peak (`nicely-<pid>.scope` inside the task slice, tracked by the 200 ms sampler) in history so
-  containers running in the slice do not inflate future client memory and double-count
-  `--container-mem`, while the task event's `peak_mb` keeps the full slice peak (containers
-  included). Without a slice (macOS, or Linux without a slice), the process-tree peak is already
-  client-only; on a slice without `--container-mem`, history keeps the slice peak so undeclared
-  containers still count via history.
+- **Separate history for `--container-mem`:** A history line is **marked** (`client_only`) when the
+  task declared `--container-mem` and the wrapper recorded a **client-only peak**. On a Linux task
+  slice, that happens when container memory is booked on the host: history records `CMD`'s own
+  cgroup scope peak while the task event's `peak_mb` keeps the full slice peak (containers
+  included). Without a task slice (macOS, or Linux without a slice), the recorded process-tree peak
+  already excludes containers, so any `--container-mem` run is marked.
+  - A `--container-mem` request sizes `CMD`'s memory from marked entries only. On the first
+    `--container-mem` run for a key, prior unmarked entries are ignored, so declared `--mem` /
+    `--mem-per-worker` (or `0` if omitted) sets `CMD`'s share while the server adds
+    `--container-mem` on top instead of double-counting containers.
+  - Non-`--container-mem` requests ignore marked entries and size from unmarked entries only, so
+    undeclared containers still count via history.
+  - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
 - If a task was OOM-killed at its cap, its recorded peak is doubled (`2 × max(peak, cap)`) so the
   next run jumps straight past the cap instead of creeping up 25% per crash. A later clean run at no
-  more workers settles the doubled guess. On a Linux task slice with `--container-mem`, the killed
-  run's history floor is `2 × cap_mb(client_mem)` (twice the client's own cap alone) so the
-  containers' share never moves into client memory.
+  more workers settles the doubled guess, but only if it has the same `client_only` marking (marked
+  settles marked; unmarked settles unmarked). On a Linux task slice with `--container-mem`, the
+  killed run's history floor is `2 × cap_mb(client_mem)` (twice `CMD`'s own cap alone) so container
+  memory never moves into `CMD`'s memory.
 - If a task exits nonzero or is killed by a signal (not OOM), it is recorded as `failed`: its peak
   memory still counts as a floor, but it does not teach duration or CPU caps.
 
@@ -205,12 +216,11 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
     `--container-mem` books the host budget only (`client + cmem`), using the same host clamping,
     `mem_reserved_mb`, EASY/group timelines, and `wait_by.mem` rules.
   - **Wrapper handling:** `GRANT` carries `cmem_host=<MB>` whenever container memory is booked on
-    the host (both on VM hosts and elsewhere). `{mem}` and `NICELY_MEM_MB` stay the client's own
-    share; on a Linux task slice the hard cap is `cap_mb(client + cmem_host)` and history records
-    `CMD`'s own scope peak (while task events keep the full slice peak); without a slice (macOS
-    watchdog, or Linux without a slice), the client cap stays `cap_mb(client)`, containers get
-    `--memory=cap_mb(cmem)` via `$NICELY_CONTAINER_ARGS`, and history keeps the client-only
-    process-tree peak.
+    the host (both on VM hosts and elsewhere). `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own share.
+    On a Linux task slice, the hard cap is `cap_mb(client + cmem_host)`, and task events keep the
+    full slice peak. Without a slice (macOS watchdog, or Linux without a slice), the client cap
+    stays `cap_mb(client)` and containers get `--memory=cap_mb(container_mem)` via `$NICELY_CONTAINER_ARGS`.
+    For how history marks and sizes `--container-mem` runs, see [Memory learning](#memory-learning).
 - **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
   memory grants whenever at least one other task already holds memory (a lone task can still make
   progress):
