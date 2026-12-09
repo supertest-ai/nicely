@@ -32,16 +32,24 @@ the event record (whose fields are only ever added).
 
 ## Versions on one machine
 
-The server's binary handles every request to it: a wrapper of another version hands off to it
-(see the README's "Versions"). So a protocol change needs no compatibility code on either side,
-only a bump of `identity::PROTOCOL`. Keep these working, which `tests/handoff.rs` and
-`tests/lifecycle.rs` check:
+The server's binary handles every compatible request to it: a wrapper of another version hands off to
+it (see the README's "How jobs reach the shared governor"), unless the request uses a task-wrapper
+flag newer than the running server's version (in which case the wrapper waits to retire the older
+server, or exits `76` if waiting is unsafe). So a wire-protocol change still needs no compatibility
+code on either side, only a bump of `identity::PROTOCOL`. Keep these working, which
+`tests/handoff.rs` and `tests/lifecycle.rs` check:
 
 - `server.json` keeps its fields (`pid`, `version`, `protocol`, `exe`, `sock`), so any version can
   find the server's binary;
 - `SHUTDOWN_IF_IDLE` is honoured only with nothing granted or waiting and no other client
   connected or connecting (a `WATCH`er doesn't count);
-- a wrapper hands off with its arguments unchanged, and never runs ungoverned when it can't;
+- for compatible requests, a wrapper hands off with its arguments unchanged, and never runs
+  ungoverned when it can't; for requests using a flag newer than the running server, it waits to
+  replace the older server (or exits `76`) instead of handing off;
+- every new task-wrapper flag added to `TaskOptions` in `src/wrapper.rs` must be mapped in
+  `TaskOptions::required_server_version` with the release version that introduces it, so an older
+  busy server is never handed a flag it cannot parse (the exhaustive destructuring in
+  `required_server_version` enforces checking every field at compile time);
 - a server or wrapper ignores a line it doesn't know and keeps the connection working. Nested
   wrappers don't hand off, so lines between wrappers and from a wrapper to the server may cross
   versions: a new line must be safe to ignore (as `NESTED <json>`, a nested task's record, is: an

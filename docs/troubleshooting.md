@@ -38,14 +38,17 @@ whether another live executable is serving the socket:
    - **Flag newer than the older server:** When the request uses a task-wrapper flag the older
      server predates (`--off-cpus` ≥ `0.8.6`, `--unmeasured` ≥ `0.8.9`, `--container-mem` ≥
      `0.8.14`, or any of those against an unknown/unparsable server version), the wrapper **never
-     hands off** (the old binary would reject the flag with exit `64`). Instead it prints one line
+     hands off** (the old binary would reject the flag with exit `64`). Instead it prints a notice
      to stderr (`nicely: server <pid> is <old-ver>, older than this request needs (<flag> ≥
      <min-ver>); waiting for it to go idle to replace it`), waits for the old server to go idle (or
-     exit), and retires it through the existing idle-replace path. If waiting is unsafe — because
-     the server is supervised (`--supervised` or `supervised = true`), does not support
-     `SHUTDOWN_IF_IDLE`, or this wrapper is running inside one of the busy server's own tasks or
-     leases (which would self-deadlock) — the wrapper prints the same message ending `; refusing`
-     and exits `76`.
+     exit), and retires it through `SHUTDOWN_IF_IDLE`, repeating the waiting notice every 60 s so
+     the wait never looks hung. The wait has no time limit: if other wrappers keep feeding
+     compatible requests to the older server, the waiting request can be starved until traffic lulls
+     or you stop the older server (`kill <pid>`). If waiting is unsafe — because the server is
+     supervised (`--supervised` or `supervised = true`), does not support `SHUTDOWN_IF_IDLE`, or
+     this wrapper is running inside one of the busy server's own tasks or a `nicely run` grant
+     (which would self-deadlock) — the wrapper prints the same message ending `; refusing` and exits
+     `76`.
    - **Verified handoff (0.6.0):** When `<SOCK>.identity.json` includes `(exe_dev, exe_ino)`, the
      client verifies the loaded image matches before running a single instruction of it—via
      `fexecve` on Linux, and via suspended `posix_spawn` + `PROC_PIDREGIONPATHINFO` (with foreground
@@ -58,7 +61,9 @@ whether another live executable is serving the socket:
    auto-install disabled) to see if the user's global default `nicely` is a newer version; if so it
    starts that binary (caching lookup or launch failures in a 15 s marker file so concurrent waiters
    do not stall serially), otherwise it starts itself. If another server wins the race (`exit 75`),
-   the wrapper hands off to the winning incumbent. With `supervised = true`, the wrapper starts
+   the wrapper hands off to the winning incumbent — unless that incumbent predates a flag in the
+   request, in which case the wrapper goes back through the step 3 wait, retire, or refuse path
+   instead of handing off. With `supervised = true`, the wrapper starts
    nothing: it waits up to 30 s for the supervisor to bring the server back, then runs ungoverned.
 5. **Idle exit:** By default (`--idle-exit 600`), a server exits after 10 minutes with nothing
    granted or waiting and no non-watcher client connected (`nicely top` does not hold it open and
@@ -85,7 +90,7 @@ flowchart TD
     newer -- "Yes (SHUTDOWN_IF_IDLE -> BYE)" --> lock
     newer -- "No (busy, supervised, or same/older)" --> flagSkew{"Request uses flag newer than server?"}
     flagSkew -- "No" --> verify{"Verify server exe image"}
-    flagSkew -- "Yes, safe to wait" --> waitIdle["Print notice once, wait for idle, retire"]
+    flagSkew -- "Yes, safe to wait" --> waitIdle["Print notice (every 60 s), wait for idle, retire"]
     waitIdle --> lock
     flagSkew -- "Yes, unsafe (supervised / self-deadlock)" --> refuse["Print refusing and exit 76"]
     verify -- "OK" --> handoff["Hand off with NICELY_HANDOFF=1"]

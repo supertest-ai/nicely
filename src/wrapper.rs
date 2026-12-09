@@ -258,10 +258,46 @@ struct TaskOptions {
     command: Vec<String>,
 }
 
+impl TaskOptions {
+    /// Highest minimum server version required by any task-wrapper flag set on this request, or
+    /// `None` if every flag used existed in v0.8.0.
+    ///
+    /// Every new task-wrapper flag must be mapped here with the release version that introduces it
+    /// (see `CONTRIBUTING.md`). Exhaustive destructuring ensures adding a field to `TaskOptions`
+    /// fails to compile until it is accounted for here.
+    fn required_server_version(&self) -> Option<handoff::MinServerVersion> {
+        let Self {
+            cpus: _,
+            off_cpus,
+            mem_per_worker: _,
+            mem_fixed: _,
+            container_mem,
+            class: _,
+            key: _,
+            unmeasured,
+            command: _,
+        } = self;
+        let flags = [
+            (off_cpus.is_some(), "--off-cpus", "0.8.6"),
+            (*unmeasured, "--unmeasured", "0.8.9"),
+            (container_mem.is_some(), "--container-mem", "0.8.14"),
+        ];
+        flags
+            .into_iter()
+            .filter(|(present, _, _)| *present)
+            .max_by_key(|(_, _, ver)| {
+                crate::identity::parse_version(ver)
+                    .expect("task flag minimum versions must be valid semver")
+            })
+            .map(|(_, flag, version)| handoff::MinServerVersion { flag, version })
+    }
+}
+
 pub fn main(args: &[String], nproc: usize) -> i32 {
     let Ok(options) = TaskOptions::try_parse_from(args) else {
         return usage();
     };
+    let required_ver = options.required_server_version();
     let cls = options
         .class
         .unwrap_or_else(|| std::env::var("NICELY_CLASS").unwrap_or_else(|_| "background".into()));
@@ -358,7 +394,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let conn = loop {
         if !nested
             && !handed
-            && let Some(rc) = hand_off(&target, args, supervised)
+            && let Some(rc) = hand_off(&target, required_ver, supervised)
         {
             return rc;
         }
@@ -371,7 +407,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 // A server may have started after the lookup above.
                 if let Some(id) = other_server(&target) {
                     drop(s);
-                    if handoff::incompatible_flag(args, &id.version).is_some() {
+                    if handoff::incompatible_flag(required_ver, &id.version).is_some() {
                         continue;
                     }
                     return exec_server_binary(&id);
@@ -380,7 +416,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             }
             Ok(s) => break Ok(s),
             Err(e) if nested || supervised => break Err(e),
-            Err(_) => match autostart(&target, handed, args) {
+            Err(_) => match autostart(&target, handed, required_ver) {
                 AutostartOutcome::Connected(s) => break Ok(s),
                 AutostartOutcome::HandOff(rc) => return rc,
                 AutostartOutcome::Retry => continue,
@@ -440,15 +476,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                             "nicely: the server went away while this task waited; asking again"
                         );
                         s = loop {
-                            let s = match reconnect(&target, supervised, handed, args) {
+                            let s = match reconnect(&target, supervised, handed, required_ver) {
                                 Ok(s) => s,
                                 Err(rc) => return rc,
                             };
-                            // Its replacement may be another version: let its binary ask, or
-                            // wait/retire if it predates a flag in this request.
+                            // The replacement server may be a different `nicely` binary: hand this
+                            // request off to that binary if compatible, or wait to retire it (or
+                            // exit 76) if the server is older than a CLI flag used in this request.
                             if other_server(&target).is_some() {
                                 drop(s);
-                                if let Some(rc) = hand_off(&target, args, supervised) {
+                                if let Some(rc) = hand_off(&target, required_ver, supervised) {
                                     return rc;
                                 }
                                 continue;
@@ -918,22 +955,41 @@ pub(super) enum RetireOutcome {
     Refused,
 }
 
-/// Asks the server to exit if it's idle, and waits until it has (its lock is free) on `BYE`.
+/// Read timeout for the `SHUTDOWN_IF_IDLE` probe. Short enough that a pre-`SHUTDOWN_IF_IDLE`
+/// server (which drops unknown frames silently without replying) resolves to
+/// [`RetireOutcome::Refused`] promptly rather than stalling the caller.
+const RETIRE_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Sends `SHUTDOWN_IF_IDLE` to the server on `sock`. If the server replies `BYE`, waits for its
+/// process to exit and release `<sock>.lock` before returning [`RetireOutcome::Retired`].
+/// Returns [`RetireOutcome::Refused`] on `SUPERVISED`, any unknown reply, or a read timeout
+/// (servers that predate `SHUTDOWN_IF_IDLE` drop unknown frames without replying).
 pub(super) fn try_retire(sock: &Path) -> RetireOutcome {
     let Ok(mut s) = UnixStream::connect(sock) else {
         return RetireOutcome::Disconnected;
     };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = s.set_read_timeout(Some(RETIRE_READ_TIMEOUT));
     if writeln!(s, "SHUTDOWN_IF_IDLE").is_err() {
         return RetireOutcome::Disconnected;
     }
     let mut reply = String::new();
-    if BufReader::new(s).read_line(&mut reply).unwrap_or(0) == 0 {
-        return RetireOutcome::Disconnected;
+    match BufReader::new(s).read_line(&mut reply) {
+        Ok(0) => return RetireOutcome::Disconnected,
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            return RetireOutcome::Refused;
+        }
+        Err(_) => return RetireOutcome::Disconnected,
     }
     match reply.trim() {
         "BYE" => {
-            // Its lock is released when its process ends; then a new server can take it.
+            // The server releases `<sock>.lock` when its process exits; wait for that so the
+            // replacement server can take the lock immediately.
             if let Ok(lock) = File::open(sock.with_extension("lock")) {
                 let t = Instant::now();
                 while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
@@ -1344,15 +1400,20 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result
     }
 }
 
-/// No server: start one ([`start_server`]), and hand off to it when another binary serves the
-/// socket, unless this wrapper was already handed off (ADR §8 #2) or that server predates a flag
-/// in `args`.
-fn autostart(sock: &Path, handed: bool, args: &[String]) -> AutostartOutcome {
+/// Starts a server via [`start_server`] when none is listening. If a different binary ends up
+/// serving the socket, hands off to it — unless this wrapper was already handed off once (to
+/// prevent a hand-off loop) or that server is older than a CLI flag in `required_ver` (in which
+/// case returns [`AutostartOutcome::Retry`] so the caller loops back through [`hand_off`]).
+fn autostart(
+    sock: &Path,
+    handed: bool,
+    required_ver: Option<handoff::MinServerVersion>,
+) -> AutostartOutcome {
     match start_server(sock, !handed) {
         Ok(s) => {
             if !handed && let Some(id) = other_server(sock) {
                 drop(s);
-                if handoff::incompatible_flag(args, &id.version).is_some() {
+                if handoff::incompatible_flag(required_ver, &id.version).is_some() {
                     return AutostartOutcome::Retry;
                 }
                 return AutostartOutcome::HandOff(exec_server_binary(&id));
@@ -1837,16 +1898,16 @@ fn reconnect(
     sock: &Path,
     supervised: bool,
     handed: bool,
-    args: &[String],
+    required_ver: Option<handoff::MinServerVersion>,
 ) -> Result<UnixStream, i32> {
     loop {
         let err = match wait_for_server(sock) {
             Ok(s) => return Ok(s),
-            Err(_) if !supervised => match autostart(sock, handed, args) {
+            Err(_) if !supervised => match autostart(sock, handed, required_ver) {
                 AutostartOutcome::Connected(s) => return Ok(s),
                 AutostartOutcome::HandOff(rc) => return Err(rc),
                 AutostartOutcome::Retry => {
-                    if let Some(rc) = hand_off(sock, args, supervised) {
+                    if let Some(rc) = hand_off(sock, required_ver, supervised) {
                         return Err(rc);
                     }
                     continue;
