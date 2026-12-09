@@ -1663,3 +1663,119 @@ mod fit_proptests {
         }
     }
 }
+
+#[test]
+fn pid_reused_only_flags_a_different_start_time() {
+    use crate::engine::types::ProcKey;
+    let expected = ProcKey {
+        pid: 4242,
+        start_time: 12345,
+    };
+    // Process exited and reaped -> not reused.
+    assert!(!pid_reused(expected, |_| None));
+    // Same process (e.g., unreaped zombie right after SIGKILL) -> not reused.
+    assert!(!pid_reused(expected, |pid| {
+        Some(ProcKey {
+            pid,
+            start_time: 12345,
+        })
+    }));
+    // Recycled PID with a different start_time -> reused!
+    assert!(pid_reused(expected, |pid| {
+        Some(ProcKey {
+            pid,
+            start_time: 99999,
+        })
+    }));
+}
+
+#[test]
+fn reap_slice_if_writes_cgroup_kill_and_stops_when_stale_and_skips_reused_or_recreated_slices() {
+    let root = tempfile::tempdir().unwrap();
+
+    // 1. Missing slice directory: no-op, tolerates absence.
+    let missing = root.path().join("nicely_10.slice");
+    let mut stopped = Vec::new();
+    assert!(!reap_slice_if(
+        &missing,
+        "nicely_10.slice",
+        || true,
+        |n| {
+            stopped.push(n.to_string());
+        }
+    ));
+    assert!(stopped.is_empty());
+
+    // 2. Present stale slice with cgroup.kill: writes "1" and stops.
+    let stale_dir = root.path().join("nicely_20.slice");
+    std::fs::create_dir(&stale_dir).unwrap();
+    let kill_path = stale_dir.join("cgroup.kill");
+    std::fs::write(&kill_path, "").unwrap();
+    assert!(reap_slice_if(
+        &stale_dir,
+        "nicely_20.slice",
+        || true,
+        |n| {
+            stopped.push(n.to_string());
+        }
+    ));
+    assert_eq!(std::fs::read_to_string(&kill_path).unwrap(), "1");
+    assert_eq!(stopped, ["nicely_20.slice"]);
+    stopped.clear();
+
+    // 3. Present stale slice without cgroup.kill (kernels < 5.14): still stops.
+    let old_kernel_dir = root.path().join("nicely_21.slice");
+    std::fs::create_dir(&old_kernel_dir).unwrap();
+    assert!(reap_slice_if(
+        &old_kernel_dir,
+        "nicely_21.slice",
+        || true,
+        |n| stopped.push(n.to_string()),
+    ));
+    assert_eq!(stopped, ["nicely_21.slice"]);
+    stopped.clear();
+
+    // 4. PID reused (still_stale == false): never writes cgroup.kill, never stops.
+    let reused_dir = root.path().join("nicely_30.slice");
+    std::fs::create_dir(&reused_dir).unwrap();
+    let reused_kill = reused_dir.join("cgroup.kill");
+    std::fs::write(&reused_kill, "").unwrap();
+    assert!(!reap_slice_if(
+        &reused_dir,
+        "nicely_30.slice",
+        || false,
+        |n| stopped.push(n.to_string()),
+    ));
+    assert_eq!(std::fs::read_to_string(&reused_kill).unwrap(), "");
+    assert!(stopped.is_empty());
+
+    // 5. Slice directory replaced (recreated with a fresh inode) between cgroup.kill and stop:
+    //    must not call stop on the new slice.
+    let raced_dir = root.path().join("nicely_40.slice");
+    std::fs::create_dir(&raced_dir).unwrap();
+    let raced_kill = raced_dir.join("cgroup.kill");
+    std::fs::write(&raced_kill, "").unwrap();
+    let replacement = root.path().join("replacement_slice");
+    std::fs::create_dir(&replacement).unwrap();
+    let checks = std::cell::Cell::new(0usize);
+    assert!(!reap_slice_if(
+        &raced_dir,
+        "nicely_40.slice",
+        || {
+            let n = checks.get();
+            checks.set(n + 1);
+            if n == 1 {
+                // Swap a fresh directory (distinct inode) into `raced_dir` right before stop.
+                let old_aside = root.path().join("old_raced_slice");
+                std::fs::rename(&raced_dir, &old_aside).unwrap();
+                std::fs::rename(&replacement, &raced_dir).unwrap();
+            }
+            true
+        },
+        |n| stopped.push(n.to_string()),
+    ));
+    assert!(
+        stopped.is_empty(),
+        "recreated slice must not be stopped: {stopped:?}"
+    );
+}

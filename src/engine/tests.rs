@@ -2847,3 +2847,135 @@ fn host_budget_stays_fixed_when_container_vm_changes_and_vm_shrink_tracks_contai
     assert_eq!(s.world.reserved_container_mem_mb(), 2_500);
     s.world.check_invariants().unwrap();
 }
+
+#[test]
+fn unclean_task_close_emits_stop_slice_only_when_granted_without_done_and_not_watchdog() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+
+    let want_with = |enforce: Option<&str>| {
+        let mut frame = want_frame(1, 1, PriorityClass::Gate, None);
+        if let ClientFrame::Want(w) = &mut frame {
+            w.enforce = enforce.map(str::to_string);
+        }
+        frame
+    };
+    let stop_slices = |effects: &[Effect]| -> Vec<ProcKey> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::StopSlice { peer } => Some(*peer),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Clean close (DONE before ConnClosed): never emits StopSlice.
+    let p_clean = ProcKey {
+        pid: 1001,
+        start_time: 10,
+    };
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some(p_clean),
+        want_with(Some("cgroup")),
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    let eff = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    assert!(
+        stop_slices(&eff).is_empty(),
+        "clean close must not stop slice: {eff:?}"
+    );
+
+    // 2. Unclean close with enforce=watchdog (macOS / NICELY_CGROUP=0): never emits StopSlice.
+    let p_wd = ProcKey {
+        pid: 1002,
+        start_time: 20,
+    };
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(p_wd),
+        want_with(Some("watchdog")),
+    );
+    let eff = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    assert!(
+        stop_slices(&eff).is_empty(),
+        "watchdog task must not emit StopSlice: {eff:?}"
+    );
+
+    // 3. Two concurrent cgroup tasks + a third queued task:
+    //    - Closing the queued (ungranted) task emits no StopSlice.
+    //    - Uncleanly closing task A emits StopSlice ONLY for A's peer (even without PGID),
+    //      leaving task B untouched.
+    let p_a = ProcKey {
+        pid: 2001,
+        start_time: 30,
+    };
+    let p_b = ProcKey {
+        pid: 2002,
+        start_time: 31,
+    };
+    let p_q = ProcKey {
+        pid: 2003,
+        start_time: 32,
+    };
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(3),
+        Some(p_a),
+        want_with(Some("cgroup")),
+    );
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(4),
+        Some(p_b),
+        want_with(Some("cgroup")),
+    );
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(5),
+        Some(p_q),
+        want_with(Some("cgroup")),
+    );
+    let eff_q = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(5) });
+    assert!(
+        stop_slices(&eff_q).is_empty(),
+        "queued task never started a slice: {eff_q:?}"
+    );
+    let eff_a = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(3) });
+    assert_eq!(stop_slices(&eff_a), vec![p_a]);
+
+    // 4. PID reuse in-engine: if a new task reusing B's pid has already arrived before B's
+    //    unclean ConnClosed is processed, do not emit StopSlice for B's pid.
+    let p_b_reused = ProcKey {
+        pid: p_b.pid,
+        start_time: 99,
+    };
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(6),
+        Some(p_b_reused),
+        want_with(Some("cgroup")),
+    );
+    let eff_b = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(4) });
+    assert!(
+        stop_slices(&eff_b).is_empty(),
+        "reused pid owned by another live task must not emit StopSlice: {eff_b:?}"
+    );
+    s.world.check_invariants().unwrap();
+}

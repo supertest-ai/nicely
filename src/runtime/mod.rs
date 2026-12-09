@@ -387,6 +387,16 @@ pub fn serve(
                         let _ = wtx.send(WireKind::KillDone { op, target, killed });
                     });
                 }
+                Effect::StopSlice { peer } => {
+                    if cfg!(target_os = "linux") && peer.pid > 0 {
+                        let uid = unsafe { libc::getuid() };
+                        let slice_dir =
+                            sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, peer.pid);
+                        if slice_dir.exists() {
+                            thread::spawn(move || crate::wrapper::reap_task_slice(peer));
+                        }
+                    }
+                }
                 Effect::MakeFifo { op, lease, .. } => {
                     fifo_mgr.make_fifo(op, lease);
                 }
@@ -552,6 +562,7 @@ fn effect_name(eff: &Effect) -> &'static str {
         Effect::Send { .. } => "send",
         Effect::Close { .. } => "close",
         Effect::Kill { .. } => "kill",
+        Effect::StopSlice { .. } => "stop_slice",
         Effect::MakeFifo { .. } => "make_fifo",
         Effect::PutTokens { .. } => "put_tokens",
         Effect::TakeTokens { .. } => "take_tokens",

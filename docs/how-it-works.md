@@ -23,9 +23,10 @@ until it exits:
   The limits hold for everything in the slice: the task's own processes, and containers it starts
   with `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`). The task's history
   reads the slice's `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
-  exits the wrapper stops the slice, and anything still running in it. (A wrapper that is killed
-  with `SIGKILL` leaves its slice, limited, until a server starts: `nicely serve` stops every slice
-  of the user's whose wrapper is gone.) Without `busctl` the limits
+  exits the wrapper stops the slice, and anything still running in it. If the wrapper disconnects
+  uncleanly (for example `SIGKILL`), the server kills and stops that task's slice immediately without
+  waiting for a server restart; `nicely serve` also sweeps any stale slices whose wrapper is gone at
+  server start. Without `busctl` the limits
   go on the scope (covering only the client's own declared memory, while `$NICELY_CONTAINER_ARGS`
   caps containers separately). `nicely` also hides the user D-Bus session bus from the
   command (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`) so tools like Chromium cannot move
@@ -52,9 +53,10 @@ until it exits:
   governed work is never demoted below ungoverned processes.
 
 - **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
-  Unix socket, reclaims the CPU and memory grant, and sends `SIGTERM` to the task's process group
+  Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` to the task's process group
   (using race-free `pidfd_send_signal` on Linux 6.9+, or `ProcKey` start-time revalidation before
-  `killpg` elsewhere).
+  `killpg` elsewhere), and on Linux kills and stops the task's slice (`nicely_<pid>.slice`) after
+  validating the wrapper's `ProcKey` start time.
 
 ## 2. History, learned limits, and 0.6.0 peak charging
 
