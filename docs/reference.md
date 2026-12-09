@@ -53,7 +53,9 @@ supervised = true                                 # a supervisor runs `nicely se
 `nicely serve --supervised` (see the README's "Running nicely supervised"). Wrappers and
 `nicely ensure` then never start a server, and wrappers never ask one to retire. A governed wrapper
 that finds no server waits up to 30 s for the supervisor to bring it back, then runs ungoverned at
-its off width. It still runs the server's own binary when that differs from its own.
+its off width. For compatible requests, it still runs the server's own binary when that differs from
+its own; if a request uses a flag the supervised server predates, the wrapper refuses to run it and
+exits [`76`](#exit-codes).
 
 **Config file resilience:** Unknown keys in `config.toml` are ignored so older binaries can read
 newer config files. A malformed or unreadable file prints a single warning line to stderr (including

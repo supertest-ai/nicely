@@ -475,23 +475,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                         eprintln!(
                             "nicely: the server went away while this task waited; asking again"
                         );
-                        s = loop {
-                            let s = match reconnect(&target, supervised, handed, required_ver) {
-                                Ok(s) => s,
-                                Err(rc) => return rc,
-                            };
-                            // The replacement server may be a different `nicely` binary. If it
-                            // supports every flag in this request, hand off to it. Otherwise wait
-                            // for it to go idle so we can replace it, or exit 76 (EX_PROTOCOL:
-                            // server too old and cannot safely be replaced).
-                            if other_server(&target).is_some() {
-                                drop(s);
-                                if let Some(rc) = hand_off(&target, required_ver, supervised) {
-                                    return rc;
-                                }
-                                continue;
-                            }
-                            break s;
+                        s = match reconnect(&target, supervised, handed, required_ver) {
+                            Ok(s) => s,
+                            Err(rc) => return rc,
                         };
                         continue 'ask;
                     }
@@ -1912,9 +1898,26 @@ fn reconnect(
     handed: bool,
     required_ver: Option<handoff::MinServerVersion>,
 ) -> Result<UnixStream, i32> {
+    let mut wait_first = true;
     loop {
-        let err = match wait_for_server(sock) {
-            Ok(s) => return Ok(s),
+        let conn = if wait_first || supervised {
+            wait_first = false;
+            wait_for_server(sock)
+        } else {
+            UnixStream::connect(sock)
+        };
+        let err = match conn {
+            Ok(s) => {
+                // The replacement server may be another binary.
+                if other_server(sock).is_some() {
+                    drop(s);
+                    if let Some(rc) = hand_off(sock, required_ver, supervised) {
+                        return Err(rc);
+                    }
+                    continue;
+                }
+                return Ok(s);
+            }
             Err(_) if !supervised => match autostart(sock, handed, required_ver) {
                 AutostartOutcome::Connected(s) => return Ok(s),
                 AutostartOutcome::HandOff(rc) => return Err(rc),

@@ -307,7 +307,10 @@ fn a_busy_older_server_is_handed_off_to_not_restarted() {
     e.pretend("version", "0.2.0");
     let pid = e.server_pid();
 
-    let out = ok(&show(&e, Path::new(NICELY)).output().unwrap());
+    let raw = show(&e, Path::new(NICELY)).output().unwrap();
+    let stderr = String::from_utf8_lossy(&raw.stderr);
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr:?}");
+    let out = ok(&raw);
     assert!(out.starts_with("a b||1|unset|"), "{out}");
     assert!(out.contains(&*other.display().to_string()), "{out}");
     assert!(
@@ -771,31 +774,6 @@ fn a_busy_older_server_waits_for_idle_instead_of_handing_off_a_flag_it_predates(
 }
 
 #[test]
-fn a_busy_older_server_still_hands_off_an_old_compatible_request() {
-    let mut e = Env::new("skew-compat");
-    let other = e.other.clone();
-    let old_pid = serve_version(&mut e, &other, "0.8.13", &[]);
-
-    let holder = hold(&e, &other);
-
-    // Uses only pre-0.8.13 flags: must still hand off immediately without restarting the server.
-    let out = show(&e, Path::new(NICELY)).output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.is_empty(), "unexpected stderr: {stderr:?}");
-    let stdout = ok(&out);
-    assert!(stdout.starts_with("a b||1|unset|"), "{stdout}");
-    assert!(stdout.contains(&*other.display().to_string()), "{stdout}");
-    assert!(
-        e.server.as_mut().unwrap().try_wait().unwrap().is_none(),
-        "a busy server stays"
-    );
-    assert_eq!(e.identity().unwrap()["pid"], old_pid);
-
-    fs::remove_file(e.dir.join("running")).unwrap();
-    assert!(holder.wait_with_output().unwrap().status.success());
-}
-
-#[test]
 fn waiting_for_an_older_server_proceeds_when_the_old_server_exits_on_its_own() {
     use std::io::{BufRead, BufReader, Read};
 
@@ -879,11 +857,11 @@ fn a_descendant_of_a_busy_old_server_task_refuses_a_flag_it_predates_instead_of_
 
     let handoff_log = spy_exe(&e);
 
-    // Normally, a nested `nicely` wrapper uses NICELY_PARENT to talk to its parent wrapper's
-    // local socket instead of the shared server. Clear NICELY_PARENT here so the inner wrapper
-    // talks directly to the shared server while its parent task is still holding a grant. That
-    // models a subprocess that scrubs its environment and runs `nicely` with a flag the older
-    // server predates.
+    // Normally, a nested `nicely` wrapper uses NICELY_PARENT to talk to its parent wrapper instead
+    // of the shared server. Clear NICELY_PARENT here so the inner wrapper talks directly to the
+    // shared server while the parent task is still running and holding its CPU/memory allotment.
+    // This models a subprocess that scrubs its environment and then calls `nicely` with a flag the
+    // older server predates.
     let inner_err = e.dir.join("inner.err");
     let inner_rc = e.dir.join("inner.rc");
     let cmd = format!(
@@ -913,6 +891,145 @@ fn a_descendant_of_a_busy_old_server_task_refuses_a_flag_it_predates_instead_of_
             "nicely: server {old_pid} is 0.8.13, older than this request needs (--container-mem ≥ 0.8.14); refusing"
         )
     );
+}
+
+#[test]
+fn a_wrapper_inside_a_nicely_run_lease_on_a_busy_old_server_refuses_instead_of_deadlocking() {
+    let mut e = Env::new("skew-run-deadlock");
+    let other = e.other.clone();
+    let old_pid = serve_version(&mut e, &other, "0.8.13", &[]);
+
+    let handoff_log = spy_exe(&e);
+
+    // `nicely run` holds a lease on the server (reported as `granted_leases=` in STATUS) and
+    // exports NICELY_GRANTED instead of NICELY_PARENT. A nested wrapper with a newer flag must
+    // refuse with exit 76 instead of waiting on its own lease forever.
+    let inner_err = e.dir.join("inner.err");
+    let inner_rc = e.dir.join("inner.rc");
+    let cmd = format!(
+        "\"{}\" --cpus 1 --container-mem 1G -- touch ran 2>\"{}\"; echo $? >\"{}\"",
+        NICELY,
+        inner_err.display(),
+        inner_rc.display()
+    );
+    let outer = e
+        .nicely(&other, &["run", "-n", "1", "--", "sh", "-c", &cmd])
+        .output()
+        .unwrap();
+    assert!(
+        outer.status.success(),
+        "outer stderr: {}",
+        String::from_utf8_lossy(&outer.stderr)
+    );
+    assert_eq!(fs::read_to_string(&inner_rc).unwrap().trim(), "76");
+    assert!(!e.dir.join("ran").exists(), "inner command must not run");
+    assert!(!handoff_log.exists(), "old binary must never receive argv");
+    assert_eq!(
+        fs::read_to_string(&inner_err).unwrap().trim(),
+        format!(
+            "nicely: server {old_pid} is 0.8.13, older than this request needs (--container-mem ≥ 0.8.14); refusing"
+        )
+    );
+}
+
+#[test]
+fn retiring_an_older_replacement_server_on_reconnect_autostarts_without_stalling() {
+    let mut e = Env::new("skew-requeue");
+    let other = e.other.clone();
+    e.serve(Path::new(NICELY));
+
+    // Hold the full 2-CPU pool so the next task queues on the initial server.
+    let holder = e
+        .nicely(
+            Path::new(NICELY),
+            &[
+                "--cpus",
+                "2",
+                "--",
+                "sh",
+                "-c",
+                "touch running; while [ -e running ]; do sleep 0.02; done",
+            ],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the holder runs", || e.dir.join("running").exists());
+
+    let waiter = e
+        .nicely(
+            Path::new(NICELY),
+            &[
+                "--cpus",
+                "1",
+                "--container-mem",
+                "1G",
+                "--",
+                "echo",
+                "requeued",
+            ],
+        )
+        .env("NICELY_TEST_START_MS", "15000")
+        .env("NICELY_TEST_MISE", e.dir.join("no-mise"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    until("the task queues on the initial server", || {
+        let out = e
+            .nicely(Path::new(NICELY), &["status", "--json"])
+            .output()
+            .unwrap();
+        out.status.success()
+            && serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                .ok()
+                .and_then(|v| v["queue"].as_array().map(|q| !q.is_empty()))
+                .unwrap_or(false)
+    });
+
+    // Stop the initial server while the task is queued, then bring up an idle older replacement
+    // server. Reconnect must retire that older server and autostart immediately instead of waiting
+    // out the 15 s start_timeout.
+    let mut initial = e.server.take().unwrap();
+    unsafe { libc::kill(initial.id() as i32, libc::SIGTERM) };
+    let _ = initial.wait();
+
+    let t_replaced = Instant::now();
+    let mut older_cmd = Command::new(&other);
+    older_cmd
+        .args(["serve", "--pool", "2"])
+        .stderr(Stdio::null());
+    e.env(&mut older_cmd);
+    older_cmd.env("NICELY_TEST_VERSION", "0.8.13");
+    let mut older_server = older_cmd.spawn().unwrap();
+    let old_pid = older_server.id() as i32;
+    let old_reaper = std::thread::spawn(move || older_server.wait().unwrap());
+
+    let out = waiter.wait_with_output().unwrap();
+    let elapsed = t_replaced.elapsed();
+    assert!(
+        out.status.success(),
+        "waiter failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "requeued");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "reconnect stalled for start_timeout (15 s) after retiring older server: {elapsed:?}"
+    );
+    let old_status = old_reaper.join().unwrap();
+    assert!(
+        old_status.success(),
+        "older replacement server should have retired cleanly: {old_status}"
+    );
+    let id = e.identity().expect("replacement server identity");
+    assert_ne!(id["pid"], old_pid);
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+
+    let _ = fs::remove_file(e.dir.join("running"));
+    let _ = holder.wait_with_output();
 }
 
 #[test]

@@ -230,29 +230,16 @@ fn waiting_is_unsafe(sock: &Path, server_pid: i32) -> bool {
     false
 }
 
-/// Checks whether another `nicely` binary is serving `sock` and handles version skew before the
-/// wrapper connects directly.
+/// Resolves version skew against another `nicely` binary serving `sock` before connecting.
 ///
-/// - If no other binary serves `sock`, returns `None` so the caller connects or starts its own
-///   server.
-/// - If the running server supports every flag in this request, a newer wrapper tries to retire
-///   an idle unsupervised server via [`try_retire`] and returns `None` if it retired. Otherwise
-///   it hands the request off to the server's own binary.
-/// - If the request uses a CLI flag that the running server predates (`required_ver`), it never
-///   hands off. It polls [`try_retire`] until the older server retires or exits, then returns
-///   `None` so the caller can start its own server. If waiting cannot end safely — because the
-///   server is supervised, predates `SHUTDOWN_IF_IDLE` (the request asking an idle server to exit
-///   so a newer one can replace it), or this process runs inside one of the server's active tasks
-///   — it prints a notice and returns `Some(EXIT_SERVER_TOO_OLD)`.
-///
-/// Returns `Some(exit_code)` when the request was handed off, failed verification, or was refused.
-/// The caller must exit with that code and never run the command outside the governor.
+/// Returns `None` when the caller should connect to or start its own server, or `Some(exit_code)`
+/// when the request was handed off, failed verification, or was refused. On `Some`, the caller
+/// must exit with that code and never run the command ungoverned.
 pub(super) fn hand_off(
     sock: &Path,
     required_ver: Option<MinServerVersion>,
     supervised: bool,
 ) -> Option<i32> {
-    let wait_started = Instant::now();
     let mut last_announced: Option<Instant> = None;
     let mut checked_pid: Option<i32> = None;
 
@@ -274,55 +261,42 @@ pub(super) fn hand_off(
             return Some(exec_server_binary(&id));
         };
 
-        if supervised || id.supervised || server_predates_shutdown_if_idle(&id.version) {
+        let refuse = || {
             eprintln!(
                 "{}",
                 skew_message(id.pid, &id.version, req.flag, req.version, true)
             );
-            return Some(EXIT_SERVER_TOO_OLD);
+            Some(EXIT_SERVER_TOO_OLD)
+        };
+
+        if supervised || id.supervised || server_predates_shutdown_if_idle(&id.version) {
+            return refuse();
         }
 
         match try_retire(sock) {
             RetireOutcome::Retired => return None,
-            RetireOutcome::Refused => {
-                eprintln!(
-                    "{}",
-                    skew_message(id.pid, &id.version, req.flag, req.version, true)
-                );
-                return Some(EXIT_SERVER_TOO_OLD);
-            }
+            RetireOutcome::Refused => return refuse(),
             RetireOutcome::Disconnected => {
                 other_server(sock)?;
-                if last_announced.unwrap_or(wait_started).elapsed() >= SKEW_WAIT_REMIND {
-                    eprintln!(
-                        "{}",
-                        skew_message(id.pid, &id.version, req.flag, req.version, false)
-                    );
-                    last_announced = Some(Instant::now());
-                }
-                thread::sleep(SKEW_WAIT_POLL);
             }
             RetireOutcome::Busy | RetireOutcome::TimedOut => {
                 if checked_pid != Some(id.pid) {
                     if waiting_is_unsafe(sock, id.pid) {
-                        eprintln!(
-                            "{}",
-                            skew_message(id.pid, &id.version, req.flag, req.version, true)
-                        );
-                        return Some(EXIT_SERVER_TOO_OLD);
+                        return refuse();
                     }
                     checked_pid = Some(id.pid);
                 }
-                if last_announced.is_none_or(|t| t.elapsed() >= SKEW_WAIT_REMIND) {
-                    eprintln!(
-                        "{}",
-                        skew_message(id.pid, &id.version, req.flag, req.version, false)
-                    );
-                    last_announced = Some(Instant::now());
-                }
-                thread::sleep(SKEW_WAIT_POLL);
             }
         }
+
+        if last_announced.is_none_or(|t| t.elapsed() >= SKEW_WAIT_REMIND) {
+            eprintln!(
+                "{}",
+                skew_message(id.pid, &id.version, req.flag, req.version, false)
+            );
+            last_announced = Some(Instant::now());
+        }
+        thread::sleep(SKEW_WAIT_POLL);
     }
 }
 
@@ -338,11 +312,14 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     (Path::new(&id.exe) != me).then_some(id)
 }
 
-/// Replaces or supervises this request with the server's binary, marked as handed off.
-/// When the server's authoritative identity includes loaded main-image `(exe_dev, exe_ino)`,
-/// validates the executable without relying on it to cooperate (Linux `fexecve`; macOS suspended
-/// `posix_spawn` in its own process group + `PROC_PIDREGIONPATHINFO` + `SIGTTOU`-masked
-/// `tcsetpgrp` foreground handoff/restore per ADR 0001 §8).
+/// Runs the current request using the server's binary, with `NICELY_HANDOFF=1` set.
+///
+/// When `id` includes the server's loaded executable `(exe_dev, exe_ino)` from the per-socket
+/// identity file, the binary is verified before any of its code runs. On Linux, the wrapper opens
+/// the file, checks its device and inode, and executes that descriptor with `fexecve`. On macOS, it
+/// spawns the binary suspended in its own process group, verifies its loaded image with
+/// `PROC_PIDREGIONPATHINFO`, hands over the foreground terminal while masking `SIGTTOU`, and
+/// restores the terminal when the child stops or exits.
 pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
     if let (Some(exp_dev), Some(exp_ino)) = (id.exe_dev, id.exe_ino) {
         match verified_handoff(id, exp_dev, exp_ino) {
@@ -725,12 +702,5 @@ mod tests {
         let mut with_srv_child = table.clone();
         with_srv_child.insert(101, (100, 101));
         assert!(is_ancestor_or_same_pgrp(101, 100, &[], &with_srv_child));
-
-        assert!(status_has_granted_leases(
-            "pool=8 nominal=8 free=4 granted_leases=1 tasks_running=0 tasks_waiting=0"
-        ));
-        assert!(!status_has_granted_leases(
-            "pool=8 nominal=8 free=8 granted_leases=0 tasks_running=0 tasks_waiting=0"
-        ));
     }
 }

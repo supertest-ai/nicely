@@ -35,21 +35,21 @@ whether another live executable is serving the socket:
      the client **hands off** to the server's executable with the exact same arguments and
      `NICELY_HANDOFF=1` (stripped before `CMD` runs), so client and server always speak the exact
      same wire protocol.
-   - **Flag newer than the older server:** When the request uses a task-wrapper flag the older
-     server predates (`--off-cpus` ≥ `0.8.6`, `--unmeasured` ≥ `0.8.9`, `--container-mem` ≥
-     `0.8.14`, or any of those against an unknown/unparsable server version), the wrapper **never
-     hands off** (the old binary would reject the flag with exit `64`). Instead it prints a notice
-     to stderr (`nicely: server <pid> is <old-ver>, older than this request needs (<flag> ≥
-     <min-ver>); waiting for it to go idle to replace it`), waits for the old server to go idle (or
-     exit), and retires it through `SHUTDOWN_IF_IDLE`, repeating the waiting notice every 60 s so
-     the wait never looks hung. The wait has no time limit: if other wrappers keep feeding
-     compatible requests to the older server, the waiting request can be starved until traffic lulls
-     or you stop the older server (`kill <pid>`). If waiting is unsafe, the wrapper prints the same
-     message ending `; refusing` and exits `76`. Waiting is unsafe when:
+   - **Flag newer than the older server:** Some task-wrapper flags require a minimum server version:
+     `--off-cpus` needs `0.8.6`, `--unmeasured` needs `0.8.9`, and `--container-mem` needs `0.8.14`.
+     If the running server is older than that version (or its version cannot be parsed), the wrapper
+     **never hands off**, because the old binary would reject the flag with exit `64`. Instead, it
+     prints a waiting notice to stderr:
+     `nicely: server <pid> is <old-ver>, older than this request needs (<flag> ≥ <min-ver>); waiting for it to go idle to replace it`.
+     It waits for the old server to go idle or exit, retires it with `SHUTDOWN_IF_IDLE`, and repeats
+     the notice every 60 s so the wait never looks hung. The wait has no time limit: steady
+     compatible requests from other wrappers can starve it until traffic lulls or you stop the older
+     server (`kill <pid>`). If waiting is unsafe, the wrapper prints the same message ending
+     `; refusing` and exits [`76`](reference.md#exit-codes). Waiting is unsafe when:
      - the server is supervised (`--supervised` or `supervised = true`);
      - the server predates `SHUTDOWN_IF_IDLE` (older than `0.2.0`); or
-     - this wrapper is running inside one of the busy server's own tasks or a `nicely run` grant,
-       which would self-deadlock.
+     - this wrapper runs inside one of the busy server's own tasks or a `nicely run` lease, which
+       would self-deadlock.
    - **Verified handoff (0.6.0):** When `<SOCK>.identity.json` includes `(exe_dev, exe_ino)`, the
      client verifies the loaded image matches before running a single instruction of it—via
      `fexecve` on Linux, and via suspended `posix_spawn` + `PROC_PIDREGIONPATHINFO` (with foreground
@@ -62,9 +62,9 @@ whether another live executable is serving the socket:
    auto-install disabled) to see if the user's global default `nicely` is a newer version; if so it
    starts that binary (caching lookup or launch failures in a 15 s marker file so concurrent waiters
    do not stall serially), otherwise it starts itself. If another server wins the race (`exit 75`),
-   the wrapper hands off to the winning incumbent — unless that incumbent predates a flag in the
-   request, in which case the wrapper goes back through the step 3 wait, retire, or refuse path
-   instead of handing off. With `supervised = true`, the wrapper starts
+   the wrapper hands off to it. If that winner predates a flag in the request, the wrapper does not
+   hand off; instead it waits to retire the older server or refuses with exit
+   [`76`](reference.md#exit-codes), as described above. With `supervised = true`, the wrapper starts
    nothing: it waits up to 30 s for the supervisor to bring the server back, then runs ungoverned.
 5. **Idle exit:** By default (`--idle-exit 600`), a server exits after 10 minutes with nothing
    granted or waiting and no non-watcher client connected (`nicely top` does not hold it open and
