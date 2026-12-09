@@ -757,7 +757,7 @@ fn main() {
                     None => (None, None, host_avail_mb),
                 };
             let container_vm = runtime::sampler::ContainerVmProbe::discover();
-            let mem_budget = runtime::sampler::default_mem_budget_mb(
+            let mem_budget = engine::types::default_mem_budget_mb(
                 phys_mb,
                 ceiling_limit_mb,
                 container_vm.vm_mem_mb(),

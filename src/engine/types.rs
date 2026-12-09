@@ -178,14 +178,10 @@ impl BackfillKind {
     }
 }
 
-/// Fraction of container VM RAM reserved for tasks (`3/4`); dockerd, the VM kernel and page cache
-/// need the rest.
-pub const CONTAINER_BUDGET_NUM: usize = 3;
-pub const CONTAINER_BUDGET_DEN: usize = 4;
-
-/// Container memory budget (MB) derived from the VM's total RAM (`vm_mem_mb * 3 / 4`).
+/// Container memory budget (MB) derived from the VM's total RAM (`3/4`); dockerd, the VM kernel
+/// and page cache need the rest.
 pub fn container_budget_from_vm_mb(vm_mem_mb: usize) -> usize {
-    vm_mem_mb.saturating_mul(CONTAINER_BUDGET_NUM) / CONTAINER_BUDGET_DEN
+    vm_mem_mb.saturating_mul(3) / 4
 }
 
 /// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` minus any

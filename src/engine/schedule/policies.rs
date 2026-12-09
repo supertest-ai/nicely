@@ -24,11 +24,7 @@ pub(super) fn plan_fifo_walk(
                     behind,
                     None,
                 );
-                let cmem_vm = if container_budget.is_some() {
-                    t.want.container_mem_mb
-                } else {
-                    0
-                };
+                let cmem_vm = w.cmem_vm_for(t);
                 let cmem_ok = container_mem_fits(container_budget, room.reserved_cmem, cmem_vm);
                 if cmem_ok && let Some(out) = pool::decide_mc(&inp) {
                     let ctx = build_grant_ctx(
@@ -245,11 +241,7 @@ pub(super) fn plan_easy_walk(
                     match head {
                         QueueId::Task(tid) => {
                             let t = &w.tasks[&tid];
-                            let head_cmem_vm = if container_budget.is_some() {
-                                t.want.container_mem_mb
-                            } else {
-                                0
-                            };
+                            let head_cmem_vm = w.cmem_vm_for(t);
                             if !container_mem_fits(container_budget, pt_cmem, head_cmem_vm) {
                                 return None;
                             }
@@ -268,7 +260,7 @@ pub(super) fn plan_easy_walk(
                                     out.grant.cpus,
                                     out.host_mem_mb(),
                                     out.charge_mc,
-                                    Some((inp, out)),
+                                    Some((inp, out, head_cmem_vm)),
                                 )
                             })
                         }
@@ -399,12 +391,7 @@ pub(super) fn plan_easy_walk(
             match head {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
-                    let (inp, out) = need_out.unwrap();
-                    let cmem_vm = if container_budget.is_some() {
-                        t.want.container_mem_mb
-                    } else {
-                        0
-                    };
+                    let (inp, out, cmem_vm) = need_out.unwrap();
                     let ctx = build_grant_ctx(
                         w,
                         t,
@@ -481,12 +468,7 @@ pub(super) fn plan_easy_walk(
                 )
                 .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
                 plan.blocked.insert(tid, reason);
-                let cmem_vm = if container_budget.is_some() {
-                    t.want.container_mem_mb
-                } else {
-                    0
-                };
-                (min_mc, min_host_mem, min_g.cpus, cmem_vm)
+                (min_mc, min_host_mem, min_g.cpus, w.cmem_vm_for(t))
             }
             QueueId::Lease(_) => (1000, 0, 1, 0),
         };
@@ -535,11 +517,7 @@ pub(super) fn plan_easy_walk(
             match cand {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
-                    let cand_cmem_vm = if container_budget.is_some() {
-                        t.want.container_mem_mb
-                    } else {
-                        0
-                    };
+                    let cand_cmem_vm = w.cmem_vm_for(t);
                     let inp_wide = task_decide_input(
                         w,
                         t,

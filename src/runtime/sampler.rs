@@ -1068,8 +1068,6 @@ impl ContainerVmProbe {
     }
 }
 
-pub use crate::engine::types::default_mem_budget_mb;
-
 /// Returns true when available memory is below the 20% scarcity reserve on either the host
 /// (`MemAvailable < 20%` of `MemTotal`) or the ceiling cgroup (`ceiling_avail < 20%` of
 /// `ceiling memory.max`). Fails safe (`true`) when a total is `0`.
@@ -1159,6 +1157,7 @@ fn os_mem_pressure_and_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::types::default_mem_budget_mb;
 
     fn proc_entry(pid: i32, ppid: i32, own_cpu: f64, reaped_cpu: f64) -> (ProcKey, ProcEntry) {
         let key = ProcKey {

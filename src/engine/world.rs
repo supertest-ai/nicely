@@ -700,6 +700,24 @@ impl WorldState {
             .map(crate::engine::types::container_budget_from_vm_mb)
     }
 
+    /// Container memory (MB) booked against the container VM budget for `t` (`0` when off).
+    pub fn cmem_vm_for(&self, t: &TaskState) -> usize {
+        if self.container_budget_mb().is_some() {
+            t.want.container_mem_mb
+        } else {
+            0
+        }
+    }
+
+    /// Container memory (MB) folded into the host memory booking for `t` (`0` when VM budget on).
+    pub fn cmem_host_for(&self, t: &TaskState) -> usize {
+        if self.container_budget_mb().is_none() {
+            t.want.container_mem_mb
+        } else {
+            0
+        }
+    }
+
     /// Total container memory (MB) currently reserved against the container VM budget by running
     /// (and cancelling) tasks.
     pub fn reserved_container_mem_mb(&self) -> usize {

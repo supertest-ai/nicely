@@ -497,11 +497,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                     SchedMode::Fifo => PolicyBounds::Fifo,
                     SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
                 };
-                let cmem_host_mb = if w.container_budget_mb().is_none() {
-                    t.want.container_mem_mb
-                } else {
-                    0
-                };
+                let cmem_host_mb = w.cmem_host_for(t);
                 let inp = DecideInput {
                     want: t.want.want,
                     policy,

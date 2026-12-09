@@ -164,13 +164,7 @@ struct Guard {
     spare_cmem: usize,
 }
 
-/// True if a task requesting `cmem` MB of container memory fits alongside `reserved_cmem` MB
-/// already granted under `budget_mb`.
-///
-/// - When `budget_mb` is `None` (container budget off) or `cmem == 0`: always fits.
-/// - Normal case: `reserved_cmem + cmem <= budget`.
-/// - Oversize case (`cmem > budget`): may run alone when no other cmem task is granted
-///   (`reserved_cmem == 0`), mirroring the host memory oversize rule so nothing deadlocks.
+/// True if `cmem` MB of container memory fits alongside `reserved_cmem` MB under `budget_mb`.
 pub(crate) fn container_mem_fits(
     budget_mb: Option<usize>,
     reserved_cmem: usize,
@@ -183,6 +177,7 @@ pub(crate) fn container_mem_fits(
         return true;
     }
     if cmem > budget {
+        // Lone oversize task runs alone so the queue can't deadlock.
         reserved_cmem == 0
     } else {
         reserved_cmem.saturating_add(cmem) <= budget
@@ -439,11 +434,7 @@ fn task_decide_input(
     } else {
         0
     };
-    let cmem_host_mb = if w.container_budget_mb().is_none() {
-        t.want.container_mem_mb
-    } else {
-        0
-    };
+    let cmem_host_mb = w.cmem_host_for(t);
     DecideInput {
         want: t.want.want,
         policy,
@@ -478,7 +469,7 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
         .filter(|t| {
             t.grant.is_none()
                 && !t.done
-                && container_mem_fits(container_budget, reserved_cmem, t.want.container_mem_mb)
+                && container_mem_fits(container_budget, reserved_cmem, w.cmem_vm_for(t))
         })
         .any(|t| {
             let mut input = task_decide_input(w, t, policy, free_cpu, free_mem, 0, None);
