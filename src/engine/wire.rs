@@ -166,6 +166,22 @@ pub struct WantFrame {
     /// Declared container memory (MB) from the additive `cmem=` wire key (`0` when absent).
     #[serde(default)]
     pub container_mem_mb: usize,
+    /// Declared container memory per worker (MB) from the additive `cmem_pw=` wire key (`0` when absent).
+    #[serde(default)]
+    pub container_mem_per_worker_mb: usize,
+}
+
+impl WantFrame {
+    /// True when either fixed or per-worker container memory was declared.
+    pub fn has_container_mem(&self) -> bool {
+        self.container_mem_mb > 0 || self.container_mem_per_worker_mb > 0
+    }
+
+    /// Declared container memory (MB) at `width`: `C(w) = container_mem_mb + container_mem_per_worker_mb * w`.
+    pub fn container_mem_at(&self, width: usize) -> usize {
+        self.container_mem_mb
+            .saturating_add(width.saturating_mul(self.container_mem_per_worker_mb))
+    }
 }
 
 /// Fresh request-time ancestry observation attached to `REQ` at the socket edge.
@@ -450,6 +466,7 @@ pub fn parse_client_line(
             let mut model = Vec::new();
             let mut wait_updates = false;
             let mut container_mem_mb = 0usize;
+            let mut container_mem_per_worker_mb = 0usize;
 
             for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
                 match k {
@@ -465,6 +482,7 @@ pub fn parse_client_line(
                     "model" => model = parse_model(v),
                     "wait" => wait_updates = v == "1",
                     "cmem" => container_mem_mb = v.parse().unwrap_or(0),
+                    "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
                     _ => {}
                 }
             }
@@ -509,6 +527,7 @@ pub fn parse_client_line(
                         model,
                         wait_updates,
                         container_mem_mb,
+                        container_mem_per_worker_mb,
                     }))
                 }
                 _ => ClientFrame::BadRequest,
@@ -657,6 +676,49 @@ mod tests {
         );
         match bad_cmem {
             ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 0),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let with_cmem_pw = parse_client_line(
+            "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem=400 cmem_pw=600 proto=1",
+            1,
+            dummy_obs,
+        );
+        match with_cmem_pw {
+            ClientFrame::Want(w) => {
+                assert_eq!(w.container_mem_mb, 400);
+                assert_eq!(w.container_mem_per_worker_mb, 600);
+                assert!(w.has_container_mem());
+                assert_eq!(w.container_mem_at(6), 4000);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let pw_only_and_bad = parse_client_line(
+            "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem_pw=500 proto=1",
+            1,
+            dummy_obs,
+        );
+        match pw_only_and_bad {
+            ClientFrame::Want(w) => {
+                assert_eq!(w.container_mem_mb, 0);
+                assert_eq!(w.container_mem_per_worker_mb, 500);
+                assert!(w.has_container_mem());
+                assert_eq!(w.container_mem_at(3), 1500);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let bad_pw = parse_client_line(
+            "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem_pw=bogus proto=1",
+            1,
+            dummy_obs,
+        );
+        match bad_pw {
+            ClientFrame::Want(w) => {
+                assert_eq!(w.container_mem_per_worker_mb, 0);
+                assert!(!w.has_container_mem());
+            }
             other => panic!("unexpected frame: {other:?}"),
         }
     }

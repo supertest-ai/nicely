@@ -122,9 +122,18 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
     (range.min >= 1).then_some(range)
 }
 
+/// Minimum server version required for `--container-mem-per-worker` (`cmem_pw=` WANT token).
+/// Must match the release version this flag ships in.
+pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = "0.8.20";
+
+/// Declared container memory (MB) at `width`: `C(w) = fixed + per_worker * w`.
+pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) -> usize {
+    fixed.saturating_add(width.saturating_mul(per_worker))
+}
+
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -242,10 +251,14 @@ struct TaskOptions {
     mem_per_worker: Option<usize>,
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_fixed: Option<usize>,
-    /// Memory (MB) of containers started by this task (booked against the macOS Docker VM budget
-    /// when present, or folded into the host memory booking otherwise).
+    /// Fixed memory (MB) of containers started by this task (booked against the macOS Docker VM
+    /// budget when present, and folded into the host memory booking everywhere).
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     container_mem: Option<usize>,
+    /// Per-worker memory (MB) of containers started by this task: `C(w) = Cfix + Cpw * w` at the
+    /// granted width `w`.
+    #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
+    container_mem_per_worker: Option<usize>,
     #[arg(long = "class", allow_hyphen_values = true)]
     class: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
@@ -272,6 +285,7 @@ impl TaskOptions {
             mem_per_worker: _,
             mem_fixed: _,
             container_mem,
+            container_mem_per_worker,
             class: _,
             key: _,
             unmeasured,
@@ -281,6 +295,11 @@ impl TaskOptions {
             (off_cpus.is_some(), "--off-cpus", "0.8.6"),
             (*unmeasured, "--unmeasured", "0.8.9"),
             (container_mem.is_some(), "--container-mem", "0.8.14"),
+            (
+                container_mem_per_worker.is_some(),
+                "--container-mem-per-worker",
+                CONTAINER_MEM_PER_WORKER_MIN_VERSION,
+            ),
         ];
         flags
             .into_iter()
@@ -323,6 +342,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         mem_fixed: options.mem_fixed.unwrap_or(0),
     };
     let container_mem_mb = options.container_mem.unwrap_or(0);
+    let container_mem_per_worker_mb = options.container_mem_per_worker.unwrap_or(0);
+    let container_mem_declared = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
     // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
     // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
     // `--container-mem` also counts as declared memory when the server folds it into the host booking.
@@ -360,7 +381,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let declared = want;
     let hist_mb;
-    (want, hist_mb) = sized(want, &measured, container_mem_mb > 0);
+    (want, hist_mb) = sized(want, &measured, container_mem_declared);
 
     let group = std::env::var("NICELY_GROUP")
         .ok()
@@ -429,7 +450,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -447,6 +468,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 model_key(&history::model(&measured)),
                 if container_mem_mb > 0 {
                     format!(" cmem={container_mem_mb}")
+                } else {
+                    String::new()
+                },
+                if container_mem_per_worker_mb > 0 {
+                    format!(" cmem_pw={container_mem_per_worker_mb}")
                 } else {
                     String::new()
                 },
@@ -519,11 +545,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 "nicely: no server at {} ({e}): running ungoverned with {off_cpus} CPUs",
                 target.display(),
             );
+            let (grant, cmem_host_mb) = fallback_grant(
+                &want,
+                &declared,
+                container_mem_mb,
+                container_mem_per_worker_mb,
+                off_cpus,
+            );
             (
                 None,
                 GrantReply {
-                    grant: fallback_grant(&want, &declared, off_cpus),
-                    cmem_host_mb: 0,
+                    grant,
+                    cmem_host_mb,
                     alone: None,
                     asked_client_mb: None,
                     mem_ceiling_mb: None,
@@ -551,10 +584,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::remove_file(&sub);
     sweep_private_fifos(&sub);
+    let nested_total = Grant {
+        cpus: grant.cpus,
+        mem: grant.mem.saturating_add(cmem_host_mb),
+    };
     let nest = Arc::new((
         Mutex::new(Nested {
-            free_cpu: grant.cpus,
-            free_mem: grant.mem,
+            free_cpu: nested_total.cpus,
+            free_mem: nested_total.mem,
             queue: VecDeque::new(),
             next: 0,
             open: 0,
@@ -568,7 +605,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     if let Ok(l) = UnixListener::bind(&sub) {
         let (nest, up) = (nest.clone(), up.clone());
-        thread::spawn(move || serve_nested(l, grant, nest, up));
+        thread::spawn(move || serve_nested(l, nested_total, nest, up));
     }
 
     let n = grant.cpus.to_string();
@@ -584,7 +621,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Without a slice (macOS watchdog, or Linux without a slice), enforcement covers only the
     // client's process tree while containers get their own `--memory` cap via
     // `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(asked_client)`.
-    let (cap_client_mb, cap_cmem_host_mb) = effective_grant_mem(&grant_reply, container_mem_mb);
+    let (cap_client_mb, cap_cmem_host_mb) =
+        effective_grant_mem(&grant_reply, container_mem_mb, container_mem_per_worker_mb);
     let cap_host_mb = cap_client_mb.saturating_add(cap_cmem_host_mb);
     let slice_cap = hard_cap_mb(
         true,
@@ -664,7 +702,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     if !nested {
         if governed {
-            let container_cap = container_cap_mb(container_mem_mb, cap, grant_reply.mem_ceiling_mb);
+            let cmem_for_cap = if container_mem_declared {
+                container_mem_at(container_mem_mb, container_mem_per_worker_mb, grant.cpus)
+                    .max(cap_cmem_host_mb)
+            } else {
+                0
+            };
+            let container_cap = container_cap_mb(cmem_for_cap, cap, grant_reply.mem_ceiling_mb);
             c.env(
                 "NICELY_CONTAINER_ARGS",
                 container_args(
@@ -836,6 +880,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         sliced,
         &grant_reply,
         container_mem_mb,
+        container_mem_per_worker_mb,
         peak,
         scope_peak.load(Relaxed),
         killed,
@@ -1561,21 +1606,32 @@ fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
         .collect()
 }
 
-/// Ungoverned fallback grant when no server is reachable: keeps the declared booking at
+/// Ungoverned fallback grant when no server is reachable: keeps the declared client booking at
 /// `off_cpus` as a floor even when `--off-cpus` lies outside the declared `--cpus` range
 /// (including `off_cpus > want.cpu_max`, where a flatter learned fit could otherwise drop below
-/// `declared.mem_fixed + off_cpus * declared.mem_per_worker`).
-fn fallback_grant(sized_want: &Want, declared: &Want, off_cpus: usize) -> Grant {
+/// `declared.mem_fixed + off_cpus * declared.mem_per_worker`), and books container memory
+/// `C(off_cpus) = container_mem_mb + container_mem_per_worker_mb * off_cpus`.
+fn fallback_grant(
+    sized_want: &Want,
+    declared: &Want,
+    container_mem_mb: usize,
+    container_mem_per_worker_mb: usize,
+    off_cpus: usize,
+) -> (Grant, usize) {
     let fitted = sized_want
         .mem_fixed
         .saturating_add(off_cpus.saturating_mul(sized_want.mem_per_worker));
     let floor = declared
         .mem_fixed
         .saturating_add(off_cpus.saturating_mul(declared.mem_per_worker));
-    Grant {
-        cpus: off_cpus,
-        mem: fitted.max(floor),
-    }
+    let cmem = container_mem_at(container_mem_mb, container_mem_per_worker_mb, off_cpus);
+    (
+        Grant {
+            cpus: off_cpus,
+            mem: fitted.max(floor),
+        },
+        cmem,
+    )
 }
 
 /// Off: exec CMD at its ungoverned width (`--off-cpus`, else the ceiling), capped by available CPUs.
@@ -1706,13 +1762,38 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     (ms.unwrap_or(0), mb, throttled)
 }
 
-fn effective_grant_mem(reply: &GrantReply, container_mem_mb: usize) -> (usize, usize) {
+fn effective_grant_mem(
+    reply: &GrantReply,
+    container_mem_mb: usize,
+    container_mem_per_worker_mb: usize,
+) -> (usize, usize) {
     let cap_client_mb = reply
         .asked_client_mb
         .unwrap_or(reply.grant.mem)
         .max(reply.grant.mem);
-    let cap_cmem_host_mb = if reply.alone.is_some() {
-        reply.cmem_host_mb.max(container_mem_mb)
+    let cap_cmem_host_mb = if let Some(kind) = reply.alone {
+        let container_mem_declared = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
+        let asked_cmem_mb = if container_mem_declared {
+            let from_kind = match kind {
+                crate::engine::types::OversizeKind::HostMem { asked_mb, .. } => {
+                    asked_mb.saturating_sub(cap_client_mb)
+                }
+                crate::engine::types::OversizeKind::ContainerVm { asked_mb, .. } => asked_mb,
+                crate::engine::types::OversizeKind::Both {
+                    asked_host_mb,
+                    asked_vm_mb,
+                    ..
+                } => asked_vm_mb.max(asked_host_mb.saturating_sub(cap_client_mb)),
+            };
+            from_kind.max(container_mem_at(
+                container_mem_mb,
+                container_mem_per_worker_mb,
+                reply.grant.cpus,
+            ))
+        } else {
+            0
+        };
+        reply.cmem_host_mb.max(asked_cmem_mb)
     } else {
         reply.cmem_host_mb
     };
@@ -1723,12 +1804,15 @@ fn history_for_run(
     sliced: bool,
     reply: &GrantReply,
     container_mem_mb: usize,
+    container_mem_per_worker_mb: usize,
     peak: u64,
     scope_peak: u64,
     killed: bool,
     cap: usize,
 ) -> (u64, bool) {
-    let (cap_client_mb, cap_cmem_host_mb) = effective_grant_mem(reply, container_mem_mb);
+    let container_mem_declared = container_mem_mb > 0 || container_mem_per_worker_mb > 0;
+    let (cap_client_mb, cap_cmem_host_mb) =
+        effective_grant_mem(reply, container_mem_mb, container_mem_per_worker_mb);
     let mb = history_peak_mb(
         sliced,
         cap_cmem_host_mb,
@@ -1738,7 +1822,7 @@ fn history_for_run(
         cap,
         cap_client_mb,
     );
-    let client_only = history_client_only(sliced, container_mem_mb, cap_cmem_host_mb);
+    let client_only = history_client_only(sliced, container_mem_declared, cap_cmem_host_mb);
     (mb, client_only)
 }
 
@@ -1771,12 +1855,12 @@ fn history_peak_mb(
 }
 
 /// Returns whether the recorded history peak covers only the wrapped command without its
-/// containers. True when `--container-mem` was declared (`container_mem_mb > 0`) and either
-/// the run has no Linux task slice (its process-tree peak already excludes containers) or the
-/// task slice booked container memory on the host (`cmem_host_mb > 0`, so `history_peak_mb`
-/// recorded the wrapped command's own cgroup scope peak).
-fn history_client_only(sliced: bool, container_mem_mb: usize, cmem_host_mb: usize) -> bool {
-    container_mem_mb > 0 && (!sliced || cmem_host_mb > 0)
+/// containers. True when container memory was declared (`--container-mem` or
+/// `--container-mem-per-worker`) and either the run has no Linux task slice (its process-tree peak
+/// already excludes containers) or the task slice booked container memory on the host
+/// (`cmem_host_mb > 0`, so `history_peak_mb` recorded the wrapped command's own cgroup scope peak).
+fn history_client_only(sliced: bool, container_mem_declared: bool, cmem_host_mb: usize) -> bool {
+    container_mem_declared && (!sliced || cmem_host_mb > 0)
 }
 
 /// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:
@@ -2297,8 +2381,9 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     let mut r = BufReader::new(conn.try_clone().unwrap());
     let mut line = String::new();
     let _ = r.read_line(&mut line);
-    let f: Vec<usize> = line
-        .split_whitespace()
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let f: Vec<usize> = parts
+        .iter()
         .skip(1)
         .take(4)
         .filter_map(|x| x.parse().ok())
@@ -2307,6 +2392,16 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
         let _ = writeln!(conn, "ERR bad request");
         return;
     }
+    let kv_usize = |k: &str| {
+        parts
+            .iter()
+            .skip(8)
+            .find_map(|x| x.strip_prefix(k)?.strip_prefix('='))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    let cmem_fixed = kv_usize("cmem");
+    let cmem_pw = kv_usize("cmem_pw");
     let mut w = Want {
         cpu_min: f[0],
         cpu_max: f[1],
@@ -2316,38 +2411,67 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     // Never more than the parent holds: a request that can't ever fit is cut down, not left waiting.
     w.cpu_max = w.cpu_max.min(total.cpus);
     w.cpu_min = w.cpu_min.min(w.cpu_max);
-    let unmetered = total.mem == 0; // the parent declared no memory: don't count it here either
-    if !unmetered && pool::fit(&w, total.cpus, total.mem, 0).is_none() {
+    let fit_want = Want {
+        cpu_min: w.cpu_min,
+        cpu_max: w.cpu_max,
+        mem_per_worker: w.mem_per_worker.saturating_add(cmem_pw),
+        mem_fixed: w.mem_fixed.saturating_add(cmem_fixed),
+    };
+    let mut metered = total.mem > 0; // the parent declared no memory: don't count it here either
+    if metered && pool::fit(&fit_want, total.cpus, total.mem, 0).is_none() {
         eprintln!(
             "nicely: nested request needs more memory than its parent's {} MB; not metered",
             total.mem
         );
-        w.mem_per_worker = 0;
-        w.mem_fixed = 0;
+        metered = false;
     }
     let (lock, cv) = st;
     let mut g = lock.lock().unwrap();
     let id = g.next;
     g.next += 1;
     g.queue.push_back(id);
-    let (grant, free_at_grant, mem_room_mb, behind) = loop {
+    let (grant, cmem_host_mb, free_at_grant, mem_room_mb, behind) = loop {
         if g.queue.front() == Some(&id) {
-            let free_mem = if unmetered {
-                usize::MAX / 2
-            } else {
-                g.free_mem
-            };
             let behind = g.queue.len().saturating_sub(1);
-            if let Some(x) = pool::fit(&w, g.free_cpu, free_mem, behind) {
+            let fitted = if metered {
+                pool::fit(&fit_want, g.free_cpu, g.free_mem, behind)
+            } else {
+                pool::fit(
+                    &Want {
+                        mem_per_worker: 0,
+                        mem_fixed: 0,
+                        ..w
+                    },
+                    g.free_cpu,
+                    0,
+                    behind,
+                )
+            };
+            if let Some(x) = fitted {
+                let cpus = x.cpus;
+                let client_mem = w
+                    .mem_fixed
+                    .saturating_add(cpus.saturating_mul(w.mem_per_worker));
+                let child_cmem_host = container_mem_at(cmem_fixed, cmem_pw, cpus);
+                let booked_host = client_mem.saturating_add(child_cmem_host);
                 let free_before = g.free_cpu;
-                let mem_before = if unmetered { None } else { Some(g.free_mem) };
-                g.free_cpu -= x.cpus;
-                if !unmetered {
-                    g.free_mem -= x.mem;
+                let mem_before = metered.then_some(g.free_mem);
+                g.free_cpu -= cpus;
+                if metered {
+                    g.free_mem = g.free_mem.saturating_sub(booked_host);
                 }
                 g.queue.pop_front();
                 cv.notify_all();
-                break (x, free_before, mem_before, behind);
+                break (
+                    Grant {
+                        cpus,
+                        mem: client_mem,
+                    },
+                    child_cmem_host,
+                    free_before,
+                    mem_before,
+                    behind,
+                );
             }
         }
         g = cv.wait(g).unwrap();
@@ -2357,7 +2481,15 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     let start_ms = now_ms() as u64;
     let wait_ms = started.duration_since(asked).as_millis() as u64;
     let arrival_ms = start_ms.saturating_sub(wait_ms);
-    let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
+    if cmem_host_mb > 0 {
+        let _ = writeln!(
+            conn,
+            "GRANT {} {} cmem_host={cmem_host_mb}",
+            grant.cpus, grant.mem
+        );
+    } else {
+        let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
+    }
     let want_line = std::mem::take(&mut line);
     let (mut exit, mut oom, mut peak, mut clean, mut cpu, mut peak_mc) =
         (None, false, None, false, None, None);
@@ -2381,6 +2513,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     let cap_reason = if cap < total.cpus { "declared" } else { "none" };
     let rec = Done {
         grant,
+        cmem_host_mb,
         arrival_ms,
         wait_ms,
         start_ms,
@@ -2405,8 +2538,8 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
     ));
     let mut g = lock.lock().unwrap();
     g.free_cpu += grant.cpus;
-    if !unmetered {
-        g.free_mem += grant.mem;
+    if metered {
+        g.free_mem += grant.mem.saturating_add(cmem_host_mb);
     }
     cv.notify_all();
 }
@@ -2414,6 +2547,7 @@ fn nested(mut conn: UnixStream, st: &(Mutex<Nested>, Condvar), total: Grant, up:
 /// How a nested task went, as the wrapper that scheduled it saw.
 struct Done {
     grant: Grant,
+    cmem_host_mb: usize,
     arrival_ms: u64,
     wait_ms: u64,
     start_ms: u64,
@@ -2444,11 +2578,17 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
             .find_map(|x| x.strip_prefix(k)?.strip_prefix('='))
             .map(dec)
     };
+    let cmem = kv("cmem").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let cmem_pw = kv("cmem_pw")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     serde_json::json!({
         "run": kv("run").unwrap_or_default(), "task": kv("task").unwrap_or_default(),
         "thread": kv("thread"), "group": f.get(7), "class": f.get(5), "parent": parent,
         "cpus_min": num(1), "cpus_max": num(2),
         "mem_per_worker_mb": num(3), "mem_fixed_mb": num(4),
+        "container_mem_mb": cmem, "container_mem_per_worker_mb": cmem_pw,
+        "container_mem_host_mb": d.cmem_host_mb,
         "est_ms": num(6), "est_mem_mb": kv("hist").and_then(|v| v.parse::<u64>().ok()),
         "enforce": kv("enforce"),
         "ran": true, "width": d.grant.cpus, "mem_mb": d.grant.mem, "backfill": false,

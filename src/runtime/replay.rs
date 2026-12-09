@@ -472,6 +472,10 @@ pub fn convert_events_jsonl_to_trace(
                 ev.v.get("container_mem_mb")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0) as usize;
+            let container_mem_per_worker_mb =
+                ev.v.get("container_mem_per_worker_mb")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as usize;
             let class =
                 ev.v.get("class")
                     .and_then(|x| x.as_str())
@@ -556,6 +560,7 @@ pub fn convert_events_jsonl_to_trace(
                         model: Vec::new(),
                         wait_updates: false,
                         container_mem_mb,
+                        container_mem_per_worker_mb,
                     })),
                 },
             ));
@@ -855,6 +860,7 @@ mod tests {
                         model: Vec::new(),
                         wait_updates: false,
                         container_mem_mb: 0,
+                        container_mem_per_worker_mb: 0,
                     })),
                 },
             },
@@ -1017,6 +1023,14 @@ mod tests {
                 "container_mem_mb": 2000,
                 "width": 1, "wait_ms": 0, "duration_ms": 3000, "start_ms": 1_700_000_002_000u64,
                 "est_ms": 3000, "cpu_ms": 1000, "exit": 0, "peak_mb": 500
+            }),
+            serde_json::json!({
+                "t": 1_700_000_009_000u64, "kind": "task",
+                "run": "r", "task": "b", "group": "g2", "class": "gate",
+                "cpus_min": 1, "cpus_max": 8, "mem_per_worker_mb": 100, "mem_fixed_mb": 200,
+                "container_mem_mb": 300, "container_mem_per_worker_mb": 600,
+                "width": 8, "wait_ms": 0, "duration_ms": 3000, "start_ms": 1_700_000_006_000u64,
+                "est_ms": 3000, "cpu_ms": 2000, "exit": 0, "peak_mb": 500
             }),
         ];
         let body: String = lines.iter().map(|v| format!("{v}\n")).collect();

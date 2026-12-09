@@ -119,6 +119,18 @@ pub struct DecideInput {
     /// Container memory (MB) booked on the host alongside client memory (`0` when undeclared).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub cmem_host_mb: usize,
+    /// Per-worker container memory (MB) booked alongside client memory (`0` when undeclared).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cmem_host_per_worker_mb: usize,
+    /// Active container VM memory budget (MB) on a VM host (`None` when off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_budget_mb: Option<usize>,
+    /// Container VM memory (MB) currently reserved by other tasks when `container_budget_mb` is active.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub reserved_cmem_mb: usize,
+    /// Optional EASY/group backfill container VM memory cap from the head's guards (MB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_cmem_mb: Option<usize>,
     /// True when admitted via the oversize run-alone rule (grants lowest width, ignoring `free_mem_mb`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub run_alone: bool,
@@ -131,6 +143,10 @@ pub struct DecideOutput {
     /// Container memory (MB) booked on the host alongside `grant.mem` (`0` when undeclared or
     /// clamped to `0` because `grant.mem` alone filled `mem_budget_mb`).
     pub cmem_host_mb: usize,
+    /// Container memory (MB) booked against the container VM budget (`0` when undeclared or when
+    /// no container VM budget is active).
+    #[serde(default)]
+    pub cmem_vm_mb: usize,
     pub charge_mc: u64,
     pub cap: usize,
     pub cap_reason: CapReason,
@@ -173,17 +189,30 @@ pub(crate) fn mem_for(w: &Want, cpus: usize) -> usize {
         .saturating_add(cpus.saturating_mul(w.mem_per_worker))
 }
 
+/// Declared container memory (MB) at width `cpus`: `C(w) = cmem_host_mb + cmem_host_per_worker_mb * w`.
+pub fn cmem_for(inp: &DecideInput, cpus: usize) -> usize {
+    inp.cmem_host_mb
+        .saturating_add(cpus.saturating_mul(inp.cmem_host_per_worker_mb))
+}
+
+fn cmem_vm_for(inp: &DecideInput, cpus: usize) -> usize {
+    if inp.container_budget_mb.is_some() {
+        cmem_for(inp, cpus)
+    } else {
+        0
+    }
+}
+
 fn host_mem_for(inp: &DecideInput, cpus: usize) -> usize {
-    mem_for(&inp.want, cpus).saturating_add(inp.cmem_host_mb)
+    mem_for(&inp.want, cpus).saturating_add(cmem_for(inp, cpus))
 }
 
 /// Splits a task's clamped host memory booking into `(client_grant_mem, cmem_host_booked)` such
-/// that `client_grant_mem + cmem_host_booked == min(client + cmem_host_mb, mem_budget_mb)`.
+/// that `client_grant_mem + cmem_host_booked == min(client + C(cpus), mem_budget_mb)`.
 fn split_host_mem(inp: &DecideInput, cpus: usize) -> (usize, usize) {
     let client = mem_for(&inp.want, cpus);
-    let total = client
-        .saturating_add(inp.cmem_host_mb)
-        .min(inp.mem_budget_mb);
+    let cmem = cmem_for(inp, cpus);
+    let total = client.saturating_add(cmem).min(inp.mem_budget_mb);
     let grant_mem = client.min(total);
     let cmem_host = total.saturating_sub(grant_mem);
     (grant_mem, cmem_host)
@@ -192,11 +221,43 @@ fn split_host_mem(inp: &DecideInput, cpus: usize) -> (usize, usize) {
 fn max_workers_for_mem(inp: &DecideInput, free_mem: usize) -> Option<usize> {
     let w = &inp.want;
     let fixed_host = w.mem_fixed.saturating_add(inp.cmem_host_mb);
-    if w.mem_per_worker == 0 && fixed_host == 0 {
+    let per_worker_host = w.mem_per_worker.saturating_add(inp.cmem_host_per_worker_mb);
+    if per_worker_host == 0 && fixed_host == 0 {
         return Some(usize::MAX);
     }
     let room = free_mem.checked_sub(fixed_host)?;
-    match room.checked_div(w.mem_per_worker) {
+    match room.checked_div(per_worker_host) {
+        Some(workers) => Some(workers),
+        None => Some(usize::MAX),
+    }
+}
+
+fn container_vm_fits(inp: &DecideInput, cmem_vm: usize) -> bool {
+    let Some(budget) = inp.container_budget_mb else {
+        return true;
+    };
+    if cmem_vm == 0 {
+        return true;
+    }
+    if let Some(guard) = inp.guard_cmem_mb
+        && cmem_vm > guard
+    {
+        return false;
+    }
+    inp.reserved_cmem_mb.saturating_add(cmem_vm) <= budget
+}
+
+fn max_workers_for_vm(inp: &DecideInput) -> Option<usize> {
+    let Some(budget) = inp.container_budget_mb else {
+        return Some(usize::MAX);
+    };
+    if inp.cmem_host_mb == 0 && inp.cmem_host_per_worker_mb == 0 {
+        return Some(usize::MAX);
+    }
+    let free_vm = budget.saturating_sub(inp.reserved_cmem_mb);
+    let eff_vm = inp.guard_cmem_mb.map_or(free_vm, |g| free_vm.min(g));
+    let room = eff_vm.checked_sub(inp.cmem_host_mb)?;
+    match room.checked_div(inp.cmem_host_per_worker_mb) {
         Some(workers) => Some(workers),
         None => Some(usize::MAX),
     }
@@ -243,6 +304,7 @@ fn decide_fifo(
     if inp.run_alone {
         let cpus = declared.min(pool_plus_credit).max(1);
         let (grant_mem, cmem_host_mb) = split_host_mem(inp, declared);
+        let cmem_vm_mb = cmem_vm_for(inp, declared);
         let need_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
         if effective_mc < need_mc {
             return None;
@@ -258,6 +320,7 @@ fn decide_fifo(
                 mem: grant_mem,
             },
             cmem_host_mb,
+            cmem_vm_mb,
             charge_mc: need_mc,
             cap: cpus,
             cap_reason: reason,
@@ -275,14 +338,20 @@ fn decide_fifo(
     }
 
     if let Some((clamped_grant, cmem_host_mb, reason, mem_floor_cpus)) = fifo_clamped(inp) {
+        let declared = w.cpu_min.min(nominal_plus_credit).max(1);
+        let cmem_vm_mb = cmem_vm_for(inp, declared);
         let need_mc = charge_mc(clamped_grant.cpus, inp.hist_peak_mc, inp.rule);
         let host_mem = clamped_grant.mem.saturating_add(cmem_host_mb);
-        if effective_mc < need_mc || effective_mem < host_mem {
+        if effective_mc < need_mc
+            || effective_mem < host_mem
+            || !container_vm_fits(inp, cmem_vm_mb)
+        {
             return None;
         }
         return Some(DecideOutput {
             grant: clamped_grant,
             cmem_host_mb,
+            cmem_vm_mb,
             charge_mc: need_mc,
             cap: clamped_grant.cpus,
             cap_reason: reason,
@@ -296,7 +365,9 @@ fn decide_fifo(
 
     // FIFO cap is never wider than `pool + credit` or `want.cpu_max`.
     let cap = w.cpu_max.min(pool_plus_credit).max(w.cpu_min);
-    let mem_workers = max_workers_for_mem(inp, effective_mem)?;
+    let host_mem_workers = max_workers_for_mem(inp, effective_mem)?;
+    let vm_workers = max_workers_for_vm(inp)?;
+    let mem_workers = host_mem_workers.min(vm_workers);
     if mem_workers < w.cpu_min {
         return None;
     }
@@ -360,7 +431,8 @@ fn decide_fifo(
 
     Some(DecideOutput {
         grant,
-        cmem_host_mb: inp.cmem_host_mb,
+        cmem_host_mb: cmem_for(inp, cpus),
+        cmem_vm_mb: cmem_vm_for(inp, cpus),
         charge_mc: c_mc,
         cap,
         cap_reason,
@@ -427,6 +499,7 @@ fn decide_easy_or_group(
 
     if inp.run_alone {
         let (grant, cmem_host_mb) = easy_grant_at(inp, lo);
+        let cmem_vm_mb = cmem_vm_for(inp, lo.max(floor));
         let c_mc = charge_mc(lo, inp.hist_peak_mc, inp.rule);
         if c_mc > effective_mc {
             return None;
@@ -439,6 +512,7 @@ fn decide_easy_or_group(
         return Some(DecideOutput {
             grant,
             cmem_host_mb,
+            cmem_vm_mb,
             charge_mc: c_mc,
             cap: lo,
             cap_reason,
@@ -458,18 +532,23 @@ fn decide_easy_or_group(
     let mut picked = None;
     for cpus in (lo..=hi).rev() {
         let (g, cmem_host_mb) = easy_grant_at(inp, cpus);
+        let mem_w = cpus.max(floor);
+        let cmem_vm_mb = cmem_vm_for(inp, mem_w);
         let host_mem = g.mem.saturating_add(cmem_host_mb);
         let c_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
         if c_mc <= effective_mc
             && host_mem <= effective_mem
             && (cpus == lo || host_mem_for(inp, cpus) <= host_mem)
+            && container_vm_fits(inp, cmem_vm_mb)
         {
-            picked = Some((g, cmem_host_mb, c_mc));
+            picked = Some((g, cmem_host_mb, cmem_vm_mb, c_mc));
             break;
         }
     }
-    let (grant, cmem_host_mb, c_mc) = picked?;
-    let mem_workers = max_workers_for_mem(inp, effective_mem).unwrap_or(0);
+    let (grant, cmem_host_mb, cmem_vm_mb, c_mc) = picked?;
+    let mem_workers = max_workers_for_mem(inp, effective_mem)
+        .unwrap_or(0)
+        .min(max_workers_for_vm(inp).unwrap_or(0));
     let cap_reason = if grant.cpus < hi
         && mem_workers < hi
         && grant.cpus == mem_workers
@@ -483,6 +562,7 @@ fn decide_easy_or_group(
     Some(DecideOutput {
         grant,
         cmem_host_mb,
+        cmem_vm_mb,
         charge_mc: c_mc,
         cap: hi,
         cap_reason,
@@ -490,8 +570,7 @@ fn decide_easy_or_group(
         room_cpus,
         room_mc,
         mem_floor_cpus: inp.nominal,
-        clamped: lo < w.cpu_min
-            || host_mem_for(inp, grant.cpus.max(w.cpu_min.min(inp.nominal))) > inp.mem_budget_mb,
+        clamped: lo < w.cpu_min || host_mem_for(inp, grant.cpus.max(floor)) > inp.mem_budget_mb,
     })
 }
 
@@ -547,6 +626,10 @@ mod tests {
             guard_cpu_mc: None,
             guard_mem_mb: None,
             cmem_host_mb: 0,
+            cmem_host_per_worker_mb: 0,
+            container_budget_mb: None,
+            reserved_cmem_mb: 0,
+            guard_cmem_mb: None,
             run_alone: false,
         }
     }
@@ -731,5 +814,86 @@ mod tests {
         );
         inp.free_mem_mb -= 1;
         assert!(decide_mc(&inp).is_none());
+    }
+
+    #[test]
+    fn container_mem_per_worker_scales_host_and_vm_booking_across_policies_and_floors() {
+        // 1. Host memory bounds width using combined (client_pw + cmem_pw):
+        // client(w) = 200 + 100*w, C(w) = 300 + 500*w => host(w) = 500 + 600*w.
+        // With free_mem = 3600: w=5 needs 3500 <= 3600, w=6 needs 4100 > 3600.
+        for policy in [PolicyBounds::Fifo, PolicyBounds::EasyOrGroup] {
+            let mut inp = base_input(want(1, 8, 100, 200), policy, ChargeRule::V0Whole);
+            inp.cmem_host_mb = 300;
+            inp.cmem_host_per_worker_mb = 500;
+            inp.mem_budget_mb = 16_000;
+            inp.free_mem_mb = 3_600;
+            let out = decide_mc(&inp).unwrap();
+            assert_eq!(out.grant, Grant { cpus: 5, mem: 700 }, "{policy:?}");
+            assert_eq!(out.cmem_host_mb, 2_800, "{policy:?}");
+            assert_eq!(out.cmem_vm_mb, 0, "{policy:?}");
+            assert_eq!(out.cap_reason, CapReason::MemoryFunded, "{policy:?}");
+        }
+
+        // 2. Floor holds at EVERY width 1..=hi when nominal < lo and when pool < lo <= nominal:
+        for policy in [PolicyBounds::Fifo, PolicyBounds::EasyOrGroup] {
+            // nominal < lo (nominal=4, lo=6..12): clamps to w=4, books C(4) = 300 + 500*4 = 2300.
+            let mut nom_low = base_input(want(6, 12, 100, 200), policy, ChargeRule::V0Whole);
+            nom_low.nominal = 4;
+            nom_low.pool = 4;
+            nom_low.free_mc = 4_000;
+            nom_low.cmem_host_mb = 300;
+            nom_low.cmem_host_per_worker_mb = 500;
+            let out = decide_mc(&nom_low).unwrap();
+            assert_eq!(out.grant, Grant { cpus: 4, mem: 600 }, "{policy:?}");
+            assert_eq!(out.cmem_host_mb, 2_300, "{policy:?}");
+
+            // shrunk pool < lo <= nominal (nominal=8, pool=3, lo=6..12): grants w=3,
+            // books floor at min(lo, nominal)=6 => C(6) = 3300 >= C(3) = 1800.
+            let mut pool_low = base_input(want(6, 12, 100, 200), policy, ChargeRule::V0Whole);
+            pool_low.nominal = 8;
+            pool_low.pool = 3;
+            pool_low.free_mc = 3_000;
+            pool_low.cmem_host_mb = 300;
+            pool_low.cmem_host_per_worker_mb = 500;
+            let out = decide_mc(&pool_low).unwrap();
+            assert_eq!(out.grant, Grant { cpus: 3, mem: 800 }, "{policy:?}");
+            assert_eq!(out.cmem_host_mb, 3_300, "{policy:?}");
+            assert!(out.cmem_host_mb >= cmem_for(&pool_low, out.grant.cpus));
+        }
+
+        // 3. Container VM budget narrows width according to C(w), and lone-oversize runs at lo
+        //    only when reserved_cmem == 0.
+        for policy in [PolicyBounds::Fifo, PolicyBounds::EasyOrGroup] {
+            let mut vm = base_input(want(2, 8, 0, 100), policy, ChargeRule::V0Whole);
+            vm.cmem_host_mb = 500;
+            vm.cmem_host_per_worker_mb = 1_000;
+            vm.container_budget_mb = Some(6_000);
+            vm.reserved_cmem_mb = 2_000; // 4000 free => w=3 needs 3500 <= 4000, w=4 needs 4500.
+            let out = decide_mc(&vm).unwrap();
+            assert_eq!(out.grant.cpus, 3, "{policy:?}");
+            assert_eq!(out.cmem_host_mb, 3_500, "{policy:?}");
+            assert_eq!(out.cmem_vm_mb, 3_500, "{policy:?}");
+
+            // Guard narrows backfill candidate further.
+            let mut guarded = vm;
+            guarded.reserved_cmem_mb = 0;
+            guarded.guard_cmem_mb = Some(2_600); // w=2 needs 2500 <= 2600, w=3 needs 3500.
+            let out_g = decide_mc(&guarded).unwrap();
+            assert_eq!(out_g.grant.cpus, 2, "{policy:?}");
+            assert_eq!(out_g.cmem_vm_mb, 2_500, "{policy:?}");
+
+            // Rigid VM-oversize (lo=hi=8 => C(8)=8500 > 6000) is rejected on the normal path and
+            // must enter via `run_alone = true`.
+            let mut over = base_input(want(8, 8, 0, 100), policy, ChargeRule::V0Whole);
+            over.cmem_host_mb = 500;
+            over.cmem_host_per_worker_mb = 1_000;
+            over.container_budget_mb = Some(6_000);
+            over.reserved_cmem_mb = 0;
+            assert!(decide_mc(&over).is_none(), "{policy:?}");
+            over.run_alone = true;
+            let out_over = decide_mc(&over).unwrap();
+            assert_eq!(out_over.grant.cpus, 8, "{policy:?}");
+            assert_eq!(out_over.cmem_vm_mb, 8_500, "{policy:?}");
+        }
     }
 }

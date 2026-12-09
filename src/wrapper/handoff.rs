@@ -606,7 +606,22 @@ mod tests {
             None
         );
 
-        // Multiple flags pick the highest semver numerically (0.8.14 > 0.8.9 > 0.8.6).
+        // Multiple flags pick the highest semver numerically (0.8.20 > 0.8.14 > 0.8.9 > 0.8.6).
+        let cmem_pw_ver = super::super::CONTAINER_MEM_PER_WORKER_MIN_VERSION;
+        assert_eq!(
+            required(&[
+                "--off-cpus",
+                "2",
+                "--unmeasured",
+                "--container-mem",
+                "1G",
+                "--container-mem-per-worker",
+                "500M",
+                "--",
+                "echo"
+            ]),
+            min("--container-mem-per-worker", cmem_pw_ver)
+        );
         assert_eq!(
             required(&[
                 "--off-cpus",
@@ -630,6 +645,8 @@ mod tests {
         let off_cpus = min("--off-cpus", "0.8.6");
         let unmeasured = min("--unmeasured", "0.8.9");
         let container_mem = min("--container-mem", "0.8.14");
+        let cmem_pw_ver = super::super::CONTAINER_MEM_PER_WORKER_MIN_VERSION;
+        let container_mem_pw = min("--container-mem-per-worker", cmem_pw_ver);
 
         // Compatible requests stay compatible regardless of server version.
         assert_eq!(incompatible_flag(None, "0.8.0"), None);
@@ -642,6 +659,11 @@ mod tests {
         assert_eq!(incompatible_flag(container_mem, "0.8.13"), container_mem);
         assert_eq!(incompatible_flag(container_mem, "0.8.14"), None);
         assert_eq!(incompatible_flag(container_mem, "0.9.0"), None);
+        assert_eq!(
+            incompatible_flag(container_mem_pw, "0.8.19"),
+            container_mem_pw
+        );
+        assert_eq!(incompatible_flag(container_mem_pw, cmem_pw_ver), None);
 
         // Numerical semver order, not text order ("0.8.9" < "0.8.14", "0.8.10" > "0.8.9").
         assert_eq!(incompatible_flag(container_mem, "0.8.9"), container_mem);

@@ -66,6 +66,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
                 model: vec![],
                 wait_updates: false,
                 container_mem_mb: 0,
+                container_mem_per_worker_mb: 0,
             },
             arrival_mono_ms: 0,
             arrival_wall_ms: 1_000,

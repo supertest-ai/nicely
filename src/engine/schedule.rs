@@ -178,11 +178,12 @@ struct Guard {
     unused_mc: u64,
     unused_mem: usize,
     spare_cmem: usize,
+    unused_cmem: usize,
 }
 
 /// True when `t` does not need to wait on the initial lazy `docker info` probe.
 pub(super) fn container_vm_ready(w: &WorldState, t: &TaskState) -> bool {
-    t.want.container_mem_mb == 0 || w.container_vm_probed
+    !t.want.has_container_mem() || w.container_vm_probed
 }
 
 /// True if `cmem` MB of container memory fits alongside `reserved_cmem` MB under `budget_mb`.
@@ -252,15 +253,26 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
             (declared.min(pool_plus_credit).max(1), declared)
         }
         PolicyBounds::EasyOrGroup => {
-            let inp = task_decide_input(w, t, policy, w.pool_mc(), w.config.mem_budget_mb, 0, None);
+            let inp = task_decide_input(
+                w,
+                t,
+                policy,
+                SimRoom {
+                    free_mc: w.pool_mc(),
+                    free_mem: w.config.mem_budget_mb,
+                    reserved_cmem: 0,
+                },
+                0,
+                None,
+            );
             let (lo, _, _) = pool::easy_widths(&inp);
             let floor = t.want.want.cpu_min.min(w.config.cpus_nominal).max(1);
             (lo, floor)
         }
     };
     let asked_client_mb = pool::mem_for(&t.want.want, mem_cpus);
-    let asked_host_mb = asked_client_mb.saturating_add(t.want.container_mem_mb);
-    let asked_cmem_vm_mb = w.cmem_vm_for(t);
+    let asked_host_mb = asked_client_mb.saturating_add(t.want.container_mem_at(mem_cpus));
+    let asked_cmem_vm_mb = w.cmem_vm_at(t, mem_cpus);
 
     let over_host = asked_host_mb > w.config.mem_budget_mb;
     let vm_budget = w.container_budget_mb();
@@ -336,9 +348,8 @@ pub(super) fn oversize_blocked_reason(
             t,
             lb.cpus,
             lb.asked_host_mb,
-            room.free_mc,
-            room.free_mem,
-            room.reserved_cmem,
+            lb.asked_cmem_vm_mb,
+            room,
         );
     }
     oversize_wait_reason(w, t, kind)
@@ -385,7 +396,7 @@ pub(super) fn try_run_alone(
     if !machine_clear || !alone_host_ready_now(w, lb) {
         return false;
     }
-    let mut inp = task_decide_input(w, t, policy, room.free_mc, room.free_mem, 0, None);
+    let mut inp = task_decide_input(w, t, policy, *room, 0, None);
     inp.run_alone = true;
     let Some(out) = pool::decide_mc(&inp) else {
         return false;
@@ -712,17 +723,15 @@ fn task_decide_input(
     w: &WorldState,
     t: &TaskState,
     policy: PolicyBounds,
-    free_mc: i64,
-    free_mem_mb: usize,
+    room: SimRoom,
     behind: usize,
-    guard: Option<(u64, usize)>,
+    guard: Option<(u64, usize, Option<usize>)>,
 ) -> DecideInput {
     let credit = if t.want.class == PriorityClass::Interactive {
         w.config.reserve
     } else {
         0
     };
-    let cmem_host_mb = t.want.container_mem_mb;
     DecideInput {
         want: t.want.want,
         policy,
@@ -730,15 +739,19 @@ fn task_decide_input(
         nominal: w.config.cpus_nominal,
         pool: w.pool_cpus,
         credit,
-        free_mc,
-        free_mem_mb,
+        free_mc: room.free_mc,
+        free_mem_mb: room.free_mem,
         mem_budget_mb: w.config.mem_budget_mb,
         behind,
         hist_cap: t.want.hist_cap,
         hist_peak_mc: t.want.hist_peak_mc,
         guard_cpu_mc: guard.map(|g| g.0),
         guard_mem_mb: guard.map(|g| g.1),
-        cmem_host_mb,
+        cmem_host_mb: t.want.container_mem_mb,
+        cmem_host_per_worker_mb: t.want.container_mem_per_worker_mb,
+        container_budget_mb: w.container_budget_mb(),
+        reserved_cmem_mb: room.reserved_cmem,
+        guard_cmem_mb: guard.and_then(|g| g.2),
         run_alone: false,
     }
 }
@@ -761,20 +774,16 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
     }) {
         return false;
     }
-    let free_cpu = w.free_mc();
-    let free_mem = w.free_mem_mb();
-    let container_budget = w.container_budget_mb();
-    let reserved_cmem = w.reserved_container_mem_mb();
+    let room = SimRoom {
+        free_mc: w.free_mc(),
+        free_mem: w.free_mem_mb(),
+        reserved_cmem: w.reserved_container_mem_mb(),
+    };
     w.tasks
         .values()
-        .filter(|t| {
-            t.grant.is_none()
-                && !t.done
-                && container_vm_ready(w, t)
-                && container_mem_fits(container_budget, reserved_cmem, w.cmem_vm_for(t))
-        })
+        .filter(|t| t.grant.is_none() && !t.done && container_vm_ready(w, t))
         .any(|t| {
-            let mut input = task_decide_input(w, t, policy, free_cpu, free_mem, 0, None);
+            let mut input = task_decide_input(w, t, policy, room, 0, None);
             if pool::decide_mc(&input).is_some() {
                 return false;
             }
@@ -844,15 +853,15 @@ pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBo
             if !container_vm_ready(w, t) {
                 return true;
             }
-            if !container_mem_fits(w.container_budget_mb(), 0, w.cmem_vm_for(t)) {
-                return false;
-            }
             let inp = task_decide_input(
                 w,
                 t,
                 policy,
-                w.pool_mc(),
-                w.max_free_mem_if_drained_mb(),
+                SimRoom {
+                    free_mc: w.pool_mc(),
+                    free_mem: w.max_free_mem_if_drained_mb(),
+                    reserved_cmem: 0,
+                },
                 0,
                 None,
             );
@@ -893,26 +902,17 @@ pub(super) fn unhelpable_shortfall_for_task(
     t: &TaskState,
     need_cpus: usize,
     need_host_mem: usize,
-    free_mc: i64,
-    free_mem_mb: usize,
-    reserved_cmem: usize,
+    need_cmem: usize,
+    room: SimRoom,
 ) -> (BlockReason, String) {
     if need_host_mem > w.max_free_mem_if_drained_mb() {
         return (
             BlockReason::Mem,
-            unhelpable_mem_why(w, need_host_mem, free_mem_mb),
+            unhelpable_mem_why(w, need_host_mem, room.free_mem),
         );
     }
-    shortfall_for_task(
-        w,
-        t,
-        need_cpus,
-        need_host_mem,
-        free_mc,
-        free_mem_mb,
-        reserved_cmem,
-    )
-    .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()))
+    shortfall_for_task(w, t, need_cpus, need_host_mem, need_cmem, room)
+        .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()))
 }
 
 fn shortfall_for_task(
@@ -920,16 +920,15 @@ fn shortfall_for_task(
     t: &TaskState,
     need_cpus: usize,
     need_host_mem: usize,
-    free_mc: i64,
-    free_mem_mb: usize,
-    reserved_cmem: usize,
+    need_cmem: usize,
+    room: SimRoom,
 ) -> Option<(BlockReason, String)> {
     let credit_mc = if t.want.class == PriorityClass::Interactive {
         w.reserve_mc()
     } else {
         0
     };
-    let avail_mc = (free_mc + credit_mc).max(0) as u64;
+    let avail_mc = (room.free_mc + credit_mc).max(0) as u64;
     let need_mc = pool::charge_mc(need_cpus, t.want.hist_peak_mc, w.config.charge_rule);
     if need_mc > avail_mc {
         let free_cpus = (avail_mc / 1000) as usize;
@@ -950,11 +949,11 @@ fn shortfall_for_task(
             )
         });
     }
-    if need_host_mem > free_mem_mb {
+    if need_host_mem > room.free_mem {
         return Some(if need_host_mem > w.max_free_mem_if_drained_mb() {
             (
                 BlockReason::Mem,
-                unhelpable_mem_why(w, need_host_mem, free_mem_mb),
+                unhelpable_mem_why(w, need_host_mem, room.free_mem),
             )
         } else if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
             (
@@ -964,28 +963,29 @@ fn shortfall_for_task(
         } else {
             (
                 BlockReason::Mem,
-                format!("needs {need_host_mem} MB, {free_mem_mb} free"),
+                format!("needs {need_host_mem} MB, {} free", room.free_mem),
             )
         });
     }
-    let cmem = t.want.container_mem_mb;
-    if cmem > 0 && !w.container_vm_probed {
+    if t.want.has_container_mem() && !w.container_vm_probed {
         return Some((BlockReason::ContainerMem, "probing Docker VM memory".into()));
     }
     if let Some(container_budget) = w.container_budget_mb()
-        && !container_mem_fits(Some(container_budget), reserved_cmem, cmem)
+        && !container_mem_fits(Some(container_budget), room.reserved_cmem, need_cmem)
     {
-        let cfree = container_budget.saturating_sub(reserved_cmem);
-        return Some(if cmem > container_budget {
+        let cfree = container_budget.saturating_sub(room.reserved_cmem);
+        return Some(if need_cmem > container_budget {
             let kind = OversizeKind::ContainerVm {
-                asked_mb: cmem,
+                asked_mb: need_cmem,
                 budget_mb: container_budget,
             };
             (kind.block_reason(), kind.summary())
         } else {
             (
                 BlockReason::ContainerMem,
-                format!("needs {cmem} MB container mem, {cfree} free of {container_budget} MB"),
+                format!(
+                    "needs {need_cmem} MB container mem, {cfree} free of {container_budget} MB"
+                ),
             )
         });
     }

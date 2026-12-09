@@ -42,6 +42,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         model: vec![],
         wait_updates: false,
         container_mem_mb: 0,
+        container_mem_per_worker_mb: 0,
     }))
 }
 
@@ -4506,4 +4507,124 @@ fn oversize_waits_for_pending_kill_and_active_lease_and_draining_stops_lease_gro
         );
         s.world.check_invariants().unwrap();
     }
+}
+
+#[test]
+fn cmem_pw_only_triggers_lazy_vm_probe_and_narrows_easy_backfill_by_vm_guard() {
+    // 8 CPUs, 24 GB host budget, lazy VM probe enabled (starts unprobed).
+    let mut cfg = EngineConfig::new(8, 24_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.reserve = 0;
+    cfg.container_vm_probe_enabled = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+
+    let want_cmem = |min, max, cfix, cpw, est_ms| {
+        let mut f = want_frame(min, max, PriorityClass::Gate, None);
+        if let ClientFrame::Want(w) = &mut f {
+            w.container_mem_mb = cfix;
+            w.container_mem_per_worker_mb = cpw;
+            w.est_ms = est_ms;
+        }
+        f
+    };
+
+    // 1. Task with ONLY cmem_pw=500 triggers lazy ProbeContainerVm and waits until probed.
+    let eff1 = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_cmem(1, 4, 0, 500, 10_000),
+    );
+    let probe_op = eff1
+        .iter()
+        .find_map(|e| match e {
+            Effect::ProbeContainerVm { op } => Some(*op),
+            _ => None,
+        })
+        .expect("cmem_pw-only task must trigger ProbeContainerVm");
+    assert!(s.world.tasks.values().all(|t| t.grant.is_none()));
+
+    // VM reports 8192 MB -> container budget = 6144 MB.
+    // Task 1 gets w=4, cmem_host = cmem_vm = 2000 MB.
+    let eff_probed = send(
+        &mut s,
+        &mut seq,
+        WireKind::ContainerVmProbed {
+            op: probe_op,
+            vm_mem_mb: Some(8_192),
+        },
+    );
+    let g1 = eff_probed
+        .iter()
+        .find_map(|e| match e {
+            Effect::Send {
+                conn: ConnId(1),
+                frame:
+                    ServerFrame::GrantTask {
+                        cpus,
+                        mem_mb,
+                        cmem_host_mb,
+                        ..
+                    },
+            } => Some((*cpus, *mem_mb, *cmem_host_mb)),
+            _ => None,
+        })
+        .expect("task 1 granted after probe");
+    assert_eq!(g1, (4, 0, 2_000));
+    assert_eq!(s.world.reserved_container_mem_mb(), 2_000);
+    s.world.check_invariants().unwrap();
+
+    // 2. Head (ConnId 2) needs 5..6 CPUs and C(w) = 500 + 500*w (at lo=5 -> 3000 MB VM;
+    //    at hi=6 -> 3500 MB VM). Can't start yet because only 4 CPUs are free.
+    //    Its reservation leaves spare_cmem = 6144 - 3000 = 3144 MB (same run/older)
+    //    and unused_cmem = 6144 - 3500 = 2644 MB (younger).
+    let eff2 = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        None,
+        want_cmem(5, 6, 500, 500, 20_000),
+    );
+    assert!(
+        !eff2.iter().any(|e| matches!(
+            e,
+            Effect::Send {
+                conn: ConnId(2),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )),
+        "head must wait for CPUs"
+    );
+
+    // 3. Backfill candidate (ConnId 3, younger, unknown duration -> must fit unused guard):
+    //    wants 1..4 CPUs, C(w) = 500 + 1000*w.
+    //    Current free VM is 6144 - 2000 = 4144 (fits w=3 -> 3500),
+    //    but head's unused_cmem is 2644 (fits w=2 -> 2500 <= 2644, w=3 -> 3500 > 2644)!
+    //    Candidate must backfill narrowed to w=2 (cmem=2500), not w=3!
+    let mut f3 = want_cmem(1, 4, 500, 1_000, 0);
+    if let ClientFrame::Want(w) = &mut f3 {
+        w.group = "younger-run".into();
+    }
+    let eff3 = request(&mut s, &mut seq, ConnId(3), None, f3);
+    let g3 = eff3
+        .iter()
+        .find_map(|e| match e {
+            Effect::Send {
+                conn: ConnId(3),
+                frame:
+                    ServerFrame::GrantTask {
+                        cpus,
+                        mem_mb,
+                        cmem_host_mb,
+                        ..
+                    },
+            } => Some((*cpus, *mem_mb, *cmem_host_mb)),
+            _ => None,
+        })
+        .expect("backfill candidate narrowed by unused VM guard");
+    assert_eq!(g3, (2, 0, 2_500));
+    assert_eq!(s.world.reserved_container_mem_mb(), 4_500);
+    s.world.check_invariants().unwrap();
 }

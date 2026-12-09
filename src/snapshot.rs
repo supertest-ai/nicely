@@ -131,6 +131,9 @@ pub struct TaskView {
     /// Declared container memory (MB), omitted when 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_mem_mb: Option<usize>,
+    /// Declared container memory per worker (MB), omitted when 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_mem_per_worker_mb: Option<usize>,
     /// Highest memory seen for its process tree, MB.
     pub peak_mb: u64,
     /// Running: its process tree's user + system CPU time so far (ms), and that over its elapsed
