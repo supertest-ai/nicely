@@ -504,6 +504,7 @@ pub struct WorldDelta {
     pub socket_missing: bool,
     pub leave_requests: Vec<Option<ConnId>>,
     pub immediate_kills: Vec<(OpId, OwnerId, i32, Option<ProcKey>)>,
+    pub immediate_slice_stops: Vec<ProcKey>,
     pub immediate_remove_fifos: Vec<(OpId, LeaseId, String)>,
     pub immediate_cancel_takers: Vec<LeaseId>,
     pub immediate_puts: Vec<(OpId, LeaseId, usize)>,
@@ -1383,7 +1384,7 @@ impl WorldState {
                 other.past_head = None;
             }
         }
-        // If task was running and disconnected without DONE, cancel its pgid.
+        // If task was running and disconnected without DONE, cancel its pgid and stop its slice.
         let mut pending_cancel = None;
         let unclean = t.grant.is_some() && !t.done && !t.cancelled;
         if unclean {
@@ -1398,6 +1399,16 @@ impl WorldState {
                 delta
                     .immediate_kills
                     .push((op, OwnerId::Task(task), pgid, leader));
+            }
+            if t.want.enforce.as_deref() != Some("watchdog")
+                && let Some(peer) = t.peer
+                && peer.pid > 0
+                && !self
+                    .tasks
+                    .values()
+                    .any(|other| other.peer.is_some_and(|p| p.pid == peer.pid))
+            {
+                delta.immediate_slice_stops.push(peer);
             }
         }
         // Promote any surviving legacy child leases to root leases, transferring the task's

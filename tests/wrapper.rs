@@ -2400,6 +2400,168 @@ fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
     });
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_without_restarting_the_server() {
+    // When a wrapper is SIGKILLed on Linux, the server must immediately kill and stop that
+    // task's slice (including any sibling scope/container placed in it) without restarting the
+    // server, while leaving a concurrent second task's slice untouched.
+    let mut e = Env::new(
+        "cgp-kill",
+        &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let uid = unsafe { libc::getuid() };
+    let user_cg = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    ));
+    let test_pid = std::process::id();
+    let sib1_unit = format!("nicely-test-sib1-{test_pid}");
+    let sib2_unit = format!("nicely-test-sib2-{test_pid}");
+
+    let launch_with_sibling = |e: &Env, tag: &str, unit: &str, hold_file: &str| {
+        // Place the long-running child in a sibling scope under `$NICELY_CGROUP_PARENT`, in its
+        // own session (`setsid`, so CMD's pgid SIGTERM cannot reach it) and ignoring SIGTERM
+        // (like a container PID 1), so only the server's slice reap can kill and remove it.
+        let cmd = format!(concat!(
+            "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice-{tag}.tmp && mv slice-{tag}.tmp slice-{tag}; ",
+            "( DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$(id -u)/bus\" ",
+            "exec setsid systemd-run --user --scope -q --unit=\"{unit}\" --slice=\"$NICELY_CGROUP_PARENT\" ",
+            "-- sh -c 'trap \"\" TERM; echo $$ > sib-{tag}.pid.tmp && mv sib-{tag}.pid.tmp sib-{tag}.pid; exec sleep 300' ",
+            ") </dev/null >/dev/null 2>sib-{tag}.err & ",
+            "exec ./hold {hold_file}"
+        ));
+        e.nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            &format!("slice-reap-{tag}"),
+            "--",
+            "sh",
+            "-c",
+            &cmd,
+        ])
+        .env("NICELY_CGROUP", "1")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+    };
+
+    let mut a = launch_with_sibling(&e, "1", &sib1_unit, "hold1");
+    let b = launch_with_sibling(&e, "2", &sib2_unit, "hold2");
+
+    wait_for(&e.dir.join("slice-1"));
+    wait_for(&e.dir.join("sib-1.pid"));
+    wait_for(&e.dir.join("slice-2"));
+    wait_for(&e.dir.join("sib-2.pid"));
+
+    let slice1 = e.read("slice-1");
+    let slice2 = e.read("slice-2");
+    assert_eq!(slice1, format!("nicely_{}.slice", a.id()));
+    assert_eq!(slice2, format!("nicely_{}.slice", b.id()));
+    assert_ne!(slice1, slice2);
+
+    let sib1_pid = e.pid("sib-1.pid");
+    let sib2_pid = e.pid("sib-2.pid");
+
+    let slice1_dir = user_cg.join(&slice1);
+    let sib1_scope_dir = slice1_dir.join(format!("{sib1_unit}.scope"));
+    let slice2_dir = user_cg.join(&slice2);
+    let sib2_scope_dir = slice2_dir.join(format!("{sib2_unit}.scope"));
+
+    assert!(
+        slice1_dir.exists() && sib1_scope_dir.exists(),
+        "expected task 1 slice and sibling scope to exist (err={:?})",
+        e.read("sib-1.err")
+    );
+    assert!(
+        slice2_dir.exists() && sib2_scope_dir.exists(),
+        "expected task 2 slice and sibling scope to exist (err={:?})",
+        e.read("sib-2.err")
+    );
+
+    // Confirm task 1 is running with a registered pgid and its sibling scope is in a distinct
+    // process group.
+    let t1_pgid = until("task 1 pgid in status", || {
+        status_json(&e)["running"]
+            .as_array()?
+            .iter()
+            .find(|t| t["task"] == "slice-reap-1")?["pgid"]
+            .as_i64()
+    }) as i32;
+    let sib1_pgid = unsafe { libc::getpgid(sib1_pid) };
+    assert_ne!(
+        sib1_pgid, t1_pgid,
+        "sibling scope must be in its own process group so pgid SIGTERM alone cannot stop it"
+    );
+    until_listed(&e, "running", "slice-reap-2");
+
+    // SIGKILL the first wrapper: no DONE, no wrapper cleanup. Reap must happen without any
+    // server restart (and even before the test reaps the dead wrapper process).
+    a.kill().unwrap();
+
+    let slice_active = |name: &str| {
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", name])
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path=/run/user/{uid}/bus"),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+
+    until(
+        "first task slice and sibling scope to be reaped without restarting server",
+        || {
+            let dead = unsafe { libc::kill(sib1_pid, 0) } != 0;
+            let dirs_gone = !sib1_scope_dir.exists() && !slice1_dir.exists();
+            (dead && dirs_gone && !slice_active(&slice1)).then_some(())
+        },
+    );
+    let _ = a.wait();
+
+    // Server stayed running the whole time (no restart).
+    assert!(
+        e.server.try_wait().unwrap().is_none(),
+        "server must remain running without restart"
+    );
+
+    // Second task's slice, sibling scope, and running status must be completely untouched.
+    assert!(
+        slice2_dir.exists(),
+        "second task's slice must remain untouched"
+    );
+    assert!(
+        sib2_scope_dir.exists(),
+        "second task's sibling scope must remain untouched"
+    );
+    assert_eq!(
+        unsafe { libc::kill(sib2_pid, 0) },
+        0,
+        "second task's sibling process must still be running"
+    );
+    let snap = status_json(&e);
+    let running = snap["running"].as_array().unwrap();
+    assert!(
+        running.iter().any(|t| t["task"] == "slice-reap-2"),
+        "second task must still be running: {snap}"
+    );
+    assert!(
+        !running.iter().any(|t| t["task"] == "slice-reap-1"),
+        "first task must no longer be running: {snap}"
+    );
+
+    // Cleanly finish the second task and verify its slice and sibling scope stop too.
+    e.go("hold2");
+    assert!(finish(b).success());
+    until("second task slice and sibling to stop cleanly", || {
+        let dead = unsafe { libc::kill(sib2_pid, 0) } != 0;
+        (dead && !slice2_dir.exists()).then_some(())
+    });
+}
+
 #[test]
 fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_cmem_container_args()
 {

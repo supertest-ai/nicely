@@ -34,6 +34,9 @@ pub enum Effect {
         pgid: i32,
         leader: Option<ProcKey>,
     },
+    StopSlice {
+        peer: ProcKey,
+    },
     MakeFifo {
         op: OpId,
         lease: LeaseId,
@@ -888,6 +891,9 @@ pub fn project_effects(
             pgid: *pgid,
             leader: *leader,
         });
+    }
+    for &peer in &delta.immediate_slice_stops {
+        effects.push(Effect::StopSlice { peer });
     }
     for (op, lease, path) in &delta.immediate_remove_fifos {
         effects.push(Effect::RemoveFifo {

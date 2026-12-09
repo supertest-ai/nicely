@@ -119,7 +119,8 @@ Every form ends with `--label=nicely.task=<wrapper pid>`.
   CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`, or
   `--container-mem`, using `cap_mb(granted + cmem_host)` when `--container-mem` was declared), and
   `CMD` itself. Its containers share that limit with `CMD`, count toward the task's CPU usage and
-  task-event memory peaks, and stop with the slice when `CMD` exits. For what the wrapper records
+  task-event memory peaks, and stop with the slice when `CMD` exits (or when the wrapper disconnects
+  uncleanly, in which case the server stops the slice). For what the wrapper records
   in memory history, see [Memory learning](how-it-works.md#memory-learning).
 - **macOS, or Linux without a slice:** `--memory=<cap>m --memory-swap=<cap>m` when memory was
   declared. When `--container-mem` was declared, `<cap>` is `cap_mb(cmem)` (`max(1.5× cmem, cmem +

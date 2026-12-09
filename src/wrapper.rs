@@ -745,8 +745,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             .unwrap_or(0)
     };
     // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
-    // container still running would go on using a grant that's been given back). A SIGKILLed
-    // wrapper leaves its slice running (still limited) until a server starts (sweep_stale_slices).
+    // container still running would go on using a grant that's been given back). On an unclean
+    // close (e.g. SIGKILL), the server stops the slice immediately (reap_task_slice), and a
+    // starting server also sweeps any leftovers (sweep_stale_slices).
     let slice_oom = sliced && {
         let cg = cgroup(true);
         let (ms, mb, thr) = cgroup_usage(&cg);
@@ -1757,9 +1758,110 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
 fn stop_slice(name: &str) -> bool {
     systemctl()
         .args(["stop", name])
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+struct SliceReapGuard(i32);
+
+fn slice_reap_locks() -> &'static (Mutex<std::collections::HashSet<i32>>, Condvar) {
+    static LOCKS: std::sync::OnceLock<(Mutex<std::collections::HashSet<i32>>, Condvar)> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| (Mutex::new(std::collections::HashSet::new()), Condvar::new()))
+}
+
+/// Serializes in-process slice reaps (`sweep_stale_slices` and `reap_task_slice`) per wrapper PID
+/// without blocking unrelated slices.
+fn lock_slice_reap(pid: i32) -> SliceReapGuard {
+    let (lock, cv) = slice_reap_locks();
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !active.insert(pid) {
+        active = cv.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    SliceReapGuard(pid)
+}
+
+impl Drop for SliceReapGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = slice_reap_locks();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.0);
+        cv.notify_all();
+    }
+}
+
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+/// True when `expected.pid` is currently held by a process with a different `start_time` (the PID
+/// was recycled). `None` (exited and reaped) and a matching `start_time` (still an unreaped zombie
+/// or closing) are not reused.
+fn pid_reused(
+    expected: crate::engine::types::ProcKey,
+    lookup: impl FnOnce(i32) -> Option<crate::engine::types::ProcKey>,
+) -> bool {
+    lookup(expected.pid).is_some_and(|cur| cur.start_time != expected.start_time)
+}
+
+/// Kills and stops a task slice if it still exists, still has the same cgroup directory inode,
+/// and `still_stale()` still holds. Opens `cgroup.kill` before validating staleness so the write
+/// only targets the cgroup observed as stale, never a fresh slice recreated under a reused PID.
+/// Returns `true` if `stop` was invoked.
+fn reap_slice_if(
+    slice_dir: &Path,
+    name: &str,
+    still_stale: impl Fn() -> bool,
+    stop: impl FnOnce(&str),
+) -> bool {
+    let Some(id_before) = dir_identity(slice_dir) else {
+        return false;
+    };
+    let kill_file = OpenOptions::new()
+        .write(true)
+        .open(slice_dir.join("cgroup.kill"))
+        .ok();
+    if !still_stale() || dir_identity(slice_dir) != Some(id_before) {
+        return false;
+    }
+    if let Some(mut f) = kill_file {
+        let _ = f.write_all(b"1");
+    }
+    if !still_stale() || dir_identity(slice_dir) != Some(id_before) {
+        return false;
+    }
+    stop(name);
+    true
+}
+
+/// Reaps the Linux task slice (`nicely_<pid>.slice`) left behind when a wrapper disconnects
+/// uncleanly. Validates the wrapper's `ProcKey` start time and cgroup directory inode so a
+/// recycled PID's live slice is never touched.
+pub(crate) fn reap_task_slice(peer: crate::engine::types::ProcKey) {
+    if peer.pid <= 0 {
+        return;
+    }
+    let _guard = lock_slice_reap(peer.pid);
+    let uid = unsafe { libc::getuid() };
+    let slice_dir =
+        crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, peer.pid);
+    let name = format!("nicely_{}.slice", peer.pid);
+    let still_stale = || !pid_reused(peer, crate::runtime::sampler::proc_key_of);
+    reap_slice_if(&slice_dir, &name, still_stale, |n| {
+        stop_slice(n);
+    });
+}
+
+fn parse_slice_pid(name: &str) -> Option<i32> {
+    name.strip_prefix("nicely_")?
+        .strip_suffix(".slice")?
+        .parse::<i32>()
+        .ok()
+        .filter(|&pid| pid > 0)
 }
 
 /// At server start: stops this user's task slices whose wrapper is gone (a SIGKILLed wrapper can't
@@ -1779,8 +1881,18 @@ pub(crate) fn sweep_stale_slices() {
     // Any nicely process will do: a slice is created and stopped by its own wrapper.
     let wrapper = |pid| crate::parent_and_name(pid).is_some_and(|(_, n)| n.starts_with("nicely"));
     for name in stale_slices(names.iter().map(String::as_str), wrapper) {
-        let _ = std::fs::write(dir.join(name).join("cgroup.kill"), "1");
-        stop_slice(name);
+        let Some(pid) = parse_slice_pid(name) else {
+            continue;
+        };
+        let _guard = lock_slice_reap(pid);
+        reap_slice_if(
+            &dir.join(name),
+            name,
+            || !wrapper(pid),
+            |n| {
+                stop_slice(n);
+            },
+        );
     }
 }
 
@@ -1792,12 +1904,7 @@ fn stale_slices<'a>(
 ) -> Vec<&'a str> {
     names
         .into_iter()
-        .filter(|n| {
-            n.strip_prefix("nicely_")
-                .and_then(|n| n.strip_suffix(".slice"))
-                .and_then(|pid| pid.parse::<i32>().ok())
-                .is_some_and(|pid| pid > 0 && !wrapper(pid))
-        })
+        .filter(|n| parse_slice_pid(n).is_some_and(|pid| !wrapper(pid)))
         .collect()
 }
 
