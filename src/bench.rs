@@ -16,7 +16,7 @@ use clap::Parser;
 use serde::{Serialize, Serializer};
 
 use crate::cli::BenchOptions;
-use crate::wrapper::history::HEADROOM;
+use crate::wrapper::history::{HEADROOM, MIN_MEM_EVIDENCE_MS, fit_upper_envelope};
 
 /// Below 60% mean core utilization past the knee, extra cores sit mostly idle (not enough parallel
 /// work); above it, cores stay busy without speeding up (contention on locks, RAM, or I/O).
@@ -218,10 +218,6 @@ pub(crate) enum MemFitKind {
     /// No run lasted long enough for the wrapper's memory sampler to see its peak.
     Unmeasured,
 }
-
-/// Runs shorter than this carry no memory evidence: the wrapper samples memory every 200 ms, so
-/// a shorter run can end before its peak is seen (reported as ~1 MB).
-const MIN_MEM_EVIDENCE_MS: u64 = 400;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct MemReport {
@@ -509,28 +505,15 @@ fn fit_memory(widths: &[WidthReport]) -> MemReport {
         }
     };
 
-    if valid_peaks.len() >= 2 {
-        let per_worker_raw = valid_peaks
-            .windows(2)
-            .map(|pair| {
-                let dw = pair[1].0.saturating_sub(pair[0].0).max(1) as f64;
-                let dp = pair[1].1 as f64 - pair[0].1 as f64;
-                (dp / dw).max(0.0)
-            })
-            .fold(0.0_f64, f64::max);
-
-        if per_worker_raw > 0.0 {
-            let fixed_raw = valid_peaks
-                .iter()
-                .map(|&(w, peak)| peak as f64 - per_worker_raw * w as f64)
-                .fold(0.0_f64, f64::max);
-            return MemReport {
-                fit: MemFitKind::PerWorker,
-                fixed_mb: (fixed_raw * HEADROOM).ceil() as u64,
-                per_worker_mb: (per_worker_raw * HEADROOM).ceil() as u64,
-                max_peak_mb,
-            };
-        }
+    if let Some((fixed_raw, per_worker_raw)) = fit_upper_envelope(&valid_peaks)
+        && per_worker_raw > 0.0
+    {
+        return MemReport {
+            fit: MemFitKind::PerWorker,
+            fixed_mb: (fixed_raw * HEADROOM).ceil() as u64,
+            per_worker_mb: (per_worker_raw * HEADROOM).ceil() as u64,
+            max_peak_mb,
+        };
     }
 
     MemReport {
@@ -1609,6 +1592,18 @@ mod tests {
         assert_eq!(f.mem.fit, MemFitKind::FixedOnly);
         assert_eq!(f.mem.fixed_mb, 500);
         assert_eq!(f.mem.per_worker_mb, 0);
+
+        // A mid-width spike followed by a drop fits a flat upper envelope instead of taking the
+        // steep adjacent slope and over-extrapolating to higher widths.
+        let spiked = vec![
+            (4, vec![ok_run(1000, Some(900), 197)]),
+            (6, vec![ok_run(1000, Some(900), 4490)]),
+            (8, vec![ok_run(1000, Some(900), 213)]),
+        ];
+        let sp = analyze(&spiked, 8, 0.5, None);
+        assert_eq!(sp.mem.fit, MemFitKind::FixedOnly);
+        assert_eq!(sp.mem.fixed_mb, (4490.0 * HEADROOM).ceil() as u64);
+        assert_eq!(sp.mem.per_worker_mb, 0);
     }
 
     #[test]

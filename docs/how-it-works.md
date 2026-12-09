@@ -64,35 +64,62 @@ last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 
 plus a leading `failed` marker when the run exited nonzero or on a signal.
 
 In this section, **`CMD`** is the wrapped command, a **client-only peak** is `CMD`'s own memory
-without its containers, and a **marked** entry is a history line ending in `client_only`.
+without its containers, a **marked** entry is a history line ending in `client_only`, and the
+**upper envelope** is the highest measured peak at each distinct worker width.
 
 ### Memory learning
 
-- Declared `--mem` and `--mem-per-worker` are **floors**: history raises them, never lowers them.
-- On later runs, `nicely` asks for the highest measured peak across recent runs **plus 25%
-  headroom**, or the declaration if that's more. A task that declares no memory asks for its
-  measured peak plus headroom.
-- **Separate history for `--container-mem`:** A history line is **marked** (`client_only`) when the
-  task declared `--container-mem` and the wrapper recorded a **client-only peak**. On a Linux task
-  slice, that happens when container memory is booked on the host: history records `CMD`'s own
-  cgroup scope peak while the task event's `peak_mb` keeps the full slice peak (containers
-  included). Without a task slice (macOS, or Linux without a slice), the recorded process-tree peak
-  already excludes containers, so any `--container-mem` run is marked.
-  - A `--container-mem` request sizes `CMD`'s memory from marked entries only. On the first
-    `--container-mem` run for a key, prior unmarked entries are ignored, so declared `--mem` /
-    `--mem-per-worker` (or `0` if omitted) sets `CMD`'s share while the server adds
-    `--container-mem` on top instead of double-counting containers.
-  - Non-`--container-mem` requests ignore marked entries and size from unmarked entries only, so
-    undeclared containers still count via history.
-  - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
-- If a task was OOM-killed at its cap, its recorded peak is doubled (`2 × max(peak, cap)`) so the
-  next run jumps straight past the cap instead of creeping up 25% per crash. A later clean run at no
-  more workers settles the doubled guess, but only if it has the same `client_only` marking (marked
-  settles marked; unmarked settles unmarked). On a Linux task slice with `--container-mem`, the
-  killed run's history floor is `2 × cap_mb(client_mem)` (twice `CMD`'s own cap alone) so container
-  memory never moves into `CMD`'s memory.
-- If a task exits nonzero or is killed by a signal (not OOM), it is recorded as `failed`: its peak
-  memory still counts as a floor, but it does not teach duration or CPU caps.
+- **Declared floors:** Declared `--mem` and `--mem-per-worker` set a floor on the task's booking at
+  every width in its declared `--cpus` range. History raises bookings above that floor and never
+  lowers them below it. A task that declares no memory asks for its measured peak plus 25%
+  headroom.
+- **Single-width vs. multi-width fitting:**
+  - With **one** distinct evidence width (or when `--mem-per-worker` is not declared), `nicely`
+    uses the conservative single-width estimate: `max(peak) × 1.25` for fixed-only/undeclared
+    tasks, or `max(peak / w − fixed / max(hi, w)) × 1.25` per worker when `--mem-per-worker` is
+    declared, because one width cannot separate fixed memory from per-worker memory.
+  - When `--mem-per-worker` is declared and the ring holds clean evidence runs at **two or more**
+    distinct widths, `nicely` fits the smallest non-decreasing line `mem(w) = F + p·w` (`F ≥ 0`,
+    `p ≥ 0`, minimizing area across the observed width span) lying on or above every point on the
+    upper envelope, applies 25% headroom (`1.25×`), and combines it with the declared floor over
+    the declared CPU range. A mostly-fixed task's slope clamps to `0`, so wide runs drop toward
+    the fixed peak instead of scaling linearly with width; a linear task tracks its observed slope.
+    `nicely bench` uses the same upper-envelope helper.
+- **Hard invariant and extrapolation:** At every width `w` in the declared range, the booking is
+  enforced by construction to never fall below `(highest active observed peak at any width ≤ w) ×
+  1.25`—and in particular never below any active run's `peak × 1.25` at its own width. Beyond the
+  widest observed width, the booking extrapolates linearly with non-negative slope `p` (flat when
+  `p = 0`), so it never falls below `(widest observed peak) × 1.25`.
+- **Exclusions from the fit:**
+  - **OOM-killed runs (`killed`):** Excluded from the fit points. Their recorded peak is doubled
+    (`2 × max(peak, cap)`) so the next run jumps past the cap instead of creeping up 25% per crash,
+    and acts as a floor until a later clean run at no more workers with the same `client_only`
+    marking settles it (marked settles marked; unmarked settles unmarked). On a Linux task slice
+    with `--container-mem`, the killed run's history floor is `2 × cap_mb(client_mem)` (twice
+    `CMD`'s own cap alone) so container memory never moves into `CMD`'s memory.
+  - **Failed runs (`failed`):** Excluded from the fit points. A run that exits nonzero or on a
+    non-OOM signal counts as a memory floor only (and alone never lowers a declaration), and does
+    not teach duration or CPU caps.
+  - **Unmeasured runs (`unmeasured`):** Excluded from both fitting and floors.
+  - **`client_only` marking (separate history for `--container-mem`):** A history line is **marked**
+    (`client_only`) when the task declared `--container-mem` and the wrapper recorded a
+    **client-only peak**—`CMD`'s own cgroup scope peak on a Linux task slice when container memory
+    is booked on the host (while the task event's `peak_mb` keeps the full slice peak), or the
+    process-tree peak without a slice (macOS, or Linux without a slice). Fitting, floors, and kill
+    settlement match only entries with the same `client_only` marking as the request:
+    - A `--container-mem` request sizes `CMD`'s memory from marked entries only, ignoring prior
+      unmarked entries so declared `--mem` / `--mem-per-worker` (or `0` if omitted) sets `CMD`'s
+      share while the server adds `--container-mem` on top instead of double-counting containers.
+    - Non-`--container-mem` requests ignore marked entries so undeclared containers still count via
+      history.
+    - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
+  - **Short runs (`< 400 ms`):** Runs shorter than 400 ms (`MIN_MEM_EVIDENCE_MS`) are excluded from
+    the fit points because the 200 ms memory sampler can miss their peak; if a short run still
+    records a high peak, it remains subject to the floor invariant.
+  - **Memory-pressure runs (known limit):** The per-key history ring does not record host
+    `mem_pressure` (only the server's sampler and monthly event log observe it), so non-OOM runs
+    under memory pressure are not excluded from the fit. (OOM-killed runs are marked `killed` and
+    excluded above.)
 
 ### Width caps and Amdahl duration estimates
 

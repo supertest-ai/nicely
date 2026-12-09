@@ -79,8 +79,8 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 |---|---|---|
 | `--cpus N\|A..B\|A..\|A..all` | `1` | Whole CPU count (`4`, rigid), bounded work-conserving range (`2..6`), or open-ended range (`1..`, `1..all`) whose ceiling resolves to the machine's available CPUs (at least `A` when `A` exceeds available CPUs, matching `A..A`). Choose a bounded top near a known scaling knee, or use an open-ended range when the task scales to the machine. |
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
-| `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises it after a run completes, never lowers it. |
-| `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises it, never lowers it. |
+| `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises bookings above the declared floor across the declared CPU range and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
+| `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises bookings above the declared floor and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
 | `--container-mem SIZE` | `0` | Memory of the containers the task starts (same `SIZE` syntax as `--mem`). Books both the host budget and the macOS Docker VM budget on a VM host (probing `docker info` lazily on the first `--container-mem` task), and the host budget only elsewhere. `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own memory, and history learns `CMD`'s memory separately (see [Memory learning](how-it-works.md#memory-learning) and [Machine backstops](how-it-works.md#4-machine-backstops)). |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. |
@@ -347,10 +347,10 @@ Key behavioral details:
   and `throttled_ratio = throttled_usec / (duration_ms * 1000)`. Widths with
   `throttled_ratio > 0.2` get `"warning": "overthreaded"` and an entry in `notes` without being
   invalidated.
-- **Memory fit:** Fits the upper envelope `peak_mb <= fixed + per_worker * w` over valid widths
-  (`per_worker = max_adj max(0, Δpeak / Δw)`, `fixed = max_w (peak - per_worker * w)`) with
-  history's 25% headroom (`1.25×`, rounded up), falling back to `"fixed_only"` when fewer than 2
-  valid widths exist or `per_worker == 0`. Memory never lowers `proposed.cpus`.
+- **Memory fit:** Uses the same upper-envelope fit `peak_mb <= fixed + per_worker * w` with
+  25% headroom (`1.25×`, rounded up) as [Memory learning](how-it-works.md#memory-learning),
+  falling back to `"fixed_only"` when fewer than 2 valid widths exist or `per_worker == 0`. Memory
+  never lowers `proposed.cpus`.
 
 **Output schema (`schema: 1`):**
 
