@@ -1373,6 +1373,160 @@ fn multi_width_fit_respects_declared_floors_across_declared_range() {
     );
 }
 
+#[test]
+fn multi_width_fit_preserves_declared_floor_below_lo() {
+    // Steep fit with lo > 1: pure linear fit 0 + 500*w covers D on [4, 8], but drops to 500 MB
+    // at width 1 (< D(1) = 1100 MB). Sizing must keep booking(w) >= D(w) across all of 1..=8.
+    let declared = Want {
+        cpu_min: 4,
+        cpu_max: 8,
+        mem_fixed: 1000,
+        mem_per_worker: 100,
+    };
+    let runs = [clean_run(4, 1600, 10_000), clean_run(8, 3200, 10_000)];
+    let (got, _) = sized(declared, &runs, false);
+    for w in 1..=declared.cpu_max {
+        assert!(
+            booking(got, w) >= booking(declared, w),
+            "steep fit fell below declared floor at w={w}: {got:?}"
+        );
+    }
+    let need_4 = (1600.0 * history::HEADROOM).ceil() as usize;
+    let need_8 = (3200.0 * history::HEADROOM).ceil() as usize;
+    assert!(booking(got, 4) >= need_4);
+    assert!(booking(got, 8) >= need_8);
+    assert!(
+        booking(got, 8) <= need_8 + declared.cpu_max,
+        "steep fit over-booked at hi: got {} vs need {need_8} ({got:?})",
+        booking(got, 8)
+    );
+
+    // An active floor run below lo (width 2) must still be covered at its own width when clamped.
+    let mut below_lo_failed = clean_run(2, 1800, 10_000);
+    below_lo_failed.failed = true;
+    let (got_with_below, _) = sized(declared, &[runs[0], runs[1], below_lo_failed], false);
+    let need_2 = (1800.0 * history::HEADROOM).ceil() as usize;
+    assert!(
+        booking(got_with_below, 2) >= need_2,
+        "below-lo active floor run not covered at w=2: got {} < {need_2} ({got_with_below:?})",
+        booking(got_with_below, 2)
+    );
+    for w in 1..=declared.cpu_max {
+        assert!(booking(got_with_below, w) >= booking(declared, w));
+    }
+
+    // Rigid range lo == hi > 1 with a steep fit must also hold D(w) across 1..=hi.
+    let rigid = Want {
+        cpu_min: 4,
+        cpu_max: 4,
+        mem_fixed: 1000,
+        mem_per_worker: 100,
+    };
+    let rigid_runs = [clean_run(2, 800, 10_000), clean_run(4, 1600, 10_000)];
+    let (got_rigid, _) = sized(rigid, &rigid_runs, false);
+    for w in 1..=rigid.cpu_max {
+        assert!(
+            booking(got_rigid, w) >= booking(rigid, w),
+            "rigid lo==hi>1 fell below declared floor at w={w}: {got_rigid:?}"
+        );
+    }
+    let rigid_need_2 = (800.0 * history::HEADROOM).ceil() as usize;
+    let rigid_need_4 = (1600.0 * history::HEADROOM).ceil() as usize;
+    assert!(booking(got_rigid, 2) >= rigid_need_2);
+    assert!(booking(got_rigid, 4) >= rigid_need_4);
+    assert!(
+        booking(got_rigid, 4) <= rigid_need_4 + rigid.cpu_max,
+        "rigid lo==hi>1 over-booked at hi: got {} vs need {rigid_need_4} ({got_rigid:?})",
+        booking(got_rigid, 4)
+    );
+
+    // Crossing steep fit with lo > 1 (D > L at lo, L > D at hi): secant over [lo, hi] would drop
+    // below D(1), so [1, hi] secant keeps every width in 1..=hi at or above D(w).
+    let crossing_steep = Want {
+        cpu_min: 3,
+        cpu_max: 6,
+        mem_fixed: 1024,
+        mem_per_worker: 600,
+    };
+    let crossing_runs = [clean_run(4, 192, 10_000), clean_run(6, 4130, 10_000)];
+    let (got_crossing, _) = sized(crossing_steep, &crossing_runs, false);
+    for w in 1..=crossing_steep.cpu_max {
+        assert!(
+            booking(got_crossing, w) >= booking(crossing_steep, w),
+            "crossing steep fit fell below declared floor at w={w}: {got_crossing:?}"
+        );
+    }
+    assert!(booking(got_crossing, 6) >= (4130.0 * history::HEADROOM).ceil() as usize);
+}
+
+#[test]
+fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
+    // 1. --off-cpus below lo with a steep fit.
+    let steep_decl = Want {
+        cpu_min: 4,
+        cpu_max: 8,
+        mem_fixed: 1000,
+        mem_per_worker: 100,
+    };
+    let steep_runs = [clean_run(4, 1600, 10_000), clean_run(8, 3200, 10_000)];
+    let (steep_sized, _) = sized(steep_decl, &steep_runs, false);
+    let below = fallback_grant(&steep_sized, &steep_decl, 1);
+    assert_eq!(below.cpus, 1);
+    assert!(
+        below.mem >= booking(steep_decl, 1),
+        "fallback below lo dropped under declared: {below:?}"
+    );
+    assert!(below.mem >= booking(steep_sized, 1));
+
+    // 2. --off-cpus above hi with a flat fit (where fitted slope is 0 < declared mem_per_worker).
+    let flat_decl = Want {
+        cpu_min: 2,
+        cpu_max: 4,
+        mem_fixed: 500,
+        mem_per_worker: 500,
+    };
+    let flat_runs = [clean_run(2, 2000, 10_000), clean_run(4, 2000, 10_000)];
+    let (flat_sized, _) = sized(flat_decl, &flat_runs, false);
+    let above_flat = fallback_grant(&flat_sized, &flat_decl, 16);
+    assert_eq!(above_flat.cpus, 16);
+    assert!(
+        above_flat.mem >= booking(flat_decl, 16),
+        "fallback above hi (flat fit) dropped under declared: {above_flat:?}"
+    );
+    assert!(above_flat.mem >= booking(flat_sized, 16));
+
+    // 3. --off-cpus above hi with a crossing secant whose slope is below declared mem_per_worker.
+    let cross_decl = Want {
+        cpu_min: 3,
+        cpu_max: 10,
+        mem_fixed: 1000,
+        mem_per_worker: 300,
+    };
+    let cross_runs = [clean_run(4, 2000, 10_000), clean_run(6, 2000, 10_000)];
+    let (cross_sized, _) = sized(cross_decl, &cross_runs, false);
+    let above_cross = fallback_grant(&cross_sized, &cross_decl, 12);
+    assert_eq!(above_cross.cpus, 12);
+    assert!(
+        above_cross.mem >= booking(cross_decl, 12),
+        "fallback above hi (crossing secant) dropped under declared: {above_cross:?}"
+    );
+    assert!(above_cross.mem >= booking(cross_sized, 12));
+
+    // 4. --off-cpus above hi when the learned booking exceeds declared: keeps the higher learned booking.
+    let small_decl = Want {
+        cpu_min: 2,
+        cpu_max: 4,
+        mem_fixed: 100,
+        mem_per_worker: 100,
+    };
+    let growing_runs = [clean_run(2, 800, 10_000), clean_run(4, 1600, 10_000)];
+    let (growing_sized, _) = sized(small_decl, &growing_runs, false);
+    let above_growing = fallback_grant(&growing_sized, &small_decl, 8);
+    assert_eq!(above_growing.cpus, 8);
+    assert!(above_growing.mem >= booking(growing_sized, 8));
+    assert!(above_growing.mem > booking(small_decl, 8));
+}
+
 mod fit_proptests {
     use super::*;
     use proptest::prelude::*;
@@ -1428,8 +1582,8 @@ mod fit_proptests {
             };
             let (got, _) = sized(declared, &runs, client_only);
 
-            // Declared floor must hold at every width in the declared range.
-            for w in lo..=hi {
+            // Declared floor must hold at every width in 1..=hi (covering clamped < lo grants too).
+            for w in 1..=hi {
                 prop_assert!(
                     booking(got, w) >= booking(declared, w),
                     "booking({})={} < declared {} (got={got:?}, declared={declared:?})",
@@ -1463,9 +1617,9 @@ mod fit_proptests {
                     .map(|(_, r)| *r)
                     .collect();
 
-                // Hard invariant at every width in declared range:
+                // Hard invariant at every width in 1..=hi (including grants clamped below lo):
                 // booking(w) >= ceil(max_{r in active, r.workers <= w} r.mb * HEADROOM).
-                for w in lo..=hi {
+                for w in 1..=hi {
                     if let Some(max_peak) = active
                         .iter()
                         .filter(|r| r.workers.max(1) <= w)
@@ -1481,7 +1635,7 @@ mod fit_proptests {
                     }
                 }
 
-                // Beyond the widest observed active width within range, booking never drops
+                // Beyond the widest observed active width within 1..=hi, booking never drops
                 // below that widest observed peak * HEADROOM.
                 if let Some(&widest_w) = active
                     .iter()
@@ -1497,7 +1651,7 @@ mod fit_proptests {
                         .unwrap();
                     let need = (widest_peak as f64 * history::HEADROOM).ceil() as usize;
                     for extra in 0..=4 {
-                        let w = widest_w.max(lo) + extra;
+                        let w = widest_w.max(1) + extra;
                         prop_assert!(
                             booking(got, w) >= need,
                             "extrapolation violated at w={w}: booking={} < need={need}",

@@ -358,6 +358,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         hist.iter().filter(|r| !r.unmeasured).copied().collect()
     };
+    let declared = want;
     let hist_mb;
     (want, hist_mb) = sized(want, &measured, container_mem_mb > 0);
 
@@ -512,14 +513,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 "nicely: no server at {} ({e}): running ungoverned with {off_cpus} CPUs",
                 target.display(),
             );
-            (
-                None,
-                Grant {
-                    cpus: off_cpus,
-                    mem: want.mem_fixed + off_cpus * want.mem_per_worker,
-                },
-                0,
-            )
+            (None, fallback_grant(&want, &declared, off_cpus), 0)
         }
     };
     if std::env::var_os("NICELY_VERBOSE").is_some() {
@@ -1538,6 +1532,23 @@ fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
         .collect()
 }
 
+/// Ungoverned fallback grant when no server is reachable: keeps the declared booking at
+/// `off_cpus` as a floor even when `--off-cpus` lies outside the declared `--cpus` range
+/// (including `off_cpus > want.cpu_max`, where a flatter learned fit could otherwise drop below
+/// `declared.mem_fixed + off_cpus * declared.mem_per_worker`).
+fn fallback_grant(sized_want: &Want, declared: &Want, off_cpus: usize) -> Grant {
+    let fitted = sized_want
+        .mem_fixed
+        .saturating_add(off_cpus.saturating_mul(sized_want.mem_per_worker));
+    let floor = declared
+        .mem_fixed
+        .saturating_add(off_cpus.saturating_mul(declared.mem_per_worker));
+    Grant {
+        cpus: off_cpus,
+        mem: fitted.max(floor),
+    }
+}
+
 /// Off: exec CMD at its ungoverned width (`--off-cpus`, else the ceiling), capped by available CPUs.
 fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
     let cpus = width.min(nproc);
@@ -2375,7 +2386,7 @@ pub(crate) mod history {
     }
 
     /// Sizes `want`'s fixed and per-worker memory from history `h`, never lowering the declared
-    /// booking across `want.cpu_min..=want.cpu_max`.
+    /// booking across `1..=want.cpu_max`.
     ///
     /// When `want.mem_per_worker > 0` and the ring holds clean evidence runs (`!unmeasured`,
     /// `!killed`, `!failed`, `mb > 0`, matching `client_only`, `dur_ms >= MIN_MEM_EVIDENCE_MS`) at
@@ -2383,13 +2394,14 @@ pub(crate) mod history {
     /// upper envelope and applies [`HEADROOM`] (1.25). With fewer than two distinct evidence widths
     /// (or when `want.mem_per_worker == 0`), uses [`estimate`] unchanged.
     ///
-    /// **Hard invariant:** at every width `w` in the declared range `lo..=hi`, the resulting
-    /// booking `mem_fixed + w * mem_per_worker` is never below
+    /// **Hard invariant:** at every width `w` in `1..=hi` (covering both the declared range
+    /// `lo..=hi` and any grant clamped below `lo` by the server, a nested parent, or `--off-cpus`),
+    /// the resulting booking `mem_fixed + w * mem_per_worker` is never below
     /// `ceil(max_{r in active, r.workers <= w} r.mb * HEADROOM)` (and in particular never below
-    /// any active run's `peak * 1.25` at its own width within `lo..=hi`), nor below the declared
-    /// booking `declared.mem_fixed + w * declared.mem_per_worker`. Beyond the widest observed
-    /// width, the booking extrapolates linearly with non-negative slope `mem_per_worker` (flat
-    /// when `mem_per_worker == 0`), so it never falls below `(widest observed peak) * 1.25`.
+    /// any active run's `peak * 1.25` at its own width `<= hi`), nor below the declared booking
+    /// `declared.mem_fixed + w * declared.mem_per_worker`. Beyond the widest observed width, the
+    /// booking extrapolates linearly with non-negative slope `mem_per_worker` (flat when
+    /// `mem_per_worker == 0`), so it never falls below `(widest observed peak) * 1.25`.
     pub fn size_memory(h: &[Run], mut want: Want, client_only: bool) -> (Want, Option<usize>) {
         if want.mem_per_worker > 0 {
             let eligible: Vec<&Run> = h
@@ -2417,7 +2429,7 @@ pub(crate) mod history {
                 let l_lo = f_fit + p_fit * lo as f64;
                 let l_hi = f_fit + p_fit * hi as f64;
 
-                let (mut f_out, p_out) = if d_lo >= l_lo && d_hi >= l_hi {
+                let (mut f_out, mut p_out) = if d_lo >= l_lo && d_hi >= l_hi {
                     // Declaration already covers the fitted envelope across [lo, hi].
                     (want.mem_fixed, want.mem_per_worker)
                 } else if (l_lo >= d_lo && l_hi >= d_hi) || lo == hi {
@@ -2434,10 +2446,29 @@ pub(crate) mod history {
                     (f, p)
                 };
 
+                // Clamped server grants (`nominal < lo`), nested grants under a smaller parent,
+                // and `--off-cpus < lo` evaluate widths in `1..lo`. Flat/sub-linear fits
+                // (`p_out <= declared.mem_per_worker`) already stay at or above `D(w)` down to
+                // width 1 and are left untouched; steeper fits that drop below `D(1)` switch to
+                // the integer secant over `[1, hi]`, which dominates `max(D, L)` everywhere on
+                // `[1, hi]` by convexity (including `lo == hi > 1`).
+                let d_1 = want.mem_fixed.saturating_add(want.mem_per_worker);
+                if lo > 1 && f_out.saturating_add(p_out) < d_1 {
+                    let l_1 = f_fit + p_fit;
+                    let d_hi_int = want
+                        .mem_fixed
+                        .saturating_add(want.mem_per_worker.saturating_mul(hi));
+                    let y_1 = d_1.max(l_1.ceil() as usize);
+                    let y_hi = d_hi_int.max(l_hi.ceil() as usize);
+                    p_out = y_hi.saturating_sub(y_1).div_ceil(hi - 1);
+                    f_out = y_1.saturating_sub(p_out);
+                }
+
                 // Enforce the hard invariant by construction over all active floor runs (clean
                 // runs including short `< MIN_MEM_EVIDENCE_MS` spikes, failed runs, and unsettled
-                // OOM-killed runs). Because `p_out >= 0`, covering `w_check = r.workers.max(lo)`
-                // guarantees coverage for every width `w` in `w_check..=hi` and beyond.
+                // OOM-killed runs). Checking each run at its own width `w_r <= hi` (and because
+                // `p_out >= 0`) guarantees coverage for every width `w` in `w_r..=hi` and beyond,
+                // including grants clamped below `lo`.
                 let settled = |i: usize| {
                     eligible[i + 1..]
                         .iter()
@@ -2452,9 +2483,8 @@ pub(crate) mod history {
                         if w_r > hi {
                             return None;
                         }
-                        let w_check = w_r.max(lo);
                         let need = (r.mb as f64 * HEADROOM).ceil() as usize;
-                        let have = f_out.saturating_add(p_out.saturating_mul(w_check));
+                        let have = f_out.saturating_add(p_out.saturating_mul(w_r));
                         Some(need.saturating_sub(have))
                     })
                     .max()

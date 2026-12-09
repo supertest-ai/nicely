@@ -70,9 +70,10 @@ without its containers, a **marked** entry is a history line ending in `client_o
 ### Memory learning
 
 - **Declared floors:** Declared `--mem` and `--mem-per-worker` set a floor on the task's booking at
-  every width in its declared `--cpus` range. History raises bookings above that floor and never
-  lowers them below it. A task that declares no memory asks for its measured peak plus 25%
-  headroom.
+  every width—not only inside its declared `--cpus` range, but also when a server or nested parent
+  clamps the grant below the declared minimum or when a no-server fallback runs at `--off-cpus`.
+  History raises bookings above that floor and never lowers them below it. A task that declares no
+  memory asks for its measured peak plus 25% headroom.
 - **Single-width vs. multi-width fitting:**
   - With **one** distinct evidence width (or when `--mem-per-worker` is not declared), `nicely`
     uses the conservative single-width estimate: `max(peak) × 1.25` for fixed-only/undeclared
@@ -81,15 +82,16 @@ without its containers, a **marked** entry is a history line ending in `client_o
   - When `--mem-per-worker` is declared and the ring holds clean evidence runs at **two or more**
     distinct widths, `nicely` fits the smallest non-decreasing line `mem(w) = F + p·w` (`F ≥ 0`,
     `p ≥ 0`, minimizing area across the observed width span) lying on or above every point on the
-    upper envelope, applies 25% headroom (`1.25×`), and combines it with the declared floor over
-    the declared CPU range. A mostly-fixed task's slope clamps to `0`, so wide runs drop toward
-    the fixed peak instead of scaling linearly with width; a linear task tracks its observed slope.
-    `nicely bench` uses the same upper-envelope helper.
-- **Hard invariant and extrapolation:** At every width `w` in the declared range, the booking is
-  enforced by construction to never fall below `(highest active observed peak at any width ≤ w) ×
-  1.25`—and in particular never below any active run's `peak × 1.25` at its own width. Beyond the
-  widest observed width, the booking extrapolates linearly with non-negative slope `p` (flat when
-  `p = 0`), so it never falls below `(widest observed peak) × 1.25`.
+    upper envelope, applies 25% headroom (`1.25×`), and combines it with the declared floor across
+    `1..=hi` (preserving flat/sub-linear fits on `[lo, hi]` and flooring `--off-cpus` fallback
+    widths above `hi` at the declaration). A mostly-fixed task's slope clamps to `0`, so wide runs
+    drop toward the fixed peak instead of scaling linearly with width; a linear task tracks its
+    observed slope. `nicely bench` uses the same upper-envelope helper.
+- **Hard invariant and extrapolation:** At every width `w` up to the declared ceiling (`1..=hi`),
+  the booking is enforced by construction to never fall below `(highest active observed peak at any
+  width ≤ w) × 1.25`—and in particular never below any active run's `peak × 1.25` at its own width.
+  Beyond the widest observed width, the booking extrapolates linearly with non-negative slope `p`
+  (flat when `p = 0`), so it never falls below `(widest observed peak) × 1.25`.
 - **Exclusions from the fit:**
   - **OOM-killed runs (`killed`):** Excluded from the fit points. Their recorded peak is doubled
     (`2 × max(peak, cap)`) so the next run jumps past the cap instead of creeping up 25% per crash,
