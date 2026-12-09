@@ -292,14 +292,22 @@ Key behavioral details:
 
 ```sh
 nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] \
-  [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] -- CMD... {cpus}
+  [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] \
+  [--class interactive|gate|background] -- CMD... {cpus}
 ```
+
+Run `nicely bench --help` (or `-h`) for a full flag, width-knob, and JSON schema summary.
 
 Sweeps rigid widths of one command as normal governed tasks (`NICELY_LABEL=bench-<sanitised key>-<unix ts>`),
 waits for the server to flush their `task` events to `events-YYYY-MM.jsonl`, joins `sample` events
 within each run's `[start, end]` window, fits the CPU scaling knee and upper memory envelope, and
-prints one JSON object on stdout (with progress lines on stderr). If any run fails, `nicely bench`
-still prints the JSON report and exits non-zero.
+prints one JSON object on stdout (with per-run progress and a per-width timing summary on stderr).
+If any run fails, `nicely bench` still prints the JSON report and exits non-zero.
+
+`runs[].duration_ms` and `widths[].median_ms` are measured from grant start to command exit and
+**exclude grant wait**. Time spent waiting in the server queue for a grant is recorded separately in
+`runs[].wait_ms` and broken out alongside wall time on stderr (`wall (queued ..., ran ...)` and in
+the per-width summary).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -310,8 +318,18 @@ still prints the JSON report and exits non-zero.
 | `--target-cpus N` | unset | Size of the target hosts the declaration is for. For a `CENSORED` curve, limits the proposed CPU top to `2 × censored_at` when `target_cpus > machine_cpus` (or when `censored_at < machine_cpus`); otherwise proposes `1..all`. |
 | `--mem SIZE` | unset | Fixed memory flag forwarded to each governed run. |
 | `--mem-per-worker SIZE` | unset | Per-worker memory flag forwarded to each governed run. |
+| `--class C` | unset | Queue priority class (`interactive`, `gate`, or `background`) forwarded to each governed run so bench runs can queue ahead of background CI. When omitted, each run uses `NICELY_CLASS` or `background`. |
+| `-h`, `--help` | — | Print help and exit `0`. |
 
 Key behavioral details:
+
+- **Width knob (`{cpus}` / `NICELY_CPUS`):** Pass `{cpus}` (primary; alias `{workers}`) in `CMD`
+  so each width changes the command's worker count, or read `NICELY_CPUS` (alias `NICELY_WORKERS`),
+  which the wrapper exports to every governed run. On Linux, each governed run also sets a cgroup
+  `CPUQuota` (`cpu.max`) cap (no CPU affinity); on macOS, there is no OS CPU cap, so a command that
+  sizes itself from host cores without `{cpus}` or `NICELY_CPUS` will measure the same at every
+  width. If `CMD` contains none of `{cpus}`, `{workers}`, `NICELY_CPUS`, or `NICELY_WORKERS`,
+  `nicely bench` prints one warning on stderr before sweeping.
 
 - **Bisect step:** After the ladder completes, if the knee sits between a passing width `lo` and a
   failing width `hi` with `hi - lo > 1`, `nicely bench` measures one midpoint width `(lo + hi) / 2`
@@ -357,6 +375,7 @@ Key behavioral details:
       "runs": [
         {
           "duration_ms": 1000,
+          "wait_ms": 0,
           "cpu_ms": 950,
           "peak_mb": 300,
           "peak_mc": 1000,

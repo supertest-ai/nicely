@@ -130,7 +130,10 @@ nicely bench --key api:test -- cargo test -j {cpus} -- --test-threads={cpus}
 the host's cores (`--repeat 3` by default), bisects the midpoint where scaling flattens, excludes
 runs hit by outside load or memory pressure, fits an upper memory envelope with 25% headroom, and
 prints one JSON report (`schema: 1`) with `knee`, `mem`, and `proposed` flags on stdout (progress
-on stderr). Memory never lowers the proposed CPU top. See
+and a per-width timing summary on stderr). Pass `{cpus}` (or read `NICELY_CPUS`) in the command so
+each width changes worker count; `runs[].duration_ms` and `widths[].median_ms` exclude grant wait
+(pass `--class gate` to queue bench runs ahead of background CI). Memory never lowers the proposed
+CPU top. Run `nicely bench --help` or see
 [`nicely bench`](docs/reference.md#sizing-tasks-nicely-bench) for flags and the JSON schema.
 
 ## Use Nicely with coding agents

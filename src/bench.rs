@@ -34,6 +34,69 @@ const LINUX_PSI_WARN_PCT: f64 = 10.0;
 const EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Short bounded poll after each repeat exits to read its flushed `task` event for progress output.
+const RUN_EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+const RUN_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+const NO_WIDTH_KNOB_WARNING: &str = "nicely bench: warning: command has no {cpus}; each width only changes NICELY_CPUS/NICELY_WORKERS (plus cgroup CPUQuota on Linux; no OS CPU cap on macOS), so a command that sizes itself from host cores may measure the same or throttle at every width";
+
+const BENCH_HELP: &str = "\
+usage: nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5]
+                    [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE]
+                    [--class interactive|gate|background] -- CMD... ({cpus})
+
+Sweep rigid CPU widths of one command as normal governed tasks, bisect the
+midpoint where scaling flattens, fit an upper memory envelope (with 25%
+headroom), and print one JSON report (schema: 1) on stdout. Progress lines and
+a per-width timing summary are written to stderr.
+
+Timing:
+  runs[].duration_ms and widths[].median_ms measure run time after the server
+  grants the task and exclude grant wait. Time spent queued for a grant is
+  recorded separately in runs[].wait_ms and shown on stderr.
+
+Options:
+  --key <K>                   Task key (required; event task field and history key)
+  --widths <1,2,4,8|auto>     Widths to sweep [default: auto] (doubles 1, 2, 4, ...
+                              up to host cores; width 1 is always measured)
+  --repeat <N>                Runs per width, >= 1 [default: 3]
+  --knee-eff <F>              Min marginal efficiency to advance the knee [default: 0.5]
+  --target-cpus <N>           Target host cores for CENSORED curves (caps proposed
+                              top at 2 * censored_at when target > host)
+  --mem <SIZE>                Fixed memory declaration forwarded to each run
+  --mem-per-worker <SIZE>     Per-worker memory declaration forwarded to each run
+  --class <CLASS>             Queue class forwarded to each run: interactive, gate,
+                              or background (default: unset; NICELY_CLASS or background)
+  -h, --help                  Print this help and exit
+
+Width knob:
+  Pass {cpus} (primary; alias {workers}) in CMD so each width changes the
+  command's worker count, or read the NICELY_CPUS (alias NICELY_WORKERS) env
+  var exported to every run. On Linux, each governed run also sets a cgroup
+  CPUQuota cap (no CPU affinity); on macOS, there is no OS CPU cap, so a
+  command that sizes itself from host cores will measure the same at every
+  width unless it uses {cpus} or NICELY_CPUS.
+
+JSON output (schema: 1):
+  schema, key, label, cmd, host { name, cpus, mem_mb, version }
+  widths[]  width, valid, invalid_reason, noisy, warning, median_ms (excludes
+            grant wait), speedup, marginal_eff, util, throttled_ratio, runs[]
+  runs[]    duration_ms (excludes grant wait), wait_ms (grant queue wait),
+            cpu_ms, peak_mb, peak_mc, exit, cpus_outside_max,
+            cpus_outside_mean, mem_pressure, samples, granted,
+            nested_cpus_max, throttled_usec, throttled_ratio
+  knee      width (N | \"all\" | null), verdict (FOUND | CENSORED | SERIAL |
+            INSUFFICIENT), reason (PARALLELISM | CONTENTION | null),
+            eff_threshold, censored_at, remeasure
+  mem       fit (per_worker | fixed_only | unmeasured), fixed_mb,
+            per_worker_mb, max_peak_mb
+  proposed  cpus, mem, mem_per_worker (memory never lowers proposed.cpus)
+  notes     Caveats (overthreading, nested nicely clamps, short memory runs)
+
+Example:
+  nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
+";
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct BenchReport {
     pub schema: u32,
@@ -58,7 +121,10 @@ pub(crate) struct HostInfo {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct RunRecord {
+    /// Run duration from grant start to exit (excludes grant/queue wait).
     pub duration_ms: u64,
+    /// Time spent waiting in the server queue for a grant.
+    pub wait_ms: u64,
     pub cpu_ms: Option<u64>,
     pub peak_mb: u64,
     pub peak_mc: Option<u64>,
@@ -475,17 +541,106 @@ fn fit_memory(widths: &[WidthReport]) -> MemReport {
     }
 }
 
-fn median_duration_ms(runs: &[RunRecord]) -> Option<f64> {
-    if runs.is_empty() {
+fn median_u64(values: &[u64]) -> Option<f64> {
+    if values.is_empty() {
         return None;
     }
-    let mut d: Vec<u64> = runs.iter().map(|r| r.duration_ms).collect();
+    let mut d = values.to_vec();
     d.sort_unstable();
     let mid = d.len() / 2;
     if d.len() % 2 == 1 {
         Some(d[mid] as f64)
     } else {
         Some((d[mid - 1] as f64 + d[mid] as f64) / 2.0)
+    }
+}
+
+fn median_duration_ms(runs: &[RunRecord]) -> Option<f64> {
+    let d: Vec<u64> = runs.iter().map(|r| r.duration_ms).collect();
+    median_u64(&d)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WidthTimingSummary {
+    pub width: usize,
+    pub runs: usize,
+    pub median_run_ms: Option<f64>,
+    pub total_run_ms: u64,
+    pub median_wait_ms: Option<f64>,
+    pub total_wait_ms: u64,
+    pub max_wait_ms: u64,
+}
+
+/// Computes per-width run-time vs grant-wait statistics once events are joined.
+pub(crate) fn summarize_widths(widths: &[WidthReport]) -> Vec<WidthTimingSummary> {
+    widths
+        .iter()
+        .map(|w| {
+            let run_ms: Vec<u64> = w.runs.iter().map(|r| r.duration_ms).collect();
+            let wait_ms: Vec<u64> = w.runs.iter().map(|r| r.wait_ms).collect();
+            WidthTimingSummary {
+                width: w.width,
+                runs: w.runs.len(),
+                median_run_ms: median_u64(&run_ms),
+                total_run_ms: run_ms.iter().copied().sum(),
+                median_wait_ms: median_u64(&wait_ms),
+                total_wait_ms: wait_ms.iter().copied().sum(),
+                max_wait_ms: wait_ms.iter().copied().max().unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn format_width_summary(s: &WidthTimingSummary) -> String {
+    match s.runs {
+        0 => format!("nicely bench:   width {} (0 runs): no events", s.width),
+        1 => format!(
+            "nicely bench:   width {} (1 run): ran {:.1}s, queued {:.1}s",
+            s.width,
+            s.total_run_ms as f64 / 1000.0,
+            s.total_wait_ms as f64 / 1000.0,
+        ),
+        n => format!(
+            "nicely bench:   width {} ({n} runs): ran median {:.1}s (total {:.1}s), queued median {:.1}s (total {:.1}s, max {:.1}s)",
+            s.width,
+            s.median_run_ms.unwrap_or(0.0) / 1000.0,
+            s.total_run_ms as f64 / 1000.0,
+            s.median_wait_ms.unwrap_or(0.0) / 1000.0,
+            s.total_wait_ms as f64 / 1000.0,
+            s.max_wait_ms as f64 / 1000.0,
+        ),
+    }
+}
+
+/// Whether the command references `{cpus}` (or its `{workers}` / `NICELY_CPUS` / `NICELY_WORKERS`
+/// alternatives) so varying width changes the command's own worker count.
+pub(crate) fn command_has_width_knob(cmd: &[String]) -> bool {
+    cmd.iter().any(|arg| {
+        arg.contains("{cpus}")
+            || arg.contains("{workers}")
+            || arg.contains("NICELY_CPUS")
+            || arg.contains("NICELY_WORKERS")
+    })
+}
+
+fn format_run_progress(
+    phase: &str,
+    width: usize,
+    run_idx: usize,
+    repeat: usize,
+    exit_code: i32,
+    wall_s: f64,
+    timing: Option<(u64, u64)>,
+) -> String {
+    match timing {
+        Some((wait_ms, duration_ms)) => format!(
+            "nicely bench: {phase}width {width} run {run_idx}/{repeat}: exit {exit_code} after {wall_s:.1}s wall (queued {:.1}s, ran {:.1}s)",
+            wait_ms as f64 / 1000.0,
+            duration_ms as f64 / 1000.0,
+        ),
+        None => format!(
+            "nicely bench: {phase}width {width} run {run_idx}/{repeat}: exit {exit_code} after {wall_s:.1}s (wall, includes queue wait)"
+        ),
     }
 }
 
@@ -643,6 +798,7 @@ struct RawTaskEvent {
     start_ms: u64,
     end_ms: u64,
     duration_ms: u64,
+    wait_ms: u64,
     cpu_ms: Option<u64>,
     peak_mb: u64,
     peak_mc: Option<u64>,
@@ -742,6 +898,7 @@ fn read_matching_events(
                         start_ms,
                         end_ms,
                         duration_ms,
+                        wait_ms: v["wait_ms"].as_u64().unwrap_or(0),
                         cpu_ms: v["cpu_ms"].as_u64(),
                         peak_mb: v["peak_mb"].as_u64().unwrap_or(0),
                         peak_mc: v["peak_mc"].as_u64(),
@@ -813,6 +970,7 @@ fn join_runs(
         });
         let rec = RunRecord {
             duration_ms: task.duration_ms,
+            wait_ms: task.wait_ms,
             cpu_ms: task.cpu_ms,
             peak_mb: task.peak_mb,
             peak_mc: task.peak_mc,
@@ -860,57 +1018,94 @@ fn wait_for_events(
 
 fn bench_usage() -> i32 {
     eprintln!(
-        "usage: nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] -- CMD... ({{cpus}})"
+        "usage: nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})"
     );
     64
 }
 
-fn run_width(
-    exe: &Path,
+struct BenchContext<'a> {
+    exe: &'a Path,
+    options: &'a BenchOptions,
+    label: &'a str,
+    state_dir: &'a Path,
+    start_ms: u64,
+    start_offset: u64,
+}
+
+fn poll_run_timing(
+    ctx: &BenchContext<'_>,
+    expected_count: usize,
     width: usize,
-    repeat: usize,
-    options: &BenchOptions,
-    label: &str,
+) -> Option<(u64, u64)> {
+    let deadline = Instant::now() + RUN_EVENT_POLL_TIMEOUT;
+    loop {
+        let paths = event_paths(
+            ctx.state_dir,
+            ctx.start_ms,
+            ctx.start_offset,
+            crate::now_ms() as u64,
+        );
+        let (tasks, _) = read_matching_events(&paths, ctx.label, &ctx.options.key);
+        if let Some(task) = tasks.get(expected_count.saturating_sub(1)) {
+            return (task.requested_width == width).then_some((task.wait_ms, task.duration_ms));
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(RUN_EVENT_POLL_INTERVAL);
+    }
+}
+
+fn run_width(
+    ctx: &BenchContext<'_>,
+    width: usize,
+    prior_events: usize,
     phase: &str,
 ) -> (usize, bool) {
+    let repeat = ctx.options.repeat;
     let mut launched = 0usize;
     let mut any_failed = false;
     for r in 1..=repeat {
         eprintln!("nicely bench: {phase}width {width} run {r}/{repeat}...");
         let t0 = Instant::now();
-        let mut c = Command::new(exe);
+        let mut c = Command::new(ctx.exe);
         c.arg("--cpus")
             .arg(width.to_string())
             .arg("--key")
-            .arg(&options.key);
-        if let Some(ref mem) = options.mem_fixed {
+            .arg(&ctx.options.key);
+        if let Some(ref mem) = ctx.options.mem_fixed {
             c.arg("--mem").arg(mem);
         }
-        if let Some(ref mpw) = options.mem_per_worker {
+        if let Some(ref mpw) = ctx.options.mem_per_worker {
             c.arg("--mem-per-worker").arg(mpw);
         }
+        if let Some(ref cls) = ctx.options.class {
+            c.arg("--class").arg(cls);
+        }
         c.arg("--")
-            .args(&options.command)
+            .args(&ctx.options.command)
             .env("NICELY", "1")
-            .env("NICELY_LABEL", label)
+            .env("NICELY_LABEL", ctx.label)
             .env_remove("MOON_TARGET")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         match c.status() {
             Ok(status) => {
                 launched += 1;
+                let wall_s = t0.elapsed().as_secs_f64();
                 let code = status.code().unwrap_or(1);
                 if !status.success() {
                     any_failed = true;
                 }
+                let timing = poll_run_timing(ctx, prior_events + launched, width);
                 eprintln!(
-                    "nicely bench: {phase}width {width} run {r}/{repeat}: exit {code} ({:.2}s)",
-                    t0.elapsed().as_secs_f64()
+                    "{}",
+                    format_run_progress(phase, width, r, repeat, code, wall_s, timing)
                 );
             }
             Err(e) => {
                 any_failed = true;
-                eprintln!("nicely bench: failed to spawn {}: {e}", exe.display());
+                eprintln!("nicely bench: failed to spawn {}: {e}", ctx.exe.display());
             }
         }
     }
@@ -918,6 +1113,14 @@ fn run_width(
 }
 
 pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
+    if args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "-h" || a == "--help")
+    {
+        print!("{BENCH_HELP}");
+        return 0;
+    }
     let Ok(options) = BenchOptions::try_parse_from(args) else {
         return bench_usage();
     };
@@ -936,6 +1139,11 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
     }
     if let Some(ref m) = options.mem_per_worker
         && (m.starts_with('-') || crate::wrapper::size_mb(m).is_none())
+    {
+        return bench_usage();
+    }
+    if let Some(ref cls) = options.class
+        && crate::class(cls).is_none()
     {
         return bench_usage();
     }
@@ -965,6 +1173,10 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
         }
     };
 
+    if !command_has_width_knob(&options.command) {
+        eprintln!("{NO_WIDTH_KNOB_WARNING}");
+    }
+
     let unix_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -975,11 +1187,20 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
     let start_offset = std::fs::metadata(crate::events::month_path(&state_dir, bench_start_ms))
         .map_or(0, |m| m.len());
 
+    let ctx = BenchContext {
+        exe: &exe,
+        options: &options,
+        label: &label,
+        state_dir: &state_dir,
+        start_ms: bench_start_ms,
+        start_offset,
+    };
+
     let mut expected_events = 0usize;
     let mut any_failed = false;
 
     for &width in &measured_widths {
-        let (launched, failed) = run_width(&exe, width, options.repeat, &options, &label, "");
+        let (launched, failed) = run_width(&ctx, width, expected_events, "");
         expected_events += launched;
         any_failed |= failed;
     }
@@ -998,7 +1219,7 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
     if let Some(mid) = bisect_width(&analysis) {
         measured_widths.push(mid);
         measured_widths.sort_unstable();
-        let (launched, failed) = run_width(&exe, mid, options.repeat, &options, &label, "bisect ");
+        let (launched, failed) = run_width(&ctx, mid, expected_events, "bisect ");
         expected_events += launched;
         any_failed |= failed;
         let res = wait_for_events(
@@ -1021,6 +1242,11 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
             "nicely bench: warning: timed out waiting for events (got {}/{expected_events})",
             tasks.len()
         );
+    }
+
+    eprintln!("nicely bench: summary (run times exclude grant wait):");
+    for summary in summarize_widths(&analysis.widths) {
+        eprintln!("{}", format_width_summary(&summary));
     }
 
     let report = BenchReport {
@@ -1061,6 +1287,7 @@ mod tests {
     fn ok_run(duration_ms: u64, cpu_ms: Option<u64>, peak_mb: u64) -> RunRecord {
         RunRecord {
             duration_ms,
+            wait_ms: 0,
             cpu_ms,
             peak_mb,
             peak_mc: None,
@@ -1629,5 +1856,136 @@ mod tests {
         // A file shorter than the offset (replaced) is read whole.
         let (tasks, _) = read_matching_events(&[(path, 1 << 30)], "bench-k-1", "k");
         assert_eq!(tasks.len(), 2);
+    }
+
+    #[test]
+    fn width_knob_detection_recognizes_placeholders_and_env_alternatives() {
+        let cmd = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(command_has_width_knob(&cmd(&[
+            "cargo", "test", "-j", "{cpus}"
+        ])));
+        assert!(command_has_width_knob(&cmd(&[
+            "cargo",
+            "test",
+            "--",
+            "--test-threads={cpus}"
+        ])));
+        assert!(command_has_width_knob(&cmd(&["pytest", "-n", "{workers}"])));
+        assert!(command_has_width_knob(&cmd(&[
+            "sh",
+            "-c",
+            "pytest -n \"$NICELY_CPUS\""
+        ])));
+        assert!(command_has_width_knob(&cmd(&[
+            "sh",
+            "-c",
+            "pytest -n \"$NICELY_WORKERS\""
+        ])));
+        assert!(!command_has_width_knob(&cmd(&["cargo", "test"])));
+        assert!(!command_has_width_knob(&cmd(&["sh", "-c", "sleep 0.2"])));
+        assert!(!command_has_width_knob(&[]));
+    }
+
+    #[test]
+    fn width_timing_summary_computes_medians_totals_and_max_wait() {
+        let mut r1 = ok_run(3_700, Some(3_500), 200);
+        r1.wait_ms = 215_000;
+        let mut r2 = ok_run(3_800, Some(3_500), 200);
+        r2.wait_ms = 0;
+        let mut r3 = ok_run(3_600, Some(3_500), 200);
+        r3.wait_ms = 12_000;
+
+        let mut e1 = ok_run(1_000, Some(900), 100);
+        e1.wait_ms = 2_000;
+        let mut e2 = ok_run(2_000, Some(1_800), 100);
+        e2.wait_ms = 6_000;
+
+        let a = analyze(
+            &[(1, vec![]), (2, vec![e1, e2]), (4, vec![r1, r2, r3])],
+            8,
+            0.5,
+            None,
+        );
+        let summaries = summarize_widths(&a.widths);
+        assert_eq!(summaries.len(), 3);
+
+        // 0 runs
+        assert_eq!(summaries[0].width, 1);
+        assert_eq!(summaries[0].runs, 0);
+        assert_eq!(summaries[0].median_run_ms, None);
+        assert_eq!(summaries[0].median_wait_ms, None);
+        assert_eq!(summaries[0].total_run_ms, 0);
+        assert_eq!(summaries[0].total_wait_ms, 0);
+        assert_eq!(summaries[0].max_wait_ms, 0);
+        assert_eq!(
+            format_width_summary(&summaries[0]),
+            "nicely bench:   width 1 (0 runs): no events"
+        );
+
+        // 2 runs (even median averages middle two)
+        assert_eq!(summaries[1].width, 2);
+        assert_eq!(summaries[1].runs, 2);
+        assert_eq!(summaries[1].median_run_ms, Some(1_500.0));
+        assert_eq!(summaries[1].total_run_ms, 3_000);
+        assert_eq!(summaries[1].median_wait_ms, Some(4_000.0));
+        assert_eq!(summaries[1].total_wait_ms, 8_000);
+        assert_eq!(summaries[1].max_wait_ms, 6_000);
+        assert_eq!(
+            format_width_summary(&summaries[1]),
+            "nicely bench:   width 2 (2 runs): ran median 1.5s (total 3.0s), queued median 4.0s (total 8.0s, max 6.0s)"
+        );
+
+        // 3 runs (odd median picks middle element)
+        assert_eq!(summaries[2].width, 4);
+        assert_eq!(summaries[2].runs, 3);
+        assert_eq!(summaries[2].median_run_ms, Some(3_700.0));
+        assert_eq!(summaries[2].total_run_ms, 11_100);
+        assert_eq!(summaries[2].median_wait_ms, Some(12_000.0));
+        assert_eq!(summaries[2].total_wait_ms, 227_000);
+        assert_eq!(summaries[2].max_wait_ms, 215_000);
+        assert_eq!(
+            format_width_summary(&summaries[2]),
+            "nicely bench:   width 4 (3 runs): ran median 3.7s (total 11.1s), queued median 12.0s (total 227.0s, max 215.0s)"
+        );
+
+        // 1 run uses singular format
+        let mut single = ok_run(3_700, Some(3_500), 200);
+        single.wait_ms = 215_000;
+        let single_a = analyze(&[(4, vec![single])], 8, 0.5, None);
+        let single_s = summarize_widths(&single_a.widths);
+        assert_eq!(
+            format_width_summary(&single_s[0]),
+            "nicely bench:   width 4 (1 run): ran 3.7s, queued 215.0s"
+        );
+    }
+
+    #[test]
+    fn run_progress_line_distinguishes_wall_queued_and_run_time() {
+        assert_eq!(
+            format_run_progress("", 4, 1, 3, 0, 218.7, Some((215_000, 3_700))),
+            "nicely bench: width 4 run 1/3: exit 0 after 218.7s wall (queued 215.0s, ran 3.7s)"
+        );
+        assert_eq!(
+            format_run_progress("bisect ", 3, 2, 3, 1, 14.24, None),
+            "nicely bench: bisect width 3 run 2/3: exit 1 after 14.2s (wall, includes queue wait)"
+        );
+    }
+
+    #[test]
+    fn event_joining_preserves_wait_ms_and_defaults_missing_to_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events-2026-12.jsonl");
+        let lines = [
+            r#"{"t":220000,"kind":"task","run":"bench-k-1","task":"k","cpus_min":4,"width":4,"ran":true,"start_ms":216300,"wait_ms":215000,"duration_ms":3700,"exit":0}"#,
+            r#"{"t":225000,"kind":"task","run":"bench-k-1","task":"k","cpus_min":1,"width":1,"ran":true,"start_ms":224000,"duration_ms":1000,"exit":0}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let (tasks, samples) = read_matching_events(&[(path, 0)], "bench-k-1", "k");
+        let joined = join_runs(&tasks, &samples, &[1, 4]);
+        assert_eq!(joined[0].0, 1);
+        assert_eq!(joined[0].1[0].wait_ms, 0);
+        assert_eq!(joined[1].0, 4);
+        assert_eq!(joined[1].1[0].wait_ms, 215_000);
+        assert_eq!(joined[1].1[0].duration_ms, 3_700);
     }
 }
