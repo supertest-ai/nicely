@@ -1936,6 +1936,100 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
     }
 
     #[test]
+    fn container_vm_probe_keeps_budget_through_timeouts_and_requires_three_fast_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mode_file = tmp.path().join("mode");
+        let docker = tmp.path().join("docker-resilient");
+        script(
+            &docker,
+            &format!(
+                "#!/bin/sh\nIFS= read -r mode < \"{}\"\ncase \"$mode\" in\n  timeout) exec sleep 30 ;;\n  fail) exit 1 ;;\n  bad) echo \"not-valid-output\" ;;\n  *) echo \"$mode\" ;;\nesac\n",
+                mode_file.display()
+            ),
+        );
+
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(60);
+        let timeout = Duration::from_millis(300);
+
+        // Startup with no prior value stays off on fast failure or timeout.
+        std::fs::write(&mode_file, "fail\n").unwrap();
+        let startup_fail = ContainerVmProbe::new_with(
+            Some(docker.clone().into_os_string()),
+            timeout,
+            interval,
+            t0,
+        );
+        assert_eq!(startup_fail.vm_mem_mb(), None);
+
+        std::fs::write(&mode_file, "timeout\n").unwrap();
+        let startup_timeout = ContainerVmProbe::new_with(
+            Some(docker.clone().into_os_string()),
+            timeout,
+            interval,
+            t0,
+        );
+        assert_eq!(startup_timeout.vm_mem_mb(), None);
+
+        // Start healthy at 8192 MB.
+        std::fs::write(&mode_file, "8589934592 linux\n").unwrap();
+        let mut probe = ContainerVmProbe::new_with(
+            Some(docker.into_os_string()),
+            timeout,
+            interval,
+            t0,
+        );
+        assert_eq!(probe.vm_mem_mb(), Some(8192));
+
+        let mut step = 0u64;
+        let mut next_due = || {
+            step += 1;
+            t0 + Duration::from_secs(60 * step)
+        };
+
+        // Repeated timeouts keep the last good value and never switch off.
+        std::fs::write(&mode_file, "timeout\n").unwrap();
+        for _ in 0..4 {
+            assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+        }
+
+        // One or two fast failures (non-zero exit or unparseable output) keep the last good value.
+        std::fs::write(&mode_file, "fail\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+        std::fs::write(&mode_file, "bad\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+
+        // A timeout breaks the fast-failure streak and keeps the last good value.
+        std::fs::write(&mode_file, "timeout\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+
+        // Three consecutive fast failures finally switch off the gate.
+        std::fs::write(&mode_file, "fail\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+        std::fs::write(&mode_file, "bad\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+        std::fs::write(&mode_file, "fail\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), None);
+
+        // Further failures stay off.
+        assert_eq!(probe.refresh_if_due(next_due()), None);
+
+        // Recovery restores the gate with the new VM size.
+        std::fs::write(&mode_file, "4294967296 linux\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(4096));
+
+        // Two fast failures followed by success reset the failure counter.
+        std::fs::write(&mode_file, "fail\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(4096));
+        assert_eq!(probe.refresh_if_due(next_due()), Some(4096));
+        std::fs::write(&mode_file, "8589934592 linux\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+        std::fs::write(&mode_file, "fail\n").unwrap();
+        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+    }
+
+    #[test]
     fn linux_backstop_uses_ceiling_relative_scarcity_when_ceiling_exists() {
         // Host RAM is ample (9 GiB / 29 GiB = 31%), but ceiling is scarce (4 GiB / 24 GiB = 16.7%):
         // host PSI >= 20% must trip the backstop.
