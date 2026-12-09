@@ -606,7 +606,7 @@ mod tests {
             None
         );
 
-        // Multiple flags pick the highest semver numerically (0.8.20 > 0.8.14 > 0.8.9 > 0.8.6).
+        // Multiple flags pick the highest semver numerically (0.8.21 > 0.8.14 > 0.8.9 > 0.8.6).
         let cmem_pw_ver = super::super::CONTAINER_MEM_PER_WORKER_MIN_VERSION;
         assert_eq!(
             required(&[
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(incompatible_flag(container_mem, "0.8.14"), None);
         assert_eq!(incompatible_flag(container_mem, "0.9.0"), None);
         assert_eq!(
-            incompatible_flag(container_mem_pw, "0.8.19"),
+            incompatible_flag(container_mem_pw, "0.8.20"),
             container_mem_pw
         );
         assert_eq!(incompatible_flag(container_mem_pw, cmem_pw_ver), None);

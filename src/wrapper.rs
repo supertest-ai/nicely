@@ -124,7 +124,7 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
 
 /// Minimum server version required for `--container-mem-per-worker` (`cmem_pw=` WANT token).
 /// Must match the release version this flag ships in.
-pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = "0.8.20";
+pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = "0.8.21";
 
 /// Declared container memory (MB) at `width`: `C(w) = fixed + per_worker * w`.
 pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) -> usize {

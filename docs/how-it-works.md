@@ -363,7 +363,7 @@ test calling `cargo build` via `nicely run`):
   `--container-mem-per-worker`) now meters its children's declared container memory against its
   own container booking, because they share its slice. Children whose container memory together
   exceeds it run one after another, and a per-worker child narrows to the width that fits. A single
-  child declaring more than the whole booking runs unmetered with a warning. Before 0.8.20, nested
+  child declaring more than the whole booking runs unmetered with a warning. Before 0.8.21, nested
   container memory was not metered. A parent with no container memory still leaves its children's
   container memory unmetered. Client memory (`--mem`, `--mem-per-worker`) is metered against the
   parent's client grant only, as before.
