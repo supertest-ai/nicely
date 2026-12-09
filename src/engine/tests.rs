@@ -1949,7 +1949,29 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
             "{sched:?}: oversize task waiting behind active cmem task"
         );
 
-        // Finish small -> oversize runs immediately.
+        // While oversize task 3 waits behind task 2, a small cmem task 4 that would fit alongside
+        // task 2 (500 + 500 <= 3072) must not backfill past the waiting head (EASY/Group guard
+        // spare_cmem == 0 for an oversize head; FIFO head blocks it too).
+        let e4 = request(
+            &mut s,
+            &mut seq,
+            ConnId(4),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 500),
+        );
+        assert!(
+            !e4.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(4),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: small cmem task must not backfill past waiting oversize cmem head"
+        );
+        s.world.check_invariants().unwrap();
+
+        // Finish task 2 -> oversize task 3 is granted before task 4, while task 4 still waits.
         send(
             &mut s,
             &mut seq,
@@ -1959,13 +1981,48 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
             },
         );
         let e_rel2 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
-        assert!(e_rel2.iter().any(|ef| matches!(
-            ef,
-            Effect::Send {
+        assert!(
+            e_rel2.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(3),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: oversize task 3 must be granted when task 2 finishes"
+        );
+        assert!(
+            !e_rel2.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(4),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: task 4 must still wait while oversize task 3 runs"
+        );
+        s.world.check_invariants().unwrap();
+
+        // Finish task 3 -> task 4 finally gets its grant.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
                 conn: ConnId(3),
-                frame: ServerFrame::GrantTask { .. }
-            }
-        )));
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel3 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(3) });
+        assert!(
+            e_rel3.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(4),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: task 4 must run once oversize task 3 finishes"
+        );
         s.world.check_invariants().unwrap();
     }
 }
