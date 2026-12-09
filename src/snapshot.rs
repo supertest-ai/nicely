@@ -47,6 +47,14 @@ pub struct Snapshot {
     /// Current `memory.max` (MB) of `mem_ceiling_cgroup` (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Container VM memory budget (MB, 3/4 of VM RAM), reserved (MB), and VM RAM (MB) on macOS
+    /// when Docker is reachable; omitted when off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_budget_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_reserved_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub load1: f64,
     /// Linux PSI cpu some avg10 (%), when available.
     #[serde(rename = "psi_cpu_pct")]
@@ -120,6 +128,9 @@ pub struct TaskView {
     pub cpus: usize,
     #[serde(rename = "mem_mb")]
     pub mem: usize,
+    /// Declared container memory (MB), omitted when 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_mem_mb: Option<usize>,
     /// Highest memory seen for its process tree, MB.
     pub peak_mb: u64,
     /// Running: its process tree's user + system CPU time so far (ms), and that over its elapsed
@@ -186,6 +197,14 @@ pub struct HttpStatus {
     /// Current `memory.max` (MB) of `mem_ceiling_cgroup` (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Container VM memory budget (MB, 3/4 of VM RAM), reserved (MB), and VM RAM (MB) on macOS
+    /// when Docker is reachable; omitted when off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_budget_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_reserved_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub mem_pressure: String,
     pub mem_backstop: bool,
     pub running: usize,

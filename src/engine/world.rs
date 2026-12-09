@@ -397,6 +397,8 @@ pub enum PendingOp {
         // Lease kills retain accounting in the closing lease instead.
         charge_mc: u64,
         mem_mb: usize,
+        #[serde(default)]
+        container_mem_mb: usize,
     },
     SampleMachine {
         roots: Vec<OwnerId>,
@@ -431,6 +433,8 @@ pub struct MachineFacts {
     pub mem_avail_mb: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub mem_pressure: bool,
     pub pressure_label: String,
     pub load1: f64,
@@ -448,6 +452,7 @@ impl MachineFacts {
             competing_ema: 0.0,
             mem_avail_mb: mem_budget_mb,
             mem_ceiling_mb: None,
+            container_vm_mem_mb: None,
             mem_pressure: false,
             pressure_label: "normal".into(),
             load1: 0.0,
@@ -507,6 +512,10 @@ pub struct WorldState {
     /// Involuntary millicore debt (from pool shrinks, burst ratchets, or legacy task-borrow
     /// upgrades). Excluded from spendable capacity and repaid first.
     pub debt_mc: u64,
+    /// Involuntary container-memory overshoot booked only when a budget refresh shrinks below
+    /// already-running tasks; repaid as tasks finish.
+    #[serde(default)]
+    pub container_mem_debt_mb: usize,
     pub ctl: Ctl,
     pub machine: MachineFacts,
     pub tasks: BTreeMap<TaskId, TaskState>,
@@ -542,6 +551,7 @@ impl WorldState {
             next_op_id: 1,
             pool_cpus,
             debt_mc: 0,
+            container_mem_debt_mb: 0,
             ctl,
             machine,
             tasks: BTreeMap::new(),
@@ -624,6 +634,21 @@ impl WorldState {
         }
         let budget_free = self.config.mem_budget_mb.saturating_sub(reserved);
         budget_free.min(self.machine.mem_avail_mb)
+    }
+
+    /// Container memory budget (MB) derived from the discovered VM memory (`None` when off).
+    pub fn container_budget_mb(&self) -> Option<usize> {
+        None
+    }
+
+    /// Total container memory (MB) currently reserved by running (and cancelling) tasks.
+    pub fn reserved_container_mem_mb(&self) -> usize {
+        0
+    }
+
+    /// Number of running (and cancelling) tasks currently holding container memory (`cmem > 0`).
+    pub fn granted_container_mem_count(&self) -> usize {
+        0
     }
 
     /// True if nothing is granted, waiting, opening, or closing.
@@ -1009,6 +1034,7 @@ impl WorldState {
                             pgid,
                             charge_mc: 0,
                             mem_mb: 0,
+                            container_mem_mb: 0,
                         },
                     );
                     if let Some(l) = self.leases.get_mut(&lease)
@@ -1305,6 +1331,7 @@ impl WorldState {
                     pgid,
                     charge_mc: remaining_task_charge,
                     mem_mb: t.grant.map_or(0, |grant| grant.mem),
+                    container_mem_mb: 0,
                 },
             );
         }

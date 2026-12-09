@@ -41,6 +41,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         hist_peak_mc: peak_mc,
         model: vec![],
         wait_updates: false,
+        container_mem_mb: 0,
     }))
 }
 
@@ -252,6 +253,7 @@ fn an_expired_group_starts_a_new_run_when_it_is_reused() {
                     per_root: vec![],
                     mem_avail_mb: 8_000,
                     mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
@@ -1699,6 +1701,7 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                         per_root: Vec::new(),
                         mem_avail_mb: 8_000,
                         mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
                         mem_pressure,
                         pressure_label: if mem_pressure { "warn" } else { "normal" }.into(),
                         load1: competing as f64,
@@ -1725,4 +1728,397 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
         assert_eq!(admits(&sample(&mut s, false)), enabled);
         assert_eq!(s.world.pool_cpus, floor + usize::from(enabled));
     }
+}
+
+fn want_frame_cmem(min: usize, max: usize, class: PriorityClass, cmem: usize) -> ClientFrame {
+    let mut f = want_frame(min, max, class, None);
+    if let ClientFrame::Want(ref mut w) = f {
+        w.container_mem_mb = cmem;
+    }
+    f
+}
+
+#[test]
+fn container_mem_tasks_exceeding_budget_run_serially_with_container_mem_wait() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.container_vm_mem_mb = Some(4_096); // budget = 3072 MB
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0;
+
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 2_000),
+        );
+        assert!(
+            e1.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(1),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: first cmem task must be admitted"
+        );
+        assert_eq!(s.world.reserved_container_mem_mb(), 2_000);
+
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 2_000),
+        );
+        assert!(
+            !e2.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(2),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: second cmem task must wait (2000 + 2000 > 3072)"
+        );
+        assert_eq!(
+            s.world.tasks[&TaskId(2)].last_blocked.as_ref().map(|b| b.0),
+            Some(crate::engine::types::BlockReason::ContainerMem),
+            "{sched:?}: expected ContainerMem block reason"
+        );
+
+        // Advance time and finish task 1 -> task 2 is admitted and accumulates container_mem wait.
+        seq += 1;
+        let _ = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                seq * 10 + 500,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        seq += 1;
+        let e_close = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                seq * 10 + 500,
+                WireKind::ConnClosed { conn: ConnId(1) },
+            ),
+        );
+        assert!(
+            e_close.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(2),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: second cmem task must start once first releases"
+        );
+
+        // Finish task 2 and verify its TaskRecord has wait_by.container_mem > 0 and container_mem_mb.
+        seq += 1;
+        let _ = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                seq * 10 + 600,
+                WireKind::Frame {
+                    conn: ConnId(2),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        seq += 1;
+        let e_t2 = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                seq * 10 + 600,
+                WireKind::ConnClosed { conn: ConnId(2) },
+            ),
+        );
+        let rec = e_t2
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::Task(t) => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("task 2 record emitted");
+        assert_eq!(rec.container_mem_mb, 2_000, "{sched:?}");
+        assert!(
+            rec.wait_by.get("container_mem").copied().unwrap_or(0) > 0,
+            "{sched:?}: expected wait_by.container_mem > 0, got {:?}",
+            rec.wait_by
+        );
+        assert_eq!(s.world.reserved_container_mem_mb(), 0);
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn oversize_container_mem_task_runs_alone_without_deadlocking() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.container_vm_mem_mb = Some(4_096); // budget = 3072 MB
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0;
+
+        // Oversize task (5000 > 3072) starts immediately when no other cmem task runs.
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 5_000),
+        );
+        assert!(
+            e1.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(1),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: lone oversize cmem task must run"
+        );
+        s.world.check_invariants().unwrap();
+
+        // While oversize runs, even a small cmem task must wait.
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 500),
+        );
+        assert!(!e2.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(2),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )));
+
+        // Finish oversize -> small task starts.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert!(e_rel.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(2),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )));
+
+        // Another oversize arrives while small (500 MB) runs -> waits on container_mem.
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 5_000),
+        );
+        assert!(!e3.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(3),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )));
+        assert_eq!(
+            s.world.tasks[&TaskId(3)].last_blocked.as_ref().map(|b| b.0),
+            Some(crate::engine::types::BlockReason::ContainerMem),
+            "{sched:?}: oversize task waiting behind active cmem task"
+        );
+
+        // Finish small -> oversize runs immediately.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel2 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+        assert!(e_rel2.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(3),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )));
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn container_mem_does_not_gate_when_container_budget_is_off() {
+    let mut cfg = EngineConfig::new(8, 16_000);
+    cfg.sched = SchedMode::Group;
+    cfg.container_vm_mem_mb = None;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+
+    for id in 1..=2 {
+        let eff = request(
+            &mut s,
+            &mut seq,
+            ConnId(id),
+            None,
+            want_frame_cmem(1, 1, PriorityClass::Gate, 8_000),
+        );
+        assert!(eff.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn,
+                frame: ServerFrame::GrantTask { .. }
+            } if *conn == ConnId(id)
+        )));
+    }
+}
+
+#[test]
+fn container_budget_refresh_changes_admission_and_replays_deterministically() {
+    let mut cfg = EngineConfig::new(8, 16_000);
+    cfg.sched = SchedMode::Group;
+    cfg.container_vm_mem_mb = Some(4_096); // budget = 3072 MB
+    let start_wall = 1_700_000_000_000;
+    let header = crate::engine::types::ServerStartHeader {
+        trace_schema_version: TRACE_SCHEMA_VERSION,
+        scheduler_version: cfg.version.clone(),
+        charge_rule: cfg.charge_rule,
+        start_wall_ms: start_wall,
+        config: cfg,
+    };
+    let mut s = EngineState::from_header(&header);
+    let mut packets = Vec::new();
+    let mut live_outputs = Vec::new();
+    let mut seq = 0u64;
+    let mut push = |s: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+        seq += 1;
+        let pkt = WirePacket {
+            seq,
+            batch_id: seq,
+            mono_ms,
+            wall_ms: start_wall + mono_ms,
+            kind,
+        };
+        let eff = step(s, &pkt);
+        s.world.check_invariants().unwrap();
+        packets.push(pkt);
+        live_outputs.push(eff.clone());
+        eff
+    };
+
+    // Task 1 (2000 MB) starts; Task 2 (2000 MB) waits on container_mem.
+    push(
+        &mut s,
+        10,
+        WireKind::ConnOpened {
+            conn: ConnId(1),
+            peer: None,
+        },
+    );
+    push(
+        &mut s,
+        20,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: want_frame_cmem(1, 1, PriorityClass::Gate, 2_000),
+        },
+    );
+    push(
+        &mut s,
+        30,
+        WireKind::ConnOpened {
+            conn: ConnId(2),
+            peer: None,
+        },
+    );
+    let e2 = push(
+        &mut s,
+        40,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: want_frame_cmem(1, 1, PriorityClass::Gate, 2_000),
+        },
+    );
+    assert!(!e2.iter().any(|ef| matches!(
+        ef,
+        Effect::Send {
+            conn: ConnId(2),
+            frame: ServerFrame::GrantTask { .. }
+        }
+    )));
+
+    // Tick requests a sample; sample refreshes VM RAM to 8192 MB (budget 6144 MB) -> Task 2 starts!
+    let tick_eff = push(&mut s, 1_000, WireKind::Tick);
+    let op = tick_eff
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("sample requested");
+    let sample_eff = push(
+        &mut s,
+        1_050,
+        WireKind::Sampled {
+            op,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc: 0,
+                ours_mc: 0,
+                yielding_mc: 0,
+                per_root: Vec::new(),
+                mem_avail_mb: 16_000,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: Some(8_192),
+                mem_pressure: false,
+                pressure_label: "normal".into(),
+                load1: 0.0,
+                psi_cpu_pct: None,
+                run_liveness: Vec::new(),
+            },
+        },
+    );
+    assert!(
+        sample_eff.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(2),
+                frame: ServerFrame::GrantTask { .. }
+            }
+        )),
+        "growing container VM budget on sample must admit queued cmem task"
+    );
+    assert_eq!(s.world.container_budget_mb(), Some(6_144));
+    assert_eq!(s.world.reserved_container_mem_mb(), 4_000);
+
+    // Deterministic replay reproduces exact state and outputs byte-for-byte.
+    let (replayed_state, replayed_outputs) = replay(&header, &packets);
+    assert_eq!(replayed_state, s);
+    assert_eq!(
+        serde_json::to_string(&replayed_outputs).unwrap(),
+        serde_json::to_string(&live_outputs).unwrap()
+    );
 }

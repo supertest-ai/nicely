@@ -42,6 +42,16 @@ pub fn assert_safety_invariants(
         w.reserved_mem_mb(),
         w.config.mem_budget_mb
     );
+    if let Some(cbudget) = w.container_budget_mb() {
+        let creserved = w.reserved_container_mem_mb();
+        let ccount = w.granted_container_mem_count();
+        let allowed = cbudget.saturating_add(w.container_mem_debt_mb);
+        assert!(
+            creserved <= allowed || ccount <= 1,
+            "container memory conservation violated: reserved={creserved} > budget={cbudget} (+ debt={}) with {ccount} cmem tasks",
+            w.container_mem_debt_mb
+        );
+    }
 
     // 2. Ownership tree integrity: no stranded children, no double-lent implicit slots, no retired
     //    backing entries.
@@ -158,6 +168,7 @@ enum Action {
         min: usize,
         max: usize,
         mem_per: usize,
+        cmem: usize,
         class: PriorityClass,
         peak_mc: Option<u64>,
     },
@@ -194,11 +205,19 @@ fn class_strategy() -> impl Strategy<Value = PriorityClass> {
 
 fn action_strategy() -> impl Strategy<Value = Action> {
     prop_oneof![
-        4 => (1usize..=4, 1usize..=4, 0usize..=2, class_strategy(), prop::option::of(50u64..=1500))
-            .prop_map(|(a, b, m, class, peak_mc)| Action::OpenTask {
+        4 => (
+            1usize..=4,
+            1usize..=4,
+            0usize..=2,
+            prop_oneof![Just(0usize), Just(500), Just(1_500), Just(3_500)],
+            class_strategy(),
+            prop::option::of(50u64..=1500),
+        )
+            .prop_map(|(a, b, m, cmem, class, peak_mc)| Action::OpenTask {
                 min: a.min(b),
                 max: a.max(b),
                 mem_per: m * 500,
+                cmem,
                 class,
                 peak_mc,
             }),
@@ -223,6 +242,7 @@ proptest! {
         pool in 1usize..=6,
         reserve in 0usize..=2,
         fractional in any::<bool>(),
+        container_vm_mb in prop::option::of(Just(4_000usize)),
         actions in prop::collection::vec(action_strategy(), 10..60),
     ) {
         let sched = [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group][sched_idx];
@@ -230,6 +250,7 @@ proptest! {
         cfg.sched = sched;
         cfg.reserve = reserve;
         cfg.charge_rule = if fractional { ChargeRule::V1Peak } else { ChargeRule::V0Whole };
+        cfg.container_vm_mem_mb = container_vm_mb;
         cfg.idle_exit_s = 0; // disable idle exit during fuzzing
         let start_wall = 1_700_000_000_000u64;
         let header = ServerStartHeader {
@@ -268,7 +289,7 @@ proptest! {
 
         for act in actions {
             match act {
-                Action::OpenTask { min, max, mem_per, class, peak_mc } => {
+                Action::OpenTask { min, max, mem_per, cmem, class, peak_mc } => {
                     let conn = ConnId(next_conn);
                     next_conn += 1;
                     let pk = ProcKey { pid: conn.0 as i32 + 100, start_time: conn.0 * 17 };
@@ -293,6 +314,7 @@ proptest! {
                             hist_peak_mc: peak_mc,
                             model: vec![],
                             wait_updates: false,
+                            container_mem_mb: cmem,
                         })),
                     }, 5);
                 }
@@ -382,6 +404,7 @@ proptest! {
                                         per_root: vec![],
                                         mem_avail_mb: 4_000,
                                         mem_ceiling_mb: None,
+                                        container_vm_mem_mb: container_vm_mb,
                                         mem_pressure: false,
                                         pressure_label: "normal".into(),
                                         load1: 0.5,
@@ -414,6 +437,7 @@ proptest! {
                                     per_root: vec![],
                                     mem_avail_mb: if mem_pressure { 0 } else { 4_000 },
                                     mem_ceiling_mb: None,
+                                    container_vm_mem_mb: container_vm_mb,
                                     mem_pressure,
                                     pressure_label: if mem_pressure {
                                         "warn".into()
@@ -641,6 +665,7 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
                 hist_peak_mc: None,
                 model: vec![],
                 wait_updates: false,
+                container_mem_mb: 0,
             })),
         },
     );
@@ -1045,6 +1070,7 @@ fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
                             hist_peak_mc: history.then_some(350),
                             model: vec![],
                             wait_updates: false,
+                            container_mem_mb: 0,
                         })),
                     },
                 )
@@ -1128,6 +1154,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
             hist_peak_mc: None,
             model: vec![],
             wait_updates: false,
+            container_mem_mb: 0,
         }))
     };
 

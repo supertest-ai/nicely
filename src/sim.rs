@@ -427,6 +427,7 @@ fn scenario_fed(
                         per_root: vec![],
                         mem_avail_mb: 64_000,
                         mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: ours + comp + y,
@@ -621,6 +622,7 @@ fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
         hist_peak_mc,
         model: history::model(h),
         wait_updates: false,
+        container_mem_mb: 0,
     }
 }
 
@@ -1140,6 +1142,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                                 hist_peak_mc: Some(250),
                                 model: Vec::new(),
                                 wait_updates: false,
+                                container_mem_mb: 0,
                             })),
                         },
                     },
@@ -1215,6 +1218,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                     hist_peak_mc: Some(500),
                     model: Vec::new(),
                     wait_updates: false,
+                    container_mem_mb: 0,
                 })),
             },
         };
@@ -1277,6 +1281,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                     ],
                     mem_avail_mb: 16_000,
                     mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 6.0,

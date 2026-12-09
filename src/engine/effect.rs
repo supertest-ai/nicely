@@ -135,6 +135,13 @@ pub struct ServerStartRecord {
     /// `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Container VM memory budget (MB), reserved (MB), and VM RAM (MB) at start (omitted when off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_budget_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_reserved_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub cpus_nominal: usize,
     pub cpus_pool: usize,
     pub pool_reason: String,
@@ -185,6 +192,12 @@ pub struct SampleRecord {
     pub mem_budget_mb: usize,
     pub mem_reserved_mb: usize,
     pub mem_avail_mb: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_budget_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_reserved_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub load1: f64,
     pub psi_cpu_pct: Option<f64>,
     pub pressure: String,
@@ -207,6 +220,8 @@ pub struct TaskRecord {
     pub cpus_max: usize,
     pub mem_per_worker_mb: usize,
     pub mem_fixed_mb: usize,
+    #[serde(default)]
+    pub container_mem_mb: usize,
     pub est_ms: u64,
     pub est_mem_mb: Option<usize>,
     pub enforce: Option<String>,
@@ -329,6 +344,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         cpus_max: t.want.want.cpu_max,
         mem_per_worker_mb: t.want.want.mem_per_worker,
         mem_fixed_mb: t.want.want.mem_fixed,
+        container_mem_mb: 0,
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
@@ -395,6 +411,9 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         mem_budget_mb: w.config.mem_budget_mb,
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
+        container_budget_mb: None,
+        container_reserved_mb: None,
+        container_vm_mem_mb: None,
         load1: w.machine.load1,
         psi_cpu_pct: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -513,6 +532,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             need_mem: need.mem,
             cpus,
             mem,
+            container_mem_mb: None,
             peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
             cpu_ms,
             cores: cpu_ms
@@ -626,6 +646,9 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             .mem_ceiling_mb
             .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
         mem_ceiling_mb: w.machine.mem_ceiling_mb,
+        container_budget_mb: None,
+        container_reserved_mb: None,
+        container_vm_mem_mb: None,
         load1: w.machine.load1,
         psi_cpu: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -697,6 +720,9 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
             .mem_ceiling_mb
             .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
         mem_ceiling_mb: w.machine.mem_ceiling_mb,
+        container_budget_mb: None,
+        container_reserved_mb: None,
+        container_vm_mem_mb: None,
         mem_pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         running,
@@ -767,6 +793,9 @@ pub fn project_effects(
                 mem_budget_mb: w.config.mem_budget_mb,
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
+                container_budget_mb: None,
+                container_reserved_mb: None,
+                container_vm_mem_mb: None,
                 cpus_nominal: w.config.cpus_nominal,
                 cpus_pool: w.pool_cpus,
                 pool_reason: w.ctl.classify_reason(w.pool_cpus).as_str().to_string(),
@@ -1246,6 +1275,7 @@ mod tests {
                 model: vec![],
                 wait_updates: false,
                 thread: thread.map(str::to_string),
+                container_mem_mb: 0,
             },
             arrival_mono_ms,
             arrival_wall_ms: 1_700_000_000_000,
@@ -1449,6 +1479,7 @@ mod tests {
                         per_root: Vec::new(),
                         mem_avail_mb: 6_000,
                         mem_ceiling_mb: Some(16_384),
+                        container_vm_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1507,6 +1538,7 @@ mod tests {
                         per_root: Vec::new(),
                         mem_avail_mb: 25_000,
                         mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1523,5 +1555,157 @@ mod tests {
         let http_json = serde_json::to_value(build_http_status(&state.world, "ci")).unwrap();
         assert!(http_json.get("mem_ceiling_cgroup").is_none(), "{http_json}");
         assert!(http_json.get("mem_ceiling_mb").is_none(), "{http_json}");
+    }
+
+    #[test]
+    fn container_budget_is_reported_in_status_events_and_omitted_when_off() {
+        use crate::engine::wire::{MachineSample, WireKind, WirePacket};
+        use crate::engine::{self, EngineState};
+
+        // Off: container_* fields omitted everywhere.
+        let mut plain = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
+        let effs = engine::step(
+            &mut plain,
+            &WirePacket {
+                seq: 1,
+                batch_id: 1,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let start = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::ServerStart(s) => Some(serde_json::to_value(s).unwrap()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("server_start");
+        for k in [
+            "container_budget_mb",
+            "container_reserved_mb",
+            "container_vm_mem_mb",
+        ] {
+            assert!(start.get(k).is_none(), "server_start off had {k}: {start}");
+        }
+        let sample_off = serde_json::to_value(build_sample_record(&plain.world)).unwrap();
+        let snap_off =
+            serde_json::to_value(build_snapshot(&plain.world, &SchedulePlan::default())).unwrap();
+        let http_off = serde_json::to_value(build_http_status(&plain.world, "mac")).unwrap();
+        for (label, v) in [
+            ("sample", sample_off),
+            ("snapshot", snap_off),
+            ("http", http_off),
+        ] {
+            for k in [
+                "container_budget_mb",
+                "container_reserved_mb",
+                "container_vm_mem_mb",
+            ] {
+                assert!(v.get(k).is_none(), "{label} off had {k}: {v}");
+            }
+        }
+        assert!(!format_status_text(&plain.world).contains("container_"));
+
+        // On: 8192 MB VM -> 6144 MB container budget.
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.container_vm_mem_mb = Some(8_192);
+        let mut state = EngineState::new(cfg, 1_700_000_000_000);
+        let effs = engine::step(
+            &mut state,
+            &WirePacket {
+                seq: 1,
+                batch_id: 1,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let start = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::ServerStart(s) => Some(s),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("server_start");
+        assert_eq!(start.container_vm_mem_mb, Some(8_192));
+        assert_eq!(start.container_budget_mb, Some(6_144));
+        assert_eq!(start.container_reserved_mb, Some(0));
+
+        let snap = build_snapshot(&state.world, &SchedulePlan::default());
+        assert_eq!(snap.container_vm_mem_mb, Some(8_192));
+        assert_eq!(snap.container_budget_mb, Some(6_144));
+        assert_eq!(snap.container_reserved_mb, Some(0));
+
+        let http = build_http_status(&state.world, "mac");
+        assert_eq!(http.container_vm_mem_mb, Some(8_192));
+        assert_eq!(http.container_budget_mb, Some(6_144));
+        assert_eq!(http.container_reserved_mb, Some(0));
+
+        let sample_rec = build_sample_record(&state.world);
+        assert_eq!(sample_rec.container_vm_mem_mb, Some(8_192));
+        assert_eq!(sample_rec.container_budget_mb, Some(6_144));
+        assert_eq!(sample_rec.container_reserved_mb, Some(0));
+
+        let text = format_status_text(&state.world);
+        assert!(text.contains("container_budget_mb=6144"), "{text}");
+        assert!(text.contains("container_reserved_mb=0"), "{text}");
+        assert!(text.contains("container_vm_mem_mb=8192"), "{text}");
+
+        // Sample disables container VM (Docker stopped) -> fields omitted again.
+        let op = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("sample op");
+        engine::step(
+            &mut state,
+            &WirePacket {
+                seq: 2,
+                batch_id: 2,
+                mono_ms: 1_000,
+                wall_ms: 1_700_000_001_000,
+                kind: WireKind::Sampled {
+                    op,
+                    sample: MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: 0,
+                        ours_mc: 0,
+                        yielding_mc: 0,
+                        per_root: Vec::new(),
+                        mem_avail_mb: 16_000,
+                        mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
+                        mem_pressure: false,
+                        pressure_label: "normal".into(),
+                        load1: 0.0,
+                        psi_cpu_pct: None,
+                        run_liveness: Vec::new(),
+                    },
+                },
+            },
+        );
+        let snap_gone =
+            serde_json::to_value(build_snapshot(&state.world, &SchedulePlan::default())).unwrap();
+        assert!(
+            snap_gone.get("container_budget_mb").is_none(),
+            "{snap_gone}"
+        );
+        assert!(
+            snap_gone.get("container_reserved_mb").is_none(),
+            "{snap_gone}"
+        );
+        assert!(
+            snap_gone.get("container_vm_mem_mb").is_none(),
+            "{snap_gone}"
+        );
     }
 }

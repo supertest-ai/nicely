@@ -545,6 +545,7 @@ pub fn convert_events_jsonl_to_trace(
                         hist_peak_mc,
                         model: Vec::new(),
                         wait_updates: false,
+                        container_mem_mb: 0,
                     })),
                 },
             ));
@@ -635,6 +636,7 @@ pub fn convert_events_jsonl_to_trace(
                         per_root: Vec::new(),
                         mem_avail_mb,
                         mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
                         mem_pressure,
                         pressure_label,
                         load1,
@@ -838,6 +840,7 @@ mod tests {
                         hist_peak_mc: None,
                         model: Vec::new(),
                         wait_updates: false,
+                        container_mem_mb: 0,
                     })),
                 },
             },

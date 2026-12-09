@@ -759,6 +759,7 @@ fn main() {
             let mem_budget = runtime::sampler::default_mem_budget_mb(
                 phys_mb,
                 ceiling_limit_mb,
+                None,
                 options.mem_budget.map(|n| n as usize),
             );
             let mut cfg = EngineConfig::new(pool, mem_budget);

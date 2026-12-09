@@ -3,9 +3,10 @@
 //! counters, multi-generation `(own + reaped)` subtree reconciliation, disjoint `ours_mc` and
 //! `yielding_mc`, and `run_liveness`. Also resolves `ProcKey` peer/ancestry observations for `REQ`.
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::engine::types::{ProcKey, RunId};
 use crate::engine::wire::{MachineSample, RootUsage, SampleRoot};
@@ -509,6 +510,7 @@ impl Sampler {
             per_root,
             mem_avail_mb,
             mem_ceiling_mb,
+            container_vm_mem_mb: None,
             mem_pressure,
             pressure_label,
             load1,
@@ -857,11 +859,94 @@ pub fn effective_mem_mb(
     }
 }
 
-/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)`.
+/// Timeout for `docker info` when probing the macOS container VM memory.
+#[allow(dead_code)]
+pub const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the sampler thread refreshes the container VM memory budget.
+#[allow(dead_code)]
+pub const CONTAINER_VM_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Parses `docker info --format '{{.MemTotal}} {{.OSType}}'` output into VM RAM (MB).
+#[allow(dead_code, unused_variables)]
+pub fn parse_docker_info_vm_mem_mb(output: &str) -> Option<usize> {
+    None
+}
+
+/// Runs `<docker_cmd> info --format '{{.MemTotal}} {{.OSType}}'` with a bounded timeout and
+/// parses its VM RAM in MB.
+#[allow(dead_code, unused_variables)]
+pub fn probe_docker_vm_mem_mb(docker_cmd: &OsStr, timeout: Duration) -> Option<usize> {
+    None
+}
+
+/// Probes container VM memory only on macOS (`is_macos == true`).
+#[allow(dead_code, unused_variables)]
+pub fn probe_container_vm_mem_for_os(
+    is_macos: bool,
+    docker_cmd: &OsStr,
+    timeout: Duration,
+) -> Option<usize> {
+    None
+}
+
+/// Cached container VM memory probe run at server start and refreshed periodically on the sampler.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct ContainerVmProbe {
+    docker_cmd: Option<OsString>,
+    timeout: Duration,
+    refresh_interval: Duration,
+    last_checked: Instant,
+    cached_vm_mem_mb: Option<usize>,
+    logged_off: bool,
+}
+
+#[allow(dead_code)]
+impl ContainerVmProbe {
+    pub fn disabled() -> Self {
+        Self {
+            docker_cmd: None,
+            timeout: DOCKER_INFO_TIMEOUT,
+            refresh_interval: CONTAINER_VM_REFRESH_INTERVAL,
+            last_checked: Instant::now(),
+            cached_vm_mem_mb: None,
+            logged_off: false,
+        }
+    }
+
+    pub fn new_with(
+        docker_cmd: Option<OsString>,
+        timeout: Duration,
+        refresh_interval: Duration,
+        now: Instant,
+    ) -> Self {
+        Self {
+            docker_cmd,
+            timeout,
+            refresh_interval,
+            last_checked: now,
+            cached_vm_mem_mb: None,
+            logged_off: false,
+        }
+    }
+
+    pub fn vm_mem_mb(&self) -> Option<usize> {
+        self.cached_vm_mem_mb
+    }
+
+    pub fn refresh_if_due(&mut self, _now: Instant) -> Option<usize> {
+        self.cached_vm_mem_mb
+    }
+}
+
+/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` minus any
+/// container VM reservation (macOS Docker VM RAM is already taken from the host).
 /// An explicit `--mem-budget` always wins.
 pub fn default_mem_budget_mb(
     phys_mb: usize,
     ceiling_limit_mb: Option<usize>,
+    _container_vm_mem_mb: Option<usize>,
     explicit_budget_mb: Option<usize>,
 ) -> usize {
     explicit_budget_mb.unwrap_or_else(|| {
@@ -1541,7 +1626,10 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         );
 
         assert_eq!(effective_mem_mb(18_000, None), (18_000, None));
-        assert_eq!(default_mem_budget_mb(29_696, None, None), 29_696 * 3 / 4);
+        assert_eq!(
+            default_mem_budget_mb(29_696, None, None, None),
+            29_696 * 3 / 4
+        );
     }
 
     #[test]
@@ -1619,22 +1707,157 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let ceiling = 24 * 1024;
         // 3/4 of min(29 GiB, 24 GiB) = 18 GiB.
         assert_eq!(
-            default_mem_budget_mb(host_phys, Some(ceiling), None),
+            default_mem_budget_mb(host_phys, Some(ceiling), None, None),
             18 * 1024
         );
         // When physical RAM is tighter than the ceiling, physical RAM wins.
         assert_eq!(
-            default_mem_budget_mb(16 * 1024, Some(ceiling), None),
+            default_mem_budget_mb(16 * 1024, Some(ceiling), None, None),
             12 * 1024
         );
         // Explicit --mem-budget always wins, whether above or below the ceiling-derived default.
         assert_eq!(
-            default_mem_budget_mb(host_phys, Some(ceiling), Some(20_000)),
+            default_mem_budget_mb(host_phys, Some(ceiling), None, Some(20_000)),
             20_000
         );
         assert_eq!(
-            default_mem_budget_mb(host_phys, Some(ceiling), Some(10_000)),
+            default_mem_budget_mb(host_phys, Some(ceiling), None, Some(10_000)),
             10_000
+        );
+    }
+
+    #[test]
+    fn default_mem_budget_deducts_container_vm_mem_unless_explicit() {
+        // 64 GiB Mac with 16 GiB Docker VM -> 3/4 * (64 - 16) = 36 GiB.
+        assert_eq!(
+            default_mem_budget_mb(64 * 1024, None, Some(16 * 1024), None),
+            36 * 1024
+        );
+        // Explicit --mem-budget still wins over the VM deduction.
+        assert_eq!(
+            default_mem_budget_mb(64 * 1024, None, Some(16 * 1024), Some(40_000)),
+            40_000
+        );
+        // VM larger than physical RAM saturates cleanly to 0.
+        assert_eq!(
+            default_mem_budget_mb(8 * 1024, None, Some(16 * 1024), None),
+            0
+        );
+    }
+
+    #[test]
+    fn docker_info_output_parsing_validates_bytes_and_linux_ostype() {
+        assert_eq!(
+            parse_docker_info_vm_mem_mb("8589934592 linux\n"),
+            Some(8192)
+        );
+        assert_eq!(
+            parse_docker_info_vm_mem_mb("  17179869184   linux  \n"),
+            Some(16384)
+        );
+        // Non-linux OSType, zero/tiny bytes, missing or extra tokens, garbage -> None.
+        for bad in [
+            "",
+            "8589934592",
+            "8589934592 windows",
+            "8589934592 darwin",
+            "0 linux",
+            "524288 linux",
+            "not-a-number linux",
+            "8589934592 linux extra",
+            "Cannot connect to the Docker daemon",
+        ] {
+            assert_eq!(parse_docker_info_vm_mem_mb(bad), None, "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn docker_probe_handles_success_failure_timeout_and_linux_off() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let good = make_script("docker-ok", "#!/bin/sh\necho \"8589934592 linux\"\n");
+        let fail = make_script("docker-fail", "#!/bin/sh\nexit 1\n");
+        let hang = make_script("docker-hang", "#!/bin/sh\nsleep 30\n");
+
+        // macOS + working docker -> returns VM MB.
+        assert_eq!(
+            probe_container_vm_mem_for_os(true, good.as_os_str(), Duration::from_secs(2)),
+            Some(8192)
+        );
+        // Linux -> always off even when docker responds.
+        assert_eq!(
+            probe_container_vm_mem_for_os(false, good.as_os_str(), Duration::from_secs(2)),
+            None
+        );
+        // Non-zero exit or missing binary -> off.
+        assert_eq!(
+            probe_container_vm_mem_for_os(true, fail.as_os_str(), Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            probe_container_vm_mem_for_os(
+                true,
+                tmp.path().join("no-such-docker").as_os_str(),
+                Duration::from_secs(2)
+            ),
+            None
+        );
+        // Hanging docker -> killed on timeout and returns None promptly.
+        let t0 = Instant::now();
+        assert_eq!(
+            probe_container_vm_mem_for_os(true, hang.as_os_str(), Duration::from_millis(200)),
+            None
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "hanging docker probe was not killed on timeout: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn container_vm_probe_refreshes_only_when_interval_elapses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_file = tmp.path().join("vm-bytes");
+        std::fs::write(&state_file, "4294967296 linux\n").unwrap();
+        let script = tmp.path().join("docker-dyn");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat \"{}\"\n", state_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let t0 = Instant::now();
+        let mut probe = ContainerVmProbe::new_with(
+            Some(script.into_os_string()),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            t0,
+        );
+        assert_eq!(probe.vm_mem_mb(), Some(4096));
+
+        // Update underlying value; before 60 s elapses, cached value stays.
+        std::fs::write(&state_file, "8589934592 linux\n").unwrap();
+        assert_eq!(
+            probe.refresh_if_due(t0 + Duration::from_secs(30)),
+            Some(4096)
+        );
+
+        // Once 60 s has elapsed, probe refreshes and picks up 8192 MB.
+        assert_eq!(
+            probe.refresh_if_due(t0 + Duration::from_secs(60)),
+            Some(8192)
         );
     }
 

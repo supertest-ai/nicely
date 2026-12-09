@@ -178,12 +178,23 @@ impl BackfillKind {
     }
 }
 
+/// Fraction of container VM RAM reserved for tasks (`3/4`); dockerd, the VM kernel and page cache
+/// need the rest.
+pub const CONTAINER_BUDGET_NUM: usize = 3;
+pub const CONTAINER_BUDGET_DEN: usize = 4;
+
+/// Container memory budget (MB) derived from the VM's total RAM (`vm_mem_mb * 3 / 4`).
+pub fn container_budget_from_vm_mb(vm_mem_mb: usize) -> usize {
+    vm_mem_mb.saturating_mul(CONTAINER_BUDGET_NUM) / CONTAINER_BUDGET_DEN
+}
+
 /// Why a waiting task is blocked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockReason {
     Cpu,
     Mem,
+    ContainerMem,
     Reservation,
     Backstop,
     Priority,
@@ -195,6 +206,7 @@ impl BlockReason {
         match self {
             Self::Cpu => "cpu",
             Self::Mem => "mem",
+            Self::ContainerMem => "container_mem",
             Self::Reservation => "reservation",
             Self::Backstop => "backstop",
             Self::Priority => "priority",
@@ -226,6 +238,9 @@ pub struct EngineConfig {
     /// Initial `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Initial macOS container VM RAM (MB) discovered at server start (`None` when off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub idle_exit_s: u64,
     /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
@@ -254,6 +269,7 @@ impl EngineConfig {
             initial_mem_avail_mb: mem_budget_mb,
             mem_ceiling_cgroup: None,
             mem_ceiling_mb: None,
+            container_vm_mem_mb: None,
             idle_exit_s: 300,
             supervised: false,
             governed_share_floor: (cpus_nominal / 2).max(1),

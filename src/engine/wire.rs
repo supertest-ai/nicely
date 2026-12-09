@@ -157,6 +157,9 @@ pub struct WantFrame {
     /// Up to 10 `(serial_ms, work_ms, spread)` runs from `model=`.
     pub model: Vec<(u64, u64, f64)>,
     pub wait_updates: bool,
+    /// Declared container memory (MB) from the additive `cmem=` wire key (`0` when absent).
+    #[serde(default)]
+    pub container_mem_mb: usize,
 }
 
 /// Fresh request-time ancestry observation attached to `REQ` at the socket edge.
@@ -218,6 +221,9 @@ pub struct MachineSample {
     /// Current `memory.max` (MB) of the ceiling cgroup on Linux, if capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Container VM total RAM (MB) on macOS when Docker is reachable (`None` when off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     /// True if OS memory pressure backstop is active.
     pub mem_pressure: bool,
     /// Human-readable pressure string (`normal` | `warn` | `critical` | `psi N%`).
@@ -424,6 +430,7 @@ pub fn parse_client_line(
                         hist_peak_mc,
                         model,
                         wait_updates,
+                        container_mem_mb: 0,
                     }))
                 }
                 _ => ClientFrame::BadRequest,
@@ -541,5 +548,38 @@ mod tests {
             parse_client_line("THROTTLED_USEC nope", 1, dummy_obs),
             ClientFrame::Unknown
         );
+    }
+
+    #[test]
+    fn want_parses_additive_cmem_and_defaults_to_zero() {
+        let with_cmem = parse_client_line(
+            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci cmem=2048 proto=1",
+            1,
+            dummy_obs,
+        );
+        match with_cmem {
+            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 2048),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let without_cmem = parse_client_line(
+            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci proto=1",
+            1,
+            dummy_obs,
+        );
+        match without_cmem {
+            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 0),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let bad_cmem = parse_client_line(
+            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci cmem=bogus proto=1",
+            1,
+            dummy_obs,
+        );
+        match bad_cmem {
+            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 0),
+            other => panic!("unexpected frame: {other:?}"),
+        }
     }
 }

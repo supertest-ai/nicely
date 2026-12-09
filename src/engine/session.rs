@@ -501,6 +501,7 @@ mod tests {
                     hist_peak_mc: None,
                     model: vec![],
                     wait_updates: false,
+                    container_mem_mb: 0,
                 })),
             }),
             "0.5.0",
