@@ -3303,3 +3303,344 @@ fn non_sliced_wrapper_bounds_container_mem_cap_by_ceiling() {
         "non-sliced NICELY_CONTAINER_ARGS must bound cap_mb(6500)=9750m by ceiling 8000m: {stdout:?}"
     );
 }
+
+#[test]
+fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_container_args() {
+    let e = Env::with_machine(
+        "cmempw-widths",
+        &["--pool", "8", "--mem-budget", "20000", "--reserve", "0"],
+        "cpus=8,mem_avail=24000",
+    );
+
+    // Idle 8-CPU pool: granted w=8 -> client 200M, C(8) = 400 + 500*8 = 4400M, host = 4600M.
+    // Non-sliced NICELY_CONTAINER_ARGS cap is cap_mb(4400) = 6600m.
+    let wide = e
+        .nicely(&[
+            "--cpus",
+            "1..8",
+            "--mem",
+            "200M",
+            "--container-mem",
+            "400M",
+            "--container-mem-per-worker",
+            "500M",
+            "--key",
+            "cmempw-w8",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > out8; exec ./hold go8",
+        ])
+        .spawn()
+        .unwrap();
+    let wide_pid = wide.id();
+    wait_for(&e.dir.join("out8"));
+    let out8 = e.read("out8");
+    let parts8: Vec<&str> = out8.split('|').collect();
+    assert_eq!(parts8[0], "8", "{out8}");
+    assert_eq!(parts8[1], "200", "{out8}");
+    assert_eq!(
+        parts8[2],
+        format!("--memory=6600m --memory-swap=6600m --label=nicely.task={wide_pid}"),
+        "{out8}"
+    );
+    let snap8 = status_json(&e);
+    assert_eq!(snap8["mem_reserved_mb"], 4600, "{snap8}");
+    e.go("go8");
+    assert!(finish(wide).success());
+
+    // Hold 4 CPUs with another task (no mem) so the same command is granted w=4:
+    // client 200M, C(4) = 400 + 500*4 = 2400M, host = 2600M, cap_mb(2400) = 3600m.
+    let blocker = e
+        .nicely(&[
+            "--cpus",
+            "4",
+            "--key",
+            "cmempw-blk",
+            "--",
+            "./hold",
+            "goblk",
+        ])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "cmempw-blk");
+
+    let narrow = e
+        .nicely(&[
+            "--cpus",
+            "1..8",
+            "--mem",
+            "200M",
+            "--container-mem",
+            "400M",
+            "--container-mem-per-worker",
+            "500M",
+            "--key",
+            "cmempw-w4",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > out4; exec ./hold go4",
+        ])
+        .spawn()
+        .unwrap();
+    let narrow_pid = narrow.id();
+    wait_for(&e.dir.join("out4"));
+    let out4 = e.read("out4");
+    let parts4: Vec<&str> = out4.split('|').collect();
+    assert_eq!(parts4[0], "4", "{out4}");
+    assert_eq!(parts4[1], "200", "{out4}");
+    assert_eq!(
+        parts4[2],
+        format!("--memory=3600m --memory-swap=3600m --label=nicely.task={narrow_pid}"),
+        "{out4}"
+    );
+    let snap4 = status_json(&e);
+    assert_eq!(snap4["mem_reserved_mb"], 2600, "{snap4}");
+    e.go("go4");
+    e.go("goblk");
+    assert!(finish(narrow).success());
+    assert!(finish(blocker).success());
+}
+
+#[test]
+fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off_cpus_fallback() {
+    // 1. Pool nominal below lo: nominal=3, lo=6..12 -> granted w=3, C(3) = 300 + 500*3 = 1800M.
+    let e = Env::with_machine(
+        "cmempw-floor",
+        &["--pool", "3", "--mem-budget", "20000", "--reserve", "0"],
+        "cpus=3,mem_avail=24000",
+    );
+    let clamped = e
+        .nicely(&[
+            "--cpus",
+            "6..12",
+            "--mem",
+            "100M",
+            "--container-mem",
+            "300M",
+            "--container-mem-per-worker",
+            "500M",
+            "--key",
+            "cmempw-nom-low",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > nom; exec ./hold gonom",
+        ])
+        .spawn()
+        .unwrap();
+    let clamped_pid = clamped.id();
+    wait_for(&e.dir.join("nom"));
+    let nom = e.read("nom");
+    let parts: Vec<&str> = nom.split('|').collect();
+    assert_eq!(parts[0], "3", "{nom}");
+    assert_eq!(parts[1], "100", "{nom}");
+    assert_eq!(
+        parts[2],
+        format!("--memory=2700m --memory-swap=2700m --label=nicely.task={clamped_pid}"),
+        "{nom}"
+    );
+    let snap = status_json(&e);
+    assert_eq!(snap["mem_reserved_mb"], 1900, "{snap}");
+    e.go("gonom");
+    assert!(finish(clamped).success());
+
+    // 2. Nested clamp below lo: parent has 2 CPUs and 5000M; inner wants 4..8 with client 100M
+    //    and C(w) = 200 + 400*w -> clamped to w=2, books client 100M + C(2) 1000M = 1100M from
+    //    parent so a concurrent inner task wanting 4000M cannot start until the first exits.
+    fs::write(
+        e.dir.join("nested-cmempw.sh"),
+        concat!(
+            "NICELY_VERBOSE=1 nicely --cpus 4..8 --mem 100M --container-mem 200M --container-mem-per-worker 400M --key nest-cmempw-1 -- ",
+            "sh -c 'printf \"%s|%s\" \"{cpus}\" \"{mem}\" > nest1.out; exec ./hold gonest1' 2>nest1.err &\n",
+            "p1=$!\n",
+            "while [ ! -s nest1.out ]; do sleep 0.02; done\n",
+            "nicely --cpus 1 --mem 4000M --key nest-cmempw-2 -- ",
+            "sh -c 'touch nest2.started' &\n",
+            "p2=$!\n",
+            "sleep 0.2\n",
+            "if [ -e nest2.started ]; then echo OVERBOOKED > nest.verdict; else echo SERIALIZED > nest.verdict; fi\n",
+            "touch gonest1\n",
+            "wait \"$p1\" \"$p2\"\n",
+        ),
+    )
+    .unwrap();
+    let path_with_nicely = format!(
+        "{}:{}",
+        Path::new(NICELY).parent().unwrap().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let nest_out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "5000M",
+            "--key",
+            "nest-cmempw-parent",
+            "--",
+            "sh",
+            "nested-cmempw.sh",
+        ])
+        .env("PATH", &path_with_nicely)
+        .output()
+        .unwrap();
+    assert!(
+        nest_out.status.success(),
+        "nested stderr: {}",
+        String::from_utf8_lossy(&nest_out.stderr)
+    );
+    assert_eq!(e.read("nest1.out"), "2|100");
+    assert_eq!(e.read("nest.verdict"), "SERIALIZED");
+    let nest1_err = e.read("nest1.err");
+    assert!(
+        nest1_err.contains("granted 2 CPUs, 100 MB (+ 1000 MB container)"),
+        "expected nested clamp to book C(2)=1000 MB container: {nest1_err:?}"
+    );
+
+    // 3. No-server --off-cpus fallback: books C(off_cpus) = 200 + 400*3 = 1400M at off_cpus=3.
+    let fb_out = Command::new(NICELY)
+        .args([
+            "--cpus",
+            "6..12",
+            "--off-cpus",
+            "3",
+            "--mem",
+            "100M",
+            "--container-mem",
+            "200M",
+            "--container-mem-per-worker",
+            "400M",
+            "--key",
+            "cmempw-fallback",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .env("NICELY", "1")
+        .env("NICELY_SUPERVISED", "1")
+        .env("NICELY_TEST_START_MS", "50")
+        .env("NICELY_VERBOSE", "1")
+        .env("NICELY_SOCK", e.dir.join("missing.sock"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("XDG_STATE_HOME", &e.dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_CGROUP", "0")
+        .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=24000")
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_CLASS")
+        .env_remove("NICELY_GROUP")
+        .output()
+        .unwrap();
+    assert!(
+        fb_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fb_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&fb_out.stdout).trim(), "3 100");
+    let fb_err = String::from_utf8_lossy(&fb_out.stderr);
+    assert!(
+        fb_err.contains("granted 3 CPUs, 100 MB (+ 1400 MB container)"),
+        "expected no-server fallback to book C(3)=1400 MB container: {fb_err:?}"
+    );
+}
+
+#[test]
+fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
+    let e = Env::with_machine(
+        "cmempw-clonly",
+        &["--pool", "6", "--mem-budget", "20000", "--reserve", "0"],
+        "cpus=6,mem_avail=24000",
+    );
+    let key = "cmempw-only-key";
+
+    // Seed two container-inclusive unmarked runs at w=2 and w=6 so shape fit would be ~1000M/w.
+    assert!(
+        e.nicely(&["--cpus", "1", "--key", key, "--", "true"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hist_path = history_file(&e, key);
+    fs::write(&hist_path, "2 2500 5000 4000 1800\n6 5500 5000 8000 3000\n").unwrap();
+
+    // Run with ONLY --container-mem-per-worker 500M (no --container-mem) and --mem-per-worker 100M.
+    // Must ignore the unmarked container-inclusive runs -> client gets declared 100*6 = 600M,
+    // host reserves 600 + 500*6 = 3600M, and history appends a `client_only` line.
+    let run1 = e
+        .nicely(&[
+            "--cpus",
+            "1..6",
+            "--mem-per-worker",
+            "100M",
+            "--container-mem-per-worker",
+            "500M",
+            "--key",
+            key,
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s' '{cpus}' '{mem}' > r1; exec ./hold gor1",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("r1"));
+    assert_eq!(e.read("r1"), "6|600");
+    let snap = status_json(&e);
+    assert_eq!(snap["mem_reserved_mb"], 3600, "{snap}");
+    e.go("gor1");
+    assert!(finish(run1).success());
+
+    let lines = history(&e, key);
+    assert!(
+        lines.last().is_some_and(|l| l.ends_with(" client_only")),
+        "expected trailing `client_only` when only --container-mem-per-worker is set: {lines:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sliced_run_with_container_mem_per_worker_caps_slice_at_client_plus_cw() {
+    let e = Env::with_machine(
+        "cmempw-slice",
+        &["--pool", "4", "--mem-budget", "10000", "--reserve", "0"],
+        "cpus=4,mem_avail=12000",
+    );
+    // Granted w=4: client 200M, C(4) = 100 + 300*4 = 1300M -> host_grant = 1500M ->
+    // cap_mb(1500) = 2250M = 2250 * 1048576 = 2359296000 bytes.
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "200M",
+            "--container-mem",
+            "100M",
+            "--container-mem-per-worker",
+            "300M",
+            "--key",
+            "cmempw-slice-cap",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice.name; exec ./hold goslice",
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("slice.name"));
+    let slice = e.read("slice.name");
+    let uid = unsafe { libc::getuid() };
+    let mem_max_path =
+        format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{slice}/memory.max");
+    let mem_max: u64 = fs::read_to_string(&mem_max_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(mem_max, 2250u64 << 20, "slice {slice} memory.max");
+    e.go("goslice");
+    assert!(finish(c).success());
+}

@@ -850,6 +850,105 @@ fn an_older_supervised_server_refuses_a_flag_it_predates() {
 }
 
 #[test]
+fn supervised_older_server_exits_76_for_container_mem_per_worker() {
+    let mut e = Env::new("skew-sup-cmempw");
+    let other = e.other.clone();
+    let old_pid = serve_version(&mut e, &other, "0.8.19", &["--supervised"]);
+
+    let handoff_log = spy_exe(&e);
+
+    let out = e
+        .nicely(
+            Path::new(NICELY),
+            &[
+                "--cpus",
+                "1..4",
+                "--container-mem-per-worker",
+                "600M",
+                "--",
+                "touch",
+                "ran",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(76), "{out:?}");
+    assert!(!e.dir.join("ran").exists(), "command must not run");
+    assert!(!handoff_log.exists(), "old binary must never receive argv");
+    assert!(alive(old_pid), "supervised server must stay running");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        format!(
+            "nicely: server {old_pid} is 0.8.19, older than this request needs (--container-mem-per-worker ≥ 0.8.20); refusing"
+        )
+    );
+}
+
+#[test]
+fn busy_older_server_waits_for_idle_for_container_mem_per_worker() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let mut e = Env::new("skew-wait-cmempw");
+    let other = e.other.clone();
+    let old_pid = serve_version(&mut e, &other, "0.8.19", &[]);
+
+    let holder = hold(&e, &other);
+    let handoff_log = spy_exe(&e);
+
+    let old = e.server.take().unwrap();
+    std::thread::spawn(move || {
+        let mut old = old;
+        old.wait()
+    });
+
+    let mut waiter = e
+        .nicely(
+            Path::new(NICELY),
+            &[
+                "--cpus",
+                "1..2",
+                "--container-mem-per-worker",
+                "500M",
+                "--",
+                "echo",
+                "ran-cmempw",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut err_reader = BufReader::new(waiter.stderr.take().unwrap());
+    let mut first_line = String::new();
+    err_reader.read_line(&mut first_line).unwrap();
+    assert_eq!(
+        first_line.trim(),
+        format!(
+            "nicely: server {old_pid} is 0.8.19, older than this request needs (--container-mem-per-worker ≥ 0.8.20); waiting for it to go idle to replace it"
+        ),
+        "unexpected waiting line: {first_line:?}"
+    );
+    assert!(!handoff_log.exists(), "old binary must never receive argv");
+    assert!(alive(old_pid), "busy old server must still be running");
+
+    fs::remove_file(e.dir.join("running")).unwrap();
+    assert!(holder.wait_with_output().unwrap().status.success());
+
+    let mut rest_err = String::new();
+    err_reader.read_to_string(&mut rest_err).unwrap();
+    let out = waiter.wait_with_output().unwrap();
+    assert!(out.status.success(), "rest stderr: {rest_err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ran-cmempw");
+    assert!(rest_err.trim().is_empty(), "extra stderr: {rest_err:?}");
+    assert!(!handoff_log.exists());
+    until("the old server is gone", || !alive(old_pid));
+    let id = e.identity().expect("replacement server");
+    assert_ne!(id["pid"], old_pid);
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+}
+
+#[test]
 fn a_descendant_of_a_busy_old_server_task_refuses_a_flag_it_predates_instead_of_deadlocking() {
     let mut e = Env::new("skew-deadlock");
     let other = e.other.clone();

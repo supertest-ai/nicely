@@ -138,6 +138,37 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
         &["echo", "{mem}"],
         "1024",
     ),
+    (
+        &["--cpus", "2..6", "--container-mem-per-worker", "600M"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "6 6 0",
+    ),
+    (
+        &[
+            "--cpus",
+            "2..6",
+            "--mem",
+            "500M",
+            "--container-mem",
+            "400M",
+            "--container-mem-per-worker",
+            "600M",
+        ],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "6 6 500",
+    ),
+    (
+        &[
+            "--cpus",
+            "3",
+            "--mem-per-worker",
+            "200M",
+            "--container-mem-per-worker",
+            "512M",
+        ],
+        &["echo", "{cpus}", "{mem}"],
+        "3 600",
+    ),
 ];
 
 #[test]
@@ -340,6 +371,7 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         &["serve", "--pool", "bogus"],
         &["replay", "/unused", "--charge-rule", "bogus"],
         &["--container-mem", "bogus", "--", "echo"],
+        &["--container-mem-per-worker", "bogus", "--", "echo"],
     ] {
         let out = Command::new(NICELY)
             .args(args)
