@@ -380,8 +380,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let (stream, grant) = match conn {
         Ok(mut s) => {
             let w = &want;
-            let _ = writeln!(
-                s,
+            let want_line = format!(
                 "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
@@ -409,31 +408,54 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 .map_or(Duration::from_secs(15), Duration::from_secs_f64);
             let asked = std::time::Instant::now();
             let mut said: Option<std::time::Instant> = None;
-            let mut r = BufReader::new(s.try_clone().unwrap());
-            loop {
-                let mut line = String::new();
-                let _ = r.read_line(&mut line);
-                match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-                    ["WAIT", kv @ ..] => {
-                        if said.unwrap_or(asked).elapsed() >= every {
-                            eprintln!("{}", wait_line(kv));
-                            said = Some(std::time::Instant::now());
+            // How often the server went away while this task waited.
+            let mut lost = 0;
+            'ask: loop {
+                let _ = writeln!(s, "{want_line}");
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    let n = r.read_line(&mut line).unwrap_or(0);
+                    // The server stopped before granting (a supervisor restarting it, an upgrade): ask
+                    // the one that replaces it, so a restart costs a queued task only its place.
+                    if n == 0 && !nested && lost < REQUEUES {
+                        lost += 1;
+                        eprintln!(
+                            "nicely: the server went away while this task waited; asking again"
+                        );
+                        s = match reconnect(&target, supervised, handed) {
+                            Ok(s) => s,
+                            Err(rc) => return rc,
+                        };
+                        // Its replacement may be another version: let its binary ask.
+                        if let Some(id) = other_server(&target) {
+                            drop(s);
+                            return exec_server_binary(&id);
                         }
+                        continue 'ask;
                     }
-                    ["GRANT", c, m] => match (c.parse(), m.parse()) {
-                        (Ok(cpus), Ok(mem)) => {
-                            if said.is_some() {
-                                eprintln!(
-                                    "nicely: granted {cpus} cpu{} after {}",
-                                    snapshot::mem(mem),
-                                    snapshot::dur(asked.elapsed().as_secs_f64())
-                                );
+                    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+                        ["WAIT", kv @ ..] => {
+                            if said.unwrap_or(asked).elapsed() >= every {
+                                eprintln!("{}", wait_line(kv));
+                                said = Some(std::time::Instant::now());
                             }
-                            break (Some(s), Grant { cpus, mem });
                         }
+                        ["GRANT", c, m] => match (c.parse(), m.parse()) {
+                            (Ok(cpus), Ok(mem)) => {
+                                if said.is_some() {
+                                    eprintln!(
+                                        "nicely: granted {cpus} cpu{} after {}",
+                                        snapshot::mem(mem),
+                                        snapshot::dur(asked.elapsed().as_secs_f64())
+                                    );
+                                }
+                                break 'ask (Some(s), Grant { cpus, mem });
+                            }
+                            _ => return refused(&line),
+                        },
                         _ => return refused(&line),
-                    },
-                    _ => return refused(&line),
+                    }
                 }
             }
         }
@@ -1522,6 +1544,25 @@ fn systemctl() -> Command {
     let mut c = Command::new("systemctl");
     c.arg("--user").env("DBUS_SESSION_BUS_ADDRESS", user_bus());
     c
+}
+
+/// Times a queued wrapper asks again after its server went away before granting.
+const REQUEUES: usize = 3;
+
+/// A connection to the server that replaces one that went away while this task waited, or the
+/// exit code to fail with. Supervised: the supervisor brings it back. Otherwise one may start.
+fn reconnect(sock: &Path, supervised: bool, handed: bool) -> Result<UnixStream, i32> {
+    let err = match wait_for_server(sock) {
+        Ok(s) => return Ok(s),
+        Err(_) if !supervised => match autostart(sock, handed) {
+            AutostartOutcome::Connected(s) => return Ok(s),
+            AutostartOutcome::HandOff(rc) => return Err(rc),
+            AutostartOutcome::Failed(e) => e,
+        },
+        Err(e) => e,
+    };
+    eprintln!("nicely: the server went away while this task waited, and none came back: {err}");
+    Err(70)
 }
 
 fn refused(line: &str) -> i32 {
