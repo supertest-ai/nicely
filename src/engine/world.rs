@@ -1605,9 +1605,8 @@ impl WorldState {
                 cl.owner = None;
             }
         }
-        // Promote any remaining already-closing child leases that had already transferred all
-        // their slots to spliced children (leaving `t.legacy_children`) so they are never
-        // stranded under the removed task.
+        // Promote any closing child leases still owned by `task` after leaving `t.legacy_children`
+        // so they are not stranded when `task` is removed.
         let remaining_closing: Vec<LeaseId> = self
             .leases
             .iter()

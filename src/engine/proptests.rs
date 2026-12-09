@@ -1323,60 +1323,57 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
     assert_eq!(s.world.tasks[&TaskId(3)].past_head, None);
 }
 
-#[test]
-fn closing_spliced_child_lease_is_promoted_when_owning_task_closes() {
-    // Task T1 (4 CPUs) -> Lease L1 (1 token) -> Lease L2 (1 token).
-    // Closing L1 splices L2 into T1 and leaves retiring == 0, so L1 leaves T1.legacy_children
-    // while still awaiting RemoveFifo with owner == Some(OwnerId::Task(T1)).
-    // Closing T1 before L1's RemoveFifo settles must promote L1 to root (not strand it).
-    let mut cfg = EngineConfig::new(4, 8_000);
-    cfg.sched = SchedMode::Fifo;
-    cfg.reserve = 0;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
-    let mut seq = 0u64;
-    let mut grants = BTreeMap::new();
-    let mut run = |s: &mut EngineState, kind: WireKind| -> Vec<Effect> {
-        seq += 1;
+struct LeaseHarness {
+    state: EngineState,
+    seq: u64,
+    next_conn: u64,
+    grants: BTreeMap<ConnId, usize>,
+}
+
+impl LeaseHarness {
+    fn new(cpus: usize) -> Self {
+        let mut cfg = EngineConfig::new(cpus, 8_000);
+        cfg.sched = SchedMode::Fifo;
+        cfg.reserve = 0;
+        Self {
+            state: EngineState::new(cfg, 1_700_000_000_000),
+            seq: 0,
+            next_conn: 0,
+            grants: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_conn(&mut self) -> ConnId {
+        self.next_conn += 1;
+        ConnId(self.next_conn)
+    }
+
+    fn run(&mut self, kind: WireKind) -> Vec<Effect> {
+        self.seq += 1;
         let pkt = WirePacket {
-            seq,
-            batch_id: seq,
-            mono_ms: seq * 10,
-            wall_ms: 1_700_000_000_000 + seq * 10,
+            seq: self.seq,
+            batch_id: self.seq,
+            mono_ms: self.seq * 10,
+            wall_ms: 1_700_000_000_000 + self.seq * 10,
             kind,
         };
-        let eff = step(s, &pkt);
-        assert_safety_invariants(s, &mut grants, &eff);
+        let eff = step(&mut self.state, &pkt);
+        assert_safety_invariants(&self.state, &mut self.grants, &eff);
         eff
-    };
+    }
 
-    let t1_pk = ProcKey {
-        pid: 101,
-        start_time: 1,
-    };
-    let l1_pk = ProcKey {
-        pid: 102,
-        start_time: 2,
-    };
-    let l2_pk = ProcKey {
-        pid: 103,
-        start_time: 3,
-    };
-
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(1),
-            peer: Some(t1_pk),
-        },
-    );
-    run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(1),
+    fn open_task(&mut self, peer: ProcKey, cpu_min: usize, cpu_max: usize) -> (ConnId, TaskId) {
+        let conn = self.alloc_conn();
+        self.run(WireKind::ConnOpened {
+            conn,
+            peer: Some(peer),
+        });
+        self.run(WireKind::Frame {
+            conn,
             frame: ClientFrame::Want(Box::new(WantFrame {
                 want: Want {
-                    cpu_min: 1,
-                    cpu_max: 4,
+                    cpu_min,
+                    cpu_max,
                     mem_per_worker: 0,
                     mem_fixed: 0,
                 },
@@ -1386,7 +1383,7 @@ fn closing_spliced_child_lease_is_promoted_when_owning_task_closes() {
                 task: "t1".into(),
                 run: "r".into(),
                 thread: None,
-                pid: Some(t1_pk.pid),
+                pid: Some(peer.pid),
                 enforce: None,
                 hist_mb: None,
                 hist_cores: None,
@@ -1396,1117 +1393,253 @@ fn closing_spliced_child_lease_is_promoted_when_owning_task_closes() {
                 wait_updates: false,
                 container_mem_mb: 0,
             })),
-        },
-    );
+        });
+        let task = self
+            .state
+            .world
+            .tasks
+            .iter()
+            .find_map(|(&tid, t)| (t.conn == conn).then_some(tid))
+            .expect("task created");
+        (conn, task)
+    }
 
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(2),
-            peer: Some(l1_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(2),
+    fn open_lease(
+        &mut self,
+        peer: ProcKey,
+        want: usize,
+        ancestors: &[ProcKey],
+    ) -> (ConnId, LeaseId) {
+        let conn = self.alloc_conn();
+        self.run(WireKind::ConnOpened {
+            conn,
+            peer: Some(peer),
+        });
+        let mut effects = self.run(WireKind::Frame {
+            conn,
             frame: ClientFrame::Req(ReqObservation {
-                want: 1,
+                want,
                 class: PriorityClass::Interactive,
-                peer: Some(l1_pk),
-                peer_pgid: Some(102),
-                ancestors: vec![t1_pk],
+                peer: Some(peer),
+                peer_pgid: Some(peer.pid),
+                ancestors: ancestors.to_vec(),
                 pgrp_leader_parent: None,
             }),
-        },
-    );
-    let mk1 = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk1,
-            lease: LeaseId(1),
-            path: "/tmp/l1".into(),
-        },
-    );
+        });
+        let mut created_lease = None;
+        while !effects.is_empty() {
+            let mut makes = Vec::new();
+            let mut takes = Vec::new();
+            let mut puts = Vec::new();
+            for ef in effects {
+                match ef {
+                    Effect::MakeFifo { op, lease, .. } => makes.push((op, lease)),
+                    Effect::TakeTokens { op, lease, max } => takes.push((op, lease, max)),
+                    Effect::PutTokens { op, lease, n } => puts.push((op, lease, n)),
+                    _ => {}
+                }
+            }
+            let mut next = Vec::new();
+            for (op, lease) in makes {
+                created_lease = Some(lease);
+                next.extend(self.run(WireKind::FifoMade {
+                    op,
+                    lease,
+                    path: format!("/tmp/l{}", lease.0),
+                }));
+            }
+            for (op, lease, max) in takes {
+                next.extend(self.run(WireKind::TokensTaken { op, lease, n: max }));
+            }
+            for (op, lease, n) in puts {
+                next.extend(self.run(WireKind::TokensPut { op, lease, n }));
+            }
+            effects = next;
+        }
+        (conn, created_lease.expect("MakeFifo effect for new lease"))
+    }
 
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(3),
-            peer: Some(l2_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(3),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 1,
-                class: PriorityClass::Interactive,
-                peer: Some(l2_pk),
-                peer_pgid: Some(103),
-                ancestors: vec![l1_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk2 = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk2,
-            lease: LeaseId(2),
-            path: "/tmp/l2".into(),
-        },
-    );
-
-    // Close L1 cleanly (DONE + disconnect): L2 splices into T1; L1 awaits RemoveFifo with retiring=0.
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(2),
+    fn close_lease_clean(&mut self, conn: ConnId, lease: LeaseId) -> OpId {
+        let eff = self.run(WireKind::Frame {
+            conn,
             frame: ClientFrame::Done,
-        },
-    );
-    let rm1 = e
+        });
+        let rm_op = remove_fifo_op(&eff, lease);
+        self.run(WireKind::ConnClosed { conn });
+        rm_op
+    }
+
+    fn close_task_clean(&mut self, conn: ConnId) {
+        self.run(WireKind::Frame {
+            conn,
+            frame: ClientFrame::Done,
+        });
+        self.run(WireKind::ConnClosed { conn });
+    }
+
+    fn remove_fifo(&mut self, op: OpId, lease: LeaseId) -> Vec<Effect> {
+        self.run(WireKind::FifoRemoved { op, lease })
+    }
+}
+
+fn proc_key(pid: i32, start_time: u64) -> ProcKey {
+    ProcKey { pid, start_time }
+}
+
+fn remove_fifo_op(effects: &[Effect], target: LeaseId) -> OpId {
+    effects
         .iter()
         .find_map(|ef| match ef {
-            Effect::RemoveFifo {
-                op,
-                lease: LeaseId(1),
-                ..
-            } => Some(*op),
+            Effect::RemoveFifo { op, lease, .. } if *lease == target => Some(*op),
             _ => None,
         })
-        .unwrap();
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(2) });
-    assert!(
-        !s.world.tasks[&TaskId(1)]
-            .legacy_children
-            .contains_key(&LeaseId(1))
-    );
-    assert_eq!(
-        s.world.leases[&LeaseId(2)].owner,
-        Some(OwnerId::Task(TaskId(1)))
-    );
+        .expect("RemoveFifo effect for target lease")
+}
+
+#[test]
+fn closing_spliced_child_lease_is_promoted_when_owning_task_closes() {
+    // Task T1 (4 CPUs) -> Lease L1 (1 token) -> Lease L2 (1 token).
+    // Closing L1 moves L2 directly under T1 with L1's only slot, removing L1 from
+    // T1.legacy_children while L1 still awaits RemoveFifo under T1.
+    // Closing T1 before L1's RemoveFifo settles must promote L1 to a root lease instead of
+    // stranding it under the removed task.
+    let mut h = LeaseHarness::new(4);
+    let (t1_pk, l1_pk, l2_pk) = (proc_key(101, 1), proc_key(102, 2), proc_key(103, 3));
+
+    let (t1_conn, t1) = h.open_task(t1_pk, 1, 4);
+    let (l1_conn, l1) = h.open_lease(l1_pk, 1, &[t1_pk]);
+    let (l2_conn, l2) = h.open_lease(l2_pk, 1, &[l1_pk]);
+
+    // Close L1 cleanly: L2 moves under T1 and L1 leaves T1.legacy_children while awaiting RemoveFifo.
+    let rm1 = h.close_lease_clean(l1_conn, l1);
+    assert!(!h.state.world.tasks[&t1].legacy_children.contains_key(&l1));
+    assert_eq!(h.state.world.leases[&l2].owner, Some(OwnerId::Task(t1)));
 
     // T1 disconnects uncleanly before L1's RemoveFifo settles.
-    let e = run(&mut s, WireKind::ConnClosed { conn: ConnId(1) });
-    assert_eq!(s.world.leases[&LeaseId(1)].owner, None);
-    assert_eq!(s.world.leases[&LeaseId(1)].root_charge_mc, 0);
-    assert_eq!(s.world.leases[&LeaseId(2)].owner, None);
-    assert_eq!(s.world.leases[&LeaseId(2)].root_charge_mc, 1_000);
-    assert!(s.world.leases[&LeaseId(1)].cancelled);
-    assert!(s.world.leases[&LeaseId(2)].cancelled);
+    let eff = h.run(WireKind::ConnClosed { conn: t1_conn });
+    assert_eq!(h.state.world.leases[&l1].owner, None);
+    assert_eq!(h.state.world.leases[&l1].root_charge_mc, 0);
+    assert_eq!(h.state.world.leases[&l2].owner, None);
+    assert_eq!(h.state.world.leases[&l2].root_charge_mc, 1_000);
+    assert!(h.state.world.leases[&l1].cancelled);
+    assert!(h.state.world.leases[&l2].cancelled);
 
-    let rm2 = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo {
-                op,
-                lease: LeaseId(2),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoRemoved {
-            op: rm1,
-            lease: LeaseId(1),
-        },
-    );
-    run(
-        &mut s,
-        WireKind::FifoRemoved {
-            op: rm2,
-            lease: LeaseId(2),
-        },
-    );
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(3) });
-    assert!(s.world.leases.is_empty());
-    assert_eq!(s.world.total_root_charge_mc(), 0);
+    let rm2 = remove_fifo_op(&eff, l2);
+    h.remove_fifo(rm1, l1);
+    h.remove_fifo(rm2, l2);
+    h.run(WireKind::ConnClosed { conn: l2_conn });
+    assert!(h.state.world.leases.is_empty());
+    assert_eq!(h.state.world.total_root_charge_mc(), 0);
 }
 
 #[test]
 fn closing_spliced_child_lease_with_teardown_tokens_is_promoted_when_root_lease_closes_first() {
-    // Root lease P (2 tokens) -> C (2 tokens: 1 implicit + 1 explicit) -> G (1 token).
-    // C closes: G splices into P.implicit, C drops from P.lent_bytes, and C awaits RemoveFifo with
-    // 1 explicit teardown token still in its FIFO.
-    // P then closes and finalizes BEFORE C's RemoveFifo settles: C must be promoted to root with
-    // its 1000 mc preserved until C's RemoveFifo settles (never stranded or released early).
-    let mut cfg = EngineConfig::new(4, 8_000);
-    cfg.sched = SchedMode::Fifo;
-    cfg.reserve = 0;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
-    let mut seq = 0u64;
-    let mut grants = BTreeMap::new();
-    let mut run = |s: &mut EngineState, kind: WireKind| -> Vec<Effect> {
-        seq += 1;
-        let pkt = WirePacket {
-            seq,
-            batch_id: seq,
-            mono_ms: seq * 10,
-            wall_ms: 1_700_000_000_000 + seq * 10,
-            kind,
-        };
-        let eff = step(s, &pkt);
-        assert_safety_invariants(s, &mut grants, &eff);
-        eff
-    };
+    // Root lease P (2 tokens) -> C (2 tokens: 1 implicit slot + 1 FIFO token) -> G (1 token).
+    // Closing C moves G directly under P while C still awaits RemoveFifo with 1 FIFO token
+    // remaining in its FIFO.
+    // When P closes and finalizes before C's RemoveFifo settles, C must be promoted to a root
+    // lease and keep its 1000 mc charge until C's RemoveFifo settles.
+    let mut h = LeaseHarness::new(4);
+    let (p_pk, c_pk, g_pk) = (proc_key(201, 1), proc_key(202, 2), proc_key(203, 3));
 
-    let p_pk = ProcKey {
-        pid: 201,
-        start_time: 1,
-    };
-    let c_pk = ProcKey {
-        pid: 202,
-        start_time: 2,
-    };
-    let g_pk = ProcKey {
-        pid: 203,
-        start_time: 3,
-    };
+    let (p_conn, p) = h.open_lease(p_pk, 2, &[]);
+    let (c_conn, c) = h.open_lease(c_pk, 2, &[p_pk]);
+    let (_g_conn, g) = h.open_lease(g_pk, 1, &[c_pk]);
 
-    // P gets 2 tokens (1 implicit + 1 explicit).
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(1),
-            peer: Some(p_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 2,
-                class: PriorityClass::Interactive,
-                peer: Some(p_pk),
-                peer_pgid: Some(201),
-                ancestors: vec![],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    let e = run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_p,
-            lease: LeaseId(1),
-            path: "/tmp/p".into(),
-        },
-    );
-    let put_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::TokensPut {
-            op: put_p,
-            lease: LeaseId(1),
-            n: 1,
-        },
-    );
+    let rm_c = h.close_lease_clean(c_conn, c);
+    let rm_p = h.close_lease_clean(p_conn, p);
+    assert_eq!(h.state.world.leases[&c].owner, None);
+    assert_eq!(h.state.world.leases[&c].root_charge_mc, 1_000);
+    assert_eq!(h.state.world.leases[&g].owner, None);
+    assert_eq!(h.state.world.leases[&g].root_charge_mc, 1_000);
 
-    // C nests under P wanting 2 tokens -> borrows P.implicit + 1 explicit byte via Take+Put.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(2),
-            peer: Some(c_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(2),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 2,
-                class: PriorityClass::Interactive,
-                peer: Some(c_pk),
-                peer_pgid: Some(202),
-                ancestors: vec![p_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    let take_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::TakeTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_c,
-            lease: LeaseId(2),
-            path: "/tmp/c".into(),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::TokensTaken {
-            op: take_p,
-            lease: LeaseId(1),
-            n: 1,
-        },
-    );
-    let put_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens {
-                op,
-                lease: LeaseId(2),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::TokensPut {
-            op: put_c,
-            lease: LeaseId(2),
-            n: 1,
-        },
-    );
-
-    // G nests under C wanting 1 token -> borrows C.implicit while C retains 1 explicit byte.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(3),
-            peer: Some(g_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(3),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 1,
-                class: PriorityClass::Interactive,
-                peer: Some(g_pk),
-                peer_pgid: Some(203),
-                ancestors: vec![c_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_g = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_g,
-            lease: LeaseId(3),
-            path: "/tmp/g".into(),
-        },
-    );
-
-    // Close C cleanly -> G splices into P.implicit; C awaits RemoveFifo with 1 teardown byte.
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(2),
-            frame: ClientFrame::Done,
-        },
-    );
-    let rm_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo {
-                op,
-                lease: LeaseId(2),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(2) });
-
-    // Close P cleanly and finalize P's RemoveFifo BEFORE C's RemoveFifo settles.
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::Done,
-        },
-    );
-    let rm_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo {
-                op,
-                lease: LeaseId(1),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(1) });
-    assert_eq!(s.world.leases[&LeaseId(2)].owner, None);
-    assert_eq!(s.world.leases[&LeaseId(2)].root_charge_mc, 1_000);
-    assert_eq!(s.world.leases[&LeaseId(3)].owner, None);
-    assert_eq!(s.world.leases[&LeaseId(3)].root_charge_mc, 1_000);
-
-    run(
-        &mut s,
-        WireKind::FifoRemoved {
-            op: rm_p,
-            lease: LeaseId(1),
-        },
-    );
-    assert!(!s.world.leases.contains_key(&LeaseId(1)));
+    h.remove_fifo(rm_p, p);
+    assert!(!h.state.world.leases.contains_key(&p));
     // C's 1000 mc must stay charged until C's FIFO is actually removed.
-    assert_eq!(s.world.total_root_charge_mc(), 2_000);
+    assert_eq!(h.state.world.total_root_charge_mc(), 2_000);
 
-    run(
-        &mut s,
-        WireKind::FifoRemoved {
-            op: rm_c,
-            lease: LeaseId(2),
-        },
-    );
-    assert!(!s.world.leases.contains_key(&LeaseId(2)));
-    assert_eq!(s.world.total_root_charge_mc(), 1_000);
+    h.remove_fifo(rm_c, c);
+    assert!(!h.state.world.leases.contains_key(&c));
+    assert_eq!(h.state.world.total_root_charge_mc(), 1_000);
 }
 
 #[test]
 fn closing_spliced_child_lease_is_reparented_when_intermediate_lease_closes_first() {
     // GP (2 tokens) -> P (2 tokens) -> C (2 tokens) -> G (1 token).
-    // C closes (splices G into P, holds 1 teardown byte). Then P closes and finalizes BEFORE C.
-    // C must be reparented onto GP with its teardown token rebased to GP, and when C's RemoveFifo
-    // settles, GP must receive that explicit byte back via PutTokens.
-    let mut cfg = EngineConfig::new(4, 8_000);
-    cfg.sched = SchedMode::Fifo;
-    cfg.reserve = 0;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
-    let mut seq = 0u64;
-    let mut grants = BTreeMap::new();
-    let mut run = |s: &mut EngineState, kind: WireKind| -> Vec<Effect> {
-        seq += 1;
-        let pkt = WirePacket {
-            seq,
-            batch_id: seq,
-            mono_ms: seq * 10,
-            wall_ms: 1_700_000_000_000 + seq * 10,
-            kind,
-        };
-        let eff = step(s, &pkt);
-        assert_safety_invariants(s, &mut grants, &eff);
-        eff
-    };
-
-    let gp_pk = ProcKey {
-        pid: 301,
-        start_time: 1,
-    };
-    let p_pk = ProcKey {
-        pid: 302,
-        start_time: 2,
-    };
-    let c_pk = ProcKey {
-        pid: 303,
-        start_time: 3,
-    };
-    let g_pk = ProcKey {
-        pid: 304,
-        start_time: 4,
-    };
-
-    // GP gets 2 tokens.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(1),
-            peer: Some(gp_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 2,
-                class: PriorityClass::Interactive,
-                peer: Some(gp_pk),
-                peer_pgid: Some(301),
-                ancestors: vec![],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_gp = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    let e = run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_gp,
-            lease: LeaseId(1),
-            path: "/tmp/gp".into(),
-        },
-    );
-    let put_gp = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::TokensPut {
-            op: put_gp,
-            lease: LeaseId(1),
-            n: 1,
-        },
+    // Closing C moves G directly under P while C awaits RemoveFifo with 1 FIFO token remaining.
+    // When P then closes and finalizes before C's RemoveFifo settles, C must be reparented onto
+    // GP so settling C's RemoveFifo returns that FIFO token to GP via PutTokens.
+    let mut h = LeaseHarness::new(4);
+    let (gp_pk, p_pk, c_pk, g_pk) = (
+        proc_key(301, 1),
+        proc_key(302, 2),
+        proc_key(303, 3),
+        proc_key(304, 4),
     );
 
-    // P nests under GP wanting 2 tokens.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(2),
-            peer: Some(p_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(2),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 2,
-                class: PriorityClass::Interactive,
-                peer: Some(p_pk),
-                peer_pgid: Some(302),
-                ancestors: vec![gp_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    let take_gp = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::TakeTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_p,
-            lease: LeaseId(2),
-            path: "/tmp/p".into(),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::TokensTaken {
-            op: take_gp,
-            lease: LeaseId(1),
-            n: 1,
-        },
-    );
-    let put_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens {
-                op,
-                lease: LeaseId(2),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::TokensPut {
-            op: put_p,
-            lease: LeaseId(2),
-            n: 1,
-        },
-    );
+    let (_gp_conn, gp) = h.open_lease(gp_pk, 2, &[]);
+    let (p_conn, p) = h.open_lease(p_pk, 2, &[gp_pk]);
+    let (c_conn, c) = h.open_lease(c_pk, 2, &[p_pk]);
+    let (_g_conn, g) = h.open_lease(g_pk, 1, &[c_pk]);
 
-    // C nests under P wanting 2 tokens.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(3),
-            peer: Some(c_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(3),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 2,
-                class: PriorityClass::Interactive,
-                peer: Some(c_pk),
-                peer_pgid: Some(303),
-                ancestors: vec![p_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    let take_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::TakeTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_c,
-            lease: LeaseId(3),
-            path: "/tmp/c".into(),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::TokensTaken {
-            op: take_p,
-            lease: LeaseId(2),
-            n: 1,
-        },
-    );
-    let put_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens {
-                op,
-                lease: LeaseId(3),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::TokensPut {
-            op: put_c,
-            lease: LeaseId(3),
-            n: 1,
-        },
-    );
+    let rm_c = h.close_lease_clean(c_conn, c);
+    let rm_p = h.close_lease_clean(p_conn, p);
+    assert_eq!(h.state.world.leases[&c].owner, Some(OwnerId::Lease(gp)));
+    assert_eq!(h.state.world.leases[&g].owner, Some(OwnerId::Lease(gp)));
 
-    // G nests under C wanting 1 token.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(4),
-            peer: Some(g_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(4),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 1,
-                class: PriorityClass::Interactive,
-                peer: Some(g_pk),
-                peer_pgid: Some(304),
-                ancestors: vec![c_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_g = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_g,
-            lease: LeaseId(4),
-            path: "/tmp/g".into(),
-        },
-    );
+    h.remove_fifo(rm_p, p);
+    assert!(!h.state.world.leases.contains_key(&p));
 
-    // Close C cleanly -> G splices into P, C awaits RemoveFifo with 1 teardown byte.
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(3),
-            frame: ClientFrame::Done,
-        },
-    );
-    let rm_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo {
-                op,
-                lease: LeaseId(3),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(3) });
-
-    // Close P cleanly and finalize P's RemoveFifo BEFORE C's RemoveFifo settles.
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(2),
-            frame: ClientFrame::Done,
-        },
-    );
-    let rm_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo {
-                op,
-                lease: LeaseId(2),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(2) });
-    assert_eq!(
-        s.world.leases[&LeaseId(3)].owner,
-        Some(OwnerId::Lease(LeaseId(1)))
-    );
-    assert_eq!(
-        s.world.leases[&LeaseId(4)].owner,
-        Some(OwnerId::Lease(LeaseId(1)))
-    );
-
-    run(
-        &mut s,
-        WireKind::FifoRemoved {
-            op: rm_p,
-            lease: LeaseId(2),
-        },
-    );
-    assert!(!s.world.leases.contains_key(&LeaseId(2)));
-
-    // Settling C's RemoveFifo must return C's explicit teardown byte to GP (not drop it on missing P).
-    let e = run(
-        &mut s,
-        WireKind::FifoRemoved {
-            op: rm_c,
-            lease: LeaseId(3),
-        },
-    );
+    // Settling C's RemoveFifo must return C's remaining FIFO token to GP (not drop it on missing P).
+    let eff = h.remove_fifo(rm_c, c);
     assert!(
-        e.iter().any(|ef| matches!(
+        eff.iter().any(|ef| matches!(
             ef,
-            Effect::PutTokens {
-                lease: LeaseId(1),
-                n: 1,
-                ..
-            }
+            Effect::PutTokens { lease, n: 1, .. } if *lease == gp
         )),
-        "expected C's teardown byte to be restored to GP, got {e:?}"
+        "expected C's FIFO token to be restored to GP, got {eff:?}"
     );
 }
 
 #[test]
 fn closing_spliced_child_lease_with_teardown_tokens_reparents_onto_owning_task() {
     // Task T1 (3 CPUs) -> P (2 tokens) -> C (2 tokens) -> G (1 token).
-    // C closes (splices G into P, holds 1 teardown byte). Then P closes and finalizes BEFORE C.
-    // C must reparent onto T1 with 1 slot in T1.legacy_children so T1 keeps reserving that slot
-    // until C's RemoveFifo settles (and if T1 closes first, C promotes to root with 1000 mc).
-    let mut cfg = EngineConfig::new(4, 8_000);
-    cfg.sched = SchedMode::Fifo;
-    cfg.reserve = 0;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
-    let mut seq = 0u64;
-    let mut grants = BTreeMap::new();
-    let mut run = |s: &mut EngineState, kind: WireKind| -> Vec<Effect> {
-        seq += 1;
-        let pkt = WirePacket {
-            seq,
-            batch_id: seq,
-            mono_ms: seq * 10,
-            wall_ms: 1_700_000_000_000 + seq * 10,
-            kind,
-        };
-        let eff = step(s, &pkt);
-        assert_safety_invariants(s, &mut grants, &eff);
-        eff
-    };
-
-    let t1_pk = ProcKey {
-        pid: 401,
-        start_time: 1,
-    };
-    let p_pk = ProcKey {
-        pid: 402,
-        start_time: 2,
-    };
-    let c_pk = ProcKey {
-        pid: 403,
-        start_time: 3,
-    };
-    let g_pk = ProcKey {
-        pid: 404,
-        start_time: 4,
-    };
-
-    // Task T1 gets 3 CPUs.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(1),
-            peer: Some(t1_pk),
-        },
-    );
-    run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::Want(Box::new(WantFrame {
-                want: Want {
-                    cpu_min: 3,
-                    cpu_max: 3,
-                    mem_per_worker: 0,
-                    mem_fixed: 0,
-                },
-                class: PriorityClass::Interactive,
-                est_ms: 5_000,
-                group: "g".into(),
-                task: "t1".into(),
-                run: "r".into(),
-                thread: None,
-                pid: Some(t1_pk.pid),
-                enforce: None,
-                hist_mb: None,
-                hist_cores: None,
-                hist_cap: None,
-                hist_peak_mc: None,
-                model: vec![],
-                wait_updates: false,
-                container_mem_mb: 0,
-            })),
-        },
+    // Closing C moves G directly under P while C awaits RemoveFifo with 1 FIFO token remaining.
+    // When P closes and finalizes before C's RemoveFifo settles, C must be reparented onto T1
+    // with 1 slot in T1.legacy_children, and closing T1 next must promote C to a root lease
+    // with 1000 mc until C's RemoveFifo settles.
+    let mut h = LeaseHarness::new(4);
+    let (t1_pk, p_pk, c_pk, g_pk) = (
+        proc_key(401, 1),
+        proc_key(402, 2),
+        proc_key(403, 3),
+        proc_key(404, 4),
     );
 
-    // P nests under T1 wanting 2 tokens.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(2),
-            peer: Some(p_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(2),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 2,
-                class: PriorityClass::Interactive,
-                peer: Some(p_pk),
-                peer_pgid: Some(402),
-                ancestors: vec![t1_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    let e = run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_p,
-            lease: LeaseId(1),
-            path: "/tmp/p".into(),
-        },
-    );
-    let put_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::TokensPut {
-            op: put_p,
-            lease: LeaseId(1),
-            n: 1,
-        },
-    );
+    let (t1_conn, t1) = h.open_task(t1_pk, 3, 3);
+    let (p_conn, p) = h.open_lease(p_pk, 2, &[t1_pk]);
+    let (c_conn, c) = h.open_lease(c_pk, 2, &[p_pk]);
+    let (_g_conn, g) = h.open_lease(g_pk, 1, &[c_pk]);
 
-    // C nests under P wanting 2 tokens.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(3),
-            peer: Some(c_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(3),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 2,
-                class: PriorityClass::Interactive,
-                peer: Some(c_pk),
-                peer_pgid: Some(403),
-                ancestors: vec![p_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    let take_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::TakeTokens { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_c,
-            lease: LeaseId(2),
-            path: "/tmp/c".into(),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::TokensTaken {
-            op: take_p,
-            lease: LeaseId(1),
-            n: 1,
-        },
-    );
-    let put_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::PutTokens {
-                op,
-                lease: LeaseId(2),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::TokensPut {
-            op: put_c,
-            lease: LeaseId(2),
-            n: 1,
-        },
-    );
+    let rm_c = h.close_lease_clean(c_conn, c);
+    let rm_p = h.close_lease_clean(p_conn, p);
+    assert_eq!(h.state.world.leases[&c].owner, Some(OwnerId::Task(t1)));
+    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&c), Some(&1));
+    assert_eq!(h.state.world.leases[&g].owner, Some(OwnerId::Task(t1)));
+    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&g), Some(&1));
 
-    // G nests under C wanting 1 token.
-    run(
-        &mut s,
-        WireKind::ConnOpened {
-            conn: ConnId(4),
-            peer: Some(g_pk),
-        },
-    );
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(4),
-            frame: ClientFrame::Req(ReqObservation {
-                want: 1,
-                class: PriorityClass::Interactive,
-                peer: Some(g_pk),
-                peer_pgid: Some(404),
-                ancestors: vec![c_pk],
-                pgrp_leader_parent: None,
-            }),
-        },
-    );
-    let mk_g = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::MakeFifo { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(
-        &mut s,
-        WireKind::FifoMade {
-            op: mk_g,
-            lease: LeaseId(3),
-            path: "/tmp/g".into(),
-        },
-    );
+    h.remove_fifo(rm_p, p);
+    assert!(!h.state.world.leases.contains_key(&p));
+    assert_eq!(h.state.world.tasks[&t1].legacy_children.get(&c), Some(&1));
 
-    // Close C cleanly -> G splices into P, C awaits RemoveFifo with 1 teardown byte.
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(3),
-            frame: ClientFrame::Done,
-        },
-    );
-    let rm_c = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo {
-                op,
-                lease: LeaseId(2),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(3) });
+    // Close T1 cleanly before C's RemoveFifo settles -> C promotes to root with 1000 mc.
+    h.close_task_clean(t1_conn);
+    assert_eq!(h.state.world.leases[&c].owner, None);
+    assert_eq!(h.state.world.leases[&c].root_charge_mc, 1_000);
+    assert_eq!(h.state.world.leases[&g].owner, None);
+    assert_eq!(h.state.world.leases[&g].root_charge_mc, 1_000);
 
-    // Close P cleanly and finalize P's RemoveFifo BEFORE C settles.
-    let e = run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(2),
-            frame: ClientFrame::Done,
-        },
-    );
-    let rm_p = e
-        .iter()
-        .find_map(|ef| match ef {
-            Effect::RemoveFifo {
-                op,
-                lease: LeaseId(1),
-                ..
-            } => Some(*op),
-            _ => None,
-        })
-        .unwrap();
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(2) });
-    assert_eq!(
-        s.world.leases[&LeaseId(2)].owner,
-        Some(OwnerId::Task(TaskId(1)))
-    );
-    assert_eq!(
-        s.world.tasks[&TaskId(1)].legacy_children.get(&LeaseId(2)),
-        Some(&1)
-    );
-    assert_eq!(
-        s.world.leases[&LeaseId(3)].owner,
-        Some(OwnerId::Task(TaskId(1)))
-    );
-    assert_eq!(
-        s.world.tasks[&TaskId(1)].legacy_children.get(&LeaseId(3)),
-        Some(&1)
-    );
-
-    run(
-        &mut s,
-        WireKind::FifoRemoved {
-            op: rm_p,
-            lease: LeaseId(1),
-        },
-    );
-    assert!(!s.world.leases.contains_key(&LeaseId(1)));
-    assert_eq!(
-        s.world.tasks[&TaskId(1)].legacy_children.get(&LeaseId(2)),
-        Some(&1)
-    );
-
-    // Now close T1 cleanly before C's RemoveFifo settles -> C promotes to root with 1000 mc.
-    run(
-        &mut s,
-        WireKind::Frame {
-            conn: ConnId(1),
-            frame: ClientFrame::Done,
-        },
-    );
-    run(&mut s, WireKind::ConnClosed { conn: ConnId(1) });
-    assert_eq!(s.world.leases[&LeaseId(2)].owner, None);
-    assert_eq!(s.world.leases[&LeaseId(2)].root_charge_mc, 1_000);
-    assert_eq!(s.world.leases[&LeaseId(3)].owner, None);
-    assert_eq!(s.world.leases[&LeaseId(3)].root_charge_mc, 1_000);
-
-    run(
-        &mut s,
-        WireKind::FifoRemoved {
-            op: rm_c,
-            lease: LeaseId(2),
-        },
-    );
-    assert!(!s.world.leases.contains_key(&LeaseId(2)));
-    assert_eq!(s.world.total_root_charge_mc(), 1_000);
+    h.remove_fifo(rm_c, c);
+    assert!(!h.state.world.leases.contains_key(&c));
+    assert_eq!(h.state.world.total_root_charge_mc(), 1_000);
 }
