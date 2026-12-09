@@ -358,6 +358,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         hist.iter().filter(|r| !r.unmeasured).copied().collect()
     };
+    let declared = want;
     let hist_mb;
     (want, hist_mb) = sized(want, &measured, container_mem_mb > 0);
 
@@ -512,14 +513,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 "nicely: no server at {} ({e}): running ungoverned with {off_cpus} CPUs",
                 target.display(),
             );
-            (
-                None,
-                Grant {
-                    cpus: off_cpus,
-                    mem: want.mem_fixed + off_cpus * want.mem_per_worker,
-                },
-                0,
-            )
+            (None, fallback_grant(&want, &declared, off_cpus), 0)
         }
     };
     if std::env::var_os("NICELY_VERBOSE").is_some() {
@@ -837,32 +831,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
 }
 
 /// The request: the declaration, its memory raised to what recent runs measured
-/// (`history::estimate`), which never lowers it. A task that declared no memory (0) asks for
-/// what it measured. When `client_only` is true (`--container-mem` declared), only runs with
-/// `client_only == true` size memory so containers are not double-counted. Otherwise only runs
-/// with `client_only == false` size memory so undeclared containers are not under-booked. Also
-/// returns the estimate itself, or `None` when no matching history exists.
-pub(crate) fn sized(
-    mut want: Want,
-    h: &[history::Run],
-    client_only: bool,
-) -> (Want, Option<usize>) {
-    let est = history::estimate(
-        h,
-        want.mem_fixed,
-        want.mem_per_worker,
-        want.cpu_max,
-        client_only,
-    );
-    if let Some(mb) = est {
-        let mem = if want.mem_per_worker > 0 {
-            &mut want.mem_per_worker
-        } else {
-            &mut want.mem_fixed
-        };
-        *mem = (*mem).max(mb);
-    }
-    (want, est)
+/// (`history::size_memory`), which never lowers the declared booking across the declared CPU range.
+/// A task that declared no memory (0) asks for what it measured. When `client_only` is true
+/// (`--container-mem` declared), only runs with `client_only == true` size memory so containers
+/// are not double-counted. Otherwise only runs with `client_only == false` size memory so
+/// undeclared containers are not under-booked. Also returns the history estimate itself, or `None`
+/// when no matching history exists.
+pub(crate) fn sized(want: Want, h: &[history::Run], client_only: bool) -> (Want, Option<usize>) {
+    history::size_memory(h, want, client_only)
 }
 
 /// The WANT line's model key: " model=serial:work:spread,..." per run, or nothing.
@@ -1556,6 +1532,23 @@ fn substitute(cmd: &[String], cpus: &str, mem: &str) -> Vec<String> {
         .collect()
 }
 
+/// Ungoverned fallback grant when no server is reachable: keeps the declared booking at
+/// `off_cpus` as a floor even when `--off-cpus` lies outside the declared `--cpus` range
+/// (including `off_cpus > want.cpu_max`, where a flatter learned fit could otherwise drop below
+/// `declared.mem_fixed + off_cpus * declared.mem_per_worker`).
+fn fallback_grant(sized_want: &Want, declared: &Want, off_cpus: usize) -> Grant {
+    let fitted = sized_want
+        .mem_fixed
+        .saturating_add(off_cpus.saturating_mul(sized_want.mem_per_worker));
+    let floor = declared
+        .mem_fixed
+        .saturating_add(off_cpus.saturating_mul(declared.mem_per_worker));
+    Grant {
+        cpus: off_cpus,
+        mem: fitted.max(floor),
+    }
+}
+
 /// Off: exec CMD at its ungoverned width (`--off-cpus`, else the ceiling), capped by available CPUs.
 fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
     let cpus = width.min(nproc);
@@ -2205,6 +2198,8 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
 /// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last
 /// 10 kept, under $XDG_STATE_HOME/nicely/mem (default ~/.local/state).
 pub(crate) mod history {
+    use crate::pool::Want;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     const KEEP: usize = 10;
@@ -2300,6 +2295,231 @@ pub(crate) mod history {
     /// so a run a little heavier than the heaviest seen still fits.
     pub const HEADROOM: f64 = 1.25;
 
+    /// Runs shorter than this carry no memory-shape evidence: the wrapper samples memory every
+    /// 200 ms, so a shorter run can finish before its peak is seen (reported as ~1 MB).
+    pub const MIN_MEM_EVIDENCE_MS: u64 = 400;
+
+    /// Fits the smallest non-decreasing affine upper envelope `mem(w) = fixed + per_worker * w`
+    /// (`fixed >= 0`, `per_worker >= 0`) lying on or above every `(width, peak_mb)` observation's
+    /// per-width maximum, before headroom is applied.
+    ///
+    /// Minimizes `fixed + per_worker * w_mid` at the midpoint `w_mid = (w_min + w_max) / 2` of the
+    /// observed width span (equivalently the area under the line over `[w_min, w_max]`), breaking
+    /// ties toward gentler slopes. Every extreme point of the feasible polyhedron
+    /// `{ (F, p) : F >= 0, p >= 0, F + p*w_i >= y_i }` is either `p = 0`, `F = 0`, or an edge of
+    /// the upper convex hull of `(w_i, y_i)`, so checking those vertices is globally optimal.
+    ///
+    /// Returns `None` when fewer than two distinct widths are present.
+    pub fn fit_upper_envelope(points: &[(usize, u64)]) -> Option<(f64, f64)> {
+        let mut by_width: BTreeMap<usize, u64> = BTreeMap::new();
+        for &(w, peak) in points {
+            let w = w.max(1);
+            by_width
+                .entry(w)
+                .and_modify(|m| *m = (*m).max(peak))
+                .or_insert(peak);
+        }
+        let env: Vec<(usize, u64)> = by_width.into_iter().collect();
+        if env.len() < 2 {
+            return None;
+        }
+
+        // Upper convex hull of the width-sorted envelope points via Andrew's monotone chain.
+        // Point B lies on or below segment AC iff slope(AB) <= slope(BC) in exact i128 arithmetic.
+        let mut hull: Vec<(usize, u64)> = Vec::with_capacity(env.len());
+        for pt in &env {
+            while hull.len() >= 2 {
+                let (wa, ya) = hull[hull.len() - 2];
+                let (wb, yb) = hull[hull.len() - 1];
+                let (wc, yc) = *pt;
+                let lhs = (yb as i128 - ya as i128) * (wc as i128 - wb as i128);
+                let rhs = (yc as i128 - yb as i128) * (wb as i128 - wa as i128);
+                if lhs <= rhs {
+                    hull.pop();
+                } else {
+                    break;
+                }
+            }
+            hull.push(*pt);
+        }
+
+        let w_mid = (env.first()?.0 + env.last()?.0) as f64 / 2.0;
+        let max_peak = env.iter().map(|&(_, y)| y).max().unwrap_or(0) as f64;
+        let p_zero_fixed = env
+            .iter()
+            .map(|&(w, y)| y as f64 / w as f64)
+            .fold(0.0_f64, f64::max);
+
+        let mut best = (max_peak, 0.0_f64);
+        let mut consider = |f: f64, p: f64| {
+            let cur = f + p * w_mid;
+            let best_val = best.0 + best.1 * w_mid;
+            if cur < best_val - 1e-9 || ((cur - best_val).abs() <= 1e-9 && p < best.1) {
+                best = (f, p);
+            }
+        };
+
+        // Boundary vertex F = 0 (pure per-worker scaling through the origin).
+        consider(0.0, p_zero_fixed);
+
+        // Interior vertices: edges of the upper convex hull with positive slope and F >= 0.
+        for edge in hull.windows(2) {
+            let (wa, ya) = edge[0];
+            let (wb, yb) = edge[1];
+            if yb <= ya {
+                continue;
+            }
+            // Intercept `ya - ((yb - ya) / (wb - wa)) * wa >= 0` iff `ya * wb >= yb * wa`.
+            if (ya as u128) * (wb as u128) < (yb as u128) * (wa as u128) {
+                continue;
+            }
+            let p = (yb - ya) as f64 / (wb - wa) as f64;
+            // Recompute intercept across all points to absorb any 1-ULP slope rounding.
+            let f = env
+                .iter()
+                .map(|&(w, y)| y as f64 - p * w as f64)
+                .fold(0.0_f64, f64::max);
+            consider(f, p);
+        }
+
+        Some(best)
+    }
+
+    /// Sizes `want`'s fixed and per-worker memory from history `h`, never lowering the declared
+    /// booking across `1..=want.cpu_max`.
+    ///
+    /// When `want.mem_per_worker > 0` and the ring holds clean evidence runs (`!unmeasured`,
+    /// `!killed`, `!failed`, `mb > 0`, matching `client_only`, `dur_ms >= MIN_MEM_EVIDENCE_MS`) at
+    /// two or more distinct widths, fits `mem(w) = F + p * w` (`F >= 0, p >= 0`) from the per-width
+    /// upper envelope and applies [`HEADROOM`] (1.25). With fewer than two distinct evidence widths
+    /// (or when `want.mem_per_worker == 0`), uses [`estimate`] unchanged.
+    ///
+    /// **Hard invariant:** at every width `w` in `1..=hi` (covering both the declared range
+    /// `lo..=hi` and any grant clamped below `lo` by the server, a nested parent, or `--off-cpus`),
+    /// the resulting booking `mem_fixed + w * mem_per_worker` is never below
+    /// `ceil(max_{r in active, r.workers <= w} r.mb * HEADROOM)` (and in particular never below
+    /// any active run's `peak * 1.25` at its own width `<= hi`), nor below the declared booking
+    /// `declared.mem_fixed + w * declared.mem_per_worker`. Beyond the widest observed width, the
+    /// booking extrapolates linearly with non-negative slope `mem_per_worker` (flat when
+    /// `mem_per_worker == 0`), so it never falls below `(widest observed peak) * 1.25`.
+    pub fn size_memory(h: &[Run], mut want: Want, client_only: bool) -> (Want, Option<usize>) {
+        if want.mem_per_worker > 0 {
+            let eligible: Vec<&Run> = h
+                .iter()
+                .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
+                .collect();
+
+            // shortcut: `history::Run` does not record host `mem_pressure` (only the server
+            // sampler and monthly event log observe it), so runs under non-OOM memory pressure are
+            // not excluded from the fit. OOM-killed runs are marked `killed` and excluded below.
+            let fit_points: Vec<(usize, u64)> = eligible
+                .iter()
+                .filter(|r| !r.killed && !r.failed && r.dur_ms >= MIN_MEM_EVIDENCE_MS)
+                .map(|r| (r.workers.max(1), r.mb))
+                .collect();
+
+            if let Some((f_raw, p_raw)) = fit_upper_envelope(&fit_points) {
+                let f_fit = f_raw * HEADROOM;
+                let p_fit = p_raw * HEADROOM;
+                let lo = want.cpu_min.max(1);
+                let hi = want.cpu_max.max(lo);
+
+                let d_lo = want.mem_fixed as f64 + want.mem_per_worker as f64 * lo as f64;
+                let d_hi = want.mem_fixed as f64 + want.mem_per_worker as f64 * hi as f64;
+                let l_lo = f_fit + p_fit * lo as f64;
+                let l_hi = f_fit + p_fit * hi as f64;
+
+                let (mut f_out, mut p_out) = if d_lo >= l_lo && d_hi >= l_hi {
+                    // Declaration already covers the fitted envelope across [lo, hi].
+                    (want.mem_fixed, want.mem_per_worker)
+                } else if (l_lo >= d_lo && l_hi >= d_hi) || lo == hi {
+                    // Fitted envelope covers the declaration across [lo, hi].
+                    (f_fit.ceil() as usize, p_fit.ceil() as usize)
+                } else {
+                    // Declared and fitted lines cross inside (lo, hi). Because `max(D, L)` is
+                    // convex on [lo, hi], the integer secant through `(lo, y_lo)` and `(hi, y_hi)`
+                    // is the tightest non-decreasing line dominating both everywhere on [lo, hi].
+                    let y_lo = d_lo.max(l_lo).ceil() as usize;
+                    let y_hi = d_hi.max(l_hi).ceil() as usize;
+                    let p = y_hi.saturating_sub(y_lo).div_ceil(hi - lo);
+                    let f = y_lo.saturating_sub(p.saturating_mul(lo));
+                    (f, p)
+                };
+
+                // Clamped server grants (`nominal < lo`), nested grants under a smaller parent,
+                // and `--off-cpus < lo` evaluate widths in `1..lo`. Flat/sub-linear fits
+                // (`p_out <= declared.mem_per_worker`) already stay at or above `D(w)` down to
+                // width 1 and are left untouched; steeper fits that drop below `D(1)` switch to
+                // the integer secant over `[1, hi]`, which dominates `max(D, L)` everywhere on
+                // `[1, hi]` by convexity (including `lo == hi > 1`).
+                let d_1 = want.mem_fixed.saturating_add(want.mem_per_worker);
+                if lo > 1 && f_out.saturating_add(p_out) < d_1 {
+                    let l_1 = f_fit + p_fit;
+                    let d_hi_int = want
+                        .mem_fixed
+                        .saturating_add(want.mem_per_worker.saturating_mul(hi));
+                    let y_1 = d_1.max(l_1.ceil() as usize);
+                    let y_hi = d_hi_int.max(l_hi.ceil() as usize);
+                    p_out = y_hi.saturating_sub(y_1).div_ceil(hi - 1);
+                    f_out = y_1.saturating_sub(p_out);
+                }
+
+                // Enforce the hard invariant by construction over all active floor runs (clean
+                // runs including short `< MIN_MEM_EVIDENCE_MS` spikes, failed runs, and unsettled
+                // OOM-killed runs). Checking each run at its own width `w_r <= hi` (and because
+                // `p_out >= 0`) guarantees coverage for every width `w` in `w_r..=hi` and beyond,
+                // including grants clamped below `lo`.
+                let settled = |i: usize| {
+                    eligible[i + 1..]
+                        .iter()
+                        .any(|n| !n.killed && !n.failed && n.workers <= eligible[i].workers)
+                };
+                let max_deficit = eligible
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, r)| !r.killed || !settled(i))
+                    .filter_map(|(_, r)| {
+                        let w_r = r.workers.max(1);
+                        if w_r > hi {
+                            return None;
+                        }
+                        let need = (r.mb as f64 * HEADROOM).ceil() as usize;
+                        let have = f_out.saturating_add(p_out.saturating_mul(w_r));
+                        Some(need.saturating_sub(have))
+                    })
+                    .max()
+                    .unwrap_or(0);
+                f_out = f_out.saturating_add(max_deficit);
+
+                want.mem_fixed = f_out;
+                want.mem_per_worker = p_out;
+                let hist_mb = if p_out > 0 {
+                    p_fit.ceil() as usize
+                } else {
+                    f_out.max(f_fit.ceil() as usize)
+                };
+                return (want, Some(hist_mb));
+            }
+        }
+
+        let est = estimate(
+            h,
+            want.mem_fixed,
+            want.mem_per_worker,
+            want.cpu_max,
+            client_only,
+        );
+        if let Some(mb) = est {
+            let mem = if want.mem_per_worker > 0 {
+                &mut want.mem_per_worker
+            } else {
+                &mut want.mem_fixed
+            };
+            *mem = (*mem).max(mb);
+        }
+        (want, est)
+    }
+
     /// MB to ask for: the highest recorded peak (per worker, or for the whole task) plus 25%, over the
     /// runs that finished and the kills no finished run has settled since (a measured peak beats a
     /// killed run's guess, but only one that ran after it, at no more workers), with failed runs'
@@ -2320,7 +2540,7 @@ pub(crate) mod history {
         let (per_worker, declared) = if per > 0 { (true, per) } else { (false, fixed) };
         let h: Vec<&Run> = h
             .iter()
-            .filter(|r| r.mb > 0 && r.client_only == client_only)
+            .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
             .collect(); // measured runs with the same client_only flag only
         // Without a finished run or a kill, what failed runs used (they may have stopped early)
         // only ever raises its declaration.
