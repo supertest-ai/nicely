@@ -58,6 +58,39 @@ until it exits:
   in the server's queue. Governed tasks keep their caller's OS scheduling priority (`nice` / QoS) so
   governed work is never demoted below ungoverned processes.
 
+- **Process group, signals, and controlling terminal:** Each supervised command runs in its own
+  process group (`setpgid(0, 0)`) so the wrapper and server can signal the entire tree without
+  affecting the caller. The wrapper forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to that
+  process group. If the command leader dies from an external cancellation signal, the wrapper
+  signals surviving group members with `SIGTERM` before reaping (`waitid(WNOWAIT)`).
+
+  The wrapper transfers controlling-terminal foreground ownership to `CMD`'s process group
+  (masking `SIGTTOU`) before `exec` only when it is the foreground job on its own: the wrapper is
+  its own process-group leader (`getpgrp() == getpid()`), that process group owns the controlling
+  terminal's foreground (`tcgetpgrp(/dev/tty) == getpgrp()`), and all three standard descriptors
+  (0, 1, and 2) refer to that controlling terminal. This keeps interactive tools and PTY-backed
+  runners from stopping on `SIGTTIN`/`SIGTTOU` when they read stdin or call `tcsetattr`.
+  Foreground ownership is restored on every exit path, including when the wrapper itself is
+  signalled. When the wrapper is in the background, has no controlling terminal, shares its
+  parent's process group (such as a nested `nicely` under a non-`exec` parent or recipes under
+  `make -j`), or has any standard descriptor piped or redirected (such as `nicely … | less` or
+  `> out.log`), the terminal is never taken; sibling processes in the enclosing group keep the
+  foreground and `Ctrl-Z` stops the enclosing job. Known limit: when any standard descriptor is
+  redirected or piped (for example stdout redirected to a file while stdin remains on the
+  terminal), or when a wrapper shares its parent's process group, a `CMD` that reads from stdin or
+  `/dev/tty` or calls `tcsetattr` on a descriptor attached to the controlling terminal can still
+  stop on `SIGTTIN`/`SIGTTOU`.
+
+  When the wrapper transfers foreground ownership and a job-control parent in the same session can
+  resume it (`getsid(0) != getpid()`, `getsid(getppid()) == getsid(0)`, and
+  `getpgid(getppid()) != getpgrp()`), the wrapper also forwards job-control stops to that parent.
+  It waits with `waitid(WSTOPPED)`; if `CMD` stops, it restores foreground ownership and stops
+  itself with `SIGSTOP` so the parent shell regains control. On `SIGCONT`, it re-transfers
+  foreground ownership if it still owns the terminal and sends `SIGCONT` to `CMD`'s process group.
+  Session-leader wrappers (such as under a `setsid`'d PTY) and wrappers that do not transfer
+  foreground ownership use a `WEXITED`-only wait so an external `SIGSTOP`/`SIGCONT` on `CMD`
+  cannot leave the wrapper stopped forever.
+
 - **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
   Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` to the task's process group
   (using race-free `pidfd_send_signal` on Linux 6.9+, or `ProcKey` start-time revalidation before

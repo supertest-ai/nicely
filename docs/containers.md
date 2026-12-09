@@ -102,7 +102,7 @@ wrapper is top-level (not nested), `nicely` creates a transient systemd user sli
 
 Teardown behavior for processes and containers:
 
-- **Normal `CMD` exit (or `SIGINT`/`SIGTERM`/`SIGHUP`):** The wrapper forwards signals to `CMD`'s
+- **Normal `CMD` exit (or `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`):** The wrapper forwards signals to `CMD`'s
   process group, reads final slice `cpu.stat`, `memory.peak`, and `memory.events`, writes `1` to
   `<slice>/cgroup.kill` (Linux 5.14+, immediately killing processes and containers that ignore
   `SIGTERM` instead of waiting out systemd's 90 s stop timeout), and runs

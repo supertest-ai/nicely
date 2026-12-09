@@ -53,7 +53,8 @@ whether another live executable is serving the socket:
    - **Verified handoff (0.6.0):** When `<SOCK>.identity.json` includes `(exe_dev, exe_ino)`, the
      client verifies the loaded image matches before running a single instruction of it—via
      `fexecve` on Linux, and via suspended `posix_spawn` + `PROC_PIDREGIONPATHINFO` (with foreground
-     TTY handoff/restore and a supervisor watchdog) on macOS.
+     TTY handoff/restore when the wrapper leads the terminal's foreground process group with all
+     three standard descriptors referring to that terminal, plus a supervisor watchdog) on macOS.
    - **Fail closed:** If the server's executable was deleted, replaced, or fails verification, the
      wrapper exits `70` with an error naming the server's PID and runs nothing. It never silently
      runs ungoverned behind a live server's back.
