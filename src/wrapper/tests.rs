@@ -460,9 +460,11 @@ fn duration_is_the_longest_run_that_finished() {
 
 #[test]
 fn a_scopes_cpu_time_is_its_usage() {
-    let stat = "usage_usec 2534000\nuser_usec 2000000\nsystem_usec 534000\nnr_periods 0\n";
+    let stat = "usage_usec 2534000\nuser_usec 2000000\nsystem_usec 534000\nnr_periods 0\nthrottled_usec 420000\n";
     assert_eq!(cpu_stat_ms(stat), Some(2534));
+    assert_eq!(cpu_stat_throttled_usec(stat), Some(420_000));
     assert_eq!(cpu_stat_ms("nr_periods 0\n"), None);
+    assert_eq!(cpu_stat_throttled_usec("nr_periods 0\n"), None);
 }
 
 #[test]

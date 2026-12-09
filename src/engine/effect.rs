@@ -224,6 +224,9 @@ pub struct TaskRecord {
     pub peak_mb: u64,
     pub cpu_ms: Option<u64>,
     pub peak_mc: Option<u64>,
+    /// Linux cgroup `cpu.stat` `throttled_usec` when the task ran in a slice/scope (stays local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttled_usec: Option<u64>,
     pub exit: Option<i32>,
     pub oom: bool,
     pub clean: bool,
@@ -345,6 +348,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
             .final_cpu_ms
             .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms)),
         peak_mc: t.reported_peak_mc.or(t.peak_mc_observed),
+        throttled_usec: t.reported_throttled_usec,
         exit: t.exit_rc,
         oom: t.oom,
         clean: t.done,
@@ -1262,6 +1266,7 @@ mod tests {
             sampled_rss_mb: 0,
             peak_mc_observed: None,
             reported_peak_mc: None,
+            reported_throttled_usec: None,
             wait: WaitSplitMs::default(),
             last_blocked: None,
             past_head: None,

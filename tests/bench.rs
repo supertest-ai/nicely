@@ -165,3 +165,45 @@ fn bench_exits_nonzero_and_still_prints_json_when_a_run_fails() {
     assert_eq!(v["widths"][0]["runs"][0]["exit"], 7);
     assert_eq!(v["knee"]["verdict"], "INSUFFICIENT");
 }
+
+#[test]
+fn bench_adds_width_one_and_bisects_midpoint_between_passing_and_failing_widths() {
+    let e = Env::new("bisect");
+    let out = e
+        .bench(&[
+            "--widths",
+            "2,4",
+            "--repeat",
+            "1",
+            "--key",
+            "bisect-k",
+            "--",
+            "sh",
+            "-c",
+            "if [ \"{cpus}\" -eq 1 ]; then sleep 0.4; else sleep 0.15; fi",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "bench bisect failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("bad json ({err}): {stdout}"));
+    let measured: Vec<u64> = v["widths"]
+        .as_array()
+        .expect("widths array")
+        .iter()
+        .map(|w| w["width"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        measured,
+        vec![1, 2, 3, 4],
+        "expected width 1 added and midpoint 3 bisected: {v}"
+    );
+    assert_eq!(v["knee"]["verdict"], "FOUND");
+    assert_eq!(v["knee"]["width"], 2);
+    assert_eq!(v["proposed"]["cpus"], "1..2");
+}

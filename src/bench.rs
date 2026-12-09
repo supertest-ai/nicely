@@ -4,7 +4,19 @@
 //! one bisect midpoint between the last width that passed the knee threshold and the first that
 //! failed), waits for the server's `events-YYYY-MM.jsonl` records, joins `sample` events in each
 //! run's `[start, end]` window, and outputs one JSON report on stdout.
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clap::Parser;
 use serde::{Serialize, Serializer};
+
+use crate::cli::BenchOptions;
+use crate::wrapper::history::HEADROOM;
 
 /// Below 60% mean core utilization past the knee, extra cores sit mostly idle (not enough parallel
 /// work); above it, cores stay busy without speeding up (contention on locks, RAM, or I/O).
@@ -13,6 +25,13 @@ pub(crate) const UTIL_PARALLELISM_THRESHOLD: f64 = 0.6;
 /// Above 20% of wall time spent throttled by cgroup `CPUQuota`, the command is spawning more active
 /// threads than `{cpus}` (typically sizing itself from host cores).
 pub(crate) const OVERTHREADED_THROTTLE_RATIO: f64 = 0.2;
+
+/// Linux PSI `memory` `some avg10` (%) threshold matching `nicely top`'s warning level.
+const LINUX_PSI_WARN_PCT: f64 = 10.0;
+
+/// Bounded timeout waiting for the server to flush `task` events to `events-YYYY-MM.jsonl`.
+const EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct BenchReport {
@@ -147,38 +166,783 @@ pub(crate) struct Analysis {
 
 /// Pure scaling and memory analysis over collected per-width run records.
 pub(crate) fn analyze(
-    _inputs: &[(usize, Vec<RunRecord>)],
-    _machine_cpus: usize,
-    _eff_threshold: f64,
-    _target_cpus: Option<usize>,
+    inputs: &[(usize, Vec<RunRecord>)],
+    machine_cpus: usize,
+    eff_threshold: f64,
+    target_cpus: Option<usize>,
 ) -> Analysis {
-    todo!("implement analyze")
+    let mut sorted: Vec<(usize, Vec<RunRecord>)> = inputs.to_vec();
+    sorted.sort_by_key(|(w, _)| *w);
+
+    let outside_limit = (machine_cpus / 8).max(1) as f64;
+    let mut widths: Vec<WidthReport> = sorted
+        .into_iter()
+        .map(|(width, runs)| {
+            let invalid_reason = if runs.is_empty() || runs.iter().any(|r| r.exit != Some(0)) {
+                Some(InvalidReason::Failed)
+            } else if runs.iter().any(|r| r.mem_pressure) {
+                Some(InvalidReason::MemPressure)
+            } else if runs.iter().any(|r| r.cpus_outside_max > outside_limit) {
+                Some(InvalidReason::OutsideLoad)
+            } else {
+                None
+            };
+            let median_ms = median_duration_ms(&runs);
+            let util = mean_util(&runs, width);
+            let throttled_ratio = mean_throttled_ratio(&runs);
+            let warning = throttled_ratio
+                .filter(|&r| r > OVERTHREADED_THROTTLE_RATIO)
+                .map(|_| "overthreaded");
+            WidthReport {
+                width,
+                valid: invalid_reason.is_none(),
+                invalid_reason,
+                noisy: false,
+                warning,
+                median_ms,
+                speedup: None,
+                marginal_eff: None,
+                util,
+                throttled_ratio,
+                runs,
+            }
+        })
+        .collect();
+
+    let valid_indices: Vec<usize> = widths
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.valid && w.median_ms.is_some_and(|m| m > 0.0))
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut last_clean_pass_idx = valid_indices.first().copied();
+    let mut saw_clean_pass = false;
+    let mut first_clean_fail_idx = None;
+
+    if let Some(&base_idx) = valid_indices.first() {
+        let base_ms = widths[base_idx].median_ms.unwrap();
+        for &idx in &valid_indices {
+            let cur_ms = widths[idx].median_ms.unwrap();
+            widths[idx].speedup = Some(base_ms / cur_ms);
+        }
+
+        let mut anchor_idx = base_idx;
+        let mut knee_decided = false;
+        for &idx in valid_indices.iter().skip(1) {
+            let prev_w = widths[anchor_idx].width;
+            let prev_ms = widths[anchor_idx].median_ms.unwrap();
+            let prev_sp = widths[anchor_idx].speedup.unwrap();
+
+            let cur_w = widths[idx].width;
+            let cur_ms = widths[idx].median_ms.unwrap();
+            let cur_sp = widths[idx].speedup.unwrap();
+            let dw = (cur_w.saturating_sub(prev_w)).max(1) as f64;
+
+            let meff = (cur_sp - prev_sp) / dw;
+            widths[idx].marginal_eff = Some(meff);
+
+            // Spread > 0.5 * gain marks a step noisy. When a flat or slowed-down step fails the
+            // knee threshold, compare against the gain needed to cross the threshold so ordinary
+            // low jitter on a genuinely serial or flattened tail does not falsely look noisy.
+            let spread = duration_spread_ms(&widths[idx].runs);
+            let gain = prev_ms - cur_ms;
+            let needed_sp = prev_sp + eff_threshold * dw;
+            let needed_gain = if needed_sp > 0.0 {
+                (prev_ms - base_ms / needed_sp).max(0.0)
+            } else {
+                0.0
+            };
+            let ref_gain = gain.max(needed_gain);
+            let noisy = spread > 0 && (spread as f64) > 0.5 * ref_gain;
+            widths[idx].noisy = noisy;
+
+            if !noisy {
+                anchor_idx = idx;
+                if !knee_decided {
+                    if meff >= eff_threshold {
+                        last_clean_pass_idx = Some(idx);
+                        saw_clean_pass = true;
+                    } else {
+                        first_clean_fail_idx = Some(idx);
+                        knee_decided = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let knee = if valid_indices.len() < 2 {
+        KneeReport {
+            width: None,
+            verdict: Verdict::Insufficient,
+            reason: None,
+            eff_threshold,
+            censored_at: None,
+            remeasure: false,
+        }
+    } else if let Some(fail_idx) = first_clean_fail_idx {
+        let pass_idx = last_clean_pass_idx.unwrap();
+        let knee_w = widths[pass_idx].width;
+        let verdict = if pass_idx == valid_indices[0] && knee_w == 1 {
+            Verdict::Serial
+        } else {
+            Verdict::Found
+        };
+        let reason = widths[fail_idx].util.map(|u| {
+            if u < UTIL_PARALLELISM_THRESHOLD {
+                KneeReason::Parallelism
+            } else {
+                KneeReason::Contention
+            }
+        });
+        KneeReport {
+            width: Some(KneeWidth::Fixed(knee_w)),
+            verdict,
+            reason,
+            eff_threshold,
+            censored_at: None,
+            remeasure: false,
+        }
+    } else if saw_clean_pass && last_clean_pass_idx == valid_indices.last().copied() {
+        let widest = widths[last_clean_pass_idx.unwrap()].width;
+        KneeReport {
+            width: Some(KneeWidth::All),
+            verdict: Verdict::Censored,
+            reason: None,
+            eff_threshold,
+            censored_at: Some(widest),
+            remeasure: true,
+        }
+    } else {
+        KneeReport {
+            width: None,
+            verdict: Verdict::Insufficient,
+            reason: None,
+            eff_threshold,
+            censored_at: None,
+            remeasure: false,
+        }
+    };
+
+    let mem = fit_memory(&widths);
+
+    // Memory never lowers the CPU top; the governor clamps by host memory at runtime.
+    let proposed_cpus = match (knee.verdict, knee.width, knee.censored_at) {
+        (Verdict::Serial, _, _) => Some("1".into()),
+        (Verdict::Found, Some(KneeWidth::Fixed(k)), _) => Some(if k == 1 {
+            "1".into()
+        } else {
+            format!("1..{k}")
+        }),
+        (Verdict::Censored, _, Some(w)) => {
+            if w == machine_cpus && target_cpus.is_none_or(|t| t <= machine_cpus) {
+                Some("1..all".into())
+            } else {
+                Some(format!("1..{}", w.saturating_mul(2)))
+            }
+        }
+        _ => None,
+    };
+
+    let proposed = Proposed {
+        cpus: proposed_cpus,
+        mem: (mem.fixed_mb > 0).then(|| format_size_mb(mem.fixed_mb)),
+        mem_per_worker: (mem.per_worker_mb > 0).then(|| format_size_mb(mem.per_worker_mb)),
+    };
+
+    let mut notes = Vec::new();
+    let overthreaded: Vec<String> = widths
+        .iter()
+        .filter(|w| w.warning == Some("overthreaded"))
+        .map(|w| w.width.to_string())
+        .collect();
+    if !overthreaded.is_empty() {
+        notes.push(format!(
+            "overthreaded at width(s) {} (throttled_ratio > {OVERTHREADED_THROTTLE_RATIO}): command likely sizes threads from host cores rather than {{cpus}}",
+            overthreaded.join(", ")
+        ));
+    }
+
+    Analysis {
+        widths,
+        knee,
+        mem,
+        proposed,
+        notes,
+    }
+}
+
+/// Upper-envelope memory fit `peak_mb <= fixed + per_worker * w` with history's 25% headroom.
+fn fit_memory(widths: &[WidthReport]) -> MemReport {
+    let valid_peaks: Vec<(usize, u64)> = widths
+        .iter()
+        .filter(|w| w.valid)
+        .map(|w| (w.width, w.runs.iter().map(|r| r.peak_mb).max().unwrap_or(0)))
+        .collect();
+
+    let max_peak_mb = if !valid_peaks.is_empty() {
+        valid_peaks.iter().map(|&(_, p)| p).max().unwrap_or(0)
+    } else {
+        widths
+            .iter()
+            .flat_map(|w| w.runs.iter().map(|r| r.peak_mb))
+            .max()
+            .unwrap_or(0)
+    };
+
+    if valid_peaks.len() >= 2 {
+        let per_worker_raw = valid_peaks
+            .windows(2)
+            .map(|pair| {
+                let dw = pair[1].0.saturating_sub(pair[0].0).max(1) as f64;
+                let dp = pair[1].1 as f64 - pair[0].1 as f64;
+                (dp / dw).max(0.0)
+            })
+            .fold(0.0_f64, f64::max);
+
+        if per_worker_raw > 0.0 {
+            let fixed_raw = valid_peaks
+                .iter()
+                .map(|&(w, peak)| peak as f64 - per_worker_raw * w as f64)
+                .fold(0.0_f64, f64::max);
+            return MemReport {
+                fit: MemFitKind::PerWorker,
+                fixed_mb: (fixed_raw * HEADROOM).ceil() as u64,
+                per_worker_mb: (per_worker_raw * HEADROOM).ceil() as u64,
+                max_peak_mb,
+            };
+        }
+    }
+
+    MemReport {
+        fit: MemFitKind::FixedOnly,
+        fixed_mb: (max_peak_mb as f64 * HEADROOM).ceil() as u64,
+        per_worker_mb: 0,
+        max_peak_mb,
+    }
+}
+
+fn median_duration_ms(runs: &[RunRecord]) -> Option<f64> {
+    if runs.is_empty() {
+        return None;
+    }
+    let mut d: Vec<u64> = runs.iter().map(|r| r.duration_ms).collect();
+    d.sort_unstable();
+    let mid = d.len() / 2;
+    if d.len() % 2 == 1 {
+        Some(d[mid] as f64)
+    } else {
+        Some((d[mid - 1] as f64 + d[mid] as f64) / 2.0)
+    }
+}
+
+fn duration_spread_ms(runs: &[RunRecord]) -> u64 {
+    let Some(min) = runs.iter().map(|r| r.duration_ms).min() else {
+        return 0;
+    };
+    let max = runs.iter().map(|r| r.duration_ms).max().unwrap_or(min);
+    max.saturating_sub(min)
+}
+
+fn mean_util(runs: &[RunRecord], width: usize) -> Option<f64> {
+    if width == 0 {
+        return None;
+    }
+    let (mut sum, mut count) = (0.0, 0usize);
+    for r in runs {
+        if let Some(cpu) = r.cpu_ms
+            && r.duration_ms > 0
+        {
+            sum += cpu as f64 / (width as f64 * r.duration_ms as f64);
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count as f64)
+}
+
+fn mean_throttled_ratio(runs: &[RunRecord]) -> Option<f64> {
+    let (mut sum, mut count) = (0.0, 0usize);
+    for r in runs {
+        if let Some(ratio) = r.throttled_ratio {
+            sum += ratio;
+            count += 1;
+        }
+    }
+    (count > 0).then(|| sum / count as f64)
 }
 
 /// Returns the integer midpoint width between the last width that passed the knee threshold and
 /// the first that failed, if any unmeasured integer lies strictly between them.
-pub(crate) fn bisect_width(_analysis: &Analysis) -> Option<usize> {
-    todo!("implement bisect_width")
+pub(crate) fn bisect_width(analysis: &Analysis) -> Option<usize> {
+    let lo = match (analysis.knee.verdict, analysis.knee.width) {
+        (Verdict::Found | Verdict::Serial, Some(KneeWidth::Fixed(w))) => w,
+        _ => return None,
+    };
+    let hi = analysis
+        .widths
+        .iter()
+        .find(|w| w.width > lo && w.valid && !w.noisy)?
+        .width;
+    if hi.saturating_sub(lo) <= 1 {
+        return None;
+    }
+    let mid = lo + (hi - lo) / 2;
+    if analysis.widths.iter().any(|w| w.width == mid) {
+        return None;
+    }
+    Some(mid)
 }
 
 /// Doubling widths `1, 2, 4, ...` up to `machine_cpus`, always including `machine_cpus`.
-pub(crate) fn auto_widths(_machine_cpus: usize) -> Vec<usize> {
-    todo!("implement auto_widths")
+pub(crate) fn auto_widths(machine_cpus: usize) -> Vec<usize> {
+    let cap = machine_cpus.max(1);
+    let mut out = Vec::new();
+    let mut w = 1usize;
+    while w < cap {
+        out.push(w);
+        match w.checked_mul(2) {
+            Some(next) => w = next,
+            None => break,
+        }
+    }
+    if out.last().copied() != Some(cap) {
+        out.push(cap);
+    }
+    out
 }
 
 /// Parses `--widths` (`"auto"` or comma-separated positive integers), always including width `1`.
-pub(crate) fn parse_widths(_spec: &str, _machine_cpus: usize) -> Result<Vec<usize>, String> {
-    todo!("implement parse_widths")
+pub(crate) fn parse_widths(spec: &str, machine_cpus: usize) -> Result<Vec<usize>, String> {
+    if spec == "auto" {
+        return Ok(auto_widths(machine_cpus));
+    }
+    if spec.is_empty() {
+        return Err("empty --widths".into());
+    }
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let w: usize = part
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid width {part:?}"))?;
+        if w == 0 {
+            return Err("widths must be >= 1".into());
+        }
+        out.push(w);
+    }
+    out.push(1);
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Formats a whole-MB memory size into a lossless CLI size string (`G` when exact, else `M`).
+pub(crate) fn format_size_mb(mb: u64) -> String {
+    if mb >= 1024 && mb.is_multiple_of(1024) {
+        format!("{}G", mb / 1024)
+    } else {
+        format!("{mb}M")
+    }
+}
+
+/// Replaces characters outside `[A-Za-z0-9-]` with `_` for a safe, single-token `NICELY_LABEL`.
+pub(crate) fn sanitize_key(key: &str) -> String {
+    let s: String = key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if s.is_empty() { "task".into() } else { s }
 }
 
 /// Whether a machine `sample` event indicates memory pressure.
-pub(crate) fn sample_has_mem_pressure(_mem_backstop: bool, _pressure: &str) -> bool {
-    todo!("implement sample_has_mem_pressure")
+///
+/// On macOS, `"normal"` and `"unknown"` are healthy while `"warn"` and `"critical"` indicate
+/// pressure. On Linux, healthy machines emit `"psi 0.00%"`, so `psi N%` counts as pressure once
+/// it reaches `LINUX_PSI_WARN_PCT` (matching `nicely top`), or whenever `mem_backstop` is true.
+pub(crate) fn sample_has_mem_pressure(mem_backstop: bool, pressure: &str) -> bool {
+    if mem_backstop {
+        return true;
+    }
+    if matches!(pressure, "normal" | "unknown" | "") {
+        return false;
+    }
+    if let Some(pct) = pressure
+        .strip_prefix("psi ")
+        .and_then(|p| p.trim_end_matches('%').parse::<f64>().ok())
+    {
+        return pct >= LINUX_PSI_WARN_PCT;
+    }
+    true
 }
 
-pub(crate) fn main(_args: &[String], _nproc: usize) -> i32 {
-    eprintln!("nicely bench: not implemented");
-    1
+#[derive(Clone, Debug)]
+struct RawTaskEvent {
+    requested_width: usize,
+    start_ms: u64,
+    end_ms: u64,
+    duration_ms: u64,
+    cpu_ms: Option<u64>,
+    peak_mb: u64,
+    peak_mc: Option<u64>,
+    exit: Option<i32>,
+    throttled_usec: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct RawSampleEvent {
+    t: u64,
+    cores_outside: f64,
+    pressure: String,
+    mem_backstop: bool,
+}
+
+fn event_paths(state_dir: &Path, start_ms: u64, end_ms: u64) -> Vec<PathBuf> {
+    let p1 = crate::events::month_path(state_dir, start_ms);
+    let p2 = crate::events::month_path(state_dir, end_ms);
+    if p1 == p2 { vec![p1] } else { vec![p1, p2] }
+}
+
+fn read_matching_events(
+    paths: &[PathBuf],
+    label: &str,
+    key: &str,
+) -> (Vec<RawTaskEvent>, Vec<RawSampleEvent>) {
+    let mut tasks = Vec::new();
+    let mut samples = Vec::new();
+    for path in paths {
+        let Ok(file) = File::open(path) else {
+            continue;
+        };
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(Result::ok) {
+            if !line.contains(label) && !line.contains("\"sample\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            match v["kind"].as_str() {
+                Some("task") => {
+                    // Ignore nested tasks emitted by commands that themselves invoke `nicely`.
+                    if v.get("parent").is_some_and(|p| !p.is_null()) {
+                        continue;
+                    }
+                    if v["run"].as_str() != Some(label) || v["task"].as_str() != Some(key) {
+                        continue;
+                    }
+                    let t = v["t"].as_u64().unwrap_or(0);
+                    let duration_ms = v["duration_ms"].as_u64().unwrap_or(0);
+                    let start_ms = v["start_ms"]
+                        .as_u64()
+                        .unwrap_or_else(|| t.saturating_sub(duration_ms));
+                    let end_ms = t.max(start_ms);
+                    let requested_width = v["cpus_min"]
+                        .as_u64()
+                        .or_else(|| v["width"].as_u64())
+                        .unwrap_or(1) as usize;
+                    let ran = v["ran"].as_bool().unwrap_or(false);
+                    let exit = if ran {
+                        v["exit"].as_i64().map(|x| x as i32)
+                    } else {
+                        None
+                    };
+                    tasks.push(RawTaskEvent {
+                        requested_width,
+                        start_ms,
+                        end_ms,
+                        duration_ms,
+                        cpu_ms: v["cpu_ms"].as_u64(),
+                        peak_mb: v["peak_mb"].as_u64().unwrap_or(0),
+                        peak_mc: v["peak_mc"].as_u64(),
+                        exit,
+                        throttled_usec: v["throttled_usec"].as_u64(),
+                    });
+                }
+                Some("sample") => {
+                    let Some(t) = v["t"].as_u64() else {
+                        continue;
+                    };
+                    samples.push(RawSampleEvent {
+                        t,
+                        cores_outside: v["cores_outside"].as_f64().unwrap_or(0.0).max(0.0),
+                        pressure: v["pressure"].as_str().unwrap_or("unknown").to_string(),
+                        mem_backstop: v["mem_backstop"].as_bool().unwrap_or(false),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    (tasks, samples)
+}
+
+fn join_runs(
+    tasks: &[RawTaskEvent],
+    samples: &[RawSampleEvent],
+    measured_widths: &[usize],
+) -> Vec<(usize, Vec<RunRecord>)> {
+    let mut by_width: HashMap<usize, Vec<RunRecord>> =
+        measured_widths.iter().map(|&w| (w, Vec::new())).collect();
+    for task in tasks {
+        let mut outside_max = 0.0_f64;
+        let mut outside_sum = 0.0_f64;
+        let mut outside_count = 0usize;
+        let mut mem_pressure = false;
+        for s in samples {
+            if s.t >= task.start_ms && s.t <= task.end_ms {
+                outside_max = outside_max.max(s.cores_outside);
+                outside_sum += s.cores_outside;
+                outside_count += 1;
+                if sample_has_mem_pressure(s.mem_backstop, &s.pressure) {
+                    mem_pressure = true;
+                }
+            }
+        }
+        let outside_mean = if outside_count > 0 {
+            outside_sum / outside_count as f64
+        } else {
+            0.0
+        };
+        let throttled_ratio = task.throttled_usec.and_then(|us| {
+            (task.duration_ms > 0).then(|| us as f64 / (task.duration_ms as f64 * 1000.0))
+        });
+        let rec = RunRecord {
+            duration_ms: task.duration_ms,
+            cpu_ms: task.cpu_ms,
+            peak_mb: task.peak_mb,
+            peak_mc: task.peak_mc,
+            exit: task.exit,
+            cpus_outside_max: outside_max,
+            cpus_outside_mean: outside_mean,
+            mem_pressure,
+            throttled_usec: task.throttled_usec,
+            throttled_ratio,
+        };
+        by_width.entry(task.requested_width).or_default().push(rec);
+    }
+    let mut out: Vec<(usize, Vec<RunRecord>)> = by_width.into_iter().collect();
+    out.sort_by_key(|(w, _)| *w);
+    out
+}
+
+fn wait_for_events(
+    state_dir: &Path,
+    start_ms: u64,
+    label: &str,
+    key: &str,
+    expected: usize,
+) -> (Vec<RawTaskEvent>, Vec<RawSampleEvent>, bool) {
+    let deadline = Instant::now() + EVENT_WAIT_TIMEOUT;
+    loop {
+        let paths = event_paths(state_dir, start_ms, crate::now_ms() as u64);
+        let (tasks, samples) = read_matching_events(&paths, label, key);
+        if tasks.len() >= expected {
+            return (tasks, samples, false);
+        }
+        if Instant::now() >= deadline {
+            return (tasks, samples, true);
+        }
+        thread::sleep(EVENT_POLL_INTERVAL);
+    }
+}
+
+fn bench_usage() -> i32 {
+    eprintln!(
+        "usage: nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] -- CMD... ({{cpus}})"
+    );
+    64
+}
+
+fn run_width(
+    exe: &Path,
+    width: usize,
+    repeat: usize,
+    options: &BenchOptions,
+    label: &str,
+    phase: &str,
+) -> (usize, bool) {
+    let mut launched = 0usize;
+    let mut any_failed = false;
+    for r in 1..=repeat {
+        eprintln!("nicely bench: {phase}width {width} run {r}/{repeat}...");
+        let t0 = Instant::now();
+        let mut c = Command::new(exe);
+        c.arg("--cpus")
+            .arg(width.to_string())
+            .arg("--key")
+            .arg(&options.key);
+        if let Some(ref mem) = options.mem_fixed {
+            c.arg("--mem").arg(mem);
+        }
+        if let Some(ref mpw) = options.mem_per_worker {
+            c.arg("--mem-per-worker").arg(mpw);
+        }
+        c.arg("--")
+            .args(&options.command)
+            .env("NICELY", "1")
+            .env("NICELY_LABEL", label)
+            .env_remove("MOON_TARGET")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        match c.status() {
+            Ok(status) => {
+                launched += 1;
+                let code = status.code().unwrap_or(1);
+                if !status.success() {
+                    any_failed = true;
+                }
+                eprintln!(
+                    "nicely bench: {phase}width {width} run {r}/{repeat}: exit {code} ({:.2}s)",
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            Err(e) => {
+                any_failed = true;
+                eprintln!("nicely bench: failed to spawn {}: {e}", exe.display());
+            }
+        }
+    }
+    (launched, any_failed)
+}
+
+pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
+    let Ok(options) = BenchOptions::try_parse_from(args) else {
+        return bench_usage();
+    };
+    if options.key.trim().is_empty()
+        || options.repeat == 0
+        || !options.knee_eff.is_finite()
+        || options.knee_eff <= 0.0
+        || options.target_cpus == Some(0)
+    {
+        return bench_usage();
+    }
+    if let Some(ref m) = options.mem_fixed
+        && (m.starts_with('-') || crate::wrapper::size_mb(m).is_none())
+    {
+        return bench_usage();
+    }
+    if let Some(ref m) = options.mem_per_worker
+        && (m.starts_with('-') || crate::wrapper::size_mb(m).is_none())
+    {
+        return bench_usage();
+    }
+
+    let machine_cpus = match crate::machine::from_env() {
+        Ok(m) => m.map_or(nproc, |m| m.cpus),
+        Err(e) => {
+            eprintln!("nicely bench: {e}");
+            return 64;
+        }
+    };
+    let host_mem_mb = crate::mem_mb().0;
+
+    let mut measured_widths = match parse_widths(&options.widths, machine_cpus) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("nicely bench: {e}");
+            return 64;
+        }
+    };
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("nicely bench: cannot locate current executable: {e}");
+            return 1;
+        }
+    };
+
+    let unix_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let label = format!("bench-{}-{unix_ts}", sanitize_key(&options.key));
+    let bench_start_ms = crate::now_ms() as u64;
+    let state_dir = crate::state_dir();
+
+    let mut expected_events = 0usize;
+    let mut any_failed = false;
+
+    for &width in &measured_widths {
+        let (launched, failed) = run_width(&exe, width, options.repeat, &options, &label, "");
+        expected_events += launched;
+        any_failed |= failed;
+    }
+
+    let (mut tasks, mut samples, mut timed_out) = wait_for_events(
+        &state_dir,
+        bench_start_ms,
+        &label,
+        &options.key,
+        expected_events,
+    );
+    let mut inputs = join_runs(&tasks, &samples, &measured_widths);
+    let mut analysis = analyze(&inputs, machine_cpus, options.knee_eff, options.target_cpus);
+
+    if let Some(mid) = bisect_width(&analysis) {
+        measured_widths.push(mid);
+        measured_widths.sort_unstable();
+        let (launched, failed) = run_width(&exe, mid, options.repeat, &options, &label, "bisect ");
+        expected_events += launched;
+        any_failed |= failed;
+        let res = wait_for_events(
+            &state_dir,
+            bench_start_ms,
+            &label,
+            &options.key,
+            expected_events,
+        );
+        tasks = res.0;
+        samples = res.1;
+        timed_out |= res.2;
+        inputs = join_runs(&tasks, &samples, &measured_widths);
+        analysis = analyze(&inputs, machine_cpus, options.knee_eff, options.target_cpus);
+    }
+
+    if timed_out {
+        eprintln!(
+            "nicely bench: warning: timed out waiting for events (got {}/{expected_events})",
+            tasks.len()
+        );
+    }
+
+    let report = BenchReport {
+        schema: 1,
+        key: options.key,
+        label,
+        cmd: options.command,
+        host: HostInfo {
+            name: crate::short_hostname().unwrap_or_else(|| "unknown".into()),
+            cpus: machine_cpus,
+            mem_mb: host_mem_mb,
+            version: crate::identity::current_version(),
+        },
+        widths: analysis.widths,
+        knee: analysis.knee,
+        mem: analysis.mem,
+        proposed: analysis.proposed,
+        notes: analysis.notes,
+    };
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+
+    let missing = tasks.len() < expected_events;
+    let event_failed = report
+        .widths
+        .iter()
+        .any(|w| w.runs.iter().any(|r| r.exit != Some(0)));
+    if any_failed || missing || event_failed {
+        1
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -356,7 +1120,7 @@ mod tests {
 
     #[test]
     fn noisy_steps_do_not_set_or_end_the_knee_and_all_noisy_is_insufficient() {
-        // Every step noisy: spread (500) > 0.5 * gain (200) -> INSUFFICIENT.
+        // Every step noisy: spread (500) > 0.5 * gain (400) -> INSUFFICIENT.
         let all_noisy = vec![
             (1, vec![ok_run(1000, Some(950), 200); 3]),
             (
@@ -373,7 +1137,7 @@ mod tests {
         assert_eq!(a.knee.verdict, Verdict::Insufficient);
         assert_eq!(a.knee.width, None);
 
-        // Clean pass at 2, noisy at 4 (spread 600 > 0.5 * gain 200), clean fail at 8:
+        // Clean pass at 2, noisy at 4 (spread 600 > 0.5 * gain 400), clean fail at 8:
         // noisy width 4 neither sets nor ends the knee; knee is 2, verdict FOUND.
         let noisy_middle = vec![
             (1, vec![ok_run(2000, Some(1900), 200); 3]),
@@ -434,7 +1198,7 @@ mod tests {
         assert_eq!(second.knee.width, Some(KneeWidth::Fixed(6)));
         assert_eq!(second.proposed.cpus.as_deref(), Some("1..6"));
 
-        // Gap of 1 (2 -> 3) or 1 -> 2 has no integer midpoint.
+        // Gap of 1 (1 -> 2) has no integer midpoint.
         let tight = analyze(
             &[
                 (1, vec![ok_run(1000, Some(950), 200); 3]),
@@ -602,5 +1366,33 @@ mod tests {
         assert_eq!(v["proposed"]["cpus"], "1..all");
         assert_eq!(v["mem"]["fit"], "per_worker");
         assert!(v["notes"].is_array());
+    }
+
+    #[test]
+    fn event_joining_ignores_nested_tasks_and_attaches_samples_in_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events-2026-12.jsonl");
+        let lines = [
+            // Sample before run window (ignored).
+            r#"{"t":900,"kind":"sample","cores_outside":5.0,"pressure":"critical","mem_backstop":true}"#,
+            // Samples inside run window [1000, 2000].
+            r#"{"t":1200,"kind":"sample","cores_outside":0.4,"pressure":"normal","mem_backstop":false}"#,
+            r#"{"t":1800,"kind":"sample","cores_outside":0.8,"pressure":"normal","mem_backstop":false}"#,
+            // Nested task with same run label (ignored).
+            r#"{"t":1500,"kind":"task","parent":"k","run":"bench-k-1","task":"k","cpus_min":1,"ran":true,"start_ms":1100,"duration_ms":400,"peak_mb":50,"exit":0}"#,
+            // Top-level matching task with throttled_usec.
+            r#"{"t":2000,"kind":"task","run":"bench-k-1","task":"k","cpus_min":2,"width":2,"ran":true,"start_ms":1000,"duration_ms":1000,"cpu_ms":1800,"peak_mb":300,"peak_mc":2000,"exit":0,"throttled_usec":300000}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let (tasks, samples) = read_matching_events(&[path], "bench-k-1", "k");
+        assert_eq!(tasks.len(), 1);
+        let joined = join_runs(&tasks, &samples, &[2]);
+        assert_eq!(joined.len(), 1);
+        let r = &joined[0].1[0];
+        assert!((r.cpus_outside_max - 0.8).abs() < 1e-9);
+        assert!((r.cpus_outside_mean - 0.6).abs() < 1e-9);
+        assert!(!r.mem_pressure);
+        assert_eq!(r.throttled_usec, Some(300_000));
+        assert!((r.throttled_ratio.unwrap() - 0.3).abs() < 1e-9);
     }
 }

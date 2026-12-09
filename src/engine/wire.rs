@@ -109,6 +109,9 @@ pub enum ClientFrame {
     PeakMc {
         mc: u64,
     },
+    ThrottledUsec {
+        us: u64,
+    },
     Exit {
         rc: i32,
         peak_mb: u64,
@@ -434,6 +437,9 @@ pub fn parse_client_line(
         ["PEAK_MC", mc] => mc
             .parse()
             .map_or(ClientFrame::Unknown, |mc| ClientFrame::PeakMc { mc }),
+        ["THROTTLED_USEC", us] => us
+            .parse()
+            .map_or(ClientFrame::Unknown, |us| ClientFrame::ThrottledUsec { us }),
         ["EXIT", rc, peak] => match (rc.parse(), peak.parse()) {
             (Ok(rc), Ok(peak_mb)) => ClientFrame::Exit { rc, peak_mb },
             _ => ClientFrame::Unknown,
@@ -523,5 +529,17 @@ mod tests {
             parse_client_line(r#"NESTED {"task":"inner","width":1}"#, 1, dummy_obs),
             ClientFrame::Nested { .. }
         ));
+    }
+
+    #[test]
+    fn throttled_usec_parses_as_additive_metric_frame() {
+        assert_eq!(
+            parse_client_line("THROTTLED_USEC 250000", 1, dummy_obs),
+            ClientFrame::ThrottledUsec { us: 250_000 }
+        );
+        assert_eq!(
+            parse_client_line("THROTTLED_USEC nope", 1, dummy_obs),
+            ClientFrame::Unknown
+        );
     }
 }
