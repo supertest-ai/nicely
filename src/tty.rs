@@ -29,13 +29,13 @@ pub(crate) unsafe fn tcsetpgrp_masked(tty_fd: i32, pgrp: libc::pid_t) -> bool {
 }
 
 /// Returns `true` iff stdin, stdout, and stderr are all ttys referring to this process's
-/// controlling terminal (whose foreground process group is `caller_pgrp`).
+/// controlling terminal with `caller_pgrp` in the foreground.
 ///
-/// Checking `tcgetpgrp(fd) == caller_pgrp` for fds 0, 1, and 2 verifies both that each fd is
-/// the controlling terminal (POSIX `tcgetpgrp` returns `ENOTTY` for pipes, files, closed fds,
-/// and unrelated ttys, without tripping over `/dev/tty` having a distinct synthetic `st_rdev`)
-/// and that `caller_pgrp` owns the foreground. Any pipe or file redirect returns `false`, so
-/// sibling pipeline stages in `caller_pgrp` keep the terminal.
+/// POSIX `tcgetpgrp(fd)` returns the foreground process group only when `fd` is the calling
+/// process's controlling terminal, and returns `ENOTTY` for pipes, files, closed descriptors,
+/// and other ttys. Using `tcgetpgrp` avoids comparing `st_rdev` against `/dev/tty`, whose
+/// synthetic device number does not match the underlying PTY slave. Any pipe or file redirect
+/// returns `false`, so sibling pipeline stages in `caller_pgrp` keep the terminal.
 fn std_fds_are_controlling_tty(caller_pgrp: libc::pid_t) -> bool {
     [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
         .into_iter()
@@ -73,20 +73,17 @@ pub(crate) struct PendingTtyForeground {
 }
 
 impl PendingTtyForeground {
-    /// If this process currently owns `/dev/tty`'s foreground and fds 0, 1, and 2 are all that
-    /// controlling terminal, registers a `pre_exec` hook on `c` so the child puts itself in the
+    /// Registers a `pre_exec` hook on `c` to move the child into the controlling terminal's
     /// foreground before `exec`, eliminating the startup window where `CMD` could stop on
-    /// `SIGTTIN`/`SIGTTOU`. Otherwise leaves `c` untouched.
+    /// `SIGTTIN`/`SIGTTOU`. Leaves `c` untouched when this process does not own `/dev/tty` alone
+    /// on fds 0, 1, and 2.
     pub(crate) fn prepare(c: &mut Command) -> Self {
         let (tty, caller_pgrp) = open_owned_tty();
         if let Some(ref f) = tty {
             let tty_fd = f.as_raw_fd();
             unsafe {
                 c.pre_exec(move || {
-                    // `process_group(0)` runs before `pre_exec`, so `setpgid(0, 0)` is idempotent;
-                    // calling it here guarantees our pgrp is `pid` before taking the foreground.
                     let pid = libc::getpid();
-                    let _ = libc::setpgid(0, 0);
                     if libc::tcgetpgrp(tty_fd) == caller_pgrp {
                         tcsetpgrp_masked(tty_fd, pid);
                     }

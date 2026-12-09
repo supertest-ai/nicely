@@ -53,9 +53,10 @@ fn os_waitid_nowait(pid: i32, watch_stops: bool) -> Result<WaitNoWait, i32> {
             .unwrap_or(libc::EINVAL));
     }
     let code = si.si_code;
-    if watch_stops && code == libc::CLD_STOPPED {
-        // Consume the stop status without WEXITED so an exited/killed leader is never reaped
-        // here, and so the next waitid(WEXITED | WSTOPPED | WNOWAIT) waits for a new event.
+    // Always handle CLD_STOPPED (even when WSTOPPED was omitted: macOS waitid(WEXITED | WNOWAIT)
+    // can still report CLD_STOPPED on SIGSTOP). Consume the stop status without WEXITED so an
+    // exited/killed leader is never reaped here, and so the next waitid blocks until a new event.
+    if code == libc::CLD_STOPPED {
         let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
         loop {
             let crc = unsafe {
@@ -106,12 +107,28 @@ pub(super) fn supervise_with_waiter(
     supervise_inner(c, on_spawn, report, |pid, _watch_stops| wait_fn(pid))
 }
 
+/// Returns `true` when this process has a job-control parent in the same session that can
+/// resume it with `SIGCONT` after `raise(SIGSTOP)`: we are not a session leader, our parent
+/// shares our session, and our parent is in a different process group.
+fn has_job_control_parent() -> bool {
+    unsafe {
+        let pid = libc::getpid();
+        let ppid = libc::getppid();
+        let sid = libc::getsid(0);
+        let psid = libc::getsid(ppid);
+        let pgrp = libc::getpgrp();
+        let ppgrp = libc::getpgid(ppid);
+        sid >= 0 && psid >= 0 && ppgrp >= 0 && sid != pid && psid == sid && ppgrp != pgrp
+    }
+}
+
 fn supervise_inner(
     mut c: Command,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
     mut wait_fn: impl FnMut(i32, bool) -> Result<WaitNoWait, i32>,
 ) -> (i32, bool) {
+    let job_control_parent = has_job_control_parent();
     // Caught from before it starts, so a signal while it does is passed on, not lost.
     let mut signals = signal_hook::iterator::Signals::new([
         libc::SIGINT,
@@ -149,10 +166,11 @@ fn supervise_inner(
         }
     });
 
-    // Only wait with WSTOPPED and mirror stops via SIGSTOP when foreground was transferred;
-    // otherwise keep the original WEXITED-only wait so external SIGSTOP/SIGCONT on CMD under
-    // non-shell parents (agents, cron, systemd) cannot strand the wrapper stopped forever.
-    let watch_stops = tty.is_transferred();
+    // Only wait with WSTOPPED and mirror stops via SIGSTOP when foreground was transferred AND
+    // a job-control parent in the same session can resume us; otherwise keep the original
+    // WEXITED-only wait so external SIGSTOP/SIGCONT on CMD under a setsid'd agent PTY, cron, or
+    // systemd cannot strand the wrapper stopped forever while holding its grant.
+    let watch_stops = tty.is_transferred() && job_control_parent;
     let mut was_stopped = false;
     let status = match wait_exited_nowait_with(
         pgid,
