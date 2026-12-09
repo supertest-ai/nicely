@@ -68,13 +68,16 @@ last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 
 - On later runs, `nicely` asks for the highest measured peak across recent runs **plus 25%
   headroom**, or the declaration if that's more. A task that declares no memory asks for its
   measured peak plus headroom.
-- When `--container-mem` was declared on a Linux task slice, the wrapper records `CMD`'s own scope
-  peak (`nicely-<pid>.scope` inside the task slice, tracked by the 200 ms sampler) in history so
-  containers running in the slice do not inflate future client memory and double-count
-  `--container-mem`, while the task event's `peak_mb` keeps the full slice peak (containers
-  included). Without a slice (macOS, or Linux without a slice), the process-tree peak is already
-  client-only; on a slice without `--container-mem`, history keeps the slice peak so undeclared
-  containers still count via history.
+- History marks a run `client_only` when `--container-mem` was declared and the recorded peak covers
+  only the client (`CMD`'s own scope peak on a Linux task slice when `cmem_host > 0`, or the
+  process-tree/app-scope peak when not sliced), while the task event's `peak_mb` keeps the full
+  slice peak (containers included) on a Linux task slice. When a request declares
+  `--container-mem`, memory sizing reads only `client_only` entries, so the first `--container-mem`
+  run on a key relearns: declared `--mem`/`--mem-per-worker` (or `0` if omitted) wins for the client
+  share while the server adds `--container-mem` on top, instead of double-counting older unmarked
+  container-inclusive peaks. Conversely, requests without `--container-mem` ignore `client_only`
+  entries (treating unmarked lines as container-inclusive) so undeclared containers still count via
+  history; duration and CPU-peak learning still use all measured runs.
 - If a task was OOM-killed at its cap, its recorded peak is doubled (`2 × max(peak, cap)`) so the
   next run jumps straight past the cap instead of creeping up 25% per crash. A later clean run at no
   more workers settles the doubled guess. On a Linux task slice with `--container-mem`, the killed
@@ -210,7 +213,9 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
     `CMD`'s own scope peak (while task events keep the full slice peak); without a slice (macOS
     watchdog, or Linux without a slice), the client cap stays `cap_mb(client)`, containers get
     `--memory=cap_mb(cmem)` via `$NICELY_CONTAINER_ARGS`, and history keeps the client-only
-    process-tree peak.
+    process-tree peak. Both client-only peaks are marked `client_only` in history so the first
+    `--container-mem` run on a key relearns from its declaration (ignoring prior unmarked
+    container-inclusive history) while later `--container-mem` runs learn from marked entries only.
 - **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
   memory grants whenever at least one other task already holds memory (a lone task can still make
   progress):

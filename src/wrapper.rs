@@ -359,7 +359,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         hist.iter().filter(|r| !r.unmeasured).copied().collect()
     };
     let hist_mb;
-    (want, hist_mb) = sized(want, &measured);
+    (want, hist_mb) = sized(want, &measured, container_mem_mb > 0);
 
     let group = std::env::var("NICELY_GROUP")
         .ok()
@@ -817,12 +817,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         cap,
         grant.mem,
     );
+    let client_only = history_client_only(sliced, container_mem_mb, cmem_host_mb);
     let workers = grant.cpus;
     history::record(
         &key,
         history::Run {
             failed: !killed && (rc != 0 || stopped),
             unmeasured,
+            client_only,
             workers,
             mb,
             killed,
@@ -836,9 +838,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
 
 /// The request: the declaration, its memory raised to what the task's recent runs measured
 /// (`history::estimate`), which never lowers it. A task that declared no memory (0) asks for
-/// what it measured. Also the estimate itself, None without history.
-pub(crate) fn sized(mut want: Want, h: &[history::Run]) -> (Want, Option<usize>) {
-    let est = history::estimate(h, want.mem_fixed, want.mem_per_worker, want.cpu_max);
+/// what it measured. When `client_only` is true (`--container-mem` declared), only client-only
+/// history entries size memory so prior container-inclusive runs are not double-counted; otherwise
+/// client-only entries are ignored so undeclared containers are not under-booked. Also returns the
+/// estimate itself, None without matching history.
+pub(crate) fn sized(
+    mut want: Want,
+    h: &[history::Run],
+    client_only: bool,
+) -> (Want, Option<usize>) {
+    let est = history::estimate(
+        h,
+        want.mem_fixed,
+        want.mem_per_worker,
+        want.cpu_max,
+        client_only,
+    );
     if let Some(mb) = est {
         let mem = if want.mem_per_worker > 0 {
             &mut want.mem_per_worker
@@ -1697,6 +1712,13 @@ fn history_peak_mb(
     }
 }
 
+/// Whether the recorded history peak is client-only (excludes containers): true when
+/// `--container-mem` was declared and history recorded a client-only figure (CMD's scope peak on
+/// a Linux task slice when `cmem_host_mb > 0`, or the process-tree/app-scope peak when not sliced).
+fn history_client_only(sliced: bool, container_mem_mb: usize, cmem_host_mb: usize) -> bool {
+    container_mem_mb > 0 && (!sliced || cmem_host_mb > 0)
+}
+
 /// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:
 /// none), which hold for everything in it. (systemd-run can't make a slice, and `systemctl
 /// set-property` on one leaves its drop-ins in /run.) Retried once after stopping a slice of that
@@ -2209,7 +2231,7 @@ pub(crate) mod history {
     /// CPU time (None: recorded before it was), the most cores it kept busy at once, in thousandths
     /// (over `PEAK_WINDOW`; None: recorded before it was), and whether it was killed at its cap (then
     /// the peak is a guess: twice what was seen).
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Run {
         pub workers: usize,
         pub mb: u64,
@@ -2219,14 +2241,19 @@ pub(crate) mod history {
         pub failed: bool,
         /// Its task ran with `--unmeasured`: what was measured isn't its work.
         pub unmeasured: bool,
+        /// Recorded peak covers only the client (excludes containers), because `--container-mem`
+        /// was declared and history recorded CMD's scope peak (sliced) or process-tree/app-scope
+        /// peak (non-sliced).
+        pub client_only: bool,
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
         pub peak_mc: Option<u64>,
     }
 
-    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured]" (older
-    /// lines have fewer). An older binary reads the fields it knows and `killed`, so it ignores the rest, and
-    /// skips a failed run's line (its first field isn't a number) rather than read it as finished.
+    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only]"
+    /// (older lines have fewer). An older binary reads the fields it knows and `killed`/`unmeasured`,
+    /// ignoring unknown trailing tokens, and skips a failed run's line (its first field isn't a number)
+    /// rather than read it as finished.
     pub fn parse(l: &str) -> Option<Run> {
         let mut f: Vec<&str> = l.split_whitespace().collect();
         let failed = f.first() == Some(&"failed");
@@ -2239,19 +2266,25 @@ pub(crate) mod history {
             killed: f.contains(&"killed"),
             failed,
             unmeasured: f.contains(&"unmeasured"),
+            client_only: f.contains(&"client_only"),
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
         })
     }
 
-    /// Recorded runs, oldest first.
-    pub fn load(key: &str) -> Vec<Run> {
-        std::fs::read_to_string(path(key))
+    /// Recorded runs from `path`, oldest first.
+    pub fn load_from(path: &std::path::Path) -> Vec<Run> {
+        std::fs::read_to_string(path)
             .unwrap_or_default()
             .lines()
             .filter_map(parse)
             .collect()
+    }
+
+    /// Recorded runs, oldest first.
+    pub fn load(key: &str) -> Vec<Run> {
+        load_from(&path(key))
     }
 
     /// Expected run time (ms) for a scheduler's reservations when it can't model one: the longest
@@ -2275,9 +2308,18 @@ pub(crate) mod history {
     /// peak/workers less fixed/max(hi, workers). None without history. The max, not a p90: over 10
     /// runs a p90 is the 9th value, so one spike in ten would be ignored and then OOM-killed the
     /// next time it happens.
-    pub fn estimate(h: &[Run], fixed: usize, per: usize, hi: usize) -> Option<usize> {
+    pub fn estimate(
+        h: &[Run],
+        fixed: usize,
+        per: usize,
+        hi: usize,
+        client_only: bool,
+    ) -> Option<usize> {
         let (per_worker, declared) = if per > 0 { (true, per) } else { (false, fixed) };
-        let h: Vec<&Run> = h.iter().filter(|r| r.mb > 0).collect(); // measured runs only
+        let h: Vec<&Run> = h
+            .iter()
+            .filter(|r| r.mb > 0 && r.client_only == client_only)
+            .collect(); // measured runs in the matching memory domain only
         // Without a finished run or a kill, what failed runs used (they may have stopped early)
         // only ever raises its declaration.
         let floor_only = h.iter().all(|r| r.failed);
@@ -2400,29 +2442,36 @@ pub(crate) mod history {
         h.iter().filter(move |r| !r.failed && (!any || !r.killed))
     }
 
-    pub fn record(key: &str, run: Run) {
-        let mut h = load(key);
+    fn format_line(r: &Run) -> String {
+        format!(
+            "{}{} {} {}{}{}{}{}{}\n",
+            if r.failed && !r.killed { "failed " } else { "" },
+            r.workers,
+            r.mb,
+            r.dur_ms,
+            r.cpu_ms.map_or_else(String::new, |c| format!(" {c}")),
+            r.cpu_ms
+                .and(r.peak_mc)
+                .map_or_else(String::new, |p| format!(" {p}")),
+            if r.killed { " killed" } else { "" },
+            if r.unmeasured { " unmeasured" } else { "" },
+            if r.client_only { " client_only" } else { "" }
+        )
+    }
+
+    pub fn record_to(path: &std::path::Path, run: Run) {
+        let mut h = load_from(path);
         h.push(run);
         let body: String = h[h.len().saturating_sub(KEEP)..]
             .iter()
-            .map(|r| {
-                format!(
-                    "{}{} {} {}{}{}{}{}\n",
-                    if r.failed && !r.killed { "failed " } else { "" },
-                    r.workers,
-                    r.mb,
-                    r.dur_ms,
-                    r.cpu_ms.map_or_else(String::new, |c| format!(" {c}")),
-                    r.cpu_ms
-                        .and(r.peak_mc)
-                        .map_or_else(String::new, |p| format!(" {p}")),
-                    if r.killed { " killed" } else { "" },
-                    if r.unmeasured { " unmeasured" } else { "" }
-                )
-            })
+            .map(format_line)
             .collect();
-        let f = path(key);
-        let _ = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, body));
+        let _ = std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(path, body));
+    }
+
+    pub fn record(key: &str, run: Run) {
+        record_to(&path(key), run);
     }
 }
 

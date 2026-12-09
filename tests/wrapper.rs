@@ -762,10 +762,10 @@ fn an_unmeasured_task_is_granted_what_it_declared_whatever_its_history_says() {
     assert!((300..900).contains(&mem), "{mem} MB");
 }
 
-/// The lines of the memory/duration history the wrapper keeps for `key` under the test's state dir.
-fn history(e: &Env, key: &str) -> Vec<String> {
+/// The history file path the wrapper keeps for `key` under the test's state dir.
+fn history_file(e: &Env, key: &str) -> PathBuf {
     let dir = e.dir.join("nicely/mem");
-    let f = fs::read_dir(&dir)
+    fs::read_dir(&dir)
         .unwrap()
         .map(|d| d.unwrap().path())
         .find(|p| {
@@ -774,8 +774,12 @@ fn history(e: &Env, key: &str) -> Vec<String> {
                 .to_string_lossy()
                 .starts_with(&format!("{key}-"))
         })
-        .unwrap_or_else(|| panic!("no history for {key} in {}", dir.display()));
-    fs::read_to_string(f)
+        .unwrap_or_else(|| panic!("no history for {key} in {}", dir.display()))
+}
+
+/// The lines of the memory/duration history the wrapper keeps for `key` under the test's state dir.
+fn history(e: &Env, key: &str) -> Vec<String> {
+    fs::read_to_string(history_file(e, key))
         .unwrap()
         .lines()
         .map(String::from)
@@ -2635,6 +2639,12 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
         (25..=120).contains(&hist_mb),
         "expected history to record CMD scope peak (~40 MB), got {hist_mb} MB ({line:?})"
     );
+    assert!(
+        line.split_whitespace()
+            .last()
+            .is_some_and(|tok| tok.parse::<u64>().is_err()),
+        "expected trailing client-only marker on sliced --container-mem history line: {line:?}"
+    );
 
     // Task event peak_mb still records the slice peak (client + sibling >= 170 MB).
     let event_peak_mb = until("task event for cmem-slice-scope", || {
@@ -2660,4 +2670,152 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
         event_peak_mb >= 170,
         "expected task event peak_mb to keep slice peak (>= 170 MB), got {event_peak_mb} MB"
     );
+}
+
+#[test]
+fn container_mem_relearns_client_only_history_without_double_counting_prior_runs() {
+    let e = Env::with_machine(
+        "cmem-relearn",
+        &["--pool", "4", "--mem-budget", "20000", "--reserve", "0"],
+        "cpus=8,mem_avail=24000",
+    );
+    let key = "cmem-relearn";
+
+    // Create the history file for `key`, then seed it with an unmarked container-inclusive run
+    // (as an older binary or a prior run without --container-mem would leave behind).
+    assert!(
+        e.nicely(&["--cpus", "1", "--key", key, "--", "true"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hist_path = history_file(&e, key);
+    let unmarked_line = "1 5354 12000 18000 2400";
+    fs::write(&hist_path, format!("{unmarked_line}\n")).unwrap();
+
+    // First --container-mem run on this key: ignores the unmarked 5354 MB entry, so the declared
+    // 300M client share wins (not ceil(5354 * 1.25) = 6693 MB), while the server adds 8704M on
+    // top. Duration learning still uses the prior run.
+    let first_cmem = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "300M",
+            "--container-mem",
+            "8704M",
+            "--key",
+            key,
+            "--",
+            "sh",
+            "-c",
+            "echo '{mem}' > mem-first; exec ./hold go-first",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("mem-first"));
+    let first_client_mb: u64 = e.read("mem-first").parse().unwrap();
+    assert_eq!(
+        first_client_mb, 300,
+        "first --container-mem run must use declared client share, not unmarked container-inclusive history"
+    );
+    let snap = status_json(&e);
+    assert_eq!(
+        snap["mem_reserved_mb"].as_u64(),
+        Some(300 + 8704),
+        "host reservation must be declared client (300) + container (8704): {snap}"
+    );
+    let want_est_ms: u64 = e
+        .read("server.jsonl")
+        .lines()
+        .rfind(|l| l.contains("\"ev\":\"want\""))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v["est_ms"].as_u64())
+        .unwrap_or(0);
+    assert_eq!(
+        want_est_ms, 12000,
+        "duration learning must still use prior unmarked runs"
+    );
+    e.go("go-first");
+    assert!(finish(first_cmem).success());
+
+    // The completed --container-mem run must have appended a new line with a trailing client-only
+    // marker distinct from the unmarked seed line.
+    let lines = history(&e, key);
+    assert_eq!(lines.len(), 2, "history: {lines:?}");
+    let marker = lines[1]
+        .split_whitespace()
+        .last()
+        .expect("recorded line has tokens");
+    assert!(
+        marker.parse::<u64>().is_err(),
+        "expected trailing non-numeric marker on --container-mem history line, got {:?}",
+        lines[1]
+    );
+
+    // Seed mixed history: the unmarked 5354 MB entry plus a marked 420 MB client-only entry.
+    fs::write(
+        &hist_path,
+        format!("{unmarked_line}\n1 420 12000 18000 2400 {marker}\n"),
+    )
+    .unwrap();
+
+    // Next --container-mem run uses only the marked 420 MB entry -> ceil(420 * 1.25) = 525 MB.
+    let second_cmem = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "300M",
+            "--container-mem",
+            "8704M",
+            "--key",
+            key,
+            "--",
+            "sh",
+            "-c",
+            "echo '{mem}' > mem-second; exec ./hold go-second",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("mem-second"));
+    let second_client_mb: u64 = e.read("mem-second").parse().unwrap();
+    assert_eq!(
+        second_client_mb, 525,
+        "subsequent --container-mem run must size from marked client-only history"
+    );
+    let snap = status_json(&e);
+    assert_eq!(
+        snap["mem_reserved_mb"].as_u64(),
+        Some(525 + 8704),
+        "host reservation must be learned client (525) + container (8704): {snap}"
+    );
+    e.go("go-second");
+    assert!(finish(second_cmem).success());
+
+    // A non---container-mem run on the same key ignores marked entries and uses the unmarked
+    // 5354 MB entry -> ceil(5354 * 1.25) = 6693 MB so containers are not under-booked.
+    let no_cmem = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "300M",
+            "--key",
+            key,
+            "--",
+            "sh",
+            "-c",
+            "echo '{mem}' > mem-nocmem; exec ./hold go-nocmem",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("mem-nocmem"));
+    let nocmem_mb: u64 = e.read("mem-nocmem").parse().unwrap();
+    assert_eq!(
+        nocmem_mb, 6693,
+        "non---container-mem run must ignore marked client-only entries and use unmarked history"
+    );
+    e.go("go-nocmem");
+    assert!(finish(no_cmem).success());
 }

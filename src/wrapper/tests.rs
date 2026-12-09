@@ -57,6 +57,7 @@ fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
     let run = |workers, mb, killed| history::Run {
         failed: false,
         unmeasured: false,
+        client_only: false,
         cpu_ms: None,
         peak_mc: None,
         workers,
@@ -64,10 +65,13 @@ fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
         killed,
         dur_ms: 0,
     };
-    assert_eq!(history::estimate(&[], 0, 1, 1), None);
-    assert_eq!(history::estimate(&[run(4, 800, false)], 0, 1, 1), Some(250));
+    assert_eq!(history::estimate(&[], 0, 1, 1, false), None);
     assert_eq!(
-        history::estimate(&[run(1, 800, false)], 0, 0, 1),
+        history::estimate(&[run(4, 800, false)], 0, 1, 1, false),
+        Some(250)
+    );
+    assert_eq!(
+        history::estimate(&[run(1, 800, false)], 0, 0, 1, false),
         Some(1000)
     );
     // One spike among ten runs still counts.
@@ -75,11 +79,14 @@ fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
         .map(|_| run(1, 100, false))
         .chain([run(1, 400, false)])
         .collect();
-    assert_eq!(history::estimate(&h, 0, 0, 1), Some(500));
+    assert_eq!(history::estimate(&h, 0, 0, 1, false), Some(500));
     // A killed run's guess counts only until a run finishes.
-    assert_eq!(history::estimate(&[run(1, 300, true)], 0, 0, 1), Some(375));
     assert_eq!(
-        history::estimate(&[run(1, 300, true), run(1, 200, false)], 0, 0, 1),
+        history::estimate(&[run(1, 300, true)], 0, 0, 1, false),
+        Some(375)
+    );
+    assert_eq!(
+        history::estimate(&[run(1, 300, true), run(1, 200, false)], 0, 0, 1, false),
         Some(250)
     );
 }
@@ -89,6 +96,7 @@ fn history_raises_a_declaration_but_never_lowers_it() {
     let run = |mb| history::Run {
         failed: false,
         unmeasured: false,
+        client_only: false,
         cpu_ms: None,
         peak_mc: None,
         workers: 1,
@@ -104,22 +112,25 @@ fn history_raises_a_declaration_but_never_lowers_it() {
     };
     // Over-declared: it measured less than it declared, and still asks for all of it.
     for want in [declared(0, 1024), declared(2048, 0), declared(2048, 1024)] {
-        assert_eq!(sized(want, &[run(200)]).0, want, "{want:?}");
+        assert_eq!(sized(want, &[run(200)], false).0, want, "{want:?}");
     }
     // Under-declared: raised to what history says it needs.
     let h = [run(600)];
     for want in [declared(0, 50), declared(50, 0)] {
-        let (got, est) = sized(want, &h);
+        let (got, est) = sized(want, &h, false);
         let asked = got.mem_per_worker.max(got.mem_fixed);
         assert_eq!(Some(asked), est, "{want:?}");
         assert!(asked >= 600, "{got:?}");
     }
     // Declared nothing (0): sized from history all the same, so it's charged for what it uses.
-    let (got, est) = sized(declared(0, 0), &h);
+    let (got, est) = sized(declared(0, 0), &h, false);
     assert_eq!((Some(got.mem_fixed), got.mem_per_worker), (est, 0));
     assert!(got.mem_fixed >= 600, "{got:?}");
     // No history: the declaration as it is.
-    assert_eq!(sized(declared(0, 1024), &[]), (declared(0, 1024), None));
+    assert_eq!(
+        sized(declared(0, 1024), &[], false),
+        (declared(0, 1024), None)
+    );
 }
 
 #[test]
@@ -127,6 +138,7 @@ fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
     let run = |workers, mb, failed| history::Run {
         failed,
         unmeasured: false,
+        client_only: false,
         cpu_ms: None,
         peak_mc: None,
         workers,
@@ -137,22 +149,25 @@ fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
     // `--mem 3000M --mem-per-worker 100M`: a 3500 MB peak at 2 workers is 250 MB each beyond
     // the 3000 fixed, so 313 with the quarter, not 1750 each on top of the 3000 again.
     assert_eq!(
-        history::estimate(&[run(2, 3500, false)], 3000, 100, 2),
+        history::estimate(&[run(2, 3500, false)], 3000, 100, 2, false),
         Some(313)
     );
     // A failed run within its declaration at its width (3200 MB at 2) raises nothing.
-    assert_eq!(history::estimate(&[run(2, 2500, true)], 3000, 100, 2), None);
+    assert_eq!(
+        history::estimate(&[run(2, 2500, true)], 3000, 100, 2, false),
+        None
+    );
     // Its fixed part may be less than declared: 1500 MB at 2 may all be its workers', so at
     // its widest (16) it may need 750 each, not 0. What's safe at every width it may get:
     // 1500/2 less the declared 3000 spread over 16 (562.5), plus the quarter.
     assert_eq!(
-        history::estimate(&[run(2, 1500, false)], 3000, 250, 16),
+        history::estimate(&[run(2, 1500, false)], 3000, 250, 16, false),
         Some(704)
     );
     // Measured wider than it may now run (its range cut to 2..4): at 4, its fixed part may be
     // all 3000 declared, so each worker may need 12000/16 less 3000/16, not less 3000/4.
     assert_eq!(
-        history::estimate(&[run(16, 12000, false)], 3000, 250, 4),
+        history::estimate(&[run(16, 12000, false)], 3000, 250, 4, false),
         Some(704)
     );
 }
@@ -162,6 +177,7 @@ fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
     let run = |workers, mb, killed| history::Run {
         failed: false,
         unmeasured: false,
+        client_only: false,
         cpu_ms: None,
         peak_mc: None,
         workers,
@@ -172,31 +188,34 @@ fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
     // 3000 MB at 8 workers, then killed at 2 (its guess: twice the 1407 MB cap). Per worker,
     // the run at 8 says nothing about 2: its footprint needn't shrink with its workers.
     let h = [run(8, 3000, false), run(2, 2814, true)];
-    assert_eq!(history::estimate(&h, 0, 1, 1), Some(1759));
+    assert_eq!(history::estimate(&h, 0, 1, 1, false), Some(1759));
     // A run that finished at 2 afterwards settles it.
     let h = [run(8, 3000, false), run(2, 2814, true), run(2, 1000, false)];
-    assert_eq!(history::estimate(&h, 0, 1, 1), Some(625)); // 500 per worker at 2
+    assert_eq!(history::estimate(&h, 0, 1, 1, false), Some(625)); // 500 per worker at 2
     // A run that finished at 8 afterwards doesn't: 8 says nothing per worker about 2.
     let h = [run(2, 2814, true), run(8, 3000, false)];
-    assert_eq!(history::estimate(&h, 0, 1, 1), Some(1759));
+    assert_eq!(history::estimate(&h, 0, 1, 1, false), Some(1759));
     // Failed runs alone never lower its declaration (they may have stopped early)...
     let mut early = run(1, 46, false);
     early.failed = true;
-    assert_eq!(history::estimate(&[early], 500, 0, 1), None);
+    assert_eq!(history::estimate(&[early], 500, 0, 1, false), None);
     // ...but what they used is a floor: ten red runs at 2000 MB still need 2000 MB.
     let mut red = run(1, 2000, false);
     red.failed = true;
-    assert_eq!(history::estimate(&[red, early], 500, 0, 1), Some(2500));
+    assert_eq!(
+        history::estimate(&[red, early], 500, 0, 1, false),
+        Some(2500)
+    );
     // Nor does one that failed or was stopped at 2: it never showed the task fits.
     let mut stopped = run(2, 98, false);
     stopped.failed = true;
     assert_eq!(
-        history::estimate(&[run(2, 2814, true), stopped], 0, 1, 1),
+        history::estimate(&[run(2, 2814, true), stopped], 0, 1, 1, false),
         Some(1759)
     );
     // A kill after a finished run: it grew. Not ignored until the finished run ages out.
     let h = [run(1, 200, false), run(1, 600, true)];
-    assert_eq!(history::estimate(&h, 0, 0, 1), Some(750));
+    assert_eq!(history::estimate(&h, 0, 0, 1, false), Some(750));
 }
 
 #[test]
@@ -204,6 +223,7 @@ fn expected_duration_is_the_longest_recent_clean_run() {
     let run = |dur_ms, killed| history::Run {
         failed: false,
         unmeasured: false,
+        client_only: false,
         cpu_ms: None,
         peak_mc: None,
         workers: 1,
@@ -237,6 +257,7 @@ fn history_learns_average_cores_as_cpu_time_over_wall_time_plus_a_quarter() {
     let run = |dur_ms, cpu_ms, killed| history::Run {
         failed: false,
         unmeasured: false,
+        client_only: false,
         workers: 7,
         mb: 100,
         killed,
@@ -276,6 +297,7 @@ fn peaked(workers: usize, peak_mc: u64) -> history::Run {
     history::Run {
         failed: false,
         unmeasured: false,
+        client_only: false,
         workers,
         mb: 100,
         killed: false,
@@ -347,6 +369,7 @@ fn history_splits_each_run_into_serial_time_parallel_work_and_spread() {
     let run = |workers, dur_ms, cpu_ms, peak_mc| history::Run {
         failed: false,
         unmeasured: false,
+        client_only: false,
         workers,
         mb: 100,
         killed: false,
@@ -439,6 +462,7 @@ fn duration_is_the_longest_run_that_finished() {
     let run = |dur_ms, killed| history::Run {
         failed: false,
         unmeasured: false,
+        client_only: false,
         workers: 2,
         mb: 100,
         killed,
@@ -736,13 +760,16 @@ fn history_uses_recorded_client_peak_to_size_next_run() {
         mem_per_worker: 0,
         mem_fixed: 0,
     };
-    let (next, est) = sized(declared_none, &[run]);
+    let (next, est) = sized(declared_none, &[run], false);
     assert_eq!(est, Some(1875));
     assert_eq!(next.mem_fixed, 1875);
 
     // Per-worker mode uses the recorded client peak directly: 600 / 2 * 1.25 = 375 MB/worker.
     let per_worker = history::parse("2 600 5000 1200 1000").unwrap();
-    assert_eq!(history::estimate(&[per_worker], 0, 200, 4), Some(375));
+    assert_eq!(
+        history::estimate(&[per_worker], 0, 200, 4, false),
+        Some(375)
+    );
 }
 
 #[test]
@@ -828,4 +855,217 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
     assert_eq!(hard_cap_mb(false, true, 100, 300), cap_mb(100));
     assert_eq!(hard_cap_mb(false, false, 0, 300), 0);
     assert_eq!(hard_cap_mb(false, false, 100, 300), 0);
+}
+
+#[test]
+fn container_mem_sizing_uses_only_client_only_history_and_keeps_declared_floor() {
+    let run = |mb, client_only, killed| history::Run {
+        workers: 1,
+        mb,
+        killed,
+        failed: false,
+        unmeasured: false,
+        client_only,
+        dur_ms: 10_000,
+        cpu_ms: Some(15_000),
+        peak_mc: Some(2000),
+    };
+    let declared = |mem_fixed, mem_per_worker| Want {
+        cpu_min: 1,
+        cpu_max: 1,
+        mem_per_worker,
+        mem_fixed,
+    };
+
+    // Unmarked 5354 MB slice peak (containers included): a --container-mem request ignores it so
+    // the declared client share wins (or 0 if omitted), rather than 6693 MB + container_mem.
+    let prior = [run(5354, false, false)];
+    assert_eq!(
+        sized(declared(300, 0), &prior, true),
+        (declared(300, 0), None)
+    );
+    assert_eq!(sized(declared(0, 0), &prior, true), (declared(0, 0), None));
+    assert_eq!(
+        sized(declared(0, 200), &prior, true),
+        (declared(0, 200), None)
+    );
+
+    // Once a marked 420 MB client-only run exists, --container-mem sizes from ceil(420 * 1.25)
+    // = 525 MB, ignoring the unmarked 5354 MB entry.
+    let mixed = [run(5354, false, false), run(420, true, false)];
+    assert_eq!(
+        sized(declared(0, 0), &mixed, true),
+        (declared(525, 0), Some(525))
+    );
+    assert_eq!(
+        sized(declared(300, 0), &mixed, true),
+        (declared(525, 0), Some(525))
+    );
+    // Declared --mem is still a floor when it exceeds the client-only estimate.
+    assert_eq!(
+        sized(declared(1000, 0), &mixed, true),
+        (declared(1000, 0), Some(525))
+    );
+
+    // Non---container-mem requests ignore marked client-only entries and use unmarked entries so
+    // undeclared containers are never under-booked.
+    assert_eq!(
+        sized(declared(300, 0), &mixed, false),
+        (declared(6693, 0), Some(6693))
+    );
+    assert_eq!(
+        sized(declared(300, 0), &[run(420, true, false)], false),
+        (declared(300, 0), None)
+    );
+
+    // A finished run in one memory domain does not settle a kill in the other domain.
+    let cross_settled = [run(800, true, true), run(5354, false, false)];
+    assert_eq!(history::estimate(&cross_settled, 0, 0, 1, true), Some(1000));
+    let cross_settled_rev = [run(6000, false, true), run(420, true, false)];
+    assert_eq!(
+        history::estimate(&cross_settled_rev, 0, 0, 1, false),
+        Some(7500)
+    );
+}
+
+#[test]
+fn duration_and_cpu_learning_still_use_both_marked_and_unmarked_runs() {
+    let unmarked = history::Run {
+        workers: 8,
+        mb: 5354,
+        killed: false,
+        failed: false,
+        unmeasured: false,
+        client_only: false,
+        dur_ms: 20_000,
+        cpu_ms: Some(60_000),
+        peak_mc: Some(4000),
+    };
+    let marked = history::Run {
+        workers: 8,
+        mb: 420,
+        killed: false,
+        failed: false,
+        unmeasured: false,
+        client_only: true,
+        dur_ms: 10_000,
+        cpu_ms: Some(16_000),
+        peak_mc: Some(2000),
+    };
+    let mixed = [unmarked, marked];
+    assert_eq!(history::duration(&mixed), 20_000);
+    assert_eq!(history::peak_mc(&mixed), Some(4000));
+    assert_eq!(history::cores(&mixed), Some(3.8));
+    assert_eq!(history::cap(&mixed), Some(5.0));
+    assert_eq!(history::model(&mixed).len(), 2);
+}
+
+#[test]
+fn client_only_marker_round_trips_through_write_and_load_and_stays_backwards_compatible() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mem/key-hash");
+    let runs = [
+        history::Run {
+            workers: 2,
+            mb: 5354,
+            killed: false,
+            failed: false,
+            unmeasured: false,
+            client_only: false,
+            dur_ms: 12_000,
+            cpu_ms: Some(18_000),
+            peak_mc: Some(2400),
+        },
+        history::Run {
+            workers: 2,
+            mb: 420,
+            killed: false,
+            failed: false,
+            unmeasured: false,
+            client_only: true,
+            dur_ms: 11_000,
+            cpu_ms: Some(15_000),
+            peak_mc: Some(2000),
+        },
+        history::Run {
+            workers: 4,
+            mb: 900,
+            killed: true,
+            failed: false,
+            unmeasured: false,
+            client_only: true,
+            dur_ms: 5_000,
+            cpu_ms: Some(8_000),
+            peak_mc: Some(3000),
+        },
+        history::Run {
+            workers: 1,
+            mb: 300,
+            killed: false,
+            failed: true,
+            unmeasured: true,
+            client_only: true,
+            dur_ms: 2_000,
+            cpu_ms: None,
+            peak_mc: None,
+        },
+    ];
+    for r in runs {
+        history::record_to(&file, r);
+    }
+
+    let loaded = history::load_from(&file);
+    assert_eq!(loaded, runs);
+
+    // Every written line keeps numeric fields in positions 0..=4 (after optional "failed") and
+    // preserves `killed`/`unmeasured`, so 0.8.14/0.8.15 readers parse all known fields and ignore
+    // the unknown trailing token.
+    let raw = std::fs::read_to_string(&file).unwrap();
+    for (line, expected) in raw.lines().zip(runs.iter()) {
+        let mut f: Vec<&str> = line.split_whitespace().collect();
+        let failed = f.first() == Some(&"failed");
+        if failed {
+            f.remove(0);
+        }
+        assert_eq!(failed, expected.failed);
+        assert_eq!(
+            f.first().and_then(|v| v.parse::<usize>().ok()),
+            Some(expected.workers)
+        );
+        assert_eq!(
+            f.get(1).and_then(|v| v.parse::<u64>().ok()),
+            Some(expected.mb)
+        );
+        assert_eq!(
+            f.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+            expected.dur_ms
+        );
+        assert_eq!(
+            f.get(3).and_then(|v| v.parse::<u64>().ok()),
+            expected.cpu_ms
+        );
+        assert_eq!(
+            f.get(4).and_then(|v| v.parse::<u64>().ok()),
+            expected.peak_mc
+        );
+        assert_eq!(f.contains(&"killed"), expected.killed);
+        assert_eq!(f.contains(&"unmeasured"), expected.unmeasured);
+    }
+}
+
+#[test]
+fn history_client_only_rule_is_consistent_across_sliced_and_non_sliced_runs() {
+    // Sliced with host-booked cmem: history_peak_mb records CMD's scope peak (client-only).
+    assert!(history_client_only(true, 8704, 8704));
+    // Sliced with cmem_host == 0 (e.g. clamped or ungoverned): history_peak_mb records the slice
+    // peak (container-inclusive), so do not mark client-only.
+    assert!(!history_client_only(true, 8704, 0));
+    // Sliced without --container-mem: records the slice peak.
+    assert!(!history_client_only(true, 0, 0));
+    // Non-sliced (macOS or Linux without a task slice) with --container-mem: process-tree /
+    // app-scope peak never includes containers, so mark client-only.
+    assert!(history_client_only(false, 200, 200));
+    assert!(history_client_only(false, 200, 0));
+    // Non-sliced without --container-mem: stay unmarked so non-cmem runs keep learning.
+    assert!(!history_client_only(false, 0, 0));
 }

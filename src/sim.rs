@@ -330,6 +330,7 @@ fn scenario_fed(
             hist.entry(spec.name).or_default().push(history::Run {
                 failed: false,
                 unmeasured: false,
+                client_only: false,
                 workers: g.cpus,
                 mb: peak as u64,
                 killed: false,
@@ -600,7 +601,7 @@ fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
         mem_per_worker: spec.per,
         mem_fixed: spec.fixed,
     };
-    let (want, hist_mb) = crate::wrapper::sized(declared, h);
+    let (want, hist_mb) = crate::wrapper::sized(declared, h, false);
     let hist_peak_mc = h
         .iter()
         .filter(|r| !r.failed && !r.killed)
@@ -815,6 +816,7 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
             hist.entry("suite").or_default().push(history::Run {
                 failed: false,
                 unmeasured: false,
+                client_only: false,
                 workers: w,
                 mb: 100,
                 killed: false,
