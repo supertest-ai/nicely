@@ -62,6 +62,9 @@ pub enum Effect {
         snapshot_roots: Vec<SampleRoot>,
         run_pids: Vec<RunId>,
     },
+    ProbeContainerVm {
+        op: OpId,
+    },
     Record {
         record: Box<EventRecord>,
     },
@@ -135,6 +138,13 @@ pub struct ServerStartRecord {
     /// `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Container VM memory budget (MB), reserved (MB), and VM RAM (MB) at start (omitted when off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_budget_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_reserved_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub cpus_nominal: usize,
     pub cpus_pool: usize,
     pub pool_reason: String,
@@ -185,6 +195,12 @@ pub struct SampleRecord {
     pub mem_budget_mb: usize,
     pub mem_reserved_mb: usize,
     pub mem_avail_mb: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_budget_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_reserved_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub load1: f64,
     pub psi_cpu_pct: Option<f64>,
     pub pressure: String,
@@ -207,6 +223,10 @@ pub struct TaskRecord {
     pub cpus_max: usize,
     pub mem_per_worker_mb: usize,
     pub mem_fixed_mb: usize,
+    #[serde(default)]
+    pub container_mem_mb: usize,
+    #[serde(default)]
+    pub container_mem_host_mb: usize,
     pub est_ms: u64,
     pub est_mem_mb: Option<usize>,
     pub enforce: Option<String>,
@@ -308,6 +328,13 @@ pub fn normalize_nested_record(t_ms: u64, raw: RawNested) -> NestedTaskLine {
     }
 }
 
+fn container_status_fields(w: &WorldState) -> (Option<usize>, Option<usize>, Option<usize>) {
+    match (w.container_budget_mb(), w.machine.container_vm_mem_mb) {
+        (Some(budget), Some(vm)) => (Some(budget), Some(w.reserved_container_mem_mb()), Some(vm)),
+        _ => (None, None, None),
+    }
+}
+
 pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
     let wait_by: BTreeMap<String, u64> = t
         .wait
@@ -329,6 +356,8 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         cpus_max: t.want.want.cpu_max,
         mem_per_worker_mb: t.want.want.mem_per_worker,
         mem_fixed_mb: t.want.want.mem_fixed,
+        container_mem_mb: t.want.container_mem_mb,
+        container_mem_host_mb: t.cmem_host_mb,
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
@@ -379,6 +408,8 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
     let running = w.tasks.values().filter(|t| t.grant.is_some()).count();
     let queued = w.tasks.len().saturating_sub(running);
     let granted_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+        container_status_fields(w);
     SampleRecord {
         t: w.now_wall_ms,
         cpus_nominal: w.config.cpus_nominal,
@@ -395,6 +426,9 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         mem_budget_mb: w.config.mem_budget_mb,
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
+        container_budget_mb,
+        container_reserved_mb,
+        container_vm_mem_mb,
         load1: w.machine.load1,
         psi_cpu_pct: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -442,18 +476,24 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
 
     let view = |tid: TaskId| -> TaskView {
         let t = &w.tasks[&tid];
-        let (cpus, mem) = t.grant.map_or((0, 0), |g| (g.cpus, g.mem));
+        let (cpus, mem) = t
+            .grant
+            .map_or((0, 0), |g| (g.cpus, g.mem.saturating_add(t.cmem_host_mb)));
         let cpu_ms = t
             .final_cpu_ms
             .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms))
             .filter(|_| t.grant.is_some());
         let need = match t.grant {
-            Some(g) => g,
+            Some(g) => Grant {
+                cpus: g.cpus,
+                mem: g.mem.saturating_add(t.cmem_host_mb),
+            },
             None => {
                 let policy = match w.config.sched {
                     SchedMode::Fifo => PolicyBounds::Fifo,
                     SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
                 };
+                let cmem_host_mb = t.want.container_mem_mb;
                 let inp = DecideInput {
                     want: t.want.want,
                     policy,
@@ -473,19 +513,36 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                     hist_peak_mc: t.want.hist_peak_mc,
                     guard_cpu_mc: None,
                     guard_mem_mb: None,
+                    cmem_host_mb,
                 };
                 match policy {
                     PolicyBounds::EasyOrGroup => {
                         let (lo, _, _) = pool::easy_widths(&inp);
-                        pool::easy_grant_at(&inp, lo)
+                        let (g, ch) = pool::easy_grant_at(&inp, lo);
+                        Grant {
+                            cpus: g.cpus,
+                            mem: g.mem.saturating_add(ch),
+                        }
                     }
                     PolicyBounds::Fifo => pool::fifo_clamped(&inp).map_or(
                         Grant {
                             cpus: t.want.want.cpu_min,
-                            mem: t.want.want.mem_fixed
-                                + t.want.want.cpu_min * t.want.want.mem_per_worker,
+                            mem: t
+                                .want
+                                .want
+                                .mem_fixed
+                                .saturating_add(
+                                    t.want
+                                        .want
+                                        .cpu_min
+                                        .saturating_mul(t.want.want.mem_per_worker),
+                                )
+                                .saturating_add(cmem_host_mb),
                         },
-                        |(g, _, _)| g,
+                        |(g, ch, _, _)| Grant {
+                            cpus: g.cpus,
+                            mem: g.mem.saturating_add(ch),
+                        },
                     ),
                 }
             }
@@ -513,6 +570,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             need_mem: need.mem,
             cpus,
             mem,
+            container_mem_mb: (t.want.container_mem_mb > 0).then_some(t.want.container_mem_mb),
             peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
             cpu_ms,
             cores: cpu_ms
@@ -609,6 +667,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let running = running_ids.into_iter().map(&view).collect();
     let queue = queue_tasks.into_iter().map(&view).collect();
     let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+        container_status_fields(w);
     Snapshot {
         schema: 1,
         t: w.now_wall_ms,
@@ -626,6 +686,9 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             .mem_ceiling_mb
             .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
         mem_ceiling_mb: w.machine.mem_ceiling_mb,
+        container_budget_mb,
+        container_reserved_mb,
+        container_vm_mem_mb,
         load1: w.machine.load1,
         psi_cpu: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -676,6 +739,8 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
     }
 
     let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+        container_status_fields(w);
     HttpStatus {
         schema_version: 1,
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -697,6 +762,9 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
             .mem_ceiling_mb
             .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
         mem_ceiling_mb: w.machine.mem_ceiling_mb,
+        container_budget_mb,
+        container_reserved_mb,
+        container_vm_mem_mb,
         mem_pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         running,
@@ -720,8 +788,14 @@ pub fn format_status_text(w: &WorldState) -> String {
         .sum();
     let active_tasks = w.tasks.values().filter(|t| t.grant.is_some()).count();
     let waiting_tasks = w.tasks.len().saturating_sub(active_tasks);
+    let container = match container_status_fields(w) {
+        (Some(budget), Some(reserved), Some(vm)) => format!(
+            " container_reserved_mb={reserved} container_budget_mb={budget} container_vm_mem_mb={vm}"
+        ),
+        _ => String::new(),
+    };
     format!(
-        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}\n",
+        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}{}\n",
         w.pool_cpus,
         w.config.cpus_nominal,
         free_cpus,
@@ -730,6 +804,7 @@ pub fn format_status_text(w: &WorldState) -> String {
         waiting_tasks,
         w.reserved_mem_mb(),
         w.config.mem_budget_mb,
+        container,
         if w.config.supervised {
             " supervised=1"
         } else {
@@ -751,6 +826,8 @@ pub fn project_effects(
     // 0. Emit `server_start` record once (#45-15).
     if !w.emitted_server_start {
         w.emitted_server_start = true;
+        let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+            container_status_fields(w);
         effects.push(Effect::Record {
             record: Box::new(EventRecord::ServerStart(ServerStartRecord {
                 t: w.now_wall_ms,
@@ -767,6 +844,9 @@ pub fn project_effects(
                 mem_budget_mb: w.config.mem_budget_mb,
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
+                container_budget_mb,
+                container_reserved_mb,
+                container_vm_mem_mb,
                 cpus_nominal: w.config.cpus_nominal,
                 cpus_pool: w.pool_cpus,
                 pool_reason: w.ctl.classify_reason(w.pool_cpus).as_str().to_string(),
@@ -795,6 +875,9 @@ pub fn project_effects(
     }
 
     // 2. Immediate teardown/cancellation effects from Layer 2.
+    if let Some(op) = delta.probe_container_vm {
+        effects.push(Effect::ProbeContainerVm { op });
+    }
     for &lease in &delta.immediate_cancel_takers {
         effects.push(Effect::CancelTaker { lease });
     }
@@ -880,12 +963,13 @@ pub fn project_effects(
     }
 
     // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).
-    for &(conn, tid, grant, ahead_of) in &commit.granted_tasks {
+    for &(conn, tid, grant, cmem_host_mb, ahead_of) in &commit.granted_tasks {
         effects.push(Effect::Send {
             conn,
             frame: ServerFrame::GrantTask {
                 cpus: grant.cpus,
                 mem_mb: grant.mem,
+                cmem_host_mb,
             },
         });
         let t = &w.tasks[&tid];
@@ -903,6 +987,9 @@ pub fn project_effects(
             "backfill": ahead_of.is_some(),
             "free": w.free_mc() / 1000,
         });
+        if cmem_host_mb > 0 {
+            ev["cmem_host"] = cmem_host_mb.into();
+        }
         if let Some(QueueId::Task(htid)) = ahead_of {
             ev["ahead_of"] = htid.0.into();
             if let Some(ht) = w.tasks.get(&htid) {
@@ -1246,10 +1333,13 @@ mod tests {
                 model: vec![],
                 wait_updates: false,
                 thread: thread.map(str::to_string),
+                container_mem_mb: 0,
             },
             arrival_mono_ms,
             arrival_wall_ms: 1_700_000_000_000,
             grant,
+            cmem_host_mb: 0,
+            cmem_vm_mb: 0,
             charge_mc,
             start_mono_ms: grant.map(|_| arrival_mono_ms),
             grant_ctx: None,
@@ -1449,6 +1539,7 @@ mod tests {
                         per_root: Vec::new(),
                         mem_avail_mb: 6_000,
                         mem_ceiling_mb: Some(16_384),
+                        container_vm_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1507,6 +1598,7 @@ mod tests {
                         per_root: Vec::new(),
                         mem_avail_mb: 25_000,
                         mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1523,5 +1615,157 @@ mod tests {
         let http_json = serde_json::to_value(build_http_status(&state.world, "ci")).unwrap();
         assert!(http_json.get("mem_ceiling_cgroup").is_none(), "{http_json}");
         assert!(http_json.get("mem_ceiling_mb").is_none(), "{http_json}");
+    }
+
+    #[test]
+    fn container_budget_is_reported_in_status_events_and_omitted_when_off() {
+        use crate::engine::wire::{MachineSample, WireKind, WirePacket};
+        use crate::engine::{self, EngineState};
+
+        // Off: container_* fields omitted everywhere.
+        let mut plain = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
+        let effs = engine::step(
+            &mut plain,
+            &WirePacket {
+                seq: 1,
+                batch_id: 1,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let start = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::ServerStart(s) => Some(serde_json::to_value(s).unwrap()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("server_start");
+        for k in [
+            "container_budget_mb",
+            "container_reserved_mb",
+            "container_vm_mem_mb",
+        ] {
+            assert!(start.get(k).is_none(), "server_start off had {k}: {start}");
+        }
+        let sample_off = serde_json::to_value(build_sample_record(&plain.world)).unwrap();
+        let snap_off =
+            serde_json::to_value(build_snapshot(&plain.world, &SchedulePlan::default())).unwrap();
+        let http_off = serde_json::to_value(build_http_status(&plain.world, "mac")).unwrap();
+        for (label, v) in [
+            ("sample", sample_off),
+            ("snapshot", snap_off),
+            ("http", http_off),
+        ] {
+            for k in [
+                "container_budget_mb",
+                "container_reserved_mb",
+                "container_vm_mem_mb",
+            ] {
+                assert!(v.get(k).is_none(), "{label} off had {k}: {v}");
+            }
+        }
+        assert!(!format_status_text(&plain.world).contains("container_"));
+
+        // On: 8192 MB VM -> 6144 MB container budget.
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.container_vm_mem_mb = Some(8_192);
+        let mut state = EngineState::new(cfg, 1_700_000_000_000);
+        let effs = engine::step(
+            &mut state,
+            &WirePacket {
+                seq: 1,
+                batch_id: 1,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let start = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::ServerStart(s) => Some(s),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("server_start");
+        assert_eq!(start.container_vm_mem_mb, Some(8_192));
+        assert_eq!(start.container_budget_mb, Some(6_144));
+        assert_eq!(start.container_reserved_mb, Some(0));
+
+        let snap = build_snapshot(&state.world, &SchedulePlan::default());
+        assert_eq!(snap.container_vm_mem_mb, Some(8_192));
+        assert_eq!(snap.container_budget_mb, Some(6_144));
+        assert_eq!(snap.container_reserved_mb, Some(0));
+
+        let http = build_http_status(&state.world, "mac");
+        assert_eq!(http.container_vm_mem_mb, Some(8_192));
+        assert_eq!(http.container_budget_mb, Some(6_144));
+        assert_eq!(http.container_reserved_mb, Some(0));
+
+        let sample_rec = build_sample_record(&state.world);
+        assert_eq!(sample_rec.container_vm_mem_mb, Some(8_192));
+        assert_eq!(sample_rec.container_budget_mb, Some(6_144));
+        assert_eq!(sample_rec.container_reserved_mb, Some(0));
+
+        let text = format_status_text(&state.world);
+        assert!(text.contains("container_budget_mb=6144"), "{text}");
+        assert!(text.contains("container_reserved_mb=0"), "{text}");
+        assert!(text.contains("container_vm_mem_mb=8192"), "{text}");
+
+        // Sample disables container VM (Docker stopped) -> fields omitted again.
+        let op = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("sample op");
+        engine::step(
+            &mut state,
+            &WirePacket {
+                seq: 2,
+                batch_id: 2,
+                mono_ms: 1_000,
+                wall_ms: 1_700_000_001_000,
+                kind: WireKind::Sampled {
+                    op,
+                    sample: MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: 0,
+                        ours_mc: 0,
+                        yielding_mc: 0,
+                        per_root: Vec::new(),
+                        mem_avail_mb: 16_000,
+                        mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
+                        mem_pressure: false,
+                        pressure_label: "normal".into(),
+                        load1: 0.0,
+                        psi_cpu_pct: None,
+                        run_liveness: Vec::new(),
+                    },
+                },
+            },
+        );
+        let snap_gone =
+            serde_json::to_value(build_snapshot(&state.world, &SchedulePlan::default())).unwrap();
+        assert!(
+            snap_gone.get("container_budget_mb").is_none(),
+            "{snap_gone}"
+        );
+        assert!(
+            snap_gone.get("container_reserved_mb").is_none(),
+            "{snap_gone}"
+        );
+        assert!(
+            snap_gone.get("container_vm_mem_mb").is_none(),
+            "{snap_gone}"
+        );
     }
 }

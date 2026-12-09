@@ -155,6 +155,10 @@ pub enum DomainFact {
         op: OpId,
         sample: Box<MachineSample>,
     },
+    ContainerVmProbed {
+        op: OpId,
+        vm_mem_mb: Option<usize>,
+    },
     FifoMade {
         op: OpId,
         lease: LeaseId,
@@ -380,6 +384,10 @@ pub fn project_wire(
             op: *op,
             sample: Box::new(sample.clone()),
         }),
+        WireKind::ContainerVmProbed { op, vm_mem_mb } => out.push(DomainFact::ContainerVmProbed {
+            op: *op,
+            vm_mem_mb: *vm_mem_mb,
+        }),
         WireKind::FifoMade { op, lease, path } => out.push(DomainFact::FifoMade {
             op: *op,
             lease: *lease,
@@ -501,6 +509,7 @@ mod tests {
                     hist_peak_mc: None,
                     model: vec![],
                     wait_updates: false,
+                    container_mem_mb: 0,
                 })),
             }),
             "0.5.0",

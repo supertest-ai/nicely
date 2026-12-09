@@ -83,6 +83,10 @@ pub fn charge_mc(width: usize, hist_peak_mc: Option<u64>, rule: ChargeRule) -> u
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Exact inputs to [`decide_mc`]. Persisting these fields in a task record guarantees that
 /// replaying [`decide_mc`] from the record alone reproduces the granted width.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -112,12 +116,18 @@ pub struct DecideInput {
     pub guard_cpu_mc: Option<u64>,
     /// Optional EASY/group backfill memory cap from the head's guards (MB).
     pub guard_mem_mb: Option<usize>,
+    /// Container memory (MB) booked on the host alongside client memory (`0` when undeclared).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cmem_host_mb: usize,
 }
 
 /// Result of [`decide_mc`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecideOutput {
     pub grant: Grant,
+    /// Container memory (MB) booked on the host alongside `grant.mem` (`0` when undeclared or
+    /// clamped to `0` because `grant.mem` alone filled `mem_budget_mb`).
+    pub cmem_host_mb: usize,
     pub charge_mc: u64,
     pub cap: usize,
     pub cap_reason: CapReason,
@@ -126,6 +136,13 @@ pub struct DecideOutput {
     pub room_mc: u64,
     pub mem_floor_cpus: usize,
     pub clamped: bool,
+}
+
+impl DecideOutput {
+    /// Total host memory reserved by this grant (`grant.mem + cmem_host_mb`).
+    pub fn host_mem_mb(&self) -> usize {
+        self.grant.mem.saturating_add(self.cmem_host_mb)
+    }
 }
 
 /// Computes the grant `w` can receive under `V0Whole` or `V1Peak`, for FIFO or EASY/group.
@@ -153,31 +170,51 @@ fn mem_for(w: &Want, cpus: usize) -> usize {
         .saturating_add(cpus.saturating_mul(w.mem_per_worker))
 }
 
-fn max_workers_for_mem(w: &Want, free_mem: usize) -> Option<usize> {
-    if w.mem_per_worker == 0 && w.mem_fixed == 0 {
+fn host_mem_for(inp: &DecideInput, cpus: usize) -> usize {
+    mem_for(&inp.want, cpus).saturating_add(inp.cmem_host_mb)
+}
+
+/// Splits a task's clamped host memory booking into `(client_grant_mem, cmem_host_booked)` such
+/// that `client_grant_mem + cmem_host_booked == min(client + cmem_host_mb, mem_budget_mb)`.
+fn split_host_mem(inp: &DecideInput, cpus: usize) -> (usize, usize) {
+    let client = mem_for(&inp.want, cpus);
+    let total = client
+        .saturating_add(inp.cmem_host_mb)
+        .min(inp.mem_budget_mb);
+    let grant_mem = client.min(total);
+    let cmem_host = total.saturating_sub(grant_mem);
+    (grant_mem, cmem_host)
+}
+
+fn max_workers_for_mem(inp: &DecideInput, free_mem: usize) -> Option<usize> {
+    let w = &inp.want;
+    let fixed_host = w.mem_fixed.saturating_add(inp.cmem_host_mb);
+    if w.mem_per_worker == 0 && fixed_host == 0 {
         return Some(usize::MAX);
     }
-    let room = free_mem.checked_sub(w.mem_fixed)?;
+    let room = free_mem.checked_sub(fixed_host)?;
     match room.checked_div(w.mem_per_worker) {
         Some(workers) => Some(workers),
         None => Some(usize::MAX),
     }
 }
 
-/// Ported verbatim from v0.5.0 `Server::clamped` (extended cleanly to millicore admission).
-pub fn fifo_clamped(inp: &DecideInput) -> Option<(Grant, CapReason, usize)> {
+/// Ported verbatim from v0.5.0 `Server::clamped` (extended cleanly to millicore admission and
+/// folded container memory).
+pub fn fifo_clamped(inp: &DecideInput) -> Option<(Grant, usize, CapReason, usize)> {
     let w = &inp.want;
     let pool_plus_credit = inp.pool.saturating_add(inp.credit);
     let declared = w.cpu_min.min(inp.nominal.saturating_add(inp.credit)).max(1);
-    let mem = mem_for(w, declared);
+    let raw_host_mem = host_mem_for(inp, declared);
     let over_pool = w.cpu_min > pool_plus_credit;
-    let over_mem = mem > inp.mem_budget_mb;
+    let over_mem = raw_host_mem > inp.mem_budget_mb;
     if !over_pool && !over_mem {
         return None;
     }
+    let (grant_mem, cmem_host_mb) = split_host_mem(inp, declared);
     let grant = Grant {
         cpus: declared.min(pool_plus_credit).max(1),
-        mem: mem.min(inp.mem_budget_mb),
+        mem: grant_mem,
     };
     let reason = if over_pool {
         CapReason::Pool
@@ -185,7 +222,7 @@ pub fn fifo_clamped(inp: &DecideInput) -> Option<(Grant, CapReason, usize)> {
         CapReason::MemoryFunded
     };
     let mem_floor_cpus = inp.nominal.saturating_add(inp.credit);
-    Some((grant, reason, mem_floor_cpus))
+    Some((grant, cmem_host_mb, reason, mem_floor_cpus))
 }
 
 fn decide_fifo(
@@ -199,13 +236,15 @@ fn decide_fifo(
     let pool_plus_credit = inp.pool.saturating_add(inp.credit);
     let nominal_plus_credit = inp.nominal.saturating_add(inp.credit);
 
-    if let Some((clamped_grant, reason, mem_floor_cpus)) = fifo_clamped(inp) {
+    if let Some((clamped_grant, cmem_host_mb, reason, mem_floor_cpus)) = fifo_clamped(inp) {
         let need_mc = charge_mc(clamped_grant.cpus, inp.hist_peak_mc, inp.rule);
-        if effective_mc < need_mc || effective_mem < clamped_grant.mem {
+        let host_mem = clamped_grant.mem.saturating_add(cmem_host_mb);
+        if effective_mc < need_mc || effective_mem < host_mem {
             return None;
         }
         return Some(DecideOutput {
             grant: clamped_grant,
+            cmem_host_mb,
             charge_mc: need_mc,
             cap: clamped_grant.cpus,
             cap_reason: reason,
@@ -219,7 +258,7 @@ fn decide_fifo(
 
     // FIFO cap is never wider than `pool + credit` or `want.cpu_max`.
     let cap = w.cpu_max.min(pool_plus_credit).max(w.cpu_min);
-    let mem_workers = max_workers_for_mem(w, effective_mem)?;
+    let mem_workers = max_workers_for_mem(inp, effective_mem)?;
     if mem_workers < w.cpu_min {
         return None;
     }
@@ -283,6 +322,7 @@ fn decide_fifo(
 
     Some(DecideOutput {
         grant,
+        cmem_host_mb: inp.cmem_host_mb,
         charge_mc: c_mc,
         cap,
         cap_reason,
@@ -322,14 +362,18 @@ pub fn easy_widths(inp: &DecideInput) -> (usize, usize, CapReason) {
     (lo, hi, cap_reason)
 }
 
-/// Memory for a task granted `cpus` workers in EASY/group mode (clamping oversized minimum memory
-/// to `mem_budget_mb` just like v0.5.0 `Server::grant_at`).
-pub fn easy_grant_at(inp: &DecideInput, cpus: usize) -> Grant {
+/// Memory for a task granted `cpus` workers in EASY/group mode (clamping oversized minimum host
+/// memory to `mem_budget_mb` just like v0.5.0 `Server::grant_at`). Returns `(client_grant, cmem_host_mb)`.
+pub fn easy_grant_at(inp: &DecideInput, cpus: usize) -> (Grant, usize) {
     let floor = inp.want.cpu_min.min(inp.nominal);
-    Grant {
-        cpus,
-        mem: mem_for(&inp.want, cpus.max(floor)).min(inp.mem_budget_mb),
-    }
+    let (grant_mem, cmem_host_mb) = split_host_mem(inp, cpus.max(floor));
+    (
+        Grant {
+            cpus,
+            mem: grant_mem,
+        },
+        cmem_host_mb,
+    )
 }
 
 fn decide_easy_or_group(
@@ -343,18 +387,19 @@ fn decide_easy_or_group(
     let (lo, hi, base_cap_reason) = easy_widths(inp);
     let mut picked = None;
     for cpus in (lo..=hi).rev() {
-        let g = easy_grant_at(inp, cpus);
+        let (g, cmem_host_mb) = easy_grant_at(inp, cpus);
+        let host_mem = g.mem.saturating_add(cmem_host_mb);
         let c_mc = charge_mc(cpus, inp.hist_peak_mc, inp.rule);
         if c_mc <= effective_mc
-            && g.mem <= effective_mem
-            && (cpus == lo || mem_for(w, cpus) <= g.mem)
+            && host_mem <= effective_mem
+            && (cpus == lo || host_mem_for(inp, cpus) <= host_mem)
         {
-            picked = Some((g, c_mc));
+            picked = Some((g, cmem_host_mb, c_mc));
             break;
         }
     }
-    let (grant, c_mc) = picked?;
-    let mem_workers = max_workers_for_mem(w, effective_mem).unwrap_or(0);
+    let (grant, cmem_host_mb, c_mc) = picked?;
+    let mem_workers = max_workers_for_mem(inp, effective_mem).unwrap_or(0);
     let cap_reason = if grant.cpus < hi
         && mem_workers < hi
         && grant.cpus == mem_workers
@@ -367,6 +412,7 @@ fn decide_easy_or_group(
 
     Some(DecideOutput {
         grant,
+        cmem_host_mb,
         charge_mc: c_mc,
         cap: hi,
         cap_reason,
@@ -375,7 +421,7 @@ fn decide_easy_or_group(
         room_mc,
         mem_floor_cpus: inp.nominal,
         clamped: lo < w.cpu_min
-            || mem_for(w, grant.cpus.max(w.cpu_min.min(inp.nominal))) > inp.mem_budget_mb,
+            || host_mem_for(inp, grant.cpus.max(w.cpu_min.min(inp.nominal))) > inp.mem_budget_mb,
     })
 }
 
@@ -430,6 +476,7 @@ mod tests {
             hist_peak_mc: None,
             guard_cpu_mc: None,
             guard_mem_mb: None,
+            cmem_host_mb: 0,
         }
     }
 

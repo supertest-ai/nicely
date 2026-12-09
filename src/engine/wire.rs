@@ -43,6 +43,10 @@ pub enum WireKind {
         op: OpId,
         sample: MachineSample,
     },
+    ContainerVmProbed {
+        op: OpId,
+        vm_mem_mb: Option<usize>,
+    },
     FifoMade {
         op: OpId,
         lease: LeaseId,
@@ -157,6 +161,9 @@ pub struct WantFrame {
     /// Up to 10 `(serial_ms, work_ms, spread)` runs from `model=`.
     pub model: Vec<(u64, u64, f64)>,
     pub wait_updates: bool,
+    /// Declared container memory (MB) from the additive `cmem=` wire key (`0` when absent).
+    #[serde(default)]
+    pub container_mem_mb: usize,
 }
 
 /// Fresh request-time ancestry observation attached to `REQ` at the socket edge.
@@ -218,6 +225,9 @@ pub struct MachineSample {
     /// Current `memory.max` (MB) of the ceiling cgroup on Linux, if capped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Container VM total RAM (MB) on macOS when Docker is reachable (`None` when off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     /// True if OS memory pressure backstop is active.
     pub mem_pressure: bool,
     /// Human-readable pressure string (`normal` | `warn` | `critical` | `psi N%`).
@@ -230,6 +240,10 @@ pub struct MachineSample {
     pub run_liveness: Vec<(RunId, bool)>,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Strongly typed frame emitted by Layer 4 to a client socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
@@ -237,6 +251,8 @@ pub enum ServerFrame {
     GrantTask {
         cpus: usize,
         mem_mb: usize,
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        cmem_host_mb: usize,
     },
     GrantLease {
         tokens: usize,
@@ -263,7 +279,17 @@ impl ServerFrame {
     /// `StatusText` which carries its own newlines).
     pub fn to_wire(&self) -> String {
         match self {
-            Self::GrantTask { cpus, mem_mb } => format!("GRANT {cpus} {mem_mb}\n"),
+            Self::GrantTask {
+                cpus,
+                mem_mb,
+                cmem_host_mb,
+            } => {
+                if *cmem_host_mb > 0 {
+                    format!("GRANT {cpus} {mem_mb} cmem_host={cmem_host_mb}\n")
+                } else {
+                    format!("GRANT {cpus} {mem_mb}\n")
+                }
+            }
             Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
             Self::Wait { line } => format!("WAIT {line}\n"),
             Self::StatusText { body } => body.clone(),
@@ -367,6 +393,7 @@ pub fn parse_client_line(
             let mut hist_peak_mc = None;
             let mut model = Vec::new();
             let mut wait_updates = false;
+            let mut container_mem_mb = 0usize;
 
             for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
                 match k {
@@ -381,6 +408,7 @@ pub fn parse_client_line(
                     "peak_mc" => hist_peak_mc = v.parse().ok(),
                     "model" => model = parse_model(v),
                     "wait" => wait_updates = v == "1",
+                    "cmem" => container_mem_mb = v.parse().unwrap_or(0),
                     _ => {}
                 }
             }
@@ -424,6 +452,7 @@ pub fn parse_client_line(
                         hist_peak_mc,
                         model,
                         wait_updates,
+                        container_mem_mb,
                     }))
                 }
                 _ => ClientFrame::BadRequest,
@@ -540,6 +569,61 @@ mod tests {
         assert_eq!(
             parse_client_line("THROTTLED_USEC nope", 1, dummy_obs),
             ClientFrame::Unknown
+        );
+    }
+
+    #[test]
+    fn want_parses_additive_cmem_and_defaults_to_zero() {
+        let with_cmem = parse_client_line(
+            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci cmem=2048 proto=1",
+            1,
+            dummy_obs,
+        );
+        match with_cmem {
+            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 2048),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let without_cmem = parse_client_line(
+            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci proto=1",
+            1,
+            dummy_obs,
+        );
+        match without_cmem {
+            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 0),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let bad_cmem = parse_client_line(
+            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci cmem=bogus proto=1",
+            1,
+            dummy_obs,
+        );
+        match bad_cmem {
+            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 0),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grant_task_to_wire_emits_additive_cmem_host_only_when_nonzero() {
+        assert_eq!(
+            ServerFrame::GrantTask {
+                cpus: 2,
+                mem_mb: 100,
+                cmem_host_mb: 0,
+            }
+            .to_wire(),
+            "GRANT 2 100\n"
+        );
+        assert_eq!(
+            ServerFrame::GrantTask {
+                cpus: 2,
+                mem_mb: 100,
+                cmem_host_mb: 300,
+            }
+            .to_wire(),
+            "GRANT 2 100 cmem_host=300\n"
         );
     }
 }

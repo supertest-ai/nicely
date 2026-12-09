@@ -5,11 +5,11 @@ pub(super) fn plan_fifo_walk(
     w: &WorldState,
     queue: &[QueueId],
     targets: &BTreeMap<LeaseId, usize>,
-    sim_free_mc: &mut i64,
-    sim_free_mem: &mut usize,
+    room: &mut SimRoom,
     plan: &mut SchedulePlan,
     grow_cap_mc: &mut Option<u64>,
 ) {
+    let container_budget = w.container_budget_mb();
     for (idx, &q) in queue.iter().enumerate() {
         let behind = queue.len().saturating_sub(idx + 1);
         match q {
@@ -19,12 +19,15 @@ pub(super) fn plan_fifo_walk(
                     w,
                     t,
                     PolicyBounds::Fifo,
-                    *sim_free_mc,
-                    *sim_free_mem,
+                    room.free_mc,
+                    room.free_mem,
                     behind,
                     None,
                 );
-                if let Some(out) = pool::decide_mc(&inp) {
+                let cmem_vm = w.cmem_vm_for(t);
+                let cmem_ok = container_vm_ready(w, t)
+                    && container_mem_fits(container_budget, room.reserved_cmem, cmem_vm);
+                if cmem_ok && let Some(out) = pool::decide_mc(&inp) {
                     let ctx = build_grant_ctx(
                         w,
                         t,
@@ -35,33 +38,52 @@ pub(super) fn plan_fifo_walk(
                             head_reserved_mono_ms: None,
                         },
                     );
-                    *sim_free_mc -= out.charge_mc as i64;
-                    *sim_free_mem = sim_free_mem.saturating_sub(out.grant.mem);
+                    room.free_mc -= out.charge_mc as i64;
+                    room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
+                    room.reserved_cmem = room.reserved_cmem.saturating_add(cmem_vm);
                     plan.task_admits.push(PlannedTaskAdmit {
                         task: tid,
                         grant: out.grant,
+                        cmem_host_mb: out.cmem_host_mb,
+                        cmem_vm_mb: cmem_vm,
                         charge_mc: out.charge_mc,
                         ctx,
                         ahead_of: None,
                         past_head: None,
                     });
                 } else {
-                    let need = pool::fifo_clamped(&inp).map_or(
-                        Grant {
-                            cpus: t.want.want.cpu_min,
-                            mem: t.want.want.mem_fixed
-                                + t.want.want.cpu_min * t.want.want.mem_per_worker,
-                        },
-                        |(g, _, _)| g,
+                    let (need_cpus, need_host_mem) = pool::fifo_clamped(&inp).map_or(
+                        (
+                            t.want.want.cpu_min,
+                            t.want
+                                .want
+                                .mem_fixed
+                                .saturating_add(
+                                    t.want
+                                        .want
+                                        .cpu_min
+                                        .saturating_mul(t.want.want.mem_per_worker),
+                                )
+                                .saturating_add(inp.cmem_host_mb),
+                        ),
+                        |(g, cmem_host, _, _)| (g.cpus, g.mem.saturating_add(cmem_host)),
                     );
-                    let reason = shortfall_for_task(w, t, need, *sim_free_mc, *sim_free_mem)
-                        .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
+                    let reason = shortfall_for_task(
+                        w,
+                        t,
+                        need_cpus,
+                        need_host_mem,
+                        room.free_mc,
+                        room.free_mem,
+                        room.reserved_cmem,
+                    )
+                    .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
                     plan.blocked.insert(tid, reason);
                     plan.head = Some(HeadView {
                         id: q,
                         reservation_mono_ms: None,
-                        need_cpus: need.cpus,
-                        need_mem: need.mem,
+                        need_cpus,
+                        need_mem: need_host_mem,
                     });
                     for &later in &queue[idx + 1..] {
                         if let QueueId::Task(ltid) = later {
@@ -81,11 +103,11 @@ pub(super) fn plan_fifo_walk(
                 } else {
                     0
                 };
-                let avail_tokens = ((*sim_free_mc + credit_mc).max(0) / 1000) as usize;
+                let avail_tokens = ((room.free_mc + credit_mc).max(0) / 1000) as usize;
                 let target = targets.get(&lid).copied().unwrap_or(1).max(1);
                 if avail_tokens >= 1 {
                     let give = l.want.min(target).min(avail_tokens).max(1);
-                    *sim_free_mc -= (give as i64) * 1000;
+                    room.free_mc -= (give as i64) * 1000;
                     plan.lease_admits.push(PlannedLeaseAdmit {
                         lease: lid,
                         kind: LeaseAdmitKind::Root { tokens: give },
@@ -115,12 +137,12 @@ pub(super) fn plan_easy_walk(
     w: &WorldState,
     queue: &[QueueId],
     targets: &BTreeMap<LeaseId, usize>,
-    sim_free_mc: &mut i64,
-    sim_free_mem: &mut usize,
+    room: &mut SimRoom,
     plan: &mut SchedulePlan,
     grow_cap_mc: &mut Option<u64>,
 ) {
     let now = w.now_mono_ms;
+    let container_budget = w.container_budget_mb();
     let mut rest = queue;
 
     // Also include tasks/leases already planned in earlier iterations of this loop!
@@ -142,7 +164,8 @@ pub(super) fn plan_easy_walk(
             end_mono_ms: end,
             id: tid.0,
             charge_mc: t.charge_mc,
-            mem_mb: g.mem,
+            mem_mb: t.host_reserved_mem_mb(),
+            cmem_mb: t.cmem_vm_mb,
         });
     }
     // Running/opening/closing root leases have unknown end (order = 2, 39-12 / L7!).
@@ -162,7 +185,7 @@ pub(super) fn plan_easy_walk(
 
         // Build dual timelines (`honoured` vs `real`), ported verbatim from v0.5.0 in millicores!
         let build_timeline = |honour: bool| {
-            let mut ends: Vec<(u8, Option<u64>, u64, u64, usize)> = running_ends_base
+            let mut ends: Vec<(u8, Option<u64>, u64, u64, usize, usize)> = running_ends_base
                 .iter()
                 .map(|r| {
                     let eff_order = if honour && r.past_head == Some(head) {
@@ -170,34 +193,54 @@ pub(super) fn plan_easy_walk(
                     } else {
                         r.order
                     };
-                    (eff_order, r.end_mono_ms, r.id, r.charge_mc, r.mem_mb)
+                    (
+                        eff_order,
+                        r.end_mono_ms,
+                        r.id,
+                        r.charge_mc,
+                        r.mem_mb,
+                        r.cmem_mb,
+                    )
                 })
                 .collect();
-            ends.sort_by_key(|&(order, end, id, _, _)| (order, end, id));
-            let mut points: Vec<(Option<u64>, i64, usize)> =
-                vec![(Some(now), *sim_free_mc + head_credit_mc, *sim_free_mem)];
-            for (_, end, _, mc, mem) in ends {
+            ends.sort_by_key(|&(order, end, id, _, _, _)| (order, end, id));
+            let mut points: Vec<(Option<u64>, i64, usize, usize)> = vec![(
+                Some(now),
+                room.free_mc + head_credit_mc,
+                room.free_mem,
+                room.reserved_cmem,
+            )];
+            for (_, end, _, mc, mem, cmem) in ends {
                 let end = end.filter(|&e| e > now);
                 let n = points.len();
-                let (at, cur_mc, cur_mem) = points.last_mut().unwrap();
+                let (at, cur_mc, cur_mem, cur_cmem) = points.last_mut().unwrap();
                 if n > 1 && end.is_some() && *at == end {
                     *cur_mc += mc as i64;
                     *cur_mem += mem;
+                    *cur_cmem = cur_cmem.saturating_sub(cmem);
                 } else {
                     let next_mc = *cur_mc + mc as i64;
                     let next_mem = *cur_mem + mem;
-                    points.push((end, next_mc, next_mem));
+                    let next_cmem = cur_cmem.saturating_sub(cmem);
+                    points.push((end, next_mc, next_mem, next_cmem));
                 }
             }
 
             let pick = points
                 .iter()
                 .enumerate()
-                .find_map(|(k, &(_, pt_mc, pt_mem))| {
+                .find_map(|(k, &(_, pt_mc, pt_mem, pt_cmem))| {
                     let free_without_credit = pt_mc - head_credit_mc;
                     match head {
                         QueueId::Task(tid) => {
                             let t = &w.tasks[&tid];
+                            if !container_vm_ready(w, t) {
+                                return None;
+                            }
+                            let head_cmem_vm = w.cmem_vm_for(t);
+                            if !container_mem_fits(container_budget, pt_cmem, head_cmem_vm) {
+                                return None;
+                            }
                             let inp = task_decide_input(
                                 w,
                                 t,
@@ -207,8 +250,15 @@ pub(super) fn plan_easy_walk(
                                 0,
                                 None,
                             );
-                            pool::decide_mc(&inp)
-                                .map(|out| (k, out.grant, out.charge_mc, Some((inp, out))))
+                            pool::decide_mc(&inp).map(|out| {
+                                (
+                                    k,
+                                    out.grant.cpus,
+                                    out.host_mem_mb(),
+                                    out.charge_mc,
+                                    Some((inp, out, head_cmem_vm)),
+                                )
+                            })
                         }
                         QueueId::Lease(lid) => {
                             let l = &w.leases[&lid];
@@ -216,7 +266,7 @@ pub(super) fn plan_easy_walk(
                             if avail_tokens >= 1 {
                                 let target = targets.get(&lid).copied().unwrap_or(1).max(1);
                                 let give = l.want.min(target).min(avail_tokens).max(1);
-                                Some((k, Grant { cpus: give, mem: 0 }, (give as u64) * 1000, None))
+                                Some((k, give, 0, (give as u64) * 1000, None))
                             } else {
                                 None
                             }
@@ -240,7 +290,9 @@ pub(super) fn plan_easy_walk(
             (honoured, real)
         };
 
-        let (Some((k, need_grant, need_mc, need_out)), Some(_)) = (&shown.1, &other.1) else {
+        let (Some((k, need_cpus, need_host_mem, need_mc, need_out)), Some(_)) =
+            (&shown.1, &other.1)
+        else {
             // Head can't fit even once every running task ends (waiting on lease, pool shrink,
             // or memory pressure): block everyone behind and allow NO backfill or Grow (39-12/L7).
             match head {
@@ -250,21 +302,30 @@ pub(super) fn plan_easy_walk(
                         w,
                         t,
                         PolicyBounds::EasyOrGroup,
-                        *sim_free_mc,
-                        *sim_free_mem,
+                        room.free_mc,
+                        room.free_mem,
                         0,
                         None,
                     );
                     let (lo, _, _) = pool::easy_widths(&inp);
-                    let min_g = pool::easy_grant_at(&inp, lo);
-                    let reason = shortfall_for_task(w, t, min_g, *sim_free_mc, *sim_free_mem)
-                        .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
+                    let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
+                    let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
+                    let reason = shortfall_for_task(
+                        w,
+                        t,
+                        min_g.cpus,
+                        min_host_mem,
+                        room.free_mc,
+                        room.free_mem,
+                        room.reserved_cmem,
+                    )
+                    .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
                     plan.blocked.insert(tid, reason);
                     plan.head = Some(HeadView {
                         id: head,
                         reservation_mono_ms: None,
                         need_cpus: min_g.cpus,
-                        need_mem: min_g.mem,
+                        need_mem: min_host_mem,
                     });
                 }
                 QueueId::Lease(_) => {
@@ -283,14 +344,23 @@ pub(super) fn plan_easy_walk(
                         w,
                         lt,
                         PolicyBounds::EasyOrGroup,
-                        *sim_free_mc,
-                        *sim_free_mem,
+                        room.free_mc,
+                        room.free_mem,
                         0,
                         None,
                     );
                     let (lo, _, _) = pool::easy_widths(&inp);
-                    let min_g = pool::easy_grant_at(&inp, lo);
-                    let b = match shortfall_for_task(w, lt, min_g, *sim_free_mc, *sim_free_mem) {
+                    let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
+                    let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
+                    let b = match shortfall_for_task(
+                        w,
+                        lt,
+                        min_g.cpus,
+                        min_host_mem,
+                        room.free_mc,
+                        room.free_mem,
+                        room.reserved_cmem,
+                    ) {
                         Some(r) if r.0 == BlockReason::Backstop => r,
                         Some((_, why)) => held_reason(
                             w,
@@ -317,7 +387,7 @@ pub(super) fn plan_easy_walk(
             match head {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
-                    let (inp, out) = need_out.unwrap();
+                    let (inp, out, cmem_vm) = need_out.unwrap();
                     let ctx = build_grant_ctx(
                         w,
                         t,
@@ -328,8 +398,9 @@ pub(super) fn plan_easy_walk(
                             head_reserved_mono_ms: None,
                         },
                     );
-                    *sim_free_mc -= out.charge_mc as i64;
-                    *sim_free_mem = sim_free_mem.saturating_sub(out.grant.mem);
+                    room.free_mc -= out.charge_mc as i64;
+                    room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
+                    room.reserved_cmem = room.reserved_cmem.saturating_add(cmem_vm);
                     let end = expected_ms(t, out.grant.cpus).map(|d| now.saturating_add(d));
                     let order = if end.is_some() { 1 } else { 2 };
                     running_ends_base.push(RunningEnd {
@@ -338,11 +409,14 @@ pub(super) fn plan_easy_walk(
                         end_mono_ms: end,
                         id: tid.0,
                         charge_mc: out.charge_mc,
-                        mem_mb: out.grant.mem,
+                        mem_mb: out.host_mem_mb(),
+                        cmem_mb: cmem_vm,
                     });
                     plan.task_admits.push(PlannedTaskAdmit {
                         task: tid,
                         grant: out.grant,
+                        cmem_host_mb: out.cmem_host_mb,
+                        cmem_vm_mb: cmem_vm,
                         charge_mc: out.charge_mc,
                         ctx,
                         ahead_of: None,
@@ -350,8 +424,8 @@ pub(super) fn plan_easy_walk(
                     });
                 }
                 QueueId::Lease(lid) => {
-                    let give = need_grant.cpus;
-                    *sim_free_mc -= *need_mc as i64;
+                    let give = *need_cpus;
+                    room.free_mc -= *need_mc as i64;
                     plan.lease_admits.push(PlannedLeaseAdmit {
                         lease: lid,
                         kind: LeaseAdmitKind::Root { tokens: give },
@@ -363,48 +437,64 @@ pub(super) fn plan_easy_walk(
         }
 
         // Head waits with a reservation at `shown.0[*k].0`.
-        let (head_min_mc, head_min_mem, head_min_cpus) = match head {
+        let (head_min_mc, head_min_mem, head_min_cpus, head_cmem_vm) = match head {
             QueueId::Task(tid) => {
                 let t = &w.tasks[&tid];
                 let inp = task_decide_input(
                     w,
                     t,
                     PolicyBounds::EasyOrGroup,
-                    *sim_free_mc,
-                    *sim_free_mem,
+                    room.free_mc,
+                    room.free_mem,
                     0,
                     None,
                 );
                 let (lo, _, _) = pool::easy_widths(&inp);
-                let min_g = pool::easy_grant_at(&inp, lo);
+                let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
+                let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
                 let min_mc = pool::charge_mc(lo, t.want.hist_peak_mc, w.config.charge_rule);
-                let reason = shortfall_for_task(w, t, min_g, *sim_free_mc, *sim_free_mem)
-                    .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
+                let reason = shortfall_for_task(
+                    w,
+                    t,
+                    min_g.cpus,
+                    min_host_mem,
+                    room.free_mc,
+                    room.free_mem,
+                    room.reserved_cmem,
+                )
+                .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
                 plan.blocked.insert(tid, reason);
-                (min_mc, min_g.mem, min_g.cpus)
+                (min_mc, min_host_mem, min_g.cpus, w.cmem_vm_for(t))
             }
-            QueueId::Lease(_) => (1000, 0, 1),
+            QueueId::Lease(_) => (1000, 0, 1, 0),
         };
         let res_mono = shown.0[*k].0;
         plan.head = Some(HeadView {
             id: head,
             reservation_mono_ms: res_mono,
-            need_cpus: need_grant.cpus.max(head_min_cpus),
-            need_mem: need_grant.mem.max(head_min_mem),
+            need_cpus: (*need_cpus).max(head_min_cpus),
+            need_mem: (*need_host_mem).max(head_min_mem),
         });
 
         let mut guards: Vec<Guard> = [shown, other]
             .into_iter()
             .map(|(points, pick, _)| {
-                let (pk, pg, pmc, _) = pick.unwrap();
-                let (shadow, pt_mc, pt_mem) = points[pk];
+                let (pk, _pcpus, pg_host_mem, pmc, _) = pick.unwrap();
+                let (shadow, pt_mc, pt_mem, pt_cmem) = points[pk];
                 let pt_mc = pt_mc.max(0) as u64;
+                let spare_cmem = match container_budget {
+                    None => usize::MAX,
+                    Some(_) if head_cmem_vm == 0 => usize::MAX,
+                    Some(b) if head_cmem_vm > b => 0,
+                    Some(b) => b.saturating_sub(pt_cmem).saturating_sub(head_cmem_vm),
+                };
                 Guard {
                     shadow_mono_ms: shadow,
                     spare_mc: pt_mc.saturating_sub(head_min_mc),
                     spare_mem: pt_mem.saturating_sub(head_min_mem),
                     unused_mc: pt_mc.saturating_sub(pmc),
-                    unused_mem: pt_mem.saturating_sub(pg.mem),
+                    unused_mem: pt_mem.saturating_sub(pg_host_mem),
+                    spare_cmem,
                 }
             })
             .collect();
@@ -423,19 +513,36 @@ pub(super) fn plan_easy_walk(
             match cand {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
+                    let cand_cmem_vm = w.cmem_vm_for(t);
                     let inp_wide = task_decide_input(
                         w,
                         t,
                         PolicyBounds::EasyOrGroup,
-                        *sim_free_mc,
-                        *sim_free_mem,
+                        room.free_mc,
+                        room.free_mem,
                         0,
                         None,
                     );
-                    let Some(widest) = pool::decide_mc(&inp_wide) else {
+                    let cmem_now_ok = container_vm_ready(w, t)
+                        && container_mem_fits(container_budget, room.reserved_cmem, cand_cmem_vm);
+                    let widest = if cmem_now_ok {
+                        pool::decide_mc(&inp_wide)
+                    } else {
+                        None
+                    };
+                    let Some(widest) = widest else {
                         let (lo, _, _) = pool::easy_widths(&inp_wide);
-                        let min_g = pool::easy_grant_at(&inp_wide, lo);
-                        let b = match shortfall_for_task(w, t, min_g, *sim_free_mc, *sim_free_mem) {
+                        let (min_g, min_cmem_host) = pool::easy_grant_at(&inp_wide, lo);
+                        let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
+                        let b = match shortfall_for_task(
+                            w,
+                            t,
+                            min_g.cpus,
+                            min_host_mem,
+                            room.free_mc,
+                            room.free_mem,
+                            room.reserved_cmem,
+                        ) {
                             Some(r) if r.0 == BlockReason::Backstop => r,
                             Some((_, why)) => {
                                 held_reason(w, head, tid, format!("{why}; the head goes first"))
@@ -450,8 +557,9 @@ pub(super) fn plan_easy_walk(
                     let on_time = |gd: &Guard, cpus: usize| matches!((end_for(cpus), gd.shadow_mono_ms), (Some(e), Some(sh)) if e <= sh);
                     let fits_guard = |gd: &Guard, out: &DecideOutput| {
                         let (cap_mc, cap_mem) = cap_of(gd);
+                        let cmem_ok = cand_cmem_vm == 0 || cand_cmem_vm <= gd.spare_cmem;
                         on_time(gd, out.grant.cpus)
-                            || (out.charge_mc <= cap_mc && out.grant.mem <= cap_mem)
+                            || (out.charge_mc <= cap_mc && out.host_mem_mb() <= cap_mem && cmem_ok)
                     };
 
                     // Widest overall, OR widest within what every guard it runs past leaves.
@@ -467,8 +575,8 @@ pub(super) fn plan_easy_walk(
                             w,
                             t,
                             PolicyBounds::EasyOrGroup,
-                            *sim_free_mc,
-                            *sim_free_mem,
+                            room.free_mc,
+                            room.free_mem,
                             0,
                             Some((lim_mc, lim_mem)),
                         );
@@ -488,9 +596,10 @@ pub(super) fn plan_easy_walk(
                         for gd in guards.iter_mut() {
                             if !on_time(gd, out.grant.cpus) {
                                 gd.spare_mc = gd.spare_mc.saturating_sub(out.charge_mc);
-                                gd.spare_mem = gd.spare_mem.saturating_sub(out.grant.mem);
+                                gd.spare_mem = gd.spare_mem.saturating_sub(out.host_mem_mb());
                                 gd.unused_mc = gd.unused_mc.saturating_sub(out.charge_mc);
-                                gd.unused_mem = gd.unused_mem.saturating_sub(out.grant.mem);
+                                gd.unused_mem = gd.unused_mem.saturating_sub(out.host_mem_mb());
+                                gd.spare_cmem = gd.spare_cmem.saturating_sub(cand_cmem_vm);
                                 past = true;
                                 deciding_shadow = gd.shadow_mono_ms;
                             }
@@ -512,11 +621,14 @@ pub(super) fn plan_easy_walk(
                                 head_reserved_mono_ms: deciding_shadow,
                             },
                         );
-                        *sim_free_mc -= out.charge_mc as i64;
-                        *sim_free_mem = sim_free_mem.saturating_sub(out.grant.mem);
+                        room.free_mc -= out.charge_mc as i64;
+                        room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
+                        room.reserved_cmem = room.reserved_cmem.saturating_add(cand_cmem_vm);
                         plan.task_admits.push(PlannedTaskAdmit {
                             task: tid,
                             grant: out.grant,
+                            cmem_host_mb: out.cmem_host_mb,
+                            cmem_vm_mb: cand_cmem_vm,
                             charge_mc: out.charge_mc,
                             ctx,
                             ahead_of: Some(head),
@@ -529,7 +641,13 @@ pub(super) fn plan_easy_walk(
                             .unwrap_or(&guards[0]);
                         let (cap_mc, cap_mem) = cap_of(gd);
                         let cap_cpus = cap_mc / 1000;
-                        let spare_msg = if older {
+                        let cmem_blocked = cand_cmem_vm > 0 && cand_cmem_vm > gd.spare_cmem;
+                        let spare_msg = if cmem_blocked {
+                            format!(
+                                "and needs {cand_cmem_vm} MB container mem, more than the {} MB the head leaves",
+                                gd.spare_cmem
+                            )
+                        } else if older {
                             format!(
                                 "and needs more than the {cap_cpus} CPUs / {cap_mem} MB the head leaves"
                             )
@@ -564,7 +682,7 @@ pub(super) fn plan_easy_walk(
                         0
                     };
                     let guard_mc = guards.iter().map(|gd| cap_of(gd).0).min().unwrap_or(0);
-                    let avail_mc = ((*sim_free_mc + credit_mc).max(0) as u64).min(guard_mc);
+                    let avail_mc = ((room.free_mc + credit_mc).max(0) as u64).min(guard_mc);
                     let avail_tokens = (avail_mc / 1000) as usize;
                     let target = targets.get(&lid).copied().unwrap_or(1).max(1);
                     if avail_tokens >= 1 {
@@ -574,7 +692,7 @@ pub(super) fn plan_easy_walk(
                             gd.spare_mc = gd.spare_mc.saturating_sub(cost_mc);
                             gd.unused_mc = gd.unused_mc.saturating_sub(cost_mc);
                         }
-                        *sim_free_mc -= cost_mc as i64;
+                        room.free_mc -= cost_mc as i64;
                         plan.lease_admits.push(PlannedLeaseAdmit {
                             lease: lid,
                             kind: LeaseAdmitKind::Root { tokens: give },

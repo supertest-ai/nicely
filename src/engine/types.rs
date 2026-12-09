@@ -178,12 +178,32 @@ impl BackfillKind {
     }
 }
 
+/// Container memory budget (MB) derived from the VM's total RAM (`3/4`); dockerd, the VM kernel
+/// and page cache need the rest.
+pub fn container_budget_from_vm_mb(vm_mem_mb: usize) -> usize {
+    vm_mem_mb.saturating_mul(3) / 4
+}
+
+/// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` on every OS.
+/// An explicit `--mem-budget` always wins.
+pub fn default_mem_budget_mb(
+    phys_mb: usize,
+    ceiling_limit_mb: Option<usize>,
+    explicit_budget_mb: Option<usize>,
+) -> usize {
+    explicit_budget_mb.unwrap_or_else(|| {
+        let cap = ceiling_limit_mb.map_or(phys_mb, |limit| phys_mb.min(limit));
+        cap.saturating_mul(3) / 4
+    })
+}
+
 /// Why a waiting task is blocked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockReason {
     Cpu,
     Mem,
+    ContainerMem,
     Reservation,
     Backstop,
     Priority,
@@ -195,6 +215,7 @@ impl BlockReason {
         match self {
             Self::Cpu => "cpu",
             Self::Mem => "mem",
+            Self::ContainerMem => "container_mem",
             Self::Reservation => "reservation",
             Self::Backstop => "backstop",
             Self::Priority => "priority",
@@ -226,6 +247,13 @@ pub struct EngineConfig {
     /// Initial `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// True when the runtime can lazily probe a container VM (`docker info`) on the first
+    /// `--container-mem` task (macOS, or debug builds with `NICELY_TEST_DOCKER`).
+    #[serde(default)]
+    pub container_vm_probe_enabled: bool,
+    /// Initial macOS container VM RAM (MB) when already known at start (`None` in normal lazy mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub idle_exit_s: u64,
     /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
@@ -254,6 +282,8 @@ impl EngineConfig {
             initial_mem_avail_mb: mem_budget_mb,
             mem_ceiling_cgroup: None,
             mem_ceiling_mb: None,
+            container_vm_probe_enabled: false,
+            container_vm_mem_mb: None,
             idle_exit_s: 300,
             supervised: false,
             governed_share_floor: (cpus_nominal / 2).max(1),

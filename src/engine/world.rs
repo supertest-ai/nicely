@@ -179,6 +179,14 @@ pub struct TaskState {
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
     pub grant: Option<Grant>,
+    /// Container memory (MB) booked on the host alongside `grant.mem` at grant time (`0` when
+    /// ungranted, undeclared, or clamped to 0 because `grant.mem` filled `mem_budget_mb`).
+    #[serde(default)]
+    pub cmem_host_mb: usize,
+    /// Container memory (MB) booked against the container VM budget at grant time (`0` when
+    /// ungranted, undeclared, or no container VM budget is active).
+    #[serde(default)]
+    pub cmem_vm_mb: usize,
     pub charge_mc: u64,
     pub start_mono_ms: Option<u64>,
     pub grant_ctx: Option<GrantContext>,
@@ -219,6 +227,12 @@ impl TaskState {
 
     pub fn is_eligible_owner(&self) -> bool {
         self.grant.is_some() && !self.done && !self.cancelled
+    }
+
+    /// Total host memory currently booked by this task (`grant.mem + cmem_host_mb`, `0` if ungranted).
+    pub fn host_reserved_mem_mb(&self) -> usize {
+        self.grant
+            .map_or(0, |g| g.mem.saturating_add(self.cmem_host_mb))
     }
 
     pub fn legacy_lent_total(&self) -> usize {
@@ -397,10 +411,13 @@ pub enum PendingOp {
         // Lease kills retain accounting in the closing lease instead.
         charge_mc: u64,
         mem_mb: usize,
+        #[serde(default)]
+        container_mem_mb: usize,
     },
     SampleMachine {
         roots: Vec<OwnerId>,
     },
+    ProbeContainerVm,
     Leave {
         requester: Option<ConnId>,
     },
@@ -431,6 +448,8 @@ pub struct MachineFacts {
     pub mem_avail_mb: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_vm_mem_mb: Option<usize>,
     pub mem_pressure: bool,
     pub pressure_label: String,
     pub load1: f64,
@@ -448,6 +467,7 @@ impl MachineFacts {
             competing_ema: 0.0,
             mem_avail_mb: mem_budget_mb,
             mem_ceiling_mb: None,
+            container_vm_mem_mb: None,
             mem_pressure: false,
             pressure_label: "normal".into(),
             load1: 0.0,
@@ -490,6 +510,7 @@ pub struct WorldDelta {
     pub immediate_grants: Vec<(ConnId, LeaseId, usize, String)>,
     pub taken_for_routing: Vec<(LeaseId, TakePurpose, usize)>,
     pub arrived_tasks: Vec<TaskId>,
+    pub probe_container_vm: Option<OpId>,
     pub oom_events: Vec<(TaskId, usize, usize, usize)>,
 }
 
@@ -507,6 +528,17 @@ pub struct WorldState {
     /// Involuntary millicore debt (from pool shrinks, burst ratchets, or legacy task-borrow
     /// upgrades). Excluded from spendable capacity and repaid first.
     pub debt_mc: u64,
+    /// Involuntary container-memory overshoot booked only when a VM budget refresh shrinks below
+    /// already-running tasks; repaid as tasks finish.
+    #[serde(default)]
+    pub container_mem_debt_mb: usize,
+    /// True once no initial `docker info` probe is pending (always true when container VM probing
+    /// is disabled or a VM size was already configured; becomes true once the lazy probe completes).
+    #[serde(default)]
+    pub container_vm_probed: bool,
+    /// In-flight initial `ProbeContainerVm` operation triggered by the first `--container-mem` task.
+    #[serde(default)]
+    pub container_vm_probe_op: Option<OpId>,
     pub ctl: Ctl,
     pub machine: MachineFacts,
     pub tasks: BTreeMap<TaskId, TaskState>,
@@ -531,8 +563,11 @@ impl WorldState {
         } else {
             config.mem_budget_mb
         };
+        let container_vm_probed =
+            !config.container_vm_probe_enabled || config.container_vm_mem_mb.is_some();
         let mut machine = MachineFacts::initial(init_avail);
         machine.mem_ceiling_mb = config.mem_ceiling_mb;
+        machine.container_vm_mem_mb = config.container_vm_mem_mb;
         Self {
             config,
             lifecycle: ServerLifecycle::Running,
@@ -542,6 +577,9 @@ impl WorldState {
             next_op_id: 1,
             pool_cpus,
             debt_mc: 0,
+            container_mem_debt_mb: 0,
+            container_vm_probed,
+            container_vm_probe_op: None,
             ctl,
             machine,
             tasks: BTreeMap::new(),
@@ -572,14 +610,15 @@ impl WorldState {
         (self.config.reserve as i64) * 1000
     }
 
-    fn pending_task_cancellations(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+    fn pending_task_cancellations(&self) -> impl Iterator<Item = (u64, usize, usize)> + '_ {
         self.pending_ops.values().filter_map(|op| match op {
             PendingOp::Kill {
                 target: OwnerId::Task(_),
                 charge_mc,
                 mem_mb,
+                container_mem_mb,
                 ..
-            } => Some((*charge_mc, *mem_mb)),
+            } => Some((*charge_mc, *mem_mb, *container_mem_mb)),
             _ => None,
         })
     }
@@ -593,7 +632,10 @@ impl WorldState {
             .map(|t| t.charge_mc)
             .sum();
         let lease_mc: u64 = self.leases.values().map(|l| l.root_charge_mc).sum();
-        let cancelling_mc: u64 = self.pending_task_cancellations().map(|(cpu, _)| cpu).sum();
+        let cancelling_mc: u64 = self
+            .pending_task_cancellations()
+            .map(|(cpu, _, _)| cpu)
+            .sum();
         task_mc
             .saturating_add(lease_mc)
             .saturating_add(cancelling_mc)
@@ -605,12 +647,13 @@ impl WorldState {
         self.pool_mc() - self.total_root_charge_mc() as i64
     }
 
-    /// Total memory currently reserved by running tasks (MB).
+    /// Total host memory currently reserved by running (and cancelling) tasks (MB), including
+    /// declared container memory booked on the host.
     pub fn reserved_mem_mb(&self) -> usize {
         self.tasks
             .values()
-            .filter_map(|t| t.grant.map(|g| g.mem))
-            .chain(self.pending_task_cancellations().map(|(_, mem)| mem))
+            .map(TaskState::host_reserved_mem_mb)
+            .chain(self.pending_task_cancellations().map(|(_, mem, _)| mem))
             .sum()
     }
 
@@ -624,6 +667,52 @@ impl WorldState {
         }
         let budget_free = self.config.mem_budget_mb.saturating_sub(reserved);
         budget_free.min(self.machine.mem_avail_mb)
+    }
+
+    /// Container memory budget (MB) derived from the discovered VM memory (`None` when off).
+    pub fn container_budget_mb(&self) -> Option<usize> {
+        self.machine
+            .container_vm_mem_mb
+            .map(crate::engine::types::container_budget_from_vm_mb)
+    }
+
+    /// Container memory (MB) booked against the container VM budget for `t` (`0` when off).
+    pub fn cmem_vm_for(&self, t: &TaskState) -> usize {
+        if self.container_budget_mb().is_some() {
+            t.want.container_mem_mb
+        } else {
+            0
+        }
+    }
+
+    /// Total container memory (MB) currently reserved against the container VM budget by running
+    /// (and cancelling) tasks.
+    pub fn reserved_container_mem_mb(&self) -> usize {
+        self.tasks
+            .values()
+            .map(|t| t.cmem_vm_mb)
+            .chain(self.pending_task_cancellations().map(|(_, _, cmem)| cmem))
+            .sum()
+    }
+
+    /// Number of running (and cancelling) tasks currently holding container VM memory (`cmem_vm > 0`).
+    pub fn granted_container_mem_count(&self) -> usize {
+        self.tasks.values().filter(|t| t.cmem_vm_mb > 0).count()
+            + self
+                .pending_task_cancellations()
+                .filter(|&(_, _, cmem)| cmem > 0)
+                .count()
+    }
+
+    /// Books involuntary container-memory overshoot when a live budget refresh drops below
+    /// already-running multi-task reservations (never called during admission).
+    fn sync_container_mem_debt(&mut self) {
+        self.container_mem_debt_mb = match self.container_budget_mb() {
+            Some(budget) if self.granted_container_mem_count() > 1 => {
+                self.reserved_container_mem_mb().saturating_sub(budget)
+            }
+            _ => 0,
+        };
     }
 
     /// True if nothing is granted, waiting, opening, or closing.
@@ -652,6 +741,17 @@ impl WorldState {
             .saturating_sub(self.pool_mc().max(0) as u64);
         if self.debt_mc > over_pool {
             self.debt_mc = over_pool;
+        }
+        match self.container_budget_mb() {
+            Some(budget) if self.granted_container_mem_count() > 1 => {
+                let over = self.reserved_container_mem_mb().saturating_sub(budget);
+                if self.container_mem_debt_mb > over {
+                    self.container_mem_debt_mb = over;
+                }
+            }
+            _ => {
+                self.container_mem_debt_mb = 0;
+            }
         }
     }
 
@@ -828,6 +928,7 @@ impl WorldState {
 
                 let mut wait = WaitSplitMs::default();
                 wait.charge(None, self.now_mono_ms);
+                let cmem = want.container_mem_mb;
                 self.tasks.insert(
                     task,
                     TaskState {
@@ -839,6 +940,8 @@ impl WorldState {
                         arrival_mono_ms: self.now_mono_ms,
                         arrival_wall_ms: self.now_wall_ms,
                         grant: None,
+                        cmem_host_mb: 0,
+                        cmem_vm_mb: 0,
                         charge_mc: 0,
                         start_mono_ms: None,
                         grant_ctx: None,
@@ -863,6 +966,12 @@ impl WorldState {
                         local_queue: VecDeque::new(),
                     },
                 );
+                if cmem > 0 && !self.container_vm_probed && self.container_vm_probe_op.is_none() {
+                    let op = self.alloc_op();
+                    self.container_vm_probe_op = Some(op);
+                    self.pending_ops.insert(op, PendingOp::ProbeContainerVm);
+                    delta.probe_container_vm = Some(op);
+                }
                 delta.arrived_tasks.push(task);
             }
             DomainFact::TaskPgid {
@@ -1009,6 +1118,7 @@ impl WorldState {
                             pgid,
                             charge_mc: 0,
                             mem_mb: 0,
+                            container_mem_mb: 0,
                         },
                     );
                     if let Some(l) = self.leases.get_mut(&lease)
@@ -1047,6 +1157,22 @@ impl WorldState {
             }
             DomainFact::MachineSampled { op, sample } => {
                 self.apply_sample(op, *sample, delta);
+            }
+            DomainFact::ContainerVmProbed { op, vm_mem_mb } => {
+                if !matches!(self.pending_ops.get(&op), Some(PendingOp::ProbeContainerVm)) {
+                    self.dropped_results += 1;
+                    return;
+                }
+                self.pending_ops.remove(&op);
+                if self.container_vm_probe_op == Some(op) {
+                    self.container_vm_probe_op = None;
+                }
+                self.container_vm_probed = true;
+                let prev_container_budget = self.container_budget_mb();
+                self.machine.container_vm_mem_mb = vm_mem_mb;
+                if self.container_budget_mb() != prev_container_budget {
+                    self.sync_container_mem_debt();
+                }
             }
             DomainFact::FifoMade { op, lease, path } => {
                 self.apply_fifo_made(op, lease, path, delta);
@@ -1170,8 +1296,15 @@ impl WorldState {
         self.machine.yielding_cores = yielding;
         self.machine.outside_ema += self.ctl.ema_alpha
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
+        let prev_container_budget = self.container_budget_mb();
         self.machine.mem_avail_mb = sample.mem_avail_mb;
         self.machine.mem_ceiling_mb = sample.mem_ceiling_mb;
+        if self.container_vm_probed {
+            self.machine.container_vm_mem_mb = sample.container_vm_mem_mb;
+            if self.container_budget_mb() != prev_container_budget {
+                self.sync_container_mem_debt();
+            }
+        }
         self.machine.mem_pressure = sample.mem_pressure;
         self.machine.pressure_label = sample.pressure_label;
         self.machine.load1 = sample.load1;
@@ -1304,7 +1437,8 @@ impl WorldState {
                     target: OwnerId::Task(task),
                     pgid,
                     charge_mc: remaining_task_charge,
-                    mem_mb: t.grant.map_or(0, |grant| grant.mem),
+                    mem_mb: t.host_reserved_mem_mb(),
+                    container_mem_mb: t.cmem_vm_mb,
                 },
             );
         }
@@ -1414,6 +1548,12 @@ impl WorldState {
                     self.last_sample_op = None;
                 }
             }
+            PendingOp::ProbeContainerVm => {
+                if self.container_vm_probe_op == Some(op) {
+                    self.container_vm_probe_op = None;
+                }
+                self.container_vm_probed = true;
+            }
             PendingOp::Leave { .. } => {
                 if self.leave_in_flight == Some(op) {
                     self.leave_in_flight = None;
@@ -1435,6 +1575,36 @@ impl WorldState {
         }
         if self.reserved_mem_mb() > self.config.mem_budget_mb {
             return Err("granted memory exceeds the configured budget".into());
+        }
+        if !self.container_vm_probed && self.machine.container_vm_mem_mb.is_some() {
+            return Err("container VM memory set before initial probe completed".into());
+        }
+        if let Some(container_budget) = self.container_budget_mb() {
+            let container_reserved = self.reserved_container_mem_mb();
+            let allowed = container_budget.saturating_add(self.container_mem_debt_mb);
+            if container_reserved > allowed && self.granted_container_mem_count() > 1 {
+                return Err("granted container memory exceeds the configured budget".into());
+            }
+        }
+        for (&tid, t) in &self.tasks {
+            if t.grant.is_none() {
+                if t.cmem_host_mb > 0 || t.cmem_vm_mb > 0 {
+                    return Err(format!("ungranted task {tid:?} holds container memory"));
+                }
+            } else {
+                if t.cmem_host_mb > t.want.container_mem_mb {
+                    return Err(format!(
+                        "task {tid:?} host container booking {} exceeds declared {}",
+                        t.cmem_host_mb, t.want.container_mem_mb
+                    ));
+                }
+                if t.cmem_vm_mb != 0 && t.cmem_vm_mb != t.want.container_mem_mb {
+                    return Err(format!(
+                        "task {tid:?} VM container booking {} disagrees with declared {}",
+                        t.cmem_vm_mb, t.want.container_mem_mb
+                    ));
+                }
+            }
         }
         // Every non-root lease must have a live owner, and ownership cannot cycle.
         for (&lid, l) in &self.leases {

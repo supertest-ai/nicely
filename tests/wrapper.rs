@@ -2395,3 +2395,269 @@ fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
         (unsafe { libc::kill(pid, 0) } != 0).then_some(())
     });
 }
+
+#[test]
+fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_cmem_container_args()
+{
+    // Test machine without fake docker -> container budget is off.
+    let e = Env::new(
+        "cmem-fold",
+        &["--pool", "4", "--mem-budget", "1000", "--reserve", "0"],
+    );
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--container-mem",
+            "300M",
+            "--key",
+            "cmem-fold-1",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s\\n' '{mem}' \"$NICELY_MEM_MB\" \"$NICELY_CONTAINER_ARGS\" > out; exec ./hold",
+        ])
+        .spawn()
+        .unwrap();
+    let pid = first.id();
+    wait_for(&e.dir.join("out"));
+
+    // Client sees only its own memory share (100 MB), while non-slice NICELY_CONTAINER_ARGS
+    // (Env::nicely sets NICELY_CGROUP=0) carries cap_mb(300) = max(450, 300 + 256) = 556m.
+    let line = e.read("out");
+    let parts: Vec<&str> = line.split('|').collect();
+    assert_eq!(parts.len(), 3, "unexpected output: {line:?}");
+    assert_eq!(parts[0], "100", "{line}");
+    assert_eq!(parts[1], "100", "{line}");
+    assert_eq!(
+        parts[2],
+        format!("--memory=556m --memory-swap=556m --label=nicely.task={pid}"),
+        "{line}"
+    );
+
+    // Server shows the combined host reservation (100 + 300 = 400 MB) and no VM container budget.
+    let snap = status_json(&e);
+    assert!(snap.get("container_budget_mb").is_none(), "{snap}");
+    assert_eq!(snap["mem_reserved_mb"], 400, "{snap}");
+
+    // A second task needing 400M + 300M = 700M exceeds the remaining 600M host budget and queues
+    // on `mem` until the first finishes.
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "400M",
+            "--container-mem",
+            "300M",
+            "--key",
+            "cmem-fold-2",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "cmem-fold-2");
+    assert_eq!(q["blocked"], "mem", "{q}");
+
+    e.go("go");
+    assert!(finish(first).success());
+    assert!(finish(second).success());
+
+    // Non-sliced watchdog caps only the client's own process tree (containers get their own cap via
+    // NICELY_CONTAINER_ARGS): `--mem 100M --container-mem 500M` enforces cap_mb(100) = 356 MB on
+    // the client (not cap_mb(600) = 900 MB).
+    let oom_out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--container-mem",
+            "500M",
+            "--key",
+            "cmem-client-cap-oom",
+            "--",
+            "python3",
+            "-c",
+            &hog(450, 10.0),
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&oom_out.stderr);
+    assert!(!oom_out.status.success(), "{err}");
+    assert!(
+        err.contains("nicely: killed, exceeded memory grant 100 MB (cap 356 MB"),
+        "{err}"
+    );
+}
+
+#[test]
+fn non_sliced_run_with_folded_container_mem_keeps_full_client_peak_in_history() {
+    // Non-sliced run (NICELY_CGROUP=0) without a VM container budget: the process-tree peak is
+    // client-only, so history keeps it in full and never subtracts --container-mem.
+    let e = Env::new(
+        "cmem-hist",
+        &["--pool", "4", "--mem-budget", "2000", "--reserve", "0"],
+    );
+    let client_mb = 80u32;
+    let script = format!(
+        "python3 -c \"import os, time; b = bytearray({client_mb} << 20); b[::4096] = b'x' * len(b[::4096]); open('ready', 'w').close()\nwhile not os.path.exists('go-1') and os.path.exists('hold'): time.sleep(0.02)\""
+    );
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "200M",
+            "--key",
+            "cmem-client-peak",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("ready"));
+    // Wait until the sampler observes the client allocation (macOS reads live processes).
+    until("cmem-client-peak's peak in status", || {
+        let t = until_listed(&e, "running", "cmem-client-peak");
+        (t["peak_mb"].as_u64()? >= u64::from(client_mb) * 8 / 10).then_some(())
+    });
+    // Give the wrapper's own 200 ms sampler a tick to observe the peak too.
+    sleep(Duration::from_millis(300));
+    e.go("go-1");
+    assert!(finish(first).success());
+
+    let line = history(&e, "cmem-client-peak").pop().unwrap();
+    let recorded_mb: u64 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no peak MB in {line:?}"));
+    assert!(
+        recorded_mb >= u64::from(client_mb) * 8 / 10,
+        "expected full client peak (~{client_mb} MB) in history, got {recorded_mb} MB ({line:?})"
+    );
+
+    // Next run with the same key and only --container-mem 200M must ask for ~client_mb * 1.25
+    // for the client (not 0 from subtracting 200M), and reserve client + 200M on the host.
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "200M",
+            "--key",
+            "cmem-client-peak",
+            "--",
+            "sh",
+            "-c",
+            "echo '{mem}' > mem2; exec ./hold go-2",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("mem2"));
+    let granted_client_mb: u64 = e.read("mem2").parse().unwrap();
+    let expected_min = (u64::from(client_mb) * 8 / 10) * 125 / 100;
+    assert!(
+        granted_client_mb >= expected_min,
+        "next run must charge ~{client_mb}*1.25 MB for the client, got {granted_client_mb} MB"
+    );
+    let snap = status_json(&e);
+    assert_eq!(
+        snap["mem_reserved_mb"].as_u64(),
+        Some(granted_client_mb + 200),
+        "host reservation must be client ({granted_client_mb}) + container (200): {snap}"
+    );
+    e.go("go-2");
+    assert!(finish(second).success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_peak_in_events() {
+    let e = Env::new(
+        "cmem-slice",
+        &["--pool", "4", "--mem-budget", "2000", "--reserve", "0"],
+    );
+    let sibling = e.dir.join("sibling");
+    fs::write(
+        &sibling,
+        "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nexec python3 -c \"import os, time; b = bytearray(160 << 20); b[::4096] = b'x' * len(b[::4096]); open('sib-ready', 'w').close()\nwhile not os.path.exists('go-slice') and os.path.exists('hold'): time.sleep(0.02)\"\n",
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("755")
+        .arg(&sibling)
+        .status()
+        .unwrap();
+    let start_sib = in_cgroup_parent(&sibling.display().to_string(), false);
+    let cmd = format!(
+        "({start_sib}) && python3 -c \"import os, time; b = bytearray(40 << 20); b[::4096] = b'x' * len(b[::4096]); open('cli-ready', 'w').close()\nwhile not os.path.exists('go-slice') and os.path.exists('hold'): time.sleep(0.02)\""
+    );
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "50M",
+            "--container-mem",
+            "300M",
+            "--key",
+            "cmem-slice-scope",
+            "--",
+            "sh",
+            "-c",
+            &cmd,
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("sib-ready"));
+    wait_for(&e.dir.join("cli-ready"));
+    // Let the wrapper's 200 ms sampler observe CMD's scope and the slice while both are resident.
+    sleep(Duration::from_millis(500));
+    e.go("go-slice");
+    assert!(finish(c).success());
+
+    // History records CMD's own scope peak (~40 MB), excluding the 160 MB sibling in the slice.
+    let line = history(&e, "cmem-slice-scope").pop().unwrap();
+    let hist_mb: u64 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no peak MB in {line:?}"));
+    assert!(
+        (25..=120).contains(&hist_mb),
+        "expected history to record CMD scope peak (~40 MB), got {hist_mb} MB ({line:?})"
+    );
+
+    // Task event peak_mb still records the slice peak (client + sibling >= 170 MB).
+    let event_peak_mb = until("task event for cmem-slice-scope", || {
+        for f in fs::read_dir(e.dir.join("nicely"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("events-") && name.ends_with(".jsonl")) {
+                continue;
+            }
+            for l in fs::read_to_string(f.path()).unwrap_or_default().lines() {
+                let v: serde_json::Value = serde_json::from_str(l).ok()?;
+                if v["kind"] == "task" && v["task"] == "cmem-slice-scope" {
+                    return v["peak_mb"].as_u64();
+                }
+            }
+        }
+        None
+    });
+    assert!(
+        event_peak_mb >= 170,
+        "expected task event peak_mb to keep slice peak (>= 170 MB), got {event_peak_mb} MB"
+    );
+}

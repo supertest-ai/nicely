@@ -1,4 +1,4 @@
-//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--unmeasured] -- CMD... {cpus}`
+//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--unmeasured] -- CMD... {cpus}`
 //!
 //! Asks the lease server for CPUs and memory and blocks until at least the minimum fits. It runs CMD
 //! with the grant substituted (`{cpus}`, `{workers}`, `{mem}` in MB; also NICELY_CPUS, NICELY_WORKERS,
@@ -124,7 +124,7 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -242,6 +242,10 @@ struct TaskOptions {
     mem_per_worker: Option<usize>,
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_fixed: Option<usize>,
+    /// Memory (MB) of containers started by this task (booked against the macOS Docker VM budget
+    /// when present, or folded into the host memory booking otherwise).
+    #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
+    container_mem: Option<usize>,
     #[arg(long = "class", allow_hyphen_values = true)]
     class: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
@@ -282,9 +286,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         mem_per_worker: options.mem_per_worker.unwrap_or(0),
         mem_fixed: options.mem_fixed.unwrap_or(0),
     };
+    let container_mem_mb = options.container_mem.unwrap_or(0);
     // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
     // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
-    let mem_declared = want.mem_fixed + want.mem_per_worker > 0;
+    // `--container-mem` also counts as declared memory when the server folds it into the host booking.
+    let client_mem_declared = want.mem_fixed + want.mem_per_worker > 0;
     // Ungoverned width: --off-cpus when given (capped at the machine), else the ceiling.
     let off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
     let key = options.key;
@@ -377,11 +383,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             AutostartOutcome::Failed(e) => Err(e),
         },
     };
-    let (stream, grant) = match conn {
+    let (stream, grant, cmem_host_mb) = match conn {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -397,6 +403,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 history::cap(&measured).map_or_else(String::new, |c| format!(" cap={c}")),
                 history::peak_mc(&measured).map_or_else(String::new, |mc| format!(" peak_mc={mc}")),
                 model_key(&history::model(&measured)),
+                if container_mem_mb > 0 {
+                    format!(" cmem={container_mem_mb}")
+                } else {
+                    String::new()
+                },
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -441,18 +452,19 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                                 said = Some(std::time::Instant::now());
                             }
                         }
-                        ["GRANT", c, m] => match (c.parse(), m.parse()) {
-                            (Ok(cpus), Ok(mem)) => {
+                        ["GRANT", ..] => match parse_grant_line(&line) {
+                            Some((grant, cmem_host_mb)) => {
                                 if said.is_some() {
                                     eprintln!(
-                                        "nicely: granted {cpus} cpu{} after {}",
-                                        snapshot::mem(mem),
+                                        "nicely: granted {} cpu{} after {}",
+                                        grant.cpus,
+                                        snapshot::mem(grant.mem.saturating_add(cmem_host_mb)),
                                         snapshot::dur(asked.elapsed().as_secs_f64())
                                     );
                                 }
-                                break 'ask (Some(s), Grant { cpus, mem });
+                                break 'ask (Some(s), grant, cmem_host_mb);
                             }
-                            _ => return refused(&line),
+                            None => return refused(&line),
                         },
                         _ => return refused(&line),
                     }
@@ -470,14 +482,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     cpus: off_cpus,
                     mem: want.mem_fixed + off_cpus * want.mem_per_worker,
                 },
+                0,
             )
         }
     };
     if std::env::var_os("NICELY_VERBOSE").is_some() {
-        eprintln!(
-            "nicely: granted {} CPUs, {} MB for {key:?}",
-            grant.cpus, grant.mem
-        );
+        if cmem_host_mb > 0 {
+            eprintln!(
+                "nicely: granted {} CPUs, {} MB (+ {} MB container) for {key:?}",
+                grant.cpus, grant.mem, cmem_host_mb
+            );
+        } else {
+            eprintln!(
+                "nicely: granted {} CPUs, {} MB for {key:?}",
+                grant.cpus, grant.mem
+            );
+        }
     }
 
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
@@ -509,11 +529,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let mut argv = substitute(cmd, &n, &mem);
     let unit = format!("nicely-{}", std::process::id());
     // The hard memory limit, MB; 0: none.
-    let cap = if mem_declared && grant.mem > 0 {
-        cap_mb(grant.mem)
-    } else {
-        0
-    };
+    // On a Linux task slice, client processes and containers share the slice's MemoryMax, so the
+    // slice cap covers client grant + host-booked container memory (`cap_mb(client + cmem_host)`).
+    // Without a slice (macOS watchdog, or Linux without a slice), enforcement covers only the
+    // client's process tree while containers get their own `--memory` cap via
+    // `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(client)`.
+    let host_grant_mb = grant.mem.saturating_add(cmem_host_mb);
+    let slice_cap = hard_cap_mb(true, client_mem_declared, grant.mem, cmem_host_mb);
     // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
     // count alone, so a task may use cores that sit idle.
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
@@ -521,7 +543,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
     // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
     let slice = format!("nicely_{}.slice", std::process::id());
-    let sliced = scoped && start_slice(&slice, grant.cpus, cap, cpu_limit);
+    let sliced = scoped && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
+    let (cap, cap_grant_mb) = if sliced {
+        (slice_cap, host_grant_mb)
+    } else {
+        (
+            hard_cap_mb(false, client_mem_declared, grant.mem, cmem_host_mb),
+            grant.mem,
+        )
+    };
     if scoped {
         let mut pre: Vec<String> = ["systemd-run", "--user", "--scope", "-q", "--unit", &unit]
             .map(String::from)
@@ -571,9 +601,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     if !nested {
         if governed {
+            let container_cap = if container_mem_mb > 0 {
+                cap_mb(container_mem_mb)
+            } else {
+                cap
+            };
             c.env(
                 "NICELY_CONTAINER_ARGS",
-                container_args(sliced.then_some(slice.as_str()), cap, std::process::id()),
+                container_args(
+                    sliced.then_some(slice.as_str()),
+                    container_cap,
+                    std::process::id(),
+                ),
             );
         } else {
             c.env_remove("NICELY_CONTAINER_ARGS");
@@ -581,19 +620,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
 
     // Every 200 ms: the task's memory (Linux: its slice's memory.peak, containers in it included,
-    // else its scope's, which is gone with the scope; otherwise its process tree plus process group,
-    // phys_footprint on macOS). Without a cgroup this is also the enforcement: past the cap the whole
-    // task is killed. Its CPU time likewise: the slice's or scope's cpu.stat, else the tree's own
-    // plus reaped children's time.
+    // plus CMD's scope peak so folded --container-mem history stays client-only, else its scope's,
+    // which is gone with the scope; otherwise its process tree plus process group, phys_footprint
+    // on macOS). Without a cgroup this is also the enforcement: past the cap the whole task is
+    // killed. Its CPU time likewise: the slice's or scope's cpu.stat, else the tree's own plus
+    // reaped children's time.
     let peak = Arc::new(AtomicU64::new(0));
+    let scope_peak = Arc::new(AtomicU64::new(0));
     let cpu_ms = Arc::new(AtomicU64::new(0));
     let peak_mc = Arc::new(AtomicU64::new(0));
     let throttled_usec = Arc::new(AtomicU64::new(0));
     let throttled_seen = Arc::new(AtomicBool::new(false));
     let over = Arc::new(AtomicBool::new(false));
     let watch = {
-        let (peak, cpu_ms, peak_mc, throttled_usec, throttled_seen, over) = (
+        let (peak, scope_peak, cpu_ms, peak_mc, throttled_usec, throttled_seen, over) = (
             peak.clone(),
+            scope_peak.clone(),
             cpu_ms.clone(),
             peak_mc.clone(),
             throttled_usec.clone(),
@@ -601,6 +643,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             over.clone(),
         );
         let cg = cgroup(sliced);
+        let scope_cg = sliced.then(scope_cgroup);
         move |pgid: i32| {
             // From launch, not from when the sampler first gets a CPU: a startup burst counts.
             let mut window = PeakWindow::new(std::time::Instant::now());
@@ -612,6 +655,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                         if let Some(us) = thr {
                             throttled_usec.fetch_max(us, Relaxed);
                             throttled_seen.store(true, Relaxed);
+                        }
+                        if let Some(ref scg) = scope_cg {
+                            scope_peak.fetch_max(cgroup_mem_peak_mb(scg), Relaxed);
                         }
                         mb
                     } else {
@@ -705,11 +751,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             format!(">= {cap} MB")
         };
         eprintln!(
-            "nicely: killed, exceeded memory grant {} MB (cap {cap} MB, peak {shown})",
-            grant.mem
+            "nicely: killed, exceeded memory grant {cap_grant_mb} MB (cap {cap} MB, peak {shown})"
         );
         rc = if rc == 0 { 137 } else { rc };
-        up.send(&format!("OOM {} {cap} {}", grant.mem, peak.max(cap as u64)));
+        up.send(&format!(
+            "OOM {cap_grant_mb} {cap} {}",
+            peak.max(cap as u64)
+        ));
     }
     let reported_peak = if killed { peak.max(cap as u64) } else { peak };
     // The kernel's count for the reaped command and the descendants it waited for is exact, and
@@ -724,13 +772,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         up.send(&format!("THROTTLED_USEC {}", throttled_usec.load(Relaxed)));
     }
     up.send(&format!("EXIT {rc} {reported_peak}"));
-    // Killed at the cap, the real peak is unknown but higher: double what was seen (at least the
-    // cap) so the next run fits, instead of creeping up 25% per kill.
-    let mb = if killed {
-        peak.max(cap as u64) * 2
-    } else {
-        peak
-    };
+    let mb = history_peak_mb(
+        sliced,
+        cmem_host_mb,
+        peak,
+        scope_peak.load(Relaxed),
+        killed,
+        cap,
+        grant.mem,
+    );
     let workers = grant.cpus;
     history::record(
         &key,
@@ -895,25 +945,37 @@ fn start_timeout() -> Duration {
     Duration::from_secs(30)
 }
 
-/// Runs a probe command in its own process group with a strict wall deadline and 64 KiB output
-/// cap; does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
-pub(crate) fn run_bounded_probe(
+/// Outcome of a bounded subprocess probe, distinguishing wall-clock timeout from fast failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    Ok(String),
+    TimedOut,
+    Failed,
+}
+
+/// Runs a probe command in its own process group with a strict wall deadline and output cap;
+/// does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
+pub(crate) fn run_bounded_probe_outcome(
     mut cmd: Command,
     deadline: Instant,
     max_bytes: usize,
-) -> Option<String> {
+) -> ProbeOutcome {
     if Instant::now() >= deadline {
-        return None;
+        return ProbeOutcome::TimedOut;
     }
-    let mut child = cmd
+    let Ok(mut child) = cmd
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    else {
+        return ProbeOutcome::Failed;
+    };
     let pgid = child.id() as i32;
-    let stdout = child.stdout.take()?;
+    let Some(stdout) = child.stdout.take() else {
+        return ProbeOutcome::Failed;
+    };
     let fd = stdout.as_raw_fd();
     unsafe {
         let fl = libc::fcntl(fd, libc::F_GETFL);
@@ -942,10 +1004,15 @@ pub(crate) fn run_bounded_probe(
 
     let status = loop {
         drain_nonblock(fd, &mut out, &mut buf, &mut overflow);
-        if overflow || Instant::now() >= deadline {
+        if overflow {
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
             let _ = child.wait();
-            return None;
+            return ProbeOutcome::Failed;
+        }
+        if Instant::now() >= deadline {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = child.wait();
+            return ProbeOutcome::TimedOut;
         }
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -968,15 +1035,34 @@ pub(crate) fn run_bounded_probe(
             Err(_) => {
                 unsafe { libc::killpg(pgid, libc::SIGKILL) };
                 let _ = child.wait();
-                return None;
+                return ProbeOutcome::Failed;
             }
         }
     };
 
-    if overflow || !status.success() || Instant::now() > deadline {
-        return None;
+    if overflow || !status.success() {
+        return ProbeOutcome::Failed;
     }
-    String::from_utf8(out).ok()
+    if Instant::now() > deadline {
+        return ProbeOutcome::TimedOut;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => ProbeOutcome::Ok(s),
+        Err(_) => ProbeOutcome::Failed,
+    }
+}
+
+/// Runs a probe command in its own process group with a strict wall deadline and 64 KiB output
+/// cap; does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
+pub(crate) fn run_bounded_probe(
+    cmd: Command,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
+    match run_bounded_probe_outcome(cmd, deadline, max_bytes) {
+        ProbeOutcome::Ok(out) => Some(out),
+        ProbeOutcome::TimedOut | ProbeOutcome::Failed => None,
+    }
 }
 
 fn fnv1a_hash(s: &str) -> u64 {
@@ -1426,19 +1512,51 @@ fn reaped_cpu_ms() -> u64 {
     ms(ru.ru_utime) + ms(ru.ru_stime)
 }
 
+/// The cgroup directory of CMD's own scope: inside `nicely_<pid>.slice` when `sliced`, else under
+/// `app.slice`.
+fn task_scope_dir(cgroup_root: &Path, uid: u32, pid: i32, sliced: bool) -> PathBuf {
+    let slice = crate::runtime::sampler::task_slice_dir(cgroup_root, uid, pid);
+    let parent = if sliced {
+        slice
+    } else {
+        slice.with_file_name("app.slice")
+    };
+    parent.join(format!("nicely-{pid}.scope"))
+}
+
 /// The cgroup a task's usage is read from: its slice, else its scope.
 fn cgroup(sliced: bool) -> String {
     let uid = unsafe { libc::getuid() };
     let pid = std::process::id() as i32;
-    let slice = crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid);
     let dir = if sliced {
-        slice
+        crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid)
     } else {
-        slice
-            .with_file_name("app.slice")
-            .join(format!("nicely-{pid}.scope"))
+        task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, false)
     };
     dir.display().to_string()
+}
+
+/// The cgroup of CMD's own scope (excluding sibling container units in a task slice).
+fn scope_cgroup() -> String {
+    let uid = unsafe { libc::getuid() };
+    let pid = std::process::id() as i32;
+    task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, true)
+        .display()
+        .to_string()
+}
+
+/// A cgroup's memory high-water mark (MB): `memory.peak` (Linux 5.19+), falling back to
+/// `memory.current` when `memory.peak` is unavailable. Returns `0` if the cgroup does not exist.
+fn cgroup_mem_peak_mb(cg: &str) -> u64 {
+    let read_mb = |file: &str| {
+        std::fs::read_to_string(format!("{cg}/{file}"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|b| b >> 20)
+    };
+    read_mb("memory.peak")
+        .or_else(|| read_mb("memory.current"))
+        .unwrap_or(0)
 }
 
 /// A cgroup's CPU time (ms), memory high-water mark (MB), and `throttled_usec` so far.
@@ -1446,11 +1564,36 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     let stat = std::fs::read_to_string(format!("{cg}/cpu.stat")).ok();
     let ms = stat.as_deref().and_then(cpu_stat_ms);
     let throttled = stat.as_deref().and_then(cpu_stat_throttled_usec);
-    let mb = std::fs::read_to_string(format!("{cg}/memory.peak"))
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(0, |b| b >> 20);
+    let mb = cgroup_mem_peak_mb(cg);
     (ms.unwrap_or(0), mb, throttled)
+}
+
+/// Memory peak (MB) recorded in history for a completed run: the client's own when its container
+/// memory went to the host booking of a sliced run (the slice's peak includes the containers),
+/// else the observed peak. A killed run records at least twice the client's own cap
+/// (`cap_mb(client_mem)`), so the next run gets past it even when the sampler never saw the scope
+/// (gone once CMD exits).
+fn history_peak_mb(
+    sliced: bool,
+    cmem_host_mb: usize,
+    peak: u64,
+    scope_peak: u64,
+    killed: bool,
+    cap: usize,
+    client_mem: usize,
+) -> u64 {
+    if sliced && cmem_host_mb > 0 {
+        let client_cap = cap_mb(client_mem) as u64;
+        if killed {
+            scope_peak.max(client_cap) * 2
+        } else {
+            scope_peak
+        }
+    } else if killed {
+        peak.max(cap as u64) * 2
+    } else {
+        peak
+    }
 }
 
 /// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:
@@ -1538,6 +1681,52 @@ fn stale_slices<'a>(
                 .is_some_and(|pid| pid > 0 && !wrapper(pid))
         })
         .collect()
+}
+
+/// Parses `GRANT <cpus> <mem> [cmem_host=<MB> ...]` into `(Grant, cmem_host_mb)`.
+/// Unknown trailing key=value fields are ignored for additive wire compatibility.
+fn parse_grant_line(line: &str) -> Option<(Grant, usize)> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let ["GRANT", c, m, rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let cpus = c.parse().ok()?;
+    let mem = m.parse().ok()?;
+    let cmem_host_mb = rest
+        .iter()
+        .filter_map(|f| f.split_once('='))
+        .find_map(|(k, v)| (k == "cmem_host").then(|| v.parse::<usize>().ok())?)
+        .unwrap_or(0);
+    Some((Grant { cpus, mem }, cmem_host_mb))
+}
+
+/// Hard host memory cap (MB), or `0` when no memory was declared for the enforced domain.
+///
+/// - On a Linux task slice (`sliced == true`), the slice encloses both the client and its
+///   containers, so `--container-mem` counts as declared memory and the cap is
+///   `cap_mb(grant_mem + cmem_host_mb)`.
+/// - Without a slice (`sliced == false`: macOS watchdog, or Linux without a task slice), the cap
+///   enforces only the client's own process tree while containers get `--memory` via
+///   `NICELY_CONTAINER_ARGS`, so the client cap stays `cap_mb(grant_mem)` when client memory was
+///   declared (and `0` otherwise).
+fn hard_cap_mb(
+    sliced: bool,
+    client_mem_declared: bool,
+    grant_mem: usize,
+    cmem_host_mb: usize,
+) -> usize {
+    if sliced {
+        let host_grant_mb = grant_mem.saturating_add(cmem_host_mb);
+        if (client_mem_declared || cmem_host_mb > 0) && host_grant_mb > 0 {
+            cap_mb(host_grant_mb)
+        } else {
+            0
+        }
+    } else if client_mem_declared && grant_mem > 0 {
+        cap_mb(grant_mem)
+    } else {
+        0
+    }
 }
 
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's

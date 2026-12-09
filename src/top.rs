@@ -1207,7 +1207,7 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
 fn blocked_style(why: &str) -> Style {
     match why {
         "cpu" => Style::new().fg(WARN),
-        "mem" => Style::new().fg(Color::Magenta),
+        "mem" | "container_mem" => Style::new().fg(Color::Magenta),
         "reservation" => Style::new().fg(OURS),
         "backstop" => Style::new().fg(BAD).bold(),
         _ => dim(),
@@ -1611,6 +1611,9 @@ mod tests {
                 mem_avail: 14200,
                 mem_ceiling_cgroup: None,
                 mem_ceiling_mb: None,
+                container_budget_mb: None,
+                container_reserved_mb: None,
+                container_vm_mem_mb: None,
                 load1: 12.3,
                 psi_cpu: Some(4.0),
                 pressure: "psi 0%".into(),

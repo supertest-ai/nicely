@@ -323,6 +323,7 @@ pub fn convert_events_jsonl_to_trace(
     let mut mem_budget_mb: Option<usize> = None;
     let mut mem_ceiling_cgroup: Option<String> = None;
     let mut mem_ceiling_mb: Option<usize> = None;
+    let mut container_vm_mem_mb: Option<usize> = None;
     let mut reserve: Option<usize> = None;
     let mut feedback = false;
     let mut queue_aware_growth = false;
@@ -359,6 +360,10 @@ pub fn convert_events_jsonl_to_trace(
                     .map(str::to_string);
                 mem_ceiling_mb = v
                     .get("mem_ceiling_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize);
+                container_vm_mem_mb = v
+                    .get("container_vm_mem_mb")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
                 reserve = v
@@ -400,6 +405,7 @@ pub fn convert_events_jsonl_to_trace(
     cfg.queue_aware_growth = queue_aware_growth;
     cfg.mem_ceiling_cgroup = mem_ceiling_cgroup;
     cfg.mem_ceiling_mb = mem_ceiling_mb;
+    cfg.container_vm_mem_mb = container_vm_mem_mb;
     if let Some(r) = reserve {
         cfg.reserve = r;
     }
@@ -460,6 +466,10 @@ pub fn convert_events_jsonl_to_trace(
                     .unwrap_or(0) as usize;
             let mem_fixed =
                 ev.v.get("mem_fixed_mb")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as usize;
+            let container_mem_mb =
+                ev.v.get("container_mem_mb")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0) as usize;
             let class =
@@ -545,6 +555,7 @@ pub fn convert_events_jsonl_to_trace(
                         hist_peak_mc,
                         model: Vec::new(),
                         wait_updates: false,
+                        container_mem_mb,
                     })),
                 },
             ));
@@ -634,7 +645,12 @@ pub fn convert_events_jsonl_to_trace(
                         yielding_mc,
                         per_root: Vec::new(),
                         mem_avail_mb,
-                        mem_ceiling_mb: None,
+                        mem_ceiling_mb,
+                        container_vm_mem_mb: ev
+                            .v
+                            .get("container_vm_mem_mb")
+                            .and_then(|x| x.as_u64())
+                            .map(|x| x as usize),
                         mem_pressure,
                         pressure_label,
                         load1,
@@ -838,6 +854,7 @@ mod tests {
                         hist_peak_mc: None,
                         model: Vec::new(),
                         wait_updates: false,
+                        container_mem_mb: 0,
                     })),
                 },
             },
@@ -970,5 +987,60 @@ mod tests {
             assert!(report.invariant_violations.is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn events_jsonl_replay_keeps_host_budget_fixed_when_container_vm_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-2026-12.jsonl");
+        let lines = [
+            serde_json::json!({
+                "t": 1_700_000_000_000u64, "kind": "server_start",
+                "version": "0.8.12", "protocol": 1, "pid": 42, "sched": "group",
+                "charge_rule": "v1_peak", "feedback": false, "reserve": 1, "baseline": 0.0,
+                "mem_budget_mb": 12000,
+                "cpus_nominal": 8, "cpus_pool": 8, "pool_reason": "nominal",
+                "governed_share_floor": 4, "idle_exit_s": 600,
+                "shrink_dwell": 5, "grow_dwell": 15, "band": 2, "ema_alpha": 0.095
+            }),
+            serde_json::json!({
+                "t": 1_700_000_001_000u64, "kind": "sample",
+                "cpus_nominal": 8, "cpus_pool": 8, "mem_budget_mb": 12000,
+                "container_vm_mem_mb": 8192, "container_budget_mb": 6144, "container_reserved_mb": 0,
+                "cores_busy": 0.0, "cores_ours": 0.0, "cores_yielding": 0.0,
+                "mem_avail_mb": 16000, "mem_backstop": false, "load1": 0.5, "pressure": "normal"
+            }),
+            serde_json::json!({
+                "t": 1_700_000_005_000u64, "kind": "task",
+                "run": "r", "task": "a", "group": "g1", "class": "gate",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 7000,
+                "container_mem_mb": 2000,
+                "width": 1, "wait_ms": 0, "duration_ms": 3000, "start_ms": 1_700_000_002_000u64,
+                "est_ms": 3000, "cpu_ms": 1000, "exit": 0, "peak_mb": 500
+            }),
+        ];
+        let body: String = lines.iter().map(|v| format!("{v}\n")).collect();
+        std::fs::write(&ev_path, body).unwrap();
+
+        let (header, packets, truth) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        let (effects, report) =
+            run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
+        assert!(report.deterministic);
+        assert!(report.invariant_violations.is_empty(), "{report:?}");
+        // Host budget stays 12000 MB when VM appears, and the task books client 7000 + cmem 2000.
+        assert!(
+            effects.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    frame: crate::engine::wire::ServerFrame::GrantTask {
+                        mem_mb: 7_000,
+                        cmem_host_mb: 2_000,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "expected full 7000 MB client + 2000 MB cmem_host under fixed 12000 MB budget: {effects:?}"
+        );
     }
 }

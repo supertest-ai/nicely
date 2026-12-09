@@ -35,7 +35,7 @@ use crate::{events, identity, snapshot};
 use self::fifo::FifoManager;
 use self::http_status::StatusHttpServer;
 use self::replay::InputLogWriter;
-use self::sampler::{MemCeiling, Sampler};
+use self::sampler::{ContainerVmProbe, MemCeiling, Sampler};
 
 const MAX_BATCH: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -73,6 +73,11 @@ enum RuntimeMsg {
     Wire(WireKind),
 }
 
+enum SamplerMsg {
+    Sample(SampleJob),
+    ProbeContainerVm(OpId),
+}
+
 struct SampleJob {
     op: OpId,
     roots: Vec<SampleRoot>,
@@ -86,6 +91,7 @@ fn now_wall_ms() -> u64 {
 }
 
 /// Runs the nicely server event loop on `sock`.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     config: EngineConfig,
     sock: PathBuf,
@@ -94,6 +100,7 @@ pub fn serve(
     log_path: Option<PathBuf>,
     status_http: Option<SocketAddr>,
     ceiling: Option<MemCeiling>,
+    container_vm: ContainerVmProbe,
 ) -> Result<(), ServeError> {
     let _trace_file = trace_file::install();
 
@@ -169,19 +176,27 @@ pub fn serve(
     }
 
     // Dedicated sampler worker thread.
-    let (sample_tx, sample_rx) = mpsc::channel::<SampleJob>();
+    let (sample_tx, sample_rx) = mpsc::channel::<SamplerMsg>();
     {
         let wire_tx = wire_tx.clone();
         thread::spawn(move || {
-            let mut sampler = Sampler::new(ceiling);
-            for SampleJob {
-                op,
-                roots,
-                run_pids,
-            } in sample_rx
-            {
-                let sample = sampler.sample(&roots, &run_pids);
-                if wire_tx.send(WireKind::Sampled { op, sample }).is_err() {
+            let mut sampler = Sampler::new(ceiling, container_vm);
+            for msg in sample_rx {
+                let wk = match msg {
+                    SamplerMsg::Sample(SampleJob {
+                        op,
+                        roots,
+                        run_pids,
+                    }) => {
+                        let sample = sampler.sample(&roots, &run_pids);
+                        WireKind::Sampled { op, sample }
+                    }
+                    SamplerMsg::ProbeContainerVm(op) => {
+                        let vm_mem_mb = sampler.probe_container_vm();
+                        WireKind::ContainerVmProbed { op, vm_mem_mb }
+                    }
+                };
+                if wire_tx.send(wk).is_err() {
                     return;
                 }
             }
@@ -392,11 +407,14 @@ pub fn serve(
                     snapshot_roots,
                     run_pids,
                 } => {
-                    let _ = sample_tx.send(SampleJob {
+                    let _ = sample_tx.send(SamplerMsg::Sample(SampleJob {
                         op,
                         roots: snapshot_roots,
                         run_pids,
-                    });
+                    }));
+                }
+                Effect::ProbeContainerVm { op } => {
+                    let _ = sample_tx.send(SamplerMsg::ProbeContainerVm(op));
                 }
                 Effect::Record { record } => {
                     append_event_record(&state_dir, &record);
@@ -540,6 +558,7 @@ fn effect_name(eff: &Effect) -> &'static str {
         Effect::CancelTaker { .. } => "cancel_taker",
         Effect::RemoveFifo { .. } => "remove_fifo",
         Effect::SampleMachine { .. } => "sample_machine",
+        Effect::ProbeContainerVm { .. } => "probe_container_vm",
         Effect::Record { .. } => "record",
         Effect::DebugLog { .. } => "debug_log",
         Effect::Publish { .. } => "publish",

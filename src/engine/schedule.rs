@@ -70,6 +70,8 @@ pub struct HeadView {
 pub struct PlannedTaskAdmit {
     pub task: TaskId,
     pub grant: Grant,
+    pub cmem_host_mb: usize,
+    pub cmem_vm_mb: usize,
     pub charge_mc: u64,
     pub ctx: GrantContext,
     pub ahead_of: Option<QueueId>,
@@ -139,10 +141,17 @@ pub struct SchedulePlan {
 /// Committed transitions produced by `commit_plan`, consumed by Layer 4 to emit effects.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommitDelta {
-    pub granted_tasks: Vec<(ConnId, TaskId, Grant, Option<QueueId>)>,
+    pub granted_tasks: Vec<(ConnId, TaskId, Grant, usize, Option<QueueId>)>,
     pub make_fifos: Vec<(OpId, LeaseId, usize)>,
     pub take_tokens: Vec<(OpId, LeaseId, usize)>,
     pub put_tokens: Vec<(OpId, LeaseId, usize)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SimRoom {
+    pub free_mc: i64,
+    pub free_mem: usize,
+    pub reserved_cmem: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -152,6 +161,32 @@ struct Guard {
     spare_mem: usize,
     unused_mc: u64,
     unused_mem: usize,
+    spare_cmem: usize,
+}
+
+/// True when `t` does not need to wait on the initial lazy `docker info` probe.
+pub(super) fn container_vm_ready(w: &WorldState, t: &TaskState) -> bool {
+    t.want.container_mem_mb == 0 || w.container_vm_probed
+}
+
+/// True if `cmem` MB of container memory fits alongside `reserved_cmem` MB under `budget_mb`.
+pub(crate) fn container_mem_fits(
+    budget_mb: Option<usize>,
+    reserved_cmem: usize,
+    cmem: usize,
+) -> bool {
+    let Some(budget) = budget_mb else {
+        return true;
+    };
+    if cmem == 0 {
+        return true;
+    }
+    if cmem > budget {
+        // Lone oversize task runs alone so the queue can't deadlock.
+        reserved_cmem == 0
+    } else {
+        reserved_cmem.saturating_add(cmem) <= budget
+    }
 }
 
 fn task_run_id(t: &TaskState) -> RunId {
@@ -404,6 +439,7 @@ fn task_decide_input(
     } else {
         0
     };
+    let cmem_host_mb = t.want.container_mem_mb;
     DecideInput {
         want: t.want.want,
         policy,
@@ -419,6 +455,7 @@ fn task_decide_input(
         hist_peak_mc: t.want.hist_peak_mc,
         guard_cpu_mc: guard.map(|g| g.0),
         guard_mem_mb: guard.map(|g| g.1),
+        cmem_host_mb,
     }
 }
 
@@ -430,9 +467,16 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
     };
     let free_cpu = w.free_mc();
     let free_mem = w.free_mem_mb();
+    let container_budget = w.container_budget_mb();
+    let reserved_cmem = w.reserved_container_mem_mb();
     w.tasks
         .values()
-        .filter(|t| t.grant.is_none() && !t.done)
+        .filter(|t| {
+            t.grant.is_none()
+                && !t.done
+                && container_vm_ready(w, t)
+                && container_mem_fits(container_budget, reserved_cmem, w.cmem_vm_for(t))
+        })
         .any(|t| {
             let mut input = task_decide_input(w, t, policy, free_cpu, free_mem, 0, None);
             if pool::decide_mc(&input).is_some() {
@@ -459,6 +503,7 @@ struct RunningEnd {
     id: u64,
     charge_mc: u64,
     mem_mb: usize,
+    cmem_mb: usize,
 }
 
 fn build_grant_ctx(
@@ -493,9 +538,11 @@ fn build_grant_ctx(
 fn shortfall_for_task(
     w: &WorldState,
     t: &TaskState,
-    need: Grant,
+    need_cpus: usize,
+    need_host_mem: usize,
     free_mc: i64,
     free_mem_mb: usize,
+    reserved_cmem: usize,
 ) -> Option<(BlockReason, String)> {
     let credit_mc = if t.want.class == PriorityClass::Interactive {
         w.reserve_mc()
@@ -503,7 +550,7 @@ fn shortfall_for_task(
         0
     };
     let avail_mc = (free_mc + credit_mc).max(0) as u64;
-    let need_mc = pool::charge_mc(need.cpus, t.want.hist_peak_mc, w.config.charge_rule);
+    let need_mc = pool::charge_mc(need_cpus, t.want.hist_peak_mc, w.config.charge_rule);
     if need_mc > avail_mc {
         let free_cpus = (avail_mc / 1000) as usize;
         let shrunk = w.config.cpus_nominal.saturating_sub(w.pool_cpus);
@@ -512,30 +559,49 @@ fn shortfall_for_task(
             (
                 BlockReason::Backstop,
                 format!(
-                    "needs {} CPUs, {free_cpus} free: CPU feedback shrank the pool {} -> {}",
-                    need.cpus, w.config.cpus_nominal, w.pool_cpus
+                    "needs {need_cpus} CPUs, {free_cpus} free: CPU feedback shrank the pool {} -> {}",
+                    w.config.cpus_nominal, w.pool_cpus
                 ),
             )
         } else {
             (
                 BlockReason::Cpu,
-                format!("needs {} CPUs, {free_cpus} free", need.cpus),
+                format!("needs {need_cpus} CPUs, {free_cpus} free"),
             )
         });
     }
-    if need.mem > free_mem_mb {
+    if need_host_mem > free_mem_mb {
         return Some(if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
             (
                 BlockReason::Backstop,
-                format!(
-                    "needs {} MB: memory pressure, no new memory grants",
-                    need.mem
-                ),
+                format!("needs {need_host_mem} MB: memory pressure, no new memory grants"),
             )
         } else {
             (
                 BlockReason::Mem,
-                format!("needs {} MB, {free_mem_mb} free", need.mem),
+                format!("needs {need_host_mem} MB, {free_mem_mb} free"),
+            )
+        });
+    }
+    let cmem = t.want.container_mem_mb;
+    if cmem > 0 && !w.container_vm_probed {
+        return Some((BlockReason::ContainerMem, "probing Docker VM memory".into()));
+    }
+    if let Some(container_budget) = w.container_budget_mb()
+        && !container_mem_fits(Some(container_budget), reserved_cmem, cmem)
+    {
+        let cfree = container_budget.saturating_sub(reserved_cmem);
+        return Some(if cmem > container_budget {
+            (
+                BlockReason::ContainerMem,
+                format!(
+                    "needs {cmem} MB container mem (exceeds {container_budget} MB container budget; waiting for other container tasks)"
+                ),
+            )
+        } else {
+            (
+                BlockReason::ContainerMem,
+                format!("needs {cmem} MB container mem, {cfree} free of {container_budget} MB"),
             )
         });
     }
@@ -567,8 +633,11 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let targets = compute_lease_targets(w, &queue);
 
     // Track simulated free capacity as we plan admissions within this step.
-    let mut sim_free_mc = w.free_mc();
-    let mut sim_free_mem = w.free_mem_mb();
+    let mut room = SimRoom {
+        free_mc: w.free_mc(),
+        free_mem: w.free_mem_mb(),
+        reserved_cmem: w.reserved_container_mem_mb(),
+    };
 
     // ------------------------------------------------------------------
     // Sub-pass 0a: Queue-first settlement of taken bytes (ADR §3 P1 #3).
@@ -594,7 +663,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                         from: owner_lid,
                         n: refund_toks,
                     });
-                    sim_free_mc += (refund_toks as i64) * 1000;
+                    room.free_mc += (refund_toks as i64) * 1000;
                 }
             }
             continue;
@@ -610,7 +679,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                         from: owner_lid,
                         n: excess,
                     });
-                    sim_free_mc += (excess as i64) * 1000;
+                    room.free_mc += (excess as i64) * 1000;
                     to_child -= excess;
                 }
             }
@@ -644,7 +713,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                                     from: owner_lid,
                                     n: rem,
                                 });
-                                sim_free_mc += (rem as i64) * 1000;
+                                room.free_mc += (rem as i64) * 1000;
                             }
                         }
                     } else if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
@@ -657,7 +726,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                             from: owner_lid,
                             n: to_child,
                         });
-                        sim_free_mc += (to_child as i64) * 1000;
+                        room.free_mc += (to_child as i64) * 1000;
                     }
                 }
                 TakePurpose::FundChildImplicit { child } => {
@@ -680,7 +749,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                                     from: owner_lid,
                                     n: rem,
                                 });
-                                sim_free_mc += (rem as i64) * 1000;
+                                room.free_mc += (rem as i64) * 1000;
                             }
                         }
                     } else if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
@@ -693,7 +762,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                             from: owner_lid,
                             n: to_child,
                         });
-                        sim_free_mc += (to_child as i64) * 1000;
+                        room.free_mc += (to_child as i64) * 1000;
                     }
                 }
                 TakePurpose::RestoreToOwner => {
@@ -801,7 +870,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             let new_lent_total = (grant.cpus - remaining_slots) + give;
             let needed_charge = ((new_lent_total as u64) * 1000).min((grant.cpus as u64) * 1000);
             if needed_charge > simulated_task_charge {
-                sim_free_mc -= (needed_charge - simulated_task_charge) as i64;
+                room.free_mc -= (needed_charge - simulated_task_charge) as i64;
                 simulated_task_charge = needed_charge;
             }
             remaining_slots -= give;
@@ -870,33 +939,17 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let mut grow_cap_mc: Option<u64> = None; // None = unlimited (no blocked head); Some(c) = cap.
     match w.config.sched {
         SchedMode::Fifo => {
-            plan_fifo_walk(
-                w,
-                &queue,
-                &targets,
-                &mut sim_free_mc,
-                &mut sim_free_mem,
-                &mut plan,
-                &mut grow_cap_mc,
-            );
+            plan_fifo_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
         }
         SchedMode::Easy | SchedMode::Group => {
-            plan_easy_walk(
-                w,
-                &queue,
-                &targets,
-                &mut sim_free_mc,
-                &mut sim_free_mem,
-                &mut plan,
-                &mut grow_cap_mc,
-            );
+            plan_easy_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
         }
     }
 
     // ------------------------------------------------------------------
     // Sub-pass 3: Grow (already-running root leases only, after queue walk, respecting head cap).
     // ------------------------------------------------------------------
-    let mut grow_room_mc = sim_free_mc.max(0) as u64;
+    let mut grow_room_mc = room.free_mc.max(0) as u64;
     if let Some(cap) = grow_cap_mc {
         grow_room_mc = grow_room_mc.min(cap);
     }
@@ -1014,6 +1067,8 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
     for adm in &plan.task_admits {
         if let Some(t) = w.tasks.get_mut(&adm.task) {
             t.grant = Some(adm.grant);
+            t.cmem_host_mb = adm.cmem_host_mb;
+            t.cmem_vm_mb = adm.cmem_vm_mb;
             t.charge_mc = adm.charge_mc;
             t.start_mono_ms = Some(now);
             t.grant_ctx = Some(adm.ctx.clone());
@@ -1022,7 +1077,7 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             let conn = t.conn;
             cdelta
                 .granted_tasks
-                .push((conn, adm.task, adm.grant, adm.ahead_of));
+                .push((conn, adm.task, adm.grant, adm.cmem_host_mb, adm.ahead_of));
         }
         // Clear any `past_head` on other running tasks that referenced this newly started task.
         for other in w.tasks.values_mut() {

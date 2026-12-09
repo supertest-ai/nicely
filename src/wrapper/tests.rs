@@ -718,3 +718,114 @@ fn container_args_use_the_slice_when_there_is_one_and_a_declared_memory_cap_othe
     );
     assert_eq!(container_args(None, 0, 42), "--label=nicely.task=42");
 }
+
+#[test]
+fn history_uses_recorded_client_peak_to_size_next_run() {
+    let run = history::parse("1 1500 5000 1200 1000").unwrap();
+    assert_eq!(
+        (run.workers, run.mb, run.dur_ms, run.cpu_ms, run.peak_mc),
+        (1, 1500, 5000, Some(1200), Some(1000))
+    );
+    let killed = history::parse("2 350 killed").unwrap();
+    assert_eq!((killed.mb, killed.killed), (350, true));
+
+    // A 1500 MB recorded client peak charges ceil(1500 * 1.25) = 1875 MB on the next run.
+    let declared_none = Want {
+        cpu_min: 1,
+        cpu_max: 1,
+        mem_per_worker: 0,
+        mem_fixed: 0,
+    };
+    let (next, est) = sized(declared_none, &[run]);
+    assert_eq!(est, Some(1875));
+    assert_eq!(next.mem_fixed, 1875);
+
+    // Per-worker mode uses the recorded client peak directly: 600 / 2 * 1.25 = 375 MB/worker.
+    let per_worker = history::parse("2 600 5000 1200 1000").unwrap();
+    assert_eq!(history::estimate(&[per_worker], 0, 200, 4), Some(375));
+}
+
+#[test]
+fn scope_peak_helpers_locate_scope_read_peak_with_current_fallback_and_choose_history_mb() {
+    let root = Path::new("/sys/fs/cgroup");
+    assert_eq!(
+        task_scope_dir(root, 1000, 42, true),
+        PathBuf::from(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/nicely_42.slice/nicely-42.scope"
+        )
+    );
+    assert_eq!(
+        task_scope_dir(root, 1000, 42, false),
+        PathBuf::from(
+            "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/nicely-42.scope"
+        )
+    );
+
+    // cgroup_mem_peak_mb prefers memory.peak, falls back to memory.current, and returns 0 if absent.
+    let dir = tempfile::tempdir().unwrap();
+    let cg = dir.path().display().to_string();
+    assert_eq!(cgroup_mem_peak_mb(&cg), 0);
+    std::fs::write(
+        dir.path().join("memory.current"),
+        format!("{}\n", 80u64 << 20),
+    )
+    .unwrap();
+    assert_eq!(cgroup_mem_peak_mb(&cg), 80);
+    std::fs::write(
+        dir.path().join("memory.peak"),
+        format!("{}\n", 120u64 << 20),
+    )
+    .unwrap();
+    assert_eq!(cgroup_mem_peak_mb(&cg), 120);
+
+    // Sliced run with folded cmem_host > 0 writes CMD's scope peak to history (excluding containers).
+    assert_eq!(history_peak_mb(true, 300, 380, 80, false, 600, 200), 80);
+    // Container memory never counts as the client's: `--mem 1G --container-mem 8G` killed at the
+    // combined cap records twice the client's own cap (1536 MB), not the containers' share.
+    assert_eq!(
+        history_peak_mb(true, 8192, 13824, 80, true, 13824, 1024),
+        3072
+    );
+    // No client memory granted: still a nonzero floor (the cap's 256 MB minimum headroom).
+    assert_eq!(history_peak_mb(true, 8192, 12288, 0, true, 12288, 0), 512);
+    // Non-sliced run with folded cmem_host > 0 keeps full process-tree peak (already client-only).
+    assert_eq!(history_peak_mb(false, 2048, 1500, 0, false, 3072, 0), 1500);
+    // Sliced run without folded cmem_host (cmem_host == 0) keeps the slice peak so undeclared
+    // containers still count via history.
+    assert_eq!(history_peak_mb(true, 0, 500, 80, false, 750, 500), 500);
+    assert_eq!(history_peak_mb(true, 0, 500, 80, true, 750, 500), 1500);
+}
+
+#[test]
+fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
+    assert_eq!(
+        parse_grant_line("GRANT 4 1200\n"),
+        Some((Grant { cpus: 4, mem: 1200 }, 0))
+    );
+    assert_eq!(
+        parse_grant_line("GRANT 4 1200 cmem_host=300\n"),
+        Some((Grant { cpus: 4, mem: 1200 }, 300))
+    );
+    assert_eq!(
+        parse_grant_line("GRANT 4 1200 future=1 cmem_host=300\n"),
+        Some((Grant { cpus: 4, mem: 1200 }, 300))
+    );
+    assert_eq!(parse_grant_line("ERR bad\n"), None);
+
+    // Linux task slice (`sliced = true`): slice encloses client + containers, so --container-mem
+    // counts as declared memory and the cap is cap_mb(grant_mem + cmem_host).
+    assert_eq!(hard_cap_mb(true, false, 500, 0), 0);
+    assert_eq!(hard_cap_mb(true, true, 100, 0), cap_mb(100));
+    assert_eq!(hard_cap_mb(true, true, 100, 300), cap_mb(400));
+    assert_eq!(hard_cap_mb(true, false, 0, 300), cap_mb(300));
+    assert_eq!(hard_cap_mb(true, false, 100, 300), cap_mb(400));
+
+    // Non-sliced (`sliced = false`: macOS watchdog, or Linux without a slice): enforcement covers
+    // only the client's process tree while containers get `--memory` via NICELY_CONTAINER_ARGS,
+    // so the client cap stays cap_mb(grant_mem) when client memory was declared, and 0 otherwise.
+    assert_eq!(hard_cap_mb(false, false, 500, 0), 0);
+    assert_eq!(hard_cap_mb(false, true, 100, 0), cap_mb(100));
+    assert_eq!(hard_cap_mb(false, true, 100, 300), cap_mb(100));
+    assert_eq!(hard_cap_mb(false, false, 0, 300), 0);
+    assert_eq!(hard_cap_mb(false, false, 100, 300), 0);
+}

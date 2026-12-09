@@ -18,19 +18,25 @@ struct Env {
 
 impl Env {
     fn new(tag: &str, serve_args: &[&str]) -> Env {
+        Self::new_with_env(tag, serve_args, &[])
+    }
+
+    fn new_with_env(tag: &str, serve_args: &[&str], extra_env: &[(&str, &str)]) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("ne-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(NICELY)
-            .arg("serve")
+        let mut cmd = Command::new(NICELY);
+        cmd.arg("serve")
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
             .env("NICELY_TEST_MACHINE", MACHINE)
-            .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(fs::File::create(dir.join("server.stderr")).unwrap());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let server = cmd.spawn().unwrap();
         let e = Env { dir, server };
         until(10, "the server listens", || e.dir.join("s").exists());
         e
@@ -635,4 +641,344 @@ fn the_last_sched_flag_sets_the_mode_the_server_runs_and_records() {
     until(30, "server_start", || !e.records("server_start").is_empty());
     let s = &e.records("server_start")[0];
     assert_eq!(s["sched"], "fifo", "{s}");
+}
+
+fn write_fake_docker(dir: &std::path::Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("fake-docker");
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let probe_marker = script_dir.path().join("probe-ran");
+    // 4 GiB Linux VM -> container budget = 3/4 * 4096 = 3072 MB.
+    // Default host budget on 16000 MB machine stays 3/4 * 16000 = 12000 MB (no VM deduction).
+    let fake_docker = write_fake_docker(
+        script_dir.path(),
+        &format!(
+            "#!/bin/sh\ntouch \"{}\"\nif [ \"$1\" = \"info\" ] && [ \"$2\" = \"--format\" ]; then\n  echo \"4294967296 linux\"\n  exit 0\nfi\nexit 1\n",
+            probe_marker.display()
+        ),
+    );
+    let docker_str = fake_docker.to_string_lossy().into_owned();
+    let e = Env::new_with_env(
+        "cbudget",
+        &["--pool", "8", "--sched", "easy"],
+        &[("NICELY_TEST_DOCKER", &docker_str)],
+    );
+
+    // Before any --container-mem task: probe has NOT run, host budget equals the no-docker
+    // default (12000 MB), and status/events omit all container fields.
+    let st = e.status();
+    assert_eq!(st["mem_budget_mb"], 12_000, "{st}");
+    assert!(st.get("container_vm_mem_mb").is_none(), "{st}");
+    assert!(st.get("container_budget_mb").is_none(), "{st}");
+    assert!(st.get("container_reserved_mb").is_none(), "{st}");
+    assert!(
+        !probe_marker.exists(),
+        "docker info probe must not run at server start before any --container-mem task"
+    );
+
+    // Run an ordinary task (no --container-mem) and wait for server_start + sample.
+    let plain = e
+        .nicely(&[
+            "--cpus", "1", "--mem", "500M", "--key", "plain", "--", "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+
+    until(
+        30,
+        "server_start and initial sample without container fields",
+        || !e.records("server_start").is_empty() && !e.records("sample").is_empty(),
+    );
+    assert!(
+        !probe_marker.exists(),
+        "docker info probe must not run for ordinary tasks without --container-mem"
+    );
+    let sstart = &e.records("server_start")[0];
+    assert_eq!(sstart["mem_budget_mb"], 12_000, "{sstart}");
+    assert!(sstart.get("container_vm_mem_mb").is_none(), "{sstart}");
+    assert!(sstart.get("container_budget_mb").is_none(), "{sstart}");
+    assert!(sstart.get("container_reserved_mb").is_none(), "{sstart}");
+    let sample0 = &e.records("sample")[0];
+    assert_eq!(sample0["mem_budget_mb"], 12_000, "{sample0}");
+    assert!(sample0.get("container_vm_mem_mb").is_none(), "{sample0}");
+    assert!(sample0.get("container_budget_mb").is_none(), "{sample0}");
+    assert!(sample0.get("container_reserved_mb").is_none(), "{sample0}");
+
+    // First --container-mem task triggers the probe, activates the VM budget, and books BOTH
+    // host (500 + 2048 = 2548 MB) and VM (2048 MB) budgets while host budget stays 12000 MB.
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "500M",
+            "--container-mem",
+            "2G",
+            "--key",
+            "cmem-first",
+            "--",
+            "sh",
+            "-c",
+            "while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(
+        30,
+        "first cmem task runs and books both host and VM",
+        || {
+            let s = e.status();
+            s["running"].as_array().is_some_and(|r| r.len() == 1)
+                && s["container_reserved_mb"] == 2048
+                && s["mem_reserved_mb"] == 2548
+        },
+    );
+    assert!(
+        probe_marker.exists(),
+        "first --container-mem task must trigger the docker info probe"
+    );
+    let st_active = e.status();
+    assert_eq!(st_active["mem_budget_mb"], 12_000, "{st_active}");
+    assert_eq!(st_active["container_vm_mem_mb"], 4096, "{st_active}");
+    assert_eq!(st_active["container_budget_mb"], 3072, "{st_active}");
+    assert_eq!(st_active["container_reserved_mb"], 2048, "{st_active}");
+    assert_eq!(st_active["mem_reserved_mb"], 2548, "{st_active}");
+
+    let status_text = Command::new(NICELY)
+        .arg("status")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&status_text.stdout);
+    assert!(text.contains("container_budget_mb=3072"), "{text}");
+    assert!(text.contains("container_reserved_mb=2048"), "{text}");
+    assert!(text.contains("container_vm_mem_mb=4096"), "{text}");
+
+    // Second task fits host (2548 + 2548 = 5096 <= 12000) but exceeds VM (2048 + 2048 > 3072),
+    // so it serialises with blocked=container_mem.
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "500M",
+            "--container-mem",
+            "2G",
+            "--key",
+            "cmem-second",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "second cmem task queued on container_mem", || {
+        e.status()["queue"].as_array().is_some_and(|q| {
+            q.iter()
+                .any(|t| t["task"] == "cmem-second" && t["blocked"] == "container_mem")
+        })
+    });
+
+    let queued = Instant::now();
+    until(30, "measurable container_mem wait", || {
+        queued.elapsed() > Duration::from_millis(250)
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+
+    assert!(first.wait_with_output().unwrap().status.success());
+    assert!(second.wait_with_output().unwrap().status.success());
+
+    let t1 = e.task("cmem-first");
+    assert_eq!(t1["container_mem_mb"], 2048, "{t1}");
+    assert_eq!(t1["container_mem_host_mb"], 2048, "{t1}");
+    let t2 = e.task("cmem-second");
+    assert_eq!(t2["container_mem_mb"], 2048, "{t2}");
+    assert_eq!(t2["container_mem_host_mb"], 2048, "{t2}");
+    assert!(
+        t2["wait_by"]["container_mem"].as_u64().unwrap_or(0) >= 200,
+        "expected wait_by.container_mem > 0: {t2}"
+    );
+    assert!(
+        t2["wait_by"].get("mem").is_none(),
+        "VM-bound task must wait on container_mem, not host mem: {t2}"
+    );
+}
+
+#[test]
+fn vm_host_serialises_when_cmem_tasks_fit_vm_but_exceed_host_budget() {
+    let script_dir = tempfile::tempdir().unwrap();
+    // 8 GiB VM -> container budget = 6144 MB; explicit host budget = 4000 MB.
+    let fake_docker =
+        write_fake_docker(script_dir.path(), "#!/bin/sh\necho \"8589934592 linux\"\n");
+    let docker_str = fake_docker.to_string_lossy().into_owned();
+    let e = Env::new_with_env(
+        "cbudget-host-tight",
+        &["--pool", "8", "--sched", "easy", "--mem-budget", "4000"],
+        &[("NICELY_TEST_DOCKER", &docker_str)],
+    );
+
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "500M",
+            "--container-mem",
+            "2G",
+            "--key",
+            "host-tight-1",
+            "--",
+            "sh",
+            "-c",
+            "while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "first task runs on host+VM", || {
+        let s = e.status();
+        s["running"].as_array().is_some_and(|r| r.len() == 1)
+            && s["mem_reserved_mb"] == 2548
+            && s["container_reserved_mb"] == 2048
+    });
+
+    // Second task fits VM (2048 + 2048 = 4096 <= 6144) but exceeds host (2548 + 2548 = 5096 > 4000),
+    // so it serialises with blocked=mem.
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "500M",
+            "--container-mem",
+            "2G",
+            "--key",
+            "host-tight-2",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "second task queued on host mem", || {
+        e.status()["queue"].as_array().is_some_and(|q| {
+            q.iter()
+                .any(|t| t["task"] == "host-tight-2" && t["blocked"] == "mem")
+        })
+    });
+
+    let queued = Instant::now();
+    until(30, "measurable host mem wait", || {
+        queued.elapsed() > Duration::from_millis(250)
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+
+    assert!(first.wait_with_output().unwrap().status.success());
+    assert!(second.wait_with_output().unwrap().status.success());
+
+    let t2 = e.task("host-tight-2");
+    assert_eq!(t2["container_mem_mb"], 2048, "{t2}");
+    assert_eq!(t2["container_mem_host_mb"], 2048, "{t2}");
+    assert!(
+        t2["wait_by"]["mem"].as_u64().unwrap_or(0) >= 200,
+        "expected wait_by.mem > 0 when host budget is tighter than VM: {t2}"
+    );
+    assert!(
+        t2["wait_by"].get("container_mem").is_none(),
+        "host-bound task must wait on mem, not container_mem: {t2}"
+    );
+}
+
+#[test]
+fn unavailable_docker_disables_container_budget_and_logs_once() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let probe_marker = script_dir.path().join("probe-ran");
+    let fake_docker = write_fake_docker(
+        script_dir.path(),
+        &format!("#!/bin/sh\ntouch \"{}\"\nexit 1\n", probe_marker.display()),
+    );
+    let docker_str = fake_docker.to_string_lossy().into_owned();
+    let e = Env::new_with_env(
+        "cbudget-off",
+        &["--pool", "4"],
+        &[("NICELY_TEST_DOCKER", &docker_str)],
+    );
+
+    let st = e.status();
+    assert_eq!(st["mem_budget_mb"], 12_000, "{st}");
+    assert!(st.get("container_budget_mb").is_none(), "{st}");
+    assert!(st.get("container_reserved_mb").is_none(), "{st}");
+    assert!(st.get("container_vm_mem_mb").is_none(), "{st}");
+    assert!(
+        !probe_marker.exists(),
+        "unavailable docker must not be probed before any --container-mem task"
+    );
+
+    // Without a container budget, --container-mem books the host memory budget (default
+    // 12000 MB on the 16000 MB test machine), so two 8G tasks run serially blocked on `mem`.
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "8G",
+            "--key",
+            "cmem-off-1",
+            "--",
+            "sh",
+            "-c",
+            "while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "first task runs with host reservation", || {
+        let st = e.status();
+        st["running"].as_array().is_some_and(|r| r.len() == 1) && st["mem_reserved_mb"] == 8192
+    });
+    assert!(probe_marker.exists(), "first cmem task must trigger probe");
+    let stderr = fs::read_to_string(e.dir.join("server.stderr")).unwrap();
+    assert!(
+        stderr.contains("container budget off"),
+        "expected server log to report container budget off once: {stderr}"
+    );
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "8G",
+            "--key",
+            "cmem-off-2",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "second task queued on host mem", || {
+        e.status()["queue"].as_array().is_some_and(|q| {
+            q.iter()
+                .any(|t| t["task"] == "cmem-off-2" && t["blocked"] == "mem")
+        })
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(first.wait_with_output().unwrap().status.success());
+    assert!(second.wait_with_output().unwrap().status.success());
+
+    let t2 = e.task("cmem-off-2");
+    assert_eq!(t2["container_mem_mb"], 8192, "{t2}");
+    assert_eq!(t2["container_mem_host_mb"], 8192, "{t2}");
+    assert!(
+        t2["wait_by"].get("container_mem").is_none(),
+        "host-only cmem must wait on host mem, not container_mem: {t2}"
+    );
+    assert!(
+        t2["wait_by"]["mem"].as_u64().unwrap_or(0) > 0,
+        "expected wait_by.mem > 0 when cmem books host budget: {t2}"
+    );
 }

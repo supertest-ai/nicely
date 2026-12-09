@@ -281,3 +281,91 @@ fn shutdown_if_idle_releases_status_http_port_before_bye() {
     let _ = replacement.kill();
     let _ = replacement.wait();
 }
+
+#[test]
+fn http_status_reports_container_budget_only_after_first_container_mem_task() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Off: container_* fields omitted.
+    let plain = Env::new("cbudget-off", &[]);
+    let off = get_status(plain.addr);
+    assert!(off.get("container_budget_mb").is_none(), "{off}");
+    assert!(off.get("container_reserved_mb").is_none(), "{off}");
+    assert!(off.get("container_vm_mem_mb").is_none(), "{off}");
+    drop(plain);
+
+    // Fake docker present: before any --container-mem task, probe does not run and fields stay omitted.
+    let script_dir = tempfile::tempdir().unwrap();
+    let probe_marker = script_dir.path().join("probe-ran");
+    let fake_docker = script_dir.path().join("fake-docker");
+    fs::write(
+        &fake_docker,
+        format!(
+            "#!/bin/sh\ntouch \"{}\"\necho \"8589934592 linux\"\n",
+            probe_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dir = PathBuf::from("/tmp").join(format!("nh-cbudget-on-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let addr = free_loopback_addr();
+    let addr_s = addr.to_string();
+    let mut server = Command::new(NICELY)
+        .args(["serve", "--pool", "8", "--status-http", &addr_s])
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env("NICELY_TEST_DOCKER", &fake_docker)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("server unix socket", || dir.join("s").exists());
+    until("status http ready", || TcpStream::connect(addr).is_ok());
+
+    let before = get_status(addr);
+    assert_eq!(before["mem_budget_mb"], 12_000, "{before}");
+    assert!(before.get("container_vm_mem_mb").is_none(), "{before}");
+    assert!(before.get("container_budget_mb").is_none(), "{before}");
+    assert!(before.get("container_reserved_mb").is_none(), "{before}");
+    assert!(
+        !probe_marker.exists(),
+        "docker probe must not run before any --container-mem task"
+    );
+
+    // First --container-mem task triggers the probe and populates container_* fields.
+    let out = Command::new(NICELY)
+        .args(["--cpus", "1", "--container-mem", "1G", "--", "true"])
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("NICELY_CGROUP", "0")
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_CLASS")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(probe_marker.exists(), "first cmem task must run the probe");
+
+    // Wait for the server to process the finished task's disconnect and refresh the HTTP snapshot.
+    until("first cmem task completes on server", || {
+        let s = get_status(addr);
+        s["running"] == 0 && s["queued"] == 0
+    });
+    let on = get_status(addr);
+    assert_eq!(on["mem_budget_mb"], 12_000, "{on}");
+    assert_eq!(on["mem_reserved_mb"], 0, "{on}");
+    assert_eq!(on["container_vm_mem_mb"], 8192, "{on}");
+    assert_eq!(on["container_budget_mb"], 6144, "{on}");
+    assert_eq!(on["container_reserved_mb"], 0, "{on}");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -367,6 +367,7 @@ impl WorldState {
                         pgid: pg,
                         charge_mc: 0,
                         mem_mb: 0,
+                        container_mem_mb: 0,
                     },
                 );
                 cs.awaiting_kill = Some(kill_op);
@@ -426,6 +427,7 @@ impl WorldState {
                         pgid: pg,
                         charge_mc: 0,
                         mem_mb: 0,
+                        container_mem_mb: 0,
                     },
                 );
                 if let Some(l) = self.leases.get_mut(&lease)

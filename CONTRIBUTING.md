@@ -5,7 +5,7 @@
 The task-side syntax is **additive-only, forever**:
 
 ```
-nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
 ```
 
 and the placeholders `{cpus}`, `{workers}` and `{mem}` in CMD. It must keep working in two
