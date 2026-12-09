@@ -63,7 +63,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// "1.5G", "300M", "512K", or plain MB.
-fn size_mb(v: &str) -> Option<usize> {
+pub(crate) fn size_mb(v: &str) -> Option<usize> {
     let (num, mul) = match v.chars().last()? {
         'G' | 'g' => (&v[..v.len() - 1], 1024.0),
         'M' | 'm' => (&v[..v.len() - 1], 1.0),
