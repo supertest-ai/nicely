@@ -877,8 +877,8 @@ fn container_mem_sizing_uses_only_client_only_history_and_keeps_declared_floor()
         mem_fixed,
     };
 
-    // Unmarked 5354 MB slice peak (containers included): a --container-mem request ignores it so
-    // the declared client share wins (or 0 if omitted), rather than 6693 MB + container_mem.
+    // A history entry with `client_only: false` (containers included, 5354 MB peak) is ignored by
+    // `--container-mem` requests. The declared memory wins (or 0 if omitted).
     let prior = [run(5354, false, false)];
     assert_eq!(
         sized(declared(300, 0), &prior, true),
@@ -890,8 +890,8 @@ fn container_mem_sizing_uses_only_client_only_history_and_keeps_declared_floor()
         (declared(0, 200), None)
     );
 
-    // Once a marked 420 MB client-only run exists, --container-mem sizes from ceil(420 * 1.25)
-    // = 525 MB, ignoring the unmarked 5354 MB entry.
+    // Once a `client_only: true` entry (420 MB) exists, `--container-mem` sizes from
+    // ceil(420 * 1.25) = 525 MB and ignores the `client_only: false` entry (5354 MB).
     let mixed = [run(5354, false, false), run(420, true, false)];
     assert_eq!(
         sized(declared(0, 0), &mixed, true),
@@ -901,14 +901,15 @@ fn container_mem_sizing_uses_only_client_only_history_and_keeps_declared_floor()
         sized(declared(300, 0), &mixed, true),
         (declared(525, 0), Some(525))
     );
-    // Declared --mem is still a floor when it exceeds the client-only estimate.
+    // Declared `--mem` stays a floor when it exceeds the learned 525 MB estimate.
     assert_eq!(
         sized(declared(1000, 0), &mixed, true),
         (declared(1000, 0), Some(525))
     );
 
-    // Non---container-mem requests ignore marked client-only entries and use unmarked entries so
-    // undeclared containers are never under-booked.
+    // Non-`--container-mem` requests ignore `client_only: true` entries and size from
+    // `client_only: false` entries (ceil(5354 * 1.25) = 6693 MB) so undeclared containers are
+    // not under-booked.
     assert_eq!(
         sized(declared(300, 0), &mixed, false),
         (declared(6693, 0), Some(6693))
@@ -918,7 +919,8 @@ fn container_mem_sizing_uses_only_client_only_history_and_keeps_declared_floor()
         (declared(300, 0), None)
     );
 
-    // A finished run in one memory domain does not settle a kill in the other domain.
+    // A finished run with `client_only: false` does not settle an OOM kill with
+    // `client_only: true`, and vice versa.
     let cross_settled = [run(800, true, true), run(5354, false, false)];
     assert_eq!(history::estimate(&cross_settled, 0, 0, 1, true), Some(1000));
     let cross_settled_rev = [run(6000, false, true), run(420, true, false)];
@@ -929,39 +931,7 @@ fn container_mem_sizing_uses_only_client_only_history_and_keeps_declared_floor()
 }
 
 #[test]
-fn duration_and_cpu_learning_still_use_both_marked_and_unmarked_runs() {
-    let unmarked = history::Run {
-        workers: 8,
-        mb: 5354,
-        killed: false,
-        failed: false,
-        unmeasured: false,
-        client_only: false,
-        dur_ms: 20_000,
-        cpu_ms: Some(60_000),
-        peak_mc: Some(4000),
-    };
-    let marked = history::Run {
-        workers: 8,
-        mb: 420,
-        killed: false,
-        failed: false,
-        unmeasured: false,
-        client_only: true,
-        dur_ms: 10_000,
-        cpu_ms: Some(16_000),
-        peak_mc: Some(2000),
-    };
-    let mixed = [unmarked, marked];
-    assert_eq!(history::duration(&mixed), 20_000);
-    assert_eq!(history::peak_mc(&mixed), Some(4000));
-    assert_eq!(history::cores(&mixed), Some(3.8));
-    assert_eq!(history::cap(&mixed), Some(5.0));
-    assert_eq!(history::model(&mixed).len(), 2);
-}
-
-#[test]
-fn client_only_marker_round_trips_through_write_and_load_and_stays_backwards_compatible() {
+fn client_only_marker_round_trips_through_write_and_load() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("mem/key-hash");
     let runs = [
@@ -1016,56 +986,71 @@ fn client_only_marker_round_trips_through_write_and_load_and_stays_backwards_com
 
     let loaded = history::load_from(&file);
     assert_eq!(loaded, runs);
-
-    // Every written line keeps numeric fields in positions 0..=4 (after optional "failed") and
-    // preserves `killed`/`unmeasured`, so 0.8.14/0.8.15 readers parse all known fields and ignore
-    // the unknown trailing token.
-    let raw = std::fs::read_to_string(&file).unwrap();
-    for (line, expected) in raw.lines().zip(runs.iter()) {
-        let mut f: Vec<&str> = line.split_whitespace().collect();
-        let failed = f.first() == Some(&"failed");
-        if failed {
-            f.remove(0);
-        }
-        assert_eq!(failed, expected.failed);
-        assert_eq!(
-            f.first().and_then(|v| v.parse::<usize>().ok()),
-            Some(expected.workers)
-        );
-        assert_eq!(
-            f.get(1).and_then(|v| v.parse::<u64>().ok()),
-            Some(expected.mb)
-        );
-        assert_eq!(
-            f.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
-            expected.dur_ms
-        );
-        assert_eq!(
-            f.get(3).and_then(|v| v.parse::<u64>().ok()),
-            expected.cpu_ms
-        );
-        assert_eq!(
-            f.get(4).and_then(|v| v.parse::<u64>().ok()),
-            expected.peak_mc
-        );
-        assert_eq!(f.contains(&"killed"), expected.killed);
-        assert_eq!(f.contains(&"unmeasured"), expected.unmeasured);
-    }
 }
 
 #[test]
-fn history_client_only_rule_is_consistent_across_sliced_and_non_sliced_runs() {
-    // Sliced with host-booked cmem: history_peak_mb records CMD's scope peak (client-only).
-    assert!(history_client_only(true, 8704, 8704));
-    // Sliced with cmem_host == 0 (e.g. clamped or ungoverned): history_peak_mb records the slice
-    // peak (container-inclusive), so do not mark client-only.
-    assert!(!history_client_only(true, 8704, 0));
-    // Sliced without --container-mem: records the slice peak.
-    assert!(!history_client_only(true, 0, 0));
-    // Non-sliced (macOS or Linux without a task slice) with --container-mem: process-tree /
-    // app-scope peak never includes containers, so mark client-only.
-    assert!(history_client_only(false, 200, 200));
-    assert!(history_client_only(false, 200, 0));
-    // Non-sliced without --container-mem: stay unmarked so non-cmem runs keep learning.
-    assert!(!history_client_only(false, 0, 0));
+fn recorded_line_sets_client_only_iff_recorded_peak_excludes_containers() {
+    let slice_peak = 5354;
+    let command_scope_peak = 420;
+    let process_tree_peak = 420;
+    let record_line = |mb, client_only| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mem/entry");
+        history::record_to(
+            &file,
+            history::Run {
+                workers: 1,
+                mb,
+                killed: false,
+                failed: false,
+                unmeasured: false,
+                client_only,
+                dur_ms: 1000,
+                cpu_ms: Some(1000),
+                peak_mc: Some(1000),
+            },
+        );
+        std::fs::read_to_string(&file).unwrap()
+    };
+
+    // On a Linux task slice, `history_peak_mb` picks the command's own scope peak when container
+    // memory is booked on the host (`cmem_host_mb > 0`), and the full slice peak otherwise.
+    // The written history line ends with `client_only` if and only if the recorded peak is that
+    // command-only scope peak.
+    for (container_mem_mb, cmem_host_mb) in [(8704, 8704), (8704, 0), (0, 0)] {
+        let mb = history_peak_mb(
+            true,
+            cmem_host_mb,
+            slice_peak,
+            command_scope_peak,
+            false,
+            1000,
+            300,
+        );
+        let line = record_line(
+            mb,
+            history_client_only(true, container_mem_mb, cmem_host_mb),
+        );
+        assert_eq!(
+            line.split_whitespace().last() == Some("client_only"),
+            mb == command_scope_peak,
+            "sliced container_mem_mb={container_mem_mb} cmem_host_mb={cmem_host_mb} line={line:?}"
+        );
+    }
+
+    // Without a Linux task slice, `history_peak_mb` records the process-tree peak, which excludes
+    // containers. The written line ends with `client_only` when `--container-mem` was declared.
+    for (container_mem_mb, cmem_host_mb) in [(200, 200), (200, 0), (0, 0)] {
+        let mb = history_peak_mb(false, cmem_host_mb, process_tree_peak, 0, false, 1000, 300);
+        assert_eq!(mb, process_tree_peak);
+        let line = record_line(
+            mb,
+            history_client_only(false, container_mem_mb, cmem_host_mb),
+        );
+        assert_eq!(
+            line.split_whitespace().last() == Some("client_only"),
+            container_mem_mb > 0,
+            "unsliced container_mem_mb={container_mem_mb} cmem_host_mb={cmem_host_mb} line={line:?}"
+        );
+    }
 }

@@ -81,7 +81,7 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises it after a run completes, never lowers it. |
 | `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises it, never lowers it. |
-| `--container-mem SIZE` | `0` | Memory of the containers the task starts (same `SIZE` syntax as `--mem`); books both the host budget and the macOS Docker VM budget on a VM host (probing `docker info` lazily on the first `--container-mem` task), and the host budget only elsewhere, while `{mem}` and `NICELY_MEM_MB` stay the client's share (see [how-it-works.md](how-it-works.md#4-machine-backstops)). History marks a run `client_only` when `--container-mem` was declared and the recorded peak covers only the client (`CMD`'s scope peak on a Linux task slice with `cmem_host > 0`, or the process-tree/app-scope peak without a slice). A `--container-mem` request sizes its client share from `client_only` entries only—so the first `--container-mem` run on a key relearns from its declared `--mem`/`--mem-per-worker` (or `0` if omitted) while the server adds `--container-mem` on top—and requests without `--container-mem` ignore `client_only` entries so undeclared containers are not under-booked. |
+| `--container-mem SIZE` | `0` | Memory of the containers the task starts (same `SIZE` syntax as `--mem`). Books both the host budget and the macOS Docker VM budget on a VM host (probing `docker info` lazily on the first `--container-mem` task), and the host budget only elsewhere. `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own memory, and history learns `CMD`'s memory separately (see [Memory learning](how-it-works.md#memory-learning) and [Machine backstops](how-it-works.md#4-machine-backstops)). |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
@@ -118,11 +118,9 @@ Every form ends with `--label=nicely.task=<wrapper pid>`.
 - **Linux with a task slice:** `--cgroup-parent=nicely_<pid>.slice`. The slice holds the task's
   CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`, or
   `--container-mem`, using `cap_mb(granted + cmem_host)` when `--container-mem` was declared), and
-  `CMD` itself. Its containers share that one limit with the rest of the task, count as its CPU and
-  in task event peaks (history records `CMD`'s own scope peak marked `client_only` when
-  `--container-mem` is booked on the host so containers are not double-counted, or the unmarked
-  slice peak otherwise), and stop with the slice when
-  `CMD` exits.
+  `CMD` itself. Its containers share that limit with `CMD`, count toward the task's CPU usage and
+  task-event memory peaks, and stop with the slice when `CMD` exits. For what the wrapper records
+  in memory history, see [Memory learning](how-it-works.md#memory-learning).
 - **macOS, or Linux without a slice:** `--memory=<cap>m --memory-swap=<cap>m` when memory was
   declared. When `--container-mem` was declared, `<cap>` is `cap_mb(cmem)` (`max(1.5× cmem, cmem +
   256 MB)`) because those flags bound the containers themselves; otherwise it is the task's declared

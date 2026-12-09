@@ -836,12 +836,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     rc
 }
 
-/// The request: the declaration, its memory raised to what the task's recent runs measured
+/// The request: the declaration, its memory raised to what recent runs measured
 /// (`history::estimate`), which never lowers it. A task that declared no memory (0) asks for
-/// what it measured. When `client_only` is true (`--container-mem` declared), only client-only
-/// history entries size memory so prior container-inclusive runs are not double-counted; otherwise
-/// client-only entries are ignored so undeclared containers are not under-booked. Also returns the
-/// estimate itself, None without matching history.
+/// what it measured. When `client_only` is true (`--container-mem` declared), only runs with
+/// `client_only == true` size memory so containers are not double-counted. Otherwise only runs
+/// with `client_only == false` size memory so undeclared containers are not under-booked. Also
+/// returns the estimate itself, or `None` when no matching history exists.
 pub(crate) fn sized(
     mut want: Want,
     h: &[history::Run],
@@ -1712,9 +1712,11 @@ fn history_peak_mb(
     }
 }
 
-/// Whether the recorded history peak is client-only (excludes containers): true when
-/// `--container-mem` was declared and history recorded a client-only figure (CMD's scope peak on
-/// a Linux task slice when `cmem_host_mb > 0`, or the process-tree/app-scope peak when not sliced).
+/// Returns whether the recorded history peak covers only the wrapped command without its
+/// containers. True when `--container-mem` was declared (`container_mem_mb > 0`) and either
+/// the run has no Linux task slice (its process-tree peak already excludes containers) or the
+/// task slice booked container memory on the host (`cmem_host_mb > 0`, so `history_peak_mb`
+/// recorded the wrapped command's own cgroup scope peak).
 fn history_client_only(sliced: bool, container_mem_mb: usize, cmem_host_mb: usize) -> bool {
     container_mem_mb > 0 && (!sliced || cmem_host_mb > 0)
 }
@@ -2241,9 +2243,9 @@ pub(crate) mod history {
         pub failed: bool,
         /// Its task ran with `--unmeasured`: what was measured isn't its work.
         pub unmeasured: bool,
-        /// Recorded peak covers only the client (excludes containers), because `--container-mem`
-        /// was declared and history recorded CMD's scope peak (sliced) or process-tree/app-scope
-        /// peak (non-sliced).
+        /// True when `mb` measures only the wrapped command without its containers. Set for
+        /// `--container-mem` runs that recorded the command's own cgroup scope peak (on a Linux
+        /// task slice) or process-tree peak (without a slice).
         pub client_only: bool,
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
@@ -2251,9 +2253,9 @@ pub(crate) mod history {
     }
 
     /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only]"
-    /// (older lines have fewer). An older binary reads the fields it knows and `killed`/`unmeasured`,
-    /// ignoring unknown trailing tokens, and skips a failed run's line (its first field isn't a number)
-    /// rather than read it as finished.
+    /// (optional fields may be omitted). A reader that does not know a trailing token ignores it,
+    /// and skips a `failed` line (its first field is not a number) rather than reading it as
+    /// finished.
     pub fn parse(l: &str) -> Option<Run> {
         let mut f: Vec<&str> = l.split_whitespace().collect();
         let failed = f.first() == Some(&"failed");
@@ -2319,7 +2321,7 @@ pub(crate) mod history {
         let h: Vec<&Run> = h
             .iter()
             .filter(|r| r.mb > 0 && r.client_only == client_only)
-            .collect(); // measured runs in the matching memory domain only
+            .collect(); // measured runs with the same client_only flag only
         // Without a finished run or a kill, what failed runs used (they may have stopped early)
         // only ever raises its declaration.
         let floor_only = h.iter().all(|r| r.failed);

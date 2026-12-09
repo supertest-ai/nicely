@@ -2640,10 +2640,8 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
         "expected history to record CMD scope peak (~40 MB), got {hist_mb} MB ({line:?})"
     );
     assert!(
-        line.split_whitespace()
-            .last()
-            .is_some_and(|tok| tok.parse::<u64>().is_err()),
-        "expected trailing client-only marker on sliced --container-mem history line: {line:?}"
+        line.ends_with(" client_only"),
+        "expected trailing `client_only` token on sliced --container-mem history line: {line:?}"
     );
 
     // Task event peak_mb still records the slice peak (client + sibling >= 170 MB).
@@ -2681,8 +2679,10 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     );
     let key = "cmem-relearn";
 
-    // Create the history file for `key`, then seed it with an unmarked container-inclusive run
-    // (as an older binary or a prior run without --container-mem would leave behind).
+    // Each history line is `workers peak_mb dur_ms cpu_ms peak_mc` plus optional trailing tokens.
+    // A line without `client_only` records the whole task's peak (containers included). A line
+    // ending in `client_only` records only the wrapped command's own memory without its containers.
+    // Create the history file for `key`, then seed it with a 5354 MB line without `client_only`.
     assert!(
         e.nicely(&["--cpus", "1", "--key", key, "--", "true"])
             .status()
@@ -2690,12 +2690,13 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
             .success()
     );
     let hist_path = history_file(&e, key);
-    let unmarked_line = "1 5354 12000 18000 2400";
-    fs::write(&hist_path, format!("{unmarked_line}\n")).unwrap();
+    let prior_line = "1 5354 12000 18000 2400";
+    fs::write(&hist_path, format!("{prior_line}\n")).unwrap();
 
-    // First --container-mem run on this key: ignores the unmarked 5354 MB entry, so the declared
-    // 300M client share wins (not ceil(5354 * 1.25) = 6693 MB), while the server adds 8704M on
-    // top. Duration learning still uses the prior run.
+    // First `--container-mem` run on this key ignores the 5354 MB entry (which has no
+    // `client_only` token). The declared 300 MB sets the command's memory instead of
+    // ceil(5354 * 1.25) = 6693 MB, and the server adds 8704 MB on top. Duration learning still
+    // uses the prior run.
     let first_cmem = e
         .nicely(&[
             "--cpus",
@@ -2717,13 +2718,13 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     let first_client_mb: u64 = e.read("mem-first").parse().unwrap();
     assert_eq!(
         first_client_mb, 300,
-        "first --container-mem run must use declared client share, not unmarked container-inclusive history"
+        "first --container-mem run must use declared memory, not a prior line without client_only"
     );
     let snap = status_json(&e);
     assert_eq!(
         snap["mem_reserved_mb"].as_u64(),
         Some(300 + 8704),
-        "host reservation must be declared client (300) + container (8704): {snap}"
+        "host reservation must be declared memory (300) + container memory (8704): {snap}"
     );
     let want_est_ms: u64 = e
         .read("server.jsonl")
@@ -2734,33 +2735,29 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
         .unwrap_or(0);
     assert_eq!(
         want_est_ms, 12000,
-        "duration learning must still use prior unmarked runs"
+        "duration learning must still use prior runs without client_only"
     );
     e.go("go-first");
     assert!(finish(first_cmem).success());
 
-    // The completed --container-mem run must have appended a new line with a trailing client-only
-    // marker distinct from the unmarked seed line.
+    // The completed `--container-mem` run must append a history line ending in `client_only`.
     let lines = history(&e, key);
     assert_eq!(lines.len(), 2, "history: {lines:?}");
-    let marker = lines[1]
-        .split_whitespace()
-        .last()
-        .expect("recorded line has tokens");
     assert!(
-        marker.parse::<u64>().is_err(),
-        "expected trailing non-numeric marker on --container-mem history line, got {:?}",
+        lines[1].ends_with(" client_only"),
+        "expected trailing `client_only` token on --container-mem history line, got {:?}",
         lines[1]
     );
 
-    // Seed mixed history: the unmarked 5354 MB entry plus a marked 420 MB client-only entry.
+    // Seed both a 5354 MB entry without `client_only` and a 420 MB entry ending in `client_only`.
     fs::write(
         &hist_path,
-        format!("{unmarked_line}\n1 420 12000 18000 2400 {marker}\n"),
+        format!("{prior_line}\n1 420 12000 18000 2400 client_only\n"),
     )
     .unwrap();
 
-    // Next --container-mem run uses only the marked 420 MB entry -> ceil(420 * 1.25) = 525 MB.
+    // Next `--container-mem` run sizes only from the 420 MB `client_only` entry:
+    // ceil(420 * 1.25) = 525 MB.
     let second_cmem = e
         .nicely(&[
             "--cpus",
@@ -2782,19 +2779,19 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     let second_client_mb: u64 = e.read("mem-second").parse().unwrap();
     assert_eq!(
         second_client_mb, 525,
-        "subsequent --container-mem run must size from marked client-only history"
+        "subsequent --container-mem run must size from client_only history"
     );
     let snap = status_json(&e);
     assert_eq!(
         snap["mem_reserved_mb"].as_u64(),
         Some(525 + 8704),
-        "host reservation must be learned client (525) + container (8704): {snap}"
+        "host reservation must be learned memory (525) + container memory (8704): {snap}"
     );
     e.go("go-second");
     assert!(finish(second_cmem).success());
 
-    // A non---container-mem run on the same key ignores marked entries and uses the unmarked
-    // 5354 MB entry -> ceil(5354 * 1.25) = 6693 MB so containers are not under-booked.
+    // A non-`--container-mem` run on the same key ignores `client_only` entries and uses the
+    // 5354 MB entry (ceil(5354 * 1.25) = 6693 MB) so containers are not under-booked.
     let no_cmem = e
         .nicely(&[
             "--cpus",
@@ -2814,8 +2811,13 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     let nocmem_mb: u64 = e.read("mem-nocmem").parse().unwrap();
     assert_eq!(
         nocmem_mb, 6693,
-        "non---container-mem run must ignore marked client-only entries and use unmarked history"
+        "non-`--container-mem` run must ignore client_only entries and use container-inclusive history"
     );
     e.go("go-nocmem");
     assert!(finish(no_cmem).success());
+    let lines = history(&e, key);
+    assert!(
+        lines.last().is_some_and(|l| !l.ends_with(" client_only")),
+        "expected non-`--container-mem` history line to omit `client_only`, got {lines:?}"
+    );
 }

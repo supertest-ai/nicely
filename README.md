@@ -296,9 +296,9 @@ When governing is on:
    alongside `--mem` for the client; the server books it against both the host budget and the macOS
    Docker VM budget on a VM host (probing `docker info` lazily on the first `--container-mem` task,
    leaving the default ¾·RAM host budget unchanged everywhere) and against the host budget only
-   elsewhere (see [how-it-works.md](docs/how-it-works.md#4-machine-backstops)). History marks
-   client-only peaks separately, so the first `--container-mem` run on a key relearns from its
-   declaration (ignoring older container-inclusive history) rather than double-counting containers.
+   elsewhere (see [how-it-works.md](docs/how-it-works.md#4-machine-backstops)). History tracks
+   `--container-mem` client memory separately so containers are not double-counted (see
+   [Memory learning](docs/how-it-works.md#memory-learning)).
 
 ```mermaid
 flowchart LR
