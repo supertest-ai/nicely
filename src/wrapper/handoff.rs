@@ -317,8 +317,10 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
 /// identity file, the binary is verified before any of its code runs. On Linux, the wrapper opens
 /// the file, checks its device and inode, and executes that descriptor with `fexecve`. On macOS, it
 /// spawns the binary suspended in its own process group, verifies its loaded image with
-/// `PROC_PIDREGIONPATHINFO`, hands over the foreground terminal while masking `SIGTTOU`, and
-/// restores the terminal when the child stops or exits.
+/// `PROC_PIDREGIONPATHINFO`, hands over the foreground terminal while masking `SIGTTOU` when the
+/// wrapper leads the terminal's foreground process group (`getpgrp() == getpid()`) with all three
+/// standard descriptors (0, 1, and 2) referring to that terminal, and restores the terminal when
+/// the child stops or exits.
 pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
     if let (Some(exp_dev), Some(exp_ino)) = (id.exe_dev, id.exe_ino) {
         match verified_handoff(id, exp_dev, exp_ino) {
@@ -497,7 +499,9 @@ fn verified_handoff(
         }
     };
 
-    // Transfer foreground controlling terminal (if owned by caller) before resuming child.
+    // Transfer foreground controlling terminal before resuming child when this wrapper leads the
+    // foreground process group (`getpgrp() == getpid()`) and fds 0, 1, and 2 all refer to that
+    // controlling terminal.
     let tty = crate::tty::TtyForeground::acquire(child_pid);
 
     // Forward termination signals to the child's process group.

@@ -84,11 +84,18 @@ fn os_waitid_nowait(pid: i32, watch_stops: bool) -> Result<WaitNoWait, i32> {
     }
 }
 
-/// Runs the command in its own process group, transfers controlling-terminal foreground ownership
-/// when the wrapper owns it alone (fds 0, 1, and 2 are all the controlling terminal), mirrors
-/// job-control stops only when the terminal was transferred, reports `PGID`, forwards signals,
-/// stops any surviving group members on external cancellation before reaping (`waitid(WNOWAIT)`),
-/// and sends `DONE` before reaping the leader.
+/// Runs `c` in its own process group and reports `PGID` and `DONE` around its lifecycle.
+///
+/// When this wrapper leads the controlling terminal's foreground process group
+/// (`getpgrp() == getpid()`) and all three standard descriptors (0, 1, and 2) refer to that
+/// terminal, foreground ownership is transferred to the command's process group before `exec` and
+/// restored on exit. When foreground ownership was transferred and [`has_job_control_parent`]
+/// holds, job-control stops on the command are forwarded to the parent by restoring foreground
+/// ownership and raising `SIGSTOP`.
+///
+/// Forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to the command's process group. Uses
+/// `waitid(WNOWAIT)` so surviving group members can be signalled with `SIGTERM` on external
+/// cancellation and `DONE` is reported before reaping the group leader.
 pub(crate) fn supervise(
     c: Command,
     on_spawn: impl FnOnce(i32),
@@ -166,10 +173,10 @@ fn supervise_inner(
         }
     });
 
-    // Only wait with WSTOPPED and mirror stops via SIGSTOP when foreground was transferred AND
-    // a job-control parent in the same session can resume us; otherwise keep the original
-    // WEXITED-only wait so external SIGSTOP/SIGCONT on CMD under a setsid'd agent PTY, cron, or
-    // systemd cannot strand the wrapper stopped forever while holding its grant.
+    // Only wait with WSTOPPED and stop this wrapper via SIGSTOP when foreground was transferred AND
+    // a job-control parent in the same session can resume us. Otherwise keep the WEXITED-only wait
+    // so an external SIGSTOP/SIGCONT on the command (for example under a session-leader PTY, cron,
+    // or systemd) cannot leave the wrapper stopped forever while holding its CPU/memory lease.
     let watch_stops = tty.is_transferred() && job_control_parent;
     let mut was_stopped = false;
     let status = match wait_exited_nowait_with(

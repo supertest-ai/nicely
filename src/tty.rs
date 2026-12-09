@@ -1,9 +1,9 @@
 //! Controlling-terminal foreground ownership transfer and restoration.
 //!
-//! Shared between `supervise()` (for wrapped `CMD`s) and macOS verified handoff
-//! (`wrapper::handoff`). Only touches `/dev/tty` when this process already owns
-//! the terminal's foreground process group and all three standard descriptors
-//! (0, 1, 2) refer to that controlling terminal.
+//! Shared between command supervision (`supervise`) and macOS verified binary handoff
+//! (`wrapper::handoff`). Only touches `/dev/tty` when this process leads the terminal's
+//! foreground process group (`getpgrp() == getpid()` and `tcgetpgrp(/dev/tty) == getpgrp()`)
+//! and all three standard descriptors (0, 1, and 2) refer to that controlling terminal.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
@@ -43,8 +43,13 @@ fn std_fds_are_controlling_tty(caller_pgrp: libc::pid_t) -> bool {
 }
 
 fn open_owned_tty() -> (Option<File>, libc::pid_t) {
+    let pid = unsafe { libc::getpid() };
     let caller_pgrp = unsafe { libc::getpgrp() };
-    if !std_fds_are_controlling_tty(caller_pgrp) {
+    // Only transfer foreground when this process is its own process-group leader (the job the
+    // shell or session handed the terminal to). Wrappers sharing a parent's process group (for
+    // example nested `nicely` under a non-`exec` parent or parallel `make -j` recipes) leave the
+    // terminal untouched so siblings keep foreground and `Ctrl-Z` stops the enclosing job.
+    if caller_pgrp != pid || !std_fds_are_controlling_tty(caller_pgrp) {
         return (None, caller_pgrp);
     }
     let tty = OpenOptions::new()
@@ -75,8 +80,8 @@ pub(crate) struct PendingTtyForeground {
 impl PendingTtyForeground {
     /// Registers a `pre_exec` hook on `c` to move the child into the controlling terminal's
     /// foreground before `exec`, eliminating the startup window where `CMD` could stop on
-    /// `SIGTTIN`/`SIGTTOU`. Leaves `c` untouched when this process does not own `/dev/tty` alone
-    /// on fds 0, 1, and 2.
+    /// `SIGTTIN`/`SIGTTOU`. Leaves `c` untouched unless this process leads the foreground
+    /// process group (`getpgrp() == getpid()`) with fds 0, 1, and 2 all referring to `/dev/tty`.
     pub(crate) fn prepare(c: &mut Command) -> Self {
         let (tty, caller_pgrp) = open_owned_tty();
         if let Some(ref f) = tty {

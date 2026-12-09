@@ -1,4 +1,4 @@
-//! End-to-end tests of controlling-terminal foreground ownership in `supervise()`.
+//! End-to-end PTY tests of controlling-terminal foreground ownership for wrapped commands.
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -11,7 +11,7 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
-const MACHINE: &str = "cpus=8,mem_avail=16000";
+const TEST_MACHINE_CAPACITY: &str = "cpus=8,mem_avail=16000";
 /// Strict timeout so a SIGTTIN/SIGTTOU or SIGSTOP hang fails fast rather than stalling CI.
 const HANG_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -33,7 +33,7 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
             .env("NICELY_LOG", dir.join("server.jsonl"))
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -70,7 +70,7 @@ impl Env {
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
             .current_dir(&self.dir);
         c
     }
@@ -90,7 +90,7 @@ impl Env {
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
             .current_dir(&self.dir);
         c
     }
@@ -165,9 +165,10 @@ fn attach_as_pty_session_leader(c: &mut Command, slave: &File) {
     }
 }
 
-/// Drains a PTY master fd without ever blocking indefinitely on `join()`: uses `poll` with a
-/// short timeout so `finish()` (and `Drop`) always stops and closes the cloned master fd even if
-/// a failed child left an orphaned descendant holding the slave side open.
+/// Drains a PTY master fd on a background thread using short `poll` timeouts.
+///
+/// Using `poll` ensures `finish()` and `Drop` return promptly and close the cloned master fd even
+/// when a failed child leaves an orphaned descendant holding the slave side open.
 struct PtyDrain {
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<String>>,
@@ -333,59 +334,105 @@ fn foreground_is_restored_on_normal_exit_and_when_wrapper_is_signalled() {
 import os, signal, subprocess, sys, time
 
 nicely, work, result_path = sys.argv[1:4]
-caller_pgrp = os.getpgrp()
-assert os.tcgetpgrp(0) == caller_pgrp, f"initial fg {os.tcgetpgrp(0)} != {caller_pgrp}"
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+shell_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == shell_pgrp, f"initial fg {os.tcgetpgrp(0)} != {shell_pgrp}"
+
+def child_setup():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
 
 proc = None
+wrapper_pgrp = None
 try:
-    # 1. Normal exit restores foreground to caller_pgrp.
-    r = subprocess.run([nicely, "--cpus", "1", "--", "sh", "-c", "read x; echo got:$x"], timeout=8.0)
-    assert r.returncode == 0, f"normal run rc={r.returncode}"
+    # 1. Normal exit restores foreground to the wrapper's job process group.
+    proc = subprocess.Popen(
+        [nicely, "--cpus", "1", "--", "sh", "-c", "read x; echo got:$x"],
+        preexec_fn=child_setup,
+    )
+    wrapper_pgrp = proc.pid
+    rc = proc.wait(timeout=8.0)
+    proc = None
+    assert rc == 0, f"normal run rc={rc}"
     fg_after_normal = os.tcgetpgrp(0)
-    assert fg_after_normal == caller_pgrp, f"after normal exit fg={fg_after_normal} != {caller_pgrp}"
+    assert fg_after_normal == wrapper_pgrp, f"after normal exit fg={fg_after_normal} != {wrapper_pgrp}"
+    os.tcsetpgrp(0, shell_pgrp)
 
-    # 2. Failed exec (exit 127) restores foreground to caller_pgrp.
-    missing = subprocess.run([nicely, "--cpus", "1", "--", "/nonexistent-nicely-cmd-test"], timeout=8.0)
-    assert missing.returncode == 127, f"expected 127, got {missing.returncode}"
+    # 2. `exec nicely ...` preserves process-group leadership, transfers, and restores foreground.
+    proc = subprocess.Popen(
+        ["sh", "-c", f"exec '{nicely}' --cpus 1 -- sh -c 'read x; echo exec:$x'"],
+        preexec_fn=child_setup,
+    )
+    wrapper_pgrp = proc.pid
+    rc = proc.wait(timeout=8.0)
+    proc = None
+    assert rc == 0, f"exec nicely rc={rc}"
+    fg_after_exec = os.tcgetpgrp(0)
+    assert fg_after_exec == wrapper_pgrp, f"after exec nicely fg={fg_after_exec} != {wrapper_pgrp}"
+    os.tcsetpgrp(0, shell_pgrp)
+
+    # 3. Failed exec (exit 127) restores foreground to the wrapper's job process group.
+    proc = subprocess.Popen(
+        [nicely, "--cpus", "1", "--", "/nonexistent-nicely-cmd-test"],
+        preexec_fn=child_setup,
+    )
+    wrapper_pgrp = proc.pid
+    rc = proc.wait(timeout=8.0)
+    proc = None
+    assert rc == 127, f"expected 127, got {rc}"
     fg_after_missing = os.tcgetpgrp(0)
-    assert fg_after_missing == caller_pgrp, f"after missing cmd fg={fg_after_missing} != {caller_pgrp}"
+    assert fg_after_missing == wrapper_pgrp, f"after missing cmd fg={fg_after_missing} != {wrapper_pgrp}"
+    os.tcsetpgrp(0, shell_pgrp)
 
-    # 3. Signalling the wrapper itself restores foreground to caller_pgrp.
+    # 4. Signalling the wrapper itself restores foreground to the wrapper's job process group.
     ready = os.path.join(work, "sig-ready")
-    proc = subprocess.Popen([
-        nicely, "--cpus", "1", "--", "sh", "-c",
-        f"touch '{ready}'; exec '{os.path.join(work, 'hold')}' sig-go"
-    ])
+    proc = subprocess.Popen(
+        [
+            nicely, "--cpus", "1", "--", "sh", "-c",
+            f"touch '{ready}'; exec '{os.path.join(work, 'hold')}' sig-go"
+        ],
+        preexec_fn=child_setup,
+    )
+    wrapper_pgrp = proc.pid
     deadline = time.monotonic() + 8.0
     while not os.path.exists(ready):
+        assert proc.poll() is None, f"wrapper exited early: {proc.returncode}"
         assert time.monotonic() < deadline, "cmd never started"
         time.sleep(0.02)
 
     fg_during = os.tcgetpgrp(0)
-    assert fg_during != caller_pgrp, f"expected cmd pgrp to own foreground, still {fg_during}"
+    assert fg_during not in (shell_pgrp, wrapper_pgrp), (
+        f"expected cmd pgrp to own foreground, got {fg_during} (shell={shell_pgrp}, wrapper={wrapper_pgrp})"
+    )
 
     os.kill(proc.pid, signal.SIGTERM)
     rc = proc.wait(timeout=8.0)
     proc = None
     assert rc == 128 + signal.SIGTERM, f"expected 128+SIGTERM, got {rc}"
     fg_after_sig = os.tcgetpgrp(0)
-    assert fg_after_sig == caller_pgrp, f"after SIGTERM fg={fg_after_sig} != {caller_pgrp}"
+    assert fg_after_sig == wrapper_pgrp, f"after SIGTERM fg={fg_after_sig} != {wrapper_pgrp}"
+    os.tcsetpgrp(0, shell_pgrp)
 
     with open(result_path, "w") as f:
         f.write("ok\n")
 finally:
-    fg = os.tcgetpgrp(0)
-    if fg > 0 and fg != caller_pgrp:
-        try:
-            os.killpg(fg, signal.SIGKILL)
-        except OSError:
-            pass
+    for pg in (wrapper_pgrp, os.tcgetpgrp(0)):
+        if pg and pg > 0 and pg != shell_pgrp:
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except OSError:
+                pass
     if proc is not None:
         try:
             proc.kill()
             proc.wait(timeout=2.0)
         except Exception:
             pass
+    try:
+        os.tcsetpgrp(0, shell_pgrp)
+    except OSError:
+        pass
 "#;
 
     let mut c = e.python_controller(script, &[&result_path]);
@@ -393,7 +440,7 @@ finally:
     let mut child = c.spawn().unwrap();
     drop(slave);
 
-    master.write_all(b"first\n").unwrap();
+    master.write_all(b"first\nsecond\n").unwrap();
     master.flush().unwrap();
 
     let status = wait_bounded(
@@ -410,6 +457,10 @@ finally:
     assert!(
         output.contains("got:first"),
         "expected normal run output, got:\n{output}"
+    );
+    assert!(
+        output.contains("exec:second"),
+        "expected exec nicely run output, got:\n{output}"
     );
 }
 
@@ -661,6 +712,8 @@ fn wait_for_stopped(pid: i32) {
     }
 }
 
+/// Without a controlling terminal, the wrapper must not mirror a child stop (i.e. stop itself
+/// with `SIGSTOP` when the wrapped command stops).
 #[test]
 fn non_tty_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
     let e = Env::new("nostop-mirror");
@@ -740,12 +793,14 @@ fn pty_session_leader_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit
         .unwrap();
     assert_ne!(cmd_pgid, wrapper_pid);
 
-    // Stop CMD's process group directly (e.g. kill -STOP / ^Z against CMD under a setsid'd agent pty).
+    // Stop CMD's process group directly (as when an external `kill -STOP` or `^Z` hits a command
+    // running under a session-leader PTY with no job-control parent).
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGSTOP) }, 0);
     wait_for_stopped(cmd_pgid);
 
     // Give the wrapper a brief window to react if it wrongly waits with WSTOPPED, then verify it
     // never entered state T; resume CMD and feed PTY input to prove foreground transfer still works.
+    sleep(Duration::from_millis(150));
     let wrapper_state_while_cmd_stopped = proc_state(wrapper_pid);
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGCONT) }, 0);
     fs::write(&go, "").unwrap();
@@ -974,4 +1029,321 @@ finally:
 
     assert!(status.success(), "status={status:?}\noutput:\n{output}");
     assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
+}
+
+#[test]
+fn nested_wrapper_does_not_steal_foreground_and_ctrl_z_stops_outer_job() {
+    let e = Env::new("nested-ctrlz");
+    let (mut master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let send_ctrl_z = e.dir.join("send-ctrl-z");
+    let result_path = e.dir.join("nested.txt");
+    let script = r#"
+import os, signal, subprocess, sys, termios, time
+
+nicely, work, send_ctrl_z, result_path = sys.argv[1:5]
+
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+attrs = termios.tcgetattr(0)
+attrs[3] |= termios.ISIG
+attrs[6][termios.VSUSP] = b"\x1a"
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+
+shell_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == shell_pgrp
+
+def child_setup():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+def waitpid_bounded(pid, flags, timeout, what):
+    deadline = time.monotonic() + timeout
+    while True:
+        wpid, st = os.waitpid(pid, flags | os.WNOHANG)
+        if wpid != 0:
+            return wpid, st
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.02)
+
+def read_pid(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+outer_sh_pid_file = os.path.join(work, "outer-sh.pid")
+inner_cmd_pid_file = os.path.join(work, "inner-cmd.pid")
+inner_ready = os.path.join(work, "inner-ready")
+inner_go = os.path.join(work, "inner-go")
+hold = os.path.join(work, "hold")
+
+proc = None
+outer_pgrp = None
+outer_sh_pgrp = None
+inner_cmd_pgrp = None
+try:
+    outer_cmd = (
+        f"echo $$ > '{outer_sh_pid_file}'; "
+        f"'{nicely}' --cpus 1 -- sh -c "
+        f"\"echo \\$\\$ > '{inner_cmd_pid_file}'; touch '{inner_ready}'; exec '{hold}' inner-go\"; "
+        f"echo after"
+    )
+    proc = subprocess.Popen(
+        [nicely, "--cpus", "2", "--", "sh", "-c", outer_cmd],
+        preexec_fn=child_setup,
+    )
+    outer_pgrp = proc.pid
+
+    deadline = time.monotonic() + 8.0
+    while not os.path.exists(inner_ready):
+        assert proc.poll() is None, f"outer wrapper exited early: {proc.returncode}"
+        assert time.monotonic() < deadline, "nested inner cmd never started"
+        time.sleep(0.02)
+
+    outer_sh_pgrp = read_pid(outer_sh_pid_file)
+    inner_cmd_pgrp = read_pid(inner_cmd_pid_file)
+    assert outer_sh_pgrp is not None and inner_cmd_pgrp is not None
+    assert inner_cmd_pgrp != outer_sh_pgrp
+
+    fg_before = os.tcgetpgrp(0)
+
+    # Trigger a real Ctrl-Z (\x1a) on the PTY master.
+    open(send_ctrl_z, "w").close()
+
+    # The outer job must stop cleanly instead of freezing the terminal on the inner CMD's pgrp.
+    wpid, st = waitpid_bounded(proc.pid, os.WUNTRACED, 3.0, "outer wrapper to stop on Ctrl-Z")
+    assert wpid == proc.pid and os.WIFSTOPPED(st), (
+        f"expected outer wrapper stopped on Ctrl-Z, got wpid={wpid} st={st}"
+    )
+    assert fg_before == outer_sh_pgrp, (
+        f"inner nested wrapper stole foreground before Ctrl-Z: "
+        f"fg={fg_before}, outer_sh={outer_sh_pgrp}, inner_cmd={inner_cmd_pgrp}"
+    )
+    assert os.tcgetpgrp(0) == outer_pgrp, (
+        f"expected fg restored to outer wrapper {outer_pgrp}, got {os.tcgetpgrp(0)}"
+    )
+
+    # Parent shell regains foreground control, then resumes the job (`fg`).
+    os.tcsetpgrp(0, shell_pgrp)
+    assert os.tcgetpgrp(0) == shell_pgrp
+    os.tcsetpgrp(0, outer_pgrp)
+    os.killpg(outer_pgrp, signal.SIGCONT)
+
+    open(inner_go, "w").close()
+    wpid, st = waitpid_bounded(proc.pid, 0, 5.0, "outer wrapper to exit after resume")
+    proc = None
+    assert wpid == outer_pgrp and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"bad exit st={st}"
+    assert os.tcgetpgrp(0) == outer_pgrp, (
+        f"expected fg restored on exit to {outer_pgrp}, got {os.tcgetpgrp(0)}"
+    )
+
+    os.tcsetpgrp(0, shell_pgrp)
+    with open(result_path, "w") as f:
+        f.write("ok\n")
+finally:
+    for pg in (
+        inner_cmd_pgrp,
+        read_pid(inner_cmd_pid_file),
+        outer_sh_pgrp,
+        read_pid(outer_sh_pid_file),
+        outer_pgrp,
+        os.tcgetpgrp(0),
+    ):
+        if pg and pg > 0 and pg != shell_pgrp:
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except OSError:
+                pass
+    if proc is not None:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+    try:
+        os.tcsetpgrp(0, shell_pgrp)
+    except OSError:
+        pass
+"#;
+
+    let mut c = e.python_controller(script, &[&send_ctrl_z, &result_path]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let t = Instant::now();
+    let mut early_status = None;
+    while !send_ctrl_z.exists() {
+        if let Some(st) = child.try_wait().unwrap() {
+            early_status = Some(st);
+            break;
+        }
+        if t.elapsed() >= HANG_TIMEOUT {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    if send_ctrl_z.exists() {
+        let _ = master.write_all(b"\x1a");
+        let _ = master.flush();
+    }
+
+    let status = match early_status {
+        Some(st) => {
+            if !st.success() {
+                kill_pty_tree(child.id() as i32, Some(&master));
+            }
+            st
+        }
+        None => wait_bounded(
+            &mut child,
+            Some(&master),
+            HANG_TIMEOUT,
+            "nested Ctrl-Z job-control test",
+        ),
+    };
+    drop(master);
+    let output = drain.finish();
+
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
+    assert!(
+        output.contains("after"),
+        "expected outer shell to finish after resume, got:\n{output}"
+    );
+}
+
+#[test]
+fn same_group_sibling_wrappers_do_not_steal_foreground() {
+    let e = Env::new("same-pgrp-sib");
+    let (mut master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let ready_read = e.dir.join("ready-read");
+    let result_path = e.dir.join("sib.txt");
+    let script = r#"
+import os, signal, subprocess, sys, time
+
+nicely, work, ready_read, result_path = sys.argv[1:5]
+parent_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == parent_pgrp
+
+def read_pid(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+hold = os.path.join(work, "hold")
+pid1_file = os.path.join(work, "p1.pid")
+pid2_file = os.path.join(work, "p2.pid")
+ready1 = os.path.join(work, "p1.ready")
+ready2 = os.path.join(work, "p2.ready")
+go1 = os.path.join(work, "go1")
+go2 = os.path.join(work, "go2")
+
+procs = []
+try:
+    # Two wrappers started by one non-shell parent in its own process group (like `make -j` recipes).
+    p1 = subprocess.Popen([
+        nicely, "--cpus", "1", "--", "sh", "-c",
+        f"echo $$ > '{pid1_file}'; touch '{ready1}'; exec '{hold}' go1"
+    ])
+    procs.append(p1)
+    p2 = subprocess.Popen([
+        nicely, "--cpus", "1", "--", "sh", "-c",
+        f"echo $$ > '{pid2_file}'; touch '{ready2}'; exec '{hold}' go2"
+    ])
+    procs.append(p2)
+
+    deadline = time.monotonic() + 8.0
+    while not (os.path.exists(ready1) and os.path.exists(ready2)):
+        for idx, p in enumerate((p1, p2), 1):
+            assert p.poll() is None, f"sibling wrapper {idx} exited early: {p.returncode}"
+        assert time.monotonic() < deadline, "sibling wrapped commands never started"
+        time.sleep(0.02)
+
+    assert os.tcgetpgrp(0) == parent_pgrp, (
+        f"same-group sibling wrapper stole foreground: fg={os.tcgetpgrp(0)} != parent={parent_pgrp}"
+    )
+
+    # Another sibling in parent_pgrp must still be able to read the controlling tty without SIGTTIN.
+    open(ready_read, "w").close()
+    sib = subprocess.run(["sh", "-c", "read line; echo sib:$line"], timeout=5.0)
+    assert sib.returncode == 0, f"sibling in parent_pgrp failed reading tty: rc={sib.returncode}"
+
+    open(go1, "w").close()
+    open(go2, "w").close()
+    assert p1.wait(timeout=8.0) == 0
+    procs.remove(p1)
+    assert p2.wait(timeout=8.0) == 0
+    procs.remove(p2)
+    assert os.tcgetpgrp(0) == parent_pgrp
+
+    with open(result_path, "w") as f:
+        f.write("ok\n")
+finally:
+    for pg in (read_pid(pid1_file), read_pid(pid2_file), os.tcgetpgrp(0)):
+        if pg and pg > 0 and pg != parent_pgrp:
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except OSError:
+                pass
+    for p in procs:
+        try:
+            p.kill()
+            p.wait(timeout=2.0)
+        except Exception:
+            pass
+"#;
+
+    let mut c = e.python_controller(script, &[&ready_read, &result_path]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let t = Instant::now();
+    let mut early_status = None;
+    while !ready_read.exists() {
+        if let Some(st) = child.try_wait().unwrap() {
+            early_status = Some(st);
+            break;
+        }
+        if t.elapsed() >= HANG_TIMEOUT {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    if ready_read.exists() {
+        let _ = master.write_all(b"parent-group-ok\n");
+        let _ = master.flush();
+    }
+
+    let status = match early_status {
+        Some(st) => {
+            if !st.success() {
+                kill_pty_tree(child.id() as i32, Some(&master));
+            }
+            st
+        }
+        None => wait_bounded(
+            &mut child,
+            Some(&master),
+            HANG_TIMEOUT,
+            "same-group sibling wrappers test",
+        ),
+    };
+    drop(master);
+    let output = drain.finish();
+
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
+    assert!(
+        output.contains("sib:parent-group-ok"),
+        "expected sibling in parent group to read tty, got:\n{output}"
+    );
 }
