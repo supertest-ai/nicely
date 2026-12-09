@@ -58,6 +58,20 @@ until it exits:
   in the server's queue. Governed tasks keep their caller's OS scheduling priority (`nice` / QoS) so
   governed work is never demoted below ungoverned processes.
 
+- **Process group, signals, and controlling terminal:** Each supervised command runs in its own
+  process group (`setpgid(0, 0)`) so the wrapper and server can signal the entire tree without
+  affecting the caller. The wrapper forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to that
+  process group, and if the command leader dies from an external cancellation signal it signals
+  surviving group members with `SIGTERM` before reaping (`waitid(WNOWAIT)`). When the wrapper
+  currently owns the controlling terminal's foreground (`tcgetpgrp(/dev/tty) == getpgrp()`), it
+  transfers foreground ownership to `CMD`'s process group (masking `SIGTTOU`) before `exec` so
+  interactive tools or PTY-backed runners that read stdin or call `tcsetattr` do not stop on
+  `SIGTTIN`/`SIGTTOU`. If `CMD` stops (`WSTOPPED`), the wrapper restores foreground ownership to
+  its caller and stops itself (`SIGSTOP`), re-transferring foreground ownership (if the caller
+  still owns it) and sending `SIGCONT` to the group on resume; foreground ownership is always
+  restored on exit, including when the wrapper itself is signalled. When the wrapper is not the
+  foreground group or has no controlling terminal, the terminal is never touched.
+
 - **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
   Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` to the task's process group
   (using race-free `pidfd_send_signal` on Linux 6.9+, or `ProcKey` start-time revalidation before

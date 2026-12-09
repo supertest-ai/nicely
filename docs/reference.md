@@ -167,6 +167,14 @@ Limits:
 - `NICELY_CGROUP_PARENT` is unset on macOS, with `NICELY_CGROUP=0`, and when there is no systemd
   user manager.
 
+**Process group, signals, and controlling terminal:** when governing is on, `nicely` runs `CMD` in
+its own process group and forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to that group. If
+the wrapper owns the controlling terminal's foreground (`tcgetpgrp(/dev/tty) == getpgrp()`), it
+hands foreground ownership to `CMD`'s process group while masking `SIGTTOU`, mirrors job-control
+stops (`WSTOPPED` → restore foreground → `SIGSTOP`, then re-transfer and `SIGCONT` on resume), and
+restores foreground ownership to the caller on every exit path. When running in the background or
+without a controlling terminal, `nicely` never takes the terminal.
+
 **When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
 `available_cpus` for open-ended `A..` / `A..all`; `min(off_cpus, available_cpus)` with `--off-cpus`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,
 and `nicely` calls `execv` directly (same PID, signals, exit code; no socket, server, output, or history).
