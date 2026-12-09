@@ -197,6 +197,7 @@ enum Action {
         min: usize,
         max: usize,
         mem_per: usize,
+        mem_fixed: usize,
         cmem: usize,
         class: PriorityClass,
         peak_mc: Option<u64>,
@@ -216,14 +217,20 @@ enum Action {
         op_idx: usize,
         partial: bool,
         fail: bool,
+        mem_avail_mb: usize,
         sample_vm_mb: Option<usize>,
     },
     Tick {
         busy_mc: u64,
         mem_pressure: bool,
+        mem_avail_mb: usize,
         sample_vm_mb: Option<usize>,
     },
     BogusOpResult,
+}
+
+fn mem_avail_strategy() -> impl Strategy<Value = usize> {
+    prop_oneof![Just(500usize), Just(2_500), Just(4_500), Just(6_000)]
 }
 
 fn vm_mb_strategy() -> impl Strategy<Value = Option<usize>> {
@@ -244,14 +251,16 @@ fn action_strategy() -> impl Strategy<Value = Action> {
             1usize..=4,
             1usize..=4,
             0usize..=2,
+            prop_oneof![Just(0usize), Just(1_000), Just(3_500), Just(5_500)],
             prop_oneof![Just(0usize), Just(500), Just(1_500), Just(3_500)],
             class_strategy(),
             prop::option::of(50u64..=1500),
         )
-            .prop_map(|(a, b, m, cmem, class, peak_mc)| Action::OpenTask {
+            .prop_map(|(a, b, m, mem_fixed, cmem, class, peak_mc)| Action::OpenTask {
                 min: a.min(b),
                 max: a.max(b),
                 mem_per: m * 500,
+                mem_fixed,
                 cmem,
                 class,
                 peak_mc,
@@ -260,17 +269,19 @@ fn action_strategy() -> impl Strategy<Value = Action> {
             .prop_map(|(want, class, nest_under_idx)| Action::OpenLease { want, class, nest_under_idx }),
         2 => (0usize..12).prop_map(|conn_idx| Action::SendDone { conn_idx }),
         3 => (0usize..12).prop_map(|conn_idx| Action::CloseConn { conn_idx }),
-        6 => (0usize..8, any::<bool>(), prop::bool::weighted(0.15), vm_mb_strategy())
-            .prop_map(|(op_idx, partial, fail, sample_vm_mb)| Action::SettlePendingOp {
+        6 => (0usize..8, any::<bool>(), prop::bool::weighted(0.15), mem_avail_strategy(), vm_mb_strategy())
+            .prop_map(|(op_idx, partial, fail, mem_avail_mb, sample_vm_mb)| Action::SettlePendingOp {
                 op_idx,
                 partial,
                 fail,
+                mem_avail_mb,
                 sample_vm_mb,
             }),
-        2 => (0u64..=8_000, prop::bool::weighted(0.1), vm_mb_strategy())
-            .prop_map(|(busy_mc, mem_pressure, sample_vm_mb)| Action::Tick {
+        2 => (0u64..=8_000, prop::bool::weighted(0.1), mem_avail_strategy(), vm_mb_strategy())
+            .prop_map(|(busy_mc, mem_pressure, mem_avail_mb, sample_vm_mb)| Action::Tick {
                 busy_mc,
                 mem_pressure,
+                mem_avail_mb,
                 sample_vm_mb,
             }),
         1 => Just(Action::BogusOpResult),
@@ -337,7 +348,7 @@ proptest! {
 
         for act in actions {
             match act {
-                Action::OpenTask { min, max, mem_per, cmem, class, peak_mc } => {
+                Action::OpenTask { min, max, mem_per, mem_fixed, cmem, class, peak_mc } => {
                     let conn = ConnId(next_conn);
                     next_conn += 1;
                     let pk = ProcKey { pid: conn.0 as i32 + 100, start_time: conn.0 * 17 };
@@ -347,7 +358,7 @@ proptest! {
                     push_step(&mut state, WireKind::Frame {
                         conn,
                         frame: ClientFrame::Want(Box::new(WantFrame {
-                            want: Want { cpu_min: min, cpu_max: max, mem_per_worker: mem_per, mem_fixed: 0 },
+                            want: Want { cpu_min: min, cpu_max: max, mem_per_worker: mem_per, mem_fixed },
                             class,
                             est_ms: 5_000,
                             group: format!("g{}", conn.0 % 3),
@@ -407,7 +418,7 @@ proptest! {
                         push_step(&mut state, WireKind::ConnClosed { conn }, 5);
                     }
                 }
-                Action::SettlePendingOp { op_idx, partial, fail, sample_vm_mb } => {
+                Action::SettlePendingOp { op_idx, partial, fail, mem_avail_mb, sample_vm_mb } => {
                     let ops: Vec<(OpId, PendingOp)> = state
                         .world
                         .pending_ops
@@ -450,7 +461,7 @@ proptest! {
                                         ours_mc: 500,
                                         yielding_mc: 0,
                                         per_root: vec![],
-                                        mem_avail_mb: 6_000,
+                                        mem_avail_mb,
                                         mem_ceiling_mb: None,
                                         container_vm_mem_mb: sample_vm_mb,
                                         mem_pressure: false,
@@ -473,7 +484,7 @@ proptest! {
                         push_step(&mut state, kind, 10);
                     }
                 }
-                Action::Tick { busy_mc, mem_pressure, sample_vm_mb } => {
+                Action::Tick { busy_mc, mem_pressure, mem_avail_mb, sample_vm_mb } => {
                     push_step(&mut state, WireKind::Tick, 1_000);
                     if let Some(op) = state.world.last_sample_op {
                         let ours_mc = state.world.total_root_charge_mc().min(busy_mc);
@@ -487,7 +498,7 @@ proptest! {
                                     ours_mc,
                                     yielding_mc: 0,
                                     per_root: vec![],
-                                    mem_avail_mb: if mem_pressure { 0 } else { 6_000 },
+                                    mem_avail_mb: if mem_pressure { 0 } else { mem_avail_mb },
                                     mem_ceiling_mb: None,
                                     container_vm_mem_mb: sample_vm_mb,
                                     mem_pressure,
