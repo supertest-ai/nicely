@@ -2093,6 +2093,146 @@ fn without_a_task_slice_a_task_never_sees_a_cgroup_parent() {
     assert_eq!(e.read("cgp"), "none");
 }
 
+#[test]
+fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
+    let e = Env::new("cargs", &["--pool", "4", "--mem-budget", "4000"]);
+
+    // Governed with declared memory (100M -> cap = max(150, 356) = 356m), NICELY_CGROUP=0.
+    let child = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "echo \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(
+        args,
+        format!("--cpus=2 --memory=356m --memory-swap=356m --label=nicely.task={pid}")
+    );
+
+    // Governed without declared memory: no --memory or --memory-swap.
+    let child = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "echo \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(args, format!("--cpus=2 --label=nicely.task={pid}"));
+    assert!(!args.contains("--memory"), "{args}");
+
+    // Nested governed task keeps its parent's NICELY_CONTAINER_ARGS.
+    let child = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            NICELY,
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "echo \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let outer_pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(
+        args,
+        format!("--cpus=2 --memory=356m --memory-swap=356m --label=nicely.task={outer_pid}")
+    );
+
+    // Governing off (NICELY=0): unset, even if a stale value was in the caller's environment.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "echo \"${NICELY_CONTAINER_ARGS-unset}\"",
+        ])
+        .env("NICELY", "0")
+        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset");
+
+    // Ungoverned fallback (no server reachable): unset, clearing any stale value.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "echo \"${NICELY_CONTAINER_ARGS-unset}\"",
+        ])
+        .env("NICELY_SOCK", e.dir.join("missing.sock"))
+        .env("NICELY_SUPERVISED", "1")
+        .env("NICELY_TEST_START_MS", "50")
+        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset");
+}
+
 /// User + system seconds of a shell and its children, from `times` ("XmY.ZZs" each), in ms.
 #[cfg(target_os = "linux")]
 fn times_ms(times: &str) -> u64 {

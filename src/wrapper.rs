@@ -1534,6 +1534,11 @@ fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
 }
 
+#[allow(dead_code)]
+fn container_args(_slice: Option<&str>, _cpus: usize, _cap: usize, _pid: u32) -> String {
+    String::new()
+}
+
 /// After the task: did the kernel OOM-kill in its scope? (systemd keeps a failed scope with
 /// Result=oom-kill until reset; reset it.)
 fn oom_killed(unit: &str) -> bool {
