@@ -685,14 +685,18 @@ fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
 
     // Run an ordinary task (no --container-mem) and wait for server_start + sample.
     let plain = e
-        .nicely(&["--cpus", "1", "--mem", "500M", "--key", "plain", "--", "true"])
+        .nicely(&[
+            "--cpus", "1", "--mem", "500M", "--key", "plain", "--", "true",
+        ])
         .output()
         .unwrap();
     assert!(plain.status.success());
 
-    until(30, "server_start and initial sample without container fields", || {
-        !e.records("server_start").is_empty() && !e.records("sample").is_empty()
-    });
+    until(
+        30,
+        "server_start and initial sample without container fields",
+        || !e.records("server_start").is_empty() && !e.records("sample").is_empty(),
+    );
     assert!(
         !probe_marker.exists(),
         "docker info probe must not run for ordinary tasks without --container-mem"
@@ -727,12 +731,16 @@ fn container_mem_probe_is_lazy_and_vm_host_books_both_host_and_vm_budgets() {
         ])
         .spawn()
         .unwrap();
-    until(30, "first cmem task runs and books both host and VM", || {
-        let s = e.status();
-        s["running"].as_array().is_some_and(|r| r.len() == 1)
-            && s["container_reserved_mb"] == 2048
-            && s["mem_reserved_mb"] == 2548
-    });
+    until(
+        30,
+        "first cmem task runs and books both host and VM",
+        || {
+            let s = e.status();
+            s["running"].as_array().is_some_and(|r| r.len() == 1)
+                && s["container_reserved_mb"] == 2048
+                && s["mem_reserved_mb"] == 2548
+        },
+    );
     assert!(
         probe_marker.exists(),
         "first --container-mem task must trigger the docker info probe"
