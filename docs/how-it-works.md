@@ -19,7 +19,8 @@ until it exits:
   task that declared none is charged what its history measured, with no memory limit, since a
   measurement can miss its real work (a `docker build` measures only the client).
   The limits hold for everything in the slice: the task's own processes, and containers it starts
-  with `--cgroup-parent "$NICELY_CGROUP_PARENT"`. The task's history reads the slice's
+  with `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`). The task's history
+  reads the slice's
   `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
   exits the wrapper stops the slice, and anything still running in it. (A wrapper that is killed
   with `SIGKILL` leaves its slice, limited, until a server starts: `nicely serve` stops every slice
