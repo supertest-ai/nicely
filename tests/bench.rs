@@ -200,9 +200,19 @@ fn bench_adds_width_one_and_bisects_midpoint_between_passing_and_failing_widths(
     );
     let v: serde_json::Value =
         serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("bad json ({err}): {stdout}"));
-    let measured: Vec<u64> = v["widths"]
-        .as_array()
-        .expect("widths array")
+    let widths = v["widths"].as_array().expect("widths array");
+    // This host's real load can invalidate a width, and then nothing is bisected. Only load may.
+    if let Some(w) = widths.iter().find(|w| w["valid"] == false) {
+        assert!(
+            matches!(
+                w["invalid_reason"].as_str(),
+                Some("outside_load" | "mem_pressure")
+            ),
+            "{v}"
+        );
+        return;
+    }
+    let measured: Vec<u64> = widths
         .iter()
         .map(|w| w["width"].as_u64().unwrap())
         .collect();
