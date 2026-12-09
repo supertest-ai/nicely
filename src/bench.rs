@@ -29,8 +29,9 @@ pub(crate) const OVERTHREADED_THROTTLE_RATIO: f64 = 0.2;
 /// Linux PSI `memory` `some avg10` (%) threshold matching `nicely top`'s warning level.
 const LINUX_PSI_WARN_PCT: f64 = 10.0;
 
-/// Bounded timeout waiting for the server to flush `task` events to `events-YYYY-MM.jsonl`.
-const EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded timeout waiting for the server to flush `task` events, and the `sample` after the last
+/// run, to `events-YYYY-MM.jsonl`. The server samples about every 10 s.
+const EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -65,6 +66,8 @@ pub(crate) struct RunRecord {
     pub cpus_outside_max: f64,
     pub cpus_outside_mean: f64,
     pub mem_pressure: bool,
+    /// Server samples covering the run; 0 means its outside load and memory pressure are unknown.
+    pub samples: usize,
     pub throttled_usec: Option<u64>,
     pub throttled_ratio: Option<f64>,
 }
@@ -75,6 +78,7 @@ pub(crate) enum InvalidReason {
     OutsideLoad,
     MemPressure,
     Failed,
+    Unsampled,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -180,6 +184,8 @@ pub(crate) fn analyze(
         .map(|(width, runs)| {
             let invalid_reason = if runs.is_empty() || runs.iter().any(|r| r.exit != Some(0)) {
                 Some(InvalidReason::Failed)
+            } else if runs.iter().any(|r| r.samples == 0) {
+                Some(InvalidReason::Unsampled)
             } else if runs.iter().any(|r| r.mem_pressure) {
                 Some(InvalidReason::MemPressure)
             } else if runs.iter().any(|r| r.cpus_outside_max > outside_limit) {
@@ -698,13 +704,13 @@ fn join_runs(
         let mut mem_pressure = false;
         // A sample covers the interval before it, so the first one after the run covers its tail
         // (and, for a run shorter than the sampling interval, all of it).
-        let tail = samples
+        let first_after = samples
             .iter()
             .filter(|s| s.t > task.end_ms)
             .map(|s| s.t)
             .min();
         for s in samples {
-            if (s.t >= task.start_ms && s.t <= task.end_ms) || Some(s.t) == tail {
+            if (s.t >= task.start_ms && s.t <= task.end_ms) || Some(s.t) == first_after {
                 outside_max = outside_max.max(s.cores_outside);
                 outside_sum += s.cores_outside;
                 outside_count += 1;
@@ -730,6 +736,7 @@ fn join_runs(
             cpus_outside_max: outside_max,
             cpus_outside_mean: outside_mean,
             mem_pressure,
+            samples: outside_count,
             throttled_usec: task.throttled_usec,
             throttled_ratio,
         };
@@ -751,7 +758,10 @@ fn wait_for_events(
     loop {
         let paths = event_paths(state_dir, start_ms, crate::now_ms() as u64);
         let (tasks, samples) = read_matching_events(&paths, label, key);
-        if tasks.len() >= expected {
+        // The sample after the last run covers its tail; without it that run has no load data.
+        let last_end = tasks.iter().map(|t| t.end_ms).max();
+        let tail_sampled = last_end.is_none_or(|end| samples.iter().any(|s| s.t > end));
+        if tasks.len() >= expected && tail_sampled {
             return (tasks, samples, false);
         }
         if Instant::now() >= deadline {
@@ -966,6 +976,7 @@ mod tests {
             cpus_outside_max: 0.0,
             cpus_outside_mean: 0.0,
             mem_pressure: false,
+            samples: 1,
             throttled_usec: None,
             throttled_ratio: None,
         }
@@ -1420,5 +1431,19 @@ mod tests {
         // The sample covering the run counts; the one before and the later one don't.
         assert!((r.cpus_outside_max - 6.0).abs() < 1e-9);
         assert!(r.mem_pressure);
+    }
+
+    #[test]
+    fn a_width_with_an_unsampled_run_is_invalid() {
+        let mut unsampled = ok_run(100, Some(100), 10);
+        unsampled.samples = 0;
+        let a = analyze(
+            &[(1, vec![ok_run(100, Some(100), 10)]), (2, vec![unsampled])],
+            8,
+            0.5,
+            None,
+        );
+        assert!(a.widths[0].valid);
+        assert_eq!(a.widths[1].invalid_reason, Some(InvalidReason::Unsampled));
     }
 }

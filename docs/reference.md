@@ -291,8 +291,10 @@ Key behavioral details:
 - **Bisect step:** After the ladder completes, if the knee sits between a passing width `lo` and a
   failing width `hi` with `hi - lo > 1`, `nicely bench` measures one midpoint width `(lo + hi) / 2`
   so ladder gaps do not set the knee.
-- **Validity & noise:** A width is valid when every run exited `0`, `cpus_outside_max <= max(1, machine_cpus / 8)`,
-  and no sample in its window reported memory pressure (`mem_backstop` true, macOS pressure other
+- **Validity & noise:** A width is valid when every run exited `0`, at least one server sample
+  covers every run (samples in the run's window plus the first sample after it, which covers its
+  tail; `bench` waits up to 30 s for that sample), `cpus_outside_max <= max(1, machine_cpus / 8)`,
+  and no covering sample reported memory pressure (`mem_backstop` true, macOS pressure other
   than `normal`/`unknown`, or Linux PSI `>= 10%`). A step whose duration spread (`max - min`)
   exceeds half its gain (`T(prev) - T(w)`, floored at the gain needed to cross `--knee-eff`) is
   marked `"noisy": true` and neither sets nor ends the knee; if the knee decision depends only on
@@ -337,6 +339,7 @@ Key behavioral details:
           "cpus_outside_max": 0.0,
           "cpus_outside_mean": 0.0,
           "mem_pressure": false,
+          "samples": 1,
           "throttled_usec": null,
           "throttled_ratio": null
         }
@@ -366,7 +369,8 @@ Key behavioral details:
 }
 ```
 
-- `invalid_reason`: `"outside_load"`, `"mem_pressure"`, `"failed"`, or `null`.
+- `invalid_reason`: `"outside_load"`, `"mem_pressure"`, `"failed"`, `"unsampled"` (a run had no
+  covering server sample, so its outside load is unknown), or `null`.
 - `knee.width`: integer `n`, `"all"` (for `CENSORED`), or `null` (for `INSUFFICIENT`).
 - `knee.verdict`: `"FOUND"`, `"CENSORED"`, `"SERIAL"`, or `"INSUFFICIENT"`.
 - `knee.reason`: `"PARALLELISM"` (`util < 0.6` at the first width past the knee), `"CONTENTION"`

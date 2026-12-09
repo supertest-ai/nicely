@@ -120,8 +120,13 @@ fn bench_runs_both_widths_waits_for_events_and_outputs_json_verdict() {
         assert!(runs[0]["duration_ms"].as_u64().unwrap_or(0) > 0);
         assert!(runs[0].get("throttled_usec").is_some());
         assert!(runs[0].get("throttled_ratio").is_some());
-        // Validity depends on this host's real outside load while the test ran.
-        assert!(w["valid"].is_boolean(), "{w}");
+        // Validity depends on this host's real load while the test ran, so check the rule itself.
+        let quiet = runs.iter().all(|r| {
+            r["samples"].as_u64().unwrap_or(0) > 0
+                && r["mem_pressure"] == false
+                && r["cpus_outside_max"].as_f64().unwrap_or(f64::MAX) <= 1.0
+        });
+        assert_eq!(w["valid"], quiet, "{w}");
         assert_eq!(w["noisy"], false);
         assert!(w.get("warning").is_some());
         assert!(w.get("throttled_ratio").is_some());
