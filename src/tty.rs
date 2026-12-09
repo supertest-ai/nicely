@@ -1,8 +1,9 @@
 //! Controlling-terminal foreground ownership transfer and restoration.
 //!
-//! Shared between `supervise()` (for wrapped `CMD`s) and macOS version handoff
+//! Shared between `supervise()` (for wrapped `CMD`s) and macOS verified handoff
 //! (`wrapper::handoff`). Only touches `/dev/tty` when this process already owns
-//! the terminal's foreground process group (`tcgetpgrp(tty) == getpgrp()`).
+//! the terminal's foreground process group and all three standard descriptors
+//! (0, 1, 2) refer to that controlling terminal.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
@@ -27,13 +28,30 @@ pub(crate) unsafe fn tcsetpgrp_masked(tty_fd: i32, pgrp: libc::pid_t) -> bool {
     }
 }
 
+/// Returns `true` iff stdin, stdout, and stderr are all ttys referring to this process's
+/// controlling terminal (whose foreground process group is `caller_pgrp`).
+///
+/// Checking `tcgetpgrp(fd) == caller_pgrp` for fds 0, 1, and 2 verifies both that each fd is
+/// the controlling terminal (POSIX `tcgetpgrp` returns `ENOTTY` for pipes, files, closed fds,
+/// and unrelated ttys, without tripping over `/dev/tty` having a distinct synthetic `st_rdev`)
+/// and that `caller_pgrp` owns the foreground. Any pipe or file redirect returns `false`, so
+/// sibling pipeline stages in `caller_pgrp` keep the terminal.
+fn std_fds_are_controlling_tty(caller_pgrp: libc::pid_t) -> bool {
+    [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
+        .into_iter()
+        .all(|fd| unsafe { libc::isatty(fd) == 1 && libc::tcgetpgrp(fd) == caller_pgrp })
+}
+
 fn open_owned_tty() -> (Option<File>, libc::pid_t) {
+    let caller_pgrp = unsafe { libc::getpgrp() };
+    if !std_fds_are_controlling_tty(caller_pgrp) {
+        return (None, caller_pgrp);
+    }
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .ok();
-    let caller_pgrp = unsafe { libc::getpgrp() };
     let owns_fg = tty
         .as_ref()
         .is_some_and(|f| unsafe { libc::tcgetpgrp(f.as_raw_fd()) } == caller_pgrp);
@@ -55,9 +73,10 @@ pub(crate) struct PendingTtyForeground {
 }
 
 impl PendingTtyForeground {
-    /// If this process currently owns `/dev/tty`'s foreground, registers a `pre_exec` hook on `c`
-    /// so the child puts itself in the foreground before `exec`, eliminating the startup window
-    /// where `CMD` could stop on `SIGTTIN`/`SIGTTOU`. Otherwise leaves `c` untouched.
+    /// If this process currently owns `/dev/tty`'s foreground and fds 0, 1, and 2 are all that
+    /// controlling terminal, registers a `pre_exec` hook on `c` so the child puts itself in the
+    /// foreground before `exec`, eliminating the startup window where `CMD` could stop on
+    /// `SIGTTIN`/`SIGTTOU`. Otherwise leaves `c` untouched.
     pub(crate) fn prepare(c: &mut Command) -> Self {
         let (tty, caller_pgrp) = open_owned_tty();
         if let Some(ref f) = tty {
@@ -141,6 +160,11 @@ impl TtyForeground {
             child_pgrp,
             transferred,
         }
+    }
+
+    /// Returns `true` when foreground ownership of `/dev/tty` was transferred to `child_pgrp`.
+    pub(crate) fn is_transferred(&self) -> bool {
+        self.transferred
     }
 
     /// Restores foreground ownership to `caller_pgrp` if we transferred it and `child_pgrp`

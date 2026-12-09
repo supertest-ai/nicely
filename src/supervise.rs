@@ -39,23 +39,21 @@ fn wait_exited_nowait_with(
     }
 }
 
-fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
+fn os_waitid_nowait(pid: i32, watch_stops: bool) -> Result<WaitNoWait, i32> {
     let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut si,
-            libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT,
-        )
+    let options = if watch_stops {
+        libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT
+    } else {
+        libc::WEXITED | libc::WNOWAIT
     };
+    let rc = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut si, options) };
     if rc != 0 {
         return Err(io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::EINVAL));
     }
     let code = si.si_code;
-    if code == libc::CLD_STOPPED {
+    if watch_stops && code == libc::CLD_STOPPED {
         // Consume the stop status without WEXITED so an exited/killed leader is never reaped
         // here, and so the next waitid(WEXITED | WSTOPPED | WNOWAIT) waits for a new event.
         let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -86,22 +84,33 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
 }
 
 /// Runs the command in its own process group, transfers controlling-terminal foreground ownership
-/// when the wrapper owns it, mirrors job-control stops, reports `PGID`, forwards signals, stops
-/// any surviving group members on external cancellation before reaping (`waitid(WNOWAIT)`), and
-/// sends `DONE` before reaping the leader.
+/// when the wrapper owns it alone (fds 0, 1, and 2 are all the controlling terminal), mirrors
+/// job-control stops only when the terminal was transferred, reports `PGID`, forwards signals,
+/// stops any surviving group members on external cancellation before reaping (`waitid(WNOWAIT)`),
+/// and sends `DONE` before reaping the leader.
 pub(crate) fn supervise(
     c: Command,
     on_spawn: impl FnOnce(i32),
     report: impl FnMut(&str),
 ) -> (i32, bool) {
-    supervise_with_waiter(c, on_spawn, report, os_waitid_nowait)
+    supervise_inner(c, on_spawn, report, os_waitid_nowait)
 }
 
+#[cfg(test)]
 pub(super) fn supervise_with_waiter(
+    c: Command,
+    on_spawn: impl FnOnce(i32),
+    report: impl FnMut(&str),
+    mut wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
+) -> (i32, bool) {
+    supervise_inner(c, on_spawn, report, |pid, _watch_stops| wait_fn(pid))
+}
+
+fn supervise_inner(
     mut c: Command,
     on_spawn: impl FnOnce(i32),
     mut report: impl FnMut(&str),
-    wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
+    mut wait_fn: impl FnMut(i32, bool) -> Result<WaitNoWait, i32>,
 ) -> (i32, bool) {
     // Caught from before it starts, so a signal while it does is passed on, not lost.
     let mut signals = signal_hook::iterator::Signals::new([
@@ -140,15 +149,26 @@ pub(super) fn supervise_with_waiter(
         }
     });
 
+    // Only wait with WSTOPPED and mirror stops via SIGSTOP when foreground was transferred;
+    // otherwise keep the original WEXITED-only wait so external SIGSTOP/SIGCONT on CMD under
+    // non-shell parents (agents, cron, systemd) cannot strand the wrapper stopped forever.
+    let watch_stops = tty.is_transferred();
     let mut was_stopped = false;
-    let status = match wait_exited_nowait_with(pgid, wait_fn, || {
-        tty.restore();
-        // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
-        unsafe { libc::raise(libc::SIGSTOP) };
-        // On resume: recheck foreground ownership before transferring back to child.
-        tty.reacquire();
-        unsafe { libc::killpg(pgid, libc::SIGCONT) };
-    }) {
+    let status = match wait_exited_nowait_with(
+        pgid,
+        |p| wait_fn(p, watch_stops),
+        || {
+            if !watch_stops {
+                return;
+            }
+            tty.restore();
+            // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
+            unsafe { libc::raise(libc::SIGSTOP) };
+            // On resume: recheck foreground ownership before transferring back to child.
+            tty.reacquire();
+            unsafe { libc::killpg(pgid, libc::SIGCONT) };
+        },
+    ) {
         Ok(res) => {
             if let WaitNoWait::Signaled(sig) = res
                 && is_cancellation_signal(sig)
