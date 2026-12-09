@@ -2395,3 +2395,116 @@ fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
         (unsafe { libc::kill(pid, 0) } != 0).then_some(())
     });
 }
+
+#[test]
+fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_cmem_container_args()
+{
+    // Test machine without fake docker -> container budget is off.
+    let e = Env::new(
+        "cmem-fold",
+        &["--pool", "4", "--mem-budget", "1000", "--reserve", "0"],
+    );
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--container-mem",
+            "300M",
+            "--key",
+            "cmem-fold-1",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s\\n' '{mem}' \"$NICELY_MEM_MB\" \"$NICELY_CONTAINER_ARGS\" > out; exec ./hold",
+        ])
+        .spawn()
+        .unwrap();
+    let pid = first.id();
+    wait_for(&e.dir.join("out"));
+
+    // Client sees only its own memory share (100 MB), while non-slice NICELY_CONTAINER_ARGS
+    // (Env::nicely sets NICELY_CGROUP=0) carries cap_mb(300) = max(450, 300 + 256) = 556m.
+    let line = e.read("out");
+    let parts: Vec<&str> = line.split('|').collect();
+    assert_eq!(parts.len(), 3, "unexpected output: {line:?}");
+    assert_eq!(parts[0], "100", "{line}");
+    assert_eq!(parts[1], "100", "{line}");
+    assert_eq!(
+        parts[2],
+        format!("--memory=556m --memory-swap=556m --label=nicely.task={pid}"),
+        "{line}"
+    );
+
+    // Server shows the combined host reservation (100 + 300 = 400 MB) and no VM container budget.
+    let snap = status_json(&e);
+    assert!(snap.get("container_budget_mb").is_none(), "{snap}");
+    assert_eq!(snap["mem_reserved_mb"], 400, "{snap}");
+
+    // A second task needing 400M + 300M = 700M exceeds the remaining 600M host budget and queues
+    // on `mem` until the first finishes.
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "400M",
+            "--container-mem",
+            "300M",
+            "--key",
+            "cmem-fold-2",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "cmem-fold-2");
+    assert_eq!(q["blocked"], "mem", "{q}");
+
+    e.go("go");
+    assert!(finish(first).success());
+    assert!(finish(second).success());
+
+    // The history file for cmem-fold-1 records cmem_host=300 so future runs subtract it from peaks.
+    let mem_dir = e.dir.join("nicely/mem");
+    let hist_entry = fs::read_dir(&mem_dir)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("cmem-fold-1-")
+        })
+        .expect("history file written for cmem-fold-1");
+    let hist_body = fs::read_to_string(hist_entry.path()).unwrap();
+    assert!(
+        hist_body.contains("cmem_host=300"),
+        "expected cmem_host=300 in history: {hist_body:?}"
+    );
+
+    // Passing --container-mem alone counts as declared memory when folded into the host booking:
+    // the watchdog enforces cap_mb(0 + 100) = 356 MB.
+    let oom_out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "100M",
+            "--key",
+            "cmem-only-oom",
+            "--",
+            "python3",
+            "-c",
+            &hog(600, 10.0),
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&oom_out.stderr);
+    assert!(!oom_out.status.success(), "{err}");
+    assert!(
+        err.contains("nicely: killed, exceeded memory grant 100 MB (cap 356 MB"),
+        "{err}"
+    );
+}

@@ -1154,6 +1154,7 @@ fn the_server_reads_the_model_the_wrapper_sends() {
         dur_ms,
         cpu_ms,
         peak_mc,
+        cmem_host_mb: 0,
     };
     let m = wrapper::history::model(&[
         run(8, 10_000, Some(40_000), Some(4000)),

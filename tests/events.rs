@@ -805,7 +805,8 @@ fn unavailable_docker_disables_container_budget_and_logs_once() {
         "expected server log to report container budget off once: {stderr}"
     );
 
-    // Without a container budget, two large --container-mem tasks run concurrently.
+    // Without a container budget, --container-mem folds into the host memory budget (default
+    // 12000 MB on the 16000 MB test machine), so two 8G tasks run serially blocked on `mem`.
     let first = e
         .nicely(&[
             "--cpus",
@@ -821,10 +822,9 @@ fn unavailable_docker_disables_container_budget_and_logs_once() {
         ])
         .spawn()
         .unwrap();
-    until(30, "first task runs", || {
-        e.status()["running"]
-            .as_array()
-            .is_some_and(|r| r.len() == 1)
+    until(30, "first task runs with folded host reservation", || {
+        let st = e.status();
+        st["running"].as_array().is_some_and(|r| r.len() == 1) && st["mem_reserved_mb"] == 8192
     });
     let second = e
         .nicely(&[
@@ -837,16 +837,27 @@ fn unavailable_docker_disables_container_budget_and_logs_once() {
             "--",
             "true",
         ])
-        .output()
+        .spawn()
         .unwrap();
-    assert!(second.status.success(), "{second:?}");
+    until(30, "second folded task queued on host mem", || {
+        e.status()["queue"].as_array().is_some_and(|q| {
+            q.iter()
+                .any(|t| t["task"] == "cmem-off-2" && t["blocked"] == "mem")
+        })
+    });
     fs::write(e.dir.join("go"), "").unwrap();
     assert!(first.wait_with_output().unwrap().status.success());
+    assert!(second.wait_with_output().unwrap().status.success());
 
     let t2 = e.task("cmem-off-2");
     assert_eq!(t2["container_mem_mb"], 8192, "{t2}");
+    assert_eq!(t2["container_mem_host_mb"], 8192, "{t2}");
     assert!(
         t2["wait_by"].get("container_mem").is_none(),
-        "cmem must not gate when budget is off: {t2}"
+        "folded cmem must wait on host mem, not container_mem: {t2}"
+    );
+    assert!(
+        t2["wait_by"]["mem"].as_u64().unwrap_or(0) > 0,
+        "expected wait_by.mem > 0 when cmem folds into host budget: {t2}"
     );
 }

@@ -752,6 +752,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             dur_ms,
             cpu_ms: Some(cpu_ms),
             peak_mc: Some(peak_mc),
+            cmem_host_mb: 0,
         },
     );
     rc
@@ -1947,6 +1948,9 @@ pub(crate) mod history {
         pub dur_ms: u64,
         pub cpu_ms: Option<u64>,
         pub peak_mc: Option<u64>,
+        /// Container memory (MB) folded into the host booking for this run (0 when booked on a VM
+        /// budget or undeclared).
+        pub cmem_host_mb: u64,
     }
 
     /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured]" (older
@@ -1967,6 +1971,7 @@ pub(crate) mod history {
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
+            cmem_host_mb: 0,
         })
     }
 
@@ -2125,26 +2130,28 @@ pub(crate) mod history {
         h.iter().filter(move |r| !r.failed && (!any || !r.killed))
     }
 
+    pub fn format_line(r: &Run) -> String {
+        format!(
+            "{}{} {} {}{}{}{}{}\n",
+            if r.failed && !r.killed { "failed " } else { "" },
+            r.workers,
+            r.mb,
+            r.dur_ms,
+            r.cpu_ms.map_or_else(String::new, |c| format!(" {c}")),
+            r.cpu_ms
+                .and(r.peak_mc)
+                .map_or_else(String::new, |p| format!(" {p}")),
+            if r.killed { " killed" } else { "" },
+            if r.unmeasured { " unmeasured" } else { "" }
+        )
+    }
+
     pub fn record(key: &str, run: Run) {
         let mut h = load(key);
         h.push(run);
         let body: String = h[h.len().saturating_sub(KEEP)..]
             .iter()
-            .map(|r| {
-                format!(
-                    "{}{} {} {}{}{}{}{}\n",
-                    if r.failed && !r.killed { "failed " } else { "" },
-                    r.workers,
-                    r.mb,
-                    r.dur_ms,
-                    r.cpu_ms.map_or_else(String::new, |c| format!(" {c}")),
-                    r.cpu_ms
-                        .and(r.peak_mc)
-                        .map_or_else(String::new, |p| format!(" {p}")),
-                    if r.killed { " killed" } else { "" },
-                    if r.unmeasured { " unmeasured" } else { "" }
-                )
-            })
+            .map(format_line)
             .collect();
         let f = path(key);
         let _ = std::fs::create_dir_all(f.parent().unwrap()).and_then(|_| std::fs::write(&f, body));

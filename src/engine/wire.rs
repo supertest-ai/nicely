@@ -236,6 +236,10 @@ pub struct MachineSample {
     pub run_liveness: Vec<(RunId, bool)>,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Strongly typed frame emitted by Layer 4 to a client socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "snake_case")]
@@ -243,6 +247,8 @@ pub enum ServerFrame {
     GrantTask {
         cpus: usize,
         mem_mb: usize,
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        cmem_host_mb: usize,
     },
     GrantLease {
         tokens: usize,
@@ -269,7 +275,7 @@ impl ServerFrame {
     /// `StatusText` which carries its own newlines).
     pub fn to_wire(&self) -> String {
         match self {
-            Self::GrantTask { cpus, mem_mb } => format!("GRANT {cpus} {mem_mb}\n"),
+            Self::GrantTask { cpus, mem_mb, .. } => format!("GRANT {cpus} {mem_mb}\n"),
             Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
             Self::Wait { line } => format!("WAIT {line}\n"),
             Self::StatusText { body } => body.clone(),
@@ -583,5 +589,27 @@ mod tests {
             ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 0),
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn grant_task_to_wire_emits_additive_cmem_host_only_when_nonzero() {
+        assert_eq!(
+            ServerFrame::GrantTask {
+                cpus: 2,
+                mem_mb: 100,
+                cmem_host_mb: 0,
+            }
+            .to_wire(),
+            "GRANT 2 100\n"
+        );
+        assert_eq!(
+            ServerFrame::GrantTask {
+                cpus: 2,
+                mem_mb: 100,
+                cmem_host_mb: 300,
+            }
+            .to_wire(),
+            "GRANT 2 100 cmem_host=300\n"
+        );
     }
 }

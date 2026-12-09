@@ -229,6 +229,8 @@ pub struct TaskRecord {
     pub mem_fixed_mb: usize,
     #[serde(default)]
     pub container_mem_mb: usize,
+    #[serde(default)]
+    pub container_mem_host_mb: usize,
     pub est_ms: u64,
     pub est_mem_mb: Option<usize>,
     pub enforce: Option<String>,
@@ -359,6 +361,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         mem_per_worker_mb: t.want.want.mem_per_worker,
         mem_fixed_mb: t.want.want.mem_fixed,
         container_mem_mb: t.want.container_mem_mb,
+        container_mem_host_mb: 0,
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
@@ -946,6 +949,7 @@ pub fn project_effects(
             frame: ServerFrame::GrantTask {
                 cpus: grant.cpus,
                 mem_mb: grant.mem,
+                cmem_host_mb: 0,
             },
         });
         let t = &w.tasks[&tid];

@@ -1970,30 +1970,386 @@ fn oversize_container_mem_task_runs_alone_without_deadlocking() {
     }
 }
 
-#[test]
-fn container_mem_does_not_gate_when_container_budget_is_off() {
-    let mut cfg = EngineConfig::new(8, 16_000);
-    cfg.sched = SchedMode::Group;
-    cfg.container_vm_mem_mb = None;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
-    let mut seq = 0;
+fn want_frame_mem_and_cmem(
+    min: usize,
+    max: usize,
+    mem_per_worker: usize,
+    mem_fixed: usize,
+    cmem: usize,
+    class: PriorityClass,
+) -> ClientFrame {
+    let mut f = want_frame(min, max, class, None);
+    if let ClientFrame::Want(ref mut w) = f {
+        w.want.mem_per_worker = mem_per_worker;
+        w.want.mem_fixed = mem_fixed;
+        w.container_mem_mb = cmem;
+    }
+    f
+}
 
-    for id in 1..=2 {
-        let eff = request(
-            &mut s,
+#[test]
+fn container_mem_folds_into_host_budget_when_container_budget_is_off_and_uses_vm_when_on() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        // Without a container budget, cmem is added to the task's host booking:
+        // two tasks each needing 200 MB client + 400 MB container = 600 MB exceed the 1000 MB
+        // host budget together, so they run serially and wait on `mem`.
+        let mut cfg_off = EngineConfig::new(8, 1_000);
+        cfg_off.sched = sched;
+        cfg_off.container_vm_mem_mb = None;
+        let mut s_off = EngineState::new(cfg_off, 1_700_000_000_000);
+        let mut seq = 0;
+
+        let e1 = request(
+            &mut s_off,
             &mut seq,
-            ConnId(id),
+            ConnId(1),
             None,
-            want_frame_cmem(1, 1, PriorityClass::Gate, 8_000),
+            want_frame_mem_and_cmem(1, 1, 0, 200, 400, PriorityClass::Gate),
         );
-        assert!(eff.iter().any(|ef| matches!(
+        assert!(
+            e1.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(1),
+                    frame: ServerFrame::GrantTask {
+                        cpus: 1,
+                        mem_mb: 200,
+                        cmem_host_mb: 400,
+                    }
+                }
+            )),
+            "{sched:?}: first folded task must receive client mem=200 and cmem_host=400: {e1:?}"
+        );
+        assert_eq!(s_off.world.reserved_mem_mb(), 600, "{sched:?}");
+        assert_eq!(s_off.world.reserved_container_mem_mb(), 0, "{sched:?}");
+
+        let e2 = request(
+            &mut s_off,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem_and_cmem(1, 1, 0, 200, 400, PriorityClass::Gate),
+        );
+        assert!(
+            !e2.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(2),
+                    frame: ServerFrame::GrantTask { .. }
+                }
+            )),
+            "{sched:?}: second folded task must wait when 600 + 600 > 1000"
+        );
+        assert_eq!(
+            s_off.world.tasks[&TaskId(2)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0),
+            Some(crate::engine::types::BlockReason::Mem),
+            "{sched:?}: folded cmem overflow must block on host mem"
+        );
+
+        // Advance time and finish task 1 -> task 2 starts with folded cmem_host=400.
+        seq += 1;
+        let _ = step(
+            &mut s_off,
+            &make_pkt(
+                seq,
+                seq * 10 + 500,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        seq += 1;
+        let e_rel = step(
+            &mut s_off,
+            &make_pkt(
+                seq,
+                seq * 10 + 500,
+                WireKind::ConnClosed { conn: ConnId(1) },
+            ),
+        );
+        assert!(
+            e_rel.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(2),
+                    frame: ServerFrame::GrantTask {
+                        cpus: 1,
+                        mem_mb: 200,
+                        cmem_host_mb: 400,
+                    }
+                }
+            )),
+            "{sched:?}: second folded task must start once first finishes"
+        );
+        assert_eq!(s_off.world.reserved_mem_mb(), 600, "{sched:?}");
+
+        // Finish task 2 and check TaskRecord carries container_mem_host_mb and wait_by.mem.
+        seq += 1;
+        let _ = step(
+            &mut s_off,
+            &make_pkt(
+                seq,
+                seq * 10 + 600,
+                WireKind::Frame {
+                    conn: ConnId(2),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        seq += 1;
+        let e_t2 = step(
+            &mut s_off,
+            &make_pkt(
+                seq,
+                seq * 10 + 600,
+                WireKind::ConnClosed { conn: ConnId(2) },
+            ),
+        );
+        let rec = e_t2
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::Task(t) => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("task 2 record emitted");
+        assert_eq!(rec.mem_mb, Some(200), "{sched:?}");
+        assert_eq!(rec.container_mem_mb, 400, "{sched:?}");
+        assert_eq!(rec.container_mem_host_mb, 400, "{sched:?}");
+        assert!(
+            rec.wait_by.get("mem").copied().unwrap_or(0) > 0,
+            "{sched:?}: expected wait_by.mem > 0, got {:?}",
+            rec.wait_by
+        );
+        assert!(
+            rec.wait_by.get("container_mem").is_none(),
+            "{sched:?}: unexpected wait_by.container_mem: {:?}",
+            rec.wait_by
+        );
+        assert_eq!(s_off.world.reserved_mem_mb(), 0, "{sched:?}");
+        s_off.world.check_invariants().unwrap();
+
+        // With a container budget (4096 MB VM -> 3072 MB budget), the exact same two tasks
+        // book the VM budget instead of the host: both run concurrently (host 200+200 <= 1000,
+        // VM 400+400 <= 3072) and GRANT carries cmem_host_mb = 0.
+        let mut cfg_on = EngineConfig::new(8, 1_000);
+        cfg_on.sched = sched;
+        cfg_on.container_vm_mem_mb = Some(4_096);
+        let mut s_on = EngineState::new(cfg_on, 1_700_000_000_000);
+        let mut seq_on = 0;
+
+        for id in 1..=2 {
+            let eff = request(
+                &mut s_on,
+                &mut seq_on,
+                ConnId(id),
+                None,
+                want_frame_mem_and_cmem(1, 1, 0, 200, 400, PriorityClass::Gate),
+            );
+            assert!(
+                eff.iter().any(|ef| matches!(
+                    ef,
+                    Effect::Send {
+                        conn,
+                        frame: ServerFrame::GrantTask {
+                            cpus: 1,
+                            mem_mb: 200,
+                            cmem_host_mb: 0,
+                        }
+                    } if *conn == ConnId(id)
+                )),
+                "{sched:?}: with VM budget both tasks must run with cmem_host_mb=0"
+            );
+        }
+        assert_eq!(s_on.world.reserved_mem_mb(), 400, "{sched:?}");
+        assert_eq!(s_on.world.reserved_container_mem_mb(), 800, "{sched:?}");
+        s_on.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministically() {
+    let mut cfg = EngineConfig::new(8, 1_000);
+    cfg.sched = SchedMode::Group;
+    cfg.mem_phys_mb = Some(1_334);
+    cfg.mem_budget_explicit = true;
+    cfg.initial_mem_avail_mb = 1_000;
+    cfg.container_vm_mem_mb = None;
+    let start_wall = 1_700_000_000_000;
+    let header = crate::engine::types::ServerStartHeader {
+        trace_schema_version: TRACE_SCHEMA_VERSION,
+        scheduler_version: cfg.version.clone(),
+        charge_rule: cfg.charge_rule,
+        start_wall_ms: start_wall,
+        config: cfg,
+    };
+    let mut s = EngineState::from_header(&header);
+    let mut packets = Vec::new();
+    let mut live_outputs = Vec::new();
+    let mut seq = 0u64;
+    let mut push = |s: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+        seq += 1;
+        let pkt = WirePacket {
+            seq,
+            batch_id: seq,
+            mono_ms,
+            wall_ms: start_wall + mono_ms,
+            kind,
+        };
+        let eff = step(s, &pkt);
+        s.world.check_invariants().unwrap();
+        packets.push(pkt);
+        live_outputs.push(eff.clone());
+        eff
+    };
+
+    // 1. Per-worker task with folded cmem: 1..8 workers * 200M + 100M fixed + 300M cmem on 1000M
+    //    budget -> 3 workers fit (client=700M, cmem_host=300M, total host=1000M).
+    push(
+        &mut s,
+        10,
+        WireKind::ConnOpened {
+            conn: ConnId(1),
+            peer: None,
+        },
+    );
+    let e1 = push(
+        &mut s,
+        20,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: want_frame_mem_and_cmem(1, 8, 200, 100, 300, PriorityClass::Gate),
+        },
+    );
+    assert!(
+        e1.iter().any(|ef| matches!(
             ef,
             Effect::Send {
-                conn,
-                frame: ServerFrame::GrantTask { .. }
-            } if *conn == ConnId(id)
-        )));
-    }
+                conn: ConnId(1),
+                frame: ServerFrame::GrantTask {
+                    cpus: 3,
+                    mem_mb: 700,
+                    cmem_host_mb: 300,
+                }
+            }
+        )),
+        "expected 3 workers, client 700M, cmem_host 300M: {e1:?}"
+    );
+    assert_eq!(s.world.reserved_mem_mb(), 1_000);
+    push(
+        &mut s,
+        30,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    push(&mut s, 40, WireKind::ConnClosed { conn: ConnId(1) });
+    assert_eq!(s.world.reserved_mem_mb(), 0);
+
+    // 2. Oversize folded task (client=0, cmem=1500 > 1000 budget) runs alone clamped to 1000M.
+    push(
+        &mut s,
+        50,
+        WireKind::ConnOpened {
+            conn: ConnId(2),
+            peer: None,
+        },
+    );
+    let e2 = push(
+        &mut s,
+        60,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: want_frame_mem_and_cmem(1, 1, 0, 0, 1_500, PriorityClass::Gate),
+        },
+    );
+    assert!(
+        e2.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(2),
+                frame: ServerFrame::GrantTask {
+                    cpus: 1,
+                    mem_mb: 0,
+                    cmem_host_mb: 1_000,
+                }
+            }
+        )),
+        "oversize folded task must run alone clamped to host budget: {e2:?}"
+    );
+    assert_eq!(s.world.reserved_mem_mb(), 1_000);
+
+    // 3. While that folded task runs, a Docker VM appears on a sample: the already-running task
+    //    keeps its host booking (does not move to the VM budget), and a new cmem task books the VM.
+    let tick_eff = push(&mut s, 1_000, WireKind::Tick);
+    let op = tick_eff
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("sample op");
+    push(
+        &mut s,
+        1_050,
+        WireKind::Sampled {
+            op,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc: 0,
+                ours_mc: 0,
+                yielding_mc: 0,
+                per_root: Vec::new(),
+                mem_avail_mb: 1_000,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: Some(4_096),
+                mem_pressure: false,
+                pressure_label: "normal".into(),
+                load1: 0.0,
+                psi_cpu_pct: None,
+                run_liveness: Vec::new(),
+            },
+        },
+    );
+    assert_eq!(s.world.reserved_mem_mb(), 1_000);
+    assert_eq!(s.world.reserved_container_mem_mb(), 0);
+
+    push(
+        &mut s,
+        1_100,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    let close2 = push(&mut s, 1_110, WireKind::ConnClosed { conn: ConnId(2) });
+    let rec2 = close2
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("task 2 record");
+    assert_eq!(rec2.container_mem_host_mb, 1_000);
+    assert_eq!(s.world.reserved_mem_mb(), 0);
+
+    // Deterministic replay reproduces exact state and outputs byte-for-byte.
+    let (replayed_state, replayed_outputs) = replay(&header, &packets);
+    assert_eq!(replayed_state, s);
+    assert_eq!(
+        serde_json::to_string(&replayed_outputs).unwrap(),
+        serde_json::to_string(&live_outputs).unwrap()
+    );
 }
 
 #[test]
