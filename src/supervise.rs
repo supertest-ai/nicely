@@ -86,10 +86,8 @@ fn os_waitid_nowait(pid: i32, watch_stops: bool) -> Result<WaitNoWait, i32> {
 
 /// Runs `c` in its own process group and reports `PGID` and `DONE` around its lifecycle.
 ///
-/// When this wrapper leads the controlling terminal's foreground process group
-/// (`getpgrp() == getpid()`) and all three standard descriptors (0, 1, and 2) refer to that
-/// terminal, foreground ownership is transferred to the command's process group before `exec` and
-/// restored on exit. When foreground ownership was transferred and [`has_job_control_parent`]
+/// Foreground ownership moves to the command's process group before `exec` under the rules of
+/// [`crate::tty::PendingTtyForeground::prepare`], and is restored on exit. When foreground ownership was transferred and [`has_job_control_parent`]
 /// holds, job-control stops on the command are forwarded to the parent by restoring foreground
 /// ownership and raising `SIGSTOP`.
 ///

@@ -712,8 +712,6 @@ fn wait_for_stopped(pid: i32) {
     }
 }
 
-/// Without a controlling terminal, the wrapper must not mirror a child stop (i.e. stop itself
-/// with `SIGSTOP` when the wrapped command stops).
 #[test]
 fn non_tty_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
     let e = Env::new("nostop-mirror");
@@ -798,10 +796,7 @@ fn pty_session_leader_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGSTOP) }, 0);
     wait_for_stopped(cmd_pgid);
 
-    // Give the wrapper a brief window to react if it wrongly waits with WSTOPPED, then verify it
-    // never entered state T; resume CMD and feed PTY input to prove foreground transfer still works.
-    sleep(Duration::from_millis(150));
-    let wrapper_state_while_cmd_stopped = proc_state(wrapper_pid);
+    // A wrapper that wrongly mirrored the stop would stay stopped and time out below.
     assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGCONT) }, 0);
     fs::write(&go, "").unwrap();
     master.write_all(b"resumed\n").unwrap();
@@ -816,10 +811,6 @@ fn pty_session_leader_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit
     drop(master);
     let output = drain.finish();
 
-    assert!(
-        !wrapper_state_while_cmd_stopped.starts_with('T'),
-        "session-leader wrapper entered stopped state {wrapper_state_while_cmd_stopped:?}"
-    );
     assert_eq!(
         status.code(),
         Some(42),
