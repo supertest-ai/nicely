@@ -18,19 +18,25 @@ struct Env {
 
 impl Env {
     fn new(tag: &str, serve_args: &[&str]) -> Env {
+        Self::new_with_env(tag, serve_args, &[])
+    }
+
+    fn new_with_env(tag: &str, serve_args: &[&str], extra_env: &[(&str, &str)]) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("ne-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(NICELY)
-            .arg("serve")
+        let mut cmd = Command::new(NICELY);
+        cmd.arg("serve")
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
             .env("NICELY_TEST_MACHINE", MACHINE)
-            .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(fs::File::create(dir.join("server.stderr")).unwrap());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let server = cmd.spawn().unwrap();
         let e = Env { dir, server };
         until(10, "the server listens", || e.dir.join("s").exists());
         e
@@ -635,4 +641,212 @@ fn the_last_sched_flag_sets_the_mode_the_server_runs_and_records() {
     until(30, "server_start", || !e.records("server_start").is_empty());
     let s = &e.records("server_start")[0];
     assert_eq!(s["sched"], "fifo", "{s}");
+}
+
+fn write_fake_docker(dir: &std::path::Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("fake-docker");
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn container_mem_tasks_exceeding_fake_vm_budget_run_serially_and_report_status() {
+    let script_dir = tempfile::tempdir().unwrap();
+    // 4 GiB Linux VM -> container budget = 3/4 * 4096 = 3072 MB;
+    // host default mem_budget on 16000 MB machine = 3/4 * (16000 - 4096) = 8928 MB.
+    let fake_docker = write_fake_docker(
+        script_dir.path(),
+        "#!/bin/sh\nif [ \"$1\" = \"info\" ] && [ \"$2\" = \"--format\" ]; then\n  echo \"4294967296 linux\"\n  exit 0\nfi\nexit 1\n",
+    );
+    let docker_str = fake_docker.to_string_lossy().into_owned();
+    let e = Env::new_with_env(
+        "cbudget",
+        &["--pool", "8", "--sched", "easy"],
+        &[("NICELY_TEST_DOCKER", &docker_str)],
+    );
+
+    let st = e.status();
+    assert_eq!(st["mem_budget_mb"], 8928, "{st}");
+    assert_eq!(st["container_vm_mem_mb"], 4096, "{st}");
+    assert_eq!(st["container_budget_mb"], 3072, "{st}");
+    assert_eq!(st["container_reserved_mb"], 0, "{st}");
+
+    let status_text = Command::new(NICELY)
+        .arg("status")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&status_text.stdout);
+    assert!(text.contains("container_budget_mb=3072"), "{text}");
+    assert!(text.contains("container_reserved_mb=0"), "{text}");
+    assert!(text.contains("container_vm_mem_mb=4096"), "{text}");
+
+    until(30, "server_start with container budget", || {
+        !e.records("server_start").is_empty()
+    });
+    let sstart = &e.records("server_start")[0];
+    assert_eq!(sstart["container_vm_mem_mb"], 4096, "{sstart}");
+    assert_eq!(sstart["container_budget_mb"], 3072, "{sstart}");
+    assert_eq!(sstart["container_reserved_mb"], 0, "{sstart}");
+    assert_eq!(sstart["mem_budget_mb"], 8928, "{sstart}");
+
+    // First task claims 2048 MB of the 3072 MB container budget.
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "2G",
+            "--key",
+            "cmem-first",
+            "--",
+            "sh",
+            "-c",
+            "while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "first cmem task runs", || {
+        let s = e.status();
+        s["running"].as_array().is_some_and(|r| r.len() == 1) && s["container_reserved_mb"] == 2048
+    });
+
+    // Second task wants 2048 MB too (total 4096 > 3072), despite ample CPUs and host RAM.
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "2G",
+            "--key",
+            "cmem-second",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "second cmem task queued on container_mem", || {
+        e.status()["queue"].as_array().is_some_and(|q| {
+            q.iter()
+                .any(|t| t["task"] == "cmem-second" && t["blocked"] == "container_mem")
+        })
+    });
+
+    let queued = Instant::now();
+    until(30, "measurable container_mem wait", || {
+        queued.elapsed() > Duration::from_millis(250)
+    });
+    fs::write(e.dir.join("go"), "").unwrap();
+
+    assert!(first.wait_with_output().unwrap().status.success());
+    assert!(second.wait_with_output().unwrap().status.success());
+
+    let t1 = e.task("cmem-first");
+    assert_eq!(t1["container_mem_mb"], 2048, "{t1}");
+    let t2 = e.task("cmem-second");
+    assert_eq!(t2["container_mem_mb"], 2048, "{t2}");
+    assert!(
+        t2["wait_by"]["container_mem"].as_u64().unwrap_or(0) >= 200,
+        "expected wait_by.container_mem > 0: {t2}"
+    );
+
+    until(30, "sample event with container budget", || {
+        !e.records("sample").is_empty()
+    });
+    let sample = &e.records("sample")[0];
+    assert_eq!(sample["container_vm_mem_mb"], 4096, "{sample}");
+    assert_eq!(sample["container_budget_mb"], 3072, "{sample}");
+    assert!(
+        sample["container_reserved_mb"].as_u64().is_some(),
+        "{sample}"
+    );
+}
+
+#[test]
+fn explicit_mem_budget_wins_over_container_vm_host_deduction() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let fake_docker =
+        write_fake_docker(script_dir.path(), "#!/bin/sh\necho \"4294967296 linux\"\n");
+    let docker_str = fake_docker.to_string_lossy().into_owned();
+    let e = Env::new_with_env(
+        "cbudget-exp",
+        &["--pool", "4", "--mem-budget", "10000"],
+        &[("NICELY_TEST_DOCKER", &docker_str)],
+    );
+
+    let st = e.status();
+    assert_eq!(st["mem_budget_mb"], 10000, "{st}");
+    assert_eq!(st["container_vm_mem_mb"], 4096, "{st}");
+    assert_eq!(st["container_budget_mb"], 3072, "{st}");
+}
+
+#[test]
+fn unavailable_docker_disables_container_budget_and_logs_once() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let fake_docker = write_fake_docker(script_dir.path(), "#!/bin/sh\nexit 1\n");
+    let docker_str = fake_docker.to_string_lossy().into_owned();
+    let e = Env::new_with_env(
+        "cbudget-off",
+        &["--pool", "4"],
+        &[("NICELY_TEST_DOCKER", &docker_str)],
+    );
+
+    let st = e.status();
+    assert!(st.get("container_budget_mb").is_none(), "{st}");
+    assert!(st.get("container_reserved_mb").is_none(), "{st}");
+    assert!(st.get("container_vm_mem_mb").is_none(), "{st}");
+
+    let stderr = fs::read_to_string(e.dir.join("server.stderr")).unwrap();
+    assert!(
+        stderr.contains("container budget off"),
+        "expected server log to report container budget off once: {stderr}"
+    );
+
+    // Without a container budget, two large --container-mem tasks run concurrently.
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "8G",
+            "--key",
+            "cmem-off-1",
+            "--",
+            "sh",
+            "-c",
+            "while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .spawn()
+        .unwrap();
+    until(30, "first task runs", || {
+        e.status()["running"]
+            .as_array()
+            .is_some_and(|r| r.len() == 1)
+    });
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "8G",
+            "--key",
+            "cmem-off-2",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{second:?}");
+    fs::write(e.dir.join("go"), "").unwrap();
+    assert!(first.wait_with_output().unwrap().status.success());
+
+    let t2 = e.task("cmem-off-2");
+    assert_eq!(t2["container_mem_mb"], 8192, "{t2}");
+    assert!(
+        t2["wait_by"].get("container_mem").is_none(),
+        "cmem must not gate when budget is off: {t2}"
+    );
 }
