@@ -100,10 +100,12 @@ Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched`
 `idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and `ema_alpha`. The optional boolean
 `queue_aware_growth` appears when the daemon opts into the trial rule, `supervised` when it runs
 as `nicely serve --supervised` (it then never idle-exits, whatever `idle_exit_s` says; the OTel
-recipe doesn't ship it), on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
-cgroup v2 sets `memory.max` (not shipped by the OTel recipe), and on macOS `container_budget_mb`,
-`container_reserved_mb`, and `container_vm_mem_mb` when a Docker Linux VM is reachable (omitted when
-off; not shipped by the OTel recipe).
+recipe doesn't ship it), `mem_phys_mb` (host physical RAM in MB) and `mem_budget_explicit` (present
+when `--mem-budget` was set explicitly, so replay knows whether the host budget tracks container VM
+changes; neither is shipped by the OTel recipe), on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb`
+when an ancestor cgroup v2 sets `memory.max` (not shipped by the OTel recipe), and on macOS
+`container_budget_mb`, `container_reserved_mb`, and `container_vm_mem_mb` when a Docker Linux VM is
+reachable (omitted when off; not shipped by the OTel recipe).
 
 ## Offline replay
 

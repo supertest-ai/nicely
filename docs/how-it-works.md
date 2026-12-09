@@ -170,15 +170,20 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
   inside a fixed-size Linux VM whose memory `nicely` cannot observe via host process trees. At
   server start and every 60 seconds on the sampler thread (never blocking the engine), `nicely
   serve` runs `docker info --format '{{.MemTotal}} {{.OSType}}'` with a 5-second timeout (killing
-  the probe on timeout). When a Linux VM is discovered, the server sets a second admission budget
-  equal to 75% of the VM's `MemTotal` (leaving 25% for `dockerd`, the VM kernel, and page cache)
-  and deducts the VM's full `MemTotal` from the default host `--mem-budget` (`3/4 × (physical RAM −
-  VM MemTotal)`; an explicit `--mem-budget` still wins). Tasks declaring `--container-mem SIZE` are
-  admitted only when `reserved + cmem ≤ container_budget`, with a lone-oversize rule (`cmem >
-  container_budget` may run when no other container-memory task is active) so nothing deadlocks.
-  Tasks waiting on the container budget record `wait_by.container_mem`. On Linux (where containers
-  share the host kernel and run in the task's slice) or when Docker is absent/stopped, the
-  container budget stays off and `--container-mem` does not gate admission.
+  the probe on timeout). A refresh timeout keeps the last good reading so a busy VM never disables
+  gating; fast failures (non-zero exit, missing `docker`, unparseable output) switch the gate off
+  only after 3 consecutive failed refreshes. When a Linux VM is active, the server sets a second
+  admission budget equal to 75% of the VM's `MemTotal` (leaving 25% for `dockerd`, the VM kernel,
+  and page cache) and deducts the VM's full `MemTotal` from the default host `--mem-budget`
+  (`3/4 × (min(physical RAM, ceiling) − VM MemTotal)`). That host deduction follows the VM live as
+  it appears, resizes, or goes away (if the budget shrinks below already-running reservations,
+  existing grants keep running while new grants wait; an explicit `--mem-budget` always wins and
+  never changes). Tasks declaring `--container-mem SIZE` are admitted only when
+  `reserved + cmem ≤ container_budget`, with a lone-oversize rule (`cmem > container_budget` may
+  run when no other container-memory task is active) so nothing deadlocks. Tasks waiting on the
+  container budget record `wait_by.container_mem`. On Linux (where containers share the host kernel
+  and run in the task's slice) or when Docker is absent/stopped, the container budget stays off and
+  `--container-mem` does not gate admission.
 - **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
   memory grants whenever at least one other task already holds memory (a lone task can still make
   progress):
