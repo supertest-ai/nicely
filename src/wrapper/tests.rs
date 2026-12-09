@@ -780,9 +780,17 @@ fn scope_peak_helpers_locate_scope_read_peak_with_current_fallback_and_choose_hi
     let dir = tempfile::tempdir().unwrap();
     let cg = dir.path().display().to_string();
     assert_eq!(cgroup_mem_peak_mb(&cg), 0);
-    std::fs::write(dir.path().join("memory.current"), format!("{}\n", 80u64 << 20)).unwrap();
+    std::fs::write(
+        dir.path().join("memory.current"),
+        format!("{}\n", 80u64 << 20),
+    )
+    .unwrap();
     assert_eq!(cgroup_mem_peak_mb(&cg), 80);
-    std::fs::write(dir.path().join("memory.peak"), format!("{}\n", 120u64 << 20)).unwrap();
+    std::fs::write(
+        dir.path().join("memory.peak"),
+        format!("{}\n", 120u64 << 20),
+    )
+    .unwrap();
     assert_eq!(cgroup_mem_peak_mb(&cg), 120);
 
     // Sliced run with folded cmem_host > 0 writes CMD's scope peak to history (excluding containers).

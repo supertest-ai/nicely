@@ -2643,7 +2643,11 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
 
     // Task event peak_mb still records the slice peak (client + sibling >= 170 MB).
     let event_peak_mb = until("task event for cmem-slice-scope", || {
-        for f in fs::read_dir(e.dir.join("nicely")).into_iter().flatten().flatten() {
+        for f in fs::read_dir(e.dir.join("nicely"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let name = f.file_name().to_string_lossy().into_owned();
             if !(name.starts_with("events-") && name.ends_with(".jsonl")) {
                 continue;
