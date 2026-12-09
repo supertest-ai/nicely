@@ -3089,3 +3089,145 @@ fn ceiling_refusal_wrapper_exits_69_with_message() {
         "ceiling refusal message must name asked (26000) and ceiling (24000): {stderr:?}"
     );
 }
+
+#[test]
+fn real_server_with_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_and_ceiling() {
+    // Ceiling 2000 MB -> default budget = 3/4 * 2000 = 1500 MB; mem_avail = 1000 MB (outside usage).
+    let e = Env::with_machine(
+        "ceil-e2e",
+        &["--pool", "4", "--mem-budget", "1500", "--reserve", "0"],
+        "cpus=4,mem_avail=1000,mem_ceiling=2000",
+    );
+
+    // Asking 2500 MB (> 2000 MB ceiling) must be refused with exit 69 naming 2500 and 2000.
+    let refused = e
+        .nicely(&["--cpus", "1", "--mem", "2500M", "--", "true"])
+        .output()
+        .unwrap();
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(69),
+        "expected exit 69 for above-ceiling request; stderr={refused_err:?}"
+    );
+    assert!(
+        refused_err.contains("2500") && refused_err.contains("2000"),
+        "expected asked (2500) and ceiling (2000) in stderr: {refused_err:?}"
+    );
+
+    // Asking 1800 MB (above 1500 MB budget, within 2000 MB ceiling, even with mem_avail=1000)
+    // runs alone at lowest width with the warning line.
+    let alone = e
+        .nicely(&[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1800M",
+            "--",
+            "sh",
+            "-c",
+            "echo CPUS=$NICELY_CPUS",
+        ])
+        .output()
+        .unwrap();
+    let alone_out = String::from_utf8_lossy(&alone.stdout);
+    let alone_err = String::from_utf8_lossy(&alone.stderr);
+    assert!(
+        alone.status.success(),
+        "request between budget and ceiling must run alone; stdout={alone_out:?} stderr={alone_err:?}"
+    );
+    assert_eq!(alone_out.trim(), "CPUS=1");
+    assert!(
+        alone_err.contains("1800") && alone_err.contains("1500") && alone_err.contains("alone"),
+        "expected warning naming 1800, 1500, and alone: {alone_err:?}"
+    );
+}
+
+#[test]
+fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
+    let e = Env::with_machine(
+        "alone-grace",
+        &[
+            "--pool",
+            "4",
+            "--mem-budget",
+            "1000",
+            "--reserve",
+            "0",
+            "--alone-grace",
+            "0",
+        ],
+        "cpus=4,mem_avail=600",
+    );
+
+    // Holder occupies 1 CPU / 100 MB.
+    let holder = e
+        .nicely(&[
+            "--cpus", "1", "--mem", "100M", "--key", "holder", "--", "./hold",
+        ])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "holder");
+
+    // Oversize job arrives with alone_grace=0 -> immediately draining!
+    let big = e
+        .nicely(&[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1500M",
+            "--key",
+            "big-job",
+            "--",
+            "sh",
+            "-c",
+            "touch big-ran",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "big-job");
+    let why = q["why"].as_str().unwrap_or("");
+    assert!(
+        why.contains("1500")
+            && why.contains("1000")
+            && why.contains("draining for an oversize job"),
+        "status must report figures and draining for an oversize job: {q}"
+    );
+
+    // Small job arriving behind the draining head must stay queued until big-job finishes.
+    let small = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "50M",
+            "--key",
+            "behind-drain",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    let q_small = until_listed(&e, "queue", "behind-drain");
+    assert!(
+        q_small["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("draining for an oversize job")),
+        "task behind draining head must report draining: {q_small}"
+    );
+
+    // Release holder -> big-job runs alone and warns on stderr with the same summary text, then
+    // small runs.
+    e.go("go");
+    assert!(finish(holder).success());
+    let big_out = big.wait_with_output().unwrap();
+    assert!(big_out.status.success());
+    let big_err = String::from_utf8_lossy(&big_out.stderr);
+    assert!(
+        big_err.contains("1500") && big_err.contains("1000") && big_err.contains("alone"),
+        "expected grant warning with figures: {big_err:?}"
+    );
+    assert!(finish(small).success());
+}
