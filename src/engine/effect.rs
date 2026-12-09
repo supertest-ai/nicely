@@ -423,7 +423,7 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         cores_outside: (w.machine.busy_cores - w.machine.ours_cores).max(0.0),
         cores_yielding: w.machine.yielding_cores,
         cores_competing_ema: w.machine.competing_ema,
-        mem_budget_mb: w.mem_budget_mb(),
+        mem_budget_mb: w.config.mem_budget_mb,
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
         container_budget_mb,
@@ -493,7 +493,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                     SchedMode::Fifo => PolicyBounds::Fifo,
                     SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
                 };
-                let cmem_host_mb = w.cmem_host_for(t);
+                let cmem_host_mb = t.want.container_mem_mb;
                 let inp = DecideInput {
                     want: t.want.want,
                     policy,
@@ -507,7 +507,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                     },
                     free_mc: w.free_mc(),
                     free_mem_mb: w.free_mem_mb(),
-                    mem_budget_mb: w.mem_budget_mb(),
+                    mem_budget_mb: w.config.mem_budget_mb,
                     behind: 0,
                     hist_cap: t.want.hist_cap,
                     hist_peak_mc: t.want.hist_peak_mc,
@@ -678,7 +678,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         outside: w.machine.outside_ema,
         competing: Some(w.machine.competing_ema),
         used: used_cpus,
-        mem_budget: w.mem_budget_mb(),
+        mem_budget: w.config.mem_budget_mb,
         mem_reserved: w.reserved_mem_mb(),
         mem_avail: w.machine.mem_avail_mb,
         mem_ceiling_cgroup: w
@@ -754,7 +754,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         cpus_outside: finite(w.machine.outside_ema),
         cpus_competing: finite(w.machine.competing_ema),
         cores_busy: finite(w.machine.busy_cores),
-        mem_budget_mb: w.mem_budget_mb(),
+        mem_budget_mb: w.config.mem_budget_mb,
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
         mem_ceiling_cgroup: w
@@ -803,7 +803,7 @@ pub fn format_status_text(w: &WorldState) -> String {
         active_tasks,
         waiting_tasks,
         w.reserved_mem_mb(),
-        w.mem_budget_mb(),
+        w.config.mem_budget_mb,
         container,
         if w.config.supervised {
             " supervised=1"
@@ -841,7 +841,7 @@ pub fn project_effects(
                 supervised: w.config.supervised.then_some(true),
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
-                mem_budget_mb: w.mem_budget_mb(),
+                mem_budget_mb: w.config.mem_budget_mb,
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
                 container_budget_mb,

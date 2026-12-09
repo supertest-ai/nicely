@@ -439,7 +439,7 @@ fn task_decide_input(
     } else {
         0
     };
-    let cmem_host_mb = w.cmem_host_for(t);
+    let cmem_host_mb = t.want.container_mem_mb;
     DecideInput {
         want: t.want.want,
         policy,
@@ -449,7 +449,7 @@ fn task_decide_input(
         credit,
         free_mc,
         free_mem_mb,
-        mem_budget_mb: w.mem_budget_mb(),
+        mem_budget_mb: w.config.mem_budget_mb,
         behind,
         hist_cap: t.want.hist_cap,
         hist_peak_mc: t.want.hist_peak_mc,

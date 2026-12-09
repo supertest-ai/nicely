@@ -657,12 +657,6 @@ impl WorldState {
             .sum()
     }
 
-    /// Configured host memory budget (MB): fixed at server start (3/4 of `min(RAM, ceiling)` by
-    /// default, or explicit `--mem-budget`).
-    pub fn mem_budget_mb(&self) -> usize {
-        self.config.mem_budget_mb
-    }
-
     /// Free memory available for new grants (MB), respecting memory backstop and OS available RAM.
     /// Under memory pressure, no new memory is granted while another task holds memory; a lone
     /// task can still make progress.
@@ -671,7 +665,7 @@ impl WorldState {
         if self.machine.mem_pressure && reserved > 0 {
             return 0;
         }
-        let budget_free = self.mem_budget_mb().saturating_sub(reserved);
+        let budget_free = self.config.mem_budget_mb.saturating_sub(reserved);
         budget_free.min(self.machine.mem_avail_mb)
     }
 
@@ -689,12 +683,6 @@ impl WorldState {
         } else {
             0
         }
-    }
-
-    /// Container memory (MB) booked against the host memory budget for `t`.
-    /// Container memory always books host RAM (both on VM hosts and non-VM hosts).
-    pub fn cmem_host_for(&self, t: &TaskState) -> usize {
-        t.want.container_mem_mb
     }
 
     /// Total container memory (MB) currently reserved against the container VM budget by running

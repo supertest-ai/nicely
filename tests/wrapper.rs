@@ -2466,14 +2466,6 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
     assert!(finish(first).success());
     assert!(finish(second).success());
 
-    // The history file for cmem-fold-1 does not write legacy cmem_host= tokens.
-    let hist_lines = history(&e, "cmem-fold-1");
-    assert!(!hist_lines.is_empty(), "expected history for cmem-fold-1");
-    assert!(
-        !hist_lines.last().unwrap().contains("cmem_host="),
-        "history should not write cmem_host=: {hist_lines:?}"
-    );
-
     // Non-sliced watchdog caps only the client's own process tree (containers get their own cap via
     // NICELY_CONTAINER_ARGS): `--mem 100M --container-mem 500M` enforces cap_mb(100) = 356 MB on
     // the client (not cap_mb(600) = 900 MB).

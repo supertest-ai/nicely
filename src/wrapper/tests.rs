@@ -720,43 +720,28 @@ fn container_args_use_the_slice_when_there_is_one_and_a_declared_memory_cap_othe
 }
 
 #[test]
-fn history_uses_recorded_client_peak_without_subtracting_cmem_host_and_reads_legacy_lines() {
-    // Legacy history lines with or without trailing cmem_host=<MB> parse cleanly and never
-    // subtract cmem_host from the recorded peak.
-    let old = history::parse("2 350 4000 1000 1000").unwrap();
-    assert_eq!((old.workers, old.mb, old.dur_ms), (2, 350, 4000));
-    let old_short = history::parse("2 350 killed").unwrap();
-    assert_eq!((old_short.mb, old_short.killed), (350, true));
-
-    // Non-sliced run with --container-mem 2G and a 1500 MB client peak
-    // (even if parsed from an older line with cmem_host=2048) charges ceil(1500 * 1.25) = 1875 MB
-    // for the client on the next run, never subtracting 2048 down to 0.
-    let legacy_cmem = history::parse("1 1500 5000 1200 1000 cmem_host=2048").unwrap();
+fn history_uses_recorded_client_peak_to_size_next_run() {
+    let run = history::parse("1 1500 5000 1200 1000").unwrap();
     assert_eq!(
-        (
-            legacy_cmem.workers,
-            legacy_cmem.mb,
-            legacy_cmem.dur_ms,
-            legacy_cmem.cpu_ms,
-            legacy_cmem.peak_mc,
-        ),
+        (run.workers, run.mb, run.dur_ms, run.cpu_ms, run.peak_mc),
         (1, 1500, 5000, Some(1200), Some(1000))
     );
-    let legacy_killed = history::parse("1 600 5000 1200 1000 killed cmem_host=300").unwrap();
-    assert_eq!((legacy_killed.mb, legacy_killed.killed), (600, true));
+    let killed = history::parse("2 350 killed").unwrap();
+    assert_eq!((killed.mb, killed.killed), (350, true));
 
+    // A 1500 MB recorded client peak charges ceil(1500 * 1.25) = 1875 MB on the next run.
     let declared_none = Want {
         cpu_min: 1,
         cpu_max: 1,
         mem_per_worker: 0,
         mem_fixed: 0,
     };
-    let (next, est) = sized(declared_none, &[legacy_cmem]);
+    let (next, est) = sized(declared_none, &[run]);
     assert_eq!(est, Some(1875));
     assert_eq!(next.mem_fixed, 1875);
 
     // Per-worker mode uses the recorded client peak directly: 600 / 2 * 1.25 = 375 MB/worker.
-    let per_worker = history::parse("2 600 5000 1200 1000 cmem_host=300").unwrap();
+    let per_worker = history::parse("2 600 5000 1200 1000").unwrap();
     assert_eq!(history::estimate(&[per_worker], 0, 200, 4), Some(375));
 }
 

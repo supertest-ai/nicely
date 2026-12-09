@@ -36,7 +36,7 @@ pub fn assert_safety_invariants(
         w.config.reserve,
         w.debt_mc
     );
-    let mem_budget = w.mem_budget_mb();
+    let mem_budget = w.config.mem_budget_mb;
     assert!(
         w.reserved_mem_mb() <= mem_budget,
         "memory conservation violated: reserved={} > budget={}",

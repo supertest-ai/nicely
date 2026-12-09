@@ -2730,7 +2730,7 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
         },
     );
     assert!(s.world.container_vm_probed);
-    assert_eq!(s.world.mem_budget_mb(), 12_000);
+    assert_eq!(s.world.config.mem_budget_mb, 12_000);
     assert_eq!(s.world.container_budget_mb(), Some(3_072));
     assert!(e_probed.iter().any(|ef| matches!(
         ef,
@@ -2791,7 +2791,7 @@ fn host_budget_stays_fixed_when_container_vm_changes_and_vm_shrink_tracks_contai
             } if *conn == ConnId(id)
         )));
     }
-    assert_eq!(s.world.mem_budget_mb(), 12_000);
+    assert_eq!(s.world.config.mem_budget_mb, 12_000);
     assert_eq!(s.world.reserved_mem_mb(), 5_000);
     assert_eq!(s.world.reserved_container_mem_mb(), 5_000);
 
@@ -2827,7 +2827,7 @@ fn host_budget_stays_fixed_when_container_vm_changes_and_vm_shrink_tracks_contai
             },
         },
     );
-    assert_eq!(s.world.mem_budget_mb(), 12_000);
+    assert_eq!(s.world.config.mem_budget_mb, 12_000);
     assert_eq!(s.world.container_budget_mb(), Some(3_072));
     assert_eq!(s.world.container_mem_debt_mb, 1_928);
     s.world.check_invariants().unwrap();
