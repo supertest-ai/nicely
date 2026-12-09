@@ -190,6 +190,27 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
 3. Only the single head holds a reservation. Running tasks with unknown end times count as finishing
    one at a time (overdue tasks first, then tasks with no history in arrival order).
 
+### When waiting cannot help the head
+
+In all three scheduling modes (`fifo`, `easy`, and `group`), a head entry blocks the queue behind it
+(stopping FIFO admission, holding an EASY/group reservation, or disabling backfill and lease growth)
+only when waiting for running `nicely` work to end could actually make the head fit:
+
+- For host memory, the server computes the drained ceiling `min(mem_budget, mem_avail + releasable)`,
+  where `releasable` is the conservative upper bound on host memory held by running, cancelling, and
+  recently exited (not yet resampled) `nicely` tasks (`max(grant, sampled RSS) + host container
+  memory`). CPU and container VM memory are checked at their drained ceilings (`pool` and `0`
+  reserved container memory) as well.
+- If the head still cannot fit even at those drained ceilings—for example, outside processes hold
+  enough RAM that `mem_avail + releasable` stays below the head's minimum—it does **not** block the
+  queue or reclaim/cap leases. Tasks behind it that fit now are admitted under the normal policy,
+  and the first helpable task behind it (if any) becomes the blocking/reserved head.
+- The unhelpable task stays queued at the front, reports its need, free memory, and outside budget
+  usage in `nicely status`, `nicely top`, and periodic `NICELY_WAIT_EVERY` reminders, and resumes
+  normal head admission as soon as available memory recovers.
+- Whenever waiting for running tasks, leases, pending kills, or the initial container VM probe *can*
+  help the head fit, head blocking and anti-starvation behavior remain unchanged.
+
 ### Runs and priority classes
 
 - **Runs (`--sched group`):** Every `moon run` (or shared `NICELY_GROUP`) forms a run. Runs finish
