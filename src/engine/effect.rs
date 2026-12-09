@@ -477,6 +477,10 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         _ => None,
     });
 
+    let head_pos = head
+        .as_ref()
+        .and_then(|h| queue_tasks.iter().position(|t| t.0 == h.id));
+
     let view = |tid: TaskId| -> TaskView {
         let t = &w.tasks[&tid];
         let (cpus, mem) = t
@@ -550,8 +554,15 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                 }
             }
         };
-        let (start_in_s, start_at_least) = match &head {
-            Some(h) if t.grant.is_none() => (h.reservation_in_s, h.id != tid.0),
+        let (start_in_s, start_at_least) = match (&head, head_pos) {
+            (Some(h), Some(hp)) if t.grant.is_none() => {
+                let pos = queue_tasks.iter().position(|&q| q == tid);
+                if pos.is_some_and(|p| p >= hp) {
+                    (h.reservation_in_s, h.id != tid.0)
+                } else {
+                    (None, false)
+                }
+            }
             _ => (None, false),
         };
         let elapsed_ms = now.saturating_sub(t.start_mono_ms.unwrap_or(t.arrival_mono_ms));
@@ -668,7 +679,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         .collect();
 
     let running = running_ids.into_iter().map(&view).collect();
-    let queue = queue_tasks.into_iter().map(&view).collect();
+    let queue = queue_tasks.iter().copied().map(&view).collect();
     let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);

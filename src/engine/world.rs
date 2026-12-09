@@ -235,6 +235,17 @@ impl TaskState {
             .map_or(0, |g| g.mem.saturating_add(self.cmem_host_mb))
     }
 
+    /// Conservative upper bound on host memory (MB) this task could release back to OS
+    /// `mem_avail_mb` when it exits (`max(grant.mem, sampled_rss_mb, peak_mb) + cmem_host_mb`,
+    /// `0` if ungranted).
+    pub fn releasable_host_mem_mb(&self) -> usize {
+        self.grant.map_or(0, |g| {
+            let observed = self.sampled_rss_mb.max(self.peak_mb.unwrap_or(0));
+            let client = g.mem.max(usize::try_from(observed).unwrap_or(usize::MAX));
+            client.saturating_add(self.cmem_host_mb)
+        })
+    }
+
     pub fn legacy_lent_total(&self) -> usize {
         self.legacy_children.values().sum()
     }
@@ -411,6 +422,11 @@ pub enum PendingOp {
         // Lease kills retain accounting in the closing lease instead.
         charge_mc: u64,
         mem_mb: usize,
+        /// Conservative releasable host memory (MB) preserved across unclean disconnect so
+        /// `reserved_mem_mb() <= mem_budget_mb` keeps using `mem_mb` while
+        /// `releasable_host_mem_mb()` retains observed RSS / peak above the grant.
+        #[serde(default)]
+        releasable_mem_mb: usize,
         #[serde(default)]
         container_mem_mb: usize,
     },
@@ -549,6 +565,17 @@ pub struct WorldState {
     pub pending_ops: BTreeMap<OpId, PendingOp>,
     pub last_sample_record_wall_ms: Option<u64>,
     pub last_sample_op: Option<OpId>,
+    /// Host memory (MB) released by exited/killed tasks before the current in-flight
+    /// `SampleMachine` started (or while no sample is in flight). Cleared once the next fresh
+    /// `Sampled` arrives so stale pre-exit `mem_avail_mb` cannot falsely mark a helpable head
+    /// unhelpable between `ConnClosed`/`KillDone` and the next 1 s sample.
+    #[serde(default)]
+    pub released_before_sample_mb: usize,
+    /// Host memory (MB) released by tasks that exited while a `SampleMachine` was already in
+    /// flight; promoted to `released_before_sample_mb` when that in-flight sample settles so it
+    /// stays accounted for until one sample starts and completes after the exit.
+    #[serde(default)]
+    pub released_during_sample_mb: usize,
     pub idle_since_mono_ms: Option<u64>,
     pub leave_in_flight: Option<OpId>,
     pub dropped_results: u64,
@@ -590,6 +617,8 @@ impl WorldState {
             pending_ops: BTreeMap::new(),
             last_sample_record_wall_ms: None,
             last_sample_op: None,
+            released_before_sample_mb: 0,
+            released_during_sample_mb: 0,
             idle_since_mono_ms: None,
             leave_in_flight: None,
             dropped_results: 0,
@@ -611,15 +640,21 @@ impl WorldState {
         (self.config.reserve as i64) * 1000
     }
 
-    fn pending_task_cancellations(&self) -> impl Iterator<Item = (u64, usize, usize)> + '_ {
+    fn pending_task_cancellations(&self) -> impl Iterator<Item = (u64, usize, usize, usize)> + '_ {
         self.pending_ops.values().filter_map(|op| match op {
             PendingOp::Kill {
                 target: OwnerId::Task(_),
                 charge_mc,
                 mem_mb,
+                releasable_mem_mb,
                 container_mem_mb,
                 ..
-            } => Some((*charge_mc, *mem_mb, *container_mem_mb)),
+            } => Some((
+                *charge_mc,
+                *mem_mb,
+                (*releasable_mem_mb).max(*mem_mb),
+                *container_mem_mb,
+            )),
             _ => None,
         })
     }
@@ -635,7 +670,7 @@ impl WorldState {
         let lease_mc: u64 = self.leases.values().map(|l| l.root_charge_mc).sum();
         let cancelling_mc: u64 = self
             .pending_task_cancellations()
-            .map(|(cpu, _, _)| cpu)
+            .map(|(cpu, _, _, _)| cpu)
             .sum();
         task_mc
             .saturating_add(lease_mc)
@@ -654,7 +689,7 @@ impl WorldState {
         self.tasks
             .values()
             .map(TaskState::host_reserved_mem_mb)
-            .chain(self.pending_task_cancellations().map(|(_, mem, _)| mem))
+            .chain(self.pending_task_cancellations().map(|(_, mem, _, _)| mem))
             .sum()
     }
 
@@ -668,6 +703,49 @@ impl WorldState {
         }
         let budget_free = self.config.mem_budget_mb.saturating_sub(reserved);
         budget_free.min(self.machine.mem_avail_mb)
+    }
+
+    /// Conservative upper bound on host memory (MB) that running, cancelling, and
+    /// recently-exited (not yet reflected in a fresh `Sampled`) nicely tasks could release back to
+    /// OS `mem_avail_mb`.
+    pub fn releasable_host_mem_mb(&self) -> usize {
+        let active: usize = self
+            .tasks
+            .values()
+            .map(TaskState::releasable_host_mem_mb)
+            .chain(
+                self.pending_task_cancellations()
+                    .map(|(_, _, releasable, _)| releasable),
+            )
+            .sum();
+        active
+            .saturating_add(self.released_before_sample_mb)
+            .saturating_add(self.released_during_sample_mb)
+    }
+
+    fn record_released_mem(&mut self, mem_mb: usize) {
+        if mem_mb == 0 {
+            return;
+        }
+        if self.last_sample_op.is_some() {
+            self.released_during_sample_mb = self.released_during_sample_mb.saturating_add(mem_mb);
+        } else {
+            self.released_before_sample_mb = self.released_before_sample_mb.saturating_add(mem_mb);
+        }
+    }
+
+    /// The most free host memory (MB) available for admission if every running and cancelling
+    /// nicely task ended and released what it holds.
+    ///
+    /// When all tasks finish, `reserved_mem_mb()` drops to `0` (lifting the
+    /// `mem_pressure && reserved > 0` backstop) and OS `mem_avail_mb` rises by at most
+    /// `releasable_host_mem_mb()`.
+    pub fn max_free_mem_if_drained_mb(&self) -> usize {
+        self.config.mem_budget_mb.min(
+            self.machine
+                .mem_avail_mb
+                .saturating_add(self.releasable_host_mem_mb()),
+        )
     }
 
     /// Container memory budget (MB) derived from the discovered VM memory (`None` when off).
@@ -692,7 +770,10 @@ impl WorldState {
         self.tasks
             .values()
             .map(|t| t.cmem_vm_mb)
-            .chain(self.pending_task_cancellations().map(|(_, _, cmem)| cmem))
+            .chain(
+                self.pending_task_cancellations()
+                    .map(|(_, _, _, cmem)| cmem),
+            )
             .sum()
     }
 
@@ -701,7 +782,7 @@ impl WorldState {
         self.tasks.values().filter(|t| t.cmem_vm_mb > 0).count()
             + self
                 .pending_task_cancellations()
-                .filter(|&(_, _, cmem)| cmem > 0)
+                .filter(|&(_, _, _, cmem)| cmem > 0)
                 .count()
     }
 
@@ -1119,6 +1200,7 @@ impl WorldState {
                             pgid,
                             charge_mc: 0,
                             mem_mb: 0,
+                            releasable_mem_mb: 0,
                             container_mem_mb: 0,
                         },
                     );
@@ -1188,12 +1270,22 @@ impl WorldState {
                 self.apply_fifo_removed(op, lease, delta);
             }
             DomainFact::KillDone { op, target, .. } => {
-                if !matches!(self.pending_ops.get(&op), Some(PendingOp::Kill { target: expected, .. }) if *expected == target)
-                {
-                    self.dropped_results += 1;
-                    return;
-                }
+                let released_mem_mb = match self.pending_ops.get(&op) {
+                    Some(PendingOp::Kill {
+                        target: expected,
+                        mem_mb,
+                        releasable_mem_mb,
+                        ..
+                    }) if *expected == target => (*releasable_mem_mb).max(*mem_mb),
+                    _ => {
+                        self.dropped_results += 1;
+                        return;
+                    }
+                };
                 self.pending_ops.remove(&op);
+                if matches!(target, OwnerId::Task(_)) {
+                    self.record_released_mem(released_mem_mb);
+                }
                 if let OwnerId::Lease(lid) = target {
                     if let Some(l) = self.leases.get_mut(&lid)
                         && let LeasePhase::Closing(ref mut cs) = l.phase
@@ -1299,6 +1391,8 @@ impl WorldState {
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
         let prev_container_budget = self.container_budget_mb();
         self.machine.mem_avail_mb = sample.mem_avail_mb;
+        self.released_before_sample_mb = self.released_during_sample_mb;
+        self.released_during_sample_mb = 0;
         self.machine.mem_ceiling_mb = sample.mem_ceiling_mb;
         if self.container_vm_probed {
             self.machine.container_vm_mem_mb = sample.container_vm_mem_mb;
@@ -1449,9 +1543,12 @@ impl WorldState {
                     pgid,
                     charge_mc: remaining_task_charge,
                     mem_mb: t.host_reserved_mem_mb(),
+                    releasable_mem_mb: t.releasable_host_mem_mb(),
                     container_mem_mb: t.cmem_vm_mb,
                 },
             );
+        } else {
+            self.record_released_mem(t.releasable_host_mem_mb());
         }
         // Release any local-queued waiters to become top-level waiting leases.
         for clid in t.local_queue.drain(..) {
@@ -1542,7 +1639,15 @@ impl WorldState {
                 }
                 self.try_finalize_closing_lease(lease, delta);
             }
-            PendingOp::Kill { target, .. } => {
+            PendingOp::Kill {
+                target,
+                mem_mb,
+                releasable_mem_mb,
+                ..
+            } => {
+                if matches!(target, OwnerId::Task(_)) {
+                    self.record_released_mem(releasable_mem_mb.max(mem_mb));
+                }
                 if let OwnerId::Lease(lid) = target {
                     if let Some(l) = self.leases.get_mut(&lid)
                         && let LeasePhase::Closing(ref mut cs) = l.phase
@@ -1558,6 +1663,10 @@ impl WorldState {
                 if self.last_sample_op == Some(op) {
                     self.last_sample_op = None;
                 }
+                self.released_before_sample_mb = self
+                    .released_before_sample_mb
+                    .saturating_add(self.released_during_sample_mb);
+                self.released_during_sample_mb = 0;
             }
             PendingOp::ProbeContainerVm => {
                 if self.container_vm_probe_op == Some(op) {

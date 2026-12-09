@@ -178,7 +178,7 @@ pub mod labels {
 
 /// `nicely: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-login… ›
 /// web:e2e, expected start ~1m40s`, from a WAIT line's fields.
-fn wait_line(kv: &[&str]) -> String {
+pub(crate) fn wait_line(kv: &[&str]) -> String {
     let m: std::collections::HashMap<&str, String> = kv
         .iter()
         .filter_map(|f| f.split_once('='))

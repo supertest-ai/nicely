@@ -367,6 +367,7 @@ impl WorldState {
                         pgid: pg,
                         charge_mc: 0,
                         mem_mb: 0,
+                        releasable_mem_mb: 0,
                         container_mem_mb: 0,
                     },
                 );
@@ -427,6 +428,7 @@ impl WorldState {
                         pgid: pg,
                         charge_mc: 0,
                         mem_mb: 0,
+                        releasable_mem_mb: 0,
                         container_mem_mb: 0,
                     },
                 );
