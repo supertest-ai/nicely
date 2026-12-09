@@ -361,7 +361,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         mem_per_worker_mb: t.want.want.mem_per_worker,
         mem_fixed_mb: t.want.want.mem_fixed,
         container_mem_mb: t.want.container_mem_mb,
-        container_mem_host_mb: 0,
+        container_mem_host_mb: t.cmem_host_mb,
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
@@ -480,17 +480,27 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
 
     let view = |tid: TaskId| -> TaskView {
         let t = &w.tasks[&tid];
-        let (cpus, mem) = t.grant.map_or((0, 0), |g| (g.cpus, g.mem));
+        let (cpus, mem) = t
+            .grant
+            .map_or((0, 0), |g| (g.cpus, g.mem.saturating_add(t.cmem_host_mb)));
         let cpu_ms = t
             .final_cpu_ms
             .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms))
             .filter(|_| t.grant.is_some());
         let need = match t.grant {
-            Some(g) => g,
+            Some(g) => Grant {
+                cpus: g.cpus,
+                mem: g.mem.saturating_add(t.cmem_host_mb),
+            },
             None => {
                 let policy = match w.config.sched {
                     SchedMode::Fifo => PolicyBounds::Fifo,
                     SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
+                };
+                let cmem_host_mb = if w.container_budget_mb().is_none() {
+                    t.want.container_mem_mb
+                } else {
+                    0
                 };
                 let inp = DecideInput {
                     want: t.want.want,
@@ -511,19 +521,36 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                     hist_peak_mc: t.want.hist_peak_mc,
                     guard_cpu_mc: None,
                     guard_mem_mb: None,
+                    cmem_host_mb,
                 };
                 match policy {
                     PolicyBounds::EasyOrGroup => {
                         let (lo, _, _) = pool::easy_widths(&inp);
-                        pool::easy_grant_at(&inp, lo)
+                        let (g, ch) = pool::easy_grant_at(&inp, lo);
+                        Grant {
+                            cpus: g.cpus,
+                            mem: g.mem.saturating_add(ch),
+                        }
                     }
                     PolicyBounds::Fifo => pool::fifo_clamped(&inp).map_or(
                         Grant {
                             cpus: t.want.want.cpu_min,
-                            mem: t.want.want.mem_fixed
-                                + t.want.want.cpu_min * t.want.want.mem_per_worker,
+                            mem: t
+                                .want
+                                .want
+                                .mem_fixed
+                                .saturating_add(
+                                    t.want
+                                        .want
+                                        .cpu_min
+                                        .saturating_mul(t.want.want.mem_per_worker),
+                                )
+                                .saturating_add(cmem_host_mb),
                         },
-                        |(g, _, _)| g,
+                        |(g, ch, _, _)| Grant {
+                            cpus: g.cpus,
+                            mem: g.mem.saturating_add(ch),
+                        },
                     ),
                 }
             }
@@ -943,13 +970,13 @@ pub fn project_effects(
     }
 
     // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).
-    for &(conn, tid, grant, ahead_of) in &commit.granted_tasks {
+    for &(conn, tid, grant, cmem_host_mb, ahead_of) in &commit.granted_tasks {
         effects.push(Effect::Send {
             conn,
             frame: ServerFrame::GrantTask {
                 cpus: grant.cpus,
                 mem_mb: grant.mem,
-                cmem_host_mb: 0,
+                cmem_host_mb,
             },
         });
         let t = &w.tasks[&tid];
@@ -967,6 +994,9 @@ pub fn project_effects(
             "backfill": ahead_of.is_some(),
             "free": w.free_mc() / 1000,
         });
+        if cmem_host_mb > 0 {
+            ev["cmem_host"] = cmem_host_mb.into();
+        }
         if let Some(QueueId::Task(htid)) = ahead_of {
             ev["ahead_of"] = htid.0.into();
             if let Some(ht) = w.tasks.get(&htid) {
@@ -1315,6 +1345,8 @@ mod tests {
             arrival_mono_ms,
             arrival_wall_ms: 1_700_000_000_000,
             grant,
+            cmem_host_mb: 0,
+            cmem_vm_mb: 0,
             charge_mc,
             start_mono_ms: grant.map(|_| arrival_mono_ms),
             grant_ctx: None,

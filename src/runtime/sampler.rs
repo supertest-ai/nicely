@@ -976,7 +976,7 @@ impl ContainerVmProbe {
                 DockerProbeResult::Ok(mb) => Some(mb),
                 DockerProbeResult::TimedOut | DockerProbeResult::Failed => {
                     eprintln!(
-                        "nicely: container budget off (docker info unavailable or unparseable); --container-mem will not gate admission"
+                        "nicely: container budget off (docker info unavailable or unparseable); --container-mem will count against the host memory budget"
                     );
                     logged_off = true;
                     None
@@ -1049,7 +1049,7 @@ impl ContainerVmProbe {
         match transition {
             Some(ContainerVmTransition::SwitchedOff) => {
                 eprintln!(
-                    "nicely: container budget off (docker info failed {} consecutive refreshes); --container-mem will not gate admission",
+                    "nicely: container budget off (docker info failed {} consecutive refreshes); --container-mem will count against the host memory budget",
                     CONTAINER_VM_OFF_AFTER_FAILURES
                 );
             }

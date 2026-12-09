@@ -55,6 +55,20 @@ pub fn assert_safety_invariants(
             w.container_mem_debt_mb
         );
     }
+    for (&tid, t) in &w.tasks {
+        assert!(
+            !(t.grant.is_none() && (t.cmem_host_mb > 0 || t.cmem_vm_mb > 0)),
+            "ungranted task {tid:?} holds container memory (host={}, vm={})",
+            t.cmem_host_mb,
+            t.cmem_vm_mb
+        );
+        assert!(
+            !(t.cmem_host_mb > 0 && t.cmem_vm_mb > 0),
+            "task {tid:?} booked container memory on both host ({}) and VM ({})",
+            t.cmem_host_mb,
+            t.cmem_vm_mb
+        );
+    }
 
     // 2. Ownership tree integrity: no stranded children, no double-lent implicit slots, no retired
     //    backing entries.

@@ -242,7 +242,8 @@ struct TaskOptions {
     mem_per_worker: Option<usize>,
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_fixed: Option<usize>,
-    /// Container memory (MB) started inside the macOS Docker VM, gated against the VM budget.
+    /// Memory (MB) of containers started by this task (booked against the macOS Docker VM budget
+    /// when present, or folded into the host memory booking otherwise).
     #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     container_mem: Option<usize>,
     #[arg(long = "class", allow_hyphen_values = true)]
@@ -288,7 +289,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let container_mem_mb = options.container_mem.unwrap_or(0);
     // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
     // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
-    let mem_declared = want.mem_fixed + want.mem_per_worker > 0;
+    // `--container-mem` also counts as declared memory when the server folds it into the host booking.
+    let client_mem_declared = want.mem_fixed + want.mem_per_worker > 0;
     // Ungoverned width: --off-cpus when given (capped at the machine), else the ceiling.
     let off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
     let key = options.key;
@@ -381,7 +383,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             AutostartOutcome::Failed(e) => Err(e),
         },
     };
-    let (stream, grant) = match conn {
+    let (stream, grant, cmem_host_mb) = match conn {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
@@ -450,18 +452,19 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                                 said = Some(std::time::Instant::now());
                             }
                         }
-                        ["GRANT", c, m] => match (c.parse(), m.parse()) {
-                            (Ok(cpus), Ok(mem)) => {
+                        ["GRANT", ..] => match parse_grant_line(&line) {
+                            Some((grant, cmem_host_mb)) => {
                                 if said.is_some() {
                                     eprintln!(
-                                        "nicely: granted {cpus} cpu{} after {}",
-                                        snapshot::mem(mem),
+                                        "nicely: granted {} cpu{} after {}",
+                                        grant.cpus,
+                                        snapshot::mem(grant.mem.saturating_add(cmem_host_mb)),
                                         snapshot::dur(asked.elapsed().as_secs_f64())
                                     );
                                 }
-                                break 'ask (Some(s), Grant { cpus, mem });
+                                break 'ask (Some(s), grant, cmem_host_mb);
                             }
-                            _ => return refused(&line),
+                            None => return refused(&line),
                         },
                         _ => return refused(&line),
                     }
@@ -479,14 +482,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     cpus: off_cpus,
                     mem: want.mem_fixed + off_cpus * want.mem_per_worker,
                 },
+                0,
             )
         }
     };
     if std::env::var_os("NICELY_VERBOSE").is_some() {
-        eprintln!(
-            "nicely: granted {} CPUs, {} MB for {key:?}",
-            grant.cpus, grant.mem
-        );
+        if cmem_host_mb > 0 {
+            eprintln!(
+                "nicely: granted {} CPUs, {} MB (+ {} MB container) for {key:?}",
+                grant.cpus, grant.mem, cmem_host_mb
+            );
+        } else {
+            eprintln!(
+                "nicely: granted {} CPUs, {} MB for {key:?}",
+                grant.cpus, grant.mem
+            );
+        }
     }
 
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
@@ -517,12 +528,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let mem = grant.mem.to_string();
     let mut argv = substitute(cmd, &n, &mem);
     let unit = format!("nicely-{}", std::process::id());
-    // The hard memory limit, MB; 0: none.
-    let cap = if mem_declared && grant.mem > 0 {
-        cap_mb(grant.mem)
-    } else {
-        0
-    };
+    // The hard memory limit, MB; 0: none. When container memory was folded into the host booking,
+    // the cap covers client grant + folded container memory; when it went to a VM budget, the cap
+    // covers only declared client memory as before.
+    let host_grant_mb = grant.mem.saturating_add(cmem_host_mb);
+    let cap = hard_cap_mb(client_mem_declared, grant.mem, cmem_host_mb);
     // A hard CPU ceiling at the grant (cpu.max). NICELY_CPU_LIMIT=none leaves CPU to the worker
     // count alone, so a task may use cores that sit idle.
     let cpu_limit = std::env::var("NICELY_CPU_LIMIT").as_deref() != Ok("none");
@@ -580,9 +590,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     if !nested {
         if governed {
+            let container_cap = if container_mem_mb > 0 {
+                cap_mb(container_mem_mb)
+            } else {
+                cap
+            };
             c.env(
                 "NICELY_CONTAINER_ARGS",
-                container_args(sliced.then_some(slice.as_str()), cap, std::process::id()),
+                container_args(
+                    sliced.then_some(slice.as_str()),
+                    container_cap,
+                    std::process::id(),
+                ),
             );
         } else {
             c.env_remove("NICELY_CONTAINER_ARGS");
@@ -714,11 +733,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             format!(">= {cap} MB")
         };
         eprintln!(
-            "nicely: killed, exceeded memory grant {} MB (cap {cap} MB, peak {shown})",
-            grant.mem
+            "nicely: killed, exceeded memory grant {host_grant_mb} MB (cap {cap} MB, peak {shown})"
         );
         rc = if rc == 0 { 137 } else { rc };
-        up.send(&format!("OOM {} {cap} {}", grant.mem, peak.max(cap as u64)));
+        up.send(&format!(
+            "OOM {host_grant_mb} {cap} {}",
+            peak.max(cap as u64)
+        ));
     }
     let reported_peak = if killed { peak.max(cap as u64) } else { peak };
     // The kernel's count for the reaped command and the descendants it waited for is exact, and
@@ -752,7 +773,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             dur_ms,
             cpu_ms: Some(cpu_ms),
             peak_mc: Some(peak_mc),
-            cmem_host_mb: 0,
+            cmem_host_mb: cmem_host_mb as u64,
         },
     );
     rc
@@ -1586,6 +1607,35 @@ fn stale_slices<'a>(
         .collect()
 }
 
+/// Parses `GRANT <cpus> <mem> [cmem_host=<MB> ...]` into `(Grant, cmem_host_mb)`.
+/// Unknown trailing key=value fields are ignored for additive wire compatibility.
+fn parse_grant_line(line: &str) -> Option<(Grant, usize)> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let ["GRANT", c, m, rest @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let cpus = c.parse().ok()?;
+    let mem = m.parse().ok()?;
+    let cmem_host_mb = rest
+        .iter()
+        .filter_map(|f| f.split_once('='))
+        .find_map(|(k, v)| (k == "cmem_host").then(|| v.parse::<usize>().ok())?)
+        .unwrap_or(0);
+    Some((Grant { cpus, mem }, cmem_host_mb))
+}
+
+/// Hard host memory cap (MB), or `0` when no host memory was declared.
+/// A task counts as having declared host memory when it declared `--mem`/`--mem-per-worker` or
+/// when the server folded `--container-mem` into its host booking (`cmem_host_mb > 0`).
+fn hard_cap_mb(client_mem_declared: bool, grant_mem: usize, cmem_host_mb: usize) -> usize {
+    let host_grant_mb = grant_mem.saturating_add(cmem_host_mb);
+    if (client_mem_declared || cmem_host_mb > 0) && host_grant_mb > 0 {
+        cap_mb(host_grant_mb)
+    } else {
+        0
+    }
+}
+
 /// The hard cap for a grant of `mem` MB: 1.5x, but at least 256 MB over the grant, so a small task's
 /// noise (an interpreter's start-up spike over a 25 MB grant) doesn't get it killed.
 fn cap_mb(mem: usize) -> usize {
@@ -1953,9 +2003,9 @@ pub(crate) mod history {
         pub cmem_host_mb: u64,
     }
 
-    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured]" (older
-    /// lines have fewer). An older binary reads the fields it knows and `killed`, so it ignores the rest, and
-    /// skips a failed run's line (its first field isn't a number) rather than read it as finished.
+    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [cmem_host=MB]"
+    /// (older lines have fewer). An older binary reads the fields it knows and `killed`, so it ignores the
+    /// rest, and skips a failed run's line (its first field isn't a number) rather than read it as finished.
     pub fn parse(l: &str) -> Option<Run> {
         let mut f: Vec<&str> = l.split_whitespace().collect();
         let failed = f.first() == Some(&"failed");
@@ -1971,7 +2021,10 @@ pub(crate) mod history {
             dur_ms: f.get(2).and_then(|v| v.parse().ok()).unwrap_or(0),
             cpu_ms: f.get(3).and_then(|v| v.parse().ok()),
             peak_mc: f.get(4).and_then(|v| v.parse().ok()),
-            cmem_host_mb: 0,
+            cmem_host_mb: f
+                .iter()
+                .find_map(|tok| tok.strip_prefix("cmem_host=")?.parse().ok())
+                .unwrap_or(0),
         })
     }
 
@@ -2022,14 +2075,15 @@ pub(crate) mod history {
             .enumerate()
             .filter(|&(i, r)| !r.killed || !settled(i))
             .map(|(_, r)| {
+                let client_mb = r.mb.saturating_sub(r.cmem_host_mb);
                 if per_worker {
                     // Its real fixed part is somewhere up to the declared one: the most each
                     // worker may then need at any width up to `hi`.
                     let w = r.workers.max(1);
                     // (Below the width it ran at, its fixed part may be all that's declared.)
-                    (r.mb as f64 / w as f64 - fixed as f64 / hi.max(w) as f64).max(0.0)
+                    (client_mb as f64 / w as f64 - fixed as f64 / hi.max(w) as f64).max(0.0)
                 } else {
-                    r.mb as f64
+                    client_mb as f64
                 }
             })
             .max_by(f64::total_cmp)
@@ -2132,7 +2186,7 @@ pub(crate) mod history {
 
     pub fn format_line(r: &Run) -> String {
         format!(
-            "{}{} {} {}{}{}{}{}\n",
+            "{}{} {} {}{}{}{}{}{}\n",
             if r.failed && !r.killed { "failed " } else { "" },
             r.workers,
             r.mb,
@@ -2142,7 +2196,12 @@ pub(crate) mod history {
                 .and(r.peak_mc)
                 .map_or_else(String::new, |p| format!(" {p}")),
             if r.killed { " killed" } else { "" },
-            if r.unmeasured { " unmeasured" } else { "" }
+            if r.unmeasured { " unmeasured" } else { "" },
+            if r.cmem_host_mb > 0 {
+                format!(" cmem_host={}", r.cmem_host_mb)
+            } else {
+                String::new()
+            }
         )
     }
 

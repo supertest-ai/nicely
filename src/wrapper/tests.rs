@@ -807,3 +807,30 @@ fn history_deducts_folded_cmem_host_from_peak_and_keeps_old_lines_readable() {
     };
     assert_eq!(history::estimate(&[vm_run], 100, 0, 1), Some(475));
 }
+
+#[test]
+fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
+    assert_eq!(
+        parse_grant_line("GRANT 4 1200\n"),
+        Some((Grant { cpus: 4, mem: 1200 }, 0))
+    );
+    assert_eq!(
+        parse_grant_line("GRANT 4 1200 cmem_host=300\n"),
+        Some((Grant { cpus: 4, mem: 1200 }, 300))
+    );
+    assert_eq!(
+        parse_grant_line("GRANT 4 1200 future=1 cmem_host=300\n"),
+        Some((Grant { cpus: 4, mem: 1200 }, 300))
+    );
+    assert_eq!(parse_grant_line("ERR bad\n"), None);
+
+    // No memory declared and no folded cmem -> no cap even if history sized grant_mem.
+    assert_eq!(hard_cap_mb(false, 500, 0), 0);
+    // Client declared memory, VM budget (cmem_host = 0) -> cap_mb(grant_mem) as before.
+    assert_eq!(hard_cap_mb(true, 100, 0), cap_mb(100));
+    // Client declared memory + folded cmem -> cap_mb(grant_mem + cmem_host).
+    assert_eq!(hard_cap_mb(true, 100, 300), cap_mb(400));
+    // Only --container-mem declared + folded cmem -> counts as declared memory, cap_mb(grant_mem + cmem_host).
+    assert_eq!(hard_cap_mb(false, 0, 300), cap_mb(300));
+    assert_eq!(hard_cap_mb(false, 100, 300), cap_mb(400));
+}

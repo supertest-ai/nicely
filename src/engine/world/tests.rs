@@ -70,6 +70,8 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             arrival_mono_ms: 0,
             arrival_wall_ms: 1_000,
             grant: Some(Grant { cpus: 1, mem: 0 }),
+            cmem_host_mb: 0,
+            cmem_vm_mb: 0,
             charge_mc: 1_000,
             start_mono_ms: Some(0),
             grant_ctx: None,

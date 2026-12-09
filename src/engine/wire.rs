@@ -275,7 +275,17 @@ impl ServerFrame {
     /// `StatusText` which carries its own newlines).
     pub fn to_wire(&self) -> String {
         match self {
-            Self::GrantTask { cpus, mem_mb, .. } => format!("GRANT {cpus} {mem_mb}\n"),
+            Self::GrantTask {
+                cpus,
+                mem_mb,
+                cmem_host_mb,
+            } => {
+                if *cmem_host_mb > 0 {
+                    format!("GRANT {cpus} {mem_mb} cmem_host={cmem_host_mb}\n")
+                } else {
+                    format!("GRANT {cpus} {mem_mb}\n")
+                }
+            }
             Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
             Self::Wait { line } => format!("WAIT {line}\n"),
             Self::StatusText { body } => body.clone(),

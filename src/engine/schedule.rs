@@ -70,6 +70,8 @@ pub struct HeadView {
 pub struct PlannedTaskAdmit {
     pub task: TaskId,
     pub grant: Grant,
+    pub cmem_host_mb: usize,
+    pub cmem_vm_mb: usize,
     pub charge_mc: u64,
     pub ctx: GrantContext,
     pub ahead_of: Option<QueueId>,
@@ -139,7 +141,7 @@ pub struct SchedulePlan {
 /// Committed transitions produced by `commit_plan`, consumed by Layer 4 to emit effects.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommitDelta {
-    pub granted_tasks: Vec<(ConnId, TaskId, Grant, Option<QueueId>)>,
+    pub granted_tasks: Vec<(ConnId, TaskId, Grant, usize, Option<QueueId>)>,
     pub make_fifos: Vec<(OpId, LeaseId, usize)>,
     pub take_tokens: Vec<(OpId, LeaseId, usize)>,
     pub put_tokens: Vec<(OpId, LeaseId, usize)>,
@@ -437,6 +439,11 @@ fn task_decide_input(
     } else {
         0
     };
+    let cmem_host_mb = if w.container_budget_mb().is_none() {
+        t.want.container_mem_mb
+    } else {
+        0
+    };
     DecideInput {
         want: t.want.want,
         policy,
@@ -452,6 +459,7 @@ fn task_decide_input(
         hist_peak_mc: t.want.hist_peak_mc,
         guard_cpu_mc: guard.map(|g| g.0),
         guard_mem_mb: guard.map(|g| g.1),
+        cmem_host_mb,
     }
 }
 
@@ -533,7 +541,8 @@ fn build_grant_ctx(
 fn shortfall_for_task(
     w: &WorldState,
     t: &TaskState,
-    need: Grant,
+    need_cpus: usize,
+    need_host_mem: usize,
     free_mc: i64,
     free_mem_mb: usize,
     reserved_cmem: usize,
@@ -544,7 +553,7 @@ fn shortfall_for_task(
         0
     };
     let avail_mc = (free_mc + credit_mc).max(0) as u64;
-    let need_mc = pool::charge_mc(need.cpus, t.want.hist_peak_mc, w.config.charge_rule);
+    let need_mc = pool::charge_mc(need_cpus, t.want.hist_peak_mc, w.config.charge_rule);
     if need_mc > avail_mc {
         let free_cpus = (avail_mc / 1000) as usize;
         let shrunk = w.config.cpus_nominal.saturating_sub(w.pool_cpus);
@@ -553,30 +562,27 @@ fn shortfall_for_task(
             (
                 BlockReason::Backstop,
                 format!(
-                    "needs {} CPUs, {free_cpus} free: CPU feedback shrank the pool {} -> {}",
-                    need.cpus, w.config.cpus_nominal, w.pool_cpus
+                    "needs {need_cpus} CPUs, {free_cpus} free: CPU feedback shrank the pool {} -> {}",
+                    w.config.cpus_nominal, w.pool_cpus
                 ),
             )
         } else {
             (
                 BlockReason::Cpu,
-                format!("needs {} CPUs, {free_cpus} free", need.cpus),
+                format!("needs {need_cpus} CPUs, {free_cpus} free"),
             )
         });
     }
-    if need.mem > free_mem_mb {
+    if need_host_mem > free_mem_mb {
         return Some(if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
             (
                 BlockReason::Backstop,
-                format!(
-                    "needs {} MB: memory pressure, no new memory grants",
-                    need.mem
-                ),
+                format!("needs {need_host_mem} MB: memory pressure, no new memory grants"),
             )
         } else {
             (
                 BlockReason::Mem,
-                format!("needs {} MB, {free_mem_mb} free", need.mem),
+                format!("needs {need_host_mem} MB, {free_mem_mb} free"),
             )
         });
     }
@@ -1061,6 +1067,8 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
     for adm in &plan.task_admits {
         if let Some(t) = w.tasks.get_mut(&adm.task) {
             t.grant = Some(adm.grant);
+            t.cmem_host_mb = adm.cmem_host_mb;
+            t.cmem_vm_mb = adm.cmem_vm_mb;
             t.charge_mc = adm.charge_mc;
             t.start_mono_ms = Some(now);
             t.grant_ctx = Some(adm.ctx.clone());
@@ -1069,7 +1077,7 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             let conn = t.conn;
             cdelta
                 .granted_tasks
-                .push((conn, adm.task, adm.grant, adm.ahead_of));
+                .push((conn, adm.task, adm.grant, adm.cmem_host_mb, adm.ahead_of));
         }
         // Clear any `past_head` on other running tasks that referenced this newly started task.
         for other in w.tasks.values_mut() {

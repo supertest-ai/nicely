@@ -179,6 +179,14 @@ pub struct TaskState {
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
     pub grant: Option<Grant>,
+    /// Container memory (MB) folded into this task's host memory booking at grant time (`0` when
+    /// ungranted, undeclared, or booked against a container VM budget).
+    #[serde(default)]
+    pub cmem_host_mb: usize,
+    /// Container memory (MB) booked against the container VM budget at grant time (`0` when
+    /// ungranted, undeclared, or folded into the host booking).
+    #[serde(default)]
+    pub cmem_vm_mb: usize,
     pub charge_mc: u64,
     pub start_mono_ms: Option<u64>,
     pub grant_ctx: Option<GrantContext>,
@@ -219,6 +227,12 @@ impl TaskState {
 
     pub fn is_eligible_owner(&self) -> bool {
         self.grant.is_some() && !self.done && !self.cancelled
+    }
+
+    /// Total host memory currently booked by this task (`grant.mem + cmem_host_mb`, `0` if ungranted).
+    pub fn host_reserved_mem_mb(&self) -> usize {
+        self.grant
+            .map_or(0, |g| g.mem.saturating_add(self.cmem_host_mb))
     }
 
     pub fn legacy_lent_total(&self) -> usize {
@@ -637,11 +651,12 @@ impl WorldState {
         self.pool_mc() - self.total_root_charge_mc() as i64
     }
 
-    /// Total memory currently reserved by running tasks (MB).
+    /// Total host memory currently reserved by running (and cancelling) tasks (MB), including
+    /// container memory folded into host bookings when no container VM budget is active.
     pub fn reserved_mem_mb(&self) -> usize {
         self.tasks
             .values()
-            .filter_map(|t| t.grant.map(|g| g.mem))
+            .map(TaskState::host_reserved_mem_mb)
             .chain(self.pending_task_cancellations().map(|(_, mem, _)| mem))
             .sum()
     }
@@ -685,22 +700,19 @@ impl WorldState {
             .map(crate::engine::types::container_budget_from_vm_mb)
     }
 
-    /// Total container memory (MB) currently reserved by running (and cancelling) tasks.
+    /// Total container memory (MB) currently reserved against the container VM budget by running
+    /// (and cancelling) tasks.
     pub fn reserved_container_mem_mb(&self) -> usize {
         self.tasks
             .values()
-            .filter(|t| t.grant.is_some())
-            .map(|t| t.want.container_mem_mb)
+            .map(|t| t.cmem_vm_mb)
             .chain(self.pending_task_cancellations().map(|(_, _, cmem)| cmem))
             .sum()
     }
 
-    /// Number of running (and cancelling) tasks currently holding container memory (`cmem > 0`).
+    /// Number of running (and cancelling) tasks currently holding container VM memory (`cmem_vm > 0`).
     pub fn granted_container_mem_count(&self) -> usize {
-        self.tasks
-            .values()
-            .filter(|t| t.grant.is_some() && t.want.container_mem_mb > 0)
-            .count()
+        self.tasks.values().filter(|t| t.cmem_vm_mb > 0).count()
             + self
                 .pending_task_cancellations()
                 .filter(|&(_, _, cmem)| cmem > 0)
@@ -952,6 +964,8 @@ impl WorldState {
                         arrival_mono_ms: self.now_mono_ms,
                         arrival_wall_ms: self.now_wall_ms,
                         grant: None,
+                        cmem_host_mb: 0,
+                        cmem_vm_mb: 0,
                         charge_mc: 0,
                         start_mono_ms: None,
                         grant_ctx: None,
@@ -1427,12 +1441,8 @@ impl WorldState {
                     target: OwnerId::Task(task),
                     pgid,
                     charge_mc: remaining_task_charge,
-                    mem_mb: t.grant.map_or(0, |grant| grant.mem),
-                    container_mem_mb: if t.grant.is_some() {
-                        t.want.container_mem_mb
-                    } else {
-                        0
-                    },
+                    mem_mb: t.host_reserved_mem_mb(),
+                    container_mem_mb: t.cmem_vm_mb,
                 },
             );
         }
@@ -1570,6 +1580,16 @@ impl WorldState {
             let allowed = container_budget.saturating_add(self.container_mem_debt_mb);
             if container_reserved > allowed && self.granted_container_mem_count() > 1 {
                 return Err("granted container memory exceeds the configured budget".into());
+            }
+        }
+        for (&tid, t) in &self.tasks {
+            if t.grant.is_none() && (t.cmem_host_mb > 0 || t.cmem_vm_mb > 0) {
+                return Err(format!("ungranted task {tid:?} holds container memory"));
+            }
+            if t.cmem_host_mb > 0 && t.cmem_vm_mb > 0 {
+                return Err(format!(
+                    "task {tid:?} booked container memory on both host and VM"
+                ));
             }
         }
         // Every non-root lease must have a live owner, and ownership cannot cycle.
