@@ -904,25 +904,37 @@ fn start_timeout() -> Duration {
     Duration::from_secs(30)
 }
 
-/// Runs a probe command in its own process group with a strict wall deadline and 64 KiB output
-/// cap; does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
-pub(crate) fn run_bounded_probe(
+/// Outcome of a bounded subprocess probe, distinguishing wall-clock timeout from fast failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    Ok(String),
+    TimedOut,
+    Failed,
+}
+
+/// Runs a probe command in its own process group with a strict wall deadline and output cap;
+/// does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
+pub(crate) fn run_bounded_probe_outcome(
     mut cmd: Command,
     deadline: Instant,
     max_bytes: usize,
-) -> Option<String> {
+) -> ProbeOutcome {
     if Instant::now() >= deadline {
-        return None;
+        return ProbeOutcome::TimedOut;
     }
-    let mut child = cmd
+    let Ok(mut child) = cmd
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+    else {
+        return ProbeOutcome::Failed;
+    };
     let pgid = child.id() as i32;
-    let stdout = child.stdout.take()?;
+    let Some(stdout) = child.stdout.take() else {
+        return ProbeOutcome::Failed;
+    };
     let fd = stdout.as_raw_fd();
     unsafe {
         let fl = libc::fcntl(fd, libc::F_GETFL);
@@ -951,10 +963,15 @@ pub(crate) fn run_bounded_probe(
 
     let status = loop {
         drain_nonblock(fd, &mut out, &mut buf, &mut overflow);
-        if overflow || Instant::now() >= deadline {
+        if overflow {
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
             let _ = child.wait();
-            return None;
+            return ProbeOutcome::Failed;
+        }
+        if Instant::now() >= deadline {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = child.wait();
+            return ProbeOutcome::TimedOut;
         }
         match child.try_wait() {
             Ok(Some(st)) => {
@@ -977,15 +994,34 @@ pub(crate) fn run_bounded_probe(
             Err(_) => {
                 unsafe { libc::killpg(pgid, libc::SIGKILL) };
                 let _ = child.wait();
-                return None;
+                return ProbeOutcome::Failed;
             }
         }
     };
 
-    if overflow || !status.success() || Instant::now() > deadline {
-        return None;
+    if overflow || !status.success() {
+        return ProbeOutcome::Failed;
     }
-    String::from_utf8(out).ok()
+    if Instant::now() > deadline {
+        return ProbeOutcome::TimedOut;
+    }
+    match String::from_utf8(out) {
+        Ok(s) => ProbeOutcome::Ok(s),
+        Err(_) => ProbeOutcome::Failed,
+    }
+}
+
+/// Runs a probe command in its own process group with a strict wall deadline and 64 KiB output
+/// cap; does not wait on lingering child helpers that keep stdout open after the probe exits (43-4, 43-5).
+pub(crate) fn run_bounded_probe(
+    cmd: Command,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
+    match run_bounded_probe_outcome(cmd, deadline, max_bytes) {
+        ProbeOutcome::Ok(out) => Some(out),
+        ProbeOutcome::TimedOut | ProbeOutcome::Failed => None,
+    }
 }
 
 fn fnv1a_hash(s: &str) -> u64 {
