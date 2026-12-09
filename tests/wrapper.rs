@@ -2988,3 +2988,104 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
         "expected non-`--container-mem` history line to omit `client_only`, got {lines:?}"
     );
 }
+
+#[test]
+fn oversize_wrapper_warns_with_figures_and_uses_asked_cap_not_clamped() {
+    // Budget 100 MB, task asks 300 MB at lowest width: clamped grant is 100 MB (old cap 356 MB),
+    // but asked cap is cap_mb(300) = 556 MB. Allocating 420 MB for 0.6 s must NOT be killed by the
+    // watchdog, NICELY_CONTAINER_ARGS must carry --memory=556m, and stderr must warn with the
+    // asked (300) and budget (100) figures and that it is running alone.
+    let e = Env::with_machine(
+        "oversize-cap",
+        &["--pool", "4", "--mem-budget", "100", "--reserve", "0"],
+        "cpus=4,mem_avail=100",
+    );
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "300M",
+            "--key",
+            "oversize-cap-job",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "printf 'CPUS=%s CARGS=%s\\n' \"$NICELY_CPUS\" \"$NICELY_CONTAINER_ARGS\"; python3 -c \"{}\"",
+                hog(420, 0.6)
+            ),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "oversize task using 420 MB under cap_mb(300)=556 MB must not be killed; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("CPUS=1 "),
+        "oversize task must run at lowest width (1): {stdout:?}"
+    );
+    assert!(
+        stdout.contains("--memory=556m --memory-swap=556m"),
+        "NICELY_CONTAINER_ARGS must use asked cap_mb(300)=556m, not clamped 356m: {stdout:?}"
+    );
+    assert!(
+        stderr.contains("300") && stderr.contains("100") && stderr.contains("alone"),
+        "wrapper stderr must warn with asked (300), budget (100), and running alone: {stderr:?}"
+    );
+}
+
+#[test]
+fn ceiling_refusal_wrapper_exits_69_with_message() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let d = PathBuf::from("/tmp").join(format!("lw-ceil-refuse-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let sock = d.join("s");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let _ = writeln!(
+                stream,
+                "ERR unavailable needs 26000 MB at lowest width, exceeds this host's 24000 MB memory ceiling"
+            );
+        }
+    });
+
+    let out = Command::new(NICELY)
+        .args(["--cpus", "1", "--mem", "26000M", "--", "true"])
+        .env("NICELY", "1")
+        .env("NICELY_SOCK", &sock)
+        .env("NICELY_CGROUP", "0")
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_PARENT_START")
+        .env_remove("NICELY_SUPERVISED")
+        .env("XDG_CONFIG_HOME", &d)
+        .env("XDG_STATE_HOME", &d)
+        .env("XDG_RUNTIME_DIR", &d)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&d);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(69),
+        "ceiling refusal must exit 69 (EX_UNAVAILABLE), got {:?}; stderr={stderr:?}",
+        out.status.code()
+    );
+    assert!(
+        stderr.contains("26000") && stderr.contains("24000"),
+        "ceiling refusal message must name asked (26000) and ceiling (24000): {stderr:?}"
+    );
+}
