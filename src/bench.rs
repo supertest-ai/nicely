@@ -6,7 +6,7 @@
 //! run's `[start, end]` window, and outputs one JSON report on stdout.
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -149,7 +149,13 @@ pub(crate) struct KneeReport {
 pub(crate) enum MemFitKind {
     PerWorker,
     FixedOnly,
+    /// No run lasted long enough for the wrapper's memory sampler to see its peak.
+    Unmeasured,
 }
+
+/// Runs shorter than this carry no memory evidence: the wrapper samples memory every 200 ms, so
+/// a shorter run can end before its peak is seen (reported as ~1 MB).
+const MIN_MEM_EVIDENCE_MS: u64 = 400;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct MemReport {
@@ -372,6 +378,11 @@ pub(crate) fn analyze(
     };
 
     let mut notes = Vec::new();
+    if mem.fit == MemFitKind::Unmeasured {
+        notes.push(format!(
+            "no run lasted {MIN_MEM_EVIDENCE_MS} ms, too short for nicely to see its memory peak: no memory proposal; keep the current memory declaration"
+        ));
+    }
     if widths
         .iter()
         .any(|w| w.invalid_reason == Some(InvalidReason::NestedClamp))
@@ -403,20 +414,33 @@ pub(crate) fn analyze(
 
 /// Upper-envelope memory fit `peak_mb <= fixed + per_worker * w` with history's 25% headroom.
 fn fit_memory(widths: &[WidthReport]) -> MemReport {
+    let peak = |w: &WidthReport| {
+        w.runs
+            .iter()
+            .filter(|r| r.duration_ms >= MIN_MEM_EVIDENCE_MS)
+            .map(|r| r.peak_mb)
+            .max()
+    };
     let valid_peaks: Vec<(usize, u64)> = widths
         .iter()
         .filter(|w| w.valid)
-        .map(|w| (w.width, w.runs.iter().map(|r| r.peak_mb).max().unwrap_or(0)))
+        .filter_map(|w| Some((w.width, peak(w)?)))
         .collect();
 
     let max_peak_mb = if !valid_peaks.is_empty() {
         valid_peaks.iter().map(|&(_, p)| p).max().unwrap_or(0)
     } else {
-        widths
-            .iter()
-            .flat_map(|w| w.runs.iter().map(|r| r.peak_mb))
-            .max()
-            .unwrap_or(0)
+        match widths.iter().filter_map(peak).max() {
+            Some(p) => p,
+            None => {
+                return MemReport {
+                    fit: MemFitKind::Unmeasured,
+                    fixed_mb: 0,
+                    per_worker_mb: 0,
+                    max_peak_mb: 0,
+                };
+            }
+        }
     };
 
     if valid_peaks.len() >= 2 {
@@ -634,14 +658,25 @@ struct RawSampleEvent {
     mem_backstop: bool,
 }
 
-fn event_paths(state_dir: &Path, start_ms: u64, end_ms: u64) -> Vec<PathBuf> {
+/// Where this bench's events can be: its start month's file from the offset it had when the bench
+/// started (a month's file can be tens of MB), and the next month's file whole.
+fn event_paths(
+    state_dir: &Path,
+    start_ms: u64,
+    start_offset: u64,
+    end_ms: u64,
+) -> Vec<(PathBuf, u64)> {
     let p1 = crate::events::month_path(state_dir, start_ms);
     let p2 = crate::events::month_path(state_dir, end_ms);
-    if p1 == p2 { vec![p1] } else { vec![p1, p2] }
+    if p1 == p2 {
+        vec![(p1, start_offset)]
+    } else {
+        vec![(p1, start_offset), (p2, 0)]
+    }
 }
 
 fn read_matching_events(
-    paths: &[PathBuf],
+    paths: &[(PathBuf, u64)],
     label: &str,
     key: &str,
 ) -> (Vec<RawTaskEvent>, Vec<RawSampleEvent>) {
@@ -650,10 +685,14 @@ fn read_matching_events(
     // (start_ms, declared CPU top) of nested nicely tasks in this bench's runs. Their grants
     // don't say whether a declaration capped the run: siblings split the parent's grant.
     let mut nested: Vec<(u64, usize)> = Vec::new();
-    for path in paths {
-        let Ok(file) = File::open(path) else {
+    for (path, offset) in paths {
+        let Ok(mut file) = File::open(path) else {
             continue;
         };
+        // A file shorter than the offset was replaced: read it whole.
+        if file.metadata().is_ok_and(|m| m.len() >= *offset) {
+            let _ = file.seek(SeekFrom::Start(*offset));
+        }
         let reader = BufReader::new(file);
         for line in reader.lines().map_while(Result::ok) {
             if !line.contains(label) && !line.contains("\"sample\"") {
@@ -797,13 +836,14 @@ fn join_runs(
 fn wait_for_events(
     state_dir: &Path,
     start_ms: u64,
+    start_offset: u64,
     label: &str,
     key: &str,
     expected: usize,
 ) -> (Vec<RawTaskEvent>, Vec<RawSampleEvent>, bool) {
     let deadline = Instant::now() + EVENT_WAIT_TIMEOUT;
     loop {
-        let paths = event_paths(state_dir, start_ms, crate::now_ms() as u64);
+        let paths = event_paths(state_dir, start_ms, start_offset, crate::now_ms() as u64);
         let (tasks, samples) = read_matching_events(&paths, label, key);
         // The sample after the last run covers its tail; without it that run has no load data.
         let last_end = tasks.iter().map(|t| t.end_ms).max();
@@ -931,6 +971,9 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
     let label = format!("bench-{}-{unix_ts}", sanitize_key(&options.key));
     let bench_start_ms = crate::now_ms() as u64;
     let state_dir = crate::state_dir();
+    // Events are appended, so everything this bench produces lies past the file's current end.
+    let start_offset = std::fs::metadata(crate::events::month_path(&state_dir, bench_start_ms))
+        .map_or(0, |m| m.len());
 
     let mut expected_events = 0usize;
     let mut any_failed = false;
@@ -944,6 +987,7 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
     let (mut tasks, mut samples, mut timed_out) = wait_for_events(
         &state_dir,
         bench_start_ms,
+        start_offset,
         &label,
         &options.key,
         expected_events,
@@ -960,6 +1004,7 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
         let res = wait_for_events(
             &state_dir,
             bench_start_ms,
+            start_offset,
             &label,
             &options.key,
             expected_events,
@@ -1295,10 +1340,10 @@ mod tests {
     fn memory_fit_recovers_fixed_plus_per_worker_and_never_lowers_cpu_top() {
         // Exact linear peaks: 200 + 100 * w, plus 25% headroom -> fixed 250, per_worker 125.
         let linear = vec![
-            (1, vec![ok_run(1000, Some(900), 300)]),
-            (2, vec![ok_run(520, Some(950), 400)]),
-            (4, vec![ok_run(280, Some(1000), 600)]),
-            (8, vec![ok_run(270, Some(1100), 1000)]),
+            (1, vec![ok_run(10000, Some(9000), 300)]),
+            (2, vec![ok_run(5200, Some(9500), 400)]),
+            (4, vec![ok_run(2800, Some(10000), 600)]),
+            (8, vec![ok_run(2700, Some(11000), 1000)]),
         ];
         let a = analyze(&linear, 8, 0.5, None);
         assert_eq!(a.mem.fit, MemFitKind::PerWorker);
@@ -1451,7 +1496,7 @@ mod tests {
             r#"{"t":2000,"kind":"task","run":"bench-k-1","task":"k","cpus_min":2,"width":2,"ran":true,"start_ms":1000,"duration_ms":1000,"cpu_ms":1800,"peak_mb":300,"peak_mc":2000,"exit":0,"throttled_usec":300000}"#,
         ];
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-        let (tasks, samples) = read_matching_events(&[path], "bench-k-1", "k");
+        let (tasks, samples) = read_matching_events(&[(path, 0)], "bench-k-1", "k");
         assert_eq!(tasks.len(), 1);
         let joined = join_runs(&tasks, &samples, &[2]);
         assert_eq!(joined.len(), 1);
@@ -1474,7 +1519,7 @@ mod tests {
             r#"{"t":20900,"kind":"sample","cores_outside":9.0,"pressure":"normal","mem_backstop":false}"#,
         ];
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-        let (tasks, samples) = read_matching_events(&[path], "bench-k-1", "k");
+        let (tasks, samples) = read_matching_events(&[(path, 0)], "bench-k-1", "k");
         let joined = join_runs(&tasks, &samples, &[1]);
         let r = &joined[0].1[0];
         // The sample covering the run counts; the one before and the later one don't.
@@ -1528,7 +1573,7 @@ mod tests {
             r#"{"t":4000,"kind":"task","run":"bench-k-1","task":"k","cpus_min":8,"width":8,"ran":true,"start_ms":3000,"duration_ms":1000,"exit":0}"#,
         ];
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
-        let (tasks, _) = read_matching_events(&[path], "bench-k-1", "k");
+        let (tasks, _) = read_matching_events(&[(path, 0)], "bench-k-1", "k");
         assert_eq!(tasks.len(), 2);
         assert_eq!(
             (tasks[0].granted, tasks[0].nested_cpus_max),
@@ -1538,5 +1583,51 @@ mod tests {
             (tasks[1].granted, tasks[1].nested_cpus_max),
             (Some(8), None)
         );
+    }
+
+    #[test]
+    fn runs_too_short_for_the_memory_sampler_give_no_memory_proposal() {
+        let a = analyze(
+            &[
+                (1, vec![ok_run(150, Some(150), 1)]),
+                (2, vec![ok_run(100, Some(180), 1)]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        assert_eq!(a.mem.fit, MemFitKind::Unmeasured);
+        assert_eq!(a.proposed.mem, None);
+        assert_eq!(a.proposed.mem_per_worker, None);
+        assert!(a.notes.iter().any(|n| n.contains("memory peak")));
+
+        // A long enough run is evidence; the short run's 1 MB doesn't drag the fit.
+        let b = analyze(
+            &[(
+                1,
+                vec![ok_run(150, Some(150), 1), ok_run(900, Some(900), 300)],
+            )],
+            8,
+            0.5,
+            None,
+        );
+        assert_eq!(b.mem.max_peak_mb, 300);
+        assert!(b.proposed.mem.is_some());
+    }
+
+    #[test]
+    fn event_reading_starts_at_the_offset_the_file_had_when_the_bench_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events-2026-12.jsonl");
+        let old = r#"{"t":500,"kind":"task","run":"bench-k-1","task":"k","cpus_min":1,"width":1,"ran":true,"start_ms":400,"duration_ms":100,"exit":0}"#;
+        let new = r#"{"t":2000,"kind":"task","run":"bench-k-1","task":"k","cpus_min":2,"width":2,"ran":true,"start_ms":1000,"duration_ms":1000,"exit":0}"#;
+        std::fs::write(&path, format!("{old}\n{new}\n")).unwrap();
+        let offset = old.len() as u64 + 1;
+        let (tasks, _) = read_matching_events(&[(path.clone(), offset)], "bench-k-1", "k");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].requested_width, 2);
+        // A file shorter than the offset (replaced) is read whole.
+        let (tasks, _) = read_matching_events(&[(path, 1 << 30)], "bench-k-1", "k");
+        assert_eq!(tasks.len(), 2);
     }
 }

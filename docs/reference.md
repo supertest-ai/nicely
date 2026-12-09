@@ -398,7 +398,9 @@ Key behavioral details:
   (`util >= 0.6`), or `null` (for `CENSORED`/`INSUFFICIENT` or when CPU time was unmeasured).
 - `knee.censored_at` / `knee.remeasure`: widest passing width and `true` for `CENSORED`; `null` and
   `false` otherwise.
-- `mem.fit`: `"per_worker"` or `"fixed_only"`.
+- `mem.fit`: `"per_worker"`, `"fixed_only"`, or `"unmeasured"`. Runs shorter than 400 ms don't count
+  as memory evidence, because the wrapper samples memory every 200 ms. When no run is long enough,
+  `fit` is `"unmeasured"` and there is no memory proposal.
 
 ## Agent guidance
 
