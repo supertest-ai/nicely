@@ -494,6 +494,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         }),
         Condvar::new(),
     ));
+    let governed = stream.is_some();
     let up = Up {
         stream: Arc::new(Mutex::new(stream)),
         parent: task_label,
@@ -567,6 +568,21 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         c.env("NICELY_CGROUP_PARENT", &slice);
     } else if !nested {
         c.env_remove("NICELY_CGROUP_PARENT");
+    }
+    if !nested {
+        if governed {
+            c.env(
+                "NICELY_CONTAINER_ARGS",
+                container_args(
+                    sliced.then_some(slice.as_str()),
+                    grant.cpus,
+                    cap,
+                    std::process::id(),
+                ),
+            );
+        } else {
+            c.env_remove("NICELY_CONTAINER_ARGS");
+        }
     }
 
     // Every 200 ms: the task's memory (Linux: its slice's memory.peak, containers in it included,
@@ -1354,6 +1370,7 @@ fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
         .env("NICELY_CPUS", &n)
         .env("NICELY_WORKERS", &n)
         .env("NICELY_MEM_MB", &mem)
+        .env_remove("NICELY_CONTAINER_ARGS")
         .exec();
     eprintln!("nicely: {}: {e}", argv[0]);
     127
@@ -1534,9 +1551,28 @@ fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
 }
 
-#[allow(dead_code)]
-fn container_args(_slice: Option<&str>, _cpus: usize, _cap: usize, _pid: u32) -> String {
-    String::new()
+/// Docker flags bounding a container to this task's grant, space-separated in `--flag=value` form
+/// so POSIX `sh` splits `$NICELY_CONTAINER_ARGS` into one word per flag.
+/// - Linux with a task slice (`slice` is `Some`): `--cgroup-parent=<slice> --label=nicely.task=<pid>`
+///   (the slice already holds `CPUQuota`, and `MemoryMax`/`MemorySwapMax` when memory was declared).
+/// - Otherwise (macOS, or Linux without a slice): `--cpus=<cpus>`, plus `--memory=<cap>m
+///   --memory-swap=<cap>m` when `cap > 0` (declared memory only; history never sets a hard limit),
+///   and `--label=nicely.task=<pid>`.
+fn container_args(slice: Option<&str>, cpus: usize, cap: usize, pid: u32) -> String {
+    if let Some(s) = slice {
+        assert!(
+            !s.is_empty() && !s.chars().any(char::is_whitespace),
+            "slice name must not be empty or contain whitespace: {s:?}"
+        );
+        return format!("--cgroup-parent={s} --label=nicely.task={pid}");
+    }
+    let mut parts = vec![format!("--cpus={cpus}")];
+    if cap > 0 {
+        parts.push(format!("--memory={cap}m"));
+        parts.push(format!("--memory-swap={cap}m"));
+    }
+    parts.push(format!("--label=nicely.task={pid}"));
+    parts.join(" ")
 }
 
 /// After the task: did the kernel OOM-kill in its scope? (systemd keeps a failed scope with
