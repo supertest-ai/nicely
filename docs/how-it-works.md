@@ -77,7 +77,9 @@ last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 
   count via history.
 - If a task was OOM-killed at its cap, its recorded peak is doubled (`2 × max(peak, cap)`) so the
   next run jumps straight past the cap instead of creeping up 25% per crash. A later clean run at no
-  more workers settles the doubled guess.
+  more workers settles the doubled guess. When container memory was folded into a sliced task's host
+  booking, the floor is twice the client's own cap (`cap_mb` of the client's memory alone), so the
+  containers' share never moves into client memory.
 - If a task exits nonzero or is killed by a signal (not OOM), it is recorded as `failed`: its peak
   memory still counts as a floor, but it does not teach duration or CPU caps.
 
