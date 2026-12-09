@@ -501,7 +501,8 @@ fn scenario_fed(
             }
         }
         assert!(
-            s.world.reserved_mem_mb() <= s.world.mem_budget_mb().saturating_add(s.world.mem_debt_mb),
+            s.world.reserved_mem_mb()
+                <= s.world.mem_budget_mb().saturating_add(s.world.mem_debt_mb),
             "memory over the budget"
         );
         // A burst starting, the outside's step and the controller's next sample change the rates.

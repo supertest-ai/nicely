@@ -1033,7 +1033,10 @@ impl ContainerVmProbe {
         }
     }
 
-    fn refresh_if_due_inner(&mut self, now: Instant) -> (Option<usize>, Option<ContainerVmTransition>) {
+    fn refresh_if_due_inner(
+        &mut self,
+        now: Instant,
+    ) -> (Option<usize>, Option<ContainerVmTransition>) {
         let Some(ref cmd) = self.docker_cmd else {
             return (None, None);
         };
@@ -1052,9 +1055,7 @@ impl ContainerVmProbe {
             }
             Some(ContainerVmTransition::SwitchedOn(mb)) => {
                 let budget = crate::engine::types::container_budget_from_vm_mb(mb);
-                eprintln!(
-                    "nicely: container budget on (docker VM {mb} MB, budget {budget} MB)"
-                );
+                eprintln!("nicely: container budget on (docker VM {mb} MB, budget {budget} MB)");
             }
             None => {}
         }
@@ -1912,7 +1913,10 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let hang_pid = tmp.path().join("hang.pid");
         let hang = make_script(
             "docker-hang",
-            &format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n", hang_pid.display()),
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                hang_pid.display()
+            ),
         );
 
         // Working docker -> Ok(VM MB).
@@ -2020,12 +2024,8 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
         // Start healthy at 8192 MB.
         std::fs::write(&mode_file, "8589934592 linux\n").unwrap();
-        let mut probe = ContainerVmProbe::new_with(
-            Some(docker.into_os_string()),
-            timeout,
-            interval,
-            t0,
-        );
+        let mut probe =
+            ContainerVmProbe::new_with(Some(docker.into_os_string()), timeout, interval, t0);
         assert_eq!(probe.vm_mem_mb(), Some(8192));
 
         let mut step = 0u64;
