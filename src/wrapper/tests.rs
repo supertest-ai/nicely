@@ -794,16 +794,21 @@ fn scope_peak_helpers_locate_scope_read_peak_with_current_fallback_and_choose_hi
     assert_eq!(cgroup_mem_peak_mb(&cg), 120);
 
     // Sliced run with folded cmem_host > 0 writes CMD's scope peak to history (excluding containers).
-    assert_eq!(history_peak_mb(true, 300, 380, 80, false, 600), 80);
-    // Killed before the sampler saw much of the scope: at least twice the client's share of the cap.
-    assert_eq!(history_peak_mb(true, 300, 600, 80, true, 600), 600);
-    assert_eq!(history_peak_mb(true, 300, 600, 0, true, 600), 600);
+    assert_eq!(history_peak_mb(true, 300, 380, 80, false, 600, 200), 80);
+    // Container memory never counts as the client's: `--mem 1G --container-mem 8G` killed at the
+    // combined cap records twice the client's own cap (1536 MB), not the containers' share.
+    assert_eq!(
+        history_peak_mb(true, 8192, 13824, 80, true, 13824, 1024),
+        3072
+    );
+    // No client memory granted: still a nonzero floor (the cap's 256 MB minimum headroom).
+    assert_eq!(history_peak_mb(true, 8192, 12288, 0, true, 12288, 0), 512);
     // Non-sliced run with folded cmem_host > 0 keeps full process-tree peak (already client-only).
-    assert_eq!(history_peak_mb(false, 2048, 1500, 0, false, 3072), 1500);
+    assert_eq!(history_peak_mb(false, 2048, 1500, 0, false, 3072, 0), 1500);
     // Sliced run without folded cmem_host (cmem_host == 0) keeps the slice peak so undeclared
     // containers still count via history.
-    assert_eq!(history_peak_mb(true, 0, 500, 80, false, 750), 500);
-    assert_eq!(history_peak_mb(true, 0, 500, 80, true, 750), 1500);
+    assert_eq!(history_peak_mb(true, 0, 500, 80, false, 750, 500), 500);
+    assert_eq!(history_peak_mb(true, 0, 500, 80, true, 750, 500), 1500);
 }
 
 #[test]

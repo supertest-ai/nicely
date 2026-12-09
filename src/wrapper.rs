@@ -768,6 +768,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         scope_peak.load(Relaxed),
         killed,
         cap,
+        grant.mem,
     );
     let workers = grant.cpus;
     history::record(
@@ -1558,8 +1559,9 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
 
 /// Memory peak (MB) recorded in history for a completed run: the client's own when its container
 /// memory went to the host booking of a sliced run (the slice's peak includes the containers),
-/// else the observed peak. A killed run records at least twice the client's share of the cap, so
-/// the next run gets past it even when the sampler never saw the scope (gone once CMD exits).
+/// else the observed peak. A killed run records at least twice the client's own cap
+/// (`cap_mb(client_mem)`), so the next run gets past it even when the sampler never saw the scope
+/// (gone once CMD exits).
 fn history_peak_mb(
     sliced: bool,
     cmem_host_mb: usize,
@@ -1567,9 +1569,10 @@ fn history_peak_mb(
     scope_peak: u64,
     killed: bool,
     cap: usize,
+    client_mem: usize,
 ) -> u64 {
     if sliced && cmem_host_mb > 0 {
-        let client_cap = cap.saturating_sub(cmem_host_mb) as u64;
+        let client_cap = cap_mb(client_mem) as u64;
         if killed {
             scope_peak.max(client_cap) * 2
         } else {
