@@ -1,4 +1,4 @@
-//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--class C] [--unmeasured] -- CMD... {cpus}`
+//! `nicely [--cpus N|A..B|A..|A..all] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class C] [--unmeasured] -- CMD... {cpus}`
 //!
 //! Asks the lease server for CPUs and memory and blocks until at least the minimum fits. It runs CMD
 //! with the grant substituted (`{cpus}`, `{workers}`, `{mem}` in MB; also NICELY_CPUS, NICELY_WORKERS,
@@ -124,7 +124,7 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -242,6 +242,9 @@ struct TaskOptions {
     mem_per_worker: Option<usize>,
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
     mem_fixed: Option<usize>,
+    /// Container memory (MB) started inside the macOS Docker VM, gated against the VM budget.
+    #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| size_mb(v).ok_or("expected a memory size"))]
+    container_mem: Option<usize>,
     #[arg(long = "class", allow_hyphen_values = true)]
     class: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
@@ -282,6 +285,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         mem_per_worker: options.mem_per_worker.unwrap_or(0),
         mem_fixed: options.mem_fixed.unwrap_or(0),
     };
+    let container_mem_mb = options.container_mem.unwrap_or(0);
     // Only a declaration limits memory: history sizes what an undeclared task is charged, but a
     // measurement can miss its real work (a `docker build`'s, in the daemon), so it never caps it.
     let mem_declared = want.mem_fixed + want.mem_per_worker > 0;
@@ -381,7 +385,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -397,6 +401,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 history::cap(&measured).map_or_else(String::new, |c| format!(" cap={c}")),
                 history::peak_mc(&measured).map_or_else(String::new, |mc| format!(" peak_mc={mc}")),
                 model_key(&history::model(&measured)),
+                if container_mem_mb > 0 {
+                    format!(" cmem={container_mem_mb}")
+                } else {
+                    String::new()
+                },
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );

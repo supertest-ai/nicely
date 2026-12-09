@@ -542,6 +542,7 @@ impl WorldState {
         };
         let mut machine = MachineFacts::initial(init_avail);
         machine.mem_ceiling_mb = config.mem_ceiling_mb;
+        machine.container_vm_mem_mb = config.container_vm_mem_mb;
         Self {
             config,
             lifecycle: ServerLifecycle::Running,
@@ -582,14 +583,15 @@ impl WorldState {
         (self.config.reserve as i64) * 1000
     }
 
-    fn pending_task_cancellations(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+    fn pending_task_cancellations(&self) -> impl Iterator<Item = (u64, usize, usize)> + '_ {
         self.pending_ops.values().filter_map(|op| match op {
             PendingOp::Kill {
                 target: OwnerId::Task(_),
                 charge_mc,
                 mem_mb,
+                container_mem_mb,
                 ..
-            } => Some((*charge_mc, *mem_mb)),
+            } => Some((*charge_mc, *mem_mb, *container_mem_mb)),
             _ => None,
         })
     }
@@ -603,7 +605,10 @@ impl WorldState {
             .map(|t| t.charge_mc)
             .sum();
         let lease_mc: u64 = self.leases.values().map(|l| l.root_charge_mc).sum();
-        let cancelling_mc: u64 = self.pending_task_cancellations().map(|(cpu, _)| cpu).sum();
+        let cancelling_mc: u64 = self
+            .pending_task_cancellations()
+            .map(|(cpu, _, _)| cpu)
+            .sum();
         task_mc
             .saturating_add(lease_mc)
             .saturating_add(cancelling_mc)
@@ -620,7 +625,7 @@ impl WorldState {
         self.tasks
             .values()
             .filter_map(|t| t.grant.map(|g| g.mem))
-            .chain(self.pending_task_cancellations().map(|(_, mem)| mem))
+            .chain(self.pending_task_cancellations().map(|(_, mem, _)| mem))
             .sum()
     }
 
@@ -638,17 +643,42 @@ impl WorldState {
 
     /// Container memory budget (MB) derived from the discovered VM memory (`None` when off).
     pub fn container_budget_mb(&self) -> Option<usize> {
-        None
+        self.machine
+            .container_vm_mem_mb
+            .map(crate::engine::types::container_budget_from_vm_mb)
     }
 
     /// Total container memory (MB) currently reserved by running (and cancelling) tasks.
     pub fn reserved_container_mem_mb(&self) -> usize {
-        0
+        self.tasks
+            .values()
+            .filter(|t| t.grant.is_some())
+            .map(|t| t.want.container_mem_mb)
+            .chain(self.pending_task_cancellations().map(|(_, _, cmem)| cmem))
+            .sum()
     }
 
     /// Number of running (and cancelling) tasks currently holding container memory (`cmem > 0`).
     pub fn granted_container_mem_count(&self) -> usize {
-        0
+        self.tasks
+            .values()
+            .filter(|t| t.grant.is_some() && t.want.container_mem_mb > 0)
+            .count()
+            + self
+                .pending_task_cancellations()
+                .filter(|&(_, _, cmem)| cmem > 0)
+                .count()
+    }
+
+    /// Books involuntary container-memory overshoot when a live budget refresh drops below
+    /// already-running multi-task reservations (never called during admission).
+    fn sync_container_mem_debt(&mut self) {
+        self.container_mem_debt_mb = match self.container_budget_mb() {
+            Some(budget) if self.granted_container_mem_count() > 1 => {
+                self.reserved_container_mem_mb().saturating_sub(budget)
+            }
+            _ => 0,
+        };
     }
 
     /// True if nothing is granted, waiting, opening, or closing.
@@ -677,6 +707,17 @@ impl WorldState {
             .saturating_sub(self.pool_mc().max(0) as u64);
         if self.debt_mc > over_pool {
             self.debt_mc = over_pool;
+        }
+        match self.container_budget_mb() {
+            Some(budget) if self.granted_container_mem_count() > 1 => {
+                let over = self.reserved_container_mem_mb().saturating_sub(budget);
+                if self.container_mem_debt_mb > over {
+                    self.container_mem_debt_mb = over;
+                }
+            }
+            _ => {
+                self.container_mem_debt_mb = 0;
+            }
         }
     }
 
@@ -1198,6 +1239,11 @@ impl WorldState {
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
         self.machine.mem_avail_mb = sample.mem_avail_mb;
         self.machine.mem_ceiling_mb = sample.mem_ceiling_mb;
+        let prev_cbudget = self.container_budget_mb();
+        self.machine.container_vm_mem_mb = sample.container_vm_mem_mb;
+        if self.container_budget_mb() != prev_cbudget {
+            self.sync_container_mem_debt();
+        }
         self.machine.mem_pressure = sample.mem_pressure;
         self.machine.pressure_label = sample.pressure_label;
         self.machine.load1 = sample.load1;
@@ -1331,7 +1377,11 @@ impl WorldState {
                     pgid,
                     charge_mc: remaining_task_charge,
                     mem_mb: t.grant.map_or(0, |grant| grant.mem),
-                    container_mem_mb: 0,
+                    container_mem_mb: if t.grant.is_some() {
+                        t.want.container_mem_mb
+                    } else {
+                        0
+                    },
                 },
             );
         }
@@ -1462,6 +1512,13 @@ impl WorldState {
         }
         if self.reserved_mem_mb() > self.config.mem_budget_mb {
             return Err("granted memory exceeds the configured budget".into());
+        }
+        if let Some(cbudget) = self.container_budget_mb() {
+            let creserved = self.reserved_container_mem_mb();
+            let allowed = cbudget.saturating_add(self.container_mem_debt_mb);
+            if creserved > allowed && self.granted_container_mem_count() > 1 {
+                return Err("granted container memory exceeds the configured budget".into());
+            }
         }
         // Every non-root lease must have a live owner, and ownership cannot cycle.
         for (&lid, l) in &self.leases {

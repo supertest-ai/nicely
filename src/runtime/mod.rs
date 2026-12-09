@@ -35,7 +35,7 @@ use crate::{events, identity, snapshot};
 use self::fifo::FifoManager;
 use self::http_status::StatusHttpServer;
 use self::replay::InputLogWriter;
-use self::sampler::{MemCeiling, Sampler};
+use self::sampler::{ContainerVmProbe, MemCeiling, Sampler};
 
 const MAX_BATCH: usize = 64;
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -86,6 +86,7 @@ fn now_wall_ms() -> u64 {
 }
 
 /// Runs the nicely server event loop on `sock`.
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     config: EngineConfig,
     sock: PathBuf,
@@ -94,6 +95,7 @@ pub fn serve(
     log_path: Option<PathBuf>,
     status_http: Option<SocketAddr>,
     ceiling: Option<MemCeiling>,
+    container_vm: ContainerVmProbe,
 ) -> Result<(), ServeError> {
     let _trace_file = trace_file::install();
 
@@ -173,7 +175,7 @@ pub fn serve(
     {
         let wire_tx = wire_tx.clone();
         thread::spawn(move || {
-            let mut sampler = Sampler::new(ceiling);
+            let mut sampler = Sampler::new(ceiling, container_vm);
             for SampleJob {
                 op,
                 roots,
@@ -227,12 +229,18 @@ pub fn serve(
     };
 
     let governed_floor = (state.world.config.cpus_nominal / 2).max(1);
+    let container_note = state
+        .world
+        .container_budget_mb()
+        .zip(state.world.machine.container_vm_mem_mb)
+        .map(|(budget, vm)| format!(", container budget {budget} MB (VM {vm} MB)"))
+        .unwrap_or_default();
     let http_note = status_http_server
         .as_ref()
         .map(|s| format!(", status http http://{}/v1/status", s.bound_addr()))
         .unwrap_or_default();
     eprintln!(
-        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {}{http_note})",
+        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {}{container_note}{http_note})",
         state.world.config.cpus_nominal,
         sock.display(),
         state.world.config.reserve,

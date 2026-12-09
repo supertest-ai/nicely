@@ -323,6 +323,13 @@ pub fn normalize_nested_record(t_ms: u64, raw: RawNested) -> NestedTaskLine {
     }
 }
 
+fn container_status_fields(w: &WorldState) -> (Option<usize>, Option<usize>, Option<usize>) {
+    match (w.container_budget_mb(), w.machine.container_vm_mem_mb) {
+        (Some(budget), Some(vm)) => (Some(budget), Some(w.reserved_container_mem_mb()), Some(vm)),
+        _ => (None, None, None),
+    }
+}
+
 pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
     let wait_by: BTreeMap<String, u64> = t
         .wait
@@ -344,7 +351,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         cpus_max: t.want.want.cpu_max,
         mem_per_worker_mb: t.want.want.mem_per_worker,
         mem_fixed_mb: t.want.want.mem_fixed,
-        container_mem_mb: 0,
+        container_mem_mb: t.want.container_mem_mb,
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
@@ -395,6 +402,8 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
     let running = w.tasks.values().filter(|t| t.grant.is_some()).count();
     let queued = w.tasks.len().saturating_sub(running);
     let granted_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+        container_status_fields(w);
     SampleRecord {
         t: w.now_wall_ms,
         cpus_nominal: w.config.cpus_nominal,
@@ -411,9 +420,9 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         mem_budget_mb: w.config.mem_budget_mb,
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
-        container_budget_mb: None,
-        container_reserved_mb: None,
-        container_vm_mem_mb: None,
+        container_budget_mb,
+        container_reserved_mb,
+        container_vm_mem_mb,
         load1: w.machine.load1,
         psi_cpu_pct: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -532,7 +541,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             need_mem: need.mem,
             cpus,
             mem,
-            container_mem_mb: None,
+            container_mem_mb: (t.want.container_mem_mb > 0).then_some(t.want.container_mem_mb),
             peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
             cpu_ms,
             cores: cpu_ms
@@ -629,6 +638,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let running = running_ids.into_iter().map(&view).collect();
     let queue = queue_tasks.into_iter().map(&view).collect();
     let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+        container_status_fields(w);
     Snapshot {
         schema: 1,
         t: w.now_wall_ms,
@@ -646,9 +657,9 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             .mem_ceiling_mb
             .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
         mem_ceiling_mb: w.machine.mem_ceiling_mb,
-        container_budget_mb: None,
-        container_reserved_mb: None,
-        container_vm_mem_mb: None,
+        container_budget_mb,
+        container_reserved_mb,
+        container_vm_mem_mb,
         load1: w.machine.load1,
         psi_cpu: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -699,6 +710,8 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
     }
 
     let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
+    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+        container_status_fields(w);
     HttpStatus {
         schema_version: 1,
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -720,9 +733,9 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
             .mem_ceiling_mb
             .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
         mem_ceiling_mb: w.machine.mem_ceiling_mb,
-        container_budget_mb: None,
-        container_reserved_mb: None,
-        container_vm_mem_mb: None,
+        container_budget_mb,
+        container_reserved_mb,
+        container_vm_mem_mb,
         mem_pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         running,
@@ -746,8 +759,14 @@ pub fn format_status_text(w: &WorldState) -> String {
         .sum();
     let active_tasks = w.tasks.values().filter(|t| t.grant.is_some()).count();
     let waiting_tasks = w.tasks.len().saturating_sub(active_tasks);
+    let container = match container_status_fields(w) {
+        (Some(budget), Some(reserved), Some(vm)) => format!(
+            " container_reserved_mb={reserved} container_budget_mb={budget} container_vm_mem_mb={vm}"
+        ),
+        _ => String::new(),
+    };
     format!(
-        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}\n",
+        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}{}\n",
         w.pool_cpus,
         w.config.cpus_nominal,
         free_cpus,
@@ -756,6 +775,7 @@ pub fn format_status_text(w: &WorldState) -> String {
         waiting_tasks,
         w.reserved_mem_mb(),
         w.config.mem_budget_mb,
+        container,
         if w.config.supervised {
             " supervised=1"
         } else {
@@ -777,6 +797,15 @@ pub fn project_effects(
     // 0. Emit `server_start` record once (#45-15).
     if !w.emitted_server_start {
         w.emitted_server_start = true;
+        let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
+            match w.config.container_vm_mem_mb {
+                Some(vm) => (
+                    Some(crate::engine::types::container_budget_from_vm_mb(vm)),
+                    Some(0),
+                    Some(vm),
+                ),
+                None => (None, None, None),
+            };
         effects.push(Effect::Record {
             record: Box::new(EventRecord::ServerStart(ServerStartRecord {
                 t: w.now_wall_ms,
@@ -793,9 +822,9 @@ pub fn project_effects(
                 mem_budget_mb: w.config.mem_budget_mb,
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
-                container_budget_mb: None,
-                container_reserved_mb: None,
-                container_vm_mem_mb: None,
+                container_budget_mb,
+                container_reserved_mb,
+                container_vm_mem_mb,
                 cpus_nominal: w.config.cpus_nominal,
                 cpus_pool: w.pool_cpus,
                 pool_reason: w.ctl.classify_reason(w.pool_cpus).as_str().to_string(),

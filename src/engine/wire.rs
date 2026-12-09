@@ -373,6 +373,7 @@ pub fn parse_client_line(
             let mut hist_peak_mc = None;
             let mut model = Vec::new();
             let mut wait_updates = false;
+            let mut container_mem_mb = 0usize;
 
             for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
                 match k {
@@ -387,6 +388,7 @@ pub fn parse_client_line(
                     "peak_mc" => hist_peak_mc = v.parse().ok(),
                     "model" => model = parse_model(v),
                     "wait" => wait_updates = v == "1",
+                    "cmem" => container_mem_mb = v.parse().unwrap_or(0),
                     _ => {}
                 }
             }
@@ -430,7 +432,7 @@ pub fn parse_client_line(
                         hist_peak_mc,
                         model,
                         wait_updates,
-                        container_mem_mb: 0,
+                        container_mem_mb,
                     }))
                 }
                 _ => ClientFrame::BadRequest,

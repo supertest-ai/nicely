@@ -323,6 +323,7 @@ pub fn convert_events_jsonl_to_trace(
     let mut mem_budget_mb: Option<usize> = None;
     let mut mem_ceiling_cgroup: Option<String> = None;
     let mut mem_ceiling_mb: Option<usize> = None;
+    let mut container_vm_mem_mb: Option<usize> = None;
     let mut reserve: Option<usize> = None;
     let mut feedback = false;
     let mut queue_aware_growth = false;
@@ -359,6 +360,10 @@ pub fn convert_events_jsonl_to_trace(
                     .map(str::to_string);
                 mem_ceiling_mb = v
                     .get("mem_ceiling_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize);
+                container_vm_mem_mb = v
+                    .get("container_vm_mem_mb")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
                 reserve = v
@@ -400,6 +405,7 @@ pub fn convert_events_jsonl_to_trace(
     cfg.queue_aware_growth = queue_aware_growth;
     cfg.mem_ceiling_cgroup = mem_ceiling_cgroup;
     cfg.mem_ceiling_mb = mem_ceiling_mb;
+    cfg.container_vm_mem_mb = container_vm_mem_mb;
     if let Some(r) = reserve {
         cfg.reserve = r;
     }
@@ -460,6 +466,10 @@ pub fn convert_events_jsonl_to_trace(
                     .unwrap_or(0) as usize;
             let mem_fixed =
                 ev.v.get("mem_fixed_mb")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as usize;
+            let container_mem_mb =
+                ev.v.get("container_mem_mb")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0) as usize;
             let class =
@@ -545,7 +555,7 @@ pub fn convert_events_jsonl_to_trace(
                         hist_peak_mc,
                         model: Vec::new(),
                         wait_updates: false,
-                        container_mem_mb: 0,
+                        container_mem_mb,
                     })),
                 },
             ));
@@ -636,7 +646,11 @@ pub fn convert_events_jsonl_to_trace(
                         per_root: Vec::new(),
                         mem_avail_mb,
                         mem_ceiling_mb: None,
-                        container_vm_mem_mb: None,
+                        container_vm_mem_mb: ev
+                            .v
+                            .get("container_vm_mem_mb")
+                            .and_then(|x| x.as_u64())
+                            .map(|x| x as usize),
                         mem_pressure,
                         pressure_label,
                         load1,

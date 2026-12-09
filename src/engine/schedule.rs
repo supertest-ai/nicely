@@ -146,12 +146,45 @@ pub struct CommitDelta {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(super) struct SimRoom {
+    pub free_mc: i64,
+    pub free_mem: usize,
+    pub reserved_cmem: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Guard {
     shadow_mono_ms: Option<u64>,
     spare_mc: u64,
     spare_mem: usize,
     unused_mc: u64,
     unused_mem: usize,
+    spare_cmem: usize,
+}
+
+/// True if a task requesting `cmem` MB of container memory fits alongside `reserved_cmem` MB
+/// already granted under `budget_mb`.
+///
+/// - When `budget_mb` is `None` (container budget off) or `cmem == 0`: always fits.
+/// - Normal case: `reserved_cmem + cmem <= budget`.
+/// - Oversize case (`cmem > budget`): may run alone when no other cmem task is granted
+///   (`reserved_cmem == 0`), mirroring the host memory oversize rule so nothing deadlocks.
+pub(crate) fn container_mem_fits(
+    budget_mb: Option<usize>,
+    reserved_cmem: usize,
+    cmem: usize,
+) -> bool {
+    let Some(budget) = budget_mb else {
+        return true;
+    };
+    if cmem == 0 {
+        return true;
+    }
+    if cmem > budget {
+        reserved_cmem == 0
+    } else {
+        reserved_cmem.saturating_add(cmem) <= budget
+    }
 }
 
 fn task_run_id(t: &TaskState) -> RunId {
@@ -430,9 +463,15 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
     };
     let free_cpu = w.free_mc();
     let free_mem = w.free_mem_mb();
+    let cbudget = w.container_budget_mb();
+    let reserved_cmem = w.reserved_container_mem_mb();
     w.tasks
         .values()
-        .filter(|t| t.grant.is_none() && !t.done)
+        .filter(|t| {
+            t.grant.is_none()
+                && !t.done
+                && container_mem_fits(cbudget, reserved_cmem, t.want.container_mem_mb)
+        })
         .any(|t| {
             let mut input = task_decide_input(w, t, policy, free_cpu, free_mem, 0, None);
             if pool::decide_mc(&input).is_some() {
@@ -459,6 +498,7 @@ struct RunningEnd {
     id: u64,
     charge_mc: u64,
     mem_mb: usize,
+    cmem_mb: usize,
 }
 
 fn build_grant_ctx(
@@ -496,6 +536,7 @@ fn shortfall_for_task(
     need: Grant,
     free_mc: i64,
     free_mem_mb: usize,
+    reserved_cmem: usize,
 ) -> Option<(BlockReason, String)> {
     let credit_mc = if t.want.class == PriorityClass::Interactive {
         w.reserve_mc()
@@ -539,6 +580,25 @@ fn shortfall_for_task(
             )
         });
     }
+    let cmem = t.want.container_mem_mb;
+    if let Some(cbudget) = w.container_budget_mb()
+        && !container_mem_fits(Some(cbudget), reserved_cmem, cmem)
+    {
+        let cfree = cbudget.saturating_sub(reserved_cmem);
+        return Some(if cmem > cbudget {
+            (
+                BlockReason::ContainerMem,
+                format!(
+                    "needs {cmem} MB container mem (exceeds {cbudget} MB container budget; waiting for other container tasks)"
+                ),
+            )
+        } else {
+            (
+                BlockReason::ContainerMem,
+                format!("needs {cmem} MB container mem, {cfree} free of {cbudget} MB"),
+            )
+        });
+    }
     None
 }
 
@@ -567,8 +627,11 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let targets = compute_lease_targets(w, &queue);
 
     // Track simulated free capacity as we plan admissions within this step.
-    let mut sim_free_mc = w.free_mc();
-    let mut sim_free_mem = w.free_mem_mb();
+    let mut room = SimRoom {
+        free_mc: w.free_mc(),
+        free_mem: w.free_mem_mb(),
+        reserved_cmem: w.reserved_container_mem_mb(),
+    };
 
     // ------------------------------------------------------------------
     // Sub-pass 0a: Queue-first settlement of taken bytes (ADR §3 P1 #3).
@@ -594,7 +657,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                         from: owner_lid,
                         n: refund_toks,
                     });
-                    sim_free_mc += (refund_toks as i64) * 1000;
+                    room.free_mc += (refund_toks as i64) * 1000;
                 }
             }
             continue;
@@ -610,7 +673,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                         from: owner_lid,
                         n: excess,
                     });
-                    sim_free_mc += (excess as i64) * 1000;
+                    room.free_mc += (excess as i64) * 1000;
                     to_child -= excess;
                 }
             }
@@ -644,7 +707,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                                     from: owner_lid,
                                     n: rem,
                                 });
-                                sim_free_mc += (rem as i64) * 1000;
+                                room.free_mc += (rem as i64) * 1000;
                             }
                         }
                     } else if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
@@ -657,7 +720,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                             from: owner_lid,
                             n: to_child,
                         });
-                        sim_free_mc += (to_child as i64) * 1000;
+                        room.free_mc += (to_child as i64) * 1000;
                     }
                 }
                 TakePurpose::FundChildImplicit { child } => {
@@ -680,7 +743,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                                     from: owner_lid,
                                     n: rem,
                                 });
-                                sim_free_mc += (rem as i64) * 1000;
+                                room.free_mc += (rem as i64) * 1000;
                             }
                         }
                     } else if w.leases.get(&owner_lid).is_some_and(|ol| ol.is_active()) {
@@ -693,7 +756,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                             from: owner_lid,
                             n: to_child,
                         });
-                        sim_free_mc += (to_child as i64) * 1000;
+                        room.free_mc += (to_child as i64) * 1000;
                     }
                 }
                 TakePurpose::RestoreToOwner => {
@@ -801,7 +864,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             let new_lent_total = (grant.cpus - remaining_slots) + give;
             let needed_charge = ((new_lent_total as u64) * 1000).min((grant.cpus as u64) * 1000);
             if needed_charge > simulated_task_charge {
-                sim_free_mc -= (needed_charge - simulated_task_charge) as i64;
+                room.free_mc -= (needed_charge - simulated_task_charge) as i64;
                 simulated_task_charge = needed_charge;
             }
             remaining_slots -= give;
@@ -870,33 +933,17 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let mut grow_cap_mc: Option<u64> = None; // None = unlimited (no blocked head); Some(c) = cap.
     match w.config.sched {
         SchedMode::Fifo => {
-            plan_fifo_walk(
-                w,
-                &queue,
-                &targets,
-                &mut sim_free_mc,
-                &mut sim_free_mem,
-                &mut plan,
-                &mut grow_cap_mc,
-            );
+            plan_fifo_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
         }
         SchedMode::Easy | SchedMode::Group => {
-            plan_easy_walk(
-                w,
-                &queue,
-                &targets,
-                &mut sim_free_mc,
-                &mut sim_free_mem,
-                &mut plan,
-                &mut grow_cap_mc,
-            );
+            plan_easy_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
         }
     }
 
     // ------------------------------------------------------------------
     // Sub-pass 3: Grow (already-running root leases only, after queue walk, respecting head cap).
     // ------------------------------------------------------------------
-    let mut grow_room_mc = sim_free_mc.max(0) as u64;
+    let mut grow_room_mc = room.free_mc.max(0) as u64;
     if let Some(cap) = grow_cap_mc {
         grow_room_mc = grow_room_mc.min(cap);
     }

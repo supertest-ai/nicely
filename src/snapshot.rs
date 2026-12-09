@@ -272,8 +272,18 @@ pub fn share(s: &Snapshot) -> String {
 /// paste into an agent's context.
 pub fn brief(s: &Snapshot) -> String {
     let pool = share(s);
+    let container = s
+        .container_budget_mb
+        .map(|b| {
+            format!(
+                " · container {:.1}/{:.1} GB",
+                s.container_reserved_mb.unwrap_or(0) as f64 / 1000.0,
+                b as f64 / 1000.0
+            )
+        })
+        .unwrap_or_default();
     let mut out = format!(
-        "nicely: {} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB · load {:.1} · pressure {}{}\n",
+        "nicely: {} · CPU {}/{}{pool} · mem {:.1}/{:.1} GB{container} · load {:.1} · pressure {}{}\n",
         s.sched,
         s.used,
         s.nominal,

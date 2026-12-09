@@ -372,6 +372,7 @@ pub fn observe_req_ancestry(peer: Option<ProcKey>) -> (Option<i32>, Vec<ProcKey>
 pub struct Sampler {
     prev: Option<PrevSnapshot>,
     ceiling: Option<MemCeiling>,
+    container_vm: ContainerVmProbe,
 }
 
 struct PrevSnapshot {
@@ -383,10 +384,11 @@ struct PrevSnapshot {
 }
 
 impl Sampler {
-    pub fn new(ceiling: Option<MemCeiling>) -> Self {
+    pub fn new(ceiling: Option<MemCeiling>, container_vm: ContainerVmProbe) -> Self {
         Self {
             prev: None,
             ceiling,
+            container_vm,
         }
     }
 
@@ -497,6 +499,7 @@ impl Sampler {
 
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
         let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) = self.sample_mem(host_avail_mb);
+        let container_vm_mem_mb = self.container_vm.refresh_if_due(now);
         let (mem_pressure, pressure_label) =
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
         let load1 = os_load1();
@@ -510,7 +513,7 @@ impl Sampler {
             per_root,
             mem_avail_mb,
             mem_ceiling_mb,
-            container_vm_mem_mb: None,
+            container_vm_mem_mb,
             mem_pressure,
             pressure_label,
             load1,
@@ -860,39 +863,50 @@ pub fn effective_mem_mb(
 }
 
 /// Timeout for `docker info` when probing the macOS container VM memory.
-#[allow(dead_code)]
 pub const DOCKER_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the sampler thread refreshes the container VM memory budget.
-#[allow(dead_code)]
 pub const CONTAINER_VM_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Parses `docker info --format '{{.MemTotal}} {{.OSType}}'` output into VM RAM (MB).
-#[allow(dead_code, unused_variables)]
+/// Returns `None` unless the output is `<positive_bytes> linux` (>= 1 MB).
 pub fn parse_docker_info_vm_mem_mb(output: &str) -> Option<usize> {
-    None
+    let mut parts = output.split_whitespace();
+    let bytes_str = parts.next()?;
+    let os_type = parts.next()?;
+    if parts.next().is_some() || os_type != "linux" {
+        return None;
+    }
+    let bytes = bytes_str.parse::<u64>().ok()?;
+    let mb = bytes_to_mb(bytes);
+    (mb > 0).then_some(mb)
 }
 
-/// Runs `<docker_cmd> info --format '{{.MemTotal}} {{.OSType}}'` with a bounded timeout and
-/// parses its VM RAM in MB.
-#[allow(dead_code, unused_variables)]
+/// Runs `<docker_cmd> info --format '{{.MemTotal}} {{.OSType}}'` with a bounded timeout (killing
+/// the probe's process group on timeout) and parses its VM RAM in MB.
 pub fn probe_docker_vm_mem_mb(docker_cmd: &OsStr, timeout: Duration) -> Option<usize> {
-    None
+    let mut cmd = std::process::Command::new(docker_cmd);
+    cmd.args(["info", "--format", "{{.MemTotal}} {{.OSType}}"]);
+    let out = crate::wrapper::run_bounded_probe(cmd, Instant::now() + timeout, 4096)?;
+    parse_docker_info_vm_mem_mb(&out)
 }
 
-/// Probes container VM memory only on macOS (`is_macos == true`).
-#[allow(dead_code, unused_variables)]
+/// Probes container VM memory only on macOS (`is_macos == true`). On Linux, containers share the
+/// host kernel and run inside the task's cgroup/slice, so the separate container budget stays off.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn probe_container_vm_mem_for_os(
     is_macos: bool,
     docker_cmd: &OsStr,
     timeout: Duration,
 ) -> Option<usize> {
-    None
+    if !is_macos {
+        return None;
+    }
+    probe_docker_vm_mem_mb(docker_cmd, timeout)
 }
 
 /// Cached container VM memory probe run at server start and refreshed periodically on the sampler.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct ContainerVmProbe {
     docker_cmd: Option<OsString>,
     timeout: Duration,
@@ -902,17 +916,41 @@ pub struct ContainerVmProbe {
     logged_off: bool,
 }
 
-#[allow(dead_code)]
 impl ContainerVmProbe {
+    /// Discovers the container VM memory at server start.
+    ///
+    /// On macOS (outside `NICELY_TEST_MACHINE`), probes `docker info`. On Linux, stays off because
+    /// containers share the host kernel and cgroups. In debug/test builds, `NICELY_TEST_DOCKER`
+    /// overrides the docker command path so tests can inject a fake script deterministically.
+    pub fn discover() -> Self {
+        #[cfg(debug_assertions)]
+        let test_docker = std::env::var_os("NICELY_TEST_DOCKER");
+        #[cfg(not(debug_assertions))]
+        let test_docker: Option<OsString> = None;
+
+        let docker_cmd = if let Some(cmd) = test_docker {
+            (!cmd.is_empty()).then_some(cmd)
+        } else if machine::fixed().is_some() || !cfg!(target_os = "macos") {
+            None
+        } else {
+            Some(OsString::from("docker"))
+        };
+        Self::new_with(
+            docker_cmd,
+            DOCKER_INFO_TIMEOUT,
+            CONTAINER_VM_REFRESH_INTERVAL,
+            Instant::now(),
+        )
+    }
+
+    #[cfg(test)]
     pub fn disabled() -> Self {
-        Self {
-            docker_cmd: None,
-            timeout: DOCKER_INFO_TIMEOUT,
-            refresh_interval: CONTAINER_VM_REFRESH_INTERVAL,
-            last_checked: Instant::now(),
-            cached_vm_mem_mb: None,
-            logged_off: false,
-        }
+        Self::new_with(
+            None,
+            DOCKER_INFO_TIMEOUT,
+            CONTAINER_VM_REFRESH_INTERVAL,
+            Instant::now(),
+        )
     }
 
     pub fn new_with(
@@ -921,13 +959,26 @@ impl ContainerVmProbe {
         refresh_interval: Duration,
         now: Instant,
     ) -> Self {
+        let mut logged_off = false;
+        let cached_vm_mem_mb = if let Some(ref cmd) = docker_cmd {
+            let res = probe_docker_vm_mem_mb(cmd, timeout);
+            if res.is_none() {
+                eprintln!(
+                    "nicely: container budget off (docker info unavailable or unparseable); --container-mem will not gate admission"
+                );
+                logged_off = true;
+            }
+            res
+        } else {
+            None
+        };
         Self {
             docker_cmd,
             timeout,
             refresh_interval,
             last_checked: now,
-            cached_vm_mem_mb: None,
-            logged_off: false,
+            cached_vm_mem_mb,
+            logged_off,
         }
     }
 
@@ -935,7 +986,23 @@ impl ContainerVmProbe {
         self.cached_vm_mem_mb
     }
 
-    pub fn refresh_if_due(&mut self, _now: Instant) -> Option<usize> {
+    /// Refreshes the cached VM memory if `refresh_interval` has elapsed since `last_checked`.
+    pub fn refresh_if_due(&mut self, now: Instant) -> Option<usize> {
+        let cmd = self.docker_cmd.as_ref()?;
+        if now.saturating_duration_since(self.last_checked) < self.refresh_interval {
+            return self.cached_vm_mem_mb;
+        }
+        self.last_checked = now;
+        let next = probe_docker_vm_mem_mb(cmd, self.timeout);
+        if next.is_none() && !self.logged_off {
+            eprintln!(
+                "nicely: container budget off (docker info unavailable or unparseable); --container-mem will not gate admission"
+            );
+            self.logged_off = true;
+        } else if next.is_some() {
+            self.logged_off = false;
+        }
+        self.cached_vm_mem_mb = next;
         self.cached_vm_mem_mb
     }
 }
@@ -946,12 +1013,13 @@ impl ContainerVmProbe {
 pub fn default_mem_budget_mb(
     phys_mb: usize,
     ceiling_limit_mb: Option<usize>,
-    _container_vm_mem_mb: Option<usize>,
+    container_vm_mem_mb: Option<usize>,
     explicit_budget_mb: Option<usize>,
 ) -> usize {
     explicit_budget_mb.unwrap_or_else(|| {
         let cap = ceiling_limit_mb.map_or(phys_mb, |limit| phys_mb.min(limit));
-        cap * 3 / 4
+        let host_mb = cap.saturating_sub(container_vm_mem_mb.unwrap_or(0));
+        host_mb * 3 / 4
     })
 }
 
@@ -1906,7 +1974,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         );
 
         let (ceiling, _) = discover_mem_ceiling_from_str(proc_cgroup, cg).expect("ceiling found");
-        let sampler = Sampler::new(Some(ceiling));
+        let sampler = Sampler::new(Some(ceiling), ContainerVmProbe::disabled());
 
         // First sample: 24 GiB limit, 4 GiB non-reclaimable -> 20 GiB ceiling avail < 25 GiB host.
         let (avail, limit, _) = sampler.sample_mem(25 * 1024);
