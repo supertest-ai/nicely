@@ -98,9 +98,7 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
         "-- 2",
     ),
     (
-        &[
-            "--cpus", "5", "--cpus", "2", "--class", "ignored", "--class", "gate",
-        ],
+        &["--cpus", "2", "--class", "gate"],
         &[
             "sh",
             "-c",
@@ -418,4 +416,108 @@ fn serve_rejects_a_nonfinite_feedback_baseline() {
         assert_eq!(output.status.code(), Some(64), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("--baseline must be finite"));
     }
+}
+
+#[test]
+fn repeated_sizing_flags_exit_64_and_name_both_values() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("--cpus", "2", "4"),
+        ("--cpus", "1..4", "2..8"),
+        ("--mem", "500M", "1G"),
+        ("--mem-per-worker", "250M", "500M"),
+        ("--container-mem", "1G", "2G"),
+        ("--container-mem-per-worker", "300M", "600M"),
+        ("--off-cpus", "2", "4"),
+        ("--key", "alpha:test", "beta:test"),
+        ("--class", "gate", "interactive"),
+    ];
+    for &(flag, first, second) in cases {
+        // Space-separated form: `--flag first --flag second`
+        let out = Command::new(NICELY)
+            .args([flag, first, flag, second, "--", "echo", "should-not-run"])
+            .env("NICELY", "0")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64), "{flag} {first} {second}: {out:?}");
+        assert!(out.stdout.is_empty(), "{flag}: command must not run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag) && stderr.contains(first) && stderr.contains(second),
+            "{flag}: stderr must name flag and both values, got: {stderr:?}"
+        );
+
+        // `=` form mixed with space-separated: `--flag=first --flag second`
+        let eq = format!("{flag}={first}");
+        let out_eq = Command::new(NICELY)
+            .args([&eq, flag, second, "--", "echo", "should-not-run"])
+            .env("NICELY", "0")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
+            .output()
+            .unwrap();
+        assert_eq!(out_eq.status.code(), Some(64), "{eq} {flag} {second}: {out_eq:?}");
+        assert!(out_eq.stdout.is_empty(), "{eq}: command must not run");
+        let stderr_eq = String::from_utf8_lossy(&out_eq.stderr);
+        assert!(
+            stderr_eq.contains(flag) && stderr_eq.contains(first) && stderr_eq.contains(second),
+            "{eq}: stderr must name flag and both values, got: {stderr_eq:?}"
+        );
+    }
+
+    // `nicely run` also rejects repeated `--class` naming both values.
+    let run_out = Command::new(NICELY)
+        .args([
+            "run",
+            "--class",
+            "gate",
+            "--class",
+            "background",
+            "--",
+            "echo",
+            "should-not-run",
+        ])
+        .env("NICELY", "0")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(run_out.status.code(), Some(64), "{run_out:?}");
+    assert!(run_out.stdout.is_empty());
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_stderr.contains("--class")
+            && run_stderr.contains("gate")
+            && run_stderr.contains("background"),
+        "nicely run repeated --class stderr: {run_stderr:?}"
+    );
+
+    // Boolean flags stay idempotent, and repeated flags after `--` belong to CMD.
+    let ok = Command::new(NICELY)
+        .args([
+            "--cpus",
+            "2",
+            "--unmeasured",
+            "--unmeasured",
+            "--key",
+            "--mem",
+            "--mem",
+            "512M",
+            "--",
+            "echo",
+            "--cpus",
+            "4",
+            "--cpus",
+            "8",
+        ])
+        .env("NICELY", "0")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout).trim(),
+        "--cpus 4 --cpus 8"
+    );
 }
