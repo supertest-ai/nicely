@@ -96,8 +96,12 @@ review_rules = '''
   double-counts a grant or token is a blocking bug.
 - Compatibility (CONTRIBUTING.md): the task-side syntax (`--cpus`,
   `--mem-per-worker`, `--mem`, `--class`, `--key`, `--`, `{cpus}`,
-  `{workers}`, `{mem}`) is additive-only, forever. A line in the
-  `tests/compat.rs` corpus is never edited or deleted. With `NICELY` unset or
+  `{workers}`, `{mem}`) is not yet frozen: until a declared stabilisation
+  point a release may break a line, and each break is listed under
+  **Breaking** with the first version that enforces it; after that it is
+  additive-only. A `tests/compat.rs` corpus line's flags and command are
+  never edited or deleted; only an intentional break changes its expected
+  outcome. With `NICELY` unset or
   not `1`, nicely `execv`s the command at the capped width with the same pid
   and exit code, and uses no server, socket, output or history.
 - Versions (CONTRIBUTING.md): `server.json` keeps `pid`, `version`,

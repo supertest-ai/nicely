@@ -238,7 +238,8 @@ fn is_shell_env_assignment(tok: &str) -> bool {
 
 /// Checks whether a shell `-c` script invokes a container CLI (`docker`, `docker-compose`,
 /// `podman`, `podman-compose`, `nerdctl`, or `compose`) at a command position (script start, or
-/// after `;`, `&&`, `||`, `|`, newline, or `(`), ignoring quoted text and non-command arguments.
+/// after `;`, `&`, `&&`, `||`, `|`, newline, or `(`, and past reserved words and prefix commands
+/// such as `then`, `do`, `{`, `time` or `sudo`), ignoring quoted text and non-command arguments.
 fn shell_script_runs_container_cmd(script: &str) -> bool {
     let mut chars = script.chars().peekable();
     let mut in_single = false;
@@ -253,7 +254,25 @@ fn shell_script_runs_container_cmd(script: &str) -> bool {
         }
         if *at_cmd {
             if is_shell_env_assignment(tok)
-                || matches!(token_basename(tok), "exec" | "command" | "env")
+                || matches!(
+                    token_basename(tok),
+                    "exec"
+                        | "command"
+                        | "env"
+                        | "if"
+                        | "then"
+                        | "elif"
+                        | "else"
+                        | "while"
+                        | "until"
+                        | "do"
+                        | "{"
+                        | "!"
+                        | "time"
+                        | "sudo"
+                        | "nohup"
+                        | "xargs"
+                )
             {
                 // Prefix still precedes the actual command word.
             } else if is_shell_container_cmd(tok) {
@@ -307,8 +326,11 @@ fn shell_script_runs_container_cmd(script: &str) -> bool {
                 }
                 at_cmd = true;
             }
-            '&' if chars.peek() == Some(&'&') => {
-                chars.next();
+            // A lone `&` backgrounds and starts a new command; `>&`/`&>` are redirections.
+            '&' if !tok.ends_with(['>', '<']) && chars.peek() != Some(&'>') => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
                 if flush(&mut tok, &mut at_cmd) {
                     return true;
                 }
@@ -900,6 +922,20 @@ mod tests {
                 "cat img.tar | nerdctl load".into(),
             ],
             vec!["sh".into(), "-c".into(), "FOO=1 compose up".into()],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "if true; then docker compose up; fi".into(),
+            ],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "for f in a b; do docker run x; done".into(),
+            ],
+            vec!["sh".into(), "-c".into(), "{ docker run x; }".into()],
+            vec!["sh".into(), "-c".into(), "time docker run x".into()],
+            vec!["sh".into(), "-c".into(), "sudo docker run x".into()],
+            vec!["sh".into(), "-c".into(), "sleep 1 & docker run x".into()],
         ] {
             let mut input = clean_linux_sliced();
             input.cmd = cmd.clone();
@@ -988,6 +1024,12 @@ mod tests {
                 "echo \"a && podman run x\"".into(),
             ],
             vec!["sh".into(), "-c".into(), "echo ok 2>&1 nerdctl".into()],
+            vec!["sh".into(), "-c".into(), "echo ok &> docker".into()],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "for docker in a b; do echo x; done".into(),
+            ],
         ] {
             let mut non_docker = clean_linux_sliced();
             non_docker.cmd = cmd.clone();
