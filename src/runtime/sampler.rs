@@ -16,7 +16,7 @@ use crate::machine;
 #[cfg(any(target_os = "linux", test))]
 const LINUX_PSI_MEM_THRESHOLD_PCT: f64 = 20.0;
 
-/// Host `MemAvailable` scarcity threshold (%) for whole-host PSI on Linux: below 20% of
+/// Host `MemAvailable` scarcity threshold (%) gating both host and task-scope PSI on Linux: below 20% of
 /// `MemTotal` (aligning with the default 75% `--mem-budget`, which leaves 25% headroom).
 #[cfg(any(target_os = "linux", test))]
 const LINUX_HOST_MEM_RESERVE_PCT: u128 = 20;
@@ -582,7 +582,7 @@ fn parse_psi_some_avg10(text: &str) -> Option<f64> {
 }
 
 /// Returns true when host `MemAvailable` is below the scarcity reserve (`< 20%` of `MemTotal`),
-/// or when `MemTotal` is unavailable (`0`, failing safe so whole-host PSI protection stays active).
+/// or when `MemTotal` is unavailable (`0`, failing safe so PSI protection stays active).
 #[cfg(any(target_os = "linux", test))]
 fn linux_host_mem_scarce(mem_total_mb: usize, mem_avail_mb: usize) -> bool {
     if mem_total_mb == 0 {
