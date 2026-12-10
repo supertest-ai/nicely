@@ -324,15 +324,17 @@ flowchart LR
 | [Versions, Handoff & Troubleshooting](docs/troubleshooting.md) | Running multiple versions on one machine, verified binary handoff, autostart and idle upgrades, and diagnosing common issues (ungoverned runs, OOM kills, queue waits, server handoff errors). |
 | [Telemetry, Replay & OpenTelemetry](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, deterministic offline replay (`nicely replay` and `--events`), OTLP-JSON engine span export, and the privacy-preserving OpenTelemetry Collector recipe. |
 | [ADR 0001: Pure-step server engine](docs/adr/0001-pure-step-engine.md) | Historical architecture design record for the 0.6.0 engine rewrite and token-ownership model. |
-| [Contributing](CONTRIBUTING.md) | Additive-only task syntax compatibility rule, cross-version invariants, and test workflow. |
+| [Contributing](CONTRIBUTING.md) | Task syntax compatibility rule, cross-version invariants, and test workflow. |
 
 ## Compatibility and threat model
 
-- **Additive-only task syntax, forever.** The task-side syntax (`--cpus`, `--off-cpus`,
+- **Task syntax compatibility.** The task-side syntax (`--cpus`, `--off-cpus`,
   `--mem-per-worker`, `--mem`, `--container-mem`, `--container-mem-per-worker`, `--class`, `--key`,
-  `--unmeasured`, `--`, and `{cpus}`, `{workers}`, `{mem}`) only ever grows. Task
-  definitions committed on older branches keep working with newer binaries, and older binaries
-  stay safe when governing is off. See [CONTRIBUTING.md](CONTRIBUTING.md).
+  `--unmeasured`, `--provisional`, `--probe-json`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
+  not yet frozen: until a declared stabilisation point, a release may break a line when needed to
+  get the API right (listed under **Breaking** in the release notes with the first enforcing
+  version). After stabilisation, the syntax is additive-only. See
+  [CONTRIBUTING.md](CONTRIBUTING.md#the-compatibility-rule).
 - **Per-user threat model.** `nicely` governs one user's own tasks; it is not a security boundary
   against that user. Its safety focus is accident paths (killed wrappers, version mismatches, loaded
   machines, crashed servers) and isolating per-user runtime resources (the `0700` runtime directory

@@ -5,11 +5,14 @@ description: Put nicely in front of heavy build, test, lint, type-check and inst
 
 # Configuring tasks for nicely
 
-nicely governs a command through the line in front of it. The task syntax is public and
-additive-only, so a line written for nicely 0.5.0 keeps working with later versions:
+nicely governs a command through the line in front of it. The task syntax is not yet frozen:
+until a declared stabilisation point, a release may break a line when needed to get the API right
+(listed under **Breaking** in the release notes with the first enforcing version); after
+stabilisation, it becomes additive-only (see
+[CONTRIBUTING.md](https://github.com/supertest-ai/nicely/blob/main/CONTRIBUTING.md#the-compatibility-rule)):
 
 ```
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD...
 ```
 
 - In CMD, `{cpus}` and `{workers}` become the granted CPUs and `{mem}` the granted MB, anywhere in
@@ -207,19 +210,25 @@ nicely --provisional --key api:new-check -- pytest -n {cpus}
 nicely --provisional --cpus 1..4 --mem 1G --key api:new-suite -- pytest -n {cpus}
 ```
 
-- When no prior measured history exists, `--provisional` books any declared flags and otherwise
-  uses conservative defaults (`1..2` CPUs and `512M` fixed memory without a hard OOM kill cap).
-- At exit, a governed `--provisional` run (or an undeclared, history-less key) prints a
-  paste-ready suggestion to stderr (`nicely: provisional sizing (confidence …): --cpus 1..N --mem X`),
-  or a single JSON line with `--probe-json` / `NICELY_PROBE_JSON=1`.
+- When governed with no prior measured history, `--provisional` reserves any declared flags against
+  the server's pool and otherwise uses conservative defaults (`1..2` CPUs and `512M` fixed memory
+  reserved in the budget without a memory kill limit, so an initial discovery run is not OOM-killed
+  prematurely). Combined with `--unmeasured`, `--unmeasured` wins.
+- At exit, a governed `--provisional` run — or an undeclared, history-less run with a named key
+  (`--key` or `MOON_TARGET`) — prints a paste-ready suggestion to stderr
+  (`nicely: provisional sizing (confidence …): --cpus 1..N --mem X`), or a single JSON line with
+  `--probe-json` / `NICELY_PROBE_JSON=1`. Keyless undeclared runs stay quiet; set `NICELY_PROBE=0`
+  to silence the probe completely.
 - `--container-mem` is proposed only on sliced Linux (elsewhere the line notes `container-mem not
-  observable here`). If a `docker` or `compose` task is refused with `containers_outside_slice`,
-  pass `$NICELY_CONTAINER_ARGS` to its container invocations (or use `--unmeasured` for daemon-only
-  work like `docker build`).
-- Check the confidence and reasons (`short_run`, `throttled`, `over_grant_peak`, `noisy_host`,
-  `suspected_cache_hit`) before replacing `--provisional` with the suggested flags. Do not repeat
-  sizing flags (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
-  `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`): duplicates exit `64`.
+  observable here`). On sliced Linux, if a `docker`/`podman`/`nerdctl`/`compose` task is refused
+  with `containers_outside_slice`, pass `$NICELY_CONTAINER_ARGS` to its container invocations (or
+  use `--unmeasured` for daemon-only work like `docker build`).
+- Check the confidence and any reason codes (`short_run`, `throttled`, `over_grant_peak`,
+  `noisy_host`, `suspected_cache_hit`; see
+  [docs/reference.md#one-run-advisory-probe](https://github.com/supertest-ai/nicely/blob/main/docs/reference.md#one-run-advisory-probe))
+  before replacing `--provisional` with the suggested flags. Do not repeat value flags (`--cpus`,
+  `--mem`, `--mem-per-worker`, `--container-mem`, `--container-mem-per-worker`, `--off-cpus`,
+  `--key`, `--class`): duplicates exit `64`.
 
 ## Re-declare from history
 
