@@ -94,6 +94,77 @@ impl Env {
             .current_dir(&self.dir);
         c
     }
+
+    fn status_json(&self) -> serde_json::Value {
+        let out = self.nicely(&["status", "--json"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "status --json failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn events(&self) -> Vec<serde_json::Value> {
+        let state = self.dir.join("nicely");
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&state).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("events-") && s.ends_with(".jsonl") {
+                for line in fs::read_to_string(entry.path()).unwrap_or_default().lines() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn wait_for_tasks(&self, task_name: &str, min_count: usize) -> Vec<serde_json::Value> {
+        let t = Instant::now();
+        loop {
+            let found: Vec<serde_json::Value> = self
+                .events()
+                .into_iter()
+                .filter(|v| v["kind"] == "task" && v["task"] == task_name)
+                .collect();
+            if found.len() >= min_count {
+                return found;
+            }
+            assert!(
+                t.elapsed() < HANG_TIMEOUT,
+                "timed out waiting for {min_count} task events for {task_name:?}; saw {found:?}"
+            );
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn server_log_events(&self) -> Vec<serde_json::Value> {
+        fs::read_to_string(self.dir.join("server.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .collect()
+    }
+
+    fn wait_for_idle_status(&self) {
+        let t = Instant::now();
+        loop {
+            let st = self.status_json();
+            if st["cpus_used"].as_u64() == Some(0)
+                && st["running"].as_array().is_some_and(|a| a.is_empty())
+            {
+                return;
+            }
+            assert!(
+                t.elapsed() < HANG_TIMEOUT,
+                "server never released grant: {st}"
+            );
+            sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl Drop for Env {
@@ -1422,5 +1493,824 @@ fn shared_pgrp_cmd_calling_tcsetattr_does_not_stop_on_sigttou() {
     assert!(
         output.contains("tty-ok"),
         "expected cmd under shared-pgrp wrapper to complete tcsetattr without SIGTTOU stop, got:\n{output}"
+    );
+}
+
+#[test]
+fn timeout_wrapper_trigger_completes_tcsetattr_and_sigterm_wakes_stopped_child() {
+    let e = Env::new("timeout-trigger");
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    // Part 1 (portable across Linux and macOS): mimic GNU `timeout`'s exact process-group model
+    // (timeout leads its own foreground pgrp and spawns nicely inside that pgrp without setpgid).
+    let result_path = e.dir.join("timeout.txt");
+    let script = r#"
+import os, signal, subprocess, sys
+
+nicely, work, result_path = sys.argv[1:4]
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+shell_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == shell_pgrp
+
+# Mimic GNU timeout: run in a dedicated foreground pgrp and spawn nicely inside the same pgrp.
+def timeout_pgrp():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+inner = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        (
+            "import subprocess, sys; "
+            "rc = subprocess.call([sys.argv[1], '--cpus', '1', '--', 'sh', '-c', "
+            "'stty -echo; stty echo; echo timeout-mimic-ok']); "
+            "sys.exit(rc)"
+        ),
+        nicely,
+    ],
+    preexec_fn=timeout_pgrp,
+)
+rc = inner.wait(timeout=8.0)
+os.tcsetpgrp(0, shell_pgrp)
+assert rc == 0, f"timeout-mimic failed: rc={rc}"
+with open(result_path, "w") as f:
+    f.write("ok\n")
+"#;
+    let mut c = e.python_controller(script, &[&result_path]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        HANG_TIMEOUT,
+        "timeout-mimic foreground pgrp test",
+    );
+    drop(master);
+    let output = drain.finish();
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
+    assert!(
+        output.contains("timeout-mimic-ok"),
+        "expected timeout-mimic output, got:\n{output}"
+    );
+
+    // Part 2: if real GNU `timeout` is available on PATH (Linux CI & Linux hosts), test it too.
+    let has_timeout = Command::new("sh")
+        .args(["-c", "command -v timeout >/dev/null 2>&1"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_timeout {
+        let (master2, slave2) = open_pty();
+        let drain2 = PtyDrain::start(master2.try_clone().unwrap());
+        let mut tc = Command::new("timeout");
+        tc.args([
+            "10",
+            NICELY,
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "stty -echo; stty echo; echo real-timeout-ok",
+        ])
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("NICELY_CGROUP", "0")
+        .env("XDG_STATE_HOME", &e.dir)
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_CLASS")
+        .env_remove("NICELY_GROUP")
+        .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
+        .current_dir(&e.dir);
+        attach_as_pty_session_leader(&mut tc, &slave2);
+        let mut tchild = tc.spawn().unwrap();
+        drop(slave2);
+        let tstatus = wait_bounded(
+            &mut tchild,
+            Some(&master2),
+            Duration::from_secs(5),
+            "real timeout N nicely on pty",
+        );
+        drop(master2);
+        let toutput = drain2.finish();
+        assert!(tstatus.success(), "status={tstatus:?}\noutput:\n{toutput}");
+        assert!(
+            toutput.contains("real-timeout-ok"),
+            "expected real-timeout-ok, got:\n{toutput}"
+        );
+    }
+
+    // Part 3 (secondary compounding bug): SIGTERM sent to nicely must wake a stopped child via
+    // SIGTERM + SIGCONT and exit promptly instead of hanging.
+    let cmd_pid_path = e.dir.join("term-stopped.pid");
+    let ready = e.dir.join("term-stopped.ready");
+    let stop_script = format!(
+        "echo $$ > '{}'; touch '{}'; exec '{}' term-stopped-go",
+        cmd_pid_path.display(),
+        ready.display(),
+        e.dir.join("hold").display()
+    );
+    let mut sc = e.nicely(&["--cpus", "1", "--", "sh", "-c", &stop_script]);
+    sc.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        sc.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut sw = sc.spawn().unwrap();
+    wait_for(&ready);
+    let cmd_pid: i32 = fs::read_to_string(&cmd_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
+    wait_for_stopped(cmd_pid);
+
+    assert_eq!(unsafe { libc::kill(sw.id() as i32, libc::SIGTERM) }, 0);
+    let st = wait_bounded(
+        &mut sw,
+        None,
+        Duration::from_secs(5),
+        "wrapper receiving SIGTERM while child is stopped",
+    );
+    assert_eq!(st.code(), Some(128 + libc::SIGTERM), "status={st:?}");
+    e.wait_for_idle_status();
+}
+
+#[test]
+fn backgrounded_nicely_touching_tty_fails_fast_with_sigttou_and_releases_grant() {
+    let e = Env::new("bg-ttou");
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let err_path = e.dir.join("bg-ttou.err");
+    let rc_path = e.dir.join("bg-ttou.rc");
+    let script = r#"
+import os, signal, subprocess, sys
+
+nicely, work, err_path, rc_path = sys.argv[1:5]
+fg_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == fg_pgrp
+
+with open(err_path, "wb") as err_f:
+    proc = subprocess.Popen(
+        [nicely, "--cpus", "1", "--key", "bg-ttou", "--", "sh", "-c", "stty -echo"],
+        preexec_fn=lambda: os.setpgid(0, 0),
+        stderr=err_f,
+    )
+    rc = proc.wait(timeout=5.0)
+assert os.tcgetpgrp(0) == fg_pgrp
+with open(rc_path, "w") as f:
+    f.write(f"{rc}\n")
+"#;
+    let mut c = e.python_controller(script, &[&err_path, &rc_path]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        HANG_TIMEOUT,
+        "backgrounded nicely touching tty",
+    );
+    drop(master);
+    let output = drain.finish();
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+
+    let rc: i32 = fs::read_to_string(&rc_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        rc,
+        128 + libc::SIGTTOU,
+        "expected exit 128+SIGTTOU ({}), got {rc}",
+        128 + libc::SIGTTOU
+    );
+
+    let stderr = fs::read_to_string(&err_path).unwrap();
+    assert!(
+        stderr.contains("stopped by SIGTTOU") && stderr.contains("terminating and releasing grant"),
+        "expected diagnostic on stderr, got:\n{stderr}"
+    );
+
+    // Grant must be released immediately (check `nicely status`).
+    e.wait_for_idle_status();
+
+    // Verify task event in events-*.jsonl and grant_end in NICELY_LOG.
+    let tasks = e.wait_for_tasks("bg-ttou", 1);
+    let ev = &tasks[0];
+    assert_eq!(ev["ran"], true, "{ev}");
+    assert_eq!(ev["exit"], 128 + libc::SIGTTOU, "{ev}");
+    assert_eq!(ev["oom"], false, "{ev}");
+    assert_eq!(ev["clean"], true, "{ev}");
+    assert_eq!(ev["reclaimed"], false, "{ev}");
+    assert_eq!(ev["stopped_sig"], "SIGTTOU", "{ev}");
+
+    let grant_ends: Vec<_> = e
+        .server_log_events()
+        .into_iter()
+        .filter(|v| v["ev"] == "grant_end" && v["task"] == "bg-ttou")
+        .collect();
+    assert!(
+        grant_ends.iter().any(|g| g["stopped_sig"] == "SIGTTOU"
+            && g["clean"] == true
+            && g["reclaimed"] == false),
+        "expected grant_end with stopped_sig=SIGTTOU, got {grant_ends:?}"
+    );
+}
+
+#[test]
+fn case4_ctrl_c_reaches_cmd_exactly_once() {
+    let e = Env::new("case4-ctrlc");
+    let (mut master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let ready = e.dir.join("int-ready");
+    let int_log = e.dir.join("int.log");
+    let got_int = e.dir.join("got-int");
+    let result_path = e.dir.join("ctrlc.txt");
+    let script = r#"
+import os, signal, subprocess, sys, termios, time
+
+nicely, work, ready, int_log, got_int, result_path = sys.argv[1:7]
+
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+attrs = termios.tcgetattr(0)
+attrs[3] |= termios.ISIG
+attrs[6][termios.VINTR] = b"\x03"
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+
+shell_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == shell_pgrp
+
+def job_setup():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+cmd_body = (
+    f"trap 'echo hit >> \"{int_log}\"; touch \"{got_int}\"' INT; "
+    f"touch '{ready}'; "
+    f"while [ ! -e '{got_int}' ]; do sleep 0.02; done; "
+    # Stay alive briefly so any spurious second SIGINT from double-forwarding would be recorded.
+    f"sleep 0.35; exit 0"
+)
+# Redirect stderr to /dev/null -> Case 4 (foreground pgrp, cannot transfer fg -> own_pgrp=false).
+proc = subprocess.Popen(
+    [nicely, "--cpus", "1", "--", "sh", "-c", cmd_body],
+    preexec_fn=job_setup,
+    stderr=subprocess.DEVNULL,
+)
+rc = proc.wait(timeout=8.0)
+os.tcsetpgrp(0, shell_pgrp)
+assert rc == 0, f"expected clean trap exit 0, got {rc}"
+
+# Also verify targeted non-kernel SIGINT to nicely IS forwarded to CMD once under Case 4.
+ready2 = os.path.join(work, "int2-ready")
+int_log2 = os.path.join(work, "int2.log")
+got_int2 = os.path.join(work, "got-int2")
+cmd_body2 = (
+    f"trap 'echo hit >> \"{int_log2}\"; touch \"{got_int2}\"' INT; "
+    f"touch '{ready2}'; "
+    f"while [ ! -e '{got_int2}' ]; do sleep 0.02; done; "
+    f"sleep 0.2; exit 0"
+)
+proc2 = subprocess.Popen(
+    [nicely, "--cpus", "1", "--", "sh", "-c", cmd_body2],
+    preexec_fn=job_setup,
+    stderr=subprocess.DEVNULL,
+)
+deadline = time.monotonic() + 8.0
+while not os.path.exists(ready2):
+    assert proc2.poll() is None, f"proc2 exited early: {proc2.returncode}"
+    assert time.monotonic() < deadline, "proc2 never started"
+    time.sleep(0.02)
+os.kill(proc2.pid, signal.SIGINT)
+rc2 = proc2.wait(timeout=8.0)
+os.tcsetpgrp(0, shell_pgrp)
+assert rc2 == 0, f"targeted SIGINT exit {rc2}"
+with open(int_log2) as f:
+    hits2 = [l for l in f.read().splitlines() if l.strip()]
+assert len(hits2) == 1, f"expected 1 targeted SIGINT hit, got {hits2!r}"
+
+with open(result_path, "w") as f:
+    f.write("ok\n")
+"#;
+
+    let mut c = e.python_controller(script, &[&ready, &int_log, &got_int, &result_path]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let t = Instant::now();
+    let mut early_status = None;
+    while !ready.exists() {
+        if let Some(st) = child.try_wait().unwrap() {
+            early_status = Some(st);
+            break;
+        }
+        if t.elapsed() >= HANG_TIMEOUT {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    if ready.exists() {
+        let _ = master.write_all(b"\x03");
+        let _ = master.flush();
+    }
+
+    let status = match early_status {
+        Some(st) => {
+            if !st.success() {
+                kill_pty_tree(child.id() as i32, Some(&master));
+            }
+            st
+        }
+        None => wait_bounded(
+            &mut child,
+            Some(&master),
+            HANG_TIMEOUT,
+            "case 4 Ctrl-C test",
+        ),
+    };
+    drop(master);
+    let output = drain.finish();
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
+    let hits: Vec<String> = fs::read_to_string(&int_log)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "Ctrl-C under Case 4 must reach CMD exactly once, got {hits:?}"
+    );
+}
+
+#[test]
+fn case4_ctrl_z_and_fg_stops_and_resumes_whole_job() {
+    let e = Env::new("case4-ctrlz");
+    let (mut master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let send_ctrl_z = e.dir.join("send-ctrl-z");
+    let result_path = e.dir.join("case4-ctrlz.txt");
+    let err_path = e.dir.join("case4-ctrlz.err");
+    let script = r#"
+import os, signal, subprocess, sys, termios, time
+
+nicely, work, send_ctrl_z, result_path, err_path = sys.argv[1:6]
+
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+attrs = termios.tcgetattr(0)
+attrs[3] |= termios.ISIG
+attrs[6][termios.VSUSP] = b"\x1a"
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+
+shell_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == shell_pgrp
+
+def job_setup():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+def waitpid_bounded(pid, flags, timeout, what):
+    deadline = time.monotonic() + timeout
+    while True:
+        wpid, st = os.waitpid(pid, flags | os.WNOHANG)
+        if wpid != 0:
+            return wpid, st
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.02)
+
+def proc_state(pid):
+    out = subprocess.check_output(["ps", "-o", "state=", "-p", str(pid)], text=True)
+    return out.strip()
+
+cmd_pid_file = os.path.join(work, "cmd.pid")
+ready = os.path.join(work, "ready")
+go = os.path.join(work, "go")
+hold = os.path.join(work, "hold")
+proc = None
+job_pgrp = None
+try:
+    # Redirect stderr to a file -> Case 4 (foreground pgrp, own_pgrp=false).
+    with open(err_path, "wb") as err_f:
+        proc = subprocess.Popen(
+            [
+                nicely, "--cpus", "1", "--", "sh", "-c",
+                f"echo $$ > '{cmd_pid_file}'; touch '{ready}'; '{hold}' go; echo case4-resumed"
+            ],
+            preexec_fn=job_setup,
+            stderr=err_f,
+        )
+    job_pgrp = proc.pid
+
+    deadline = time.monotonic() + 8.0
+    while not os.path.exists(ready):
+        assert proc.poll() is None, f"wrapper exited early: {proc.returncode}"
+        assert time.monotonic() < deadline, "cmd never started"
+        time.sleep(0.02)
+    with open(cmd_pid_file) as f:
+        cmd_pid = int(f.read().strip())
+
+    # Foreground must stay job_pgrp (Case 4 never stole/moved pgrp).
+    assert os.tcgetpgrp(0) == job_pgrp
+
+    # Send real Ctrl-Z (\x1a) on the PTY master.
+    open(send_ctrl_z, "w").close()
+
+    # Wrapper stops on SIGTSTP from the kernel.
+    wpid, st = waitpid_bounded(proc.pid, os.WUNTRACED, 5.0, "case 4 wrapper to stop on Ctrl-Z")
+    assert wpid == proc.pid and os.WIFSTOPPED(st), f"expected wrapper stopped, got wpid={wpid} st={st}"
+
+    # CMD in the same foreground job_pgrp must ALSO be stopped!
+    deadline = time.monotonic() + 3.0
+    while not proc_state(cmd_pid).startswith("T"):
+        assert time.monotonic() < deadline, f"cmd pid {cmd_pid} did not stop on Ctrl-Z: state={proc_state(cmd_pid)!r}"
+        time.sleep(0.02)
+
+    # Shell reclaims foreground, then mimics `fg`: gives fg back to job_pgrp and SIGCONTs the whole job.
+    os.tcsetpgrp(0, shell_pgrp)
+    os.tcsetpgrp(0, job_pgrp)
+    os.killpg(job_pgrp, signal.SIGCONT)
+
+    open(go, "w").close()
+    wpid, st = waitpid_bounded(proc.pid, 0, 5.0, "case 4 wrapper to exit after fg")
+    proc = None
+    assert wpid == job_pgrp and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"bad exit st={st}"
+
+    os.tcsetpgrp(0, shell_pgrp)
+    with open(result_path, "w") as f:
+        f.write("ok\n")
+finally:
+    if job_pgrp and job_pgrp != shell_pgrp:
+        try:
+            os.killpg(job_pgrp, signal.SIGKILL)
+        except OSError:
+            pass
+    if proc is not None:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+    try:
+        os.tcsetpgrp(0, shell_pgrp)
+    except OSError:
+        pass
+"#;
+
+    let mut c = e.python_controller(script, &[&send_ctrl_z, &result_path, &err_path]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let t = Instant::now();
+    let mut early_status = None;
+    while !send_ctrl_z.exists() {
+        if let Some(st) = child.try_wait().unwrap() {
+            early_status = Some(st);
+            break;
+        }
+        if t.elapsed() >= HANG_TIMEOUT {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    if send_ctrl_z.exists() {
+        let _ = master.write_all(b"\x1a");
+        let _ = master.flush();
+    }
+
+    let status = match early_status {
+        Some(st) => {
+            if !st.success() {
+                kill_pty_tree(child.id() as i32, Some(&master));
+            }
+            st
+        }
+        None => wait_bounded(
+            &mut child,
+            Some(&master),
+            HANG_TIMEOUT,
+            "case 4 Ctrl-Z/fg test",
+        ),
+    };
+    drop(master);
+    let output = drain.finish();
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
+    assert!(
+        output.contains("case4-resumed"),
+        "expected cmd output after fg, got:\n{output}"
+    );
+    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    assert!(
+        !stderr.contains("stopped by SIGTSTP"),
+        "Ctrl-Z/fg in Case 4 should not emit spurious stop warning, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
+    let e = Env::new("sigstop-grace");
+
+    // 1. Resumed within the grace period: continues normally and exits with CMD's code.
+    {
+        let cmd_pid_path = e.dir.join("grace-ok.pid");
+        let ready = e.dir.join("grace-ok.ready");
+        let go = e.dir.join("grace-ok-go");
+        let script = format!(
+            "echo $$ > '{}'; touch '{}'; '{}' grace-ok-go; exit 0",
+            cmd_pid_path.display(),
+            ready.display(),
+            e.dir.join("hold").display()
+        );
+        let mut c = e.nicely(&[
+            "--cpus", "1", "--key", "grace-ok", "--", "sh", "-c", &script,
+        ]);
+        c.env("NICELY_TEST_STOP_GRACE_MS", "3000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut wrapper = c.spawn().unwrap();
+        wait_for(&ready);
+        let cmd_pid: i32 = fs::read_to_string(&cmd_pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
+        wait_for_stopped(cmd_pid);
+        assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGCONT) }, 0);
+        fs::write(&go, "").unwrap();
+        let st = wait_bounded(
+            &mut wrapper,
+            None,
+            Duration::from_secs(5),
+            "sigstop resumed within grace",
+        );
+        assert!(st.success(), "expected exit 0 after resume, got {st:?}");
+        let tasks = e.wait_for_tasks("grace-ok", 1);
+        assert!(
+            tasks[0].get("stopped_sig").is_none(),
+            "resumed task must not carry stopped_sig: {}",
+            tasks[0]
+        );
+    }
+
+    // 2. Held longer than the grace period: warns, tears down, releases grant, exits 128+SIGSTOP.
+    {
+        let cmd_pid_path = e.dir.join("grace-exp.pid");
+        let ready = e.dir.join("grace-exp.ready");
+        let err_path = e.dir.join("grace-exp.err");
+        let script = format!(
+            "echo $$ > '{}'; touch '{}'; exec '{}' grace-exp-go",
+            cmd_pid_path.display(),
+            ready.display(),
+            e.dir.join("hold").display()
+        );
+        let err_file = File::create(&err_path).unwrap();
+        let mut c = e.nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            "grace-exp",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ]);
+        c.env("NICELY_TEST_STOP_GRACE_MS", "300")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(err_file));
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut wrapper = c.spawn().unwrap();
+        wait_for(&ready);
+        let cmd_pid: i32 = fs::read_to_string(&cmd_pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
+        wait_for_stopped(cmd_pid);
+
+        let st = wait_bounded(
+            &mut wrapper,
+            None,
+            Duration::from_secs(5),
+            "sigstop held past grace",
+        );
+        assert_eq!(
+            st.code(),
+            Some(128 + libc::SIGSTOP),
+            "expected 128+SIGSTOP ({}), got {st:?}",
+            128 + libc::SIGSTOP
+        );
+
+        let stderr = fs::read_to_string(&err_path).unwrap();
+        assert!(
+            stderr.contains("stopped by SIGSTOP")
+                && stderr.contains("terminating and releasing grant"),
+            "expected grace warning and teardown on stderr, got:\n{stderr}"
+        );
+
+        // Stopped child must actually be gone (reaped), not left alive or stopped.
+        let alive = unsafe { libc::kill(cmd_pid, 0) } == 0;
+        assert!(
+            !alive,
+            "stopped child pid {cmd_pid} still alive after teardown"
+        );
+
+        e.wait_for_idle_status();
+
+        let tasks = e.wait_for_tasks("grace-exp", 1);
+        let ev = &tasks[0];
+        assert_eq!(ev["ran"], true, "{ev}");
+        assert_eq!(ev["exit"], 128 + libc::SIGSTOP, "{ev}");
+        assert_eq!(ev["oom"], false, "{ev}");
+        assert_eq!(ev["clean"], true, "{ev}");
+        assert_eq!(ev["reclaimed"], false, "{ev}");
+        assert_eq!(ev["stopped_sig"], "SIGSTOP", "{ev}");
+    }
+}
+
+#[test]
+fn stopped_teardown_does_not_feed_memory_fit_or_duration_history() {
+    let e = Env::new("sizing-guard");
+    let key = "sigttou:sizing-guard";
+
+    // Step 1: Establish multi-width undeclared history (width 1 and width 2, >= 400 ms each) so
+    // the ranged task has a real auto-fit booking and duration estimate.
+    let alloc_py = "import mmap, sys, time; mb = int(sys.argv[1]); dur = float(sys.argv[2]); m = mmap.mmap(-1, mb << 20); m[::4096] = b'x' * len(m[::4096]); time.sleep(dur); m.close()";
+    let r1 = e
+        .nicely(&[
+            "--cpus", "1", "--key", key, "--", "python3", "-c", alloc_py, "24", "0.55",
+        ])
+        .output()
+        .unwrap();
+    assert!(r1.status.success(), "r1 failed: {r1:?}");
+
+    let r2 = e
+        .nicely(&[
+            "--cpus", "2", "--key", key, "--", "python3", "-c", alloc_py, "56", "0.60",
+        ])
+        .output()
+        .unwrap();
+    assert!(r2.status.success(), "r2 failed: {r2:?}");
+
+    // Snapshot the exact history file bytes before the stopped run.
+    let mem_dir = e.dir.join("nicely").join("mem");
+    let hist_files: Vec<PathBuf> = fs::read_dir(&mem_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(
+        hist_files.len(),
+        1,
+        "expected 1 history file: {hist_files:?}"
+    );
+    let hist_path = hist_files[0].clone();
+    let hist_before = fs::read_to_string(&hist_path).unwrap();
+    assert_eq!(
+        hist_before.lines().count(),
+        2,
+        "expected 2 recorded runs before stopped run:\n{hist_before}"
+    );
+
+    // Step 2: Run the same ranged key in a background pgrp on a PTY where CMD allocates a much
+    // larger 140 MB buffer for > 500 ms and then touches the tty (`stty -echo`) -> SIGTTOU teardown.
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+    let rc_path = e.dir.join("stopped-sizing.rc");
+    let script = r#"
+import os, subprocess, sys
+
+nicely, work, key, rc_path = sys.argv[1:5]
+cmd = (
+    f"'{sys.executable}' -c \"import mmap, time; m = mmap.mmap(-1, 140 << 20); "
+    "m[::4096] = b'y' * len(m[::4096]); time.sleep(0.55); m.close()\" && stty -echo"
+)
+proc = subprocess.Popen(
+    [nicely, "--cpus", "1..4", "--key", key, "--", "sh", "-c", cmd],
+    preexec_fn=lambda: os.setpgid(0, 0),
+    stderr=subprocess.DEVNULL,
+)
+rc = proc.wait(timeout=8.0)
+with open(rc_path, "w") as f:
+    f.write(f"{rc}\n")
+"#;
+    let mut c = e.python_controller(script, &[Path::new(key), &rc_path]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        HANG_TIMEOUT,
+        "stopped teardown sizing isolation",
+    );
+    drop(master);
+    let output = drain.finish();
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    let stopped_rc: i32 = fs::read_to_string(&rc_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(stopped_rc, 128 + libc::SIGTTOU);
+
+    // History file on disk must be byte-for-byte unchanged after the stopped run.
+    let hist_after = fs::read_to_string(&hist_path).unwrap();
+    assert_eq!(
+        hist_after, hist_before,
+        "stopped teardown must not modify memory history ring"
+    );
+
+    // Step 3: Run the same ranged task normally and verify its booking and duration estimate are
+    // identical to what was requested right before the stopped run.
+    let r4 = e
+        .nicely(&["--cpus", "1..4", "--key", key, "--", "true"])
+        .output()
+        .unwrap();
+    assert!(r4.status.success(), "r4 failed: {r4:?}");
+
+    let tasks = e.wait_for_tasks(key, 4);
+    let stopped_ev = &tasks[2];
+    let next_ev = &tasks[3];
+    assert_eq!(stopped_ev["stopped_sig"], "SIGTTOU", "{stopped_ev}");
+    assert!(
+        stopped_ev["peak_mb"].as_u64().unwrap_or(0) >= 100,
+        "stopped run should have observed the 140 MB spike to prove exclusion: {stopped_ev}"
+    );
+    assert!(
+        next_ev["est_ms"].as_u64().unwrap_or(0) > 0,
+        "expected established duration estimate: {next_ev}"
+    );
+    assert!(
+        next_ev["est_mem_mb"].as_u64().unwrap_or(0) > 0,
+        "expected established memory estimate: {next_ev}"
+    );
+    assert_eq!(
+        next_ev["est_ms"], stopped_ev["est_ms"],
+        "est_ms changed: before={stopped_ev} after={next_ev}"
+    );
+    assert_eq!(
+        next_ev["est_mem_mb"], stopped_ev["est_mem_mb"],
+        "est_mem_mb changed: before={stopped_ev} after={next_ev}"
+    );
+    assert_eq!(
+        next_ev["mem_fixed_mb"], stopped_ev["mem_fixed_mb"],
+        "mem_fixed_mb changed: before={stopped_ev} after={next_ev}"
+    );
+    assert_eq!(
+        next_ev["mem_per_worker_mb"], stopped_ev["mem_per_worker_mb"],
+        "mem_per_worker_mb changed: before={stopped_ev} after={next_ev}"
+    );
+    assert_eq!(
+        next_ev["mem_mb"], stopped_ev["mem_mb"],
+        "mem_mb changed: before={stopped_ev} after={next_ev}"
+    );
+    assert_eq!(
+        next_ev["model"], stopped_ev["model"],
+        "model changed: before={stopped_ev} after={next_ev}"
     );
 }
