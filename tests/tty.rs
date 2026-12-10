@@ -2173,6 +2173,78 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
 }
 
 #[test]
+fn case4_stopped_teardown_kills_descendants_that_outlive_the_leader() {
+    // Shared-pgrp (non-leader wrapper on a PTY): the leader dies on SIGTERM, but its child
+    // ignores SIGTERM (and the PTY hangup) and is reparented the moment the leader exits.
+    let e = Env::new("case4-teardown");
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+    let kid_pid_path = e.dir.join("kid.pid");
+    let script = e.dir.join("cmd.sh");
+    fs::write(
+        &script,
+        format!(
+            "(trap '' TERM HUP; exec sleep 30) & echo $! > '{}'; kill -STOP $$; wait\n",
+            kid_pid_path.display()
+        ),
+    )
+    .unwrap();
+    // Exit 0 so `wait_bounded` does not kill the PTY's process groups before the check below.
+    let cmd = format!(
+        "true && '{NICELY}' --cpus 1 -- sh '{}'; echo nicely-rc=$?",
+        script.display()
+    );
+    let mut c = Command::new("sh");
+    c.args(["-c", &cmd])
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("NICELY_CGROUP", "0")
+        .env("XDG_STATE_HOME", &e.dir)
+        .env("NICELY_TEST_STOP_GRACE_MS", "100")
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_CLASS")
+        .env_remove("NICELY_GROUP")
+        .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
+        .current_dir(&e.dir);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        Duration::from_secs(5),
+        "case 4 stopped teardown",
+    );
+    drop(master);
+    let output = drain.finish();
+    assert!(
+        status.success() && output.contains(&format!("nicely-rc={}", 128 + libc::SIGSTOP)),
+        "status={status:?}\noutput:\n{output}"
+    );
+
+    let kid: i32 = fs::read_to_string(&kid_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::kill(kid, 0) } == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let alive = unsafe { libc::kill(kid, 0) } == 0;
+    if alive {
+        unsafe { libc::kill(kid, libc::SIGKILL) };
+    }
+    assert!(
+        !alive,
+        "SIGTERM-ignoring descendant {kid} survived teardown"
+    );
+}
+
+#[test]
 fn stopped_teardown_does_not_feed_memory_fit_or_duration_history() {
     let e = Env::new("sizing-guard");
     let key = "sigttou:sizing-guard";

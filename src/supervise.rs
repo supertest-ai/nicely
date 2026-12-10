@@ -1,5 +1,4 @@
 //! Supervise a command's process group (or descendant tree in Case 4) and report its lifecycle.
-use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, exit};
@@ -88,23 +87,6 @@ fn siginfo_status(si: &libc::siginfo_t) -> i32 {
     }
 }
 
-/// Returns `root` plus all live `ppid` descendants of `root` in the current process table.
-pub(crate) fn live_descendants_and_root(root: i32) -> Vec<i32> {
-    let table = crate::proc_table();
-    let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
-    for (&pid, &(ppid, ..)) in &table {
-        kids.entry(ppid).or_default().push(pid);
-    }
-    let mut seen = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(p) = stack.pop() {
-        if seen.insert(p) {
-            stack.extend(kids.get(&p).into_iter().flatten());
-        }
-    }
-    seen.into_iter().collect()
-}
-
 /// Sends `sig` to the supervised task: `killpg(child_pid, sig)` when `own_pgrp` is true, else
 /// per-PID to `child_pid` and its live `ppid` descendants (never `killpg` of the caller's group).
 /// When `send_cont` is true, sends `SIGCONT` immediately after so stopped processes wake and
@@ -116,14 +98,17 @@ pub(crate) fn signal_task(child_pid: i32, own_pgrp: bool, sig: i32, send_cont: b
             unsafe { libc::killpg(child_pid, libc::SIGCONT) };
         }
     } else {
-        let pids = live_descendants_and_root(child_pid);
-        for &p in &pids {
-            unsafe { libc::kill(p, sig) };
-        }
-        if send_cont {
-            for &p in &pids {
-                unsafe { libc::kill(p, libc::SIGCONT) };
-            }
+        signal_pids(&crate::task_usage(child_pid, false).2, sig, send_cont);
+    }
+}
+
+fn signal_pids(pids: &[i32], sig: i32, send_cont: bool) {
+    for &p in pids {
+        unsafe { libc::kill(p, sig) };
+    }
+    if send_cont {
+        for &p in pids {
+            unsafe { libc::kill(p, libc::SIGCONT) };
         }
     }
 }
@@ -436,11 +421,39 @@ fn child_exited_nowait(pid: i32) -> bool {
 }
 
 fn teardown_stopped_child(child_pid: i32, own_pgrp: bool) {
-    signal_task(child_pid, own_pgrp, libc::SIGTERM, true);
+    // Case 4: snapshot the tree while the stopped leader is alive. Its children reparent the
+    // moment it exits, so a later `ppid` walk from the zombie would miss them.
+    let mut tree = if own_pgrp {
+        Vec::new()
+    } else {
+        crate::task_usage(child_pid, false).2
+    };
+    let signal = |tree: &[i32], sig, send_cont| {
+        if own_pgrp {
+            signal_task(child_pid, true, sig, send_cont);
+        } else {
+            signal_pids(tree, sig, send_cont);
+        }
+    };
+    signal(&tree, libc::SIGTERM, true);
     let deadline = Instant::now() + STOP_KILL_ESCALATE;
-    while !child_exited_nowait(child_pid) {
+    loop {
+        let leader_exited = child_exited_nowait(child_pid);
+        // Case 4 descendants can outlive the leader, so wait for them too before escalating.
+        let others_alive = tree
+            .iter()
+            .any(|&p| p != child_pid && unsafe { libc::kill(p, 0) } == 0);
+        if leader_exited && !others_alive {
+            break;
+        }
         if Instant::now() >= deadline {
-            signal_task(child_pid, own_pgrp, libc::SIGKILL, false);
+            if !own_pgrp && !leader_exited {
+                tree.extend(crate::task_usage(child_pid, false).2);
+            }
+            signal(&tree, libc::SIGKILL, false);
+            if leader_exited {
+                break;
+            }
             let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
             loop {
                 let rc = unsafe {
@@ -674,7 +687,8 @@ fn supervise_inner(
                 && forwarded_sig.load(Ordering::Relaxed) != sig
             {
                 // Leader died from an external cancellation signal: stop the rest of the group
-                // or tree while the leader is still an unreaped zombie (no PID reuse race!).
+                // while the leader is still an unreaped zombie (no PID reuse race!). In Case 4 its
+                // children were already reparented on exit, so only the zombie is reached.
                 signal_task(child_pid, own_pgrp, libc::SIGTERM, true);
                 cancelled = true;
             }
