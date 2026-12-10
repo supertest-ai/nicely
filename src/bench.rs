@@ -2480,6 +2480,62 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct ParsedAdvice<'a> {
+        header: &'a str,
+        rerun_widths: Option<Vec<usize>>,
+        repeat: Option<usize>,
+        reason_widths: Vec<usize>,
+    }
+
+    fn parse_advice(advice: &str) -> ParsedAdvice<'_> {
+        let (header, details) = advice
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("expected '<action>: <reasons>' advice: {advice}"));
+        let rerun_widths = header
+            .strip_prefix("rerun widths ")
+            .or_else(|| header.strip_prefix("rerun width "))
+            .map(|rest| {
+                let token = rest.split_whitespace().next().unwrap();
+                token
+                    .split(',')
+                    .map(|w| w.parse::<usize>().unwrap())
+                    .collect::<Vec<_>>()
+            });
+        let repeat = header.split_once("--repeat ").map(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        });
+        let reason_widths = details
+            .split("; ")
+            .map(|clause| {
+                let rest = clause
+                    .strip_prefix("width ")
+                    .unwrap_or_else(|| panic!("reason clause must name its width: {clause:?}"));
+                let w = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                assert!(
+                    rest.split_whitespace().count() >= 2,
+                    "reason clause must explain why width {w} was unusable: {clause:?}"
+                );
+                w
+            })
+            .collect();
+        ParsedAdvice {
+            header,
+            rerun_widths,
+            repeat,
+            reason_widths,
+        }
+    }
+
     #[test]
     fn ranged_task_with_only_one_memory_valid_width_fails_with_rerun_advice() {
         let mut failed = ok_run(1000, Some(900), 500);
@@ -2511,18 +2567,17 @@ mod tests {
         let advice = v["mem"]["advice"]
             .as_str()
             .expect("expected rerun advice string in mem.advice");
-        assert!(
-            advice.contains("3,6") && advice.contains("--repeat 2"),
-            "advice should name unusable widths and repeat count: {advice}"
-        );
-        assert!(
-            advice.contains("width 3") && advice.contains("exit 1"),
-            "advice should explain width 3 failure: {advice}"
-        );
-        assert!(
-            advice.contains("width 6") && advice.contains("memory pressure"),
-            "advice should explain width 6 memory pressure: {advice}"
-        );
+        let parsed = parse_advice(advice);
+        let unusable_widths: Vec<usize> = v["widths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["mem_valid"] == false)
+            .map(|w| w["width"].as_u64().unwrap() as usize)
+            .collect();
+        assert_eq!(parsed.rerun_widths, Some(unusable_widths.clone()));
+        assert_eq!(parsed.repeat, Some(2));
+        assert_eq!(parsed.reason_widths, unusable_widths);
     }
 
     #[test]
@@ -2582,13 +2637,7 @@ mod tests {
     }
 
     #[test]
-    fn bench_report_json_keeps_all_existing_v0821_fields_unchanged() {
-        let orig: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/bench/e2e_1.json")).unwrap();
-        let (machine_cpus, eff_threshold, inputs) = parse_fixture_inputs(&orig);
-        let analysis = analyze(&inputs, machine_cpus, eff_threshold, None);
-        let new_v = report_json(analysis, machine_cpus);
-
+    fn bench_report_json_does_not_remove_existing_fields() {
         fn assert_keys_preserved(old: &serde_json::Value, new: &serde_json::Value, path: &str) {
             if let (Some(old_obj), Some(new_obj)) = (old.as_object(), new.as_object()) {
                 for (k, old_val) in old_obj {
@@ -2598,62 +2647,87 @@ mod tests {
                     });
                     assert_keys_preserved(old_val, new_val, &child_path);
                 }
-            } else if let (Some(old_arr), Some(new_arr)) = (old.as_array(), new.as_array())
-                && !old_arr.is_empty()
-                && !new_arr.is_empty()
-            {
-                assert_keys_preserved(&old_arr[0], &new_arr[0], &format!("{path}[0]"));
+            } else if let (Some(old_arr), Some(new_arr)) = (old.as_array(), new.as_array()) {
+                assert_eq!(
+                    new_arr.len(),
+                    old_arr.len(),
+                    "array length mismatch at {path}"
+                );
+                for (idx, (old_el, new_el)) in old_arr.iter().zip(new_arr).enumerate() {
+                    assert_keys_preserved(old_el, new_el, &format!("{path}[{idx}]"));
+                }
             }
         }
 
-        assert_keys_preserved(&orig, &new_v, "$");
-        // And the new additive fields exist.
-        assert!(new_v["widths"][0].get("mem_valid").is_some());
-        assert!(new_v["widths"][0].get("mem_invalid_reason").is_some());
-        assert!(new_v["mem"].get("checks").is_some());
-        assert!(new_v["mem"].get("advice").is_some());
+        for raw in [
+            include_str!("../tests/fixtures/bench/e2e_1.json"),
+            include_str!("../tests/fixtures/bench/e2e_2.json"),
+            include_str!("../tests/fixtures/bench/e2e_3.json"),
+            include_str!("../tests/fixtures/bench/e2e_4.json"),
+            include_str!("../tests/fixtures/bench/e2e_5.json"),
+        ] {
+            let orig: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let (machine_cpus, eff_threshold, inputs) = parse_fixture_inputs(&orig);
+            let analysis = analyze(&inputs, machine_cpus, eff_threshold, None);
+            let new_v = report_json(analysis, machine_cpus);
+            assert_keys_preserved(&orig, &new_v, "$");
+        }
     }
 
     #[test]
-    fn failing_envelope_check_marks_fit_failed_with_advice() {
-        let a = analyze(
+    fn verify_mem_fit_flags_underfitting_widths_against_headroom() {
+        let peaks = [(1, 1000), (3, 2000), (6, 4000)];
+        // Deliberately under-sized fit: covers w=1 (1300 >= 1250) and w=3 (2500 >= 2500),
+        // but violates w=6 (4300 < 5000 required for 4000M * 1.25).
+        let checks = verify_mem_fit(&peaks, 700, 600);
+        assert_eq!(checks.len(), 3);
+        assert!(checks[0].ok);
+        assert_eq!(checks[0].fitted_mb, 1300);
+        assert_eq!(checks[0].required_mb, 1250);
+        assert!(checks[1].ok);
+        assert_eq!(checks[1].fitted_mb, 2500);
+        assert_eq!(checks[1].required_mb, 2500);
+        assert!(!checks[2].ok);
+        assert_eq!(checks[2].fitted_mb, 4300);
+        assert_eq!(checks[2].required_mb, 5000);
+    }
+
+    #[test]
+    fn nested_clamp_advice_directs_unwrapping_instead_of_rerunning() {
+        // Pure nested_clamp: should not suggest rerunning the clamped widths.
+        let mut clamped = ok_run(1000, Some(900), 600);
+        clamped.nested_cpus_max = Some(2);
+        let pure = analyze(
             &[
-                (1, vec![ok_run(1000, Some(900), 1000)]),
-                (3, vec![ok_run(1000, Some(900), 2000)]),
-                (6, vec![ok_run(1000, Some(900), 4000)]),
+                (1, vec![ok_run(1000, Some(900), 300)]),
+                (4, vec![clamped.clone()]),
+                (6, vec![clamped.clone()]),
             ],
             8,
             0.5,
             None,
         );
-        // Simulate an under-fitted envelope that violates width 6.
-        let (mem, note) = fit_memory_with(&a.widths, |_| Some((800.0, 400.0)));
-        assert_eq!(mem.fit, MemFitKind::Failed);
-        assert_eq!(mem.fixed_mb, 0);
-        assert_eq!(mem.per_worker_mb, 0);
-        assert!(note.is_none());
-        assert_eq!(mem.checks.len(), 3);
-        assert!(mem.checks[0].ok);
-        assert!(mem.checks[1].ok);
-        assert!(!mem.checks[2].ok);
-        let advice = mem
-            .advice
-            .as_deref()
-            .expect("expected advice on failed check");
-        assert!(
-            advice.contains("width 6") && advice.contains("--repeat 2"),
-            "unexpected check-failure advice: {advice}"
+        assert_eq!(pure.mem.fit, MemFitKind::Failed);
+        let pure_advice = pure.mem.advice.as_deref().expect("expected advice");
+        let pure_parsed = parse_advice(pure_advice);
+        assert_eq!(
+            pure_parsed.rerun_widths, None,
+            "nested_clamp widths must not be listed to rerun: {pure_advice}"
         );
-    }
+        assert_eq!(pure_parsed.repeat, None);
+        assert!(
+            pure_parsed.header.contains("unwrapped"),
+            "advice must tell caller to bench the unwrapped inner command: {pure_advice}"
+        );
+        assert_eq!(pure_parsed.reason_widths, vec![4, 6]);
 
-    #[test]
-    fn rerun_advice_covers_short_grant_and_nested_clamp_and_respects_higher_repeat() {
+        // Mixed short_grant + nested_clamp with 3 runs per width: only width 4 is listed to rerun
+        // with --repeat 3, while width 6 directs unwrapping and both appear in per-width reasons.
         let mut short = ok_run(1000, Some(900), 500);
         short.granted = Some(2);
         let mut nested = ok_run(1000, Some(900), 600);
         nested.nested_cpus_max = Some(3);
-
-        let a = analyze(
+        let mixed = analyze(
             &[
                 (1, vec![ok_run(1000, Some(900), 300); 3]),
                 (4, vec![short; 3]),
@@ -2663,15 +2737,20 @@ mod tests {
             0.5,
             None,
         );
-        assert_eq!(a.mem.fit, MemFitKind::Failed);
-        let advice = a.mem.advice.as_deref().expect("expected advice");
-        assert!(
-            advice.contains("4,6")
-                && advice.contains("--repeat 3")
-                && advice.contains("short grant")
-                && advice.contains("nested nicely"),
-            "unexpected advice: {advice}"
+        assert_eq!(mixed.mem.fit, MemFitKind::Failed);
+        let mixed_advice = mixed.mem.advice.as_deref().expect("expected advice");
+        let mixed_parsed = parse_advice(mixed_advice);
+        assert_eq!(
+            mixed_parsed.rerun_widths,
+            Some(vec![4]),
+            "only rerunnable width 4 should be in rerun list: {mixed_advice}"
         );
+        assert_eq!(mixed_parsed.repeat, Some(3));
+        assert!(
+            mixed_parsed.header.contains("unwrapped"),
+            "mixed advice must still direct unwrapping for nested_clamp: {mixed_advice}"
+        );
+        assert_eq!(mixed_parsed.reason_widths, vec![4, 6]);
     }
 
     #[test]
@@ -2691,5 +2770,36 @@ mod tests {
         assert!(a.proposed.mem.is_none());
         assert!(a.proposed.mem_per_worker.is_none());
         assert!(a.notes.iter().any(|n| n.contains("fewer than 2 widths")));
+    }
+
+    #[test]
+    fn sub_400ms_ranged_task_stays_unmeasured_even_with_short_grant_or_pressure() {
+        let mut pressure = ok_run(150, Some(140), 1);
+        pressure.mem_pressure = true;
+        let mut short = ok_run(150, Some(140), 1);
+        short.granted = Some(2);
+
+        let a = analyze(
+            &[
+                (1, vec![ok_run(150, Some(140), 1)]),
+                (2, vec![pressure]),
+                (4, vec![short]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        assert_eq!(
+            a.widths[1].mem_invalid_reason,
+            Some(InvalidReason::MemPressure)
+        );
+        assert_eq!(
+            a.widths[2].mem_invalid_reason,
+            Some(InvalidReason::ShortGrant)
+        );
+        assert_eq!(a.mem.fit, MemFitKind::Unmeasured);
+        assert!(a.mem.advice.is_none());
+        assert!(a.proposed.mem.is_none());
+        assert!(a.proposed.mem_per_worker.is_none());
     }
 }

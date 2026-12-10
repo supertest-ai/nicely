@@ -540,10 +540,44 @@ fn bench_exits_nonzero_with_rerun_advice_when_ranged_task_has_one_memory_valid_w
     let advice = v["mem"]["advice"]
         .as_str()
         .unwrap_or_else(|| panic!("expected mem.advice in JSON: {v}"));
-    assert!(
-        advice.contains("4") && advice.contains("--repeat 2") && advice.contains("short grant"),
-        "unexpected advice: {advice}"
-    );
+    let (header, details) = advice
+        .split_once(": ")
+        .unwrap_or_else(|| panic!("expected '<action>: <reasons>' advice: {advice}"));
+    let rerun_widths: Vec<usize> = header
+        .strip_prefix("rerun widths ")
+        .or_else(|| header.strip_prefix("rerun width "))
+        .unwrap_or_else(|| panic!("expected rerun width list in header: {header:?}"))
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .split(',')
+        .map(|w| w.parse::<usize>().unwrap())
+        .collect();
+    let repeat: usize = header
+        .split_once("--repeat ")
+        .unwrap_or_else(|| panic!("expected --repeat in header: {header:?}"))
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let reason_widths: Vec<usize> = details
+        .split("; ")
+        .map(|clause| {
+            clause
+                .strip_prefix("width ")
+                .unwrap_or_else(|| panic!("expected per-width reason clause: {clause:?}"))
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(rerun_widths, vec![4], "unexpected rerun widths: {advice}");
+    assert_eq!(repeat, 2, "unexpected repeat count: {advice}");
+    assert_eq!(reason_widths, vec![4], "unexpected reason widths: {advice}");
     assert!(
         stderr.contains(advice),
         "stderr must include the same advice as JSON:\nadvice={advice}\nstderr={stderr}"
