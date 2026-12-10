@@ -1879,7 +1879,7 @@ mod fit_proptests {
         #[test]
         fn undeclared_multi_width_sizing_satisfies_floor_cap_and_span_gate(
             lo in 1usize..=12,
-            span in 0usize..=20,
+            span in 1usize..=20,
             client_only in any::<bool>(),
             runs in proptest::collection::vec(arb_run(), 1..=10),
         ) {
@@ -1974,6 +1974,31 @@ mod fit_proptests {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn fixed_width_undeclared_keeps_pre_change_flat_estimate(
+            cpus in 1usize..=32,
+            client_only in any::<bool>(),
+            runs in proptest::collection::vec(arb_run(), 0..=10),
+        ) {
+            let fixed = Want {
+                cpu_min: cpus,
+                cpu_max: cpus,
+                mem_fixed: 0,
+                mem_per_worker: 0,
+            };
+            let (got, hist_mb) = sized(fixed, &runs, client_only);
+            let pre_est = history::estimate(&runs, 0, 0, cpus, client_only);
+            prop_assert_eq!(
+                got.mem_per_worker,
+                0,
+                "fixed-width undeclared must stay flat: {:?}",
+                got
+            );
+            prop_assert_eq!(got.mem_fixed, pre_est.unwrap_or(0));
+            prop_assert_eq!(hist_mb, pre_est);
+            prop_assert_eq!(booking(got, cpus), pre_est.unwrap_or(0));
         }
     }
 }
@@ -2396,6 +2421,106 @@ fn undeclared_mixed_client_only_ring_never_mixes_populations() {
         marked_one_width.mem_fixed,
         (300.0 * history::HEADROOM).ceil() as usize
     );
+}
+
+#[test]
+fn fixed_width_undeclared_tasks_keep_pre_change_booking() {
+    let assert_matches_estimate = |cpus: usize, ring: &[history::Run], client_only: bool| {
+        let want = Want {
+            cpu_min: cpus,
+            cpu_max: cpus,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+        };
+        let (got, hist_mb) = sized(want, ring, client_only);
+        let pre_est = history::estimate(ring, 0, 0, cpus, client_only);
+        assert_eq!(
+            got.mem_per_worker, 0,
+            "fixed-width --cpus {cpus} (client_only={client_only}) must not fit a slope: {got:?}"
+        );
+        assert_eq!(
+            got.mem_fixed,
+            pre_est.unwrap_or(0),
+            "fixed-width --cpus {cpus} (client_only={client_only}) mem_fixed drifted from estimate"
+        );
+        assert_eq!(hist_mb, pre_est);
+        assert_eq!(booking(got, cpus), pre_est.unwrap_or(0));
+    };
+
+    // 1. Mixed-width >= 2x scaling ring from an older ranged line.
+    //    Confirm the same ring DOES fit a slope when ranged, so this test is non-vacuous.
+    let scaling_ring = [
+        clean_run(1, 100, 2_000),
+        clean_run(4, 400, 2_000),
+        clean_run(16, 1600, 2_000),
+    ];
+    let (ranged_got, _) = sized(
+        Want {
+            cpu_min: 1,
+            cpu_max: 16,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+        },
+        &scaling_ring,
+        false,
+    );
+    assert!(ranged_got.mem_per_worker > 0);
+    for cpus in [1usize, 2, 4, 8, 16, 32] {
+        assert_matches_estimate(cpus, &scaling_ring, false);
+    }
+
+    // 2. Real audit mixed-width ring (bursty-build w=4..31): fixed widths N < W, N == W, N > W
+    //    all keep flat ceil(3072 * 1.25) = 3840 MB with mem_per_worker == 0.
+    let audit_ring = [
+        clean_run(4, 781, 39_794),
+        clean_run(16, 1954, 14_533),
+        clean_run(31, 3072, 26_377),
+    ];
+    for cpus in [1usize, 4, 16, 31, 32] {
+        assert_matches_estimate(cpus, &audit_ring, false);
+    }
+
+    // 3. Mixed-width rings with failed, short, unsettled kill, and settled kill runs.
+    let mut failed = clean_run(2, 900, 5_000);
+    failed.failed = true;
+    let short_spike = clean_run(2, 1200, 200);
+    let mut kill = clean_run(4, 2400, 5_000);
+    kill.killed = true;
+    for ring in [
+        vec![scaling_ring[0], scaling_ring[1], failed],
+        vec![scaling_ring[0], scaling_ring[1], short_spike],
+        vec![scaling_ring[0], scaling_ring[1], kill],
+        vec![scaling_ring[1], kill, scaling_ring[0]],
+        vec![],
+    ] {
+        for cpus in [1usize, 2, 4, 8] {
+            assert_matches_estimate(cpus, &ring, false);
+        }
+    }
+
+    // 4. Undeclared container lanes (--container-mem declared, client memory undeclared,
+    //    client_only == true) with mixed-width >= 2x marked rings and mixed populations.
+    let mut marked_1 = clean_run(1, 120, 2_000);
+    marked_1.client_only = true;
+    let mut marked_4 = clean_run(4, 480, 2_000);
+    marked_4.client_only = true;
+    let mut marked_8 = clean_run(8, 960, 2_000);
+    marked_8.client_only = true;
+    let container_ring = [marked_1, marked_4, marked_8, clean_run(16, 9_000, 2_000)];
+    let (ranged_container, _) = sized(
+        Want {
+            cpu_min: 1,
+            cpu_max: 8,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+        },
+        &container_ring,
+        true,
+    );
+    assert!(ranged_container.mem_per_worker > 0);
+    for cpus in [1usize, 2, 4, 8, 16] {
+        assert_matches_estimate(cpus, &container_ring, true);
+    }
 }
 
 #[test]
