@@ -97,6 +97,10 @@ A run corresponds to a scheduling group (one `moon run` or one `NICELY_GROUP`):
 | Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, optional local replay helpers `mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb` (written when relevant so replaying a log that starts with a `sample` record rather than `server_start` reconstructs the exact base budget), `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb` (macOS once a `--container-mem` task activates the probe and a Docker VM is reachable, omitted before then and when off; not shipped by the OTel recipe), `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
 | Queue counts | `running`, `queued` |
 
+Optional local-only measured memory fields `mem_ours_mb` and `daemon_mem_mb` are also recognised by
+`nicely report` when present on `sample` records; `nicely serve` does not emit them yet (and the
+OTel recipe does not ship them).
+
 ### `server_start`: once when the server starts
 
 Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched` (`fifo`, `easy`,

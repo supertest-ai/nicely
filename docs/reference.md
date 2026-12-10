@@ -620,9 +620,13 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
   minute had `queued > 0`; `any running` if mean `running > 0` or any non-nested `task` overlapped
   the minute). Nested tasks (`"parent"` set) are excluded so they are not double-counted against
   their parent's grant.
-- **In-slice and real memory:** prefers measured `sample.mem_ours_mb` and `sample.daemon_mem_mb`
-  when present; on historical logs without `mem_ours_mb`, falls back to the sum of overlapping
-  tasks' `peak_mb` (an upper bound, marked `"memory_source": "peak_sum_fallback"` in `--json`).
+- **In-slice and real memory:** when `sample` records carry measured `mem_ours_mb` or
+  `daemon_mem_mb` (optional fields not yet emitted by `nicely serve`), `nicely report` uses them;
+  when absent (all current and historical logs), it falls back to the sum of overlapping tasks'
+  `peak_mb` (an upper bound, marked `"memory_source": "peak_sum_fallback"` in `--json`).
+- **Unreadable lines:** malformed or truncated JSON lines (for example after a crash) are skipped
+  rather than aborting the report; a nonzero count is reported on stderr and in `--json`
+  (`"skipped_lines"`).
 - **Summary output:** prints p10/median/p90 tables for `queue>0` and `any running` minutes
   (`cpu_granted`, `cpu_ours`, `cpu_busy`, `cpu_runmean`, `mem_booked`, `mem_inslice`, `mem_real`,
   plus `mem_avail` GiB and sampled `daemon mem` GiB), queue wait-cause share over queued
@@ -634,7 +638,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | Code | Meaning |
 |---|---|
 | `0` | Success (or wrapped command exited `0`). |
-| `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or parse an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
+| `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or read an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `69` | Host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
