@@ -194,9 +194,14 @@ flag the supervised server predates, the wrapper refuses to run it and exits
 `nicely ensure` ever starts a server: a wrapper that finds none waits up to 30 s for the supervisor
 to bring it back, then runs ungoverned. At start, `serve --supervised` takes over from an idle
 server a wrapper or `nicely ensure` started; if that server is busy it exits 75, and the
-supervisor's restart tries again. Upgrade by restarting the unit: a task still queued asks the
-server that replaces it (up to 3 times), joining its queue afresh instead of failing. A running task
-carries on, uncounted until it ends.
+supervisor's restart tries again. Upgrade or restart the unit only at an idle gap (or after
+draining work): grants are not preserved across a restart, so restarting while heavy tasks are
+running leaves the new server with an empty grant table and risks temporary memory over-admission
+until those in-flight tasks finish. In-flight tasks still finish with their own exit code and write
+their local history, but lose their completion record in `events-*.jsonl` because their socket to
+the old server closed. A task still queued asks the replacement server (up to 3 times) and joins its
+queue afresh, exiting [`70`](docs/reference.md#exit-codes) only if no replacement comes back in time
+or after more than 3 restarts.
 
 Linux, as a systemd user unit (`~/.config/systemd/user/nicely.service`, then
 `systemctl --user enable --now nicely.service`, and `loginctl enable-linger` so it runs without a
