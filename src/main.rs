@@ -16,6 +16,7 @@ mod events;
 mod identity;
 mod machine;
 mod pool;
+mod probe;
 mod runtime;
 #[cfg(test)]
 mod sim;

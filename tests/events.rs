@@ -705,6 +705,134 @@ fn provisional_books_declaration_or_conservative_default_when_history_is_empty()
 }
 
 #[test]
+fn advisory_probe_prints_text_and_json_on_stderr_and_skips_unmeasured() {
+    let e = Env::new("probe-e2e", &["--pool", "4"]);
+
+    // 1. --provisional prints paste-ready text line on stderr without disturbing CMD stdout.
+    let text = e
+        .nicely(&[
+            "--provisional",
+            "--key",
+            "probe-text",
+            "--",
+            "echo",
+            "cmd-output",
+        ])
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(String::from_utf8_lossy(&text.stdout).trim(), "cmd-output");
+    let text_err = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        text_err.starts_with("nicely: provisional sizing (confidence ")
+            && text_err.contains("): --cpus 1.."),
+        "expected provisional sizing line on stderr, got: {text_err:?}"
+    );
+
+    // 2. --probe-json emits a single parseable JSON line on stderr.
+    let json_flag = e
+        .nicely(&[
+            "--provisional",
+            "--probe-json",
+            "--key",
+            "probe-json",
+            "--",
+            "echo",
+            "json-stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_flag.status.success(), "{json_flag:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&json_flag.stdout).trim(),
+        "json-stdout"
+    );
+    let json_err = String::from_utf8_lossy(&json_flag.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(json_err.trim())
+        .unwrap_or_else(|err| panic!("expected JSON on stderr ({err}): {json_err:?}"));
+    assert_eq!(parsed["schema"], 1, "{parsed}");
+    assert_eq!(parsed["kind"], "sizing_proposal", "{parsed}");
+    assert_eq!(parsed["source"], "probe", "{parsed}");
+    assert_eq!(parsed["key"], "probe-json", "{parsed}");
+    assert_eq!(parsed["runs"], 1, "{parsed}");
+    assert!(
+        parsed["proposed"]["flags"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("--cpus 1..")),
+        "{parsed}"
+    );
+
+    // 3. NICELY_PROBE_JSON=1 also selects JSON output without changing task flags.
+    let json_env = e
+        .nicely(&["--provisional", "--key", "probe-env", "--", "echo", "env-out"])
+        .env("NICELY_PROBE_JSON", "1")
+        .output()
+        .unwrap();
+    assert!(json_env.status.success(), "{json_env:?}");
+    assert_eq!(String::from_utf8_lossy(&json_env.stdout).trim(), "env-out");
+    let env_parsed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&json_env.stderr).trim()).unwrap();
+    assert_eq!(env_parsed["kind"], "sizing_proposal", "{env_parsed}");
+    assert_eq!(env_parsed["key"], "probe-env", "{env_parsed}");
+
+    // 4. Undeclared, history-less key probes on run 1 and stays silent on run 2 once history exists.
+    let first = e
+        .nicely(&["--key", "probe-undecl", "--", "echo", "run1"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(String::from_utf8_lossy(&first.stdout).trim(), "run1");
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        first_err.contains("nicely: provisional sizing ("),
+        "undeclared history-less key should probe on run 1: {first_err:?}"
+    );
+
+    let second = e
+        .nicely(&["--key", "probe-undecl", "--", "echo", "run2"])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(String::from_utf8_lossy(&second.stdout).trim(), "run2");
+    assert!(
+        second.stderr.is_empty(),
+        "second run with history must not probe: {:?}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // 5. --unmeasured never probes (alone, with --provisional, or with --probe-json).
+    for args in [
+        &["--unmeasured", "--key", "unm-1", "--", "echo", "u1"][..],
+        &[
+            "--provisional",
+            "--unmeasured",
+            "--key",
+            "unm-2",
+            "--",
+            "echo",
+            "u2",
+        ][..],
+        &[
+            "--unmeasured",
+            "--probe-json",
+            "--key",
+            "unm-3",
+            "--",
+            "echo",
+            "u3",
+        ][..],
+    ] {
+        let out = e.nicely(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "--unmeasured must never probe ({args:?}): {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
 fn a_task_killed_over_its_memory_cap_is_recorded_as_an_oom() {
     let e = Env::new("oom", &["--pool", "2", "--mem-budget", "4000"]);
     let hog =

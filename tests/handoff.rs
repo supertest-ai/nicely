@@ -1436,6 +1436,20 @@ fn supervised_older_server_exits_76_for_provisional() {
             "nicely: server {old_pid} is {older_ver}, older than this request needs (--provisional ≥ {min_ver}); refusing"
         )
     );
+
+    // --probe-json is also gated at the same minimum version.
+    let out_json = e
+        .nicely(Path::new(NICELY), &["--probe-json", "--", "touch", "ran2"])
+        .output()
+        .unwrap();
+    assert_eq!(out_json.status.code(), Some(76), "{out_json:?}");
+    assert!(!e.dir.join("ran2").exists(), "command must not run");
+    assert_eq!(
+        String::from_utf8_lossy(&out_json.stderr).trim(),
+        format!(
+            "nicely: server {old_pid} is {older_ver}, older than this request needs (--probe-json ≥ {min_ver}); refusing"
+        )
+    );
 }
 
 #[test]

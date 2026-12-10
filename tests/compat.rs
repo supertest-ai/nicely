@@ -177,6 +177,11 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
         &["echo", "{cpus}", "{workers}", "{mem}"],
         "4 4 1024",
     ),
+    (
+        &["--provisional", "--probe-json", "--probe-json"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        "1 1 0",
+    ),
 ];
 
 #[test]
