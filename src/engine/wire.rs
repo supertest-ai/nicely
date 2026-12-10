@@ -418,6 +418,13 @@ pub fn parse_model(v: &str) -> Vec<(u64, u64, f64)> {
     runs
 }
 
+/// Validates a `nicely.task` / `NICELY_TASK_ID` token: exactly 16 lowercase ASCII hex digits.
+pub fn is_valid_task_id(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Decodes `%XX`-encoded values used on `WANT` lines.
 pub fn dec_wire(s: &str) -> String {
     let b = s.as_bytes();
@@ -500,7 +507,7 @@ pub fn parse_client_line(
                     "task" => task = dec_wire(v),
                     "run" => run = dec_wire(v),
                     "thread" => thread = Some(dec_wire(v)),
-                    "task_id" => task_id = Some(dec_wire(v)).filter(|s| !s.is_empty()),
+                    "task_id" => task_id = is_valid_task_id(v).then(|| v.to_string()),
                     "pid" => pid = v.parse().ok(),
                     "enforce" => enforce = Some(dec_wire(v)),
                     "hist" => hist_mb = v.parse().ok(),
@@ -886,6 +893,43 @@ mod tests {
                 assert_eq!(w.task_id, None);
             }
             other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn task_id_validator_and_wire_parser_reject_malformed_values() {
+        assert!(is_valid_task_id("0123456789abcdef"));
+        assert!(is_valid_task_id("fedcba9876543210"));
+
+        let oversized = "a".repeat(4096);
+        let invalid_ids = [
+            "",
+            "12345",
+            "0123456789abcde",    // 15 chars
+            "0123456789abcdef0",  // 17 chars
+            "0123456789ABCDEF",   // uppercase hex
+            "0123456789abcdeg",   // non-hex
+            "01234567 89abcde",   // space
+            "01234567%2089abc",   // percent-encoded space
+            "01234567=89abcde",   // equals
+            "01234567\n89abcde",  // newline
+            "01234567%0A89abc",   // percent-encoded newline
+            "01234567%0a89abc",   // lowercase percent-encoded newline
+            "\x1b[31m0123456789", // raw ANSI ESC
+            "%1B[31m012345678",   // percent-encoded ANSI ESC
+            oversized.as_str(),   // oversized
+        ];
+
+        for bad in invalid_ids {
+            assert!(!is_valid_task_id(bad), "validator must reject {bad:?}");
+            // Note: raw spaces/newlines split WANT tokens, so test both raw and percent-encoded wire values.
+            let line = format!("WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id={bad} proto=1");
+            match parse_client_line(&line, 1, dummy_obs) {
+                ClientFrame::Want(w) => {
+                    assert_eq!(w.task_id, None, "WANT must drop invalid task_id {bad:?}");
+                }
+                other => panic!("unexpected frame for {bad:?}: {other:?}"),
+            }
         }
     }
 }

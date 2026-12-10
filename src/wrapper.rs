@@ -511,20 +511,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             },
         }
     };
-    // Top-level governed tasks mint a unique per-task ID; nested tasks inherit their parent's
-    // `NICELY_TASK_ID` so WANT, status, events, and container labels all agree.
-    let task_id = if nested {
-        std::env::var("NICELY_TASK_ID")
-            .ok()
-            .filter(|v| !v.is_empty())
-    } else {
-        Some(new_task_id())
-    };
+    // Top-level governed tasks mint a unique per-task ID; nested tasks inherit a valid
+    // `NICELY_TASK_ID` from their parent (ignoring an invalid value and minting a fresh ID) so
+    // WANT, nested events (via NESTED), and container labels agree (nested tasks appear in events,
+    // not in status).
+    let task_id = resolve_task_id(nested, std::env::var("NICELY_TASK_ID").ok().as_deref());
     let (stream, grant_reply) = match conn {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{} task_id={task_id}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -551,9 +547,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     String::new()
                 },
                 if unmeasured { " unmeasured=1" } else { "" },
-                task_id
-                    .as_deref()
-                    .map_or_else(String::new, |id| format!(" task_id={}", enc(id))),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -793,18 +786,18 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 0
             };
             let container_cap = container_cap_mb(cmem_for_cap, cap, grant_reply.mem_ceiling_mb);
-            let tid = task_id
-                .as_deref()
-                .expect("top-level task always mints a task_id");
-            c.env("NICELY_TASK_ID", tid);
+            c.env("NICELY_TASK_ID", &task_id);
             c.env(
                 "NICELY_CONTAINER_ARGS",
-                container_args(sliced.then_some(slice.as_str()), container_cap, tid),
+                container_args(sliced.then_some(slice.as_str()), container_cap, &task_id),
             );
         } else {
             c.env_remove("NICELY_CONTAINER_ARGS");
             c.env_remove("NICELY_TASK_ID");
         }
+    } else if governed {
+        // Keep a valid inherited NICELY_TASK_ID or replace an invalid one with the freshly minted ID.
+        c.env("NICELY_TASK_ID", &task_id);
     }
 
     // Every 200 ms: the task's memory (Linux: its slice's memory.peak, containers in it included,
@@ -2357,6 +2350,18 @@ fn new_task_id() -> String {
     format!("{:016x}", RandomState::new().build_hasher().finish())
 }
 
+/// Resolves a governed task's ID: nested tasks inherit `NICELY_TASK_ID` only when valid; an
+/// invalid or absent inherited value (and any top-level task) mints a fresh ID.
+fn resolve_task_id(nested: bool, inherited: Option<&str>) -> String {
+    if nested
+        && let Some(id) = inherited
+        && crate::engine::wire::is_valid_task_id(id)
+    {
+        return id.to_string();
+    }
+    new_task_id()
+}
+
 /// Docker flags for this task's containers, space-separated `--flag=value` so an unquoted
 /// `$NICELY_CONTAINER_ARGS` splits into one word per flag.
 /// - With a task slice: `--cgroup-parent=<slice>`; the slice's limits and accounting then cover them.
@@ -2842,7 +2847,12 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
         "behind": d.behind, "room_cpus": d.free_at_grant, "mem_room_mb": d.mem_room_mb,
         "share": d.share, "cap": d.cap, "cap_reason": d.cap_reason,
     });
-    if let Some(tid) = kv("task_id").filter(|s| !s.is_empty()) {
+    let raw_kv = |k: &str| {
+        f.iter()
+            .skip(8)
+            .find_map(|x| x.strip_prefix(k)?.strip_prefix('='))
+    };
+    if let Some(tid) = raw_kv("task_id").filter(|s| crate::engine::wire::is_valid_task_id(s)) {
         obj["task_id"] = tid.into();
     }
     if let Some(cmb) = d.container_peak_mb {

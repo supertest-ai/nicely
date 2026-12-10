@@ -358,6 +358,13 @@ pub fn normalize_nested_record(t_ms: u64, raw: RawNested) -> NestedTaskLine {
     // Server always owns `t` and `kind: "task"` (tests/lifecycle.rs:360).
     fields.remove("t");
     fields.remove("kind");
+    if !fields
+        .get("task_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(crate::engine::wire::is_valid_task_id)
+    {
+        fields.remove("task_id");
+    }
     for &k in NESTED_NULL_FILL_KEYS {
         fields
             .entry(k.to_string())
@@ -1860,5 +1867,58 @@ mod tests {
             snap_gone.get("container_vm_mem_mb").is_none(),
             "{snap_gone}"
         );
+    }
+
+    #[test]
+    fn normalize_nested_record_keeps_valid_task_id_and_strips_invalid_ones() {
+        let valid = normalize_nested_record(
+            1_700_000_000_000,
+            crate::engine::wire::RawNested {
+                fields: serde_json::json!({
+                    "task": "child",
+                    "parent": "parent",
+                    "task_id": "0123456789abcdef"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            },
+        );
+        assert_eq!(
+            valid.fields.get("task_id").and_then(|v| v.as_str()),
+            Some("0123456789abcdef")
+        );
+
+        let oversized = "a".repeat(2048);
+        for bad in [
+            serde_json::json!("bad id"),
+            serde_json::json!("01234567=89abcde"),
+            serde_json::json!("01234567\n89abcde"),
+            serde_json::json!("\x1b[31m0123456789"),
+            serde_json::json!("0123456789ABCDEF"),
+            serde_json::json!("short"),
+            serde_json::json!(oversized),
+            serde_json::json!(12345),
+            serde_json::Value::Null,
+        ] {
+            let norm = normalize_nested_record(
+                1_700_000_000_000,
+                crate::engine::wire::RawNested {
+                    fields: serde_json::json!({
+                        "task": "child",
+                        "parent": "parent",
+                        "task_id": bad
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                },
+            );
+            assert!(
+                !norm.fields.contains_key("task_id"),
+                "normalize_nested_record must strip invalid task_id {bad:?}: {:?}",
+                norm.fields
+            );
+        }
     }
 }

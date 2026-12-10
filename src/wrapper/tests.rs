@@ -757,6 +757,89 @@ fn container_args_use_the_slice_when_there_is_one_and_a_declared_memory_cap_othe
 }
 
 #[test]
+fn resolve_task_id_and_nested_record_enforce_task_id_validator() {
+    use crate::engine::wire::is_valid_task_id;
+
+    let valid = "0123456789abcdef";
+    assert_eq!(resolve_task_id(true, Some(valid)), valid);
+
+    let top = resolve_task_id(false, Some(valid));
+    assert!(is_valid_task_id(&top));
+    assert_ne!(top, valid, "top-level task must mint a fresh id");
+
+    let oversized = "a".repeat(2048);
+    for bad in [
+        "",
+        "12345",
+        "01234567 89abcde",
+        "01234567%2089abc",
+        "01234567=89abcde",
+        "01234567\n89abcde",
+        "01234567%0A89abc",
+        "\x1b[31m0123456789",
+        "0123456789ABCDEF",
+        "0123456789abcdeg",
+        oversized.as_str(),
+    ] {
+        let minted = resolve_task_id(true, Some(bad));
+        assert!(
+            is_valid_task_id(&minted),
+            "invalid inherited NICELY_TASK_ID {bad:?} must mint a fresh valid id, got {minted:?}"
+        );
+        assert_ne!(minted, bad);
+    }
+
+    let done = Done {
+        grant: Grant { cpus: 1, mem: 0 },
+        cmem_host_mb: 0,
+        arrival_ms: 100,
+        wait_ms: 0,
+        start_ms: 100,
+        duration_ms: 10,
+        exit: Some(0),
+        oom: false,
+        peak: Some(10),
+        container_peak_mb: None,
+        clean: true,
+        cpu: Some(5),
+        peak_mc: Some(500),
+        pool_at_grant: 2,
+        free_at_grant: 2,
+        behind: 0,
+        mem_room_mb: None,
+        share: 2,
+        cap: 1,
+        cap_reason: "declared",
+    };
+
+    let ok_rec = nested_record(
+        "WANT 1 1 0 0 background 0 g task=c run=r pid=1 enforce=watchdog wait=1 proto=1 task_id=0123456789abcdef",
+        "p",
+        &done,
+    );
+    assert_eq!(ok_rec["task_id"].as_str(), Some(valid));
+
+    for bad in [
+        "01234567%2089abc",
+        "01234567=89abcde",
+        "01234567%0A89abc",
+        "%1B[31m012345678",
+        "0123456789ABCDEF",
+        "short",
+        oversized.as_str(),
+    ] {
+        let want = format!(
+            "WANT 1 1 0 0 background 0 g task=c run=r pid=1 enforce=watchdog wait=1 proto=1 task_id={bad}"
+        );
+        let rec = nested_record(&want, "p", &done);
+        assert!(
+            rec.get("task_id").is_none(),
+            "nested_record must drop invalid task_id {bad:?}: {rec}"
+        );
+    }
+}
+
+#[test]
 fn history_uses_recorded_client_peak_to_size_next_run() {
     let run = history::parse("1 1500 5000 1200 1000").unwrap();
     assert_eq!(
