@@ -83,7 +83,7 @@ pub fn charge_mc(width: usize, hist_peak_mc: Option<u64>, rule: ChargeRule) -> u
     }
 }
 
-fn is_zero_usize(v: &usize) -> bool {
+pub(crate) fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 

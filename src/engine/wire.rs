@@ -268,9 +268,7 @@ pub struct MachineSample {
     pub run_liveness: Vec<(RunId, bool)>,
 }
 
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
+use crate::pool::is_zero_usize;
 
 /// Strongly typed frame emitted by Layer 4 to a client socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

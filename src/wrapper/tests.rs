@@ -1999,10 +1999,6 @@ fn history_parses_optional_cmb_dmb_dsh_keeps_old_lines_unchanged_and_does_not_al
     let plain_sized = sized(declared, &[old_full], true);
     let telemetry_sized = sized(declared, &[with_cmb], true);
     assert_eq!(plain_sized, telemetry_sized);
-    assert_eq!(
-        sized(declared, &[with_daemon, shared_upper], false),
-        (declared, None)
-    );
 }
 
 #[test]

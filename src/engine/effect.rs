@@ -13,12 +13,8 @@ use crate::engine::types::{
 };
 use crate::engine::wire::{RawNested, SampleRoot, ServerFrame};
 use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, WorldState};
-use crate::pool::{ChargeRule, DecideInput, Grant, PolicyBounds};
+use crate::pool::{ChargeRule, DecideInput, Grant, PolicyBounds, is_zero_usize};
 use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
 
 /// Exhaustive set of IO intents executed by the thin runtime handlers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

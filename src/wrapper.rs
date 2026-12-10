@@ -1867,11 +1867,12 @@ fn history_peak_mb(
 /// `--container-mem-per-worker`) and either the run has no Linux task slice (its process-tree peak
 /// already excludes containers) or the task slice booked container memory on the host
 /// (`cmem_host_mb > 0`, so `history_peak_mb` recorded the wrapped command's own cgroup scope peak).
-/// Observed container peak memory (MB) when measurable: on a Linux task slice with container
-/// memory declared and an observed client scope peak, the slice peak minus the client scope peak.
-/// Absent (`None`) on macOS (where `docker stats --no-stream` blocks ~1 s per container for its
-/// CPU window, omits cgroup v2 `memory.peak`, and misses short-lived `--rm` containers) and on
-/// unsliced Linux runs. Telemetry only: no sizing decision reads this value.
+fn history_client_only(sliced: bool, container_mem_declared: bool, cmem_host_mb: usize) -> bool {
+    container_mem_declared && (!sliced || cmem_host_mb > 0)
+}
+
+/// Slice peak minus client scope peak on a Linux task slice with declared container memory; `None`
+/// otherwise (telemetry only; approximate because the two peaks can occur at different moments).
 fn observed_container_peak_mb(
     sliced: bool,
     container_mem_declared: bool,
@@ -1880,10 +1881,6 @@ fn observed_container_peak_mb(
 ) -> Option<u64> {
     (sliced && container_mem_declared && scope_peak_mb > 0)
         .then(|| slice_peak_mb.saturating_sub(scope_peak_mb))
-}
-
-fn history_client_only(sliced: bool, container_mem_declared: bool, cmem_host_mb: usize) -> bool {
-    container_mem_declared && (!sliced || cmem_host_mb > 0)
 }
 
 /// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:

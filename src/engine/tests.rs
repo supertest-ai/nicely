@@ -5901,7 +5901,10 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
         .iter()
         .filter(|ef| matches!(ef, Effect::Warn { .. }))
         .count();
-    assert_eq!(warns_at, 1, "expected exactly one warning when V >= budget: {e_at:?}");
+    assert_eq!(
+        warns_at, 1,
+        "expected exactly one warning when V >= budget: {e_at:?}"
+    );
     assert_eq!(s.world.host_mem_budget_mb(), 16_000);
 
     // Subsequent samples with even larger VM (28672 MB) keep budget at 16000 and emit no repeat warning.
