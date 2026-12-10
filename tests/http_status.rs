@@ -63,6 +63,7 @@ impl Env {
         let addr_s = addr.to_string();
         let mut args = vec![
             "serve",
+            "--no-feedback",
             "--pool",
             "8",
             "--sched",

@@ -193,7 +193,8 @@ fn config_serve_beats_nicely_serve_args_and_warns_once_when_different() {
         assert!(d.server_pid().is_some(), "the wrapper was governed");
 
         // Second wrapper call against the already-running server stays silent.
-        let (granted2, err2) = d.width(d.cmd(&[]).env("NICELY_SERVE_ARGS", args));
+        // Use a distinct key so default `--sched group` does not apply call #1's learned CPU cap.
+        let (granted2, err2) = d.width(d.cmd(&["--key", "second"]).env("NICELY_SERVE_ARGS", args));
         assert_eq!(granted2, "3", "{err2}");
         assert!(err2.is_empty(), "no warning after start: {err2}");
     }

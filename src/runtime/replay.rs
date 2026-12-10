@@ -322,6 +322,7 @@ pub fn convert_events_jsonl_to_trace(
     let mut feedback = false;
     let mut queue_aware_growth = false;
     let mut sched = SchedMode::Group;
+    let mut args_source: Option<crate::engine::types::ServeArgsSource> = None;
     let mut start_wall_ms: Option<u64> = None;
 
     struct RawEvent {
@@ -382,6 +383,10 @@ pub fn convert_events_jsonl_to_trace(
                     Some("easy") => SchedMode::Easy,
                     _ => SchedMode::Group,
                 };
+                args_source = v
+                    .get("args_source")
+                    .and_then(|x| x.as_str())
+                    .and_then(crate::engine::types::ServeArgsSource::parse);
             }
             Some("sample") if cpus_nominal.is_none() => {
                 cpus_nominal = v
@@ -433,6 +438,7 @@ pub fn convert_events_jsonl_to_trace(
     cfg.sched = sched;
     cfg.feedback = feedback;
     cfg.queue_aware_growth = queue_aware_growth;
+    cfg.args_source = args_source;
     cfg.mem_ceiling_cgroup = mem_ceiling_cgroup;
     cfg.mem_ceiling_mb = mem_ceiling_mb;
     cfg.container_vm_mem_mb = container_vm_mem_mb;

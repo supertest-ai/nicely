@@ -200,6 +200,9 @@ pub struct ServerStartRecord {
     /// status (absent when `--status-http` wasn't requested or bound cleanly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_http_error: Option<String>,
+    /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_source: Option<String>,
     #[serde(default)]
     pub reserve: usize,
     #[serde(default)]
@@ -1018,6 +1021,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         supervised: w.config.supervised,
+        args_source: w.config.args_source.map(|s| s.as_str().to_string()),
         head,
         runs,
         running,
@@ -1100,6 +1104,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         psi_cpu_pct: w.machine.psi_cpu_pct.filter(|v| v.is_finite()),
         active_threads: threads.into_iter().collect(),
         supervised: w.config.supervised,
+        args_source: w.config.args_source.map(|s| s.as_str().to_string()),
     }
 }
 
@@ -1120,8 +1125,13 @@ pub fn format_status_text(w: &WorldState) -> String {
         ),
         _ => String::new(),
     };
+    let args_src = w
+        .config
+        .args_source
+        .map(|s| format!(" args_source={}", s.as_str()))
+        .unwrap_or_default();
     format!(
-        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}{}\n",
+        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}{}{}\n",
         w.pool_cpus,
         w.config.cpus_nominal,
         free_cpus,
@@ -1136,6 +1146,7 @@ pub fn format_status_text(w: &WorldState) -> String {
         } else {
             ""
         },
+        args_src,
     )
 }
 
@@ -1166,6 +1177,7 @@ pub fn project_effects(
                 queue_aware_growth: w.config.queue_aware_growth.then_some(true),
                 supervised: w.config.supervised.then_some(true),
                 status_http_error: w.config.status_http_error.clone(),
+                args_source: w.config.args_source.map(|s| s.as_str().to_string()),
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,

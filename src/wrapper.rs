@@ -474,9 +474,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             return 70;
         }
     }
-    // The hand-off markers are for this wrapper alone, not for the command. (No threads yet.)
+    // The hand-off and serve-args-source markers are internal, never for the command. (No threads yet.)
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
-    unsafe { std::env::remove_var("NICELY_HANDOFF") };
+    unsafe {
+        std::env::remove_var("NICELY_HANDOFF");
+        std::env::remove_var(crate::config::SERVE_ARGS_SOURCE_ENV);
+    }
     // A queued wrapper that handed off passes on its original arrival, for this one to re-ask with.
     let handed_arrival_ms = std::env::var("NICELY_REQUEUE")
         .ok()
@@ -1610,7 +1613,13 @@ enum AutostartOutcome {
     Failed(io::Error),
 }
 
-fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result<UnixStream> {
+fn spawn_and_wait(
+    exe: &Path,
+    sock: &Path,
+    log: &Path,
+    args: &str,
+    source: crate::engine::types::ServeArgsSource,
+) -> io::Result<UnixStream> {
     let mut c = if server_scope() {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--scope", "-q", "--collect", "--unit"])
@@ -1625,6 +1634,7 @@ fn spawn_and_wait(exe: &Path, sock: &Path, log: &Path, args: &str) -> io::Result
     let stderr_file = OpenOptions::new().create(true).append(true).open(log)?;
     c.arg("serve")
         .args(args.split_whitespace())
+        .env(crate::config::SERVE_ARGS_SOURCE_ENV, source.as_str())
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1777,7 +1787,10 @@ fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStream> {
     let state = crate::state_dir();
     std::fs::create_dir_all(&state)?;
     let log = state.join("serve.log");
-    let args = crate::config::serve_args();
+    let resolved = crate::config::serve_args();
+    if let Some(warn) = &resolved.ignored_env_warning {
+        eprintln!("{warn}");
+    }
 
     // Try a newer default nicely first (unless already handed off or recently failed).
     if try_default && let Some(cand) = find_default_binary(sock) {
@@ -1794,20 +1807,26 @@ fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStream> {
                     cand.display(),
                     m.dev(),
                     m.ino(),
-                    fnv1a_hash(&args)
+                    fnv1a_hash(&resolved.args)
                 )
             })
             .unwrap_or_else(|| format!("cand:{}", cand.display()));
 
         if !fail_marker_active(sock, &cand_key) {
-            match spawn_and_wait(&cand, sock, &log, &args) {
+            match spawn_and_wait(&cand, sock, &log, &resolved.args, resolved.source) {
                 Ok(s) => return Ok(s),
                 Err(_) => write_fail_marker(sock, &cand_key),
             }
         }
     }
 
-    spawn_and_wait(&std::env::current_exe()?, sock, &log, &args)
+    spawn_and_wait(
+        &std::env::current_exe()?,
+        sock,
+        &log,
+        &resolved.args,
+        resolved.source,
+    )
 }
 
 /// CMD with `{cpus}` and `{workers}` replaced by the CPUs, `{mem}` by the MB.
