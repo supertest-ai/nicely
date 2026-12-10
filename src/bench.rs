@@ -1990,4 +1990,333 @@ mod tests {
         assert_eq!(joined[1].1[0].wait_ms, 215_000);
         assert_eq!(joined[1].1[0].duration_ms, 3_700);
     }
+
+    fn report_json(analysis: Analysis, machine_cpus: usize) -> serde_json::Value {
+        let report = BenchReport {
+            schema: 1,
+            key: "suite:e2e".into(),
+            label: "bench-suite_e2e-1700000000".into(),
+            cmd: vec!["e2e-runner".into(), "--workers={cpus}".into()],
+            host: HostInfo {
+                name: "bench-host".into(),
+                cpus: machine_cpus,
+                mem_mb: 36864,
+                version: "0.8.21".into(),
+            },
+            widths: analysis.widths,
+            knee: analysis.knee,
+            mem: analysis.mem,
+            proposed: analysis.proposed,
+            notes: analysis.notes,
+        };
+        serde_json::to_value(&report).unwrap()
+    }
+
+    fn parse_fixture_inputs(v: &serde_json::Value) -> (usize, f64, Vec<(usize, Vec<RunRecord>)>) {
+        let machine_cpus = v["host"]["cpus"].as_u64().unwrap() as usize;
+        let eff_threshold = v["knee"]["eff_threshold"].as_f64().unwrap();
+        let inputs = v["widths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                let width = w["width"].as_u64().unwrap() as usize;
+                let runs = w["runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| RunRecord {
+                        duration_ms: r["duration_ms"].as_u64().unwrap(),
+                        wait_ms: r["wait_ms"].as_u64().unwrap(),
+                        cpu_ms: r["cpu_ms"].as_u64(),
+                        peak_mb: r["peak_mb"].as_u64().unwrap(),
+                        peak_mc: r["peak_mc"].as_u64(),
+                        exit: r["exit"].as_i64().map(|x| x as i32),
+                        cpus_outside_max: r["cpus_outside_max"].as_f64().unwrap(),
+                        cpus_outside_mean: r["cpus_outside_mean"].as_f64().unwrap(),
+                        mem_pressure: r["mem_pressure"].as_bool().unwrap(),
+                        samples: r["samples"].as_u64().unwrap() as usize,
+                        granted: r["granted"].as_u64().map(|x| x as usize),
+                        nested_cpus_max: r["nested_cpus_max"].as_u64().map(|x| x as usize),
+                        throttled_usec: r["throttled_usec"].as_u64(),
+                        throttled_ratio: r["throttled_ratio"].as_f64(),
+                    })
+                    .collect();
+                (width, runs)
+            })
+            .collect();
+        (machine_cpus, eff_threshold, inputs)
+    }
+
+    #[test]
+    fn real_outside_load_fixtures_fit_per_worker_memory_while_keeping_timing_invalid() {
+        let fixtures = [
+            ("e2e_1", include_str!("../tests/fixtures/bench/e2e_1.json")),
+            ("e2e_2", include_str!("../tests/fixtures/bench/e2e_2.json")),
+            ("e2e_3", include_str!("../tests/fixtures/bench/e2e_3.json")),
+            ("e2e_4", include_str!("../tests/fixtures/bench/e2e_4.json")),
+            ("e2e_5", include_str!("../tests/fixtures/bench/e2e_5.json")),
+        ];
+
+        for (name, raw) in fixtures {
+            let orig: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let (machine_cpus, eff_threshold, inputs) = parse_fixture_inputs(&orig);
+            let old_fixed_mb = orig["mem"]["fixed_mb"].as_u64().unwrap();
+
+            let analysis = analyze(&inputs, machine_cpus, eff_threshold, None);
+            let v = report_json(analysis, machine_cpus);
+
+            // Timing validity stays disqualified by outside_load.
+            let widths = v["widths"].as_array().unwrap();
+            assert_eq!(widths.len(), 3, "{name}: expected 3 widths");
+            for w in widths {
+                assert_eq!(w["valid"], false, "{name}: timing valid should stay false");
+                assert_eq!(
+                    w["invalid_reason"], "outside_load",
+                    "{name}: timing invalid_reason should stay outside_load"
+                );
+                assert_eq!(
+                    w["mem_valid"], true,
+                    "{name}: outside_load must not disqualify memory: {w}"
+                );
+                assert!(
+                    w["mem_invalid_reason"].is_null(),
+                    "{name}: mem_invalid_reason should be null: {w}"
+                );
+            }
+            assert_eq!(v["knee"]["verdict"], "INSUFFICIENT", "{name}");
+            assert!(v["proposed"]["cpus"].is_null(), "{name}");
+
+            // Memory now gets a base + per-worker fit.
+            assert_eq!(v["mem"]["fit"], "per_worker", "{name}: {v}");
+            let fixed_mb = v["mem"]["fixed_mb"].as_u64().unwrap();
+            let per_worker_mb = v["mem"]["per_worker_mb"].as_u64().unwrap();
+            assert!(
+                per_worker_mb > 0,
+                "{name}: expected positive per_worker_mb: {}",
+                v["mem"]
+            );
+            assert!(
+                v["proposed"]["mem_per_worker"].is_string(),
+                "{name}: expected proposed.mem_per_worker: {}",
+                v["proposed"]
+            );
+            assert!(
+                fixed_mb + per_worker_mb < old_fixed_mb,
+                "{name}: width-1 booking ({}) should be tighter than old fixed_only ({old_fixed_mb})",
+                fixed_mb + per_worker_mb
+            );
+            assert!(v["mem"]["advice"].is_null(), "{name}: unexpected advice");
+
+            // Per-width envelope checks hold at widths 1, 3, and 6.
+            let checks = v["mem"]["checks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}: missing mem.checks: {}", v["mem"]));
+            let checked_widths: Vec<u64> = checks
+                .iter()
+                .map(|c| c["width"].as_u64().unwrap())
+                .collect();
+            assert_eq!(checked_widths, vec![1, 3, 6], "{name}: {checks:?}");
+            for (c, (w, runs)) in checks.iter().zip(&inputs) {
+                let peak = runs.iter().map(|r| r.peak_mb).max().unwrap();
+                let fitted = fixed_mb + per_worker_mb * (*w as u64);
+                assert_eq!(c["ok"], true, "{name}: check failed at width {w}: {c}");
+                assert_eq!(c["peak_mb"], peak, "{name}: {c}");
+                assert_eq!(c["fitted_mb"], fitted, "{name}: {c}");
+                assert!(
+                    (fitted as f64) >= (peak as f64) * HEADROOM,
+                    "{name}: fit {fitted} < peak {peak} * {HEADROOM} at width {w}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memory_validity_ignores_outside_load_and_unsampled_but_rejects_memory_disqualifiers() {
+        let mut outside = ok_run(1000, Some(900), 300);
+        outside.cpus_outside_max = 4.0;
+        let mut unsampled = ok_run(1000, Some(900), 500);
+        unsampled.samples = 0;
+
+        // Outside load + unsampled still yield a per_worker memory fit while timing is invalid.
+        let a = analyze(&[(1, vec![outside]), (3, vec![unsampled])], 8, 0.5, None);
+        let v = report_json(a, 8);
+        assert_eq!(v["widths"][0]["valid"], false);
+        assert_eq!(v["widths"][0]["invalid_reason"], "outside_load");
+        assert_eq!(v["widths"][0]["mem_valid"], true);
+        assert!(v["widths"][0]["mem_invalid_reason"].is_null());
+        assert_eq!(v["widths"][1]["valid"], false);
+        assert_eq!(v["widths"][1]["invalid_reason"], "unsampled");
+        assert_eq!(v["widths"][1]["mem_valid"], true);
+        assert!(v["widths"][1]["mem_invalid_reason"].is_null());
+        assert_eq!(v["mem"]["fit"], "per_worker");
+        assert!(v["mem"]["per_worker_mb"].as_u64().unwrap() > 0);
+
+        // Failed, short_grant, nested_clamp, and mem_pressure all disqualify memory too.
+        let mut failed = ok_run(1000, Some(900), 300);
+        failed.exit = Some(2);
+        let mut short = ok_run(1000, Some(900), 400);
+        short.granted = Some(1);
+        let mut nested = ok_run(1000, Some(900), 500);
+        nested.nested_cpus_max = Some(2);
+        let mut pressure = ok_run(1000, Some(900), 600);
+        pressure.mem_pressure = true;
+
+        let b = analyze(
+            &[
+                (1, vec![failed]),
+                (2, vec![short]),
+                (4, vec![nested]),
+                (6, vec![pressure]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        let bv = report_json(b, 8);
+        let expected = [
+            (0, "failed"),
+            (1, "short_grant"),
+            (2, "nested_clamp"),
+            (3, "mem_pressure"),
+        ];
+        for (idx, reason) in expected {
+            assert_eq!(bv["widths"][idx]["mem_valid"], false);
+            assert_eq!(bv["widths"][idx]["mem_invalid_reason"], reason);
+        }
+    }
+
+    #[test]
+    fn ranged_task_with_only_one_memory_valid_width_fails_with_rerun_advice() {
+        let mut failed = ok_run(1000, Some(900), 500);
+        failed.exit = Some(1);
+        let mut pressure = ok_run(1000, Some(900), 900);
+        pressure.mem_pressure = true;
+
+        let a = analyze(
+            &[
+                (1, vec![ok_run(1000, Some(900), 300)]),
+                (3, vec![failed]),
+                (6, vec![pressure]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        let v = report_json(a, 8);
+        assert_eq!(v["widths"][0]["mem_valid"], true);
+        assert_eq!(v["widths"][1]["mem_valid"], false);
+        assert_eq!(v["widths"][1]["mem_invalid_reason"], "failed");
+        assert_eq!(v["widths"][2]["mem_valid"], false);
+        assert_eq!(v["widths"][2]["mem_invalid_reason"], "mem_pressure");
+
+        assert_eq!(v["mem"]["fit"], "failed");
+        assert!(v["proposed"]["mem"].is_null());
+        assert!(v["proposed"]["mem_per_worker"].is_null());
+
+        let advice = v["mem"]["advice"]
+            .as_str()
+            .expect("expected rerun advice string in mem.advice");
+        assert!(
+            advice.contains("3,6") && advice.contains("--repeat 2"),
+            "advice should name unusable widths and repeat count: {advice}"
+        );
+        assert!(
+            advice.contains("width 3") && advice.contains("exit 1"),
+            "advice should explain width 3 failure: {advice}"
+        );
+        assert!(
+            advice.contains("width 6") && advice.contains("memory pressure"),
+            "advice should explain width 6 memory pressure: {advice}"
+        );
+    }
+
+    #[test]
+    fn flat_peaks_ranged_task_keeps_fixed_only_with_note_and_passing_checks() {
+        let a = analyze(
+            &[
+                (1, vec![ok_run(1000, Some(900), 400)]),
+                (3, vec![ok_run(500, Some(950), 400)]),
+                (6, vec![ok_run(450, Some(1000), 400)]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        let v = report_json(a, 8);
+        assert_eq!(v["mem"]["fit"], "fixed_only");
+        assert_eq!(v["mem"]["per_worker_mb"], 0);
+        assert!(v["mem"]["fixed_mb"].as_u64().unwrap() >= 500);
+        assert!(v["mem"]["advice"].is_null());
+
+        let checks = v["mem"]["checks"].as_array().expect("mem.checks array");
+        assert_eq!(checks.len(), 3);
+        assert!(checks.iter().all(|c| c["ok"] == true));
+
+        let notes = v["notes"].as_array().unwrap();
+        assert!(
+            notes
+                .iter()
+                .filter_map(|n| n.as_str())
+                .any(|n| n.to_lowercase().contains("flat")),
+            "expected a note explaining flat peaks: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn fixed_width_task_keeps_fixed_only_without_flat_peaks_note() {
+        let a = analyze(&[(1, vec![ok_run(1000, Some(900), 400)])], 8, 0.5, None);
+        let v = report_json(a, 8);
+        assert_eq!(v["mem"]["fit"], "fixed_only");
+        assert_eq!(v["mem"]["per_worker_mb"], 0);
+        assert!(v["mem"]["fixed_mb"].as_u64().unwrap() >= 500);
+        assert!(v["mem"]["advice"].is_null());
+
+        let checks = v["mem"]["checks"].as_array().expect("mem.checks array");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["width"], 1);
+        assert_eq!(checks[0]["ok"], true);
+
+        let notes = v["notes"].as_array().unwrap();
+        assert!(
+            !notes
+                .iter()
+                .filter_map(|n| n.as_str())
+                .any(|n| n.to_lowercase().contains("flat")),
+            "fixed-width task should not get a flat-peaks note: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn bench_report_json_keeps_all_existing_v0821_fields_unchanged() {
+        let orig: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/bench/e2e_1.json")).unwrap();
+        let (machine_cpus, eff_threshold, inputs) = parse_fixture_inputs(&orig);
+        let analysis = analyze(&inputs, machine_cpus, eff_threshold, None);
+        let new_v = report_json(analysis, machine_cpus);
+
+        fn assert_keys_preserved(old: &serde_json::Value, new: &serde_json::Value, path: &str) {
+            if let (Some(old_obj), Some(new_obj)) = (old.as_object(), new.as_object()) {
+                for (k, old_val) in old_obj {
+                    let child_path = format!("{path}.{k}");
+                    let new_val = new_obj.get(k).unwrap_or_else(|| {
+                        panic!("existing JSON field removed: {child_path}");
+                    });
+                    assert_keys_preserved(old_val, new_val, &child_path);
+                }
+            } else if let (Some(old_arr), Some(new_arr)) = (old.as_array(), new.as_array())
+                && !old_arr.is_empty()
+                && !new_arr.is_empty()
+            {
+                assert_keys_preserved(&old_arr[0], &new_arr[0], &format!("{path}[0]"));
+            }
+        }
+
+        assert_keys_preserved(&orig, &new_v, "$");
+        // And the new additive fields exist.
+        assert!(new_v["widths"][0].get("mem_valid").is_some());
+        assert!(new_v["widths"][0].get("mem_invalid_reason").is_some());
+        assert!(new_v["mem"].get("checks").is_some());
+        assert!(new_v["mem"].get("advice").is_some());
+    }
 }

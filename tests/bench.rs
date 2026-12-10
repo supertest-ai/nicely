@@ -490,3 +490,91 @@ fn bench_repeated_flags_exit_64_and_name_both_values() {
         );
     }
 }
+
+#[test]
+fn bench_exits_nonzero_with_rerun_advice_when_ranged_task_has_one_memory_valid_width() {
+    // Use a 2-core test machine and request widths 1,4: width 1 succeeds and is granted 1 CPU,
+    // while width 4 exits 0 but gets a short grant (2 < 4 CPUs), leaving only one memory-valid
+    // width. Every child exits 0, so the non-zero exit comes strictly from the unfittable memory.
+    let dir = PathBuf::from("/tmp").join(format!("nb-ranged-unfit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let machine = "cpus=2,mem_avail=16000";
+    let mut server = Command::new(NICELY)
+        .arg("serve")
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_TEST_MACHINE", machine)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while !dir.join("s").exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "server never started"
+        );
+        sleep(Duration::from_millis(20));
+    }
+
+    let out = Command::new(NICELY)
+        .arg("bench")
+        .args([
+            "--widths",
+            "1,4",
+            "--repeat",
+            "1",
+            "--key",
+            "ranged-short",
+            "--",
+            "sh",
+            "-c",
+            "sleep 0.5 # {cpus}",
+        ])
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_CGROUP", "0")
+        .env("NICELY_TEST_MACHINE", machine)
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_CLASS")
+        .env_remove("NICELY_GROUP")
+        .env_remove("MOON_TARGET")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1 for unfittable ranged task:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("bad json ({err}): {stdout}"));
+    assert_eq!(v["widths"][0]["mem_valid"], true, "{v}");
+    assert_eq!(v["widths"][1]["mem_valid"], false, "{v}");
+    assert_eq!(v["widths"][1]["mem_invalid_reason"], "short_grant", "{v}");
+    assert_eq!(v["mem"]["fit"], "failed", "{v}");
+    assert!(v["proposed"]["mem"].is_null(), "{v}");
+    assert!(v["proposed"]["mem_per_worker"].is_null(), "{v}");
+    let advice = v["mem"]["advice"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected mem.advice in JSON: {v}"));
+    assert!(
+        advice.contains("4") && advice.contains("--repeat 2") && advice.contains("short grant"),
+        "unexpected advice: {advice}"
+    );
+    assert!(
+        stderr.contains(advice),
+        "stderr must include the same advice as JSON:\nadvice={advice}\nstderr={stderr}"
+    );
+}

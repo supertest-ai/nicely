@@ -1,0 +1,127 @@
+{
+  "schema": 1,
+  "key": "suite-4:e2e",
+  "label": "bench-suite-4_e2e-1700000004",
+  "cmd": [
+    "e2e-runner",
+    "--workers={cpus}"
+  ],
+  "host": {
+    "name": "bench-host",
+    "cpus": 14,
+    "mem_mb": 36864,
+    "version": "0.8.21"
+  },
+  "widths": [
+    {
+      "width": 1,
+      "valid": false,
+      "invalid_reason": "outside_load",
+      "noisy": false,
+      "warning": null,
+      "median_ms": 66731.0,
+      "speedup": null,
+      "marginal_eff": null,
+      "util": 0.7337069727712757,
+      "throttled_ratio": null,
+      "runs": [
+        {
+          "duration_ms": 66731,
+          "wait_ms": 0,
+          "cpu_ms": 48961,
+          "peak_mb": 1275,
+          "peak_mc": 1944,
+          "exit": 0,
+          "cpus_outside_max": 3.231,
+          "cpus_outside_mean": 2.726571428571429,
+          "mem_pressure": false,
+          "samples": 7,
+          "granted": 1,
+          "nested_cpus_max": null,
+          "throttled_usec": null,
+          "throttled_ratio": null
+        }
+      ]
+    },
+    {
+      "width": 3,
+      "valid": false,
+      "invalid_reason": "outside_load",
+      "noisy": false,
+      "warning": null,
+      "median_ms": 31786.0,
+      "speedup": null,
+      "marginal_eff": null,
+      "util": 0.5261121248348329,
+      "throttled_ratio": null,
+      "runs": [
+        {
+          "duration_ms": 31786,
+          "wait_ms": 0,
+          "cpu_ms": 50169,
+          "peak_mb": 1995,
+          "peak_mc": 2570,
+          "exit": 0,
+          "cpus_outside_max": 3.926,
+          "cpus_outside_mean": 3.2084999999999995,
+          "mem_pressure": false,
+          "samples": 4,
+          "granted": 3,
+          "nested_cpus_max": null,
+          "throttled_usec": null,
+          "throttled_ratio": null
+        }
+      ]
+    },
+    {
+      "width": 6,
+      "valid": false,
+      "invalid_reason": "outside_load",
+      "noisy": false,
+      "warning": null,
+      "median_ms": 24824.0,
+      "speedup": null,
+      "marginal_eff": null,
+      "util": 0.44426764421527554,
+      "throttled_ratio": null,
+      "runs": [
+        {
+          "duration_ms": 24824,
+          "wait_ms": 0,
+          "cpu_ms": 66171,
+          "peak_mb": 3495,
+          "peak_mc": 4953,
+          "exit": 0,
+          "cpus_outside_max": 3.926,
+          "cpus_outside_mean": 3.4579999999999997,
+          "mem_pressure": false,
+          "samples": 3,
+          "granted": 6,
+          "nested_cpus_max": null,
+          "throttled_usec": null,
+          "throttled_ratio": null
+        }
+      ]
+    }
+  ],
+  "knee": {
+    "width": null,
+    "verdict": "INSUFFICIENT",
+    "reason": null,
+    "eff_threshold": 0.5,
+    "censored_at": null,
+    "remeasure": false
+  },
+  "mem": {
+    "fit": "fixed_only",
+    "fixed_mb": 4369,
+    "per_worker_mb": 0,
+    "max_peak_mb": 3495
+  },
+  "proposed": {
+    "cpus": null,
+    "mem": "4369M",
+    "mem_per_worker": null
+  },
+  "notes": []
+}
