@@ -37,8 +37,8 @@ whether another live executable is serving the socket:
      same wire protocol.
    - **Flag newer than the older server:** Some task-wrapper flags require a minimum server version:
      `--off-cpus` needs `0.8.6`, `--unmeasured` needs `0.8.9`, `--container-mem` needs `0.8.14`,
-     `--container-mem-per-worker` needs `0.8.21`, `--provisional` needs `0.8.24`, and
-     `--probe-json` needs `0.8.24`.
+     `--container-mem-per-worker` needs `0.8.21`, `--provisional` needs `0.8.24`, `--probe-json`
+     needs `0.8.24`, and `--session-bus` needs `0.9.4`.
      If the running server is older than that version (or its version cannot be parsed), the wrapper
      **never hands off**, because the old binary would reject the flag with exit `64`. Instead, it
      prints a waiting notice to stderr:
@@ -172,15 +172,15 @@ If you want earlier stderr progress messages from waiting wrappers, lower `NICEL
 nicely: killed, exceeded memory grant 400 MB (cap 656 MB, peak 702 MB)
 ```
 
-`nicely` sets the hard memory cap to `max(floor(1.5 × grant), grant + 256 MB)` (with swap disabled
+`nicely` sets the hard memory cap to `max(⌊1.5·grant⌋, grant + 256)` MB (with swap disabled
 on Linux) only when memory is declared (`--mem`, `--mem-per-worker`, or `--container-mem*` on a
 Linux task slice).
 
 - On the **next run** of a **measured** task, `nicely` automatically doubles the killed peak in its
   task history so the task should fit immediately without manual edits.
-- **`--unmeasured` tasks are not exempt:** declaring memory with `--unmeasured` still enforces
-  `MemoryMax` / watchdog on `CMD` itself, and because `--unmeasured` ignores history, OOM kills are
-  **never** doubled automatically and will repeat until you raise the declaration.
+- **`--unmeasured` tasks:** Hard caps still apply to `CMD` when memory is declared, and OOM kills
+  are never doubled automatically (see
+  [Floors, hard caps, and `--unmeasured`](sizing.md#floors-hard-caps-and---unmeasured)).
 - **No hard cap when undeclared:** removing `--mem` / `--mem-per-worker` turns off the hard kill cap
   and lets history size the task instead (see [Sizing Tasks](sizing.md)). If the OS kernel still
   OOM-kills an undeclared task under host-wide exhaustion, `nicely` logs
@@ -193,7 +193,7 @@ Linux task slice).
 ### Handoff failed: server binary missing or changed
 
 ```text
-nicely: this machine's server (pid 12345, nicely 0.9.3) runs /path/to/nicely, which failed verification: loaded image mismatch ...
+nicely: this machine's server (pid 12345, nicely 0.9.4) runs /path/to/nicely, which failed verification: loaded image mismatch ...
 ```
 
 This happens when the binary that started the currently running server was rebuilt in place,

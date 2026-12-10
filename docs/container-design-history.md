@@ -204,10 +204,8 @@ recorded in `nicely`'s source or ADRs):
   cgroup deltas (history tokens `dmb=` for daemon peak delta and `dsh=` for concurrent `--unmeasured`
   tasks, plus `daemon_*` event fields) while `--unmeasured` tasks run, alongside approximate
   sliced-Linux container peak telemetry (`cmb=` / `container_peak_mb`). Neither is read by sizing
-  or admission; in particular, `daemon_peak_mb` (`dmb=`/`dsh=`) is telemetry-only and unsuitable for
-  automatic or manual sizing because `docker.service`'s `memory.current` includes page cache and
-  misses BuildKit `RUN` steps in sibling cgroups (see
-  [Governing Containers — What is not covered and known gaps](containers.md#what-is-not-covered-and-known-gaps)).
+  or admission, and `daemon_peak_mb` (`dmb=`/`dsh=`) is unsuitable for sizing; see
+  [Governing Containers — What is not covered and known gaps](containers.md#what-is-not-covered-and-known-gaps).
 
 ### What would close each gap
 

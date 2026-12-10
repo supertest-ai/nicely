@@ -34,8 +34,8 @@ nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem 
 - **Breaking changes to watch:**
   - **≥ `0.8.24`:** Repeating any value flag (`--cpus`, `--mem`, `--mem-per-worker`,
     `--container-mem`, `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`, including
-    `=` forms) exits `64`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`) remain
-    idempotent.
+    `=` forms) exits `64`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`,
+    `--session-bus`) remain idempotent.
   - **≥ `0.8.25`:** `nicely bench` exits `1` when a ranged sweep cannot verify a memory fit
     (`mem.fit: "failed"`, `mem.advice` on stderr and in JSON).
 
@@ -139,7 +139,7 @@ To make a repository's tasks play nicely, when asked to:
   you intentionally want a fixed run-one floor and kill cap). See
   [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#using---provisional-and-reading-the-probe).
 - **When to declare memory:** declare `--mem` and/or `--mem-per-worker` only when first runs must
-  not overshoot, the lane needs a hard OOM cap (`max(floor(1.5 × grant), grant + 256 MB)`), `{mem}`
+  not overshoot, the lane needs a hard OOM cap (`max(⌊1.5·grant⌋, grant + 256)` MB), `{mem}`
   is read ungoverned, or a ranged task needs width-proportional bookings from run one (or over a
   `< 2×` width span).
 - **Ranged declarations use base + per-worker:** when declaring memory on a ranged task, declare
@@ -152,10 +152,10 @@ To make a repository's tasks play nicely, when asked to:
   `--container-mem-per-worker` (client `--mem` is optional unless you need a run-one floor under
   Linux slice `MemoryMax`). Use `--unmeasured` with stand-in `--cpus` / `--mem` **only** for
   daemon-only work like `docker build` / BuildKit (or containers without `--container-mem*` whose
-  work cannot be measured); never add `--unmeasured` to ranged `--container-mem*` tasks. Remember
-  that `--unmeasured` is **not** exempt from `MemoryMax` / watchdog on `CMD` and its OOM kills never
-  auto-double. See
-  [docs/containers.md](https://github.com/supertest-ai/nicely/blob/main/docs/containers.md).
+  work cannot be measured); never add `--unmeasured` to ranged `--container-mem*` tasks. Hard caps
+  still apply to `CMD` when memory is declared with `--unmeasured` (see
+  [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#floors-hard-caps-and---unmeasured)).
+  See [docs/containers.md](https://github.com/supertest-ai/nicely/blob/main/docs/containers.md).
 
 ## Class and key
 
@@ -223,9 +223,9 @@ nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-thr
 Outside CPU load and missing samples disqualify timings only, not memory; `nicely bench` exits `1`
 with `mem.fit: "failed"` and `mem.advice` only when memory-invalid widths leave fewer than 2 usable
 `≥ 400 ms` widths or a per-width check fails (all-valid short sweeps yield `"unmeasured"`, exit `0`).
-Note that `nicely bench` does not accept `--container-mem*` (on sliced Linux it folds client +
-container peaks into one proposal; on macOS and unsliced Linux it cannot see container memory). See
-[docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees).
+`nicely bench` does not accept `--container-mem*`; see
+[docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#container-caveat)
+and [When to run `nicely bench`](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees).
 
 ## Refining over time
 

@@ -261,7 +261,7 @@ ORDER BY used_of_grant;
 Comparing `peak_mb` against total host booking `mem_mb + coalesce(container_mem_host_mb, 0)` keeps
 sliced-Linux container tasks accurate (their `peak_mb` is whole-group while `mem_mb` is
 client-only). A low `used_of_grant` means reserved memory sits unused, reducing concurrency. Any
-`oom_kills`, or a `worst` approaching the cap (`max(floor(1.5 × grant), grant + 256 MB)`), means the
+`oom_kills`, or a `worst` approaching the cap (`max(⌊1.5·grant⌋, grant + 256)` MB), means the
 25% history margin is thin for that task. Nonzero `cap_bound` flags undeclared ranged auto-fits that
 ran wider than `2·W` at `mem_cap_mb`, and `container_cgroup = 'rootful-twin'` confirms rootful
 Docker container measurement.

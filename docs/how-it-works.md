@@ -15,17 +15,15 @@ until it exits:
 
 - **Linux (systemd user slices):** Each top-level task runs inside a `systemd-run --user --scope`
   unit in a transient slice of its own, `nicely_<pid>.slice`, with `CPUQuota = cpus * 100%` (unless
-  `NICELY_CPU_LIMIT=none`), `MemoryMax = max(1.5 × host_grant, host_grant + 256 MB)`, and
+  `NICELY_CPU_LIMIT=none`), `MemoryMax = max(⌊1.5·host_grant⌋, host_grant + 256)` (MB), and
   `MemorySwapMax = 0`. A task counts as having declared memory if it passed `--mem`,
   `--mem-per-worker`, `--container-mem`, or `--container-mem-per-worker`: on a task slice,
   `host_grant` is `client(w) + cmem_host` (where `cmem_host` books `C(w) = Cfix + Cpw·w` at the
   granted width `w`, clamped to `mem_budget_mb`) while `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own
   `client(w)` share. A task that declared no memory is charged what its history measured, with no
   memory limit, since a measurement can miss its real work (a `docker build` measures only the
-  client). Note that `--unmeasured` is **not** exempt from hard limits: declaring `--mem` /
-  `--mem-per-worker` (or `--container-mem*` on a Linux slice) alongside `--unmeasured` still
-  enforces `MemoryMax` (and `CPUQuota`) on `CMD`'s own tree or slice, and because `--unmeasured`
-  ignores history, OOM kills are never doubled on the next run.
+  client). Declaring memory with `--unmeasured` still enforces hard limits (see
+  [Floors, hard caps, and `--unmeasured`](sizing.md#floors-hard-caps-and---unmeasured)).
   Under rootless Docker with the systemd cgroup driver, containers started with
   `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`) share the slice's limits,
   measurement, and teardown; under rootful Docker (`≥ 0.9.3`), containers in the root-level twin
@@ -56,11 +54,10 @@ until it exits:
 - **macOS (200 ms watchdog):** macOS offers no unprivileged kernel memory limit (`EPERM` on
   `memorystatus_control` / `coalition_create`), so the wrapper polls the task's process tree and
   process group every 200 ms using `phys_footprint` and kills the group if it exceeds the cap
-  (`max(1.5 × grant, grant + 256 MB)`). Because the watchdog observes only the client's process tree
+  (`max(⌊1.5·grant⌋, grant + 256)` MB). Because the watchdog observes only the client's process tree
   and never containers inside the Docker VM, the watchdog cap always covers only the client's
   declared memory (`--mem` / `--mem-per-worker`; `--container-mem` alone does not add a client
-  watchdog cap; `--unmeasured` with declared client memory is still enforced by the watchdog and
-  never doubles on OOM), while containers get their own `--memory` cap via `$NICELY_CONTAINER_ARGS`.
+  watchdog cap), while containers get their own `--memory` cap via `$NICELY_CONTAINER_ARGS`.
 
 - **No OS priority demotion:** Priority classes (`interactive`, `gate`, `background`) act strictly
   in the server's queue. Governed tasks keep their caller's OS scheduling priority (`nice` / QoS) so
@@ -201,9 +198,10 @@ without its containers, a **marked** entry is a history line carrying the `clien
     - `cmb=<MB>` (mirrored as `container_peak_mb` in `task` events): whole-group peak minus `CMD`'s
       client scope `memory.peak` on a Linux task slice with declared container memory. Under
       rootless Docker, the whole-group peak is the user slice's `memory.peak`; under rootful Docker
-      with the systemd cgroup driver, it is the maximum per-sample sum of user-slice and root-level
-      slice `memory.current`. Because the whole-group peak and client scope peak can occur at
-      different moments, `cmb=` is an approximation rather than an exact container peak.
+      with the systemd cgroup driver, it is the run maximum of
+      `max(own memory.current + twin memory.current, own memory.peak)`. Because the whole-group peak
+      and client scope peak can occur at different moments, `cmb=` is an approximation rather than
+      an exact container peak.
     - `dmb=<MB>` and `dsh=<N>` (mirrored as `daemon_peak_mb`, `daemon_shared`, and `daemon_base_mb`
       in `task` events): on Linux, `nicely serve` samples the `docker.service` cgroup's
       `memory.current` (preferring user rootless `docker.service`, then system `docker.service`)

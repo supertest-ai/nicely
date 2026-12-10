@@ -56,13 +56,13 @@ that width instead, for hosts such as CI that nicely doesn't govern). It contact
 server, writes no history, and preserves the command's PID, signals, and exit code:
 
 ```sh
-NICELY=0 nicely --cpus 1..4 --mem-per-worker 250M -- echo "workers={cpus} mem={mem}MB"
+NICELY=0 nicely --cpus 1..4 -- echo "workers={cpus}"
 ```
 
 On a machine with at least 4 CPUs, this prints:
 
 ```text
-workers=4 mem=1000MB
+workers=4
 ```
 
 ### 2. Turn governing on for your machine
@@ -87,8 +87,8 @@ No service installation is required: the first governed wrapper starts the serve
 the background and connects to it.
 
 ```sh
-nicely --cpus 1..4 --mem-per-worker 250M --key demo:hello -- \
-  sh -c 'echo "granted {cpus} CPUs / {mem} MB (env NICELY_CPUS=$NICELY_CPUS)"'
+nicely --cpus 1..4 --key demo:hello -- \
+  sh -c 'echo "granted {cpus} CPUs (env NICELY_CPUS=$NICELY_CPUS)"'
 ```
 
 Add `nicely` in front of heavy leaf tasks in your task runner (for example, `moon.yml`):
@@ -115,8 +115,8 @@ or `--mem-per-worker` only when you need a run-one floor or a hard cap (see
 `--unmeasured` marks daemon-only work whose real work runs outside `nicely`'s measurement, such as
 `docker build` / BuildKit (or containers without `--container-mem*` whose work runs outside a Linux
 slice). Such a task is granted the top of `--cpus` and its declared memory with no history applied,
-and its runs never size measured runs. Note that declaring `--mem` with `--unmeasured` still
-enforces `MemoryMax` / watchdog on `CMD` itself and never auto-doubles on OOM.
+and its runs never size measured runs (hard limits still apply to `CMD`; see
+[Sizing Tasks](docs/sizing.md#floors-hard-caps-and---unmeasured)).
 
 To adopt an existing repository's tasks (mise, Make, moon, `package.json`, or shell scripts) and
 pick flags consistently, see the bundled agent skill
@@ -290,7 +290,7 @@ When governing is on:
    memory; history only sizes the charge of one that didn't). Scripts that start containers should
    pass `$NICELY_CONTAINER_ARGS` unquoted (`docker run $NICELY_CONTAINER_ARGS …`); what it limits
    on each OS is in [the reference](docs/reference.md). On macOS, a 200 ms watchdog enforces
-   the same memory cap (`max(1.5× grant, grant + 256 MB)`), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
+   the same memory cap (`max(⌊1.5·grant⌋, grant + 256)` MB), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
    grant when the socket closes and stops the task's process group. On Linux the server also kills
    and stops the task's slice immediately, and `nicely serve` sweeps any stale slices at server
    start. When

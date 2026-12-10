@@ -15,7 +15,7 @@ The workflow for choosing `nicely` flags in a client repository and refining the
 | Parallel task with a worker knob | `nicely --cpus 1..N --key <project>:<task> -- CMD {cpus}` | Leave memory undeclared; history and ranged auto-fit learn without a hard kill cap. |
 | Single-core or no worker knob | `nicely --cpus 1 --key <project>:<task> -- CMD` | Leave memory undeclared; flat history learns with `1.25×` headroom. |
 | Task starting containers | `nicely --cpus 1..N --container-mem … --key <project>:<task> -- CMD {cpus}` | Pass `$NICELY_CONTAINER_ARGS` (or `NICELY_CGROUP_PARENT`) and `{cpus}`; client `--mem` is optional. See [§ 6](#6-containers-and-image-builds). |
-| Daemon-only work (`docker build` / BuildKit) | `nicely --cpus N --mem M --unmeasured --key <project>:<task> -- CMD` | Stand-in booking only. `MemoryMax` / watchdog still applies to `CMD` itself and never auto-heals on OOM. |
+| Daemon-only work (`docker build` / BuildKit) | `nicely --cpus N --mem M --unmeasured --key <project>:<task> -- CMD` | Stand-in booking only; see [§ 3](#floors-hard-caps-and---unmeasured) for hard-cap rules. |
 
 ## 1. Day one: wrap the leaf and leave memory undeclared
 
@@ -39,8 +39,8 @@ Wrap the **leaf** command that does the real work, never an orchestrator (`mise 
 
 Passing any value flag (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
 `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`) more than once exits `64` without
-running `CMD` (`≥ 0.8.24`; boolean flags `--unmeasured`, `--provisional`, `--probe-json` are
-idempotent).
+running `CMD` (`≥ 0.8.24`; boolean flags `--unmeasured`, `--provisional`, `--probe-json`,
+`--session-bus` are idempotent).
 
 ### Using `--provisional` and reading the probe
 
@@ -177,7 +177,7 @@ Declare `--mem` and/or `--mem-per-worker` only when one of these four cases appl
   slice) turns on the hard limit:
 
   ```text
-  cap_mb(m) = max(floor(1.5 × m), m + 256 MB)
+  cap_mb(m) = max(⌊1.5·m⌋, m + 256)   # in MB
   ```
 
   On Linux, this sets `MemoryMax` with `MemorySwapMax = 0` (bounded by any ancestor cgroup v2
@@ -312,7 +312,7 @@ The monthly log under `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` records `kin
 | Signal | Where to read it | What to change |
 |---|---|---|
 | **Waits labelled `mem` or `container_mem`** | `wait_by.mem` / `wait_by.container_mem` ([Query 4](analysis.md#4-where-the-waiting-went)); `blocked by mem` / `container_mem` in `nicely status --brief` and `nicely top` / `top --once`. | Find over-booked tasks (row below); remove guessed fixed `--mem` so undeclared auto-fit learns, or split declared `--mem` / `--container-mem` into base + per-worker; lower a high `--cpus` floor (`A`) so tasks can narrow. |
-| **OOM at its own cap** | Wrapper stderr (`nicely: killed, exceeded memory grant …`); `oom: true` in `events-*.jsonl`; `killed` in `$XDG_STATE_HOME/nicely/mem/<key>-<hash>`; `oom` in `nicely top` Events. *(An undeclared task hit by host OOM logs `no memory declared, so no cap` and sets `oom: false`.)* | Remember `cap_mb(m) = max(floor(1.5 × m), m + 256 MB)`. Measured tasks automatically double the killed run in history until settled. If kills recur on fresh hosts/keys (or under `--unmeasured`, which never auto-doubles), raise the declaration, bench for base + per-worker, or drop declared memory if a hard cap is unnecessary. |
+| **OOM at its own cap** | Wrapper stderr (`nicely: killed, exceeded memory grant …`); `oom: true` in `events-*.jsonl`; `killed` in `$XDG_STATE_HOME/nicely/mem/<key>-<hash>`; `oom` in `nicely top` Events. *(An undeclared task hit by host OOM logs `no memory declared, so no cap` and sets `oom: false`.)* | Remember `cap_mb(m) = max(⌊1.5·m⌋, m + 256)` MB. Measured tasks automatically double the killed run in history until settled. If kills recur on fresh hosts/keys (or under `--unmeasured`, see [§ 3](#floors-hard-caps-and---unmeasured)), raise the declaration, bench for base + per-worker, or drop declared memory if a hard cap is unnecessary. |
 | **Booking far above peak** | `peak_mb` vs. `mem_mb + coalesce(container_mem_host_mb, 0)` ([Query 2](analysis.md#2-memory-estimate-and-grant-against-what-was-used)); `container_mem_*` vs. `container_peak_mb` on sliced Linux; live `peak/grant` in `nicely top` / `top --once`. | History raises declarations and never lowers them. After ruling out a single spike in the last 10 runs, remove declared `--mem` / `--mem-per-worker` so history sizes it, lower the declaration, or bench to move fixed memory into `--mem-per-worker`. |
 | **High throttled time (Linux cgroup)** | `throttled_usec` in `events-*.jsonl` (`throttled_usec / (duration_ms * 1000) > 0.2`), `throttled_ratio` / `"warning": "overthreaded"` in `nicely bench`, or `throttled` in `--probe-json`. *(Absent on macOS and non-cgroup runs.)* | The command is spawning more threads than `{cpus}`. Wire `{cpus}` or `NICELY_CPUS` into its worker/thread flag (e.g. `RAYON_NUM_THREADS={cpus}`, `-j {cpus}`), or raise `--cpus` if it has no knob. |
 
@@ -340,11 +340,9 @@ for OS memory-pressure pauses), `mem`, `container_mem`, `reservation`, `backstop
     [Governing Containers — Sizing a container lane](containers.md#sizing-a-container-lane).
 - **Image builds (`docker build`, `docker buildx`, BuildKit):** Builds run inside the Docker daemon
   outside any task slice. Wrap them with `--unmeasured` and stand-in `--cpus` + `--mem` so admission
-  books their share without letting near-zero CLI measurements shrink future bookings. Remember that
-  `MemoryMax` / watchdog still applies to `CMD` itself and `--unmeasured` OOM kills never
-  auto-double. **Never size stand-ins from `daemon_peak_mb` (`dmb=`/`dsh=`)** — `docker.service`'s
-  `memory.current` includes page cache and misses BuildKit `RUN` steps in sibling cgroups, so it is
-  telemetry-only and unsuitable for sizing. See
+  books their share without letting near-zero CLI measurements shrink future bookings (hard caps
+  still apply to `CMD`; see [§ 3](#floors-hard-caps-and---unmeasured)). Do not size stand-ins from
+  `daemon_peak_mb` (`dmb=`/`dsh=`); see
   [Governing Containers — What is not covered and known gaps](containers.md#what-is-not-covered-and-known-gaps).
 
 ## Planned, not released

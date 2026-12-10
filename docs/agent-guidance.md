@@ -39,8 +39,8 @@ For the full day-one-to-refinement workflow, see
 - **Exception — `nicely bench`:** use `nicely bench` for new ranged tasks needing a verified
   declared `--mem` + `--mem-per-worker` split, a measured CPU knee, or widths history has never
   seen. Pass `{cpus}` (or read `NICELY_CPUS`) in the command and `--class gate` to queue ahead of
-  background CI (`nicely bench` does not accept `--container-mem*`: on sliced Linux it folds client
-  + container peaks into one proposal; on macOS/unsliced Linux it cannot see containers):
+  background CI (`nicely bench` does not accept `--container-mem*`; see Sizing Tasks for container
+  caveats):
 
   ```sh
   nicely bench --key myproject:rust-tests --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
