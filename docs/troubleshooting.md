@@ -1,7 +1,7 @@
 # Versions, Handoff, and Troubleshooting
 
 This guide explains how multiple versions of `nicely` coexist safely on one machine, how automatic
-startup and binary handoff work in 0.6.0, and how to diagnose common issues.
+startup and binary handoff work, and how to diagnose common issues.
 
 ## Multiple versions on one machine
 
@@ -10,7 +10,7 @@ Different repositories and git branches often pin different `nicely` versions (f
 
 When `nicely serve` starts on a socket `SOCK`, it writes two identity files atomically:
 
-1. **`<SOCK>.identity.json`** (authoritative since 0.6.0): records `pid`, `version`, `protocol`,
+1. **`<SOCK>.identity.json`** (authoritative): records `pid`, `version`, `protocol`,
    canonical `exe`, `sock`, and the server's loaded main executable image `(exe_dev, exe_ino)`
    captured directly from the OS without reopening the path.
 2. **`$XDG_STATE_HOME/nicely/server.json`**: legacy single-file identity kept updated for older
@@ -36,7 +36,9 @@ whether another live executable is serving the socket:
      `NICELY_HANDOFF=1` (stripped before `CMD` runs), so client and server always speak the exact
      same wire protocol.
    - **Flag newer than the older server:** Some task-wrapper flags require a minimum server version:
-     `--off-cpus` needs `0.8.6`, `--unmeasured` needs `0.8.9`, and `--container-mem` needs `0.8.14`.
+     `--off-cpus` needs `0.8.6`, `--unmeasured` needs `0.8.9`, `--container-mem` needs `0.8.14`,
+     `--container-mem-per-worker` needs `0.8.21`, `--provisional` needs `0.8.24`, and
+     `--probe-json` needs `0.8.24`.
      If the running server is older than that version (or its version cannot be parsed), the wrapper
      **never hands off**, because the old binary would reject the flag with exit `64`. Instead, it
      prints a waiting notice to stderr:
@@ -50,7 +52,7 @@ whether another live executable is serving the socket:
      - the server predates `SHUTDOWN_IF_IDLE` (older than `0.2.0`); or
      - this wrapper runs inside one of the busy server's own tasks or a `nicely run` lease, which
        would self-deadlock.
-   - **Verified handoff (0.6.0):** When `<SOCK>.identity.json` includes `(exe_dev, exe_ino)`, the
+   - **Verified handoff:** When `<SOCK>.identity.json` includes `(exe_dev, exe_ino)`, the
      client verifies the loaded image matches before running a single instruction of it—via
      `fexecve` on Linux, and via suspended `posix_spawn` + `PROC_PIDREGIONPATHINFO` (with foreground
      TTY handoff/restore when the wrapper leads the terminal's foreground process group with all
@@ -140,10 +142,12 @@ Check the live queue before killing anything:
 nicely status --brief
 ```
 
-Or open the live dashboard:
+Or open the live dashboard (or print a one-shot frame in scripts and agent shells; plain `nicely top`
+requires a TTY and exits `2` without one):
 
 ```sh
-nicely top
+nicely top                 # interactive terminal dashboard
+nicely top --once          # one plain-text frame (≥ 0.9.3; optional WxH, default TTY or 160x40)
 ```
 
 What the `blocked by` reason means:
@@ -168,11 +172,19 @@ If you want earlier stderr progress messages from waiting wrappers, lower `NICEL
 nicely: killed, exceeded memory grant 400 MB (cap 656 MB, peak 702 MB)
 ```
 
-`nicely` sets the hard memory cap to `max(1.5 × grant, grant + 256 MB)` (with swap disabled on
-Linux).
+`nicely` sets the hard memory cap to `max(floor(1.5 × grant), grant + 256 MB)` (with swap disabled
+on Linux) only when memory is declared (`--mem`, `--mem-per-worker`, or `--container-mem*` on a
+Linux task slice).
 
-- On the **next run**, `nicely` automatically doubles the killed peak in its task history so the
-  task should fit immediately without manual edits.
+- On the **next run** of a **measured** task, `nicely` automatically doubles the killed peak in its
+  task history so the task should fit immediately without manual edits.
+- **`--unmeasured` tasks are not exempt:** declaring memory with `--unmeasured` still enforces
+  `MemoryMax` / watchdog on `CMD` itself, and because `--unmeasured` ignores history, OOM kills are
+  **never** doubled automatically and will repeat until you raise the declaration.
+- **No hard cap when undeclared:** removing `--mem` / `--mem-per-worker` turns off the hard kill cap
+  and lets history size the task instead (see [Sizing Tasks](sizing.md)). If the OS kernel still
+  OOM-kills an undeclared task under host-wide exhaustion, `nicely` logs
+  `nicely: the kernel OOM-killed in the task (no memory declared, so no cap)` and sets `oom: false`.
 - If a task's history has drifted too high or too low, inspect or delete its history file under
   `$XDG_STATE_HOME/nicely/mem/` (files are named `<sanitized-key>-<hash>`).
 - To audit memory usage across all tasks, run Query 2 in
@@ -181,7 +193,7 @@ Linux).
 ### Handoff failed: server binary missing or changed
 
 ```text
-nicely: this machine's server (pid 12345, nicely 0.6.0) runs /path/to/nicely, which failed verification: loaded image mismatch ...
+nicely: this machine's server (pid 12345, nicely 0.9.3) runs /path/to/nicely, which failed verification: loaded image mismatch ...
 ```
 
 This happens when the binary that started the currently running server was rebuilt in place,
