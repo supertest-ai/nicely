@@ -147,7 +147,7 @@ pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) ->
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] [--provisional] [--probe-json] [--session-bus] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -289,10 +289,6 @@ struct TaskOptions {
     /// Emits the one-run sizing proposal as a single compact JSON line on stderr.
     #[arg(long)]
     probe_json: bool,
-    /// Linux: gives CMD the user's session bus, which nicely otherwise hides from a scoped CMD.
-    /// For a tool that needs a bus service (Secret Service) and won't move itself out of the scope.
-    #[arg(long)]
-    session_bus: bool,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -317,7 +313,6 @@ impl TaskOptions {
             unmeasured,
             provisional,
             probe_json,
-            session_bus,
             command: _,
         } = self;
         let flags = [
@@ -331,7 +326,6 @@ impl TaskOptions {
             ),
             (*probe_json, "--probe-json", PROVISIONAL_MIN_VERSION),
             (*provisional, "--provisional", PROVISIONAL_MIN_VERSION),
-            (*session_bus, "--session-bus", "0.9.4"),
         ];
         flags
             .into_iter()
@@ -407,7 +401,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     let unmeasured = options.unmeasured;
     let provisional = options.provisional;
-    let session_bus = options.session_bus;
     let probe_disabled = std::env::var("NICELY_PROBE").as_deref() == Ok("0");
     let probe_json = options.probe_json || std::env::var("NICELY_PROBE_JSON").as_deref() == Ok("1");
     let any_sizing_declared = options.cpus.is_some()
@@ -751,14 +744,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             }
         }
         // Chromium moves itself into a scope of its own over the session bus, escaping the limits;
-        // without a bus it stays, so CMD gets one only with --session-bus. (systemd-run itself
-        // needs the bus, so this goes on CMD only.)
-        pre.push("--".into());
-        if !session_bus {
-            pre.extend(
-                ["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from),
-            );
-        }
+        // without a bus it stays. (systemd-run itself needs the bus, so this goes on CMD only.)
+        pre.extend(
+            [
+                "--",
+                "env",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent",
+            ]
+            .map(String::from),
+        );
         argv.splice(0..0, pre);
     }
     let mut c = Command::new(&argv[0]);
@@ -773,10 +767,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         c.env_remove("NICELY_PARENT_START");
     }
-    // Scoped: for systemd-run, and CMD goes without (`env`) unless --session-bus. Unscoped, a
-    // caller (an outer nicely task) may have hidden it.
-    if scoped || (session_bus && cfg!(target_os = "linux")) {
-        c.env("DBUS_SESSION_BUS_ADDRESS", user_bus());
+    if scoped {
+        c.env("DBUS_SESSION_BUS_ADDRESS", user_bus()); // for systemd-run; CMD goes without (`env`)
     }
     // A nested task keeps its parent's: its containers count in the parent's grant, as it does.
     if sliced {
