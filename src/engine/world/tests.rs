@@ -93,6 +93,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             final_cpu_credited: false,
             last_sampled_cpu_ms: 400,
             last_cpu_mc: None,
+            recent_cpu_mc: VecDeque::new(),
             sampled_rss_mb: 0,
             current_rss_mb: None,
             peak_mc_observed: None,

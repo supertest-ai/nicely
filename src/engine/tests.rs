@@ -1695,6 +1695,9 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                 op,
                 crate::engine::world::PendingOp::SampleMachine { roots: Vec::new() },
             );
+            // Keep total non-yielding CPU busy at nominal so utilization-gated feedback stays
+            // active while `busy - ours == competing` holds `target = pool + 1` inside the band.
+            let ours = nominal - competing;
             send(
                 s,
                 &mut seq,
@@ -1702,8 +1705,8 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                     op,
                     sample: crate::engine::wire::MachineSample {
                         dt_ms: 1_000,
-                        busy_mc: competing * 1000,
-                        ours_mc: 0,
+                        busy_mc: nominal as u64 * 1000,
+                        ours_mc: ours as u64 * 1000,
                         yielding_mc: 0,
                         per_root: Vec::new(),
                         mem_avail_mb: 8_000,
@@ -1713,7 +1716,7 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                         daemon_anon_mb: None,
                         mem_pressure,
                         pressure_label: if mem_pressure { "warn" } else { "normal" }.into(),
-                        load1: competing as f64,
+                        load1: nominal as f64,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
                     },
@@ -8655,4 +8658,452 @@ fn a_requeued_task_keeps_its_place_only_for_a_recent_arrival_before_the_server_s
             }
         }
     }
+}
+
+fn push_machine_sample(
+    s: &mut EngineState,
+    seq: &mut u64,
+    mono_ms: u64,
+    (busy_mc, ours_mc, yielding_mc): (u64, u64, u64),
+    psi_cpu_pct: Option<f64>,
+    per_root: Vec<crate::engine::wire::RootUsage>,
+) -> Vec<Effect> {
+    let op = s.world.alloc_op();
+    s.world.pending_ops.insert(
+        op,
+        crate::engine::world::PendingOp::SampleMachine { roots: Vec::new() },
+    );
+    *seq += 1;
+    let pkt = WirePacket {
+        seq: *seq,
+        batch_id: *seq,
+        mono_ms,
+        wall_ms: 1_700_000_000_000 + mono_ms,
+        kind: WireKind::Sampled {
+            op,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc,
+                ours_mc,
+                yielding_mc,
+                per_root,
+                mem_avail_mb: s.world.config.mem_budget_mb,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: None,
+                daemon_mem_mb: None,
+                mem_pressure: false,
+                pressure_label: "normal".into(),
+                load1: busy_mc as f64 / 1000.0,
+                psi_cpu_pct,
+                run_liveness: Vec::new(),
+            },
+        },
+    };
+    super::step_batch(s, &[pkt])
+}
+
+#[test]
+fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturation() {
+    let mut cfg = EngineConfig::new(32, 32_000);
+    cfg.feedback = true;
+    let shrink_dwell = cfg.shrink_dwell;
+    let grow_dwell = cfg.grow_dwell;
+    assert_eq!(
+        grow_dwell, shrink_dwell,
+        "pool growth dwell should match shrink dwell for symmetric recovery"
+    );
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let mut t = 0u64;
+
+    // Sustained competing load while overall host utilization is well below saturation and CPU PSI
+    // is low must not shrink the governed pool.
+    for i in 0..40 {
+        t += 1_000;
+        let psi = if i < 20 { None } else { Some(2.0) };
+        push_machine_sample(&mut s, &mut seq, t, (12_000, 0, 0), psi, Vec::new());
+        assert_eq!(
+            s.world.pool_cpus, 32,
+            "idle-ish host shrunk pool on sample {i}"
+        );
+    }
+
+    // Once total non-yielding busy cores saturate the host, feedback must not react on the first
+    // sample, then must shrink the pool once sustained past dwell.
+    t += 1_000;
+    push_machine_sample(&mut s, &mut seq, t, (28_000, 16_000, 0), None, Vec::new());
+    assert_eq!(s.world.pool_cpus, 32, "must respect shrink dwell");
+    let mut shrunk_at = None;
+    for i in 2..=30 {
+        t += 1_000;
+        push_machine_sample(&mut s, &mut seq, t, (28_000, 16_000, 0), None, Vec::new());
+        if s.world.pool_cpus < 32 {
+            shrunk_at = Some(i);
+            break;
+        }
+    }
+    assert!(
+        shrunk_at.is_some(),
+        "pool should shrink under sustained saturation"
+    );
+    let shrunk_pool = s.world.pool_cpus;
+    assert!(shrunk_pool < 32);
+
+    // Once host utilization drops back to idle-ish, the pool must recover back to nominal.
+    let mut recovered = false;
+    for _ in 0..60 {
+        t += 1_000;
+        push_machine_sample(&mut s, &mut seq, t, (4_000, 0, 0), None, Vec::new());
+        if s.world.pool_cpus == 32 {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(
+        recovered,
+        "pool should recover to nominal after saturation ends, got {}",
+        s.world.pool_cpus
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn feedback_reacts_to_high_cpu_psi_even_when_busy_cores_are_low() {
+    let mut cfg = EngineConfig::new(32, 32_000);
+    cfg.feedback = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let mut t = 0u64;
+
+    // Only 10/32 cores busy (low utilization), but high Linux CPU PSI indicates real contention.
+    for _ in 0..30 {
+        t += 1_000;
+        push_machine_sample(&mut s, &mut seq, t, (10_000, 0, 0), Some(25.0), Vec::new());
+    }
+    assert!(
+        s.world.pool_cpus < 32,
+        "high CPU PSI should gate competing load into Ctl even below busy threshold"
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn feedback_yielding_background_cpu_does_not_trip_saturation_gate() {
+    let mut cfg = EngineConfig::new(16, 16_000);
+    cfg.feedback = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let mut t = 0u64;
+
+    // 16/16 cores busy total, but 10 cores are yielding background QoS (only 6 non-yielding).
+    for _ in 0..40 {
+        t += 1_000;
+        push_machine_sample(
+            &mut s,
+            &mut seq,
+            t,
+            (16_000, 2_000, 10_000),
+            None,
+            Vec::new(),
+        );
+    }
+    assert_eq!(
+        s.world.pool_cpus, 16,
+        "yielding background work must not trip the saturation gate"
+    );
+}
+
+#[test]
+fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
+    let mut cfg = EngineConfig::new(4, 16_000);
+    cfg.sched = SchedMode::Group;
+    cfg.charge_rule = ChargeRule::V1Peak;
+    cfg.feedback = false;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    // Task 1 takes the entire 4-core pool with no history (initial charge = 4000 mc).
+    assert_eq!(
+        granted_conns(&request_at(
+            &mut s,
+            &mut seq,
+            0,
+            ConnId(1),
+            want_frame(4, 4, PriorityClass::Gate, None)
+        )),
+        vec![ConnId(1)]
+    );
+    let tid1 = TaskId(1);
+    let initial_charge = s.world.tasks[&tid1].charge_mc;
+    assert_eq!(initial_charge, 4_000);
+
+    // Task 2 wants 1 core and must wait while Task 1 holds its full grant-time charge.
+    assert!(
+        granted_conns(&request_at(
+            &mut s,
+            &mut seq,
+            1_000,
+            ConnId(2),
+            want_frame(1, 1, PriorityClass::Gate, None)
+        ))
+        .is_empty()
+    );
+
+    let quiet_sample = |s: &mut EngineState, seq: &mut u64, t_ms: u64, tid: TaskId| {
+        push_machine_sample(
+            s,
+            seq,
+            t_ms,
+            (50, 50, 0),
+            None,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid),
+                cpu_ms: 50,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        )
+    };
+
+    // During warmup, quiet samples must keep the grant-time charge and keep Task 2 queued.
+    for sec in 2..=20 {
+        let eff = quiet_sample(&mut s, &mut seq, sec * 1_000, tid1);
+        assert!(
+            granted_conns(&eff).is_empty(),
+            "Task 2 admitted before warmup at {sec}s"
+        );
+        assert_eq!(s.world.tasks[&tid1].charge_mc, initial_charge);
+    }
+
+    // Past warmup, Task 1's charge decays below its grant while remaining strictly positive,
+    // freeing room to admit Task 2.
+    let mut admitted_t2 = false;
+    for sec in 21..=45 {
+        let eff = quiet_sample(&mut s, &mut seq, sec * 1_000, tid1);
+        if granted_conns(&eff).contains(&ConnId(2)) {
+            admitted_t2 = true;
+            break;
+        }
+    }
+    assert!(admitted_t2, "Task 2 should be admitted once Task 1 decays");
+    let decayed = s.world.tasks[&tid1].charge_mc;
+    assert!(decayed > 0 && decayed < initial_charge, "charge={decayed}");
+
+    // Debt repayment: finish Task 2, shrink the pool while Task 3 holds 4000 mc -> creates debt;
+    // once Task 3 crosses warmup quietly, its decay must repay part of the debt.
+    finish_task_at(&mut s, &mut seq, 46_000, ConnId(2));
+    finish_task_at(&mut s, &mut seq, 46_500, ConnId(1));
+    assert_eq!(
+        granted_conns(&request_at(
+            &mut s,
+            &mut seq,
+            47_000,
+            ConnId(3),
+            want_frame(4, 4, PriorityClass::Gate, None)
+        )),
+        vec![ConnId(3)]
+    );
+    let tid3 = TaskId(3);
+    s.world.pool_cpus = 2;
+    s.world.sync_debt_after_involuntary();
+    let debt_before = s.world.debt_mc;
+    assert!(debt_before > 0);
+    for sec in 1..=40 {
+        quiet_sample(&mut s, &mut seq, 47_000 + sec * 1_000, tid3);
+    }
+    assert!(
+        s.world.debt_mc < debt_before,
+        "charge decay must repay debt: before={debt_before}, after={}",
+        s.world.debt_mc
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
+    // 1. Under V1Peak: idle tasks settle to a strictly positive floor, moderate tasks retain
+    //    headroom above observed CPU while staying below grant, and bursts never exceed grant.
+    let mut cfg = EngineConfig::new(8, 16_000);
+    cfg.charge_rule = ChargeRule::V1Peak;
+    cfg.feedback = false;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    for id in 1..=3u64 {
+        assert_eq!(
+            granted_conns(&request_at(
+                &mut s,
+                &mut seq,
+                0,
+                ConnId(id),
+                want_frame(2, 2, PriorityClass::Gate, None)
+            )),
+            vec![ConnId(id)]
+        );
+    }
+    let (t_zero, t_tiny, t_steady) = (TaskId(1), TaskId(2), TaskId(3));
+
+    for sec in 1..=40 {
+        push_machine_sample(
+            &mut s,
+            &mut seq,
+            sec * 1_000,
+            (850, 850, 0),
+            None,
+            vec![
+                crate::engine::wire::RootUsage {
+                    id: OwnerId::Task(t_zero),
+                    cpu_ms: 0,
+                    rss_kb: 0,
+                    overlaps_surviving_root: false,
+                },
+                crate::engine::wire::RootUsage {
+                    id: OwnerId::Task(t_tiny),
+                    cpu_ms: 50,
+                    rss_kb: 0,
+                    overlaps_surviving_root: false,
+                },
+                crate::engine::wire::RootUsage {
+                    id: OwnerId::Task(t_steady),
+                    cpu_ms: 800,
+                    rss_kb: 0,
+                    overlaps_surviving_root: false,
+                },
+            ],
+        );
+    }
+    let zero_charge = s.world.tasks[&t_zero].charge_mc;
+    let tiny_charge = s.world.tasks[&t_tiny].charge_mc;
+    let steady_charge = s.world.tasks[&t_steady].charge_mc;
+    assert!(zero_charge > 0 && zero_charge < 1_000, "zero={zero_charge}");
+    assert_eq!(
+        zero_charge, tiny_charge,
+        "both idle tasks should settle to the same positive floor"
+    );
+    assert!(
+        steady_charge > 800 && steady_charge < 2_000,
+        "steady task should decay below grant with headroom above usage, got {steady_charge}"
+    );
+
+    // Oversized burst sample must remain capped at the 2-core grant (2000 mc).
+    push_machine_sample(
+        &mut s,
+        &mut seq,
+        41_000,
+        (10_000, 10_000, 0),
+        None,
+        vec![crate::engine::wire::RootUsage {
+            id: OwnerId::Task(t_zero),
+            cpu_ms: 10_000,
+            rss_kb: 0,
+            overlaps_surviving_root: false,
+        }],
+    );
+    assert_eq!(s.world.tasks[&t_zero].charge_mc, 2_000);
+    s.world.check_invariants().unwrap();
+
+    // 2. Under V0Whole, live charge never decays below whole-worker grant.
+    let mut cfg_w = EngineConfig::new(4, 16_000);
+    cfg_w.charge_rule = ChargeRule::V0Whole;
+    cfg_w.feedback = false;
+    let mut sw = EngineState::new(cfg_w, 1_700_000_000_000);
+    let mut seq_w = 0u64;
+    assert_eq!(
+        granted_conns(&request_at(
+            &mut sw,
+            &mut seq_w,
+            0,
+            ConnId(1),
+            want_frame(2, 2, PriorityClass::Gate, None)
+        )),
+        vec![ConnId(1)]
+    );
+    for sec in 1..=45 {
+        push_machine_sample(
+            &mut sw,
+            &mut seq_w,
+            sec * 1_000,
+            (0, 0, 0),
+            None,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(TaskId(1)),
+                cpu_ms: 0,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        );
+    }
+    assert_eq!(sw.world.tasks[&TaskId(1)].charge_mc, 2_000);
+}
+
+#[test]
+fn v1_peak_upward_burst_after_decay_ratchets_immediately_and_holds_across_window() {
+    let mut cfg = EngineConfig::new(4, 16_000);
+    cfg.charge_rule = ChargeRule::V1Peak;
+    cfg.feedback = false;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    assert_eq!(
+        granted_conns(&request_at(
+            &mut s,
+            &mut seq,
+            0,
+            ConnId(1),
+            want_frame(4, 4, PriorityClass::Gate, None)
+        )),
+        vec![ConnId(1)]
+    );
+    let tid = TaskId(1);
+
+    let sample_cpu = |s: &mut EngineState, seq: &mut u64, t_ms: u64, cpu_ms: u64| {
+        push_machine_sample(
+            s,
+            seq,
+            t_ms,
+            (cpu_ms, cpu_ms, 0),
+            None,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid),
+                cpu_ms,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        )
+    };
+
+    // Decay down during sustained quiet execution.
+    for sec in 1..=40 {
+        sample_cpu(&mut s, &mut seq, sec * 1_000, 0);
+    }
+    let decayed = s.world.tasks[&tid].charge_mc;
+    assert!(decayed < 1_000, "should have decayed, got {decayed}");
+
+    // Single burst sample ratchets charge immediately.
+    sample_cpu(&mut s, &mut seq, 41_000, 3_000);
+    let bursted = s.world.tasks[&tid].charge_mc;
+    assert!(
+        (3_000..=4_000).contains(&bursted),
+        "upward burst must ratchet immediately, got {bursted}"
+    );
+
+    // Subsequent quiet samples inside the rolling window must not collapse the burst charge.
+    for sec in 42..=55 {
+        sample_cpu(&mut s, &mut seq, sec * 1_000, 0);
+    }
+    assert!(
+        s.world.tasks[&tid].charge_mc >= 3_000,
+        "burst should remain protected while inside the rolling window"
+    );
+
+    // Once the burst ages out of the rolling window, charge decays back to the quiet floor.
+    for sec in 56..=80 {
+        sample_cpu(&mut s, &mut seq, sec * 1_000, 0);
+    }
+    assert_eq!(
+        s.world.tasks[&tid].charge_mc, decayed,
+        "charge should decay back once burst leaves the rolling window"
+    );
+    s.world.check_invariants().unwrap();
 }

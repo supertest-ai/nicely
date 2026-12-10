@@ -353,8 +353,10 @@ fn outside_work_that_yields_never_shrinks_the_pool() {
     for (yielding, want) in [(6.0, 14), (2.0, 10), (0.0, 8)] {
         let mut h = Harness::new(SchedMode::Group, 14, 0, 16_000);
         h.state.world.config.feedback = true;
+        // 7 cores of governed work keep non-yielding utilization saturated whenever competing work
+        // is present (7 + 4 = 11 >= 75% of 14), while 6 cores of pure yielding work never shrink.
         for _ in 0..120 {
-            h.feed_sample(6.0, 0.0, yielding);
+            h.feed_sample(13.0, 7.0, yielding);
         }
         let band = h.state.world.config.band;
         assert!(

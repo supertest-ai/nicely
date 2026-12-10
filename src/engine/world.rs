@@ -20,6 +20,61 @@ use crate::pool::{CapReason, ChargeRule, DecideInput, Grant, ceil50};
 /// Oldest original arrival a re-asked WANT's `arrived_ms=` may claim, before this server's start.
 pub const REQUEUE_MAX_AGE_MS: u64 = 24 * 3_600_000;
 
+// Scheduler tuning constants for utilization-gated CPU feedback (P1) and windowed live CPU
+// charge decay (P2). All constants live in one place with half/double replay sensitivity measured
+// by duration-preserving counterfactual replay (`[Replayed-CF]`, 45.8 h) over `build-01`
+// (`103,128 s` default, `136 s` >=31c, `44 s` max >=28c streak) and `build-02` (`99,736 s`
+// default, `182 s` >=31c, `69 s` max >=28c streak):
+//
+// | Constant                    | Default | Half (b01 / b02 Δ wait, >=31c)          | Double (b01 / b02 Δ wait, >=31c)             |
+// |-----------------------------|---------|-----------------------------------------|----------------------------------------------|
+// | FEEDBACK_BUSY_FRACTION      | 0.75    | 0.375: +9.4% / +0.9% (151s / 184s)      | 1.50*: +0.1% / +0.1% (135s / 182s)           |
+// | FEEDBACK_PSI_CPU_PCT        | 10.0%   | 5.0%:  +2.5% / +2.6% (144s / 190s)      | 20.0%: +0.9% / -0.4% (137s / 181s)           |
+// | DEFAULT_GROW_DWELL          | 5 s     | 2-3 s: -0.0% / -0.1% (134-136s / 181s)  | 10 s:  +0.8% / +0.2% (130s / 181s)           |
+// | CHARGE_DECAY_WARMUP/WINDOW  | 30 s    | 15 s:  -2.9% / -1.3% (147s / 181s)      | 60 s: +12.3% / +2.7% (146s / 188s)           |
+// | CHARGE_DECAY_HEADROOM       | 5/4     | +12.5% (9/8): -0.2% / -0.0% (135/181s)  | +50% (3/2): -0.2% / +0.0% (136/182s)         |
+// |  (literal multiplier half/2x)         | 0.625x: +1.6% / -0.9% (134s / 180s)     | 2.50x: +8.6% / +0.1% (137s / 181s)           |
+// | CHARGE_DECAY_FLOOR_MC       | 250 mc  | 125 mc: +0.0% / -0.4% (133s / 182s)     | 500 mc: +0.4% / +0.1% (129s / 181s)          |
+//
+// *At `FEEDBACK_BUSY_FRACTION = 1.50` (> 1.0), the busy gate never fires so Linux falls back to
+// PSI-only gating (identical to `1.00` within 0.1%), while macOS (no CPU PSI) would lose CPU
+// feedback altogether. `0.75` preserves both macOS feedback and Linux pre-saturation damping.
+/// Non-yielding busy fraction of `cpus_nominal` at or above which competing load feeds `Ctl`.
+pub(crate) const FEEDBACK_BUSY_FRACTION: f64 = 0.75;
+/// Linux CPU PSI `some avg10` percentage at or above which competing load feeds `Ctl` even below
+/// `FEEDBACK_BUSY_FRACTION`.
+pub(crate) const FEEDBACK_PSI_CPU_PCT: f64 = 10.0;
+/// Consecutive growth-eligible samples before `Ctl` grows the governed pool (symmetric with shrink).
+pub(crate) const DEFAULT_GROW_DWELL: u32 = 5;
+/// Minimum task runtime (ms) before live `V1Peak` `charge_mc` is allowed to decay below grant/peak.
+pub(crate) const CHARGE_DECAY_WARMUP_MS: u64 = 30_000;
+/// Trailing window (ms) over which `V1Peak` live CPU samples are retained for charge decay.
+pub(crate) const CHARGE_DECAY_WINDOW_MS: u64 = 30_000;
+/// Headroom multiplier numerator applied to the rolling peak (`5/4 = 1.25×`).
+pub(crate) const CHARGE_DECAY_HEADROOM_NUM: u64 = 5;
+/// Headroom multiplier denominator applied to the rolling peak (`5/4 = 1.25×`).
+pub(crate) const CHARGE_DECAY_HEADROOM_DEN: u64 = 4;
+/// Minimum millicores a decayed `V1Peak` task retains (capped at its grant width).
+pub(crate) const CHARGE_DECAY_FLOOR_MC: u64 = 250;
+
+/// Gates competing outside load for `Ctl::step`: passes `competing` through only when non-yielding
+/// busy cores reach `FEEDBACK_BUSY_FRACTION` of `nominal` OR Linux CPU PSI reaches
+/// `FEEDBACK_PSI_CPU_PCT`; otherwise returns `0.0`.
+pub(crate) fn gated_competing_cores(
+    competing: f64,
+    non_yielding_busy: f64,
+    nominal: usize,
+    psi_cpu_pct: Option<f64>,
+) -> f64 {
+    let busy_saturated = non_yielding_busy >= (nominal as f64) * FEEDBACK_BUSY_FRACTION;
+    let psi_saturated = psi_cpu_pct.is_some_and(|p| p >= FEEDBACK_PSI_CPU_PCT);
+    if busy_saturated || psi_saturated {
+        competing
+    } else {
+        0.0
+    }
+}
+
 /// Pool-size feedback controller fed one competing-load sample per accepted interval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ctl {
@@ -217,6 +272,9 @@ pub struct TaskState {
     /// Most recent sample-to-sample CPU rate (millicores) observed for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cpu_mc: Option<u64>,
+    /// Trailing window of `(mono_ms, cpu_mc)` samples for `V1Peak` live CPU charge decay.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub recent_cpu_mc: VecDeque<(u64, u64)>,
     pub sampled_rss_mb: u64,
     /// Most recent sampled RSS / physical footprint (MB) observed for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +357,48 @@ impl TaskState {
 
     pub fn legacy_lent_total(&self) -> usize {
         self.legacy_children.values().sum()
+    }
+
+    /// Records a live CPU sample and computes the decayed `V1Peak` target millicores once the
+    /// task has run past `CHARGE_DECAY_WARMUP_MS`. Never raises `charge_mc`, never decays below
+    /// `CHARGE_DECAY_FLOOR_MC` (capped at `max_mc`), and never exceeds `max_mc`.
+    fn decay_charge_target_mc(
+        &mut self,
+        now_mono_ms: u64,
+        cpu_mc: u64,
+        max_mc: u64,
+    ) -> Option<u64> {
+        if let Some(back) = self.recent_cpu_mc.back_mut()
+            && back.0 == now_mono_ms
+        {
+            back.1 = back.1.max(cpu_mc);
+        } else {
+            self.recent_cpu_mc.push_back((now_mono_ms, cpu_mc));
+        }
+        while let Some(&(ts, _)) = self.recent_cpu_mc.front() {
+            if now_mono_ms.saturating_sub(ts) >= CHARGE_DECAY_WINDOW_MS {
+                self.recent_cpu_mc.pop_front();
+            } else {
+                break;
+            }
+        }
+        let elapsed = self
+            .start_mono_ms
+            .map(|start| now_mono_ms.saturating_sub(start))?;
+        if elapsed < CHARGE_DECAY_WARMUP_MS {
+            return None;
+        }
+        let rolling_peak = self
+            .recent_cpu_mc
+            .iter()
+            .map(|&(_, mc)| mc)
+            .max()
+            .unwrap_or(0);
+        let with_headroom = rolling_peak
+            .saturating_mul(CHARGE_DECAY_HEADROOM_NUM)
+            .div_ceil(CHARGE_DECAY_HEADROOM_DEN);
+        let target = ceil50(with_headroom).max(CHARGE_DECAY_FLOOR_MC).min(max_mc);
+        (target < self.charge_mc).then_some(target)
     }
 }
 
@@ -1252,6 +1352,7 @@ impl WorldState {
                         final_cpu_credited: false,
                         last_sampled_cpu_ms: 0,
                         last_cpu_mc: None,
+                        recent_cpu_mc: VecDeque::new(),
                         sampled_rss_mb: 0,
                         current_rss_mb: None,
                         peak_mc_observed: None,
@@ -1610,6 +1711,8 @@ impl WorldState {
             }
         }
         let mut unmeasured_credit_mc: u64 = 0;
+        let now = self.now_mono_ms;
+        let mut charge_decayed = false;
         for (&tid, t) in self.tasks.iter_mut() {
             let sampled = usage_by_task.get(&tid).copied();
             let (interval_ms, rss_kb, overlaps) = sampled.unwrap_or((0, 0, false));
@@ -1625,7 +1728,7 @@ impl WorldState {
                     t.last_cpu_mc = Some(cpu_mc);
                     t.current_rss_mb = Some(rss_kb / 1024);
                 }
-                // Live burst ratchet under V1Peak: raise charge_mc up to width * 1000.
+                // Live burst ratchet and post-warmup windowed decay under V1Peak.
                 if self.config.charge_rule == ChargeRule::V1Peak
                     && let Some(g) = t.grant
                 {
@@ -1633,6 +1736,13 @@ impl WorldState {
                     let needed = max_mc.min(ceil50(cpu_mc));
                     if needed > t.charge_mc {
                         t.charge_mc = needed;
+                    }
+                    if sampled.is_some()
+                        && !t.done
+                        && let Some(decayed) = t.decay_charge_target_mc(now, cpu_mc, max_mc)
+                    {
+                        t.charge_mc = decayed;
+                        charge_decayed = true;
                     }
                 }
             }
@@ -1668,6 +1778,15 @@ impl WorldState {
         let unmeasured_credit = unmeasured_credit_mc as f64 / 1000.0;
         let outside = (busy - ours).max(0.0);
         let competing = (busy - ours - yielding - unmeasured_credit).max(0.0);
+        // The gate reads physical utilization, so booked `--unmeasured` daemon work still counts
+        // as busy here; the credit above only shrinks how much `competing` is fed once it opens.
+        let non_yielding_busy = (busy - yielding).max(0.0);
+        let effective_competing = gated_competing_cores(
+            competing,
+            non_yielding_busy,
+            self.config.cpus_nominal,
+            sample.psi_cpu_pct,
+        );
 
         self.machine.busy_cores = busy;
         self.machine.peak_busy_cores = Some(
@@ -1729,13 +1848,13 @@ impl WorldState {
         self.machine.has_sample = true;
 
         // Always update controller telemetry even when feedback resizing is disabled (#45-14).
-        let mut maybe_resize = self.ctl.step(competing, self.pool_cpus);
+        let mut maybe_resize = self.ctl.step(effective_competing, self.pool_cpus);
         if self.config.feedback && self.config.queue_aware_growth {
             let pool = self.pool_cpus;
             let target = self.ctl.target();
             let eligible = maybe_resize.is_none()
                 && (1..=self.ctl.band).contains(&target.saturating_sub(pool))
-                && competing + (pool + 1) as f64 <= self.config.cpus_nominal as f64
+                && effective_competing + (pool + 1) as f64 <= self.config.cpus_nominal as f64
                 && !self.machine.mem_pressure
                 && super::schedule::a_task_fits_with_another_pool_core(self);
             if eligible {
@@ -1760,6 +1879,9 @@ impl WorldState {
             delta.pool_resized = Some((old, new_pool));
         }
         self.sync_debt_after_involuntary();
+        if charge_decayed {
+            self.repay_debt();
+        }
         delta.accepted_sample = true;
 
         // Check run liveness for deterministic `run_finish`.
