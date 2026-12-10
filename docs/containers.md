@@ -131,9 +131,9 @@ Teardown behavior for processes and containers:
 
 | Platform / state | `NICELY_CONTAINER_ARGS` | `NICELY_CGROUP_PARENT` |
 |---|---|---|
-| Linux, governed, top-level, sliced | `--cgroup-parent=nicely_<pid>.slice --label=nicely.task=<pid>` | `nicely_<pid>.slice` |
-| macOS, or Linux without slice, governed, memory declared | `--memory=<cap>m --memory-swap=<cap>m --label=nicely.task=<pid>` | unset |
-| macOS, or Linux without slice, governed, no memory declared | `--label=nicely.task=<pid>` | unset |
+| Linux, governed, top-level, sliced | `--cgroup-parent=nicely_<pid>.slice --label=nicely.task=<id>` | `nicely_<pid>.slice` |
+| macOS, or Linux without slice, governed, memory declared | `--memory=<cap>m --memory-swap=<cap>m --label=nicely.task=<id>` | unset |
+| macOS, or Linux without slice, governed, no memory declared | `--label=nicely.task=<id>` | unset |
 | Governing off (`NICELY=0`), or governed with no reachable server | unset | unset (`NICELY_CGROUP_PARENT` is exported on Linux no-server fallback if a slice started) |
 | Nested governed task (`NICELY_PARENT` set) | inherited from parent | inherited from parent |
 
@@ -149,9 +149,10 @@ Notes on `NICELY_CONTAINER_ARGS`:
   form instead.
 - No form emits `--cpus`: `dockerd` rejects a `--cpus` value above its VM's CPU count, which the
   wrapper does not see.
-- `NICELY_CGROUP_PARENT` is exported alongside `NICELY_CONTAINER_ARGS` on sliced Linux runs so
-  Docker API callers (such as testcontainers) can pass `HostConfig.CgroupParent` without parsing
-  CLI flags.
+- `NICELY_CGROUP_PARENT` (sliced Linux) and `NICELY_TASK_ID` (all governed tasks; see
+  [CLI, Config & Environment Reference](reference.md#task-wrapper-nicely-flags----cmd) for the
+  `nicely.task` ID) are exported alongside `NICELY_CONTAINER_ARGS` so Docker API callers (such as
+  testcontainers) do not have to parse CLI flags.
 
 ### Lazy Docker VM probe and VM budget (macOS)
 
@@ -277,8 +278,8 @@ services:
 
 Code that talks to the Docker API directly (such as testcontainers) cannot shell-split
 `$NICELY_CONTAINER_ARGS`. Read `NICELY_CGROUP_PARENT` and set `HostConfig.CgroupParent` when it is
-non-empty (optionally forwarding the `nicely.task` label from `NICELY_CONTAINER_ARGS` for
-diagnostics or cleanup):
+non-empty (optionally forwarding `NICELY_TASK_ID` as the `nicely.task` label for diagnostics or
+cleanup):
 
 With testcontainers-go, set it through `HostConfigModifier`:
 

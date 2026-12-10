@@ -189,8 +189,8 @@ To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{
 **Environment exported to `CMD`:**
 
 - Always (both governed and off paths): `NICELY_CPUS`, `NICELY_WORKERS`, `NICELY_MEM_MB`.
-- When governed: `NICELY=1`, `NICELY_GROUP`, `NICELY_PARENT`, `NICELY_PARENT_START`, and
-  `NICELY_CONTAINER_ARGS` (below).
+- When governed: `NICELY=1`, `NICELY_GROUP`, `NICELY_PARENT`, `NICELY_PARENT_START`,
+  `NICELY_TASK_ID`, and `NICELY_CONTAINER_ARGS` (below).
 - When governed on Linux in a systemd slice: `NICELY_CGROUP_PARENT` (below).
 
 **Docker and other daemons:** a container is started by `dockerd`, not by `CMD`, so it runs
@@ -202,7 +202,12 @@ to pass unquoted:
 docker run $NICELY_CONTAINER_ARGS ...   # or docker create
 ```
 
-Every form ends with `--label=nicely.task=<wrapper pid>`.
+Every form ends with `--label=nicely.task=<id>`, a unique per-task 16-character lowercase hex
+identifier drawn from OS-seeded entropy (not a PID, so it never repeats across PID reuse or server
+restarts). The same `<id>` is exported as `NICELY_TASK_ID` and sent to the server on `WANT` so live
+tasks (`nicely status --json` `running[]`/`queue[]` `task_id` and `nicely top`'s detail modal) and
+completed records ([`events-YYYY-MM.jsonl`](analysis.md#task-one-per-task-when-it-ends) `task_id`)
+correlate directly with container labels.
 
 - **Linux with a task slice:** `--cgroup-parent=nicely_<pid>.slice`. The slice holds the task's
   CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`,
@@ -223,11 +228,13 @@ Every form ends with `--label=nicely.task=<wrapper pid>`.
   and none of its use is measured, so such a task still needs `--unmeasured` if the containers do
   its real work outside a Linux slice. There is no `--cpus`: `dockerd` refuses one above its VM's
   CPU count, which nicely can't see.
-- **Off (`NICELY=0`) or no server:** unset, so `$NICELY_CONTAINER_ARGS` expands to nothing.
-- **Nested tasks:** inherit their parent's value. On Linux their containers share the parent's
-  slice; elsewhere each gets the parent's cap. Since 0.8.21, a parent that declares container
-  memory meters its children's container memory against that booking; see
-  [how it works](how-it-works.md).
+- **Off (`NICELY=0`) or no server:** unset (`NICELY_CONTAINER_ARGS` and `NICELY_TASK_ID` are both
+  removed), so `$NICELY_CONTAINER_ARGS` expands to nothing.
+- **Nested tasks:** inherit their parent's `NICELY_CONTAINER_ARGS` and `NICELY_TASK_ID`, and send
+  that inherited ID on `WANT` so their nested `task` event records agree with the parent's label. On
+  Linux their containers share the parent's slice; elsewhere each gets the parent's cap. Since
+  0.8.21, a parent that declares container memory meters its children's container memory against
+  that booking; see [how it works](how-it-works.md).
 
 `NICELY_CGROUP_PARENT` stays exported on Linux (the slice name `nicely_<pid>.slice`) for
 compatibility and for API callers such as testcontainers that pass `HostConfig.CgroupParent`
@@ -313,7 +320,7 @@ terminal's named palette so light and dark themes both read cleanly.
 | Key | Action |
 |---|---|
 | `↑` / `k`, `↓` / `j` | Move selection across visible running and queued tasks |
-| `Enter` | Toggle the detail modal for the selected task (PID, PGID, enforcement mode, history, CPU average, thread ID, blocking reason) |
+| `Enter` | Toggle the detail modal for the selected task (PID, PGID, enforcement mode, history, CPU average, task ID, thread ID, blocking reason) |
 | `Esc` | Close the detail modal |
 | `1` / `2` / `3` / `4` | Toggle the `Runs`, `Running`, `Queue`, and `Events` panes |
 | `0` | Show all panes |
@@ -364,8 +371,9 @@ keeps its UI features against a busy older server and flags the server version i
     `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants (see
     [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
-    tasks, and queued tasks with `blocked` (`cpu`, `cpu_feedback`, `mem`, `container_mem`,
-    `reservation`, `backstop`, `priority`), `why`, `start_in_s`, and `start_at_least`.
+    tasks (carrying `task_id` when sent by the wrapper), and queued tasks with `task_id`, `blocked`
+    (`cpu`, `cpu_feedback`, `mem`, `container_mem`, `reservation`, `backstop`, `priority`), `why`,
+    `start_in_s`, and `start_at_least`.
 
 ## Jobserver leases: `nicely run`
 
@@ -625,6 +633,7 @@ copy into its prompt, without writing any files.
 | `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
+| `NICELY_TASK_ID` | Wrapper (nested), exported to `CMD` | Unique per-task ID matching `--label=nicely.task=<id>`, `nicely status --json` `task_id`, `nicely top` detail, and `events-*.jsonl` `task_id`; inherited by nested tasks and unset when ungoverned. |
 | `NICELY_CGROUP_PARENT` | Exported to `CMD` (Linux) | The task's systemd slice (`nicely_<pid>.slice`), kept for compatibility and API callers (`HostConfig.CgroupParent`). Prefer `NICELY_CONTAINER_ARGS` in shell scripts. See "Docker and other daemons". |
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |
