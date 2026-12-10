@@ -3063,11 +3063,18 @@ pub(crate) mod history {
     /// Sizes `want`'s fixed and per-worker memory from history `h`, never lowering the declared
     /// booking across `1..=want.cpu_max`.
     ///
-    /// When `want.mem_per_worker > 0` and the ring holds clean evidence runs (`!unmeasured`,
-    /// `!killed`, `!failed`, `mb > 0`, matching `client_only`, `dur_ms >= MIN_MEM_EVIDENCE_MS`) at
-    /// two or more distinct widths, fits `mem(w) = F + p * w` (`F >= 0, p >= 0`) from the per-width
-    /// upper envelope and applies [`HEADROOM`] (1.25). With fewer than two distinct evidence widths
-    /// (or when `want.mem_per_worker == 0`), uses [`estimate`] unchanged.
+    /// - When `want.mem_per_worker > 0` and the ring holds clean evidence runs (`!unmeasured`,
+    ///   `!killed`, `!failed`, `mb > 0`, matching `client_only`, `dur_ms >= MIN_MEM_EVIDENCE_MS`) at
+    ///   two or more distinct widths, fits `mem(w) = F + p * w` (`F >= 0, p >= 0`) from the per-width
+    ///   upper envelope and applies [`HEADROOM`] (1.25).
+    /// - When no memory is declared (`want.mem_fixed == 0 && want.mem_per_worker == 0`), runs the
+    ///   same upper-envelope fit once clean evidence runs span at least 2x in width
+    ///   (`widest >= 2 * narrowest`, which also requires at least two distinct widths), capping
+    ///   extrapolation past the widest observed clean width `W` at
+    ///   `max(flat, fit(W)) + p * (w - W)` while keeping `w >= W` at or above the flat figure and
+    ///   honouring every active per-run floor.
+    /// - Otherwise (declared fixed-only `--mem`, fewer than two distinct clean widths, or
+    ///   undeclared evidence spanning less than 2x), falls back to [`estimate`] unchanged.
     ///
     /// **Hard invariant:** at every width `w` in `1..=hi` (covering both the declared range
     /// `lo..=hi` and any grant clamped below `lo` by the server, a nested parent, or `--off-cpus`),
@@ -3173,6 +3180,85 @@ pub(crate) mod history {
                 } else {
                     f_out.max(f_fit.ceil() as usize)
                 };
+                return (want, Some(hist_mb));
+            }
+        } else if want.mem_fixed == 0 {
+            let eligible: Vec<&Run> = h
+                .iter()
+                .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
+                .collect();
+
+            let fit_points: Vec<(usize, u64)> = eligible
+                .iter()
+                .filter(|r| !r.killed && !r.failed && r.dur_ms >= MIN_MEM_EVIDENCE_MS)
+                .map(|r| (r.workers.max(1), r.mb))
+                .collect();
+
+            // Only fit a slope for undeclared memory when clean evidence spans at least 2x
+            // (`widest >= 2 * narrowest`, which also implies at least two distinct widths);
+            // narrower spans fall through to flat `estimate`.
+            let span_ok = match (
+                fit_points.iter().map(|&(w, _)| w).min(),
+                fit_points.iter().map(|&(w, _)| w).max(),
+            ) {
+                (Some(w_min), Some(w_max)) if w_max >= w_min.saturating_mul(2) => Some(w_max),
+                _ => None,
+            };
+
+            if let Some(w_max) = span_ok
+                && let Some((f_raw, p_raw)) = fit_upper_envelope(&fit_points)
+            {
+                let f_fit = f_raw * HEADROOM;
+                let p_fit = p_raw * HEADROOM;
+                let fit_w_max = f_fit + p_fit * w_max as f64;
+                let lo = want.cpu_min.max(1);
+                let hi = want.cpu_max.max(lo);
+
+                let settled = |i: usize| {
+                    eligible[i + 1..]
+                        .iter()
+                        .any(|n| !n.killed && !n.failed && n.workers <= eligible[i].workers)
+                };
+                let active: Vec<(usize, usize)> = eligible
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, r)| !r.killed || !settled(i))
+                    .map(|(_, r)| (r.workers.max(1), (r.mb as f64 * HEADROOM).ceil() as usize))
+                    .collect();
+                let flat_need = active.iter().map(|&(_, need)| need).max().unwrap_or(0);
+                let anchor = flat_need.max(fit_w_max.ceil() as usize);
+
+                // The wire protocol (`WANT`) and server (`pool::mem_for`, `max_workers_for_mem`)
+                // evaluate a single integer affine line `F + p * w` (`F >= 0, p >= 0`) at every
+                // candidate width `w`. A single line cannot express a piecewise bend at `w_max`:
+                // raising `F` by a deficit from a narrow active floor run (`w_r < w_max`) while
+                // keeping slope `p_fit` pushes `F + p * w` above the extrapolation cap
+                // `max(flat, fit(w_max)) + p_fit * (w - w_max)` for all `w > w_max`, and rounding
+                // `p_fit` up with `ceil` likewise overshoots the cap past `w_max`.
+                //
+                // Pivoting the line through `(w_max, anchor)` (`F = anchor - p * w_max`) with the
+                // steepest integer slope `p <= floor(p_fit)` that still clears every active floor
+                // run `(w_r, need_r)` at `w_r < w_max` (`w_r <= hi`) is the tightest single line
+                // that honours all three invariants simultaneously:
+                // 1. Per-run floor: `F + p * w_r >= need_r` for every active run with `w_r <= hi`
+                //    (for `w_r >= w_max`, `F + p * w_r >= anchor >= flat_need >= need_r`; for
+                //    `w_r < w_max`, `p * (w_max - w_r) <= anchor - need_r`).
+                // 2. Flat floor at `w >= w_max`: `F + p * w >= anchor >= flat_need`.
+                // 3. Extrapolation cap at `w > w_max`: `F + p * w = anchor + p * (w - w_max) <=
+                //    ceil(max(flat_need, fit(w_max)) + p_fit * (w - w_max))` (using
+                //    `ceil(a) + k * floor(b) <= ceil(a + k * b)` for `a, b, k >= 0`).
+                // Also `F >= 0` holds because `p * w_max <= p_fit * w_max <= fit(w_max) <= anchor`.
+                let mut p_out = p_fit.floor() as usize;
+                for &(w_r, need_r) in &active {
+                    if w_r < w_max && w_r <= hi {
+                        p_out = p_out.min(anchor.saturating_sub(need_r) / (w_max - w_r));
+                    }
+                }
+                let f_out = anchor.saturating_sub(p_out.saturating_mul(w_max));
+
+                want.mem_fixed = f_out;
+                want.mem_per_worker = p_out;
+                let hist_mb = if p_out > 0 { p_out } else { f_out };
                 return (want, Some(hist_mb));
             }
         }
