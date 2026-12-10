@@ -271,9 +271,13 @@ grants whole worker counts (`{cpus}`):
 - Under **`--charge-rule peak`** (default, recorded as `v1_peak`), a task with a learned 1-second
   peak (`peak_mc`) is charged `clamp(ceil_50(peak_mc), 50, width * 1000)` against the pool instead
   of `width * 1000`. Tasks without history fall back to whole-width charging (`width * 1000`).
-- **Burst ratchet:** While a task runs, if a 1-second machine sample sees its tree using more CPU
-  than its current charge, the server ratchets `charge_mc` upward immediately (up to `width * 1000`)
-  and books any overshoot over `pool_mc` as debt that is repaid before admitting new work.
+- **Burst ratchet and windowed decay:** While a task runs, if a 1-second machine sample sees its
+  tree using more CPU than its current charge, the server ratchets `charge_mc` upward immediately
+  (up to `width * 1000`) and books any overshoot over `pool_mc` as debt that is repaid before
+  admitting new work. Once a task has run for at least 30 seconds, the server allows `charge_mc` to
+  decay down toward `clamp(max(ceil_50(rolling_30s_peak × 1.25), 250 mc), 0, width * 1000)` and
+  repays any cleared debt, reclaiming stranded CPU slots from long I/O-bound jobs while keeping
+  upward burst ratchets immediate.
 - Under **`--charge-rule whole`** (`v0_whole`), every granted worker always charges `1000 mc`,
   matching v0.5.0 accounting.
 
@@ -410,8 +414,11 @@ must neither starve forever nor silently block the whole queue from the moment i
 
 - **CPU feedback (`--feedback`):** Measures machine-wide CPU usage outside governed tasks' process
   trees and shrinks the governed pool to `nominal - competing`, never below half the nominal cores
-  (`max(pool / 2, 1)`). Changes require hysteresis (`band = 2`, `shrink_dwell = 5` samples,
-  `grow_dwell = 15` samples, EMA smoothing) so short spikes do not flap the pool.
+  (`max(pool / 2, 1)`). Competing outside load feeds the controller only when non-yielding machine
+  CPU utilization reaches at least 75% of `cpus_nominal` or Linux CPU PSI (`some avg10`) reaches
+  at least 10%; otherwise the controller is fed `0` so idle-ish hosts do not shrink the pool.
+  Changes require hysteresis (`band = 2`, `shrink_dwell = 5` samples, `grow_dwell = 5` samples,
+  EMA smoothing) so short spikes do not flap the pool while recovery matches shrink speed.
   - **`--queue-aware-growth`:** The opt-in rule can also add one core when the smoothed target
     is one or two cores above the pool for ten consecutive eligible samples. Each sample needs
     outside CPU headroom, no memory pressure, and a waiting task that fits with the extra core.
