@@ -1889,18 +1889,8 @@ mod tests {
             Some("0123456789abcdef")
         );
 
-        let oversized = "a".repeat(2048);
-        for bad in [
-            serde_json::json!("bad id"),
-            serde_json::json!("01234567=89abcde"),
-            serde_json::json!("01234567\n89abcde"),
-            serde_json::json!("\x1b[31m0123456789"),
-            serde_json::json!("0123456789ABCDEF"),
-            serde_json::json!("short"),
-            serde_json::json!(oversized),
-            serde_json::json!(12345),
-            serde_json::Value::Null,
-        ] {
+        // The full malformed-string matrix is in engine::wire; here one bad string and a non-string.
+        for bad in [serde_json::json!("bad id"), serde_json::json!(12345)] {
             let norm = normalize_nested_record(
                 1_700_000_000_000,
                 crate::engine::wire::RawNested {

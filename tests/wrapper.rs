@@ -4024,6 +4024,11 @@ fn an_ungoverned_nested_task_drops_inherited_task_id_and_container_args() {
             "-c",
             r#"printf "%s|%s\n" "${NICELY_TASK_ID-unset}" "${NICELY_CONTAINER_ARGS-unset}""#,
         ])
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env("NICELY_CGROUP", "0")
+        .env("XDG_STATE_HOME", &dir)
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", &dir)
         .env("NICELY_PARENT", dir.join("n999999.sock"))
@@ -4033,5 +4038,7 @@ fn an_ungoverned_nested_task_drops_inherited_task_id_and_container_args() {
         .unwrap();
     let _ = fs::remove_dir_all(&dir);
     assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("running ungoverned"), "stderr: {stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset|unset");
 }

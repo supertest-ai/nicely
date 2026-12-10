@@ -767,27 +767,11 @@ fn resolve_task_id_and_nested_record_enforce_task_id_validator() {
     assert!(is_valid_task_id(&top));
     assert_ne!(top, valid, "top-level task must mint a fresh id");
 
-    let oversized = "a".repeat(2048);
-    for bad in [
-        "",
-        "12345",
-        "01234567 89abcde",
-        "01234567%2089abc",
-        "01234567=89abcde",
-        "01234567\n89abcde",
-        "01234567%0A89abc",
-        "\x1b[31m0123456789",
-        "0123456789ABCDEF",
-        "0123456789abcdeg",
-        oversized.as_str(),
-    ] {
-        let minted = resolve_task_id(true, Some(bad));
-        assert!(
-            is_valid_task_id(&minted),
-            "invalid inherited NICELY_TASK_ID {bad:?} must mint a fresh valid id, got {minted:?}"
-        );
-        assert_ne!(minted, bad);
-    }
+    // The full malformed-input matrix is in engine::wire's is_valid_task_id tests.
+    let bad = "bad id --all";
+    let minted = resolve_task_id(true, Some(bad));
+    assert!(is_valid_task_id(&minted), "got {minted:?}");
+    assert_ne!(minted, bad);
 
     let done = Done {
         grant: Grant { cpus: 1, mem: 0 },
@@ -819,24 +803,12 @@ fn resolve_task_id_and_nested_record_enforce_task_id_validator() {
     );
     assert_eq!(ok_rec["task_id"].as_str(), Some(valid));
 
-    for bad in [
-        "01234567%2089abc",
-        "01234567=89abcde",
-        "01234567%0A89abc",
-        "%1B[31m012345678",
-        "0123456789ABCDEF",
-        "short",
-        oversized.as_str(),
-    ] {
-        let want = format!(
-            "WANT 1 1 0 0 background 0 g task=c run=r pid=1 enforce=watchdog wait=1 proto=1 task_id={bad}"
-        );
-        let rec = nested_record(&want, "p", &done);
-        assert!(
-            rec.get("task_id").is_none(),
-            "nested_record must drop invalid task_id {bad:?}: {rec}"
-        );
-    }
+    let rec = nested_record(
+        "WANT 1 1 0 0 background 0 g task=c run=r pid=1 enforce=watchdog wait=1 proto=1 task_id=0123456789ABCDEF",
+        "p",
+        &done,
+    );
+    assert!(rec.get("task_id").is_none(), "{rec}");
 }
 
 #[test]
