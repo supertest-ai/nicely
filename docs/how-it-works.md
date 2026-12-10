@@ -407,11 +407,19 @@ must neither starve forever nor silently block the whole queue from the moment i
   - **`--queue-aware-growth`:** The opt-in rule can also add one core when the smoothed target
     is one or two cores above the pool for ten consecutive eligible samples. Each sample needs
     outside CPU headroom, no memory pressure, and a waiting task that fits with the extra core.
+  - **`--unmeasured` bookings:** Active `--unmeasured` tasks already book their CPU share against
+    the pool while their daemon work runs outside governed cgroups and appears in `cores_outside`.
+    To avoid double-counting that work, CPU feedback subtracts each running `--unmeasured` task's
+    booked CPUs (minus the thin wrapper's own measured CPU already included in `cores_ours`) from
+    `competing`. Daemon CPU within booked cores leaves `cpus_pool` unchanged, while daemon bursts
+    above booked cores still feed `competing` and shrink `cpus_pool`; raw `cores_outside` and
+    `cpus_outside` telemetry remain unchanged.
   - **macOS background QoS:** Processes owned by your user running at background or maintenance QoS
     (Spotlight, Time Machine, Photos analysis) are classified as `yielding` and do **not** shrink
     the governed pool. Root daemons and short-lived processes that exit between samples still count
     as competing.
-  - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share).
+  - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share), minus any
+    active `--unmeasured` offset above.
   - **`--baseline B`:** Subtracts `B` cores of steady idle noise measured with `nicely sample`.
 - **Linux cgroup memory ceiling:** On Linux, `nicely serve` walks `/proc/self/cgroup` once at start
   to find the tightest ancestor cgroup v2 `memory.max` (for example `MemoryMax` on `user-<uid>.slice`

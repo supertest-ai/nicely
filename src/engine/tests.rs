@@ -7282,3 +7282,457 @@ fn mem_cap_drives_admission_snapshot_and_task_event_fields() {
         s.world.check_invariants().unwrap();
     }
 }
+
+fn feed_machine_sample_at(
+    s: &mut EngineState,
+    seq: &mut u64,
+    mono_ms: u64,
+    busy_mc: u64,
+    ours_mc: u64,
+    yielding_mc: u64,
+    per_root: Vec<crate::engine::wire::RootUsage>,
+) -> Vec<Effect> {
+    let tick = send_at(s, seq, mono_ms, WireKind::Tick);
+    let op = tick
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::SampleMachine { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("tick must request SampleMachine");
+    send_at(
+        s,
+        seq,
+        mono_ms + 10,
+        WireKind::Sampled {
+            op,
+            sample: crate::engine::wire::MachineSample {
+                dt_ms: 1_000,
+                busy_mc,
+                ours_mc,
+                yielding_mc,
+                per_root,
+                mem_avail_mb: 16_000,
+                mem_ceiling_mb: None,
+                container_vm_mem_mb: None,
+                daemon_mem_mb: None,
+                daemon_anon_mb: None,
+                mem_pressure: false,
+                pressure_label: "normal".into(),
+                load1: busy_mc as f64 / 1000.0,
+                psi_cpu_pct: None,
+                run_liveness: Vec::new(),
+            },
+        },
+    )
+}
+
+#[test]
+fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
+    let mut cfg = EngineConfig::new(16, 16_000);
+    cfg.feedback = true;
+    let mut s = EngineState::new(cfg.clone(), 1_700_000_000_000);
+    let mut ref_ctl = crate::engine::world::Ctl::from_config(&cfg);
+    let mut ref_pool = cfg.cpus_nominal;
+    let mut ref_outside_ema = 0.0f64;
+    let mut seq = 0u64;
+
+    // Admit one measured 4-CPU task.
+    let e_m1 = request_at(
+        &mut s,
+        &mut seq,
+        100,
+        ConnId(1),
+        want_frame(4, 4, PriorityClass::Gate, None),
+    );
+    assert_eq!(granted_conns(&e_m1), vec![ConnId(1)]);
+    let m1_tid = *s.world.tasks.keys().next().expect("measured task");
+
+    let mut t_ms = 1_000u64;
+    let mut step_both = |s: &mut EngineState,
+                         seq: &mut u64,
+                         t_ms: &mut u64,
+                         busy_mc: u64,
+                         ours_mc: u64,
+                         yielding_mc: u64,
+                         per_root: Vec<crate::engine::wire::RootUsage>| {
+        let effects =
+            feed_machine_sample_at(s, seq, *t_ms, busy_mc, ours_mc, yielding_mc, per_root);
+        *t_ms += 1_000;
+
+        let busy = busy_mc as f64 / 1000.0;
+        let ours = ours_mc as f64 / 1000.0;
+        let yielding = yielding_mc as f64 / 1000.0;
+        let outside = (busy - ours).max(0.0);
+        let competing = (busy - ours - yielding).max(0.0);
+        ref_outside_ema +=
+            ref_ctl.ema_alpha * ((outside - ref_ctl.baseline).max(0.0) - ref_outside_ema);
+        if let Some(new_pool) = ref_ctl.step(competing, ref_pool) {
+            ref_pool = new_pool;
+        }
+        assert_eq!(s.world.pool_cpus, ref_pool);
+        assert_eq!(
+            s.world.machine.competing_ema.to_bits(),
+            ref_ctl.ambient.to_bits(),
+            "competing_ema must be bit-for-bit identical without --unmeasured tasks"
+        );
+        assert_eq!(
+            s.world.machine.outside_ema.to_bits(),
+            ref_outside_ema.to_bits(),
+            "outside_ema must be bit-for-bit identical"
+        );
+        effects
+    };
+
+    let m1_root = || {
+        vec![crate::engine::wire::RootUsage {
+            id: OwnerId::Task(m1_tid),
+            cpu_ms: 3_500,
+            rss_kb: 0,
+            overlaps_surviving_root: false,
+        }]
+    };
+
+    // Phase 1: sustained 5.5c competing outside load shrinks pool from 16 -> 11.
+    for _ in 0..45 {
+        step_both(&mut s, &mut seq, &mut t_ms, 9_500, 3_500, 500, m1_root());
+    }
+    assert!(
+        s.world.pool_cpus <= 11,
+        "expected shrunk pool under 5.5c competing load, got {}",
+        s.world.pool_cpus
+    );
+
+    // Queue a rigid 8-CPU task while pool is shrunk (4c held by M1 -> only <=7c free -> must wait).
+    let e_w1 = request_at(
+        &mut s,
+        &mut seq,
+        t_ms,
+        ConnId(2),
+        want_frame(8, 8, PriorityClass::Gate, None),
+    );
+    assert!(
+        granted_conns(&e_w1).is_empty(),
+        "W1 must wait while pool is shrunk"
+    );
+
+    // Phase 2: competing load disappears -> pool grows back to 16 and admits W1.
+    let mut w1_granted = false;
+    for _ in 0..70 {
+        let effects = step_both(&mut s, &mut seq, &mut t_ms, 3_500, 3_500, 0, m1_root());
+        if granted_conns(&effects).contains(&ConnId(2)) {
+            w1_granted = true;
+        }
+    }
+    assert_eq!(s.world.pool_cpus, 16);
+    assert!(
+        w1_granted,
+        "W1 must be granted once pool recovers to nominal"
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn unmeasured_daemon_cpu_within_booked_cores_does_not_shrink_pool() {
+    let mut cfg = EngineConfig::new(16, 16_000);
+    cfg.feedback = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let mut frame = want_frame(4, 4, PriorityClass::Gate, None);
+    if let ClientFrame::Want(w) = &mut frame {
+        w.unmeasured = true;
+    }
+    let e_grant = request_at(&mut s, &mut seq, 100, ConnId(1), frame);
+    assert_eq!(granted_conns(&e_grant), vec![ConnId(1)]);
+    let tid = *s.world.tasks.keys().next().expect("unmeasured task");
+    assert_eq!(s.world.tasks[&tid].charge_mc, 4_000);
+
+    let mut saw_sample_record = false;
+    for i in 1..=12u64 {
+        let effects = feed_machine_sample_at(
+            &mut s,
+            &mut seq,
+            i * 1_000,
+            4_000,
+            100,
+            0,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid),
+                cpu_ms: 100,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        );
+        assert_eq!(
+            s.world.ctl.recent.back().copied(),
+            Some(0.0),
+            "tick {i}: competing must be 0.0 when daemon CPU is within booked 4 cores"
+        );
+        assert_eq!(s.world.machine.competing_ema, 0.0);
+        assert_eq!(s.world.pool_cpus, 16);
+
+        for ef in &effects {
+            if let Effect::Record { record } = ef
+                && let EventRecord::Sample(sr) = record.as_ref()
+            {
+                saw_sample_record = true;
+                assert!(
+                    (sr.cores_outside - 3.9).abs() < 1e-9,
+                    "raw cores_outside telemetry must still report 3.9, got {}",
+                    sr.cores_outside
+                );
+                assert_eq!(sr.cores_competing_ema, 0.0);
+                assert_eq!(sr.cpus_pool, 16);
+            }
+        }
+    }
+    assert!(saw_sample_record, "expected at least one SampleRecord");
+    assert!(
+        s.world.machine.outside_ema > 2.5,
+        "raw outside_ema must still track 3.9 outside cores, got {}",
+        s.world.machine.outside_ema
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
+    let mut cfg = EngineConfig::new(16, 16_000);
+    cfg.feedback = true;
+    let mut with_unmeasured = EngineState::new(cfg.clone(), 1_700_000_000_000);
+    let mut ref_6c = EngineState::new(cfg.clone(), 1_700_000_000_000);
+    let mut without_credit = EngineState::new(cfg, 1_700_000_000_000);
+    let (mut seq_u, mut seq_r, mut seq_m) = (0u64, 0u64, 0u64);
+
+    // 4-CPU --unmeasured task (charge_mc = 4000).
+    let mut f_unm = want_frame(4, 4, PriorityClass::Gate, None);
+    if let ClientFrame::Want(w) = &mut f_unm {
+        w.unmeasured = true;
+    }
+    assert_eq!(
+        granted_conns(&request_at(
+            &mut with_unmeasured,
+            &mut seq_u,
+            100,
+            ConnId(1),
+            f_unm
+        )),
+        vec![ConnId(1)]
+    );
+    let tid_u = *with_unmeasured.world.tasks.keys().next().unwrap();
+
+    // 4-CPU measured task (no unmeasured credit) under identical busy/ours load.
+    assert_eq!(
+        granted_conns(&request_at(
+            &mut without_credit,
+            &mut seq_m,
+            100,
+            ConnId(1),
+            want_frame(4, 4, PriorityClass::Gate, None)
+        )),
+        vec![ConnId(1)]
+    );
+    let tid_m = *without_credit.world.tasks.keys().next().unwrap();
+
+    // Machine-wide busy = 10.0c, wrapper = 0.1c -> outside = 9.9c, excess above 4c booking = 6.0c.
+    let mut saw_sample_record = false;
+    for i in 1..=45u64 {
+        let t_ms = i * 1_000;
+        let ef_u = feed_machine_sample_at(
+            &mut with_unmeasured,
+            &mut seq_u,
+            t_ms,
+            10_000,
+            100,
+            0,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid_u),
+                cpu_ms: 100,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        );
+        feed_machine_sample_at(&mut ref_6c, &mut seq_r, t_ms, 6_000, 0, 0, Vec::new());
+        feed_machine_sample_at(
+            &mut without_credit,
+            &mut seq_m,
+            t_ms,
+            10_000,
+            100,
+            0,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid_m),
+                cpu_ms: 100,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        );
+
+        assert!(
+            (with_unmeasured.world.ctl.recent.back().copied().unwrap() - 6.0).abs() < 1e-9,
+            "tick {i}: competing must equal 6.0c excess above booked 4c"
+        );
+        assert!(
+            (with_unmeasured.world.machine.competing_ema - ref_6c.world.machine.competing_ema)
+                .abs()
+                < 1e-12,
+            "tick {i}: competing_ema must match a 6.0c competing load"
+        );
+        assert_eq!(
+            with_unmeasured.world.pool_cpus, ref_6c.world.pool_cpus,
+            "tick {i}: pool_cpus must match a 6.0c competing load"
+        );
+
+        for ef in &ef_u {
+            if let Effect::Record { record } = ef
+                && let EventRecord::Sample(sr) = record.as_ref()
+            {
+                saw_sample_record = true;
+                assert!(
+                    (sr.cores_outside - 9.9).abs() < 1e-9,
+                    "raw cores_outside telemetry must still report 9.9, got {}",
+                    sr.cores_outside
+                );
+            }
+        }
+    }
+    assert!(saw_sample_record);
+    assert_eq!(
+        with_unmeasured.world.ctl.target(),
+        10,
+        "controller target should converge to 16 - 6 = 10 for 6.0c excess"
+    );
+    assert!(
+        with_unmeasured.world.pool_cpus < 16,
+        "pool must shrink for 6.0c excess above booked 4c"
+    );
+    assert_eq!(
+        with_unmeasured.world.pool_cpus, ref_6c.world.pool_cpus,
+        "pool size must match a pure 6.0c competing load"
+    );
+    assert!(
+        with_unmeasured.world.pool_cpus > without_credit.world.pool_cpus,
+        "offset must shrink strictly less than without credit ({} vs {})",
+        with_unmeasured.world.pool_cpus,
+        without_credit.world.pool_cpus
+    );
+    with_unmeasured.world.check_invariants().unwrap();
+}
+
+#[test]
+fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_credit() {
+    let mut cfg = EngineConfig::new(16, 16_000);
+    cfg.feedback = true;
+    let mut s = EngineState::new(cfg.clone(), 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let mut frame = want_frame(4, 4, PriorityClass::Gate, None);
+    if let ClientFrame::Want(w) = &mut frame {
+        w.unmeasured = true;
+    }
+    assert_eq!(
+        granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(1), frame)),
+        vec![ConnId(1)]
+    );
+    let tid = *s.world.tasks.keys().next().unwrap();
+
+    // While running, 4c outside load is fully offset -> pool stays at 16.
+    for i in 1..=8u64 {
+        feed_machine_sample_at(
+            &mut s,
+            &mut seq,
+            i * 1_000,
+            4_000,
+            100,
+            0,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid),
+                cpu_ms: 100,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        );
+    }
+    assert_eq!(s.world.pool_cpus, 16);
+    assert_eq!(s.world.machine.competing_ema, 0.0);
+
+    // Send DONE (socket still open): credit must drop to 0 immediately on the next sample.
+    send_at(
+        &mut s,
+        &mut seq,
+        8_500,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    feed_machine_sample_at(&mut s, &mut seq, 9_000, 4_000, 0, 0, Vec::new());
+    assert_eq!(
+        s.world.ctl.recent.back().copied(),
+        Some(4.0),
+        "credit must return to 0 immediately once DONE is received"
+    );
+
+    // Close connection: subsequent 4c outside load shrinks pool normally after shrink_dwell.
+    send_at(
+        &mut s,
+        &mut seq,
+        9_500,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    );
+    for i in 10..=22u64 {
+        feed_machine_sample_at(&mut s, &mut seq, i * 1_000, 4_000, 0, 0, Vec::new());
+    }
+    assert!(
+        s.world.pool_cpus < 16,
+        "outside load must shrink pool normally after --unmeasured task exits, got {}",
+        s.world.pool_cpus
+    );
+    s.world.check_invariants().unwrap();
+
+    // Out-of-order CPU frame before DONE: final_cpu_ms tail credit added to ours_mc must not be
+    // double-credited in unmeasured_credit_mc.
+    let mut s2 = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq2 = 0u64;
+    let mut f2 = want_frame(4, 4, PriorityClass::Gate, None);
+    if let ClientFrame::Want(w) = &mut f2 {
+        w.unmeasured = true;
+    }
+    assert_eq!(
+        granted_conns(&request_at(&mut s2, &mut seq2, 100, ConnId(1), f2)),
+        vec![ConnId(1)]
+    );
+    let tid2 = *s2.world.tasks.keys().next().unwrap();
+    send_at(
+        &mut s2,
+        &mut seq2,
+        500,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Cpu { ms: 600 },
+        },
+    );
+    // busy=10.0c, sampled ours=0.1c + tail=0.5c -> ours=0.6c; unmeasured credit = 4.0 - 0.6 = 3.4c.
+    // competing = 10.0 - 0.6 - 3.4 = 6.0c (not 5.5c).
+    feed_machine_sample_at(
+        &mut s2,
+        &mut seq2,
+        1_000,
+        10_000,
+        100,
+        0,
+        vec![crate::engine::wire::RootUsage {
+            id: OwnerId::Task(tid2),
+            cpu_ms: 100,
+            rss_kb: 0,
+            overlaps_surviving_root: false,
+        }],
+    );
+    assert!(
+        (s2.world.ctl.recent.back().copied().unwrap() - 6.0).abs() < 1e-9,
+        "tail CPU credited into ours_mc must not be double-credited, got {:?}",
+        s2.world.ctl.recent.back()
+    );
+    s2.world.check_invariants().unwrap();
+}
