@@ -498,6 +498,7 @@ pub fn parse_client_line(
             let mut hist_peak_mc = None;
             let mut model = Vec::new();
             let mut wait_updates = false;
+            let mut mem_cap = None;
             let mut container_mem_mb = 0usize;
             let mut container_mem_per_worker_mb = 0usize;
             let mut unmeasured = false;
@@ -516,6 +517,7 @@ pub fn parse_client_line(
                     "peak_mc" => hist_peak_mc = v.parse().ok(),
                     "model" => model = parse_model(v),
                     "wait" => wait_updates = v == "1",
+                    "mem_cap_mb" => mem_cap = v.parse::<usize>().ok().filter(|&c| c > 0),
                     "cmem" => container_mem_mb = v.parse().unwrap_or(0),
                     "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
                     "unmeasured" => unmeasured = v == "1",
@@ -547,6 +549,7 @@ pub fn parse_client_line(
                             cpu_max,
                             mem_per_worker,
                             mem_fixed,
+                            mem_cap,
                         },
                         class,
                         est_ms,
@@ -929,6 +932,53 @@ mod tests {
                     assert_eq!(w.task_id, None, "WANT must drop invalid task_id {bad:?}");
                 }
                 other => panic!("unexpected frame for {bad:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn want_parses_mem_cap_mb_and_defaults_to_none_when_absent() {
+        let capped_want = Want {
+            cpu_min: 1,
+            cpu_max: 32,
+            mem_per_worker: 83,
+            mem_fixed: 2413,
+            mem_cap: Some(3243),
+        };
+        let line = format!(
+            "WANT {} {} {} {} gate 5000 g1 task=check run=ci proto=1{}",
+            capped_want.cpu_min,
+            capped_want.cpu_max,
+            capped_want.mem_per_worker,
+            capped_want.mem_fixed,
+            crate::wrapper::mem_cap_key(&capped_want)
+        );
+        match parse_client_line(&line, 1, dummy_obs) {
+            ClientFrame::Want(w) => {
+                assert_eq!(w.want, capped_want);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // Old WANT line without mem_cap_mb parses as uncapped (None).
+        let old_line = "WANT 1 32 83 2413 gate 5000 g1 task=check run=ci proto=1";
+        match parse_client_line(old_line, 1, dummy_obs) {
+            ClientFrame::Want(w) => {
+                assert_eq!(w.want.mem_cap, None);
+                assert_eq!(w.want.mem_fixed, 2413);
+                assert_eq!(w.want.mem_per_worker, 83);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // Zero or malformed mem_cap_mb values are treated as uncapped.
+        for bad in ["mem_cap_mb=0", "mem_cap_mb=bogus", "mem_cap_mb="] {
+            let line = format!("WANT 1 32 83 2413 gate 5000 g1 task=check run=ci {bad} proto=1");
+            match parse_client_line(&line, 1, dummy_obs) {
+                ClientFrame::Want(w) => {
+                    assert_eq!(w.want.mem_cap, None, "{bad} must parse as uncapped");
+                }
+                other => panic!("unexpected frame for {bad}: {other:?}"),
             }
         }
     }

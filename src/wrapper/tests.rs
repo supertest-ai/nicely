@@ -111,6 +111,7 @@ fn history_raises_a_declaration_but_never_lowers_it() {
         cpu_max: 1,
         mem_per_worker,
         mem_fixed,
+        mem_cap: None,
     };
     // Over-declared: it measured less than it declared, and still asks for all of it.
     for want in [declared(0, 1024), declared(2048, 0), declared(2048, 1024)] {
@@ -775,6 +776,7 @@ fn resolve_task_id_and_nested_record_enforce_task_id_validator() {
 
     let done = Done {
         grant: Grant { cpus: 1, mem: 0 },
+        mem_cap_bound: false,
         cmem_host_mb: 0,
         arrival_ms: 100,
         wait_ms: 0,
@@ -827,6 +829,7 @@ fn history_uses_recorded_client_peak_to_size_next_run() {
         cpu_max: 1,
         mem_per_worker: 0,
         mem_fixed: 0,
+        mem_cap: None,
     };
     let (next, est) = sized(declared_none, &[run], false);
     assert_eq!(est, Some(1875));
@@ -990,6 +993,7 @@ fn container_mem_sizing_uses_only_client_only_history_and_keeps_declared_floor()
         cpu_max: 1,
         mem_per_worker,
         mem_fixed,
+        mem_cap: None,
     };
 
     // A history entry with `client_only: false` (containers included, 5354 MB peak) is ignored by
@@ -1248,8 +1252,7 @@ fn clean_run(workers: usize, mb: u64, dur_ms: u64) -> history::Run {
 }
 
 fn booking(w: Want, width: usize) -> usize {
-    w.mem_fixed
-        .saturating_add(width.saturating_mul(w.mem_per_worker))
+    pool::mem_for(&w, width)
 }
 
 #[test]
@@ -1261,6 +1264,7 @@ fn flat_multi_width_task_bookings_drop_toward_fixed_peak() {
         cpu_max: 6,
         mem_fixed: 1024,
         mem_per_worker: 800,
+        mem_cap: None,
     };
     let h = [clean_run(4, 5531, 450_000), clean_run(6, 5452, 430_000)];
     let (got, _) = sized(declared, &h, false);
@@ -1288,6 +1292,7 @@ fn flat_multi_width_task_bookings_drop_toward_fixed_peak() {
         cpu_max: 16,
         mem_fixed: 100,
         mem_per_worker: 20,
+        mem_cap: None,
     };
     let noisy_flat = [
         clean_run(1, 500, 5_000),
@@ -1313,6 +1318,7 @@ fn linear_multi_width_task_bookings_match_observed_slope() {
         cpu_max: 16,
         mem_fixed: 50,
         mem_per_worker: 50,
+        mem_cap: None,
     };
     let h = [
         clean_run(2, 400, 10_000),
@@ -1344,6 +1350,7 @@ fn linear_multi_width_task_bookings_match_observed_slope() {
         cpu_max: 8,
         mem_fixed: 0,
         mem_per_worker: 100,
+        mem_cap: None,
     };
     let prop_h = [clean_run(2, 800, 10_000), clean_run(6, 2400, 10_000)];
     let (got_prop, _) = sized(prop_decl, &prop_h, false);
@@ -1363,6 +1370,7 @@ fn single_width_history_matches_conservative_per_worker_formula_exactly() {
         cpu_max: 6,
         mem_fixed: 1024,
         mem_per_worker: 800,
+        mem_cap: None,
     };
     // Multiple clean runs, all at the same width (4).
     let h = [
@@ -1393,6 +1401,7 @@ fn multi_width_fit_respects_all_exclusions() {
         cpu_max: 8,
         mem_fixed: 500,
         mem_per_worker: 100,
+        mem_cap: None,
     };
     let single_clean = clean_run(4, 4000, 10_000);
     let (single_got, _) = sized(declared, &[single_clean], false);
@@ -1498,6 +1507,7 @@ fn multi_width_fit_respects_declared_floors_across_declared_range() {
         cpu_max: 8,
         mem_fixed: 2000,
         mem_per_worker: 500,
+        mem_cap: None,
     };
     let small_h = [clean_run(2, 300, 5_000), clean_run(8, 600, 5_000)];
     let (got_over, _) = sized(over, &small_h, false);
@@ -1509,6 +1519,7 @@ fn multi_width_fit_respects_declared_floors_across_declared_range() {
         cpu_max: 10,
         mem_fixed: 1000,
         mem_per_worker: 300, // D(3)=1900, D(10)=4000
+        mem_cap: None,
     };
     let flat_h = [clean_run(4, 2000, 5_000), clean_run(6, 2000, 5_000)];
     let (got_cross1, _) = sized(cross1, &flat_h, false);
@@ -1533,6 +1544,7 @@ fn multi_width_fit_respects_declared_floors_across_declared_range() {
         cpu_max: 32,
         mem_fixed: 300,
         mem_per_worker: 60, // D(1)=360, D(32)=2220
+        mem_cap: None,
     };
     let steep_h = [clean_run(1, 222, 5_000), clean_run(13, 858, 5_000)];
     let (got_cross2, _) = sized(cross2, &steep_h, false);
@@ -1560,6 +1572,7 @@ fn multi_width_fit_preserves_declared_floor_below_lo() {
         cpu_max: 8,
         mem_fixed: 1000,
         mem_per_worker: 100,
+        mem_cap: None,
     };
     let runs = [clean_run(4, 1600, 10_000), clean_run(8, 3200, 10_000)];
     let (got, _) = sized(declared, &runs, false);
@@ -1599,6 +1612,7 @@ fn multi_width_fit_preserves_declared_floor_below_lo() {
         cpu_max: 4,
         mem_fixed: 1000,
         mem_per_worker: 100,
+        mem_cap: None,
     };
     let rigid_runs = [clean_run(2, 800, 10_000), clean_run(4, 1600, 10_000)];
     let (got_rigid, _) = sized(rigid, &rigid_runs, false);
@@ -1625,6 +1639,7 @@ fn multi_width_fit_preserves_declared_floor_below_lo() {
         cpu_max: 6,
         mem_fixed: 1024,
         mem_per_worker: 600,
+        mem_cap: None,
     };
     let crossing_runs = [clean_run(4, 192, 10_000), clean_run(6, 4130, 10_000)];
     let (got_crossing, _) = sized(crossing_steep, &crossing_runs, false);
@@ -1645,6 +1660,7 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
         cpu_max: 8,
         mem_fixed: 1000,
         mem_per_worker: 100,
+        mem_cap: None,
     };
     let steep_runs = [clean_run(4, 1600, 10_000), clean_run(8, 3200, 10_000)];
     let (steep_sized, _) = sized(steep_decl, &steep_runs, false);
@@ -1663,6 +1679,7 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
         cpu_max: 4,
         mem_fixed: 500,
         mem_per_worker: 500,
+        mem_cap: None,
     };
     let flat_runs = [clean_run(2, 2000, 10_000), clean_run(4, 2000, 10_000)];
     let (flat_sized, _) = sized(flat_decl, &flat_runs, false);
@@ -1681,6 +1698,7 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
         cpu_max: 10,
         mem_fixed: 1000,
         mem_per_worker: 300,
+        mem_cap: None,
     };
     let cross_runs = [clean_run(4, 2000, 10_000), clean_run(6, 2000, 10_000)];
     let (cross_sized, _) = sized(cross_decl, &cross_runs, false);
@@ -1699,6 +1717,7 @@ fn no_server_fallback_grant_never_books_below_declared_at_off_cpus() {
         cpu_max: 4,
         mem_fixed: 100,
         mem_per_worker: 100,
+        mem_cap: None,
     };
     let growing_runs = [clean_run(2, 800, 10_000), clean_run(4, 1600, 10_000)];
     let (growing_sized, _) = sized(small_decl, &growing_runs, false);
@@ -1793,8 +1812,14 @@ mod fit_proptests {
                 cpu_max: hi,
                 mem_fixed,
                 mem_per_worker,
+                mem_cap: None,
             };
             let (got, _) = sized(declared, &runs, client_only);
+            prop_assert_eq!(got.mem_cap, None, "declared --mem-per-worker must never set mem_cap");
+            prop_assert!(
+                mem_cap_key(&got).is_empty(),
+                "declared --mem-per-worker WANT line must never carry mem_cap_mb"
+            );
 
             // Declared floor must hold at every width in 1..=hi (covering clamped < lo grants too).
             for w in 1..=hi {
@@ -1889,6 +1914,7 @@ mod fit_proptests {
                 cpu_max: hi,
                 mem_fixed: 0,
                 mem_per_worker: 0,
+                mem_cap: None,
             };
             let (got, _) = sized(undeclared, &runs, client_only);
 
@@ -1913,8 +1939,10 @@ mod fit_proptests {
                 let expected = history::estimate(&runs, 0, 0, hi, client_only).unwrap_or(0);
                 prop_assert_eq!(got.mem_per_worker, 0);
                 prop_assert_eq!(got.mem_fixed, expected);
+                prop_assert_eq!(got.mem_cap, None);
             } else {
                 let w_max = w_max.unwrap();
+                let cap_w = w_max.saturating_mul(2);
                 let (f_raw, p_raw) = history::fit_upper_envelope(&fit_points).unwrap();
                 let f_fit = f_raw * history::HEADROOM;
                 let p_fit = p_raw * history::HEADROOM;
@@ -1959,9 +1987,36 @@ mod fit_proptests {
                     }
                 }
 
-                // Rule 4: never below flat at w >= W, and never above the linear extrapolation cap
-                // max(flat, fit(W)) + p_fit * (w - W) at w > W.
+                // Cap presence & invariance at/below 2*W:
+                // - When 2*W >= hi or the fitted slope is 0, no cap is emitted.
+                // - The cap never lowers a booking at or below 2*W.
+                if cap_w >= hi || got.mem_per_worker == 0 {
+                    prop_assert_eq!(got.mem_cap, None);
+                } else {
+                    prop_assert!(got.mem_cap.is_some());
+                }
+                for w in 1..=cap_w.min(hi) {
+                    let uncapped = got
+                        .mem_fixed
+                        .saturating_add(w.saturating_mul(got.mem_per_worker));
+                    prop_assert_eq!(
+                        booking(got, w),
+                        uncapped,
+                        "cap lowered booking at w={} <= 2*W={}: got={:?}",
+                        w,
+                        cap_w,
+                        got
+                    );
+                }
+
+                // Rule 4: never below flat at w >= W, never above the linear extrapolation cap
+                // max(flat, fit(W)) + p_fit * (w - W) at w > W, and held flat at <= max(flat, line(2W))
+                // beyond 2*W when 2*W < hi.
                 let anchor_f64 = (flat_need as f64).max(fit_at_w_max);
+                let line_at_2w = got
+                    .mem_fixed
+                    .saturating_add(cap_w.saturating_mul(got.mem_per_worker));
+                let hold_bound = flat_need.max(line_at_2w);
                 let top = hi.max(w_max + 4);
                 for w in w_max..=top {
                     prop_assert!(
@@ -1975,6 +2030,21 @@ mod fit_proptests {
                             booking(got, w) <= cap,
                             "extrapolation cap exceeded at w={w} > W={w_max}: booking={} > cap={cap} (got={got:?})",
                             booking(got, w)
+                        );
+                    }
+                    if cap_w < hi && w > cap_w {
+                        prop_assert!(
+                            booking(got, w) <= hold_bound,
+                            "2*W hold-flat exceeded at w={w} > 2*W={cap_w}: booking={} > {hold_bound} (got={got:?})",
+                            booking(got, w)
+                        );
+                        prop_assert_eq!(
+                            booking(got, w),
+                            booking(got, cap_w),
+                            "beyond 2*W={} booking must hold flat at line(2W) (w={}, got={:?})",
+                            cap_w,
+                            w,
+                            got
                         );
                     }
                 }
@@ -1992,6 +2062,7 @@ mod fit_proptests {
                 cpu_max: cpus,
                 mem_fixed: 0,
                 mem_per_worker: 0,
+                mem_cap: None,
             };
             let (got, hist_mb) = sized(fixed, &runs, client_only);
             let pre_est = history::estimate(&runs, 0, 0, cpus, client_only);
@@ -2002,6 +2073,7 @@ mod fit_proptests {
                 got
             );
             prop_assert_eq!(got.mem_fixed, pre_est.unwrap_or(0));
+            prop_assert_eq!(got.mem_cap, None);
             prop_assert_eq!(hist_mb, pre_est);
             prop_assert_eq!(booking(got, cpus), pre_est.unwrap_or(0));
         }
@@ -2015,6 +2087,7 @@ fn undeclared_bursty_build_tightens_narrow_and_covers_wide() {
         cpu_max: 32,
         mem_fixed: 0,
         mem_per_worker: 0,
+        mem_cap: None,
     };
 
     // Real audit numbers (bursty-build, 4..32) before its first w=31 run:
@@ -2084,6 +2157,7 @@ fn undeclared_bursty_build_tightens_narrow_and_covers_wide() {
         cpu_max: 31,
         mem_fixed: 0,
         mem_per_worker: 0,
+        mem_cap: None,
     };
     let scaling_suite = [
         clean_run(6, 792, 23_202),
@@ -2111,6 +2185,7 @@ fn undeclared_flat_check_stays_flat() {
         cpu_max: 32,
         mem_fixed: 0,
         mem_per_worker: 0,
+        mem_cap: None,
     };
     let flat_check = [
         clean_run(10, 727, 5_085),
@@ -2146,6 +2221,7 @@ fn undeclared_flat_check_stays_flat() {
         cpu_max: 8,
         mem_fixed: 0,
         mem_per_worker: 0,
+        mem_cap: None,
     };
     let flat_worker = [
         clean_run(8, 3277, 75_656),
@@ -2169,6 +2245,7 @@ fn undeclared_falls_back_on_single_width_and_sub_2x_span() {
         cpu_max: 32,
         mem_fixed: 0,
         mem_per_worker: 0,
+        mem_cap: None,
     };
 
     // 1. Single distinct clean width falls back to flat max * 1.25.
@@ -2241,6 +2318,7 @@ fn undeclared_extrapolation_cap_and_floor_invariants() {
         cpu_max: 32,
         mem_fixed: 0,
         mem_per_worker: 0,
+        mem_cap: None,
     };
 
     // 1. Clean extrapolation past W=8: booking(w > 8) <= max(flat, fit(8)) + p * (w - 8),
@@ -2343,6 +2421,7 @@ fn undeclared_mixed_client_only_ring_never_mixes_populations() {
         cpu_max: 32,
         mem_fixed: 0,
         mem_per_worker: 0,
+        mem_cap: None,
     };
 
     let unmarked_4 = clean_run(4, 800, 10_000);
@@ -2403,6 +2482,7 @@ fn fixed_width_undeclared_tasks_keep_pre_change_booking() {
             cpu_max: cpus,
             mem_fixed: 0,
             mem_per_worker: 0,
+            mem_cap: None,
         };
         let (got, hist_mb) = sized(want, ring, client_only);
         let pre_est = history::estimate(ring, 0, 0, cpus, client_only);
@@ -2432,6 +2512,7 @@ fn fixed_width_undeclared_tasks_keep_pre_change_booking() {
             cpu_max: 16,
             mem_fixed: 0,
             mem_per_worker: 0,
+            mem_cap: None,
         },
         &scaling_ring,
         false,
@@ -2485,6 +2566,7 @@ fn fixed_width_undeclared_tasks_keep_pre_change_booking() {
             cpu_max: 8,
             mem_fixed: 0,
             mem_per_worker: 0,
+            mem_cap: None,
         },
         &container_ring,
         true,
@@ -2493,6 +2575,124 @@ fn fixed_width_undeclared_tasks_keep_pre_change_booking() {
     for cpus in [1usize, 2, 4, 8, 16] {
         assert_matches_estimate(cpus, &container_ring, true);
     }
+}
+
+#[test]
+fn undeclared_width_cap_holds_flat_past_2w_on_infra_interview_check_shape() {
+    // Build-01 `infra-interview:check` shape: runs at w=1/4/5 with peaks 1995/2195/2175 MB,
+    // range 1..32. Clean W=5 => 2*W=10 < 32, so the slope holds flat beyond w=10 instead of
+    // extrapolating linearly to 5,069 MB at w=32.
+    let want = Want {
+        cpu_min: 1,
+        cpu_max: 32,
+        mem_fixed: 0,
+        mem_per_worker: 0,
+        mem_cap: None,
+    };
+    let ring = [
+        clean_run(1, 1995, 10_000),
+        clean_run(4, 2195, 10_000),
+        clean_run(5, 2175, 10_000),
+    ];
+    let (got, _) = sized(want, &ring, false);
+    assert_eq!(got.mem_fixed, 2413);
+    assert_eq!(got.mem_per_worker, 83);
+    let line_at_10 = 2413 + 83 * 10;
+    assert_eq!(line_at_10, 3243);
+    assert_eq!(got.mem_cap, Some(line_at_10));
+    assert_eq!(mem_cap_key(&got), " mem_cap_mb=3243");
+
+    // At or below 2*W = 10, the cap never lowers the booking and never binds.
+    for w in 1..=10 {
+        let uncapped = got.mem_fixed + w * got.mem_per_worker;
+        assert_eq!(
+            booking(got, w),
+            uncapped,
+            "cap must not lower booking at w={w} <= 2*W=10"
+        );
+        assert!(
+            !pool::mem_cap_bound(&got, w),
+            "cap must not report bound at w={w} <= 2*W=10"
+        );
+    }
+
+    // Beyond 2*W = 10, the booking holds flat at line(10) and reports bound.
+    let flat_need = (2195.0 * history::HEADROOM).ceil() as usize;
+    for w in 11..=32 {
+        assert_eq!(
+            booking(got, w),
+            line_at_10,
+            "booking at w={w} > 2*W=10 must hold flat at line(10)={line_at_10}"
+        );
+        assert!(booking(got, w) >= flat_need);
+        assert!(
+            pool::mem_cap_bound(&got, w),
+            "cap must report bound at w={w} > 2*W=10"
+        );
+    }
+}
+
+#[test]
+fn undeclared_width_cap_absent_when_2w_reaches_hi() {
+    let ring = [
+        clean_run(1, 1995, 10_000),
+        clean_run(4, 2195, 10_000),
+        clean_run(5, 2175, 10_000),
+    ];
+
+    // Exact boundary 2*W == hi (W=5, hi=10) and 2*W > hi (W=5, hi=8): no cap, identical to uncapped.
+    for hi in [8usize, 10] {
+        let want = Want {
+            cpu_min: 1,
+            cpu_max: hi,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+            mem_cap: None,
+        };
+        let (got, _) = sized(want, &ring, false);
+        assert_eq!(got.mem_fixed, 2413, "hi={hi}");
+        assert_eq!(got.mem_per_worker, 83, "hi={hi}");
+        assert_eq!(got.mem_cap, None, "2*W >= hi={hi} must emit no cap");
+        assert!(mem_cap_key(&got).is_empty(), "hi={hi}");
+        for w in 1..=hi {
+            assert_eq!(booking(got, w), got.mem_fixed + w * got.mem_per_worker);
+            assert!(!pool::mem_cap_bound(&got, w));
+        }
+    }
+}
+
+#[test]
+fn declared_per_worker_never_caps_or_emits_mem_cap_mb() {
+    // A human's declared --mem-per-worker slope must never be bent by the 2*W cap,
+    // even when 2*W << hi and the fitted slope is steep.
+    let declared = Want {
+        cpu_min: 1,
+        cpu_max: 32,
+        mem_fixed: 100,
+        mem_per_worker: 50,
+        mem_cap: None,
+    };
+    let ring = [
+        clean_run(1, 1995, 10_000),
+        clean_run(4, 2195, 10_000),
+        clean_run(5, 2175, 10_000),
+    ];
+    let (got, _) = sized(declared, &ring, false);
+    assert!(got.mem_per_worker > 0);
+    assert_eq!(
+        got.mem_cap, None,
+        "declared --mem-per-worker must never set mem_cap: {got:?}"
+    );
+    assert!(
+        mem_cap_key(&got).is_empty(),
+        "declared WANT line must never carry mem_cap_mb"
+    );
+    assert_eq!(
+        booking(got, 32),
+        got.mem_fixed + 32 * got.mem_per_worker,
+        "declared booking at hi must remain uncapped linear"
+    );
+    assert!(booking(got, 32) > booking(got, 10));
 }
 
 #[test]
@@ -2671,6 +2871,7 @@ fn history_parses_optional_cmb_dmb_dsh_keeps_old_lines_unchanged_and_does_not_al
         cpu_max: 4,
         mem_per_worker: 100,
         mem_fixed: 200,
+        mem_cap: None,
     };
     let plain_sized = sized(declared, &[old_full], true);
     let telemetry_sized = sized(declared, &[with_cmb], true);

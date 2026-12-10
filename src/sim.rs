@@ -542,7 +542,7 @@ fn scenario_fed(
                 crate::engine::types::QueueId::Task(tid) => {
                     let want = s.world.tasks[&tid].want.want;
                     let lo = want.cpu_min.min(s.world.pool_cpus);
-                    lo <= free && want.mem_fixed + lo * want.mem_per_worker <= free_mem
+                    lo <= free && pool::mem_for(&want, lo) <= free_mem
                 }
                 _ => false,
             });
@@ -602,6 +602,7 @@ fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
         cpu_max: spec.hi,
         mem_per_worker: spec.per,
         mem_fixed: spec.fixed,
+        mem_cap: None,
     };
     let (want, hist_mb) = crate::wrapper::sized(declared, h, false);
     let hist_peak_mc = h
@@ -1135,6 +1136,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                                     cpu_max: 1,
                                     mem_per_worker: 100,
                                     mem_fixed: 0,
+                                    mem_cap: None,
                                 },
                                 class: PriorityClass::Gate,
                                 est_ms: 10_000,
@@ -1214,6 +1216,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                         cpu_max: 4,
                         mem_per_worker: 0,
                         mem_fixed: 0,
+                        mem_cap: None,
                     },
                     class: PriorityClass::Gate,
                     est_ms: 10_000,

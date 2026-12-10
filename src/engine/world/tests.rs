@@ -50,6 +50,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
                     cpu_max: 1,
                     mem_per_worker: 0,
                     mem_fixed: 0,
+                    mem_cap: None,
                 },
                 class: PriorityClass::Gate,
                 est_ms: 0,

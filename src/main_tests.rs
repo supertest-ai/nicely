@@ -249,6 +249,7 @@ fn rigid(cpus: usize, mem: usize) -> Want {
         cpu_max: cpus,
         mem_per_worker: 0,
         mem_fixed: mem,
+        mem_cap: None,
     }
 }
 
@@ -754,6 +755,7 @@ fn fifo_clamps_minimums_and_interactive_reserve() {
             cpu_max: 8,
             mem_per_worker: 0,
             mem_fixed: 0,
+            mem_cap: None,
         },
         30,
         "",
@@ -772,6 +774,7 @@ fn fifo_clamps_minimums_and_interactive_reserve() {
             cpu_max: 4,
             mem_per_worker: 600,
             mem_fixed: 0,
+            mem_cap: None,
         },
         30,
         "",
@@ -788,6 +791,7 @@ fn fifo_clamps_minimums_and_interactive_reserve() {
             cpu_max: 9,
             mem_per_worker: 100,
             mem_fixed: 0,
+            mem_cap: None,
         },
         30,
         "",
@@ -802,6 +806,7 @@ fn fifo_clamps_minimums_and_interactive_reserve() {
             cpu_max: 12,
             mem_per_worker: 100,
             mem_fixed: 0,
+            mem_cap: None,
         },
         30,
         "",
@@ -925,6 +930,7 @@ fn a_task_is_expected_to_take_its_serial_time_plus_its_work_over_its_width() {
             cpu_max: 8,
             mem_per_worker: 100,
             mem_fixed: 0,
+            mem_cap: None,
         },
         11,
         "A",

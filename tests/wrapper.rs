@@ -4167,4 +4167,116 @@ fn undeclared_ranged_task_fits_slope_without_enabling_hard_memory_cap() {
             "undeclared auto-fit must not be killed: {h:?}"
         );
     }
+
+    // 3. Capped undeclared auto-fit (2*W < hi): seed w=1 -> 40 MB, w=2 -> 80 MB on an 8-core
+    //    range (1..8 => W=2, 2*W=4 < 8, line 0 + 50*w, cap = 200 MB). Verify the wide w=8 grant
+    //    books the capped 200 MB (not uncapped 400 MB), emits mem_cap_mb + mem_cap_bound in the
+    //    task event, and still never enables a hard MemoryMax/watchdog cap when allocating 600 MB.
+    let e_cap = Env::with_machine(
+        "undecl-fit-cap",
+        &["--pool", "8", "--mem-budget", "4000", "--reserve", "0"],
+        "cpus=8,mem_avail=8000",
+    );
+    for cgroup in cgroups {
+        let key = format!("undecl-cap-{cgroup}");
+        let seed_path = {
+            let out = e_cap
+                .nicely(&["--cpus", "1", "--key", &key, "--", "true"])
+                .env("NICELY_CGROUP", cgroup)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let mem_dir = e_cap.dir.join("nicely/mem");
+            fs::read_dir(&mem_dir)
+                .unwrap()
+                .map(|r| r.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&format!("{key}-")))
+                })
+                .expect("seeded history file")
+        };
+        fs::write(&seed_path, "1 40 2000 1000 1000\n2 80 2000 2000 2000\n").unwrap();
+
+        let cap_out = e_cap
+            .nicely(&[
+                "--cpus",
+                "1..8",
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "echo {{cpus}} {{mem}} > cap-wide-{cgroup}; exec python3 -c \"{}\"",
+                    hog(600, 0.5)
+                ),
+            ])
+            .env("NICELY_CGROUP", cgroup)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&cap_out.stderr);
+        assert!(cap_out.status.success(), "NICELY_CGROUP={cgroup}: {err}");
+        assert!(!err.contains("killed"), "NICELY_CGROUP={cgroup}: {err}");
+        let got: Vec<u64> = e_cap
+            .read(&format!("cap-wide-{cgroup}"))
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            vec![8, 200],
+            "NICELY_CGROUP={cgroup}: expected capped w=8 booking of 200 MB (not uncapped 400 MB)"
+        );
+        let h = history(&e_cap, &key);
+        assert!(
+            !h.last().unwrap().ends_with(" killed"),
+            "capped undeclared auto-fit must not be killed: {h:?}"
+        );
+
+        let ev_line = wait_for_event_line(&e_cap.dir.join("nicely"), &key, |v| {
+            v["width"] == 8 && v["mem_cap_mb"] == 200
+        });
+        assert_eq!(ev_line["mem_mb"], 200, "{ev_line}");
+        assert_eq!(ev_line["mem_cap_mb"], 200, "{ev_line}");
+        assert_eq!(ev_line["mem_cap_bound"], true, "{ev_line}");
+        assert_eq!(ev_line["oom"], false, "{ev_line}");
+    }
+}
+
+fn wait_for_event_line(
+    state_dir: &Path,
+    task: &str,
+    pred: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(entries) = fs::read_dir(state_dir) {
+            for ent in entries.flatten() {
+                let path = ent.path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl"))
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    for line in text.lines().rev() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                            && v["kind"] == "task"
+                            && v["task"] == task
+                            && pred(&v)
+                        {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for task event for {task}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }

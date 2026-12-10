@@ -8,16 +8,7 @@ fn fifo_min_needs(inp: &DecideInput, t: &TaskState) -> (usize, usize, usize) {
             let cmem_vm = pool::cmem_vm_for(inp, t.want.want.cpu_min);
             (
                 t.want.want.cpu_min,
-                t.want
-                    .want
-                    .mem_fixed
-                    .saturating_add(
-                        t.want
-                            .want
-                            .cpu_min
-                            .saturating_mul(t.want.want.mem_per_worker),
-                    )
-                    .saturating_add(cmem_host),
+                pool::mem_for(&t.want.want, t.want.want.cpu_min).saturating_add(cmem_host),
                 cmem_vm,
             )
         },

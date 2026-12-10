@@ -26,6 +26,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
             cpu_max: max,
             mem_per_worker: 0,
             mem_fixed: 0,
+            mem_cap: None,
         },
         class,
         est_ms: 10_000,
@@ -6883,6 +6884,116 @@ fn memory_pressure_backstop_still_accrues_backstop_not_cpu_feedback() {
             "{sched:?}: memory backstop must not accrue cpu_feedback, got {:?}",
             rec.wait_by
         );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn mem_cap_drives_admission_snapshot_and_task_event_fields() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        // 32-CPU machine with 4,000 MB budget: 2413 + 83*32 = 5,069 MB would not fit at w=32
+        // without the cap, whereas mem_cap=3243 lets w=32 start and books 3,243 MB everywhere.
+        let mut cfg = EngineConfig::new(32, 4_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let make_capped = |name: &str| {
+            let mut f = want_frame_mem(1, 32, PriorityClass::Gate, 2413);
+            if let ClientFrame::Want(w) = &mut f {
+                w.want.mem_per_worker = 83;
+                w.want.mem_cap = Some(3243);
+                w.task = name.into();
+                w.group = format!("g-{name}");
+            }
+            f
+        };
+
+        // 1. Wide grant (w=32 > 2*W=10): fits only because of mem_cap; cap binds.
+        let e1 = request_at(&mut s, &mut seq, 0, ConnId(1), make_capped("wide"));
+        assert!(
+            e1.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(1),
+                    frame: ServerFrame::GrantTask {
+                        cpus: 32,
+                        mem_mb: 3243,
+                        ..
+                    }
+                }
+            )),
+            "{sched:?}: expected wide grant (32 CPUs, 3243 MB), got {e1:?}"
+        );
+        let snap = crate::engine::effect::build_snapshot(
+            &s.world,
+            &crate::engine::schedule::SchedulePlan::default(),
+        );
+        let view = snap
+            .running
+            .iter()
+            .find(|t| t.task == "wide")
+            .expect("wide task in snapshot");
+        assert_eq!(view.cpus, 32, "{sched:?}");
+        assert_eq!(view.mem, 3243, "{sched:?}");
+
+        let e1_done = finish_task_at(&mut s, &mut seq, 1_000, ConnId(1));
+        let rec1 = task_record_for(&e1_done, "wide");
+        assert_eq!(rec1.width, Some(32), "{sched:?}");
+        assert_eq!(rec1.mem_mb, Some(3243), "{sched:?}");
+        assert_eq!(rec1.mem_cap_mb, Some(3243), "{sched:?}");
+        assert!(rec1.mem_cap_bound, "{sched:?}: cap must bind at w=32");
+        let rec1_json = serde_json::to_value(&rec1).unwrap();
+        assert_eq!(rec1_json["mem_mb"], 3243);
+        assert_eq!(rec1_json["mem_cap_mb"], 3243);
+        assert_eq!(rec1_json["mem_cap_bound"], true);
+
+        // 2. Narrow grant (w=8 <= 2*W=10 while 24 CPUs are busy): cap does NOT bind.
+        let mut holder = want_frame_mem(24, 24, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut holder {
+            w.task = "holder".into();
+            w.group = "g-holder".into();
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 2_000, ConnId(2), holder)),
+            vec![ConnId(2)]
+        );
+        let e3 = request_at(&mut s, &mut seq, 2_100, ConnId(3), make_capped("narrow"));
+        let expected_narrow_mem = 2413 + 8 * 83;
+        assert!(
+            e3.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    conn: ConnId(3),
+                    frame: ServerFrame::GrantTask {
+                        cpus: 8,
+                        mem_mb,
+                        ..
+                    }
+                } if *mem_mb == expected_narrow_mem
+            )),
+            "{sched:?}: expected narrow grant (8 CPUs, {expected_narrow_mem} MB), got {e3:?}"
+        );
+        let e3_done = finish_task_at(&mut s, &mut seq, 3_000, ConnId(3));
+        let rec3 = task_record_for(&e3_done, "narrow");
+        assert_eq!(rec3.width, Some(8), "{sched:?}");
+        assert_eq!(rec3.mem_mb, Some(expected_narrow_mem), "{sched:?}");
+        assert_eq!(rec3.mem_cap_mb, Some(3243), "{sched:?}");
+        assert!(!rec3.mem_cap_bound, "{sched:?}: cap must not bind at w=8");
+        let rec3_json = serde_json::to_value(&rec3).unwrap();
+        assert_eq!(rec3_json["mem_cap_mb"], 3243);
+        assert!(
+            rec3_json.get("mem_cap_bound").is_none(),
+            "mem_cap_bound must be omitted when false: {rec3_json}"
+        );
+
+        // 3. Uncapped task omits both mem_cap_mb and mem_cap_bound.
+        let e2_done = finish_task_at(&mut s, &mut seq, 4_000, ConnId(2));
+        let rec2 = task_record_for(&e2_done, "holder");
+        let rec2_json = serde_json::to_value(&rec2).unwrap();
+        assert!(rec2_json.get("mem_cap_mb").is_none(), "{rec2_json}");
+        assert!(rec2_json.get("mem_cap_bound").is_none(), "{rec2_json}");
         s.world.check_invariants().unwrap();
     }
 }
