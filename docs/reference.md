@@ -637,7 +637,7 @@ copy into its prompt, without writing any files.
 |---|---|
 | `nicely sample [SECS]` | Sample competing outside CPU cores once per second for `SECS` seconds (default `30`), printing `competing_cores`, `busy_cores`, `yielding_cores`, `psi_some10`, and final `median`, `p90`, `max`. Run while idle to choose `--baseline`. |
 | `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry, Replay & OpenTelemetry](analysis.md#offline-replay). |
-| `nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json\|--csv]` | Fold one or more `events-*.jsonl` files offline into per-minute utilisation buckets, `queue>0` and `any running` p10/p50/p90 tables, wait-cause share, idle-while-queued share, and the ten worst hours. See [`nicely report`](#nicely-report). |
+| `nicely report [--tasks] [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--top N] [--all] [--min-runs N] [--key GLOB] [--verbose] [--json\|--csv]` | Fold one or more `events-*.jsonl` files offline into per-minute utilisation summaries, or pass `--tasks` for a per-key sizing and tuning report over the last 7 days. See [`nicely report`](#nicely-report). |
 | `nicely cpu ROOT_PID...` | Every 5 s, print `busy ours outside` CPU core rates for one or more root PIDs until their trees stop reporting CPU time. |
 | `nicely bench --key K [flags] -- CMD...` | Sweep task widths, bisect the scaling knee, fit fixed + per-worker memory, and print a JSON sizing report. See [Sizing tasks: `nicely bench`](#sizing-tasks-nicely-bench). |
 | `nicely --version` | Print `nicely X.Y.Z` (for example `nicely 0.9.4`). |
@@ -646,6 +646,8 @@ copy into its prompt, without writing any files.
 
 ```sh
 nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]
+nicely report --tasks [PATH...] [--since ISO] [--until ISO] [--host LABEL]
+              [--top N] [--all] [--min-runs N] [--key GLOB] [--verbose] [--json]
 ```
 
 Offline fold over one or more `events-*.jsonl` logs (no running server needed). When `PATH...` is
@@ -654,12 +656,41 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--since ISO` | unbounded | Include `sample` records at or after this ISO-8601 UTC timestamp (inclusive; e.g. `2026-12-08T16:37:00Z`). |
-| `--until ISO` | unbounded | Include `sample` records before this ISO-8601 UTC timestamp (exclusive). |
+| `--tasks` | off | Switch to the per-key task sizing and tuning report (conflicts with `--csv`). |
+| `--since ISO` | unbounded (`last 7d` with `--tasks`) | Include records at or after this ISO-8601 UTC timestamp (inclusive; e.g. `2026-12-08T16:37:00Z`). |
+| `--until ISO` | unbounded | Include records before this ISO-8601 UTC timestamp (exclusive). |
 | `--host LABEL` | local hostname | Label shown in the human report header and JSON `host` field. |
-| `--json` | off | Emit the structured JSON report (`"schema": 1`, including summaries and per-minute `minutes[]`) to stdout. Mutually exclusive with `--csv`. |
-| `--csv` | off | Emit the per-minute CSV series (`minute_utc,queued,running,ntasks,cpu_granted,cpu_ours,cpu_busy,cpu_runmean,mem_booked,mem_inslice,mem_real,mem_avail_mb,daemon_mem_mb,cause`) to stdout. Mutually exclusive with `--json`. |
+| `--top N` | `10` | Maximum rows per section in `--tasks` mode (ignored when `--all` is set; requires `--tasks`). |
+| `--all` | off | Show every matching row in `--tasks` mode, including held keys with low queued impact (requires `--tasks`). |
+| `--min-runs N` | `3` | Minimum clean runs (or solo measured windows for `--unmeasured` stand-ins) required before judging a key (requires `--tasks`). |
+| `--key GLOB` | all keys | Filter `--tasks` analysis to task keys matching `GLOB` (`*` and `?` wildcards; requires `--tasks`). |
+| `--verbose` | off | Show internal ranking scores (`score`, `q_mh`, `all_mh`), gate labels, `dsh=1`/`dsh>1` counts, `daemon_cgroups` coverage, and page-cache caveats (requires `--tasks`). |
+| `--json` | off | Emit the structured JSON report (`"schema": 1`) to stdout. Mutually exclusive with `--csv`. |
+| `--csv` | off | Emit the per-minute CSV series (`minute_utc,queued,running,ntasks,cpu_granted,cpu_ours,cpu_busy,cpu_runmean,mem_booked,mem_inslice,mem_real,mem_avail_mb,daemon_mem_mb,cause`) to stdout. Mutually exclusive with `--json` and `--tasks`. |
 | `-h`, `--help` | — | Print help and exit `0`. |
+
+**Per-task sizing report (`--tasks`):**
+
+- **Default window:** when neither `--since` nor `--until` is given, `--tasks` defaults to the last
+  7 days relative to the latest event timestamp in the log (plain `nicely report` keeps its full-log
+  default). Nested tasks (`"parent"` set) and unrun tasks (`ran: false`) are excluded.
+- **Evidence rules:** clean runs require `exit == 0`, `!oom`, and `duration_ms >= 400`. Memory
+  evidence excludes runs overlapping a `mem_backstop` sample. CPU evidence requires clean runs of at
+  least 5 s with no overlapping outside-load sample (`cores_outside > max(1, cpus_nominal / 8)`).
+  Targets are `ceil256(max_obs * 1.25)` for memory and `ceil(p90(peak_mc / 1000) * 1.25)` for cores.
+- **`--unmeasured` stand-ins:** only clean solo windows (`daemon_shared == 1` with
+  `daemon_anon_peak_mb`) recorded while the active server's `daemon_cgroups` covers BuildKit
+  `app.slice` or non-default globs count as memory measurements; shared windows (`daemon_shared > 1`)
+  and CLI `peak_mb` are never used to cut stand-in bookings. Stand-ins without `--min-runs` valid
+  solo windows stay in **Cannot judge yet (measure these next)**.
+- **Output sections (each omitted when empty):** **Worth tuning** (ranked with unresolved OOM kills
+  first, then by machine-hour impact; appends plain cautions for in-window memory kills and in-window
+  booking changes), **Slowed by too few CPUs** (tasks pinned at `cpus_max` with median utilisation
+  `>= 90%` and `throttled_usec / (width * duration) >= 0.1`), and **Cannot judge yet (measure these
+  next)** (thin-history and unmeasured stand-in keys ordered by memory booked while queued).
+  History-sized keys whose `peak_mb` exceeds their booking without a non-reclaimable slice metric are
+  recorded as page-cache/history-lag caveats (`--verbose` / `--json`) rather than ranked as
+  under-booked.
 
 **Metrics and historical fallback:**
 

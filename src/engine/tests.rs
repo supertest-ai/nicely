@@ -5822,6 +5822,7 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
             _ => None,
         })
         .expect("unmeasured task record");
+    assert_eq!(rec.unmeasured, Some(true));
     assert_eq!(rec.daemon_base_mb, Some(800));
     assert_eq!(rec.daemon_peak_mb, Some(250));
     assert_eq!(rec.daemon_anon_base_mb, Some(120));
@@ -5849,6 +5850,8 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
         })
         .expect("measured task record");
     let jm = serde_json::to_value(rec_m).unwrap();
+    assert_eq!(rec_m.unmeasured, None);
+    assert!(jm.get("unmeasured").is_none(), "{jm}");
     assert!(jm.get("daemon_anon_peak_mb").is_none(), "{jm}");
     assert!(jm.get("daemon_anon_base_mb").is_none(), "{jm}");
 
@@ -5859,6 +5862,54 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
     assert!(snap_none.get("daemon_anon_mb").is_none(), "{snap_none}");
     let http_none = serde_json::to_value(build_http_status(&s.world, "macbook")).unwrap();
     assert!(http_none.get("daemon_anon_mb").is_none(), "{http_none}");
+}
+
+#[test]
+fn server_start_record_emits_daemon_cgroups_only_when_configured() {
+    // Default (None): omitted from serialized JSON.
+    let mut s_def = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let effs_def = send(&mut s_def, &mut seq, WireKind::Tick);
+    let ss_def = effs_def
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::ServerStart(r) => Some(r),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("server_start record");
+    assert_eq!(ss_def.daemon_cgroups, None);
+    let j_def = serde_json::to_value(ss_def).unwrap();
+    assert!(j_def.get("daemon_cgroups").is_none(), "{j_def}");
+
+    // Configured: serialized as exact list of normalized patterns.
+    let mut cfg = EngineConfig::new(8, 16_000);
+    cfg.daemon_cgroups = Some(vec![
+        "system.slice/docker.service".into(),
+        "user.slice/user-900.slice/user@900.service/app.slice/+([a-z0-9])".into(),
+    ]);
+    let mut s_cfg = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq2 = 0;
+    let effs_cfg = send(&mut s_cfg, &mut seq2, WireKind::Tick);
+    let ss_cfg = effs_cfg
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::ServerStart(r) => Some(r),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("server_start record");
+    assert_eq!(
+        ss_cfg.daemon_cgroups,
+        Some(vec![
+            "system.slice/docker.service".into(),
+            "user.slice/user-900.slice/user@900.service/app.slice/+([a-z0-9])".into(),
+        ])
+    );
 }
 
 #[test]

@@ -278,6 +278,17 @@ pub(crate) enum DaemonCgroups {
     Configured(Vec<DaemonCgroupEntry>),
 }
 
+impl DaemonCgroups {
+    /// Configured normalized cgroup patterns, or `None` when using default `docker.service`-only
+    /// discovery.
+    pub(crate) fn configured_patterns(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Default => None,
+            Self::Configured(entries) => Some(entries.iter().map(|e| e.normalized_key()).collect()),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Config {
     pub govern: Option<bool>,
