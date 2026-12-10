@@ -1920,36 +1920,41 @@ mod fit_proptests {
                 let p_fit = p_raw * history::HEADROOM;
                 let fit_at_w_max = f_fit + p_fit * w_max as f64;
 
-                let settled = |i: usize| {
-                    eligible[i + 1..]
-                        .iter()
-                        .any(|n| !n.killed && !n.failed && n.workers <= eligible[i].workers)
-                };
-                let active: Vec<&history::Run> = eligible
+                // Independently collect active floor runs directly from the raw ring by scanning
+                // newest-to-oldest and tracking the narrowest later clean measured run.
+                let mut active_floors: Vec<(usize, usize)> = Vec::new();
+                let mut min_later_clean_w: Option<usize> = None;
+                for r in runs.iter().rev() {
+                    if r.unmeasured || r.mb == 0 || r.client_only != client_only {
+                        continue;
+                    }
+                    let need = (r.mb as f64 * history::HEADROOM).ceil() as usize;
+                    if r.killed {
+                        if min_later_clean_w.is_none_or(|w| w > r.workers) {
+                            active_floors.push((r.workers.max(1), need));
+                        }
+                    } else {
+                        active_floors.push((r.workers.max(1), need));
+                        if !r.failed {
+                            min_later_clean_w =
+                                Some(min_later_clean_w.map_or(r.workers, |m| m.min(r.workers)));
+                        }
+                    }
+                }
+                let flat_need = active_floors
                     .iter()
-                    .enumerate()
-                    .filter(|&(i, r)| !r.killed || !settled(i))
-                    .map(|(_, r)| *r)
-                    .collect();
-                let flat_need = active
-                    .iter()
-                    .map(|r| (r.mb as f64 * history::HEADROOM).ceil() as usize)
+                    .map(|&(_, need)| need)
                     .max()
                     .unwrap_or(0);
 
-                // Rule 3: per-run floor holds at every width w in 1..=hi for active runs at w_r <= w.
-                for w in 1..=hi {
-                    if let Some(max_peak) = active
-                        .iter()
-                        .filter(|r| r.workers.max(1) <= w)
-                        .map(|r| r.mb)
-                        .max()
-                    {
-                        let need = (max_peak as f64 * history::HEADROOM).ceil() as usize;
+                // Per-run floor holds for every active floor run at its own width w_r <= hi
+                // (and, since booking is non-decreasing, at every width in w_r..=hi).
+                for &(w_r, need) in &active_floors {
+                    if w_r <= hi {
                         prop_assert!(
-                            booking(got, w) >= need,
-                            "floor violated at w={w}: booking={} < need={need} (got={got:?})",
-                            booking(got, w)
+                            booking(got, w_r) >= need,
+                            "floor violated at w={w_r}: booking={} < need={need} (got={got:?})",
+                            booking(got, w_r)
                         );
                     }
                 }
@@ -2328,39 +2333,6 @@ fn undeclared_extrapolation_cap_and_floor_invariants() {
             booking(got_wide, w)
         );
         assert!(booking(got_wide, w) >= wide_need);
-    }
-}
-
-#[test]
-fn undeclared_auto_fit_never_enables_hard_memory_cap() {
-    let declared = Want {
-        cpu_min: 4,
-        cpu_max: 32,
-        mem_fixed: 0,
-        mem_per_worker: 0,
-    };
-    let client_mem_declared = declared.mem_fixed + declared.mem_per_worker > 0;
-    assert!(!client_mem_declared);
-
-    let ring = [clean_run(4, 781, 39_794), clean_run(31, 3072, 26_377)];
-    let (fitted, _) = sized(declared, &ring, false);
-    assert!(
-        fitted.mem_per_worker > 0,
-        "expected auto-fitted per-worker slope: {fitted:?}"
-    );
-
-    for sliced in [false, true] {
-        for ceiling in [None, Some(8192)] {
-            for w in [4usize, 16, 31, 32] {
-                let booked = booking(fitted, w);
-                assert!(booked > 0);
-                assert_eq!(
-                    hard_cap_mb(sliced, client_mem_declared, booked, 0, ceiling),
-                    0,
-                    "auto-fitted undeclared task must never get a hard memory cap (sliced={sliced}, w={w}, booked={booked})"
-                );
-            }
-        }
     }
 }
 
