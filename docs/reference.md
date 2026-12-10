@@ -4,6 +4,7 @@ This page documents every command, flag, configuration option, environment varia
 shipped in `nicely` 0.6.0.
 
 - Want the quickstart? Start with [README.md](../README.md).
+- Picking and refining task flags step by step? See [Sizing Tasks](sizing.md).
 - Want to understand scheduling, enforcement, and the 0.6.0 engine? See [How nicely Works](how-it-works.md).
 - Diagnosing a problem or version mismatch? See [Versions, Handoff & Troubleshooting](troubleshooting.md).
 
@@ -83,7 +84,8 @@ nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are not yet frozen; after a
 declared stabilisation point they become additive-only (any break before then is listed under
 **Breaking** in the release notes — see
-[CONTRIBUTING.md](../CONTRIBUTING.md#the-compatibility-rule)).
+[CONTRIBUTING.md](../CONTRIBUTING.md#the-compatibility-rule)). For the ordered workflow of choosing
+and refining these flags, see [Sizing Tasks](sizing.md).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -106,6 +108,9 @@ wrapper, `nicely bench`, or `nicely run`, including `=` forms) is a usage error:
 `--probe-json`) are idempotent.
 
 ### One-run advisory probe
+
+*(Reference details below; see [Sizing Tasks — Day one](sizing.md#1-day-one-wrap-the-leaf-and-get-a-first-line)
+for how to use the probe when onboarding a task.)*
 
 When connected to a server (governed), not `--unmeasured`, and `NICELY_PROBE` is not `0`, `nicely`
 prints one advisory sizing line on stderr after `CMD` exits if either:
@@ -401,6 +406,9 @@ Key behavioral details:
   `NICELY_PARENT`/`NICELY_PARENT_START`, and asks the server instead.
 
 ## Sizing tasks: `nicely bench`
+
+*(Flag and JSON schema reference below; see [Sizing Tasks — When to bench](sizing.md#4-when-to-bench-nicely-bench)
+for when to bench vs. letting history size a task.)*
 
 ```sh
 nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] \

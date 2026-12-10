@@ -4,6 +4,7 @@ This guide explains how `nicely` decides worker counts, schedules competing runs
 memory limits, handles nested tasks, and uses its 0.6.0 pure-step engine.
 
 - Looking for flags, config, or environment variables? See [CLI, Config & Environment Reference](reference.md).
+- Picking and refining task flags in a client repository? See [Sizing Tasks](sizing.md).
 - Troubleshooting a running server or multiple versions? See [Versions, Handoff & Troubleshooting](troubleshooting.md).
 - Querying event logs or running offline replay? See [Telemetry, Replay & OpenTelemetry](analysis.md).
 
@@ -98,6 +99,9 @@ until it exits:
   validating the wrapper's `ProcKey` start time.
 
 ## 2. History, learned limits, and 0.6.0 peak charging
+
+*(Internal mechanics below; for the task-author workflow on when to rely on history vs. declaring
+memory or benching, see [Sizing Tasks](sizing.md).)*
 
 After each run, the wrapper records a compact line under `$XDG_STATE_HOME/nicely/mem/` (keeping the
 last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 1-second CPU load

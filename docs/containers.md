@@ -4,6 +4,7 @@ This guide describes how `nicely` books, enforces, and cleans up container workl
 and macOS, what a client repository must wire into its own commands and test harnesses, what each
 platform enforces, what stays outside `nicely`'s scope, and how to size container task lines.
 
+- Looking for the step-by-step sizing workflow across all tasks? See [Sizing Tasks](sizing.md).
 - Looking for full CLI flags and environment variables? See [CLI, Config & Environment Reference](reference.md).
 - Want scheduler, history, and backstop internals? See [How nicely Works](how-it-works.md).
 - Want the rationale behind the current model, past approaches, and open proposals? See [Container Governing: Design History and Trade-offs](container-design-history.md).
@@ -407,6 +408,11 @@ task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
   and exit `0`. Upgrade wrappers on the host before nesting container-memory tasks.
 
 ## Sizing a container lane
+
+For the general sizing workflow (day-one leaf wrapping, history sizing, when to declare memory,
+`nicely bench`, and refining from telemetry), see [Sizing Tasks](sizing.md). This section covers the
+container-specific steps: measuring on sliced Linux and separating client memory from container
+memory.
 
 Measure on a sliced Linux host (rootless Docker + systemd cgroup driver) so `nicely` sees both
 `CMD` and its containers in the slice's `memory.peak`.
