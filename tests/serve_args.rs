@@ -243,45 +243,53 @@ fn count_ignored_env_warnings(stderr: &str) -> usize {
         .count()
 }
 
-fn run_matrix_cell(path: StartPath, case: SourceCase) {
-    let tag = format!("{path:?}-{case:?}").to_lowercase();
-    let mut h = Harness::new(&tag);
+const ALL_CASES: [SourceCase; 5] = [
+    SourceCase::ConfigOnly,
+    SourceCase::EnvOnly,
+    SourceCase::BothEqual,
+    SourceCase::BothDifferent,
+    SourceCase::Neither,
+];
 
-    let cfg_http = free_loopback_addr();
-    let env_http = free_loopback_addr();
+/// What a server started under `case` must run with, and what `nicely` must print.
+struct CaseSpec {
+    /// The `serve = ...` line for `config.toml`, empty when config has none.
+    serve_toml: String,
+    env_var: Option<String>,
+    exp_sched: &'static str,
+    exp_feedback: bool,
+    exp_idle: u64,
+    exp_http: Option<SocketAddr>,
+    /// A status address the server must not bind (the ignored env's).
+    exp_not_http: Option<SocketAddr>,
+    exp_src: &'static str,
+    exp_warn: usize,
+}
 
+fn spec(case: SourceCase, cfg_http: SocketAddr, env_http: SocketAddr) -> CaseSpec {
     let cfg_args = format!("--sched easy --no-feedback --idle-exit 0 --status-http {cfg_http}");
+    let serve_cfg = format!("serve = \"{cfg_args}\"\n");
     let env_same_ws =
         format!("  --sched   easy\t--no-feedback  --idle-exit 0 --status-http {cfg_http}  ");
     let env_diff = format!("--sched fifo --no-feedback --idle-exit 120 --status-http {env_http}");
-
-    struct CaseSpec<'a> {
-        config_toml: String,
-        env_var: Option<&'a str>,
-        exp_sched: &'static str,
-        exp_feedback: bool,
-        exp_idle: u64,
-        exp_http: Option<SocketAddr>,
-        exp_not_http: Option<SocketAddr>,
-        exp_src: &'static str,
-        exp_warn: usize,
-    }
-
-    let spec = match case {
-        SourceCase::ConfigOnly => CaseSpec {
-            config_toml: format!("govern = true\nserve = \"{cfg_args}\"\n"),
-            env_var: None,
-            exp_sched: "easy",
-            exp_feedback: false,
-            exp_idle: 0,
-            exp_http: Some(cfg_http),
-            exp_not_http: None,
-            exp_src: "config",
-            exp_warn: 0,
-        },
+    let from_cfg = |serve_toml: String, env_var: Option<String>, exp_not_http, exp_warn| CaseSpec {
+        serve_toml,
+        env_var,
+        exp_sched: "easy",
+        exp_feedback: false,
+        exp_idle: 0,
+        exp_http: Some(cfg_http),
+        exp_not_http,
+        exp_src: "config",
+        exp_warn,
+    };
+    match case {
+        SourceCase::ConfigOnly => from_cfg(serve_cfg, None, None, 0),
+        SourceCase::BothEqual => from_cfg(serve_cfg, Some(env_same_ws), None, 0),
+        SourceCase::BothDifferent => from_cfg(serve_cfg, Some(env_diff), Some(env_http), 1),
         SourceCase::EnvOnly => CaseSpec {
-            config_toml: "govern = true\n".into(),
-            env_var: Some(env_diff.as_str()),
+            serve_toml: String::new(),
+            env_var: Some(env_diff),
             exp_sched: "fifo",
             exp_feedback: false,
             exp_idle: 120,
@@ -290,30 +298,8 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
             exp_src: "env_fallback",
             exp_warn: 0,
         },
-        SourceCase::BothEqual => CaseSpec {
-            config_toml: format!("govern = true\nserve = \"{cfg_args}\"\n"),
-            env_var: Some(env_same_ws.as_str()),
-            exp_sched: "easy",
-            exp_feedback: false,
-            exp_idle: 0,
-            exp_http: Some(cfg_http),
-            exp_not_http: None,
-            exp_src: "config",
-            exp_warn: 0,
-        },
-        SourceCase::BothDifferent => CaseSpec {
-            config_toml: format!("govern = true\nserve = \"{cfg_args}\"\n"),
-            env_var: Some(env_diff.as_str()),
-            exp_sched: "easy",
-            exp_feedback: false,
-            exp_idle: 0,
-            exp_http: Some(cfg_http),
-            exp_not_http: Some(env_http),
-            exp_src: "config",
-            exp_warn: 1,
-        },
         SourceCase::Neither => CaseSpec {
-            config_toml: "govern = true\n".into(),
+            serve_toml: String::new(),
             env_var: None,
             exp_sched: "group",
             exp_feedback: true,
@@ -323,9 +309,18 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
             exp_src: "built_in",
             exp_warn: 0,
         },
-    };
+    }
+}
+
+fn run_matrix_cell(path: StartPath, case: SourceCase) {
+    let tag = format!("{path:?}-{case:?}").to_lowercase();
+    let mut h = Harness::new(&tag);
+
+    let cfg_http = free_loopback_addr();
+    let env_http = free_loopback_addr();
+
     let CaseSpec {
-        config_toml,
+        serve_toml,
         env_var,
         exp_sched,
         exp_feedback,
@@ -334,7 +329,9 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
         exp_not_http,
         exp_src,
         exp_warn,
-    } = spec;
+    } = spec(case, cfg_http, env_http);
+    let config_toml = format!("govern = true\n{serve_toml}");
+    let env_var = env_var.as_deref();
 
     let mut predecessor_pid: Option<i32> = None;
     let mut prev_starts = 0usize;
@@ -488,119 +485,51 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
 
 #[test]
 fn first_start_matrix() {
-    for case in [
-        SourceCase::ConfigOnly,
-        SourceCase::EnvOnly,
-        SourceCase::BothEqual,
-        SourceCase::BothDifferent,
-        SourceCase::Neither,
-    ] {
+    for case in ALL_CASES {
         run_matrix_cell(StartPath::FirstStart, case);
     }
 }
 
 #[test]
 fn idle_exit_restart_matrix() {
-    for case in [
-        SourceCase::ConfigOnly,
-        SourceCase::EnvOnly,
-        SourceCase::BothEqual,
-        SourceCase::BothDifferent,
-        SourceCase::Neither,
-    ] {
+    for case in ALL_CASES {
         run_matrix_cell(StartPath::IdleExit, case);
     }
 }
 
 #[test]
 fn crash_restart_matrix() {
-    for case in [
-        SourceCase::ConfigOnly,
-        SourceCase::EnvOnly,
-        SourceCase::BothEqual,
-        SourceCase::BothDifferent,
-        SourceCase::Neither,
-    ] {
+    for case in ALL_CASES {
         run_matrix_cell(StartPath::CrashRestart, case);
     }
 }
 
 #[test]
 fn handoff_older_idle_server_matrix() {
-    for case in [
-        SourceCase::ConfigOnly,
-        SourceCase::EnvOnly,
-        SourceCase::BothEqual,
-        SourceCase::BothDifferent,
-        SourceCase::Neither,
-    ] {
+    for case in ALL_CASES {
         run_matrix_cell(StartPath::HandoffOlderIdle, case);
     }
 }
 
 #[test]
 fn ensure_precedence_and_once_per_start_warning() {
-    for case in [
-        SourceCase::ConfigOnly,
-        SourceCase::EnvOnly,
-        SourceCase::BothEqual,
-        SourceCase::BothDifferent,
-        SourceCase::Neither,
-    ] {
+    for case in ALL_CASES {
         let h = Harness::new(&format!("ensure-{case:?}").to_lowercase());
         let cfg_http = free_loopback_addr();
         let env_http = free_loopback_addr();
-        let cfg_args = format!("--sched easy --no-feedback --idle-exit 0 --status-http {cfg_http}");
-        let env_same =
-            format!("  --sched easy  --no-feedback  --idle-exit 0 --status-http {cfg_http} ");
-        let env_diff =
-            format!("--sched fifo --no-feedback --idle-exit 120 --status-http {env_http}");
-
-        let (config_toml, env_var, exp_sched, exp_feedback, exp_idle, exp_http, exp_src, exp_warn) =
-            match case {
-                SourceCase::ConfigOnly => (
-                    format!("serve = \"{cfg_args}\"\n"),
-                    None,
-                    "easy",
-                    false,
-                    0u64,
-                    Some(cfg_http),
-                    "config",
-                    0usize,
-                ),
-                SourceCase::EnvOnly => (
-                    "".into(),
-                    Some(env_diff.as_str()),
-                    "fifo",
-                    false,
-                    120,
-                    Some(env_http),
-                    "env_fallback",
-                    0,
-                ),
-                SourceCase::BothEqual => (
-                    format!("serve = \"{cfg_args}\"\n"),
-                    Some(env_same.as_str()),
-                    "easy",
-                    false,
-                    0,
-                    Some(cfg_http),
-                    "config",
-                    0,
-                ),
-                SourceCase::BothDifferent => (
-                    format!("serve = \"{cfg_args}\"\n"),
-                    Some(env_diff.as_str()),
-                    "easy",
-                    false,
-                    0,
-                    Some(cfg_http),
-                    "config",
-                    1,
-                ),
-                SourceCase::Neither => ("".into(), None, "group", true, 600, None, "built_in", 0),
-            };
-        h.write_config(&config_toml);
+        let CaseSpec {
+            serve_toml,
+            env_var,
+            exp_sched,
+            exp_feedback,
+            exp_idle,
+            exp_http,
+            exp_src,
+            exp_warn,
+            ..
+        } = spec(case, cfg_http, env_http);
+        let env_var = env_var.as_deref();
+        h.write_config(&serve_toml);
 
         let mut c1 = h.cmd(&["ensure"]);
         if let Some(v) = env_var {
