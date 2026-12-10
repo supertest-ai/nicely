@@ -383,7 +383,7 @@ impl EngineConfig {
             status_http_error: None,
             governed_share_floor: (cpus_nominal / 2).max(1),
             shrink_dwell: 5,
-            grow_dwell: crate::engine::world::DEFAULT_GROW_DWELL,
+            grow_dwell: 5,
             band: 2,
             ema_alpha: 0.095,
         }

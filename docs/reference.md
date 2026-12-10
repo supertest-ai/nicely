@@ -287,7 +287,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` under a cgroup v2 `memory.max`; on macOS, switches to `⌊75% × (physical RAM − Docker VM MemTotal)⌋` while a container-memory task is running) | Maximum host memory (MB) the server will reserve across concurrent tasks, also bounded by OS available memory (and any Linux ceiling cgroup's free memory). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime; on macOS, the server logs one warning if the Docker VM's total RAM (`MemTotal`) is at least that explicit budget. |
 | `--alone-grace SECS` | `NICELY_ALONE_GRACE_S`, else `alone_grace_s` in `config.toml`, else `600` | Seconds an oversize job waits without blocking smaller tasks before draining the machine to run alone (`0` drains immediately). |
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
-| `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
+| `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted upward on live bursts, and for measured tasks decayed after 30 s toward `max(ceil_50(rolling_30s_peak × 1.25), 250 mc, lent_legacy_slots × 1000)` capped at the grant; `--unmeasured` tasks keep their stand-in booking) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
 | `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. |
 | `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. If the address can't be bound (for example it's in use), a `--supervised` server exits with an error naming it; any other server warns once, records `status_http_error` in its `server_start` event, and keeps governing without HTTP status. |
@@ -370,9 +370,11 @@ one-line error (exiting `76`) if the server speaks another protocol.
     (not the server) for the current shell.
   - `cpus_nominal`, `cpus_pool`, `cpus_used`: nominal cores, current governed share, and rounded
     committed CPU charge across active tasks and top-level leases.
-  - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset (excluding
-    macOS background/maintenance QoS and active `--unmeasured` booked cores), both minus `--baseline`.
-    Older servers omit `cpus_competing`; read `cpus_outside` as a fallback.
+  - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset fed to
+    the pool controller (excluding macOS background/maintenance QoS and active `--unmeasured`
+    booked cores; zero-gated while busy cores other than that background QoS stay below 75% of
+    `cpus_nominal` and Linux CPU PSI is below 10%), both minus `--baseline`. Older servers omit
+    `cpus_competing`; read `cpus_outside` as a fallback.
   - `cores_busy_peak`: the host's highest busy-core reading since the server started.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
     `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`, `daemon_anon_mb`,

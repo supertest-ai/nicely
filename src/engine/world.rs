@@ -20,32 +20,12 @@ use crate::pool::{CapReason, ChargeRule, DecideInput, Grant, ceil50};
 /// Oldest original arrival a re-asked WANT's `arrived_ms=` may claim, before this server's start.
 pub const REQUEUE_MAX_AGE_MS: u64 = 24 * 3_600_000;
 
-// Scheduler tuning constants for utilization-gated CPU feedback (P1) and windowed live CPU
-// charge decay (P2). All constants live in one place with half/double replay sensitivity measured
-// by duration-preserving counterfactual replay (`[Replayed-CF]`, 45.8 h) over `build-01`
-// (`103,128 s` default, `136 s` >=31c, `44 s` max >=28c streak) and `build-02` (`99,736 s`
-// default, `182 s` >=31c, `69 s` max >=28c streak):
-//
-// | Constant                    | Default | Half (b01 / b02 Δ wait, >=31c)          | Double (b01 / b02 Δ wait, >=31c)             |
-// |-----------------------------|---------|-----------------------------------------|----------------------------------------------|
-// | FEEDBACK_BUSY_FRACTION      | 0.75    | 0.375: +9.4% / +0.9% (151s / 184s)      | 1.50*: +0.1% / +0.1% (135s / 182s)           |
-// | FEEDBACK_PSI_CPU_PCT        | 10.0%   | 5.0%:  +2.5% / +2.6% (144s / 190s)      | 20.0%: +0.9% / -0.4% (137s / 181s)           |
-// | DEFAULT_GROW_DWELL          | 5 s     | 2-3 s: -0.0% / -0.1% (134-136s / 181s)  | 10 s:  +0.8% / +0.2% (130s / 181s)           |
-// | CHARGE_DECAY_WARMUP/WINDOW  | 30 s    | 15 s:  -2.9% / -1.3% (147s / 181s)      | 60 s: +12.3% / +2.7% (146s / 188s)           |
-// | CHARGE_DECAY_HEADROOM       | 5/4     | +12.5% (9/8): -0.2% / -0.0% (135/181s)  | +50% (3/2): -0.2% / +0.0% (136/182s)         |
-// |  (literal multiplier half/2x)         | 0.625x: +1.6% / -0.9% (134s / 180s)     | 2.50x: +8.6% / +0.1% (137s / 181s)           |
-// | CHARGE_DECAY_FLOOR_MC       | 250 mc  | 125 mc: +0.0% / -0.4% (133s / 182s)     | 500 mc: +0.4% / +0.1% (129s / 181s)          |
-//
-// *At `FEEDBACK_BUSY_FRACTION = 1.50` (> 1.0), the busy gate never fires so Linux falls back to
-// PSI-only gating (identical to `1.00` within 0.1%), while macOS (no CPU PSI) would lose CPU
-// feedback altogether. `0.75` preserves both macOS feedback and Linux pre-saturation damping.
 /// Non-yielding busy fraction of `cpus_nominal` at or above which competing load feeds `Ctl`.
+/// Must stay below `1.0` so macOS (which lacks CPU PSI) still triggers CPU feedback.
 pub(crate) const FEEDBACK_BUSY_FRACTION: f64 = 0.75;
 /// Linux CPU PSI `some avg10` percentage at or above which competing load feeds `Ctl` even below
 /// `FEEDBACK_BUSY_FRACTION`.
 pub(crate) const FEEDBACK_PSI_CPU_PCT: f64 = 10.0;
-/// Consecutive growth-eligible samples before `Ctl` grows the governed pool (symmetric with shrink).
-pub(crate) const DEFAULT_GROW_DWELL: u32 = 5;
 /// Minimum task runtime (ms) before live `V1Peak` `charge_mc` is allowed to decay below grant/peak.
 pub(crate) const CHARGE_DECAY_WARMUP_MS: u64 = 30_000;
 /// Trailing window (ms) over which `V1Peak` live CPU samples are retained for charge decay.
@@ -56,24 +36,6 @@ pub(crate) const CHARGE_DECAY_HEADROOM_NUM: u64 = 5;
 pub(crate) const CHARGE_DECAY_HEADROOM_DEN: u64 = 4;
 /// Minimum millicores a decayed `V1Peak` task retains (capped at its grant width).
 pub(crate) const CHARGE_DECAY_FLOOR_MC: u64 = 250;
-
-/// Gates competing outside load for `Ctl::step`: passes `competing` through only when non-yielding
-/// busy cores reach `FEEDBACK_BUSY_FRACTION` of `nominal` OR Linux CPU PSI reaches
-/// `FEEDBACK_PSI_CPU_PCT`; otherwise returns `0.0`.
-pub(crate) fn gated_competing_cores(
-    competing: f64,
-    non_yielding_busy: f64,
-    nominal: usize,
-    psi_cpu_pct: Option<f64>,
-) -> f64 {
-    let busy_saturated = non_yielding_busy >= (nominal as f64) * FEEDBACK_BUSY_FRACTION;
-    let psi_saturated = psi_cpu_pct.is_some_and(|p| p >= FEEDBACK_PSI_CPU_PCT);
-    if busy_saturated || psi_saturated {
-        competing
-    } else {
-        0.0
-    }
-}
 
 /// Pool-size feedback controller fed one competing-load sample per accepted interval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -361,7 +323,8 @@ impl TaskState {
 
     /// Records a live CPU sample and computes the decayed `V1Peak` target millicores once the
     /// task has run past `CHARGE_DECAY_WARMUP_MS`. Never raises `charge_mc`, never decays below
-    /// `CHARGE_DECAY_FLOOR_MC` (capped at `max_mc`), and never exceeds `max_mc`.
+    /// `CHARGE_DECAY_FLOOR_MC` or the integer millicores backing lent legacy child slots (capped
+    /// at `max_mc`), and never exceeds `max_mc`.
     fn decay_charge_target_mc(
         &mut self,
         now_mono_ms: u64,
@@ -397,7 +360,9 @@ impl TaskState {
         let with_headroom = rolling_peak
             .saturating_mul(CHARGE_DECAY_HEADROOM_NUM)
             .div_ceil(CHARGE_DECAY_HEADROOM_DEN);
-        let target = ceil50(with_headroom).max(CHARGE_DECAY_FLOOR_MC).min(max_mc);
+        let lent_floor_mc = (self.legacy_lent_total() as u64).saturating_mul(1000);
+        let floor_mc = CHARGE_DECAY_FLOOR_MC.max(lent_floor_mc);
+        let target = ceil50(with_headroom).max(floor_mc).min(max_mc);
         (target < self.charge_mc).then_some(target)
     }
 }
@@ -1739,6 +1704,7 @@ impl WorldState {
                     }
                     if sampled.is_some()
                         && !t.done
+                        && !t.want.unmeasured
                         && let Some(decayed) = t.decay_charge_target_mc(now, cpu_mc, max_mc)
                     {
                         t.charge_mc = decayed;
@@ -1781,12 +1747,16 @@ impl WorldState {
         // The gate reads physical utilization, so booked `--unmeasured` daemon work still counts
         // as busy here; the credit above only shrinks how much `competing` is fed once it opens.
         let non_yielding_busy = (busy - yielding).max(0.0);
-        let effective_competing = gated_competing_cores(
-            competing,
-            non_yielding_busy,
-            self.config.cpus_nominal,
-            sample.psi_cpu_pct,
-        );
+        let busy_saturated =
+            non_yielding_busy >= (self.config.cpus_nominal as f64) * FEEDBACK_BUSY_FRACTION;
+        let psi_saturated = sample
+            .psi_cpu_pct
+            .is_some_and(|p| p >= FEEDBACK_PSI_CPU_PCT);
+        let effective_competing = if busy_saturated || psi_saturated {
+            competing
+        } else {
+            0.0
+        };
 
         self.machine.busy_cores = busy;
         self.machine.peak_busy_cores = Some(
@@ -2231,6 +2201,14 @@ impl WorldState {
         }
         for (&tid, t) in &self.tasks {
             if let Some(g) = t.grant {
+                let lent_mc = ((t.legacy_lent_total() as u64).saturating_mul(1000))
+                    .min((g.cpus as u64).saturating_mul(1000));
+                if t.charge_mc < lent_mc {
+                    return Err(format!(
+                        "task {tid:?} charge {} is below lent legacy commitment {lent_mc}",
+                        t.charge_mc
+                    ));
+                }
                 let policy = match self.config.sched {
                     crate::engine::types::SchedMode::Fifo => crate::pool::PolicyBounds::Fifo,
                     crate::engine::types::SchedMode::Easy

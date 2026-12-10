@@ -8691,6 +8691,7 @@ fn push_machine_sample(
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: None,
                 daemon_mem_mb: None,
+                daemon_anon_mb: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: busy_mc as f64 / 1000.0,
@@ -8706,12 +8707,6 @@ fn push_machine_sample(
 fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturation() {
     let mut cfg = EngineConfig::new(32, 32_000);
     cfg.feedback = true;
-    let shrink_dwell = cfg.shrink_dwell;
-    let grow_dwell = cfg.grow_dwell;
-    assert_eq!(
-        grow_dwell, shrink_dwell,
-        "pool growth dwell should match shrink dwell for symmetric recovery"
-    );
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq = 0u64;
     let mut t = 0u64;
@@ -8749,9 +8744,13 @@ fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturati
     let shrunk_pool = s.world.pool_cpus;
     assert!(shrunk_pool < 32);
 
-    // Once host utilization drops back to idle-ish, the pool must recover back to nominal.
+    // Once host utilization drops back to idle-ish, the pool must respect grow dwell and then
+    // recover back to nominal.
+    t += 1_000;
+    push_machine_sample(&mut s, &mut seq, t, (4_000, 0, 0), None, Vec::new());
+    assert_eq!(s.world.pool_cpus, shrunk_pool, "must respect grow dwell");
     let mut recovered = false;
-    for _ in 0..60 {
+    for _ in 2..=60 {
         t += 1_000;
         push_machine_sample(&mut s, &mut seq, t, (4_000, 0, 0), None, Vec::new());
         if s.world.pool_cpus == 32 {
@@ -9105,5 +9104,159 @@ fn v1_peak_upward_burst_after_decay_ratchets_immediately_and_holds_across_window
         s.world.tasks[&tid].charge_mc, decayed,
         "charge should decay back once burst leaves the rolling window"
     );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn v1_peak_charge_decay_skips_unmeasured_tasks() {
+    let mut cfg = EngineConfig::new(4, 16_000);
+    cfg.charge_rule = ChargeRule::V1Peak;
+    cfg.feedback = false;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let mut frame = want_frame(4, 4, PriorityClass::Gate, None);
+    if let ClientFrame::Want(ref mut wf) = frame {
+        wf.unmeasured = true;
+    }
+    assert_eq!(
+        granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), frame)),
+        vec![ConnId(1)]
+    );
+    let tid = TaskId(1);
+    assert_eq!(s.world.tasks[&tid].charge_mc, 4_000);
+
+    // Thin CLI wrapper emits near-zero CPU samples while external daemon does the real work.
+    // Charge must stay pinned to the full stand-in booking past warmup.
+    for sec in 1..=45 {
+        push_machine_sample(
+            &mut s,
+            &mut seq,
+            sec * 1_000,
+            (10, 10, 0),
+            None,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid),
+                cpu_ms: 10,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        );
+    }
+    assert_eq!(
+        s.world.tasks[&tid].charge_mc, 4_000,
+        "--unmeasured task must keep its stand-in CPU booking past warmup"
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_promotion() {
+    let mut cfg = EngineConfig::new(4, 16_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.charge_rule = ChargeRule::V1Peak;
+    cfg.feedback = false;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let t_key = ProcKey {
+        pid: 200,
+        start_time: 5,
+    };
+    let l_key = ProcKey {
+        pid: 201,
+        start_time: 6,
+    };
+
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            10,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: Some(t_key),
+            },
+        ),
+    );
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            20,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: want_frame(4, 4, PriorityClass::Gate, None),
+            },
+        ),
+    );
+    assert_eq!(s.world.tasks[&TaskId(1)].charge_mc, 4_000);
+
+    // Legacy child borrows 2 integer jobserver slots from TaskId(1).
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(
+            seq,
+            30,
+            WireKind::ConnOpened {
+                conn: ConnId(2),
+                peer: Some(l_key),
+            },
+        ),
+    );
+    seq += 1;
+    let e = step(
+        &mut s,
+        &make_pkt(
+            seq,
+            40,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: req_frame(2, PriorityClass::Gate, l_key, vec![t_key]),
+            },
+        ),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e);
+    assert_eq!(s.world.tasks[&TaskId(1)].legacy_lent_total(), 2);
+
+    // Send >30s of quiet samples for the parent task: charge may decay from 4000 mc down to the
+    // 2000 mc backing the 2 lent slots, but must never undercut legacy_lent_total() * 1000.
+    for sec in 1..=45 {
+        push_machine_sample(
+            &mut s,
+            &mut seq,
+            sec * 1_000,
+            (0, 0, 0),
+            None,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(TaskId(1)),
+                cpu_ms: 0,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+            }],
+        );
+    }
+    assert_eq!(
+        s.world.tasks[&TaskId(1)].charge_mc,
+        2_000,
+        "decayed V1Peak charge must stay floored at lent legacy slots * 1000 mc"
+    );
+    s.world.check_invariants().unwrap();
+
+    // Parent exits while legacy child survives: promoted root lease receives the full 2000 mc
+    // backing its 2 live FIFO tokens.
+    seq += 1;
+    step(
+        &mut s,
+        &make_pkt(seq, 46_000, WireKind::ConnClosed { conn: ConnId(1) }),
+    );
+    let cl = &s.world.leases[&LeaseId(1)];
+    assert_eq!(cl.owner, None);
+    assert_eq!(cl.root_charge_mc, 2_000);
+    assert_eq!(s.world.subtree_tokens(LeaseId(1)), 2);
+    assert_eq!(s.world.total_root_charge_mc(), 2_000);
     s.world.check_invariants().unwrap();
 }
