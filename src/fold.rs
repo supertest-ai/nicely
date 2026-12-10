@@ -1,11 +1,4 @@
-//! Pure offline fold over [`EventRecord`]s (Phase 1 of "one log, one fold").
-//!
-//! Kept strictly outside [`crate::engine::EngineState`] and [`crate::engine::world::WorldState`]
-//! so analytics never bloat engine checkpoints or couple to `CHECKPOINT_SCHEMA_VERSION`.
-//!
-//! The fold accumulates per-minute utilisation buckets (preferring measured
-//! `SampleRecord.mem_ours_mb` and `SampleRecord.daemon_anon_mb` / `SampleRecord.daemon_mem_mb`
-//! when present, falling back to `util.py`'s `sum(peak_mb)` upper bound on historical logs).
+//! Offline fold over [`EventRecord`]s into per-minute utilisation summaries and reports.
 use std::collections::BTreeMap;
 
 use serde::Serialize;
@@ -74,12 +67,31 @@ struct TaskMinuteAccum {
     cause: BTreeMap<String, f64>,
 }
 
+#[derive(Clone, Debug)]
+struct RunSpan {
+    start_ms: u64,
+    end_ms: u64,
+    dur_ms: u64,
+    lo_min: u64,
+    hi_min: u64,
+    peak_mb: f64,
+    cpu_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct WaitSpan {
+    lo_min: u64,
+    hi_min: u64,
+    shares: Vec<(String, f64)>,
+}
+
 /// Pure observer folding [`EventRecord`]s into per-minute utilisation buckets.
 #[derive(Clone, Debug)]
 pub struct FoldState {
     config: FoldConfig,
     samples: BTreeMap<u64, SampleMinuteAccum>,
-    tasks: BTreeMap<u64, TaskMinuteAccum>,
+    run_spans: Vec<RunSpan>,
+    wait_spans: Vec<WaitSpan>,
     skipped_lines: u64,
 }
 
@@ -88,7 +100,8 @@ impl FoldState {
         Self {
             config,
             samples: BTreeMap::new(),
-            tasks: BTreeMap::new(),
+            run_spans: Vec::new(),
+            wait_spans: Vec::new(),
             skipped_lines: 0,
         }
     }
@@ -145,8 +158,8 @@ impl FoldState {
             acc.mem_ours_mb_sum += mb as f64;
             acc.mem_ours_mb_count += 1;
         }
-        // Prefer non-reclaimable `daemon_anon_mb` (emitted by live Linux servers, matching util.py)
-        // and fall back to legacy/synthetic `daemon_mem_mb` when absent.
+        // Prefer non-reclaimable `daemon_anon_mb` (emitted by live Linux servers) and fall back
+        // to legacy/synthetic `daemon_mem_mb` when absent.
         if let Some(mb) = s.daemon_anon_mb.or(s.daemon_mem_mb) {
             acc.daemon_mem_mb_sum += mb as f64;
             acc.daemon_mem_mb_count += 1;
@@ -158,32 +171,44 @@ impl FoldState {
             return;
         };
 
-        if t.ran
-            && let Some(start) = t.start_ms.filter(|&s| s > 0)
-            && let Some(dur) = t.duration_ms.filter(|&d| d > 0)
+        let run_start = if t.ran {
+            t.start_ms.filter(|&s| s > 0).or_else(|| {
+                t.duration_ms
+                    .filter(|&d| d > 0)
+                    .and_then(|dur| Some(t.t.saturating_sub(dur)).filter(|&s| s > 0))
+            })
+        } else {
+            None
+        };
+
+        if let Some(start_ms) = run_start
+            && let Some(dur_ms) = t.duration_ms.filter(|&d| d > 0)
         {
-            let end = start.saturating_add(dur);
-            let lo = (start / MINUTE_MS).max(win_lo);
-            let hi = (end / MINUTE_MS).min(win_hi);
-            for m in lo..=hi {
-                let acc = self.tasks.entry(m).or_default();
-                acc.peak_mb += t.peak_mb as f64;
-                acc.ntasks += 1;
-                if let Some(cpu_ms) = t.cpu_ms {
-                    let m_start = m.saturating_mul(MINUTE_MS);
-                    let m_end = m.saturating_add(1).saturating_mul(MINUTE_MS);
-                    let overlap = end.min(m_end).saturating_sub(start.max(m_start));
-                    acc.run_cores +=
-                        (cpu_ms as f64 / dur as f64) * (overlap as f64) / (MINUTE_MS as f64);
+            let end_ms = start_ms.saturating_add(dur_ms);
+            if end_ms > start_ms {
+                let lo_min = (start_ms / MINUTE_MS).max(win_lo);
+                let hi_min = ((end_ms - 1) / MINUTE_MS).min(win_hi);
+                if lo_min <= hi_min {
+                    self.run_spans.push(RunSpan {
+                        start_ms,
+                        end_ms,
+                        dur_ms,
+                        lo_min,
+                        hi_min,
+                        peak_mb: t.peak_mb as f64,
+                        cpu_ms: t.cpu_ms,
+                    });
                 }
             }
         }
 
-        let q_end = if t.ran {
-            t.start_ms.filter(|&s| s > 0).unwrap_or(t.t)
-        } else {
-            t.t
-        };
+        let q_end = run_start.unwrap_or_else(|| {
+            if t.arrival_ms > 0 && t.wait_ms > 0 {
+                t.arrival_ms.saturating_add(t.wait_ms)
+            } else {
+                t.t
+            }
+        });
         let arr = if t.arrival_ms > 0 {
             t.arrival_ms
         } else if t.wait_ms > 0 {
@@ -191,17 +216,30 @@ impl FoldState {
         } else {
             0
         };
-        let wait_tot: u64 = t.wait_by.values().copied().filter(|&v| v > 0).sum();
+        let wait_tot: u128 = t
+            .wait_by
+            .values()
+            .copied()
+            .filter(|&v| v > 0)
+            .map(u128::from)
+            .sum();
         if arr > 0 && q_end > arr && wait_tot > 0 {
-            let lo = (arr / MINUTE_MS).max(win_lo);
-            let hi = (q_end / MINUTE_MS).min(win_hi);
-            let tot_f = wait_tot as f64;
-            for m in lo..=hi {
-                let acc = self.tasks.entry(m).or_default();
-                for (cause, &ms) in &t.wait_by {
-                    if ms > 0 {
-                        *acc.cause.entry(cause.clone()).or_insert(0.0) += ms as f64 / tot_f;
-                    }
+            let lo_min = (arr / MINUTE_MS).max(win_lo);
+            let hi_min = ((q_end - 1) / MINUTE_MS).min(win_hi);
+            if lo_min <= hi_min {
+                let tot_f = wait_tot as f64;
+                let shares: Vec<(String, f64)> = t
+                    .wait_by
+                    .iter()
+                    .filter(|&(_, &ms)| ms > 0)
+                    .map(|(cause, &ms)| (cause.clone(), ms as f64 / tot_f))
+                    .collect();
+                if !shares.is_empty() {
+                    self.wait_spans.push(WaitSpan {
+                        lo_min,
+                        hi_min,
+                        shares,
+                    });
                 }
             }
         }
@@ -209,8 +247,47 @@ impl FoldState {
 
     /// Materialize the per-minute series for every minute that received at least one `sample`.
     pub fn minute_rows(&self) -> Vec<MinuteRow> {
+        if self.samples.is_empty() {
+            return Vec::new();
+        }
+        let sample_minutes: Vec<u64> = self.samples.keys().copied().collect();
+        let mut task_acc = vec![TaskMinuteAccum::default(); sample_minutes.len()];
+
+        for span in &self.run_spans {
+            let start_idx = sample_minutes.partition_point(|&m| m < span.lo_min);
+            let end_idx =
+                start_idx + sample_minutes[start_idx..].partition_point(|&m| m <= span.hi_min);
+            for idx in start_idx..end_idx {
+                let m = sample_minutes[idx];
+                let acc = &mut task_acc[idx];
+                acc.peak_mb += span.peak_mb;
+                acc.ntasks += 1;
+                if let Some(cpu_ms) = span.cpu_ms {
+                    let m_start = m.saturating_mul(MINUTE_MS);
+                    let m_end = m.saturating_add(1).saturating_mul(MINUTE_MS);
+                    let overlap = span
+                        .end_ms
+                        .min(m_end)
+                        .saturating_sub(span.start_ms.max(m_start));
+                    acc.run_cores += (cpu_ms as f64 / span.dur_ms as f64) * (overlap as f64)
+                        / (MINUTE_MS as f64);
+                }
+            }
+        }
+
+        for span in &self.wait_spans {
+            let start_idx = sample_minutes.partition_point(|&m| m < span.lo_min);
+            let end_idx =
+                start_idx + sample_minutes[start_idx..].partition_point(|&m| m <= span.hi_min);
+            for acc in &mut task_acc[start_idx..end_idx] {
+                for (cause, share) in &span.shares {
+                    *acc.cause.entry(cause.clone()).or_insert(0.0) += *share;
+                }
+            }
+        }
+
         let mut rows = Vec::with_capacity(self.samples.len());
-        for (&minute, s) in &self.samples {
+        for ((&minute, s), t) in self.samples.iter().zip(task_acc) {
             let n = s.count as f64;
             let queued = s.queued_sum / n;
             let running = s.running_sum / n;
@@ -237,10 +314,12 @@ impl FoldState {
             let daemon_mem_mb = (s.daemon_mem_mb_count > 0)
                 .then(|| s.daemon_mem_mb_sum / s.daemon_mem_mb_count as f64);
 
-            let (peak_mb, run_cores, ntasks, cause) = match self.tasks.get(&minute) {
-                Some(t) => (t.peak_mb, t.run_cores, t.ntasks, t.cause.clone()),
-                None => (0.0, 0.0, 0, BTreeMap::new()),
-            };
+            let TaskMinuteAccum {
+                peak_mb,
+                run_cores,
+                ntasks,
+                cause,
+            } = t;
 
             let inslice_mb = mem_ours_mb.unwrap_or(peak_mb);
             let real_mb = inslice_mb + daemon_mem_mb.unwrap_or(0.0);
@@ -894,7 +973,7 @@ mod tests {
 
     #[test]
     fn matches_util_self_check_and_measured_fallback() {
-        // Mirrors util.py --self-check, using SampleRecord.daemon_mem_mb on minute 1000.
+        // Exercises per-minute utilisation folding, using SampleRecord.daemon_mem_mb on minute 1000.
         let t0 = 1_000 * MINUTE_MS;
         let mut fold = FoldState::unbounded();
         for i in 0..12u64 {
@@ -1105,5 +1184,149 @@ mod tests {
         assert!((rows[1].mem_real - 1_152.0 / 18_432.0).abs() < 1e-9);
         assert_eq!(rows[2].daemon_mem_mb, Some(4_608.0));
         assert!((rows[2].mem_real - 4_608.0 / 18_432.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extreme_task_timestamps_and_ntp_forward_jump_stay_bounded_to_sample_minutes() {
+        let t0 = 6_000 * MINUTE_MS;
+        let mut fold = FoldState::unbounded();
+        fold.fold_record(&EventRecord::Sample(base_sample(t0 + 10_000, 1)));
+        fold.fold_record(&EventRecord::Sample(base_sample(
+            t0 + MINUTE_MS + 10_000,
+            1,
+        )));
+
+        // 1. Crafted running task with duration_ms = u64::MAX must not OOM or hang.
+        let extreme_run = base_task(u64::MAX, t0, 1, u64::MAX, 1_024, 60_000, &[]);
+        fold.fold_record(&EventRecord::Task(Box::new(extreme_run)));
+
+        // 2. Unrun task with NTP forward jump in `t` must anchor `q_end` to `arrival_ms + wait_ms`
+        //    so wait attribution stays in minute 6000 and does not leak into minute 6001.
+        let mut ntp_unrun = base_task(u64::MAX, t0 + 5_000, 0, 0, 0, 0, &[("mem", 5_000)]);
+        ntp_unrun.ran = false;
+        ntp_unrun.start_ms = None;
+        ntp_unrun.duration_ms = None;
+        ntp_unrun.wait_ms = 5_000;
+        fold.fold_record(&EventRecord::Task(Box::new(ntp_unrun)));
+
+        // 3. Unrun task without arrival_ms/wait_ms anchor whose wait_by spans to u64::MAX must
+        //    still stay bounded to sampled minutes and finish instantaneously.
+        let mut fallback_unrun = base_task(u64::MAX, t0 + 5_000, 0, 0, 0, 0, &[("cpu", 5_000)]);
+        fallback_unrun.ran = false;
+        fallback_unrun.start_ms = None;
+        fallback_unrun.duration_ms = None;
+        fallback_unrun.wait_ms = 0;
+        fold.fold_record(&EventRecord::Task(Box::new(fallback_unrun)));
+
+        // Memory stays O(sampled minutes + tasks), never proportional to the timestamp span.
+        assert_eq!(fold.samples.len(), 2);
+        assert_eq!(fold.run_spans.len(), 1);
+        assert_eq!(fold.wait_spans.len(), 2);
+
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].ntasks, 1);
+        assert_eq!(rows[1].ntasks, 1);
+        // NTP-anchored unrun task attributes "mem" only to minute 6000, not minute 6001.
+        assert!((rows[0].cause["mem"] - 1.0).abs() < 1e-9);
+        assert!(!rows[1].cause.contains_key("mem"));
+        // Fallback unrun task (wait_ms == 0) spans to t.t = u64::MAX, hitting both sampled minutes.
+        assert!((rows[0].cause["cpu"] - 1.0).abs() < 1e-9);
+        assert!((rows[1].cause["cpu"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exact_minute_boundary_end_and_wait_end_do_not_bleed_into_next_minute() {
+        let t0 = 9_000 * MINUTE_MS;
+        let mut fold = FoldState::unbounded();
+        fold.fold_record(&EventRecord::Sample(base_sample(t0 + 10_000, 1)));
+        fold.fold_record(&EventRecord::Sample(base_sample(
+            t0 + MINUTE_MS + 10_000,
+            1,
+        )));
+        fold.fold_record(&EventRecord::Sample(base_sample(
+            t0 + 2 * MINUTE_MS + 10_000,
+            1,
+        )));
+
+        // Queued during exact half-open minute [t0, t0 + MINUTE_MS), then ran during exact
+        // half-open minute [t0 + MINUTE_MS, t0 + 2 * MINUTE_MS).
+        let task = base_task(
+            t0 + 2 * MINUTE_MS,
+            t0,
+            t0 + MINUTE_MS,
+            MINUTE_MS,
+            2_048,
+            MINUTE_MS,
+            &[("mem", MINUTE_MS)],
+        );
+        fold.fold_record(&EventRecord::Task(Box::new(task)));
+
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 3);
+        // Minute 0: wait attribution only, not running.
+        assert_eq!(rows[0].ntasks, 0);
+        assert!((rows[0].cause["mem"] - 1.0).abs() < 1e-9);
+        // Minute 1: running only, no wait attribution bleeding from q_end == t0 + MINUTE_MS.
+        assert_eq!(rows[1].ntasks, 1);
+        assert!((rows[1].mem_inslice - 2_048.0 / 18_432.0).abs() < 1e-9);
+        assert!((rows[1].cpu_runmean - 1.0 / 32.0).abs() < 1e-9);
+        assert!(rows[1].cause.is_empty());
+        // Minute 2: neither waiting nor running bleeding from end == t0 + 2 * MINUTE_MS.
+        assert_eq!(rows[2].ntasks, 0);
+        assert_eq!(rows[2].mem_inslice, 0.0);
+        assert!(rows[2].cause.is_empty());
+    }
+
+    #[test]
+    fn pre45_legacy_task_without_start_ms_reconstructs_run_and_wait_spans() {
+        let t0 = 7_000 * MINUTE_MS;
+        let mut fold = FoldState::unbounded();
+        fold.fold_record(&EventRecord::Sample(base_sample(t0 + 10_000, 1)));
+
+        let mut legacy = base_task(
+            t0 + 50_000,
+            0, // pre-#45: arrival_ms absent
+            0, // overwritten to None below
+            20_000,
+            2_048,
+            40_000,
+            &[("mem", 10_000)],
+        );
+        legacy.start_ms = None;
+        legacy.wait_ms = 10_000;
+        fold.fold_record(&EventRecord::Task(Box::new(legacy)));
+
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ntasks, 1);
+        assert!((rows[0].mem_inslice - 2_048.0 / 18_432.0).abs() < 1e-9);
+        // cpu_ms=40_000 over dur=20_000 -> 2 cores for 20s / 60s = 2/3 core / 32 nominal.
+        assert!((rows[0].cpu_runmean - (2.0 / 3.0) / 32.0).abs() < 1e-9);
+        // Wait span reconstructed as [q_end - wait_ms, q_end] = [t0 + 20_000, t0 + 30_000].
+        assert!((rows[0].cause["mem"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wait_by_values_summing_past_u64_max_do_not_overflow() {
+        let t0 = 8_000 * MINUTE_MS;
+        let mut fold = FoldState::unbounded();
+        fold.fold_record(&EventRecord::Sample(base_sample(t0 + 10_000, 1)));
+
+        let task = base_task(
+            t0 + 50_000,
+            t0 + 10_000,
+            t0 + 40_000,
+            10_000,
+            1_024,
+            5_000,
+            &[("cpu", u64::MAX), ("mem", u64::MAX)],
+        );
+        fold.fold_record(&EventRecord::Task(Box::new(task)));
+
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].cause["cpu"] - 0.5).abs() < 1e-9);
+        assert!((rows[0].cause["mem"] - 0.5).abs() < 1e-9);
     }
 }

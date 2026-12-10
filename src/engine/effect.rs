@@ -147,8 +147,8 @@ impl<'de> Deserialize<'de> for EventRecord {
                     let mut task: TaskRecord =
                         serde_json::from_value(val).map_err(serde::de::Error::custom)?;
                     if ran_absent
-                        && task.start_ms.is_some_and(|s| s > 0)
                         && task.duration_ms.is_some_and(|d| d > 0)
+                        && (task.start_ms.is_some_and(|s| s > 0) || task.t > 0)
                     {
                         task.ran = true;
                     }
@@ -312,10 +312,12 @@ pub struct SampleRecord {
     pub mem_reserved_mb: usize,
     #[serde(default)]
     pub mem_avail_mb: usize,
-    /// Measured governed in-slice memory in use (MB), populated when available (omitted on older logs).
+    /// Measured governed in-slice memory in use (MB); recognised on deserialization by `nicely report`
+    /// and not yet emitted by `nicely serve`. Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ours_mb: Option<u64>,
-    /// Measured container daemon (e.g. `docker.service`) memory in use (MB), when available.
+    /// Measured container daemon (e.g. `docker.service`) memory in use (MB); recognised on
+    /// deserialization by `nicely report` and not yet emitted by `nicely serve`. Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2555,6 +2557,28 @@ mod tests {
                 assert!(!t.backfill);
                 assert!(t.wait_by.is_empty());
             }
+            other => panic!("expected Task, got {other:?}"),
+        }
+
+        // Pre-#45 legacy task missing both `ran` and `start_ms` (with t > 0 and duration_ms > 0)
+        // must infer `ran = true`; explicit `ran: false` or absent duration_ms stays `false`.
+        let pre45_task = r#"{"t":1700000005000,"kind":"task","run":"r","task":"a","group":"g1","class":"gate","cpus_min":1,"cpus_max":1,"mem_per_worker_mb":0,"mem_fixed_mb":7000,"width":1,"wait_ms":1000,"duration_ms":3000,"est_ms":3000,"cpu_ms":1000,"exit":0,"peak_mb":500}"#;
+        match serde_json::from_str::<EventRecord>(pre45_task).unwrap() {
+            EventRecord::Task(t) => {
+                assert!(t.ran);
+                assert_eq!(t.start_ms, None);
+                assert_eq!(t.duration_ms, Some(3000));
+            }
+            other => panic!("expected Task, got {other:?}"),
+        }
+        let explicit_unrun = r#"{"t":1700000005000,"kind":"task","ran":false,"duration_ms":3000}"#;
+        match serde_json::from_str::<EventRecord>(explicit_unrun).unwrap() {
+            EventRecord::Task(t) => assert!(!t.ran),
+            other => panic!("expected Task, got {other:?}"),
+        }
+        let no_duration_unrun = r#"{"t":1700000005000,"kind":"task","wait_ms":1000}"#;
+        match serde_json::from_str::<EventRecord>(no_duration_unrun).unwrap() {
+            EventRecord::Task(t) => assert!(!t.ran),
             other => panic!("expected Task, got {other:?}"),
         }
 

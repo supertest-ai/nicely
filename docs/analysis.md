@@ -355,8 +355,9 @@ OTel in the tables above is stripped by [`docs/otel/collector.yaml`](otel/collec
   `daemon_base_mb`).
 - **`run_start` and `run_finish`:** ship the documented fields **except** `thread`.
 - **`sample`:** ships the documented fields **except** the local-only replay helpers
-  (`mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb`) and macOS container VM fields
-  (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`).
+  (`mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb`), macOS container VM fields
+  (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`), and measured memory
+  fields (`mem_ours_mb`, `daemon_mem_mb`, `daemon_anon_mb`).
 - **`server_start`:** ships the documented fields (`version` must match semver
   `X.Y.Z[-(alpha|beta|rc).N]`) **except** `supervised`, `mem_ceiling_cgroup`, and `mem_ceiling_mb`.
 - **Unknown kinds:** sent as `kind: "other"` with only `t`.
