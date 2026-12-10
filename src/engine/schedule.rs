@@ -7,6 +7,8 @@
 //! synchronously inside `step_batch` before Layer 4 emits effects.
 mod policies;
 
+#[cfg(test)]
+pub(crate) use self::policies::OVERRUN_SHADOW_HORIZON_MS;
 use self::policies::{plan_easy_walk, plan_fifo_walk};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -218,6 +220,7 @@ impl SimRoom {
 #[derive(Clone, Copy, Debug)]
 struct Guard {
     shadow_mono_ms: Option<u64>,
+    overrun_shadow: bool,
     spare_mc: u64,
     spare_mem: usize,
     unused_mc: u64,
@@ -863,6 +866,8 @@ struct GrantMeta {
 #[derive(Clone, Copy, Debug)]
 struct RunningEnd {
     order: u8,
+    done: bool,
+    backfill_start_mono_ms: Option<u64>,
     past_head: Option<QueueId>,
     end_mono_ms: Option<u64>,
     id: u64,

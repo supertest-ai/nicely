@@ -1,6 +1,12 @@
 //! Queue admission rules for FIFO and EASY/group scheduling.
 use super::*;
 
+/// Bounded completion horizon projected for a running task that has overrun its
+/// duration estimate (`expected_end <= now`). Prevents an overrunning task from
+/// clearing `shadow_mono_ms` to `None` and starving short backfill candidates
+/// while bounding how long backfill admitted under this rule can delay the head.
+pub(crate) const OVERRUN_SHADOW_HORIZON_MS: u64 = 10_000;
+
 fn fifo_min_needs(inp: &DecideInput, t: &TaskState) -> (usize, usize, usize) {
     pool::fifo_clamped(inp).map_or_else(
         || {
@@ -210,6 +216,13 @@ pub(super) fn plan_easy_walk(
         };
         running_ends_base.push(RunningEnd {
             order,
+            done: t.done,
+            backfill_start_mono_ms: t
+                .grant_ctx
+                .as_ref()
+                .is_some_and(|c| c.backfill)
+                .then_some(t.start_mono_ms)
+                .flatten(),
             past_head: t.past_head,
             end_mono_ms: end,
             id: tid.0,
@@ -260,6 +273,9 @@ pub(super) fn plan_easy_walk(
         #[derive(Clone, Copy)]
         struct TimelinePoint {
             at: Option<u64>,
+            /// True when `at` is a synthetic bounded horizon for an overrun running task rather
+            /// than an observed future estimate; never coalesced with other timeline points.
+            overrun: bool,
             mc: i64,
             /// Signed budget headroom (`budget - reserved_mem`); negative while in host_mem_debt_mb
             /// so released memory repays debt before raising projected free memory.
@@ -280,58 +296,102 @@ pub(super) fn plan_easy_walk(
         }
 
         // Build dual timelines (`honoured` vs `real`), ported verbatim from v0.5.0 in millicores!
+        let head_arrival_mono_ms = match head {
+            QueueId::Task(tid) => w.tasks[&tid].arrival_mono_ms,
+            QueueId::Lease(lid) => w.leases[&lid].arrival_mono_ms,
+        };
+        struct TimelineEnd {
+            eff_order: u8,
+            projected_at: Option<u64>,
+            is_overrun: bool,
+            orig_end: Option<u64>,
+            id: u64,
+            charge_mc: u64,
+            mem_mb: usize,
+            cmem_mb: usize,
+        }
+        // Disable synthetic overrun projection for this head whenever any overrunning task has
+        // already sent DONE (awaiting EOF) or was itself backfilled while this head was queued.
+        // Reverting all `r.order == 0` tasks uniformly to baseline `(eff_order = 0, at = None)`
+        // prevents relative-order inversions against older overruns, long future completions, or
+        // unknown-duration tasks, and prevents chained backfill overruns behind a long overrun.
+        let suppress_overrun_horizon = running_ends_base.iter().any(|r| {
+            r.order == 0
+                && (r.done
+                    || r.backfill_start_mono_ms
+                        .is_some_and(|st| st >= head_arrival_mono_ms))
+        });
         let build_timeline = |honour: bool| {
-            let mut ends: Vec<(u8, Option<u64>, u64, u64, usize, usize)> = running_ends_base
+            let overrun_at = now.saturating_add(OVERRUN_SHADOW_HORIZON_MS);
+            let mut ends: Vec<TimelineEnd> = running_ends_base
                 .iter()
                 .map(|r| {
-                    let eff_order = if honour && r.past_head == Some(head) {
-                        3
+                    let is_overrun = !suppress_overrun_horizon && r.order == 0;
+                    let (eff_order, projected_at) = if honour && r.past_head == Some(head) {
+                        (
+                            3u8,
+                            if is_overrun {
+                                Some(overrun_at)
+                            } else {
+                                r.end_mono_ms.filter(|&e| e > now)
+                            },
+                        )
+                    } else if is_overrun {
+                        (1u8, Some(overrun_at))
                     } else {
-                        r.order
+                        (r.order, r.end_mono_ms.filter(|&e| e > now))
                     };
-                    (
+                    TimelineEnd {
                         eff_order,
-                        r.end_mono_ms,
-                        r.id,
-                        r.charge_mc,
-                        r.mem_mb,
-                        r.cmem_mb,
-                    )
+                        projected_at,
+                        is_overrun,
+                        orig_end: r.end_mono_ms,
+                        id: r.id,
+                        charge_mc: r.charge_mc,
+                        mem_mb: r.mem_mb,
+                        cmem_mb: r.cmem_mb,
+                    }
                 })
                 .collect();
-            ends.sort_by_key(|&(order, end, id, _, _, _)| (order, end, id));
+            ends.sort_by_key(|e| (e.eff_order, e.projected_at, e.is_overrun, e.orig_end, e.id));
             let init_budget_free = (room.host_budget_mb(w) as i64) - (room.reserved_mem as i64);
             let mut points: Vec<TimelinePoint> = vec![TimelinePoint {
                 at: Some(now),
+                overrun: false,
                 mc: room.free_mc + head_credit_mc,
                 budget_free_mb: init_budget_free,
                 avail_free_mb: room.avail_mem,
                 reserved_mem_mb: room.reserved_mem,
                 cmem_mb: room.reserved_cmem,
             }];
-            for (_, end, _, mc, mem, cmem) in ends {
-                let end = end.filter(|&e| e > now);
+            for e in ends {
                 let n = points.len();
                 let last = points.last_mut().unwrap();
-                if n > 1 && end.is_some() && last.at == end {
+                if n > 1
+                    && !e.is_overrun
+                    && !last.overrun
+                    && e.projected_at.is_some()
+                    && last.at == e.projected_at
+                {
                     let prev_cmem = last.cmem_mb;
-                    last.mc += mc as i64;
-                    last.budget_free_mb += mem as i64;
-                    last.avail_free_mb = last.avail_free_mb.saturating_add(mem);
-                    last.reserved_mem_mb = last.reserved_mem_mb.saturating_sub(mem);
-                    last.cmem_mb = last.cmem_mb.saturating_sub(cmem);
+                    last.mc += e.charge_mc as i64;
+                    last.budget_free_mb += e.mem_mb as i64;
+                    last.avail_free_mb = last.avail_free_mb.saturating_add(e.mem_mb);
+                    last.reserved_mem_mb = last.reserved_mem_mb.saturating_sub(e.mem_mb);
+                    last.cmem_mb = last.cmem_mb.saturating_sub(e.cmem_mb);
                     if prev_cmem > 0 && last.cmem_mb == 0 && vm_host_budget_drop > 0 {
                         last.budget_free_mb += vm_host_budget_drop as i64;
                     }
                 } else {
                     let prev_cmem = last.cmem_mb;
                     let mut next = TimelinePoint {
-                        at: end,
-                        mc: last.mc + mc as i64,
-                        budget_free_mb: last.budget_free_mb + mem as i64,
-                        avail_free_mb: last.avail_free_mb.saturating_add(mem),
-                        reserved_mem_mb: last.reserved_mem_mb.saturating_sub(mem),
-                        cmem_mb: last.cmem_mb.saturating_sub(cmem),
+                        at: e.projected_at,
+                        overrun: e.is_overrun,
+                        mc: last.mc + e.charge_mc as i64,
+                        budget_free_mb: last.budget_free_mb + e.mem_mb as i64,
+                        avail_free_mb: last.avail_free_mb.saturating_add(e.mem_mb),
+                        reserved_mem_mb: last.reserved_mem_mb.saturating_sub(e.mem_mb),
+                        cmem_mb: last.cmem_mb.saturating_sub(e.cmem_mb),
                     };
                     if prev_cmem > 0 && next.cmem_mb == 0 && vm_host_budget_drop > 0 {
                         next.budget_free_mb += vm_host_budget_drop as i64;
@@ -512,6 +572,8 @@ pub(super) fn plan_easy_walk(
                     let order = if end.is_some() { 1 } else { 2 };
                     running_ends_base.push(RunningEnd {
                         order,
+                        done: false,
+                        backfill_start_mono_ms: None,
                         past_head: None,
                         end_mono_ms: end,
                         id: tid.0,
@@ -563,7 +625,8 @@ pub(super) fn plan_easy_walk(
             }
             QueueId::Lease(_) => (1000, 0, 1, 0),
         };
-        let res_mono = shown.0[*k].at;
+        let shown_pt = shown.0[*k];
+        let res_mono = (!shown_pt.overrun).then_some(shown_pt.at).flatten();
         plan.head = Some(HeadView {
             id: head,
             reservation_mono_ms: res_mono,
@@ -587,6 +650,7 @@ pub(super) fn plan_easy_walk(
                 };
                 Guard {
                     shadow_mono_ms: pt.at,
+                    overrun_shadow: pt.overrun,
                     spare_mc: pt_mc.saturating_sub(head_min_mc),
                     spare_mem: pt_mem.saturating_sub(head_min_mem),
                     unused_mc: pt_mc.saturating_sub(pmc),
@@ -699,7 +763,7 @@ pub(super) fn plan_easy_walk(
 
                     if let Some((inp, out)) = picked {
                         let mut past = false;
-                        let mut deciding_shadow = res_mono;
+                        let mut deciding_shadow = guards[0].shadow_mono_ms;
                         for gd in guards.iter_mut() {
                             if !on_time(gd, out.grant.cpus) {
                                 let vm_drop = if out.cmem_vm_mb > 0 {
@@ -778,15 +842,23 @@ pub(super) fn plan_easy_walk(
                                 "and needs more than the {cap_cpus} CPUs / {cap_mem} MB the head can't use (it goes first by class or run)"
                             )
                         };
-                        let why = match (end_for(widest.grant.cpus), gd.shadow_mono_ms) {
-                            (None, _) => format!(
+                        let why = match (
+                            end_for(widest.grant.cpus),
+                            gd.shadow_mono_ms,
+                            gd.overrun_shadow,
+                        ) {
+                            (None, _, _) => format!(
                                 "unknown duration, so it can't backfill on time, {spare_msg}"
                             ),
-                            (Some(end), Some(sh)) => format!(
+                            (Some(end), Some(sh), true) => format!(
+                                "would end {:.0} s past the head's overrun backfill horizon, {spare_msg}",
+                                end.saturating_sub(sh) as f64 / 1000.0
+                            ),
+                            (Some(end), Some(sh), false) => format!(
                                 "would end {:.0} s after the head's reservation, {spare_msg}",
                                 end.saturating_sub(sh) as f64 / 1000.0
                             ),
-                            (Some(_), None) => {
+                            (Some(_), None, _) => {
                                 format!("the head's reservation time is unknown, {spare_msg}")
                             }
                         };
