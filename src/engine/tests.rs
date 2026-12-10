@@ -3370,14 +3370,11 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
             "{sched:?}: unhelpable must not inherit reserved_head's reservation"
         );
 
-        // reserved_head gets its reservation (in EASY/Group); tail_waiter waits behind reserved_head.
+        // reserved_head gets its reservation (in EASY/Group); tail_waiter cannot fit in 0 free
+        // CPUs now so it reports its own cpu shortfall while still inheriting the >= start bound.
         let r = &snap.queue[1];
         let tw = &snap.queue[2];
-        assert_eq!(
-            tw.blocked.as_deref(),
-            Some("reservation"),
-            "{sched:?}: {tw:?}"
-        );
+        assert_eq!(tw.blocked.as_deref(), Some("cpu"), "{sched:?}: {tw:?}");
         if sched != SchedMode::Fifo {
             assert!(r.start_in_s.is_some() && !r.start_at_least);
             assert!(tw.start_in_s.is_some() && tw.start_at_least);
@@ -6402,6 +6399,488 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
             rec3.wait_by.get("backstop").copied().unwrap_or(0) > 0,
             "{sched:?}: expected wait_by.backstop > 0, got {:?}",
             rec3.wait_by
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+fn task_record_for(effects: &[Effect], task_name: &str) -> crate::engine::effect::TaskRecord {
+    effects
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) if t.task == task_name => Some((**t).clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected TaskRecord for {task_name}"))
+}
+
+fn finish_task_at(s: &mut EngineState, seq: &mut u64, mono_ms: u64, conn: ConnId) -> Vec<Effect> {
+    *seq += 1;
+    let mut out = step(
+        s,
+        &make_pkt(
+            *seq,
+            mono_ms,
+            WireKind::Frame {
+                conn,
+                frame: ClientFrame::Done,
+            },
+        ),
+    );
+    *seq += 1;
+    out.extend(step(
+        s,
+        &make_pkt(*seq, mono_ms, WireKind::ConnClosed { conn }),
+    ));
+    out
+}
+
+#[test]
+fn tail_task_short_on_mem_behind_head_accrues_mem_not_reservation() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 10_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Holder fills nearly the whole memory budget (10 MB free), leaving plenty of CPUs.
+        let mut holder = want_frame_mem(1, 1, PriorityClass::Gate, 9_990);
+        if let ClientFrame::Want(w) = &mut holder {
+            w.task = "holder".into();
+            w.group = "g-holder".into();
+            w.est_ms = 30_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), holder)),
+            vec![ConnId(1)],
+            "{sched:?}: holder must start"
+        );
+
+        // Head waits on memory with a known reservation at t=30s.
+        let mut head = want_frame_mem(1, 1, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            w.est_ms = 10_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(2), head)).is_empty());
+
+        // Tail also needs 500 MB (cannot fit in 10 MB free) and has longer est than head.
+        let mut tail = want_frame_mem(1, 1, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut tail {
+            w.task = "tail".into();
+            w.group = "g-tail".into();
+            w.est_ms = 28_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(3), tail)).is_empty());
+
+        // While queued, tail must be attributed to mem, not reservation.
+        assert_eq!(
+            s.world.tasks[&TaskId(3)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("mem"),
+            "{sched:?}: tail that cannot fit memory now must be blocked by mem, got {:?}",
+            s.world.tasks[&TaskId(3)].last_blocked
+        );
+
+        // Finish holder after 5 s -> both head and tail start.
+        let e_rel = finish_task_at(&mut s, &mut seq, 5_100, ConnId(1));
+        let granted = granted_conns(&e_rel);
+        assert!(
+            granted.contains(&ConnId(2)) && granted.contains(&ConnId(3)),
+            "{sched:?}: head and tail should start once holder frees memory: {granted:?}"
+        );
+
+        let e_tail = finish_task_at(&mut s, &mut seq, 6_000, ConnId(3));
+        let rec = task_record_for(&e_tail, "tail");
+        assert!(
+            rec.wait_by.get("mem").copied().unwrap_or(0) >= 5_000,
+            "{sched:?}: expected wait_by.mem >= 5000, got {:?}",
+            rec.wait_by
+        );
+        assert_eq!(
+            rec.wait_by.get("reservation").copied().unwrap_or(0),
+            0,
+            "{sched:?}: tail that did not fit mem must not accrue reservation, got {:?}",
+            rec.wait_by
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn tail_task_fitting_now_refused_by_easy_guard_still_accrues_reservation() {
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(5, 10_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Holder takes 3 of 5 CPUs (2 CPUs free, 9500 MB free), finishes at t=10s.
+        let mut holder = want_frame_mem(3, 3, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut holder {
+            w.task = "holder".into();
+            w.group = "g-holder".into();
+            w.est_ms = 10_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), holder)),
+            vec![ConnId(1)]
+        );
+
+        // Head wants all 5 CPUs -> waits on CPU, reservation at t=10s with 0 spare CPUs.
+        let mut head = want_frame_mem(5, 5, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            w.est_ms = 30_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(2), head)).is_empty());
+
+        // Tail wants 1 CPU / 500 MB (fits now!), but est=20s runs past head's t=10s reservation.
+        let mut tail = want_frame_mem(1, 1, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut tail {
+            w.task = "tail".into();
+            w.group = "g-tail".into();
+            w.est_ms = 20_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(3), tail)).is_empty());
+
+        assert_eq!(
+            s.world.tasks[&TaskId(3)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("reservation"),
+            "{sched:?}: tail fitting now but refused by EASY guard must be blocked by reservation"
+        );
+
+        // Advance 5 s while holder runs and tail is held for head's reservation.
+        let e_rel = finish_task_at(&mut s, &mut seq, 5_100, ConnId(1));
+        assert_eq!(
+            granted_conns(&e_rel),
+            vec![ConnId(2)],
+            "{sched:?}: head starts when holder finishes"
+        );
+        // Now head occupies all 5 CPUs -> tail can no longer fit in current room -> blocked by cpu.
+        assert_eq!(
+            s.world.tasks[&TaskId(3)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("cpu"),
+            "{sched:?}: once head occupies all CPUs, tail shortfall is cpu"
+        );
+
+        // Finish head 1 s later -> tail starts.
+        let e_head = finish_task_at(&mut s, &mut seq, 6_100, ConnId(2));
+        assert_eq!(granted_conns(&e_head), vec![ConnId(3)]);
+
+        let e_tail = finish_task_at(&mut s, &mut seq, 7_000, ConnId(3));
+        let rec = task_record_for(&e_tail, "tail");
+        assert!(
+            rec.wait_by.get("reservation").copied().unwrap_or(0) >= 5_000,
+            "{sched:?}: expected wait_by.reservation >= 5000, got {:?}",
+            rec.wait_by
+        );
+        assert!(
+            rec.wait_by.get("cpu").copied().unwrap_or(0) >= 1_000,
+            "{sched:?}: expected wait_by.cpu >= 1000 while head held all CPUs, got {:?}",
+            rec.wait_by
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn tail_behind_l7_no_backfill_head_charges_shortfall_when_unfit_and_reservation_when_fit() {
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(4, 10_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Active root lease holds 2 of 4 CPUs (unknown end -> triggers L7 no-backfill for a 4-CPU head).
+        let l_peer = ProcKey {
+            pid: 500,
+            start_time: 1,
+        };
+        let e_lease = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            Some(l_peer),
+            req_frame(2, PriorityClass::Gate, l_peer, vec![]),
+        );
+        drive_fifo_effects(&mut s, &mut seq, e_lease);
+
+        // Running task uses 1 CPU and 9900 MB (leaves 1 CPU and 100 MB free).
+        let mut holder = want_frame_mem(1, 1, PriorityClass::Gate, 9_900);
+        if let ClientFrame::Want(w) = &mut holder {
+            w.task = "holder".into();
+            w.group = "g-holder".into();
+            w.est_ms = 30_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 20, ConnId(2), holder)),
+            vec![ConnId(2)]
+        );
+
+        // Head wants 4 CPUs, 100 MB -> can be helped (lease can release), cannot fit even after
+        // all tasks end -> enters L7 no-backfill path.
+        let mut head = want_frame_mem(4, 4, PriorityClass::Gate, 100);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 30, ConnId(3), head)).is_empty());
+
+        // Tail 1 fits in current room (1 CPU, 50 MB <= 1 CPU, 100 MB free) -> held by no-backfill rule.
+        let mut tail_fit = want_frame_mem(1, 1, PriorityClass::Gate, 50);
+        if let ClientFrame::Want(w) = &mut tail_fit {
+            w.task = "tail_fit".into();
+            w.group = "g-fit".into();
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 40, ConnId(4), tail_fit)).is_empty());
+
+        // Tail 2 does NOT fit in current room (needs 500 MB, only 100 MB free) -> own shortfall (mem).
+        let mut tail_unfit = want_frame_mem(1, 1, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut tail_unfit {
+            w.task = "tail_unfit".into();
+            w.group = "g-unfit".into();
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 50, ConnId(5), tail_unfit)).is_empty());
+
+        let fit_task = s
+            .world
+            .tasks
+            .values()
+            .find(|t| t.want.task == "tail_fit")
+            .unwrap();
+        let unfit_task = s
+            .world
+            .tasks
+            .values()
+            .find(|t| t.want.task == "tail_unfit")
+            .unwrap();
+        assert_eq!(
+            fit_task.last_blocked.as_ref().map(|b| b.0.as_str()),
+            Some("reservation"),
+            "{sched:?}: tail fitting now under L7 no-backfill must charge reservation, got {:?}",
+            fit_task.last_blocked
+        );
+        assert_eq!(
+            unfit_task.last_blocked.as_ref().map(|b| b.0.as_str()),
+            Some("mem"),
+            "{sched:?}: tail short on mem under L7 no-backfill must charge mem, got {:?}",
+            unfit_task.last_blocked
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn cpu_pool_shrink_accrues_cpu_feedback_not_backstop() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.feedback = true;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Task 1 takes 2 CPUs; shrink pool from 8 -> 4 (2 CPUs free in pool, 6 free at nominal).
+        let mut t1 = want_frame_mem(2, 2, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut t1 {
+            w.task = "holder".into();
+            w.group = "g-1".into();
+            w.est_ms = 60_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), t1)),
+            vec![ConnId(1)]
+        );
+        s.world.pool_cpus = 4;
+
+        // Task 2 wants 3 CPUs: fits at nominal (6 free), blocked only because pool shrank to 4.
+        let mut t2 = want_frame_mem(3, 3, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut t2 {
+            w.task = "shrunk_waiter".into();
+            w.group = "g-2".into();
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(2), t2)).is_empty());
+        assert_eq!(
+            s.world.tasks[&TaskId(2)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("cpu_feedback"),
+            "{sched:?}: expected cpu_feedback, got {:?}",
+            s.world.tasks[&TaskId(2)].last_blocked
+        );
+
+        // Regrow pool back to 8 after 5 s -> Task 2 starts on tick.
+        s.world.pool_cpus = 8;
+        seq += 1;
+        let e_tick = step(&mut s, &make_pkt(seq, 5_100, WireKind::Tick));
+        assert_eq!(granted_conns(&e_tick), vec![ConnId(2)]);
+
+        let e_done = finish_task_at(&mut s, &mut seq, 6_000, ConnId(2));
+        let rec = task_record_for(&e_done, "shrunk_waiter");
+        assert!(
+            rec.wait_by.get("cpu_feedback").copied().unwrap_or(0) >= 5_000,
+            "{sched:?}: expected wait_by.cpu_feedback >= 5000, got {:?}",
+            rec.wait_by
+        );
+        assert_eq!(
+            rec.wait_by.get("backstop").copied().unwrap_or(0),
+            0,
+            "{sched:?}: CPU pool shrink must not accrue backstop, got {:?}",
+            rec.wait_by
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn cpu_pool_shrink_with_overbooked_pool_distinguishes_cpu_feedback_from_cpu() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.feedback = true;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Running task uses 6 of 8 nominal CPUs (2 free at nominal).
+        let mut t1 = want_frame_mem(6, 6, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut t1 {
+            w.task = "holder".into();
+            w.group = "g-1".into();
+            w.est_ms = 60_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), t1)),
+            vec![ConnId(1)]
+        );
+        // Pool shrinks to 4 while 6 CPUs are running (free_mc = -2000; nominal free = 2000).
+        s.world.pool_cpus = 4;
+        s.world.sync_debt_after_involuntary();
+
+        // Task A needs 2 CPUs: WOULD fit at nominal (2 free) -> cpu_feedback.
+        let mut ta = want_frame_mem(2, 2, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut ta {
+            w.task = "fits_at_nominal".into();
+            w.group = "g-a".into();
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(2), ta)).is_empty());
+
+        // Task B needs 4 CPUs: would NOT fit even at nominal (only 2 free at nominal) -> cpu.
+        let mut tb = want_frame_mem(4, 4, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut tb {
+            w.task = "too_wide_for_nominal".into();
+            w.group = "g-b".into();
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(3), tb)).is_empty());
+
+        // Task C (tail behind Task A) needs 1 CPU: fits at nominal (2 free) -> cpu_feedback, not reservation.
+        let mut tc = want_frame_mem(1, 1, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut tc {
+            w.task = "tail_fits_at_nominal".into();
+            w.group = "g-c".into();
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(4), tc)).is_empty());
+
+        assert_eq!(
+            s.world.tasks[&TaskId(2)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("cpu_feedback"),
+            "{sched:?}: 2-CPU task fits in 2 nominal free CPUs -> cpu_feedback"
+        );
+        assert_eq!(
+            s.world.tasks[&TaskId(3)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("cpu"),
+            "{sched:?}: 4-CPU task exceeds 2 nominal free CPUs -> cpu, not cpu_feedback"
+        );
+        assert_eq!(
+            s.world.tasks[&TaskId(4)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("cpu_feedback"),
+            "{sched:?}: 1-CPU tail task fits in 2 nominal free CPUs -> cpu_feedback, not reservation"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn memory_pressure_backstop_still_accrues_backstop_not_cpu_feedback() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let mut t1 = want_frame_mem(1, 1, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut t1 {
+            w.task = "holder".into();
+            w.group = "g-1".into();
+            w.est_ms = 60_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), t1)),
+            vec![ConnId(1)]
+        );
+        s.world.machine.mem_pressure = true;
+
+        let mut t2 = want_frame_mem(1, 1, PriorityClass::Gate, 500);
+        if let ClientFrame::Want(w) = &mut t2 {
+            w.task = "mem_waiter".into();
+            w.group = "g-2".into();
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(2), t2)).is_empty());
+        assert_eq!(
+            s.world.tasks[&TaskId(2)]
+                .last_blocked
+                .as_ref()
+                .map(|b| b.0.as_str()),
+            Some("backstop"),
+            "{sched:?}: memory backstop must still report backstop"
+        );
+
+        // Clear memory pressure after 5 s -> Task 2 starts.
+        s.world.machine.mem_pressure = false;
+        seq += 1;
+        let e_tick = step(&mut s, &make_pkt(seq, 5_100, WireKind::Tick));
+        assert_eq!(granted_conns(&e_tick), vec![ConnId(2)]);
+
+        let e_done = finish_task_at(&mut s, &mut seq, 6_000, ConnId(2));
+        let rec = task_record_for(&e_done, "mem_waiter");
+        assert!(
+            rec.wait_by.get("backstop").copied().unwrap_or(0) >= 5_000,
+            "{sched:?}: expected wait_by.backstop >= 5000, got {:?}",
+            rec.wait_by
+        );
+        assert_eq!(
+            rec.wait_by.get("cpu_feedback").copied().unwrap_or(0),
+            0,
+            "{sched:?}: memory backstop must not accrue cpu_feedback, got {:?}",
+            rec.wait_by
         );
         s.world.check_invariants().unwrap();
     }

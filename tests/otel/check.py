@@ -54,7 +54,7 @@ ENUMS = {
     "version": r"[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?",
 }
 KINDS = {"task", "run_start", "run_finish", "sample", "server_start"}
-WAIT_REASONS = {"cpu", "mem", "container_mem", "reservation", "backstop", "priority", "unknown", "parent"}
+WAIT_REASONS = {"cpu", "cpu_feedback", "mem", "container_mem", "reservation", "backstop", "priority", "unknown", "parent"}
 ALLOW = {
     "task": LABELS | {
         "class", "cpus_min", "cpus_max", "mem_per_worker_mb", "mem_fixed_mb", "est_ms",

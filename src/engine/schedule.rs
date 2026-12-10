@@ -995,10 +995,11 @@ fn shortfall_for_task(
     if need_mc > avail_mc {
         let free_cpus = (avail_mc / 1000) as usize;
         let shrunk = w.config.cpus_nominal.saturating_sub(w.pool_cpus);
-        let shrunk_mc = (shrunk as u64) * 1000;
-        return Some(if shrunk > 0 && need_mc <= avail_mc + shrunk_mc {
+        let shrunk_mc = (shrunk as i64) * 1000;
+        let avail_at_nominal_mc = (room.free_mc + credit_mc + shrunk_mc).max(0) as u64;
+        return Some(if shrunk > 0 && need_mc <= avail_at_nominal_mc {
             (
-                BlockReason::Backstop,
+                BlockReason::CpuFeedback,
                 format!(
                     "needs {need_cpus} CPUs, {free_cpus} free: CPU feedback shrank the pool {} -> {}",
                     w.config.cpus_nominal, w.pool_cpus
@@ -1017,7 +1018,7 @@ fn shortfall_for_task(
                 BlockReason::Mem,
                 unhelpable_mem_why(w, need_host_mem, room.free_mem),
             )
-        } else if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
+        } else if w.machine.mem_pressure && room.reserved_mem > 0 {
             (
                 BlockReason::Backstop,
                 format!("needs {need_host_mem} MB: memory pressure, no new memory grants"),
@@ -1471,12 +1472,27 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             });
             for &later in &ordered[1..] {
                 if let QueueId::Task(ltid) = later {
-                    let b = held_reason(
+                    if oversize_block(w, ltid, sched_policy, room, &mut plan) {
+                        continue;
+                    }
+                    let lt = &w.tasks[&ltid];
+                    let lb = lowest_booking(w, lt, sched_policy);
+                    let b = match shortfall_for_task(
                         w,
-                        QueueId::Task(drain_tid),
-                        ltid,
-                        "draining for an oversize job".into(),
-                    );
+                        lt,
+                        lb.cpus,
+                        lb.asked_host_mb,
+                        lb.asked_cmem_vm_mb,
+                        room,
+                    ) {
+                        Some(r) => r,
+                        None => held_reason(
+                            w,
+                            QueueId::Task(drain_tid),
+                            ltid,
+                            "draining for an oversize job".into(),
+                        ),
+                    };
                     plan.blocked.insert(ltid, b);
                 }
             }

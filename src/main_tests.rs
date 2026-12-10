@@ -896,7 +896,9 @@ fn waits_caused_by_the_backstops_say_so() {
     h.add_task(2, PriorityClass::Gate, rigid(2, 0), 10, "");
     let snap = h.snapshot();
     assert_eq!((snap.nominal, snap.pool), (4, 2));
-    assert_eq!(why(&snap, 2).0, "backstop");
+    let (b, w) = why(&snap, 2);
+    assert_eq!(b, "cpu_feedback");
+    assert!(w.contains("CPU feedback"), "{w}");
 
     let mut h = Harness::new(SchedMode::Easy, 8, 0, 10_000);
     h.add_task(1, PriorityClass::Gate, rigid(1, 500), 10, "");

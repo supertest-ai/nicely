@@ -147,7 +147,7 @@ pub struct TaskView {
     /// Expected run time from its history, at the width it runs at (or would start at).
     #[serde(rename = "expected_s")]
     pub est_s: Option<f64>,
-    /// Waiting: cpu | mem | container_mem | reservation | backstop | priority, and why in words.
+    /// Waiting: cpu | cpu_feedback | mem | container_mem | reservation | backstop | priority, and why in words.
     pub blocked: Option<String>,
     pub why: Option<String>,
     /// Waiting: seconds until it can start at the earliest. The head's is its reservation; for the

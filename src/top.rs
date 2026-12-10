@@ -1207,6 +1207,7 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
 fn blocked_style(why: &str) -> Style {
     match why {
         "cpu" => Style::new().fg(WARN),
+        "cpu_feedback" => Style::new().fg(WARN).bold(),
         "mem" | "container_mem" => Style::new().fg(Color::Magenta),
         "reservation" => Style::new().fg(OURS),
         "backstop" => Style::new().fg(BAD).bold(),
@@ -2207,5 +2208,17 @@ mod tests {
         snap(&mut app).queue = vec![t; 70_000];
         let s = text_at(&app, 80, 24);
         assert!(s.contains("of 70000"), "{s}");
+    }
+
+    #[test]
+    fn cpu_feedback_wait_reason_renders_distinct_from_memory_backstop() {
+        let mut app = fixture();
+        snap(&mut app).queue[0].blocked = Some("cpu_feedback".into());
+        snap(&mut app).queue[0].why =
+            Some("needs 8 CPUs, 3 free: CPU feedback shrank the pool 24 -> 13".into());
+        let s = text_at(&app, 120, 40);
+        assert!(s.contains("cpu_feedback"), "{s}");
+        assert_ne!(blocked_style("cpu_feedback"), blocked_style("backstop"));
+        assert_ne!(blocked_style("cpu_feedback"), blocked_style("cpu"));
     }
 }
