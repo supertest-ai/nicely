@@ -170,6 +170,7 @@ pub(super) struct SimRoom {
     pub free_mem: usize,
     pub reserved_mem: usize,
     pub reserved_cmem: usize,
+    pub avail_mem: usize,
 }
 
 impl SimRoom {
@@ -179,6 +180,7 @@ impl SimRoom {
             free_mem: w.free_mem_mb(),
             reserved_mem: w.reserved_mem_mb(),
             reserved_cmem: w.reserved_container_mem_mb(),
+            avail_mem: w.machine.mem_avail_mb,
         }
     }
 
@@ -188,8 +190,9 @@ impl SimRoom {
 
     /// Updates simulated capacity after planning a task admission in the current step.
     /// When the first VM container-memory task is admitted (`reserved_cmem` transitions from `0`
-    /// to `> 0`), the host budget switches to `floor(fraction * (physical - V))`, clamping
-    /// `free_mem` so subsequent tasks planned in the same pass respect the new host budget.
+    /// to `> 0`), [`WorldState::host_mem_budget_for`] switches the default host budget to the
+    /// active-VM budget (`floor(3/4 * (physical_ram - vm_mem))`), clamping `free_mem` so
+    /// subsequent tasks planned in the same pass respect the lower host budget.
     pub(super) fn admit_task(
         &mut self,
         w: &WorldState,
@@ -200,6 +203,7 @@ impl SimRoom {
         self.free_mc -= charge_mc as i64;
         self.reserved_mem = self.reserved_mem.saturating_add(host_mem_mb);
         self.reserved_cmem = self.reserved_cmem.saturating_add(cmem_vm_mb);
+        self.avail_mem = self.avail_mem.saturating_sub(host_mem_mb);
         self.free_mem = self.free_mem.saturating_sub(host_mem_mb);
         let new_budget = self.host_budget_mb(w);
         self.free_mem = self
@@ -220,6 +224,10 @@ struct Guard {
     unused_mem: usize,
     spare_cmem: usize,
     unused_cmem: usize,
+    /// Host memory budget reduction (MB) triggered at `shadow_mono_ms` if a container-memory task
+    /// backfills past a guard point where no container task is projected to be running (`cmem == 0`).
+    /// Consumed once (`set to 0`) when the first such container task is backfilled past this guard.
+    vm_drop_if_cmem: usize,
 }
 
 /// True when `t` does not need to wait on the initial lazy `docker info` probe.
@@ -302,6 +310,7 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
                     free_mem: w.config.mem_budget_mb,
                     reserved_mem: 0,
                     reserved_cmem: 0,
+                    avail_mem: w.config.mem_budget_mb,
                 },
                 0,
                 None,
@@ -913,6 +922,7 @@ pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBo
                     free_mem: w.max_free_mem_if_drained_mb(),
                     reserved_mem: 0,
                     reserved_cmem: 0,
+                    avail_mem: w.max_free_mem_if_drained_mb(),
                 },
                 0,
                 None,

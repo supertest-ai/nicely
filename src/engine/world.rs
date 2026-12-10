@@ -610,6 +610,9 @@ pub struct WorldState {
     pub leave_in_flight: Option<OpId>,
     pub dropped_results: u64,
     pub emitted_server_start: bool,
+    /// True once the one-time warning has been logged when an explicit `--mem-budget` is no larger
+    /// than the discovered Docker VM `MemTotal`.
+    #[serde(default)]
     pub explicit_budget_vm_warned: bool,
 }
 
@@ -720,9 +723,9 @@ impl WorldState {
     ///
     /// An explicit `--mem-budget` stays as declared. Otherwise, when no container-memory task is
     /// booked on the VM (`container_task_booked == false`), the full default budget applies
-    /// (identical to 0.8.22; any live VM RSS lowers `mem_avail`). While at least one
-    /// container-memory task is booked (`cmem_vm > 0`) and a VM of size `V` is active, the default
-    /// fraction is applied to host RAM not given to the VM: `floor(fraction * (physical - V))`.
+    /// (any live VM RSS lowers `mem_avail`). While at least one container-memory task is booked
+    /// (`cmem_vm > 0`) and a VM of size `V` is active, the default budget fraction (`3/4`) is
+    /// applied to host RAM not given to the VM: `floor(3/4 * (physical - V))`.
     pub fn host_mem_budget_for(&self, container_task_booked: bool) -> usize {
         if self.config.mem_budget_explicit || !container_task_booked {
             return self.config.mem_budget_mb;
