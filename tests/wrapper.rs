@@ -4110,12 +4110,14 @@ fn undeclared_ranged_task_fits_slope_without_enabling_hard_memory_cap() {
 
         // 2. Narrow grant (occupy 3 cores so only w=1 is free): books ~50 MB (< wide booking),
         //    AND allocates 600 MB (> cap_mb(200) = 456 MB) to prove NO hard memory limit is active.
+        let holder_key = format!("hold3-{cgroup}");
         let holder = e
             .nicely(&[
                 "--cpus",
                 "3",
+                "--unmeasured",
                 "--key",
-                "hold3",
+                &holder_key,
                 "--",
                 "sh",
                 "-c",
