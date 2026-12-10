@@ -590,16 +590,51 @@ copy into its prompt, without writing any files.
 |---|---|
 | `nicely sample [SECS]` | Sample competing outside CPU cores once per second for `SECS` seconds (default `30`), printing `competing_cores`, `busy_cores`, `yielding_cores`, `psi_some10`, and final `median`, `p90`, `max`. Run while idle to choose `--baseline`. |
 | `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry, Replay & OpenTelemetry](analysis.md#offline-replay). |
+| `nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json\|--csv]` | Fold one or more `events-*.jsonl` files offline into per-minute utilisation buckets, `queue>0` and `any running` p10/p50/p90 tables, wait-cause share, idle-while-queued share, and the ten worst hours. See [`nicely report`](#nicely-report). |
 | `nicely cpu ROOT_PID...` | Every 5 s, print `busy ours outside` CPU core rates for one or more root PIDs until their trees stop reporting CPU time. |
 | `nicely bench --key K [flags] -- CMD...` | Sweep task widths, bisect the scaling knee, fit fixed + per-worker memory, and print a JSON sizing report. See [Sizing tasks: `nicely bench`](#sizing-tasks-nicely-bench). |
 | `nicely --version` | Print `nicely X.Y.Z` (for example `nicely 0.9.4`). |
+
+### `nicely report`
+
+```sh
+nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]
+```
+
+Offline fold over one or more `events-*.jsonl` logs (no running server needed). When `PATH...` is
+omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_HOME/nicely/`
+(default `~/.local/state/nicely/`).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--since ISO` | unbounded | Include `sample` records at or after this ISO-8601 UTC timestamp (inclusive; e.g. `2026-12-08T16:37:00Z`). |
+| `--until ISO` | unbounded | Include `sample` records before this ISO-8601 UTC timestamp (exclusive). |
+| `--host LABEL` | local hostname | Label shown in the human report header and JSON `host` field. |
+| `--json` | off | Emit the structured JSON report (`"schema": 1`, including summaries and per-minute `minutes[]`) to stdout. Mutually exclusive with `--csv`. |
+| `--csv` | off | Emit the per-minute CSV series (`minute_utc,queued,running,ntasks,cpu_granted,cpu_ours,cpu_busy,cpu_runmean,mem_booked,mem_inslice,mem_real,mem_avail_mb,daemon_mem_mb,cause`) to stdout. Mutually exclusive with `--json`. |
+| `-h`, `--help` | — | Print help and exit `0`. |
+
+**Metrics and historical fallback:**
+
+- Per-minute buckets average `sample` fields over each UTC minute (`queued>0` if any sample in that
+  minute had `queued > 0`; `any running` if mean `running > 0` or any non-nested `task` overlapped
+  the minute). Nested tasks (`"parent"` set) are excluded so they are not double-counted against
+  their parent's grant.
+- **In-slice and real memory:** prefers measured `sample.mem_ours_mb` and `sample.daemon_mem_mb`
+  when present; on historical logs without `mem_ours_mb`, falls back to the sum of overlapping
+  tasks' `peak_mb` (an upper bound, marked `"memory_source": "peak_sum_fallback"` in `--json`).
+- **Summary output:** prints p10/median/p90 tables for `queue>0` and `any running` minutes
+  (`cpu_granted`, `cpu_ours`, `cpu_busy`, `cpu_runmean`, `mem_booked`, `mem_inslice`, `mem_real`,
+  plus `mem_avail` GiB and sampled `daemon mem` GiB), queue wait-cause share over queued
+  task-minutes, the share of queued minutes with both `cpu_busy < 0.75` and `mem_real < 0.75`, and
+  the ten worst UTC hours ranked by `sum(queued * min(1 - cpu_busy, 1 - mem_real))`.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Success (or wrapped command exited `0`). |
-| `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
+| `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or parse an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `69` | Host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |

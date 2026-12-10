@@ -1,5 +1,6 @@
 //! Option parsing for the named commands. The entry point owns legacy dispatch and exit codes.
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use clap::Parser;
 
@@ -80,6 +81,28 @@ pub(crate) struct RunOptions {
 pub(crate) struct TopOptions {
     #[arg(long, value_name = "WxH", num_args = 0..=1)]
     pub once: Option<Option<String>>,
+}
+
+#[derive(Parser)]
+#[command(
+    no_binary_name = true,
+    args_override_self = true,
+    disable_help_flag = true
+)]
+pub(crate) struct ReportOptions {
+    pub paths: Vec<PathBuf>,
+    #[arg(long)]
+    pub since: Option<String>,
+    #[arg(long)]
+    pub until: Option<String>,
+    #[arg(long)]
+    pub host: Option<String>,
+    #[arg(long, conflicts_with = "csv")]
+    pub json: bool,
+    #[arg(long, conflicts_with = "json")]
+    pub csv: bool,
+    #[arg(short = 'h', long = "help")]
+    pub help: bool,
 }
 
 pub(crate) use crate::bench_cli::BenchOptions;

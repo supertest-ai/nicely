@@ -120,6 +120,30 @@ impl EventRecord {
             Self::NestedTask(r) => r.t,
         }
     }
+
+    /// Parse one JSONL line from `events-YYYY-MM.jsonl`.
+    ///
+    /// Nested task records serialize with `"kind": "task"` plus a non-empty `"parent"` field;
+    /// derived `Deserialize` on internally tagged `EventRecord` would route them to
+    /// `EventRecord::Task` and drop `"parent"`. Routing `"parent"` lines to `NestedTask`
+    /// preserves the distinction without changing the log format.
+    pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
+        if line.contains("\"parent\"") {
+            let val: serde_json::Value = serde_json::from_str(line)?;
+            let is_nested = val.get("kind").and_then(|v| v.as_str()) == Some("task")
+                && match val.get("parent") {
+                    Some(serde_json::Value::String(s)) => !s.is_empty(),
+                    Some(serde_json::Value::Null) | None => false,
+                    Some(_) => true,
+                };
+            if is_nested {
+                let nested: NestedTaskLine = serde_json::from_value(val)?;
+                return Ok(Self::NestedTask(nested));
+            }
+            return serde_json::from_value(val);
+        }
+        serde_json::from_str(line)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -214,6 +238,15 @@ pub struct SampleRecord {
     pub mem_phys_mb: Option<usize>,
     pub mem_reserved_mb: usize,
     pub mem_avail_mb: usize,
+    /// Measured governed in-slice memory in use (MB), populated when available (omitted on older logs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ours_mb: Option<u64>,
+    /// Measured enclosing ceiling slice non-reclaimable memory in use (MB), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_used_mb: Option<u64>,
+    /// Measured container daemon (e.g. `docker.service`) memory in use (MB), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_mem_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_budget_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -521,6 +554,9 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
             .flatten(),
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
+        mem_ours_mb: None,
+        mem_ceiling_used_mb: None,
+        daemon_mem_mb: None,
         container_budget_mb,
         container_reserved_mb,
         container_vm_mem_mb,
