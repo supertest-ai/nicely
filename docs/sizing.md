@@ -283,12 +283,14 @@ or `priority`.
 declare client memory (`--mem` / `--mem-per-worker`) alongside container memory (`--container-mem` /
 `--container-mem-per-worker`), pass `$NICELY_CONTAINER_ARGS` unquoted (or `NICELY_CGROUP_PARENT` for
 Docker API callers such as testcontainers), and forward `{cpus}` to the container's worker count.
-Container usage can only be measured on **sliced Linux with rootless Docker and the systemd cgroup
-driver**; on **macOS** (Docker VM), **rootful Docker on Linux**, and **unsliced Linux**
-(`NICELY_CGROUP=0` or missing `busctl`), containers run outside the task's cgroup and cannot be
-measured by history, `nicely bench`, or the one-run probe (`container-mem not observable here`).
-Measure container lanes on sliced Linux and split client from container memory following
-[Governing Containers — Sizing a container lane](containers.md#sizing-a-container-lane).
+On Linux hosts with systemd task slices (`systemd-run` and `busctl` available, `NICELY_CGROUP` not
+`0`), container usage is measured and limited under rootless Docker (systemd cgroup driver), and
+measured without `MemoryMax`, `CPUQuota`, or automatic teardown under rootful Docker (systemd cgroup
+driver); see [Governing Containers — Enforcement by platform](containers.md#enforcement-by-platform).
+On macOS (Docker VM) and Linux without task slices, containers run outside the task's cgroup and
+cannot be measured by history, `nicely bench`, or the one-run probe (`container-mem not observable
+here`). Measure container lanes on Linux with systemd task slices and split client from container
+memory following [Governing Containers — Sizing a container lane](containers.md#sizing-a-container-lane).
 
 **Image builds** (*requires `≥ 0.8.9` for `--unmeasured`, `≥ 0.8.23` for Linux daemon telemetry*):
 `docker build`, `docker buildx`, and BuildKit execute inside the Docker daemon outside any task

@@ -5354,6 +5354,88 @@ fn container_peak_mb_is_mirrored_in_task_event_and_omitted_when_absent() {
 }
 
 #[test]
+fn container_cgroup_and_left_running_are_recorded_when_reported_and_omitted_otherwise() {
+    let mut s = EngineState::new(EngineConfig::new(4, 8_000), 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    // Task 1 reports containers measured in rootful Docker's root-level slice, with a container
+    // still running at command exit.
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_frame_mem(1, 2, PriorityClass::Gate, 512),
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::RootfulTwin,
+        },
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::ContainerLeftRunning,
+        },
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Exit {
+                rc: 0,
+                peak_mb: 3_100,
+            },
+        },
+    );
+    let e_close1 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let rec1 = task_record_for(&e_close1, "t");
+    assert_eq!(rec1.container_cgroup.as_deref(), Some("rootful-twin"));
+    assert!(rec1.container_left_running);
+    let j1 = serde_json::to_value(&rec1).unwrap();
+    assert_eq!(j1["container_cgroup"], "rootful-twin");
+    assert_eq!(j1["container_left_running"], true);
+
+    // Task 2 (ordinary path) omits both fields from JSON.
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        None,
+        want_frame_mem(1, 2, PriorityClass::Gate, 512),
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    let e_close2 = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    let rec2 = task_record_for(&e_close2, "t");
+    assert_eq!(rec2.container_cgroup, None);
+    assert!(!rec2.container_left_running);
+    let j2 = serde_json::to_value(&rec2).unwrap();
+    assert!(j2.get("container_cgroup").is_none(), "{j2}");
+    assert!(j2.get("container_left_running").is_none(), "{j2}");
+}
+
+#[test]
 fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only() {
     let cfg = EngineConfig::new(8, 16_000);
     let mut s = EngineState::new(cfg, 1_700_000_000_000);

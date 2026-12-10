@@ -250,9 +250,11 @@ docker create --cgroup-parent "$NICELY_CGROUP_PARENT" ...   # Linux compatibilit
 
 Limits:
 
-- Only rootless Docker with the systemd cgroup driver (the default on cgroup v2) reaches the Linux
-  slice, because the slice belongs to the user's systemd manager. Rootful Docker hands the name to
-  the system manager, which makes an unrelated, unlimited slice of that name.
+- Rootless Docker with the systemd cgroup driver (the default on cgroup v2) places containers in
+  the user slice, where they are both measured and limited. Rootful Docker with the systemd driver
+  creates a root-level system slice of the same name, which `nicely` measures for memory and CPU
+  but cannot limit or stop; see
+  [Governing Containers](containers.md#container-environment-variables-nicely_container_args-nicely_cgroup_parent).
 - `docker buildx` / BuildKit builds are not covered: they run inside the daemon, not in a container
   you create.
 - `NICELY_CGROUP_PARENT` is unset on macOS, with `NICELY_CGROUP=0`, and when there is no systemd

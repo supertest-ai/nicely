@@ -121,6 +121,11 @@ pub enum ClientFrame {
     ContainerPeakMb {
         mb: u64,
     },
+    /// Wrapper measured containers through rootful Docker's root-level slice
+    /// (`/sys/fs/cgroup/nicely_<pid>.slice`).
+    RootfulTwin,
+    /// Task's containers in rootful Docker's root-level slice were still running at command exit.
+    ContainerLeftRunning,
     Exit {
         rc: i32,
         peak_mb: u64,
@@ -591,6 +596,8 @@ pub fn parse_client_line(
                     mb,
                 })
         }
+        ["CONTAINER_CGROUP", "rootful-twin"] => ClientFrame::RootfulTwin,
+        ["CONTAINER_LEFT_RUNNING", "1"] => ClientFrame::ContainerLeftRunning,
         ["EXIT", rc, peak] => match (rc.parse(), peak.parse()) {
             (Ok(rc), Ok(peak_mb)) => ClientFrame::Exit { rc, peak_mb },
             _ => ClientFrame::Unknown,
@@ -981,5 +988,25 @@ mod tests {
                 other => panic!("unexpected frame for {bad}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn container_cgroup_and_left_running_parse_as_additive_frames() {
+        assert_eq!(
+            parse_client_line("CONTAINER_CGROUP rootful-twin", 1, dummy_obs),
+            ClientFrame::RootfulTwin
+        );
+        assert_eq!(
+            parse_client_line("CONTAINER_CGROUP unknown-kind", 1, dummy_obs),
+            ClientFrame::Unknown
+        );
+        assert_eq!(
+            parse_client_line("CONTAINER_LEFT_RUNNING 1", 1, dummy_obs),
+            ClientFrame::ContainerLeftRunning
+        );
+        assert_eq!(
+            parse_client_line("CONTAINER_LEFT_RUNNING 0", 1, dummy_obs),
+            ClientFrame::Unknown
+        );
     }
 }

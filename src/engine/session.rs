@@ -98,6 +98,14 @@ pub enum DomainFact {
         task: TaskId,
         mb: u64,
     },
+    /// Task containers were measured through rootful Docker's root-level slice.
+    TaskRootfulTwin {
+        task: TaskId,
+    },
+    /// Task containers in rootful Docker's root-level slice were still running at command exit.
+    TaskContainerLeftRunning {
+        task: TaskId,
+    },
     TaskExit {
         task: TaskId,
         rc: i32,
@@ -361,6 +369,14 @@ pub fn project_wire(
                     ConnRole::Task(task) => {
                         out.push(DomainFact::TaskContainerPeakMb { task, mb: *mb })
                     }
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::RootfulTwin => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskRootfulTwin { task }),
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::ContainerLeftRunning => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskContainerLeftRunning { task }),
                     _ => sessions.rejected_frames += 1,
                 },
                 ClientFrame::Exit { rc, peak_mb } => match entry.role {

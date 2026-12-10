@@ -76,6 +76,8 @@ enum RuntimeMsg {
 enum SamplerMsg {
     Sample(SampleJob),
     ProbeContainerVm(OpId),
+    #[cfg(target_os = "linux")]
+    RegisterTaskTwin(ProcKey, sampler::RootfulTwinTracker),
 }
 
 struct SampleJob {
@@ -196,6 +198,11 @@ pub fn serve(
                     SamplerMsg::ProbeContainerVm(op) => {
                         let vm_mem_mb = sampler.probe_container_vm();
                         WireKind::ContainerVmProbed { op, vm_mem_mb }
+                    }
+                    #[cfg(target_os = "linux")]
+                    SamplerMsg::RegisterTaskTwin(peer, tracker) => {
+                        sampler.register_task_twin(peer, tracker);
+                        continue;
                     }
                 };
                 if wire_tx.send(wk).is_err() {
@@ -372,6 +379,15 @@ pub fn serve(
             let _eff_guard = eff_span.enter();
             match eff {
                 Effect::Send { conn, frame } => {
+                    #[cfg(target_os = "linux")]
+                    if matches!(frame, ServerFrame::GrantTask { .. })
+                        && let Some(peer) = state.sessions.conns.get(&conn).and_then(|c| c.peer)
+                        && peer.pid > 0
+                    {
+                        let tracker =
+                            sampler::RootfulTwinTracker::new(Path::new("/sys/fs/cgroup"), peer.pid);
+                        let _ = sample_tx.send(SamplerMsg::RegisterTaskTwin(peer, tracker));
+                    }
                     send_frame(&mut conns, conn, frame);
                 }
                 Effect::Close { conn } => {

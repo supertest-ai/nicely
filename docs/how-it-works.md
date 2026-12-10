@@ -106,9 +106,13 @@ memory or benching, see [Sizing Tasks](sizing.md).)*
 After each run, the wrapper records a compact line under `$XDG_STATE_HOME/nicely/mem/` (keeping the
 last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 1-second CPU load
 (`peak_mc`, in millicores), optional trailing markers (`killed`, `unmeasured`, or `client_only`),
-and optional telemetry-only tokens (`cmb=<MB>`, `dmb=<MB>`, `dsh=<N>`),
-plus a leading `failed` marker when the run exited nonzero or on a signal. The telemetry-only tokens
-are ignored by memory sizing and omitted when unavailable.
+and optional telemetry-only tokens (`cmb=<MB>`, `dmb=<MB>`, `dsh=<N>`), plus `cg=rootful-twin`
+when Linux containers were measured through rootful Docker's root-level slice (see
+[Governing Containers](containers.md#container-environment-variables-nicely_container_args-nicely_cgroup_parent)),
+and a leading `failed` marker when the run exited nonzero or on a signal. The telemetry-only tokens
+are ignored by memory sizing and omitted when unavailable. Once a key records a `cg=rootful-twin`
+run, memory sizing drops older entries without that token while keeping every entry from the first
+`cg=rootful-twin` run onward (without deleting lines on disk).
 
 In this section, **`CMD`** is the wrapped command, a **client-only peak** is `CMD`'s own memory
 without its containers, a **marked** entry is a history line carrying the `client_only` token
@@ -187,10 +191,12 @@ without its containers, a **marked** entry is a history line carrying the `clien
   - **Container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`):** Optional trailing history
     tokens recorded for observation only (no sizing or admission decision reads them; omitted on
     macOS and when unavailable):
-    - `cmb=<MB>` (mirrored as `container_peak_mb` in `task` events): `slice memory.peak − client
-      scope memory.peak` on a Linux task slice with declared container memory. Because the slice
-      peak and the client scope peak are independent lifetime maxima that can occur at different
-      moments, `cmb=` is an approximation rather than an exact container peak.
+    - `cmb=<MB>` (mirrored as `container_peak_mb` in `task` events): whole-group peak minus `CMD`'s
+      client scope `memory.peak` on a Linux task slice with declared container memory. Under
+      rootless Docker, the whole-group peak is the user slice's `memory.peak`; under rootful Docker
+      with the systemd cgroup driver, it is the maximum per-sample sum of user-slice and root-level
+      slice `memory.current`. Because the whole-group peak and client scope peak can occur at
+      different moments, `cmb=` is an approximation rather than an exact container peak.
     - `dmb=<MB>` and `dsh=<N>` (mirrored as `daemon_peak_mb`, `daemon_shared`, and `daemon_base_mb`
       in `task` events): on Linux, `nicely serve` samples the `docker.service` cgroup's
       `memory.current` (preferring user rootless `docker.service`, then system `docker.service`)

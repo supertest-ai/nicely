@@ -2902,3 +2902,336 @@ fn observed_container_peak_and_daemon_wire_parser_cover_present_and_absent_cases
     );
     assert_eq!(parse_daemon_stats_line("BYE\n"), None);
 }
+
+#[test]
+fn rootful_twin_detection_sum_then_max_memory_cpu_recreation_and_exit_warning() {
+    use crate::runtime::sampler::{RootfulTwinTracker, rootful_twin_slice_dir, task_slice_dir};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cg_root = tmp.path();
+    let uid = 1000u32;
+    let pid = 42424i32;
+    let mib = 1024u64 * 1024;
+    let own_dir = task_slice_dir(cg_root, uid, pid);
+    let scope_dir = task_scope_dir(cg_root, uid, pid, true);
+    let twin_dir = rootful_twin_slice_dir(cg_root, pid);
+    std::fs::create_dir_all(&scope_dir).unwrap();
+
+    let write_own = |peak_mb: u64, cur_mb: u64, scope_peak_mb: u64, cpu_usec: u64| {
+        std::fs::write(own_dir.join("memory.peak"), format!("{}\n", peak_mb * mib)).unwrap();
+        std::fs::write(
+            own_dir.join("memory.current"),
+            format!("{}\n", cur_mb * mib),
+        )
+        .unwrap();
+        std::fs::write(
+            scope_dir.join("memory.peak"),
+            format!("{}\n", scope_peak_mb * mib),
+        )
+        .unwrap();
+        std::fs::write(
+            own_dir.join("cpu.stat"),
+            format!("usage_usec {cpu_usec}\nthrottled_usec 5000\n"),
+        )
+        .unwrap();
+    };
+    let write_twin = |peak_mb: u64, cur_mb: u64, cpu_usec: u64| {
+        std::fs::create_dir_all(&twin_dir).unwrap();
+        std::fs::write(twin_dir.join("memory.peak"), format!("{}\n", peak_mb * mib)).unwrap();
+        std::fs::write(
+            twin_dir.join("memory.current"),
+            format!("{}\n", cur_mb * mib),
+        )
+        .unwrap();
+        std::fs::write(
+            twin_dir.join("cpu.stat"),
+            format!("usage_usec {cpu_usec}\n"),
+        )
+        .unwrap();
+    };
+
+    // Start before the root-level slice exists: with no root-level slice, own memory.peak is used.
+    let mut tracker = RootfulTwinTracker::new(cg_root, pid);
+    write_own(40, 30, 30, 100_000);
+    let (ms0, mb0, thr0) = sample_sliced(&own_dir, &mut tracker);
+    assert!(!tracker.detected());
+    assert_eq!((ms0, mb0, thr0), (100, 40, Some(5000)));
+    assert_eq!(tracker.leftover_containers(), (false, Vec::new()));
+
+    // Container 1 appears in the root-level slice: sum own + twin memory.current, never peaks.
+    // Sample 1: own cur=100M (peak=400M), twin cur=300M (peak=300M) -> sum=400M (not 700M).
+    write_own(400, 100, 100, 500_000);
+    write_twin(300, 300, 2_000_000);
+    let (ms1, mb1, _) = sample_sliced(&own_dir, &mut tracker);
+    assert!(tracker.detected());
+    assert_eq!(mb1, 400);
+    assert_eq!(ms1, 2_500);
+
+    // Sample 2: own cur=400M (peak=400M), twin cur=50M (peak=300M) -> sum=450M (not 700M).
+    write_own(400, 400, 400, 800_000);
+    write_twin(300, 50, 5_200_000);
+    let (ms2, mb2, _) = sample_sliced(&own_dir, &mut tracker);
+    assert_eq!(mb2, 450);
+    assert_eq!(ms2, 6_000);
+
+    // Slice is garbage-collected after container 1 exits, then recreated with a new inode for
+    // container 2 (usage_usec restarts from 0 and reaches 1.5 s). Rename the old directory so the
+    // recreated directory gets a distinct inode, then remove the renamed directory.
+    let old_pin = cg_root.join("pin_old_gen");
+    std::fs::rename(&twin_dir, &old_pin).unwrap();
+    write_own(400, 120, 400, 900_000);
+    write_twin(250, 250, 1_500_000);
+    std::fs::remove_dir_all(&old_pin).unwrap();
+    let (ms3, mb3, _) = sample_sliced(&own_dir, &mut tracker);
+    // own cur=120M + twin cur=250M = 370M, but the own slice's kernel peak (400M) is higher:
+    // a client spike between samples is never under-reported.
+    assert_eq!(mb3, 400);
+    // 900 ms own + 5200 ms banked from gen 1 + 1500 ms from gen 2 = 7600 ms.
+    assert_eq!(ms3, 7_600);
+
+    // Max across samples is 450M, strictly below the peak+peak sum (700M).
+    let max_mb = mb0.max(mb1).max(mb2).max(mb3);
+    assert_eq!(max_mb, 450);
+
+    // Client/container split fed from the actual sampled twin peak and scope peak.
+    let scope_peak_mb = cgroup_mem_peak_mb(&scope_dir.display().to_string());
+    assert_eq!(scope_peak_mb, 400);
+    assert_eq!(
+        observed_container_peak_mb(true, true, max_mb, scope_peak_mb),
+        Some(max_mb - scope_peak_mb)
+    );
+    let reply = GrantReply {
+        grant: Grant { cpus: 2, mem: 512 },
+        cmem_host_mb: 1024,
+        cmem_vm_mb: 0,
+        alone: None,
+        asked_client_mb: None,
+        mem_ceiling_mb: None,
+    };
+    let (hist_mb, client_only) =
+        history_for_run(true, &reply, 1024, max_mb, scope_peak_mb, false, 0);
+    assert_eq!(hist_mb, scope_peak_mb);
+    assert!(client_only);
+
+    // Exit-time leftover check: empty slice -> no warning.
+    std::fs::write(twin_dir.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+    assert_eq!(tracker.leftover_containers(), (false, Vec::new()));
+
+    // Populated slice with two docker scopes (one live, one empty) -> names only the live
+    // container ID (12-char prefix) and never writes cgroup.kill to the system slice.
+    std::fs::write(twin_dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    let live_scope = twin_dir
+        .join("docker-0a83a3ad82bc61e1d8fb4428d6614a8d010718765c40fc6eb27f636903b55a36.scope");
+    let dead_scope = twin_dir
+        .join("docker-ffffffffffff0000000000000000000000000000000000000000000000000000.scope");
+    std::fs::create_dir_all(&live_scope).unwrap();
+    std::fs::create_dir_all(&dead_scope).unwrap();
+    std::fs::write(live_scope.join("cgroup.events"), "populated 1\n").unwrap();
+    std::fs::write(dead_scope.join("cgroup.events"), "populated 0\n").unwrap();
+    let (has_procs, ids) = tracker.leftover_containers();
+    assert!(has_procs);
+    assert_eq!(ids, vec!["0a83a3ad82bc".to_string()]);
+    let msg = format_leftover_warning("nicely_42424.slice", &ids);
+    assert!(msg.contains("0a83a3ad82bc"), "{msg}");
+    assert!(msg.contains("nicely_42424.slice"), "{msg}");
+    assert!(!twin_dir.join("cgroup.kill").exists());
+}
+
+#[test]
+fn rootful_twin_recycled_pid_ignores_stale_scopes_and_tracks_only_new_scopes() {
+    use crate::runtime::sampler::{RootfulTwinTracker, rootful_twin_slice_dir, task_slice_dir};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cg_root = tmp.path();
+    let uid = 1000u32;
+    let pid = 51515i32;
+    let mib = 1024u64 * 1024;
+    let own_dir = task_slice_dir(cg_root, uid, pid);
+    let twin_dir = rootful_twin_slice_dir(cg_root, pid);
+    std::fs::create_dir_all(&own_dir).unwrap();
+    std::fs::create_dir_all(&twin_dir).unwrap();
+
+    // User slice for the new wrapper.
+    std::fs::write(own_dir.join("memory.peak"), format!("{}\n", 32 * mib)).unwrap();
+    std::fs::write(own_dir.join("memory.current"), format!("{}\n", 30 * mib)).unwrap();
+    std::fs::write(own_dir.join("cpu.stat"), "usage_usec 200000\n").unwrap();
+
+    // Pre-existing root-level slice from a dead wrapper with the same recycled PID, holding two
+    // stale containers (stale_a keeps running; stale_b exits while the new wrapper runs).
+    let stale_a = twin_dir
+        .join("docker-aaaa111111110000000000000000000000000000000000000000000000000000.scope");
+    let stale_b = twin_dir
+        .join("docker-bbbb222222220000000000000000000000000000000000000000000000000000.scope");
+    std::fs::create_dir_all(&stale_a).unwrap();
+    std::fs::create_dir_all(&stale_b).unwrap();
+    std::fs::write(twin_dir.join("memory.current"), format!("{}\n", 2500 * mib)).unwrap();
+    std::fs::write(twin_dir.join("cpu.stat"), "usage_usec 379000000\n").unwrap();
+    std::fs::write(twin_dir.join("cgroup.events"), "populated 1\n").unwrap();
+    std::fs::write(stale_a.join("memory.current"), format!("{}\n", 1500 * mib)).unwrap();
+    std::fs::write(stale_a.join("cpu.stat"), "usage_usec 200000000\n").unwrap();
+    std::fs::write(stale_a.join("cgroup.events"), "populated 1\n").unwrap();
+    std::fs::write(stale_b.join("memory.current"), format!("{}\n", 1000 * mib)).unwrap();
+    std::fs::write(stale_b.join("cpu.stat"), "usage_usec 179000000\n").unwrap();
+    std::fs::write(stale_b.join("cgroup.events"), "populated 1\n").unwrap();
+
+    // Snapshot the pre-existing slice and stale scopes at wrapper start.
+    let mut tracker = RootfulTwinTracker::new(cg_root, pid);
+
+    // Stale sibling B exits (modifying the parent slice directory) while stale A keeps running.
+    // Neither stale container must be counted.
+    std::fs::remove_dir_all(&stale_b).unwrap();
+    std::fs::write(stale_a.join("cpu.stat"), "usage_usec 210000000\n").unwrap();
+    let (ms_stale, mb_stale, _) = sample_sliced(&own_dir, &mut tracker);
+    assert!(
+        !tracker.detected(),
+        "stale containers and exiting stale siblings must not trigger twin detection"
+    );
+    assert_eq!(
+        mb_stale, 32,
+        "must use own memory.peak while no new scope exists"
+    );
+    assert_eq!(ms_stale, 200, "must not add stale container CPU");
+
+    // This task starts container 1 (`docker-cccc33333333...scope`) in the recycled slice: only
+    // the new scope's memory and CPU count (stale A is excluded).
+    let new_c1 = twin_dir
+        .join("docker-cccc333333330000000000000000000000000000000000000000000000000000.scope");
+    std::fs::create_dir_all(&new_c1).unwrap();
+    std::fs::write(new_c1.join("memory.current"), format!("{}\n", 1200 * mib)).unwrap();
+    std::fs::write(new_c1.join("cpu.stat"), "usage_usec 3500000\n").unwrap();
+    std::fs::write(new_c1.join("cgroup.events"), "populated 1\n").unwrap();
+
+    let (ms_c1, mb_c1, _) = sample_sliced(&own_dir, &mut tracker);
+    assert!(tracker.detected());
+    assert_eq!(mb_c1, 30 + 1200);
+    assert_eq!(ms_c1, 200 + 3500);
+
+    // Container 1 exits (its scope is removed) and container 2 starts: container 1's CPU is
+    // retained and added to container 2's CPU, while memory reflects live container 2 only.
+    std::fs::remove_dir_all(&new_c1).unwrap();
+    let new_c2 = twin_dir
+        .join("docker-dddd444444440000000000000000000000000000000000000000000000000000.scope");
+    std::fs::create_dir_all(&new_c2).unwrap();
+    std::fs::write(new_c2.join("memory.current"), format!("{}\n", 800 * mib)).unwrap();
+    std::fs::write(new_c2.join("cpu.stat"), "usage_usec 1500000\n").unwrap();
+    std::fs::write(new_c2.join("cgroup.events"), "populated 0\n").unwrap();
+
+    let (ms_c2, mb_c2, _) = sample_sliced(&own_dir, &mut tracker);
+    assert_eq!(mb_c2, 30 + 800);
+    assert_eq!(ms_c2, 200 + 3500 + 1500);
+
+    // Exit-time leftover check must ignore pre-existing stale_a (populated 1) because only new
+    // scopes belong to this task, and new_c2 is populated 0.
+    assert_eq!(tracker.leftover_containers(), (false, Vec::new()));
+
+    // If new_c2 is still populated at exit, only new_c2 is reported (never stale_a).
+    std::fs::write(new_c2.join("cgroup.events"), "populated 1\n").unwrap();
+    assert_eq!(
+        tracker.leftover_containers(),
+        (true, vec!["dddd44444444".to_string()])
+    );
+}
+
+#[test]
+fn history_drops_pre_twin_entries_keeps_later_cached_runs_and_preserves_ordinary_keys() {
+    let wrapper_only = |workers: usize, mb: u64| history::Run {
+        workers,
+        mb,
+        dur_ms: 10_000,
+        cpu_ms: Some(2_000),
+        peak_mc: Some(250),
+        ..Default::default()
+    };
+    let twin_run = |workers: usize, mb: u64| history::Run {
+        workers,
+        mb,
+        dur_ms: 10_000,
+        cpu_ms: Some(25_000),
+        peak_mc: Some(3_000),
+        rootful_twin: true,
+        ..Default::default()
+    };
+
+    // 9 wrapper-only runs at ~35 MB across widths 1..4, then 1 twin run at 3072 MB (~3 GB).
+    let mut ring: Vec<history::Run> = vec![
+        wrapper_only(1, 31),
+        wrapper_only(1, 35),
+        wrapper_only(2, 34),
+        wrapper_only(2, 36),
+        wrapper_only(4, 33),
+        wrapper_only(4, 38),
+        wrapper_only(1, 32),
+        wrapper_only(2, 35),
+        wrapper_only(4, 36),
+    ];
+    ring.push(twin_run(2, 3072));
+
+    let expected_booking = (3072.0 * history::HEADROOM).ceil() as usize; // 3840 MB
+    assert_eq!(
+        history::estimate(&ring, 0, 0, 4, false),
+        Some(expected_booking)
+    );
+
+    // Undeclared ranged task (--cpus 1..8): pre-twin wrapper-only widths must not mix into a fit.
+    let ranged = Want {
+        cpu_min: 1,
+        cpu_max: 8,
+        mem_per_worker: 0,
+        mem_fixed: 0,
+        mem_cap: None,
+    };
+    let (got, hist_mb) = sized(ranged, &ring, false);
+    assert_eq!(hist_mb, Some(expected_booking));
+    assert_eq!(got.mem_fixed, expected_booking);
+    assert_eq!(got.mem_per_worker, 0);
+    assert_eq!(got.mem_cap, None);
+
+    // Persisting to disk must not delete the 9 older wrapper-only entries, and old lines parse.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mem/recording_worker_ci");
+    for &r in &ring {
+        history::record_to(&file, r);
+    }
+    let loaded = history::load_from(&file);
+    assert_eq!(loaded.len(), 10);
+    assert_eq!(loaded, ring);
+    let raw = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.len(), 10);
+    assert!(lines[..9].iter().all(|l| !l.contains("cg=")));
+    assert!(lines[9].ends_with(" cg=rootful-twin"), "{:?}", lines[9]);
+
+    // Second twin run at width 4 (5120 MB): ranged fit uses only runs from the first twin onward.
+    let mut ring_two_twins = ring.clone();
+    ring_two_twins.push(twin_run(4, 5120));
+    let (got_ranged, _) = sized(ranged, &ring_two_twins, false);
+    let twin_only = vec![twin_run(2, 3072), twin_run(4, 5120)];
+    let (got_twin_only, _) = sized(ranged, &twin_only, false);
+    assert_eq!(got_ranged, got_twin_only);
+    assert!(got_ranged.mem_per_worker > 0);
+
+    // A later cached exit-0 run that starts no containers (no cg=rootful-twin) must never discard
+    // earlier rootful-twin runs: both flat estimate and ranged fit stay at the twin sizes.
+    let mut with_cached_noop = ring.clone();
+    with_cached_noop.push(wrapper_only(2, 35));
+    assert_eq!(
+        history::estimate(&with_cached_noop, 0, 0, 4, false),
+        Some(expected_booking)
+    );
+    let (got_after_cached, _) = sized(ranged, &with_cached_noop, false);
+    assert_eq!(got_after_cached.mem_fixed, expected_booking);
+
+    let mut ranged_with_cached = ring_two_twins.clone();
+    ranged_with_cached.push(wrapper_only(2, 35));
+    let (got_ranged_after_cached, _) = sized(ranged, &ranged_with_cached, false);
+    assert_eq!(got_ranged_after_cached, got_twin_only);
+
+    // Ordinary sliced keys (no rootful-twin runs): formatted lines and sizing are byte-identical.
+    let ordinary_file = dir.path().join("mem/ordinary");
+    let ord = wrapper_only(4, 420);
+    history::record_to(&ordinary_file, ord);
+    assert_eq!(
+        std::fs::read_to_string(&ordinary_file).unwrap(),
+        "4 420 10000 2000 250\n"
+    );
+}
