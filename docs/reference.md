@@ -29,6 +29,7 @@ govern = true                                     # wrappers ask the server when
 serve = "--sched group --feedback --idle-exit 0"  # flags for a server auto-started by a wrapper
 supervised = true                                 # a supervisor runs `nicely serve --supervised`
 alone_grace_s = 600                               # seconds an oversize job waits before draining
+daemon_cgroups = ["system.slice/docker.service", "system.slice/containerd.service"]  # Linux daemon cgroups summed for telemetry
 ```
 
 ### Precedence rules
@@ -65,6 +66,37 @@ that finds no server waits up to 30 s for the supervisor to bring it back, then 
 its off width. For compatible requests, it still runs the server's own binary when that differs from
 its own; if a request uses a flag the supervised server predates, the wrapper refuses to run it and
 exits [`76`](#exit-codes).
+
+**Daemon telemetry cgroups (`daemon_cgroups`, Linux only):**
+
+Optional array of Linux cgroup v2 directory paths or single-segment glob patterns summed by
+`nicely serve` for daemon memory telemetry (`daemon_anon_mb` from `memory.stat` `anon` every
+second, plus `daemon_mem_mb` from `memory.current` while an `--unmeasured` task runs). Paths are
+relative to `/sys/fs/cgroup` and may carry a leading `/` or `/sys/fs/cgroup/` prefix (for example
+`"system.slice/docker.service"`, `"/system.slice/containerd.service"`,
+`"user.slice/user-900.slice/user@900.service/app.slice/+([a-z0-9])"`, or
+`"user.slice/user-900.slice/user@900.service/user.slice/docker-*.scope"`).
+
+- **Omitted (default):** keeps the built-in Docker discovery order — rootless user
+  `app.slice/docker.service`, then rootless user `docker.service`, then
+  `system.slice/docker.service` (first readable wins).
+- **Non-empty list:** expands any glob entries against child cgroup directories (caching directory
+  listings for 2 s), keeps only top-most unique matches (never double-counting duplicates or child
+  cgroups sitting beneath another matched cgroup, since cgroup v2 `memory.stat` and
+  `memory.current` are already hierarchical), and sums bytes across all readable cgroups before
+  converting to MB (`>> 20`). Vanished or absent units are skipped; if none are readable, the
+  daemon fields are omitted (never `0`).
+- **Single-segment glob syntax:** within any path segment, `*` matches zero or more characters,
+  `?` matches one character, `[...]` / `[!...]` matches a character class, `+([...])` matches one
+  or more characters from a class, and whole-segment `!(pat1|pat2|...)` matches any directory name
+  not matching any listed pattern. Wildcards never cross `/`, and `**` is rejected.
+- **Empty list (`daemon_cgroups = []`):** disables daemon cgroup sampling completely.
+- **Validation:** entries are validated once when `nicely serve` starts. Empty strings, leading or
+  trailing whitespace, control characters or `\`, empty segments (`//`), `.` or `..` traversal
+  segments, the root cgroup (`/` or `/sys/fs/cgroup`), file suffixes (`memory.current` /
+  `memory.stat`), recursive `**` or malformed glob syntax, and duplicate normalized entries are
+  each reported once to stderr and ignored. If every entry in a non-empty list is invalid,
+  `nicely serve` warns once and falls back to the default discovery. Ignored on macOS.
 
 **Config file resilience:** Unknown keys in `config.toml` are ignored so older binaries can read
 newer config files. A malformed or unreadable file prints a single warning line to stderr (including
@@ -332,7 +364,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
     `cpus_competing`; read `cpus_outside` as a fallback.
   - `cores_busy_peak`: the host's highest busy-core reading since the server started.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
-    `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`,
+    `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`, `daemon_anon_mb`,
     `mem_pressure`, `mem_backstop`: host memory budget (on macOS, stays at the full default while no
     container-memory task is booked and switches to `⌊75% × (physical RAM − container_vm_mem_mb)⌋`
     while one is booked unless `--mem-budget` was explicit), host reservations (client plus
@@ -340,9 +372,12 @@ one-line error (exiting `76`) if the server speaks another protocol.
     ancestor cgroup v2 `memory.max`), optional Linux ceiling cgroup path and live limit in MB,
     optional macOS Docker VM budget, VM reserved memory, and VM total RAM in MB (omitted until a
     `--container-mem` task activates the probe and while Docker is off; also included in
-    `nicely status` text and `/v1/status`), pressure label (`normal`/`warn`/`critical` on macOS;
-    `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants (see
-    [how-it-works.md](how-it-works.md#4-machine-backstops)).
+    `nicely status` text and `/v1/status`), optional Linux non-reclaimable daemon anonymous memory
+    in MB (`memory.stat` `anon` summed across `daemon_cgroups` or default `docker.service`, sampled
+    every second whenever readable and also included in `/v1/status` and `sample` events; omitted on
+    macOS or when no daemon cgroup is readable), pressure label (`normal`/`warn`/`critical` on
+    macOS; `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants
+    (see [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks (carrying `task_id` when sent by the wrapper), and queued tasks with `task_id`, `blocked`
     (`cpu`, `cpu_feedback`, `mem`, `container_mem`, `reservation`, `backstop`, `priority`), `why`,
@@ -351,10 +386,12 @@ one-line error (exiting `76`) if the server speaks another protocol.
     `cores_now` (cores between the last two samples), `cores_peak` (highest sample-to-sample rate
     this run, at the sampling interval, so it can read below the 1 s `peak_mc` in events),
     `current_mb` (memory now, beside `peak_mb`), `unmeasured` (an `--unmeasured` stand-in whose
-    real work is in the Docker daemon), and, on Linux when the daemon's cgroup is observed,
-    `daemon_current_mb` and `daemon_peak_mb` (the daemon cgroup's growth since the task started)
-    with `daemon_shared` (the most `--unmeasured` tasks sharing that window); these are
-    [not a sizing signal](containers.md#what-is-not-covered-and-known-gaps).
+    real work is in the Docker daemon), and, on Linux when daemon cgroups are observed,
+    `daemon_current_mb` / `daemon_peak_mb` (`memory.current` growth since the task started) and
+    `daemon_anon_current_mb` / `daemon_anon_peak_mb` (non-reclaimable `memory.stat` `anon` growth
+    since the task started) with `daemon_shared` (the most `--unmeasured` tasks sharing that
+    window); these are telemetry-only (`daemon_peak_mb` is
+    [not a sizing signal](containers.md#what-is-not-covered-and-known-gaps)).
   - Older servers omit `cores_busy_peak`, `cores_now`, `cores_peak`, `current_mb`, `unmeasured` and
     the `daemon_*` fields; `nicely top` then shows mean cores and peak memory against the grant.
 
@@ -620,9 +657,10 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
   minute had `queued > 0`; `any running` if mean `running > 0` or any non-nested `task` overlapped
   the minute). Nested tasks (`"parent"` set) are excluded so they are not double-counted against
   their parent's grant.
-- **In-slice and real memory:** when `sample` records carry measured `mem_ours_mb` or
-  `daemon_mem_mb` (optional fields not yet emitted by `nicely serve`), `nicely report` uses them;
-  when absent (all current and historical logs), it falls back to the sum of overlapping tasks'
+- **In-slice and real memory:** when `sample` records carry measured `mem_ours_mb` (optional, not
+  yet emitted by `nicely serve`) or `daemon_anon_mb` (emitted on Linux when a daemon cgroup is
+  readable; falling back to optional `daemon_mem_mb` when present), `nicely report` uses them;
+  when `mem_ours_mb` is absent, in-slice memory falls back to the sum of overlapping tasks'
   `peak_mb` (an upper bound, marked `"memory_source": "peak_sum_fallback"` in `--json`).
 - **Unreadable lines:** malformed or truncated JSON lines (for example after a crash) are skipped
   rather than aborting the report; a nonzero count is reported on stderr and in `--json`
@@ -680,7 +718,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 
 | Location | Contents |
 |---|---|
-| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve`, `supervised`, and `alone_grace_s` defaults (default `~/.config/nicely/config.toml`). |
+| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve`, `supervised`, `alone_grace_s`, and Linux `daemon_cgroups` defaults (default `~/.config/nicely/config.toml`). |
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
 | `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay` (pruned after 14 days). |

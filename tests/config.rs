@@ -269,3 +269,44 @@ fn status_reports_where_governing_comes_from() {
     let _ = server.kill();
     let _ = server.wait();
 }
+
+#[test]
+fn serve_validates_daemon_cgroups_and_warns_once_per_bad_entry() {
+    let d = Dir::new(
+        "daemon-cgroups-bad",
+        "daemon_cgroups = [\"../escape\", \"user.slice/**/docker.service\", \"system.slice/docker.service\", \"/system.slice/docker.service\", \"user.slice/docker-*.scope\"]\n",
+    );
+    let mut server = d.serve(&["--pool", "2"]);
+    // Server runs normally and grants work despite invalid/duplicate entries.
+    let (width, err) = d.width(d.cmd(&[]).env("NICELY", "1"));
+    assert_eq!(width, "2", "server must still grant work: {err}");
+    assert!(
+        err.is_empty(),
+        "wrapper must not emit config warnings: {err}"
+    );
+
+    let _ = server.kill();
+    let out = server.wait_with_output().unwrap();
+    let srv_err = String::from_utf8_lossy(&out.stderr);
+    let bad_lines: Vec<&str> = srv_err
+        .lines()
+        .filter(|l| l.contains("daemon_cgroups"))
+        .collect();
+    assert_eq!(
+        bad_lines.len(),
+        3,
+        "expected exactly one warning per invalid/duplicate entry:\n{srv_err}"
+    );
+    assert!(
+        bad_lines[0].contains("../escape") && bad_lines[0].contains(&d.config()),
+        "{bad_lines:?}"
+    );
+    assert!(
+        bad_lines[1].contains("user.slice/**/docker.service") && bad_lines[1].contains("**"),
+        "{bad_lines:?}"
+    );
+    assert!(
+        bad_lines[2].contains("duplicate") && bad_lines[2].contains("/system.slice/docker.service"),
+        "{bad_lines:?}"
+    );
+}

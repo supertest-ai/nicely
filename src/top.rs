@@ -640,7 +640,13 @@ fn mem_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
             ],
         )
     });
-    let mut parts: Vec<_> = [Some(reserved), peak, Some(free), pressure]
+    let daemon_anon = s.daemon_anon_mb.map(|mb| {
+        (
+            3,
+            vec![Span::styled(format!("daemon {} anon", size(mb)), dim())],
+        )
+    });
+    let mut parts: Vec<_> = [Some(reserved), peak, Some(free), pressure, daemon_anon]
         .into_iter()
         .flatten()
         .collect();
@@ -1391,10 +1397,23 @@ fn is_unmeasured(t: &TaskView) -> bool {
     t.unmeasured == Some(true)
 }
 
+fn daemon_now_suffix(t: &TaskView) -> Option<String> {
+    if let Some(da) = t.daemon_anon_current_mb {
+        Some(format!(" +da{}", size(da)))
+    } else {
+        t.daemon_current_mb.map(|dmb| format!(" +d{}", size(dmb)))
+    }
+}
+
 fn daemon_peak_suffix(t: &TaskView) -> Option<String> {
-    t.daemon_peak_mb.map(|dmb| match t.daemon_shared {
-        Some(sh) if sh > 1 => format!(" +d{} ({sh}sh)", size(dmb)),
-        _ => format!(" +d{}", size(dmb)),
+    let (prefix, mb) = match (t.daemon_anon_peak_mb, t.daemon_peak_mb) {
+        (Some(da), _) => ("+da", da),
+        (None, Some(dmb)) => ("+d", dmb),
+        (None, None) => return None,
+    };
+    Some(match t.daemon_shared {
+        Some(sh) if sh > 1 => format!(" {prefix}{} ({sh}sh)", size(mb)),
+        _ => format!(" {prefix}{}", size(mb)),
     })
 }
 
@@ -1421,8 +1440,8 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
     };
     let mean = |t: &TaskView| t.cores.map_or_else(|| "—".into(), |c| format!("{c:.1}"));
     let mem_now = |t: &TaskView| match t.current_mb {
-        Some(mb) => match t.daemon_current_mb {
-            Some(dmb) => format!("{} +d{}", size(mb), size(dmb)),
+        Some(mb) => match daemon_now_suffix(t) {
+            Some(suf) => format!("{}{suf}", size(mb)),
             None => size(mb),
         },
         None => "—".into(),
@@ -1571,11 +1590,8 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                     } else {
                         peak_style(mb, t.mem)
                     };
-                    match t.daemon_current_mb {
-                        Some(dmb) => Line::from(vec![
-                            Span::styled(size(mb), st),
-                            Span::raw(format!(" +d{}", size(dmb))),
-                        ]),
+                    match daemon_now_suffix(t) {
+                        Some(suf) => Line::from(vec![Span::styled(size(mb), st), Span::raw(suf)]),
                         None => Line::styled(size(mb), st),
                     }
                 }
@@ -1767,6 +1783,19 @@ fn detail(f: &mut Frame, t: &TaskView) {
         ]),
         Line::from(mem_spans),
     ];
+    if let Some(dapeak) = t.daemon_anon_peak_mb {
+        let mut dspans = vec![key("daemon anon")];
+        if let Some(dacur) = t.daemon_anon_current_mb {
+            dspans.push(Span::raw(format!("{dacur} MB now · ")));
+        }
+        dspans.push(Span::raw(format!("{dapeak} MB peak")));
+        if let Some(sh) = t.daemon_shared
+            && sh > 1
+        {
+            dspans.push(Span::styled(format!(" (shared by {sh})"), dim()));
+        }
+        lines.push(Line::from(dspans));
+    }
     if let Some(dpeak) = t.daemon_peak_mb {
         let mut dspans = vec![key("daemon mem")];
         if let Some(dcur) = t.daemon_current_mb {
@@ -2174,6 +2203,7 @@ mod tests {
                 container_budget_mb: None,
                 container_reserved_mb: None,
                 container_vm_mem_mb: None,
+                daemon_anon_mb: None,
                 load1: 12.3,
                 cores_busy_peak: None,
                 psi_cpu: Some(4.0),
@@ -3113,6 +3143,45 @@ mod tests {
         assert!(
             det.contains("180 MB") && det.contains("350 MB"),
             "detail missing daemon memory:\n{det}"
+        );
+
+        // New server with daemon_anon_mb on Snapshot and daemon_anon_* on TaskView:
+        // header shows daemon anon, running row prefers +da..., detail shows both anon and mem.
+        let s = snap(&mut app);
+        s.daemon_anon_mb = Some(420);
+        s.running[1].daemon_anon_current_mb = Some(95);
+        s.running[1].daemon_anon_peak_mb = Some(210);
+        (app.selected, app.detail) = (None, false);
+
+        let out_new = dump(&screen(&app, 140, 40));
+        assert!(
+            out_new.contains("daemon 420M anon"),
+            "header missing daemon anon:\n{out_new}"
+        );
+        let r_daemon_new = out_new
+            .lines()
+            .find(|l| l.contains("docker:build"))
+            .unwrap();
+        assert!(
+            r_daemon_new.contains("+da95M")
+                && r_daemon_new.contains("+da210M")
+                && r_daemon_new.contains("2sh"),
+            "running row missing +da figures:\n{r_daemon_new}"
+        );
+
+        (app.selected, app.detail) = (Some(32), true);
+        let det_new = text_at(&app, 100, 30);
+        assert!(
+            det_new.contains("daemon anon")
+                && det_new.contains("95 MB now")
+                && det_new.contains("210 MB peak"),
+            "detail missing daemon anon line:\n{det_new}"
+        );
+        assert!(
+            det_new.contains("daemon mem")
+                && det_new.contains("180 MB now")
+                && det_new.contains("350 MB peak"),
+            "detail missing daemon mem line:\n{det_new}"
         );
     }
 

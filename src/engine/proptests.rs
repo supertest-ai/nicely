@@ -493,6 +493,7 @@ proptest! {
                                         mem_ceiling_mb,
                                         container_vm_mem_mb: sample_vm_mb,
                                         daemon_mem_mb: None,
+                                        daemon_anon_mb: None,
                                         mem_pressure: false,
                                         pressure_label: "normal".into(),
                                         load1: 0.5,
@@ -531,6 +532,7 @@ proptest! {
                                     mem_ceiling_mb,
                                     container_vm_mem_mb: sample_vm_mb,
                                     daemon_mem_mb: None,
+                                        daemon_anon_mb: None,
                                     mem_pressure,
                                     pressure_label: if mem_pressure {
                                         "warn".into()

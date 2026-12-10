@@ -8,6 +8,7 @@
 //! serve = "--sched group --feedback --idle-exit 0"  # NICELY_SERVE_ARGS, when set, wins
 //! supervised = true                                 # NICELY_SUPERVISED, when set, wins
 //! alone_grace_s = 600                               # NICELY_ALONE_GRACE_S, when set, wins
+//! daemon_cgroups = ["system.slice/docker.service"]  # Linux daemon cgroups summed for telemetry
 //! ```
 //!
 //! `supervised` says this host has a supervisor running `nicely serve --supervised`: no wrapper
@@ -17,10 +18,265 @@
 //! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
 //! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// A validated single-character class (`[abc]`, `[a-z0-9]`, `[!a-z]`, `[^a-z]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) struct CharClass {
+    negated: bool,
+    ranges: Vec<(char, char)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl CharClass {
+    fn matches(&self, ch: char) -> bool {
+        let hit = self.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+        if self.negated { !hit } else { hit }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) enum GlobToken {
+    Literal(char),
+    AnyChar,
+    AnySeq,
+    Class(CharClass),
+    /// Internal zero-or-more repetition of a character class (emitted after `Class` for `+([...])`).
+    StarClass(CharClass),
+}
+
+/// A validated single-segment glob pattern (never crosses `/`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) enum SegmentGlob {
+    Positive(Vec<GlobToken>),
+    Negated(Vec<Vec<GlobToken>>),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl SegmentGlob {
+    pub(crate) fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Positive(tokens) => tokens_match(tokens, text),
+            Self::Negated(alts) => {
+                !text.is_empty() && !alts.iter().any(|toks| tokens_match(toks, text))
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn close_eps(tokens: &[GlobToken], state: &mut [bool]) {
+    for j in 0..tokens.len() {
+        if state[j] && matches!(tokens[j], GlobToken::AnySeq | GlobToken::StarClass(_)) {
+            state[j + 1] = true;
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn tokens_match(tokens: &[GlobToken], text: &str) -> bool {
+    let m = tokens.len();
+    let mut cur = vec![false; m + 1];
+    let mut next = vec![false; m + 1];
+    cur[0] = true;
+    close_eps(tokens, &mut cur);
+
+    for ch in text.chars() {
+        next.fill(false);
+        for j in 0..m {
+            if !cur[j] {
+                continue;
+            }
+            match &tokens[j] {
+                GlobToken::Literal(c) if *c == ch => next[j + 1] = true,
+                GlobToken::AnyChar => next[j + 1] = true,
+                GlobToken::AnySeq => next[j] = true,
+                GlobToken::Class(cls) if cls.matches(ch) => next[j + 1] = true,
+                GlobToken::StarClass(cls) if cls.matches(ch) => next[j] = true,
+                _ => {}
+            }
+        }
+        close_eps(tokens, &mut next);
+        std::mem::swap(&mut cur, &mut next);
+        if !cur.iter().any(|&b| b) {
+            return false;
+        }
+    }
+    cur[m]
+}
+
+fn parse_char_class(chars: &[char], i: &mut usize) -> Result<CharClass, &'static str> {
+    // Caller guarantees chars[*i] == '['.
+    *i += 1;
+    let negated = if *i < chars.len() && matches!(chars[*i], '!' | '^') {
+        *i += 1;
+        true
+    } else {
+        false
+    };
+    let mut ranges = Vec::new();
+    while *i < chars.len() && chars[*i] != ']' {
+        let start = chars[*i];
+        *i += 1;
+        if *i + 1 < chars.len() && chars[*i] == '-' && chars[*i + 1] != ']' {
+            let end = chars[*i + 1];
+            *i += 2;
+            if start > end {
+                return Err("character class range is reversed");
+            }
+            ranges.push((start, end));
+        } else {
+            ranges.push((start, start));
+        }
+    }
+    if *i >= chars.len() || chars[*i] != ']' {
+        return Err("unclosed '[' character class");
+    }
+    *i += 1;
+    if ranges.is_empty() {
+        return Err("character class must not be empty");
+    }
+    Ok(CharClass { negated, ranges })
+}
+
+fn parse_glob_tokens(seg: &str) -> Result<Vec<GlobToken>, &'static str> {
+    if seg.contains("**") {
+        return Err("must not contain '**' recursive wildcards");
+    }
+    let chars: Vec<char> = seg.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                tokens.push(GlobToken::AnySeq);
+                i += 1;
+            }
+            '?' => {
+                tokens.push(GlobToken::AnyChar);
+                i += 1;
+            }
+            '[' => {
+                let cls = parse_char_class(&chars, &mut i)?;
+                tokens.push(GlobToken::Class(cls));
+            }
+            ']' => return Err("unmatched ']' in glob pattern"),
+            '+' if chars.get(i + 1) == Some(&'(') => {
+                i += 2;
+                if chars.get(i) != Some(&'[') {
+                    return Err("'+(' extglob must wrap a '[...]' character class");
+                }
+                let cls = parse_char_class(&chars, &mut i)?;
+                if chars.get(i) != Some(&')') {
+                    return Err("unclosed '+(' extglob");
+                }
+                i += 1;
+                tokens.push(GlobToken::Class(cls.clone()));
+                tokens.push(GlobToken::StarClass(cls));
+            }
+            '!' if chars.get(i + 1) == Some(&'(') => {
+                return Err("'!(' negation must span a whole path segment and cannot be nested");
+            }
+            '(' | ')' => return Err("unmatched '(' or ')' in glob pattern"),
+            c => {
+                tokens.push(GlobToken::Literal(c));
+                i += 1;
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+/// One segment of a validated `daemon_cgroups` glob pattern.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) enum CgroupSegment {
+    Literal(String),
+    Glob(SegmentGlob),
+}
+
+fn segment_has_glob_syntax(seg: &str) -> bool {
+    seg.contains(['*', '?', '[', ']', '(', ')'])
+}
+
+fn parse_cgroup_segment(seg: &str) -> Result<CgroupSegment, &'static str> {
+    if seg.starts_with("!(") {
+        if !seg.ends_with(')') {
+            return Err("unclosed '!(' negation pattern");
+        }
+        let inner = &seg[2..seg.len() - 1];
+        if inner.is_empty() {
+            return Err("empty '!()' negation pattern");
+        }
+        let mut alts = Vec::new();
+        for alt in inner.split('|') {
+            if alt.is_empty() {
+                return Err("empty alternative in '!(...)' negation pattern");
+            }
+            alts.push(parse_glob_tokens(alt)?);
+        }
+        return Ok(CgroupSegment::Glob(SegmentGlob::Negated(alts)));
+    }
+    if seg.starts_with('!') {
+        return Err("leading '!' must use '!(...)' negation syntax");
+    }
+    if !segment_has_glob_syntax(seg) {
+        return Ok(CgroupSegment::Literal(seg.to_string()));
+    }
+    Ok(CgroupSegment::Glob(SegmentGlob::Positive(
+        parse_glob_tokens(seg)?,
+    )))
+}
+
+/// A validated `daemon_cgroups` entry normalized relative to `/sys/fs/cgroup`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) enum DaemonCgroupEntry {
+    /// Exact cgroup directory relative to `/sys/fs/cgroup` (no wildcards).
+    Exact(PathBuf),
+    /// Relative pattern containing at least one single-segment wildcard (`*`, `?`, `[...]`,
+    /// `+([...])`, or whole-segment `!(pat1|pat2|...)`).
+    Glob {
+        raw: String,
+        segments: Vec<CgroupSegment>,
+    },
+}
+
+impl DaemonCgroupEntry {
+    /// Convenience constructor for an exact cgroup entry (tests and callers with validated paths).
+    #[cfg(test)]
+    pub(crate) fn exact(path: impl Into<PathBuf>) -> Self {
+        Self::Exact(path.into())
+    }
+
+    /// Normalized relative string used for duplicate detection.
+    pub(crate) fn normalized_key(&self) -> String {
+        match self {
+            Self::Exact(p) => p.to_string_lossy().into_owned(),
+            Self::Glob { raw, .. } => raw.clone(),
+        }
+    }
+}
+
+/// Which Linux cgroup v2 directories `nicely serve` sums for daemon memory telemetry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DaemonCgroups {
+    /// Default Docker daemon discovery: rootless user `app.slice/docker.service`, then rootless
+    /// user `docker.service`, then `system.slice/docker.service` (first readable wins).
+    #[default]
+    Default,
+    /// Explicit list of normalized cgroup paths or single-segment globs relative to
+    /// `/sys/fs/cgroup` whose top-most matching readings are summed. An empty list disables daemon
+    /// telemetry.
+    Configured(Vec<DaemonCgroupEntry>),
+}
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Config {
@@ -30,6 +286,8 @@ pub struct Config {
     pub supervised: Option<bool>,
     /// Seconds an oversize task lets other work run before draining the machine to run alone.
     pub alone_grace_s: Option<u64>,
+    /// Linux cgroup v2 paths (relative to `/sys/fs/cgroup`) summed as the daemon for telemetry.
+    pub daemon_cgroups: Option<Vec<String>>,
 }
 
 /// What decided whether the wrapper governs.
@@ -144,6 +402,118 @@ pub fn alone_grace_s() -> Result<u64, String> {
     )
 }
 
+/// Validates and normalizes a single `daemon_cgroups` entry into an exact path or compiled
+/// single-segment glob relative to `/sys/fs/cgroup`. Accepts `system.slice/docker.service`,
+/// `/system.slice/docker.service`, `/sys/fs/cgroup/system.slice/docker.service`, and single-segment
+/// globs (`*`, `?`, `[...]`, `+([...])`, or whole-segment `!(pat1|pat2|...)`).
+pub(crate) fn validate_daemon_cgroup_entry(raw: &str) -> Result<DaemonCgroupEntry, &'static str> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err("must not be empty");
+    }
+    if raw != raw.trim() {
+        return Err("must not have leading or trailing whitespace");
+    }
+    if raw.chars().any(|c| c.is_control() || c == '\\') {
+        return Err("contains invalid characters");
+    }
+    if raw.contains("//") {
+        return Err("must not contain empty path segments ('//')");
+    }
+    let rel = if raw == "/sys/fs/cgroup" || raw == "/sys/fs/cgroup/" {
+        return Err("must name a cgroup below the root cgroup");
+    } else if let Some(rest) = raw.strip_prefix("/sys/fs/cgroup/") {
+        rest
+    } else {
+        raw.strip_prefix('/').unwrap_or(raw)
+    };
+    let rel = rel.strip_suffix('/').unwrap_or(rel);
+    if rel.is_empty() {
+        return Err("must name a cgroup below the root cgroup");
+    }
+    let mut last = "";
+    let mut segments = Vec::new();
+    let mut has_glob = false;
+    for seg in rel.split('/') {
+        if seg.is_empty() {
+            return Err("must not contain empty path segments");
+        }
+        if seg == "." || seg == ".." {
+            return Err("must not contain '.' or '..' path segments");
+        }
+        let parsed = parse_cgroup_segment(seg)?;
+        if matches!(parsed, CgroupSegment::Glob(_)) {
+            has_glob = true;
+        }
+        segments.push(parsed);
+        last = seg;
+    }
+    if matches!(last, "memory.current" | "memory.stat") {
+        return Err("must name a cgroup directory, not memory.current or memory.stat");
+    }
+    if has_glob {
+        Ok(DaemonCgroupEntry::Glob {
+            raw: rel.to_string(),
+            segments,
+        })
+    } else {
+        Ok(DaemonCgroupEntry::Exact(PathBuf::from(rel)))
+    }
+}
+
+/// Validates a `daemon_cgroups` list from `config.toml`, returning the resolved cgroup list and
+/// one warning message per invalid or duplicate entry. An omitted key keeps [`DaemonCgroups::Default`],
+/// an explicitly empty list disables daemon sampling, and a non-empty list whose entries are all
+/// invalid falls back to [`DaemonCgroups::Default`].
+pub(crate) fn validate_daemon_cgroups(raw: Option<&[String]>) -> (DaemonCgroups, Vec<String>) {
+    let Some(entries) = raw else {
+        return (DaemonCgroups::Default, Vec::new());
+    };
+    if entries.is_empty() {
+        return (DaemonCgroups::Configured(Vec::new()), Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let mut valid = Vec::new();
+    let mut warnings = Vec::new();
+    for entry in entries {
+        match validate_daemon_cgroup_entry(entry) {
+            Ok(norm) => {
+                if seen.insert(norm.normalized_key()) {
+                    valid.push(norm);
+                } else {
+                    warnings.push(format!("ignoring duplicate daemon_cgroups entry {entry:?}"));
+                }
+            }
+            Err(reason) => {
+                warnings.push(format!(
+                    "ignoring invalid daemon_cgroups entry {entry:?}: {reason}"
+                ));
+            }
+        }
+    }
+    if valid.is_empty() {
+        warnings
+            .push("no valid entries in daemon_cgroups; using default Docker daemon cgroup".into());
+        return (DaemonCgroups::Default, warnings);
+    }
+    (DaemonCgroups::Configured(valid), warnings)
+}
+
+/// Validated `daemon_cgroups` from `config.toml`, loaded once per process; invalid or duplicate
+/// entries are reported once to stderr and ignored.
+pub(crate) fn daemon_cgroups() -> DaemonCgroups {
+    static CGROUPS: OnceLock<DaemonCgroups> = OnceLock::new();
+    CGROUPS
+        .get_or_init(|| {
+            let p = path();
+            let (cgroups, warnings) = validate_daemon_cgroups(load().daemon_cgroups.as_deref());
+            for w in warnings {
+                eprintln!("nicely: {}: {w}", p.display());
+            }
+            cgroups
+        })
+        .clone()
+}
+
 /// For `nicely status`: `{"on", "from"}` for `--json`, and a line of text.
 pub fn report() -> (serde_json::Value, String) {
     let (on, from) = current();
@@ -184,13 +554,17 @@ mod tests {
         assert_eq!(parse(""), Ok(Config::default()));
         assert_eq!(
             parse(
-                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\nlater = 3\n[table]\nk = 1\n"
+                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\ndaemon_cgroups = [\"system.slice/docker.service\", \"/system.slice/containerd.service\"]\nlater = 3\n[table]\nk = 1\n"
             ),
             Ok(Config {
                 govern: Some(true),
                 serve: Some("--sched group --idle-exit 0".into()),
                 supervised: Some(true),
                 alone_grace_s: Some(120),
+                daemon_cgroups: Some(vec![
+                    "system.slice/docker.service".into(),
+                    "/system.slice/containerd.service".into(),
+                ]),
             })
         );
         assert_eq!(
@@ -213,6 +587,8 @@ mod tests {
         assert!(parse("supervised = 1").is_err());
         assert!(parse("alone_grace_s = -1").is_err());
         assert!(parse("alone_grace_s = \"soon\"").is_err());
+        assert!(parse("daemon_cgroups = \"system.slice/docker.service\"").is_err());
+        assert!(parse("daemon_cgroups = [123]").is_err());
     }
 
     #[test]
@@ -243,5 +619,178 @@ mod tests {
         assert_eq!(alone_grace_s_from(None, None), Ok(600));
         assert!(alone_grace_s_from(Some("-5".into()), None).is_err());
         assert!(alone_grace_s_from(Some("abc".into()), None).is_err());
+    }
+
+    #[test]
+    fn daemon_cgroups_validation_normalizes_valid_paths_and_reports_bad_entries() {
+        // Omitted -> default; explicitly empty -> configured empty (disables sampling).
+        assert_eq!(
+            validate_daemon_cgroups(None),
+            (DaemonCgroups::Default, Vec::new())
+        );
+        assert_eq!(
+            validate_daemon_cgroups(Some(&[])),
+            (DaemonCgroups::Configured(Vec::new()), Vec::new())
+        );
+
+        // Relative, leading `/`, trailing `/`, and `/sys/fs/cgroup/` forms normalize cleanly.
+        let entries = vec![
+            "system.slice/docker.service".to_string(),
+            "/system.slice/containerd.service".to_string(),
+            "/sys/fs/cgroup/system.slice/buildkitd.service/".to_string(),
+        ];
+        let (cg, warnings) = validate_daemon_cgroups(Some(&entries));
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(
+            cg,
+            DaemonCgroups::Configured(vec![
+                DaemonCgroupEntry::exact("system.slice/docker.service"),
+                DaemonCgroupEntry::exact("system.slice/containerd.service"),
+                DaemonCgroupEntry::exact("system.slice/buildkitd.service"),
+            ])
+        );
+
+        // Bad entries and duplicates produce warnings while keeping valid unique entries.
+        let mixed = vec![
+            "".to_string(),
+            "   ".to_string(),
+            " system.slice/docker.service".to_string(),
+            "/".to_string(),
+            "/sys/fs/cgroup".to_string(),
+            "/sys/fs/cgroup/".to_string(),
+            "../etc/passwd".to_string(),
+            "system.slice/./docker.service".to_string(),
+            "system.slice//docker.service".to_string(),
+            "system.slice/docker.service\n".to_string(),
+            "system.slice\\docker.service".to_string(),
+            "system.slice/docker.service/memory.current".to_string(),
+            "system.slice/docker.service/memory.stat".to_string(),
+            "system.slice/docker.service".to_string(),
+            "/system.slice/docker.service".to_string(),
+        ];
+        let (cg, warnings) = validate_daemon_cgroups(Some(&mixed));
+        assert_eq!(
+            cg,
+            DaemonCgroups::Configured(vec![DaemonCgroupEntry::exact(
+                "system.slice/docker.service"
+            )])
+        );
+        assert_eq!(warnings.len(), 14, "{warnings:?}");
+        assert!(
+            warnings.last().unwrap().contains("duplicate"),
+            "{warnings:?}"
+        );
+
+        // A non-empty list with zero valid entries falls back to Default and warns.
+        let all_bad = vec!["../escape".to_string(), "/".to_string()];
+        let (cg, warnings) = validate_daemon_cgroups(Some(&all_bad));
+        assert_eq!(cg, DaemonCgroups::Default);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+    }
+
+    #[test]
+    fn daemon_cgroups_glob_validation_accepts_valid_globs_and_rejects_malformed() {
+        let valid_entries = vec![
+            "user.slice/user-900.slice/user@900.service/app.slice/docker.service".to_string(),
+            "user.slice/user-900.slice/user@900.service/app.slice/+([a-z0-9])".to_string(),
+            "/sys/fs/cgroup/user.slice/user-900.slice/user@900.service/user.slice/docker-*.scope/"
+                .to_string(),
+            "user.slice/user-900.slice/user@900.service/app.slice/!(*.*)".to_string(),
+            "user.slice/docker-+([0-9a-f]).scope".to_string(),
+            "user.slice/docker-?.scope".to_string(),
+            "user.slice/user-[0-9].slice/app.slice/!(*.slice|*.service|*.scope)".to_string(),
+            // Duplicate normalized glob warns once.
+            "user.slice/user-900.slice/user@900.service/user.slice/docker-*.scope".to_string(),
+        ];
+        let (cg, warnings) = validate_daemon_cgroups(Some(&valid_entries));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("duplicate"), "{warnings:?}");
+        let DaemonCgroups::Configured(entries) = cg else {
+            panic!("expected Configured");
+        };
+        assert_eq!(entries.len(), 7);
+        assert!(matches!(entries[0], DaemonCgroupEntry::Exact(_)));
+        assert!(
+            entries[1..]
+                .iter()
+                .all(|e| matches!(e, DaemonCgroupEntry::Glob { .. }))
+        );
+
+        // Malformed globs are rejected at load with clear warnings.
+        let bad_globs = vec![
+            "user.slice/**/docker.service".to_string(),
+            "user.slice/docker-**.scope".to_string(),
+            "user.slice/docker-[0-9.scope".to_string(),
+            "user.slice/docker-[].scope".to_string(),
+            "user.slice/docker-[!].scope".to_string(),
+            "user.slice/docker-[^].scope".to_string(),
+            "user.slice/docker-[z-a].scope".to_string(),
+            "user.slice/docker-].scope".to_string(),
+            "user.slice/!(foo".to_string(),
+            "user.slice/!()".to_string(),
+            "user.slice/!(*|)".to_string(),
+            "user.slice/!(|*)".to_string(),
+            "user.slice/!(!(*))".to_string(),
+            "!user.slice/docker.service".to_string(),
+            "user.slice/!docker.service".to_string(),
+            "user.slice/+()".to_string(),
+            "user.slice/+(abc)".to_string(),
+            "user.slice/+([a-z)".to_string(),
+            "user.slice/foo(bar)".to_string(),
+        ];
+        let (cg, warnings) = validate_daemon_cgroups(Some(&bad_globs));
+        assert_eq!(cg, DaemonCgroups::Default);
+        // One warning per bad entry + fallback-to-default warning.
+        assert_eq!(warnings.len(), bad_globs.len() + 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn segment_glob_matches_buildkit_steps_and_excludes_systemd_and_nicely_units() {
+        let b36 = parse_cgroup_segment("+([a-z0-9])").unwrap();
+        let CgroupSegment::Glob(b36) = b36 else {
+            panic!("expected glob");
+        };
+        assert!(b36.matches("ktmfuuasp4dec6c2pnywx5eip"));
+        assert!(b36.matches("48l6bmu18x324vcn9zqxcnso9"));
+        assert!(!b36.matches(""));
+        assert!(!b36.matches("docker.service"));
+        assert!(!b36.matches("nicely.service"));
+        assert!(!b36.matches("runner-cache-cleanup.service"));
+        assert!(!b36.matches("app-github\\x2drunner.slice"));
+        assert!(!b36.matches("nicely-12345.scope"));
+        assert!(!b36.matches("nicely_12345.slice"));
+
+        let no_dot = parse_cgroup_segment("!(*.*)").unwrap();
+        let CgroupSegment::Glob(no_dot) = no_dot else {
+            panic!("expected glob");
+        };
+        assert!(no_dot.matches("ktmfuuasp4dec6c2pnywx5eip"));
+        assert!(!no_dot.matches(""));
+        assert!(!no_dot.matches("docker.service"));
+        assert!(!no_dot.matches("app-github\\x2drunner.slice"));
+        assert!(!no_dot.matches("nicely.service"));
+        assert!(!no_dot.matches("nicely-12345.scope"));
+        assert!(!no_dot.matches("nicely_12345.slice"));
+
+        let scope = parse_cgroup_segment("docker-*.scope").unwrap();
+        let CgroupSegment::Glob(scope) = scope else {
+            panic!("expected glob");
+        };
+        assert!(scope.matches(
+            "docker-38f2acf812ee9dc1ee4aaef7ce2739327e9f6e8115c4d6d21503b11de2ffe86b.scope"
+        ));
+        assert!(!scope.matches("docker.service"));
+        assert!(!scope.matches("nicely-12345.scope"));
+        assert!(!scope.matches("nicely_12345.slice"));
+
+        let hex_scope = parse_cgroup_segment("docker-+([0-9a-f]).scope").unwrap();
+        let CgroupSegment::Glob(hex_scope) = hex_scope else {
+            panic!("expected glob");
+        };
+        assert!(hex_scope.matches(
+            "docker-38f2acf812ee9dc1ee4aaef7ce2739327e9f6e8115c4d6d21503b11de2ffe86b.scope"
+        ));
+        assert!(!hex_scope.matches("docker-.scope"));
+        assert!(!hex_scope.matches("docker-xyz.scope"));
     }
 }

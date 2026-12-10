@@ -55,6 +55,10 @@ pub struct Snapshot {
     pub container_reserved_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
+    /// Current non-reclaimable anonymous memory (MB, from `memory.stat` `anon`) summed across the
+    /// configured or default Linux daemon cgroups (`None` on macOS or when absent). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_mb: Option<u64>,
     pub load1: f64,
     /// Highest host busy-cores rate observed by the sampler since the server started.
     /// Absent until the first machine sample arrives (or from an older server).
@@ -171,8 +175,16 @@ pub struct TaskView {
     /// positive delta (MB) of the daemon cgroup over this task's window so far.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_peak_mb: Option<u64>,
+    /// Running `--unmeasured` task (Linux, when daemon cgroups are observed): current positive
+    /// delta (MB) of daemon `memory.stat` `anon` above the baseline taken when this task started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_current_mb: Option<u64>,
+    /// Running `--unmeasured` task (Linux, when daemon cgroups are observed): maximum positive
+    /// delta (MB) of daemon `memory.stat` `anon` over this task's window so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_peak_mb: Option<u64>,
     /// Running `--unmeasured` task: maximum concurrent `--unmeasured` tasks sharing the daemon
-    /// window so far (present whenever `daemon_peak_mb` is).
+    /// window so far (present whenever `daemon_peak_mb` or `daemon_anon_peak_mb` is).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_shared: Option<usize>,
     /// Running: seconds since it started. Waiting: seconds it has waited.
@@ -244,6 +256,10 @@ pub struct HttpStatus {
     pub container_reserved_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
+    /// Current non-reclaimable anonymous memory (MB, from `memory.stat` `anon`) summed across the
+    /// configured or default Linux daemon cgroups (`None` on macOS or when absent). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_mb: Option<u64>,
     pub mem_pressure: String,
     pub mem_backstop: bool,
     pub running: usize,

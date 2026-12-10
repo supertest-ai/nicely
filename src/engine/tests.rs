@@ -259,6 +259,7 @@ fn an_expired_group_starts_a_new_run_when_it_is_reused() {
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
+                    daemon_anon_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
@@ -1708,6 +1709,7 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
+                        daemon_anon_mb: None,
                         mem_pressure,
                         pressure_label: if mem_pressure { "warn" } else { "normal" }.into(),
                         load1: competing as f64,
@@ -2435,6 +2437,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: Some(4_096),
                 daemon_mem_mb: None,
+                daemon_anon_mb: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
@@ -2575,6 +2578,7 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: Some(8_192),
                 daemon_mem_mb: None,
+                daemon_anon_mb: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
@@ -2867,6 +2871,7 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: Some(4_096),
                 daemon_mem_mb: None,
+                daemon_anon_mb: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
@@ -3058,6 +3063,7 @@ fn sample_mem(
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: state.world.machine.container_vm_mem_mb,
                 daemon_mem_mb: None,
+                daemon_anon_mb: None,
                 mem_pressure,
                 pressure_label: if mem_pressure { "critical" } else { "normal" }.into(),
                 load1: 0.0,
@@ -3148,6 +3154,7 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
+                        daemon_anon_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
@@ -3659,6 +3666,7 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
+                    daemon_anon_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
@@ -5154,6 +5162,7 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: Some(4_096),
                     daemon_mem_mb: None,
+                    daemon_anon_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
@@ -5474,6 +5483,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
                         daemon_mem_mb: if requested { daemon_mem_mb } else { None },
+                        daemon_anon_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
@@ -5528,6 +5538,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
                 frame: ServerFrame::DaemonStats {
                     peak_mb: 350,
                     shared: 1,
+                    anon_peak_mb: None,
                 }
             }
         )),
@@ -5605,6 +5616,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
                     frame: ServerFrame::DaemonStats {
                         peak_mb: 500,
                         shared: 2,
+                        anon_peak_mb: None,
                     }
                 } if *conn == cid
             )),
@@ -5662,6 +5674,191 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
     assert!(j5.get("daemon_peak_mb").is_none(), "{j5}");
     assert!(j5.get("daemon_shared").is_none(), "{j5}");
     assert!(j5.get("daemon_base_mb").is_none(), "{j5}");
+}
+
+#[test]
+fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unmeasured_tasks() {
+    use crate::engine::effect::{build_http_status, build_snapshot};
+    use crate::engine::schedule::SchedulePlan;
+
+    let cfg = EngineConfig::new(8, 16_000);
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let send_sample = |s: &mut EngineState,
+                       seq: &mut u64,
+                       expect_mem_req: bool,
+                       daemon_mem_mb: Option<u64>,
+                       daemon_anon_mb: Option<u64>| {
+        let tick = send(s, seq, WireKind::Tick);
+        let (op, requested) = tick
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::SampleMachine {
+                    op,
+                    sample_daemon_mem,
+                    ..
+                } => Some((*op, *sample_daemon_mem)),
+                _ => None,
+            })
+            .expect("sample op");
+        assert_eq!(requested, expect_mem_req);
+        send(
+            s,
+            seq,
+            WireKind::Sampled {
+                op,
+                sample: crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 0,
+                    ours_mc: 0,
+                    yielding_mc: 0,
+                    per_root: Vec::new(),
+                    mem_avail_mb: 16_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    daemon_mem_mb: if requested { daemon_mem_mb } else { None },
+                    daemon_anon_mb,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 0.0,
+                    psi_cpu_pct: None,
+                    run_liveness: Vec::new(),
+                },
+            },
+        )
+    };
+
+    // 1. Idle server (sample_daemon_mem=false): daemon_anon_mb still populates SampleRecord,
+    //    Snapshot, and HttpStatus!
+    let effs = send_sample(&mut s, &mut seq, false, Some(500), Some(120));
+    let sample_rec = effs
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Sample(sr) => Some(sr),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("initial 10s sample record");
+    assert_eq!(sample_rec.daemon_anon_mb, Some(120));
+
+    let snap_idle = build_snapshot(&s.world, &SchedulePlan::default());
+    assert_eq!(snap_idle.daemon_anon_mb, Some(120));
+    let http_idle = build_http_status(&s.world, "orchestra");
+    assert_eq!(http_idle.daemon_anon_mb, Some(120));
+
+    // 2. Measured task + --unmeasured task admitted after idle baseline of 120 MB anon.
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_frame_mem(1, 1, PriorityClass::Gate, 512),
+    );
+    let mut unm = want_frame_mem(1, 1, PriorityClass::Gate, 512);
+    if let ClientFrame::Want(ref mut w) = unm {
+        w.unmeasured = true;
+    }
+    request(&mut s, &mut seq, ConnId(2), None, unm);
+
+    // Daemon spikes to current=800 (first sample base=800 -> delta 0), anon=470 (idle base=120 -> delta +350).
+    send_sample(&mut s, &mut seq, true, Some(800), Some(470));
+    // Daemon moves to current=1050 (+250), anon=300 (+180 now, peak stays +350).
+    send_sample(&mut s, &mut seq, true, Some(1050), Some(300));
+
+    let snap_run = build_snapshot(&s.world, &SchedulePlan::default());
+    assert_eq!(snap_run.daemon_anon_mb, Some(300));
+    let tv_measured = snap_run
+        .running
+        .iter()
+        .find(|t| t.unmeasured.is_none())
+        .unwrap();
+    assert_eq!(tv_measured.daemon_anon_current_mb, None);
+    assert_eq!(tv_measured.daemon_anon_peak_mb, None);
+    let tv_unm = snap_run
+        .running
+        .iter()
+        .find(|t| t.unmeasured == Some(true))
+        .unwrap();
+    assert_eq!(tv_unm.daemon_current_mb, Some(250));
+    assert_eq!(tv_unm.daemon_peak_mb, Some(250));
+    assert_eq!(tv_unm.daemon_anon_current_mb, Some(180));
+    assert_eq!(tv_unm.daemon_anon_peak_mb, Some(350));
+    assert_eq!(tv_unm.daemon_shared, Some(1));
+
+    // DONE emits DaemonStats carrying both peak_mb and anon_peak_mb; TaskRecord carries both.
+    let e_done = send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: ClientFrame::Done,
+        },
+    );
+    assert!(
+        e_done.iter().any(|ef| matches!(
+            ef,
+            Effect::Send {
+                conn: ConnId(2),
+                frame: ServerFrame::DaemonStats {
+                    peak_mb: 250,
+                    shared: 1,
+                    anon_peak_mb: Some(350),
+                }
+            }
+        )),
+        "expected DaemonStats with anon_peak_mb=Some(350): {e_done:?}"
+    );
+    let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+    let rec = e_close
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("unmeasured task record");
+    assert_eq!(rec.daemon_base_mb, Some(800));
+    assert_eq!(rec.daemon_peak_mb, Some(250));
+    assert_eq!(rec.daemon_anon_base_mb, Some(120));
+    assert_eq!(rec.daemon_anon_peak_mb, Some(350));
+    assert_eq!(rec.daemon_shared, Some(1));
+
+    // Close measured task and verify all daemon_* fields are omitted from JSON.
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    let e_close_m = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let rec_m = e_close_m
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Task(t) => Some(t),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("measured task record");
+    let jm = serde_json::to_value(rec_m).unwrap();
+    assert!(jm.get("daemon_anon_peak_mb").is_none(), "{jm}");
+    assert!(jm.get("daemon_anon_base_mb").is_none(), "{jm}");
+
+    // 3. When daemon cgroup is absent (macOS / no cgroup), daemon_anon_mb is omitted (never 0).
+    send_sample(&mut s, &mut seq, false, None, None);
+    let snap_none =
+        serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
+    assert!(snap_none.get("daemon_anon_mb").is_none(), "{snap_none}");
+    let http_none = serde_json::to_value(build_http_status(&s.world, "macbook")).unwrap();
+    assert!(http_none.get("daemon_anon_mb").is_none(), "{http_none}");
 }
 
 #[test]
@@ -5967,6 +6164,7 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: Some(vm_mb),
                     daemon_mem_mb: None,
+                    daemon_anon_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 0.0,
@@ -6255,11 +6453,14 @@ fn deserialize_checkpoint_from_0_8_22_shape_defaults_new_fields() {
     config.remove("mem_budget_explicit");
     let machine = world["machine"].as_object_mut().unwrap();
     machine.remove("daemon_mem_mb");
+    machine.remove("daemon_anon_mb");
     for task in world["tasks"].as_object_mut().unwrap().values_mut() {
         let obj = task.as_object_mut().unwrap();
         obj.remove("reported_container_peak_mb");
         obj.remove("daemon_base_mb");
         obj.remove("daemon_peak_mb");
+        obj.remove("daemon_anon_base_mb");
+        obj.remove("daemon_anon_peak_mb");
         obj.remove("daemon_shared_max");
     }
 
@@ -6319,6 +6520,7 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
+                    daemon_anon_mb: None,
                     mem_pressure: ample_backstop,
                     pressure_label: ample_label,
                     load1: 0.0,
@@ -6393,6 +6595,7 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
+                    daemon_anon_mb: None,
                     mem_pressure: scarce_backstop,
                     pressure_label: scarce_label,
                     load1: 0.0,

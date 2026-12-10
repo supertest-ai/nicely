@@ -700,6 +700,7 @@ pub fn convert_events_jsonl_to_trace(
                             .and_then(|x| x.as_u64())
                             .map(|x| x as usize),
                         daemon_mem_mb: None,
+                        daemon_anon_mb: ev.v.get("daemon_anon_mb").and_then(|x| x.as_u64()),
                         mem_pressure,
                         pressure_label,
                         load1,

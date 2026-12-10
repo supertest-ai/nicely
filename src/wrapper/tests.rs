@@ -2844,12 +2844,15 @@ fn history_parses_optional_cmb_dmb_dsh_keeps_old_lines_unchanged_and_does_not_al
     assert_eq!(with_daemon.daemon_peak_mb, Some(1200));
     assert_eq!(with_daemon.daemon_shared, Some(1));
 
-    let shared_upper = history::parse("failed 2 100 5000 400 200 unmeasured dmb=2400 dsh=3")
-        .expect("failed unmeasured line with dsh>1");
+    let shared_upper =
+        history::parse("failed 2 100 5000 400 200 unmeasured dmb=2400 dsh=3 danon=410")
+            .expect("failed unmeasured line with dsh>1");
     assert!(shared_upper.failed);
     assert!(shared_upper.unmeasured);
     assert_eq!(shared_upper.daemon_peak_mb, Some(2400));
+    assert_eq!(shared_upper.daemon_anon_peak_mb, Some(410));
     assert_eq!(shared_upper.daemon_shared, Some(3));
+    assert_eq!(with_daemon.daemon_anon_peak_mb, None);
 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("mem/telemetry");
@@ -2863,7 +2866,7 @@ fn history_parses_optional_cmb_dmb_dsh_keeps_old_lines_unchanged_and_does_not_al
     let raw = std::fs::read_to_string(&file).unwrap();
     assert!(raw.contains("cmb=1650"), "{raw}");
     assert!(raw.contains("dmb=1200 dsh=1"), "{raw}");
-    assert!(raw.contains("dmb=2400 dsh=3"), "{raw}");
+    assert!(raw.contains("dmb=2400 dsh=3 danon=410"), "{raw}");
 
     // Telemetry only: sizing decisions must produce the exact same result regardless of cmb=/dmb=/dsh=.
     let declared = Want {
@@ -2891,14 +2894,14 @@ fn observed_container_peak_and_daemon_wire_parser_cover_present_and_absent_cases
     assert_eq!(observed_container_peak_mb(true, true, 2450, 0), None);
     assert_eq!(observed_container_peak_mb(true, false, 2450, 420), None);
 
-    // DAEMON response line parser handles usable dsh=1, upper-bound dsh>1, and ignores other lines.
+    // DAEMON response line parser handles usable dsh=1, upper-bound dsh>1, danon=, and ignores other lines.
     assert_eq!(
         parse_daemon_stats_line("DAEMON dmb=1200 dsh=1\n"),
-        Some((Some(1200), Some(1)))
+        Some((Some(1200), Some(1), None))
     );
     assert_eq!(
-        parse_daemon_stats_line("DAEMON dmb=2400 dsh=3 future=1\n"),
-        Some((Some(2400), Some(3)))
+        parse_daemon_stats_line("DAEMON dmb=2400 dsh=3 danon=410 future=1\n"),
+        Some((Some(2400), Some(3), Some(410)))
     );
     assert_eq!(parse_daemon_stats_line("BYE\n"), None);
 }

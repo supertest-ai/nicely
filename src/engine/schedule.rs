@@ -1657,6 +1657,7 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             t.past_head = adm.past_head;
             if t.want.unmeasured {
                 t.daemon_base_mb = w.machine.daemon_mem_mb;
+                t.daemon_anon_base_mb = w.machine.daemon_anon_mb;
                 admitted_unmeasured = true;
             }
             let conn = t.conn;

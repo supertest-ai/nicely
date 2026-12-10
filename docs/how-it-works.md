@@ -110,7 +110,7 @@ memory or benching, see [Sizing Tasks](sizing.md).)*
 After each run, the wrapper records a compact line under `$XDG_STATE_HOME/nicely/mem/` (keeping the
 last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 1-second CPU load
 (`peak_mc`, in millicores), optional trailing markers (`killed`, `unmeasured`, or `client_only`),
-and optional telemetry-only tokens (`cmb=<MB>`, `dmb=<MB>`, `dsh=<N>`), plus `cg=rootful-twin`
+and optional telemetry-only tokens (`cmb=<MB>`, `dmb=<MB>`, `dsh=<N>`, `danon=<MB>`), plus `cg=rootful-twin`
 when Linux containers were measured through rootful Docker's root-level slice (see
 [Governing Containers](containers.md#container-environment-variables-nicely_container_args-nicely_cgroup_parent)),
 and a leading `failed` marker when the run exited nonzero or on a signal. The telemetry-only tokens
@@ -192,7 +192,7 @@ without its containers, a **marked** entry is a history line carrying the `clien
     - Requests without container memory ignore marked entries so undeclared containers still count via
       history.
     - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
-  - **Container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`):** Optional trailing history
+  - **Container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`, `danon=`):** Optional trailing history
     tokens recorded for observation only (no sizing or admission decision reads them; omitted on
     macOS and when unavailable):
     - `cmb=<MB>` (mirrored as `container_peak_mb` in `task` events): whole-group peak minus `CMD`'s
@@ -202,13 +202,16 @@ without its containers, a **marked** entry is a history line carrying the `clien
       `max(own memory.current + twin memory.current, own memory.peak)`. Because the whole-group peak
       and client scope peak can occur at different moments, `cmb=` is an approximation rather than
       an exact container peak.
-    - `dmb=<MB>` and `dsh=<N>` (mirrored as `daemon_peak_mb`, `daemon_shared`, and `daemon_base_mb`
-      in `task` events): on Linux, `nicely serve` samples the `docker.service` cgroup's
-      `memory.current` (preferring user rootless `docker.service`, then system `docker.service`)
-      only while at least one `--unmeasured` task is running. `dmb=` is the maximum positive delta
-      over the task's window; `dsh=` is the maximum number of concurrent `--unmeasured` tasks
-      during that window (`1` = single-task attribution, `> 1` = upper bound). Neither is a
-      sizing signal (see [Governing Containers](containers.md#what-is-not-covered-and-known-gaps)).
+    - `dmb=<MB>`, `dsh=<N>`, and `danon=<MB>` (mirrored as `daemon_peak_mb`, `daemon_anon_peak_mb`,
+      `daemon_shared`, `daemon_base_mb`, and `daemon_anon_base_mb` in `task` events): on Linux,
+      `nicely serve` reads `memory.stat` `anon` across `daemon_cgroups` (defaulting to rootless
+      then system `docker.service`) every second when readable, and also samples `memory.current`
+      while at least one `--unmeasured` task is running. `dmb=` is the maximum positive
+      `memory.current` delta over the task's window, `danon=` is the maximum positive
+      non-reclaimable `anon` delta, and `dsh=` is the maximum number of concurrent `--unmeasured`
+      tasks during that window (`1` = single-task attribution, `> 1` = upper bound). Telemetry-only
+      (`dmb=` is not a sizing signal; see
+      [Governing Containers](containers.md#what-is-not-covered-and-known-gaps)).
   - **Short runs (`< 400 ms`):** Runs shorter than 400 ms (`MIN_MEM_EVIDENCE_MS`) are excluded from
     the fit points because the 200 ms memory sampler can miss their peak; if a short run still
     records a high peak, it remains subject to the floor invariant.

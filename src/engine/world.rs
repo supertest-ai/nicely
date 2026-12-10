@@ -231,6 +231,12 @@ pub struct TaskState {
     /// Maximum positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_peak_mb: Option<u64>,
+    /// Baseline Linux daemon cgroup `memory.stat` `anon` (MB) when this `--unmeasured` task started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_base_mb: Option<u64>,
+    /// Maximum positive delta (MB) of Linux daemon cgroup `memory.stat` `anon` over this `--unmeasured` task's window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_peak_mb: Option<u64>,
     /// Maximum number of concurrent running `--unmeasured` tasks seen during this task's window.
     #[serde(default)]
     pub daemon_shared_max: usize,
@@ -507,6 +513,8 @@ pub struct MachineFacts {
     pub container_vm_mem_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_mb: Option<u64>,
     pub mem_pressure: bool,
     pub pressure_label: String,
     pub load1: f64,
@@ -527,6 +535,7 @@ impl MachineFacts {
             mem_ceiling_mb: None,
             container_vm_mem_mb: None,
             daemon_mem_mb: None,
+            daemon_anon_mb: None,
             mem_pressure: false,
             pressure_label: "normal".into(),
             load1: 0.0,
@@ -571,7 +580,7 @@ pub struct WorldDelta {
     pub taken_for_routing: Vec<(LeaseId, TakePurpose, usize)>,
     pub arrived_tasks: Vec<TaskId>,
     pub probe_container_vm: Option<OpId>,
-    pub daemon_stats: Vec<(ConnId, u64, usize)>,
+    pub daemon_stats: Vec<(ConnId, u64, usize, Option<u64>)>,
     pub oom_events: Vec<(TaskId, usize, usize, usize)>,
 }
 
@@ -1212,6 +1221,8 @@ impl WorldState {
                         container_left_running: false,
                         daemon_base_mb: None,
                         daemon_peak_mb: None,
+                        daemon_anon_base_mb: None,
+                        daemon_anon_peak_mb: None,
                         daemon_shared_max: 0,
                         wait,
                         last_blocked: None,
@@ -1248,9 +1259,12 @@ impl WorldState {
                     if t.want.unmeasured
                         && let Some(peak_mb) = t.daemon_peak_mb
                     {
-                        delta
-                            .daemon_stats
-                            .push((t.conn, peak_mb, t.daemon_shared_max.max(1)));
+                        delta.daemon_stats.push((
+                            t.conn,
+                            peak_mb,
+                            t.daemon_shared_max.max(1),
+                            t.daemon_anon_peak_mb,
+                        ));
                     }
                 } else {
                     self.dropped_results += 1;
@@ -1620,7 +1634,8 @@ impl WorldState {
         }
         self.machine.mem_pressure = sample.mem_pressure;
         self.machine.daemon_mem_mb = sample.daemon_mem_mb;
-        if let Some(cur_mb) = sample.daemon_mem_mb {
+        self.machine.daemon_anon_mb = sample.daemon_anon_mb;
+        if sample.daemon_mem_mb.is_some() || sample.daemon_anon_mb.is_some() {
             let active_unmeasured = self
                 .tasks
                 .values()
@@ -1629,10 +1644,18 @@ impl WorldState {
             if active_unmeasured > 0 {
                 for t in self.tasks.values_mut() {
                     if t.grant.is_some() && !t.done && t.want.unmeasured {
-                        let base = *t.daemon_base_mb.get_or_insert(cur_mb);
-                        let delta_mb = cur_mb.saturating_sub(base);
-                        t.daemon_peak_mb =
-                            Some(t.daemon_peak_mb.map_or(delta_mb, |p| p.max(delta_mb)));
+                        if let Some(cur_mb) = sample.daemon_mem_mb {
+                            let base = *t.daemon_base_mb.get_or_insert(cur_mb);
+                            let delta_mb = cur_mb.saturating_sub(base);
+                            t.daemon_peak_mb =
+                                Some(t.daemon_peak_mb.map_or(delta_mb, |p| p.max(delta_mb)));
+                        }
+                        if let Some(cur_anon_mb) = sample.daemon_anon_mb {
+                            let base = *t.daemon_anon_base_mb.get_or_insert(cur_anon_mb);
+                            let delta_mb = cur_anon_mb.saturating_sub(base);
+                            t.daemon_anon_peak_mb =
+                                Some(t.daemon_anon_peak_mb.map_or(delta_mb, |p| p.max(delta_mb)));
+                        }
                         t.daemon_shared_max = t.daemon_shared_max.max(active_unmeasured);
                     }
                 }
