@@ -186,16 +186,27 @@ impl SizingProposal {
     }
 }
 
-/// Returns whether the wrapper should emit the one-run advisory probe on stderr at exit.
+pub(crate) struct ProbeGate {
+    pub governed: bool,
+    pub probe_disabled: bool,
+    pub provisional: bool,
+    pub unmeasured: bool,
+    pub any_sizing_declared: bool,
+    pub has_named_key: bool,
+    pub had_measured_history: bool,
+}
+
+/// Returns whether the wrapper should emit the one-run sizing proposal on stderr at exit.
 ///
-/// Fires for `--provisional` runs and for undeclared, history-less keys; never for `--unmeasured`.
-pub(crate) fn should_probe(
-    provisional: bool,
-    unmeasured: bool,
-    any_sizing_declared: bool,
-    had_measured_history: bool,
-) -> bool {
-    !unmeasured && (provisional || (!any_sizing_declared && !had_measured_history))
+/// Requires a governed run (`governed`), not `--unmeasured`, and not silenced by `NICELY_PROBE=0`.
+/// Fires for `--provisional` runs and for undeclared, history-less named keys (`--key` or
+/// `MOON_TARGET`).
+pub(crate) fn should_probe(gate: ProbeGate) -> bool {
+    gate.governed
+        && !gate.probe_disabled
+        && !gate.unmeasured
+        && (gate.provisional
+            || (!gate.any_sizing_declared && gate.has_named_key && !gate.had_measured_history))
 }
 
 fn token_basename(tok: &str) -> &str {

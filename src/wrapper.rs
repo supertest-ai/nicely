@@ -281,11 +281,12 @@ struct TaskOptions {
     /// granted its declaration at its whole width, and its history sizes nothing.
     #[arg(long)]
     unmeasured: bool,
-    /// Marks a declaration as unmeasured guesswork: uses conservative defaults when omitted with
-    /// no history and prints a one-run advisory sizing proposal on stderr at exit.
+    /// Marks a declaration as an initial estimate (distinct from `--unmeasured`, which takes
+    /// precedence if both are set): uses conservative defaults when governed with no prior
+    /// measured history and prints a one-run sizing proposal on stderr at exit.
     #[arg(long)]
     provisional: bool,
-    /// Emits the one-run advisory sizing proposal as a single compact JSON line on stderr.
+    /// Emits the one-run sizing proposal as a single compact JSON line on stderr.
     #[arg(long)]
     probe_json: bool,
     #[arg(last = true, required = true)]
@@ -391,7 +392,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // `--container-mem` also counts as declared memory when the server folds it into the host booking.
     let client_mem_declared = want.mem_fixed + want.mem_per_worker > 0;
     // Ungoverned width: --off-cpus when given (capped at the machine), else the ceiling.
-    let mut off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
+    let off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
     let key = options.key;
     let cmd = &options.command;
     if !crate::config::current().0 {
@@ -399,20 +400,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     let unmeasured = options.unmeasured;
     let provisional = options.provisional;
+    let probe_disabled = std::env::var("NICELY_PROBE").as_deref() == Ok("0");
     let probe_json = options.probe_json || std::env::var("NICELY_PROBE_JSON").as_deref() == Ok("1");
     let any_sizing_declared = options.cpus.is_some()
         || options.mem_fixed.is_some()
         || options.mem_per_worker.is_some()
         || options.container_mem.is_some()
         || options.container_mem_per_worker.is_some();
-    if provisional && options.cpus.is_none() {
-        let (pmin, pmax) = PROVISIONAL_DEFAULT_CPUS.resolve(machine_cpus);
-        want.cpu_min = pmin;
-        want.cpu_max = pmax.min(machine_cpus.max(1));
-        if options.off_cpus.is_none() {
-            off_cpus = want.cpu_max.min(machine_cpus);
-        }
-    }
     if unmeasured {
         want.cpu_min = want.cpu_max;
     }
@@ -420,6 +414,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // CMD, which may be older versions that read only NICELY. (No threads yet.)
     unsafe { std::env::set_var("NICELY", "1") };
     let moon_target = std::env::var("MOON_TARGET").ok();
+    let has_named_key = key.is_some() || moon_target.as_deref().is_some_and(|t| !t.is_empty());
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
     let run_label = labels::run_label(
         std::env::var("NICELY_LABEL").ok().as_deref(),
@@ -438,7 +433,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let had_measured_history = !measured.is_empty();
     let hist_cap = history::cap(&measured);
+    // Keep unmutated declared/fallback wants so a no-server fallback does not apply --provisional
+    // defaults. When both --provisional and --unmeasured are passed, --unmeasured wins.
     let declared = want;
+    let (fallback_want, _) = sized(declared, &measured, container_mem_declared);
+    if provisional && !unmeasured && options.cpus.is_none() {
+        let (pmin, pmax) = PROVISIONAL_DEFAULT_CPUS.resolve(machine_cpus);
+        want.cpu_min = pmin;
+        want.cpu_max = pmax.min(machine_cpus.max(1));
+    }
     let hist_mb;
     (want, hist_mb) = sized(want, &measured, container_mem_declared);
     if provisional && !unmeasured && !client_mem_declared && hist_mb.is_none() {
@@ -609,7 +612,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 target.display(),
             );
             let (grant, cmem_host_mb) = fallback_grant(
-                &want,
+                &fallback_want,
                 &declared,
                 container_mem_mb,
                 container_mem_per_worker_mb,
@@ -985,12 +988,15 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             daemon_shared,
         },
     );
-    if crate::probe::should_probe(
+    if crate::probe::should_probe(crate::probe::ProbeGate {
+        governed,
+        probe_disabled,
         provisional,
         unmeasured,
         any_sizing_declared,
+        has_named_key,
         had_measured_history,
-    ) {
+    }) {
         let platform = if cfg!(target_os = "macos") {
             crate::probe::ProbePlatform::MacOs
         } else if sliced {

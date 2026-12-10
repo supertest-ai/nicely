@@ -958,6 +958,8 @@ fn sizing_probe_prints_text_and_json_on_stderr_and_respects_gates() {
     );
 
     // 8. No-server fallback (stream.is_none()): neither probes nor mutates --provisional defaults.
+    //    Point NICELY_PARENT at a missing socket so connect fails immediately without waiting on
+    //    autostart or supervisor grace.
     let no_srv = Command::new(NICELY)
         .args([
             "--provisional",
@@ -969,14 +971,12 @@ fn sizing_probe_prints_text_and_json_on_stderr_and_respects_gates() {
             "{mem}",
         ])
         .env("NICELY", "1")
-        .env("NICELY_SUPERVISED", "1")
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("XDG_STATE_HOME", &e.dir)
         .env("XDG_RUNTIME_DIR", &e.dir)
-        .env("NICELY_SOCK", e.dir.join("missing.sock"))
+        .env("NICELY_PARENT", e.dir.join("missing.sock"))
         .env("NICELY_CGROUP", "0")
         .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_PARENT")
         .env_remove("NICELY_GROUP")
         .env_remove("MOON_TARGET")
         .output()
