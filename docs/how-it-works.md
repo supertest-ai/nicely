@@ -325,8 +325,12 @@ In `easy` and `group` modes, tasks start in queue order as long as their minimum
      makes the head run longer).
    - **`unused`:** fits inside capacity the head could not use even at its widest (safe for younger
      runs too).
-3. Only the single head holds a reservation. Running tasks with unknown end times count as finishing
-   one at a time (overdue tasks first, then tasks with no history in arrival order).
+3. Only the single head holds a reservation. Running tasks with no duration history count as
+   finishing one at a time in arrival order (blocking on-time backfill). A running task that has
+   overrun its duration estimate also finishes one at a time, projected at a bounded 10 s overrun
+   horizon (`now + 10 s`)—unless it has already sent `DONE` or was itself backfilled while the head
+   was queued—so short tasks behind the head can still backfill on time without delaying the head by
+   more than 10 s when the overrunning task ends.
 
 ### When waiting cannot help the head
 
