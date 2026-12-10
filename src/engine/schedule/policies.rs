@@ -310,22 +310,26 @@ pub(super) fn plan_easy_walk(
             mem_mb: usize,
             cmem_mb: usize,
         }
+        // Disable synthetic overrun projection for this head whenever any overrunning task has
+        // already sent DONE (awaiting EOF) or was itself backfilled while this head was queued.
+        // Reverting all `r.order == 0` tasks uniformly to baseline `(eff_order = 0, at = None)`
+        // prevents relative-order inversions against older overruns, long future completions, or
+        // unknown-duration tasks, and prevents chained backfill overruns behind a long overrun.
+        let suppress_overrun_horizon = running_ends_base.iter().any(|r| {
+            r.order == 0
+                && (r.done
+                    || r.backfill_start_mono_ms
+                        .is_some_and(|st| st >= head_arrival_mono_ms))
+        });
         let build_timeline = |honour: bool| {
             let overrun_at = now.saturating_add(OVERRUN_SHADOW_HORIZON_MS);
             let mut ends: Vec<TimelineEnd> = running_ends_base
                 .iter()
                 .map(|r| {
-                    // Project an overrun task onto the bounded horizon only while it is still
-                    // running (not after DONE awaiting EOF) and only if it was not itself
-                    // backfilled while this head was already queued (preventing chained
-                    // backfill overruns from pushing the head out repeatedly).
-                    let backfilled_after_head = r
-                        .backfill_start_mono_ms
-                        .is_some_and(|st| st >= head_arrival_mono_ms);
-                    let is_overrun = r.order == 0 && !r.done && !backfilled_after_head;
+                    let is_overrun = !suppress_overrun_horizon && r.order == 0;
                     let (eff_order, projected_at) = if honour && r.past_head == Some(head) {
                         (
-                            4u8,
+                            3u8,
                             if is_overrun {
                                 Some(overrun_at)
                             } else {
@@ -334,14 +338,6 @@ pub(super) fn plan_easy_walk(
                         )
                     } else if is_overrun {
                         (1u8, Some(overrun_at))
-                    } else if r.order == 0 && !r.done {
-                        // Active overrunning backfill excluded from the bounded horizon: sort
-                        // after active overruns and known future completions (eff_order = 1),
-                        // but before unknown-duration tasks (eff_order = 3), with at = None so
-                        // it neither invents phantom spare capacity nor opens another horizon.
-                        (2u8, None)
-                    } else if r.order == 2 {
-                        (3u8, None)
                     } else {
                         (r.order, r.end_mono_ms.filter(|&e| e > now))
                     };

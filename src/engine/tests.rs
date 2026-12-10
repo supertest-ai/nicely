@@ -8349,6 +8349,162 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
             vec![ConnId(3)],
             "{sched:?}: H must start immediately once F and B exit"
         );
+
+        // Case D: Pool = 9 CPUs. F1 (2 CPUs, est 20s) and F2 (3 CPUs, est 1000s) start at t=0
+        // (free = 4). At t=10s, H (6 CPUs) queues, B (2 CPUs, est 10s) backfills OnTime (free=2),
+        // C (4 CPUs, est 980s) and U (1 CPU, est 0) queue behind H. At t=20s, F1 exits on time
+        // while B is 5ms past its estimate (`end <= now`). B must sort ahead of F2 (eff_order=0,
+        // at=None) so neither C (on-time behind F2) nor U (phantom spare from F2) is admitted,
+        // and H starts immediately when B exits 5ms later.
+        let mut cfg4 = EngineConfig::new(9, 8_000);
+        cfg4.sched = sched;
+        cfg4.reserve = 0;
+        let mut s4 = EngineState::new(cfg4, 1_700_000_000_000);
+        let mut seq4 = 0u64;
+
+        let mut f1 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut f1 {
+            w.task = "f1".into();
+            w.group = "g-f1".into();
+            w.est_ms = 20_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s4, &mut seq4, 0, ConnId(1), f1)),
+            vec![ConnId(1)]
+        );
+
+        let mut f2 = want_frame_mem(3, 3, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut f2 {
+            w.task = "f2".into();
+            w.group = "g-f2".into();
+            w.est_ms = 1_000_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s4, &mut seq4, 0, ConnId(2), f2)),
+            vec![ConnId(2)]
+        );
+
+        let mut head4 = want_frame_mem(6, 6, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head4 {
+            w.task = "head4".into();
+            w.group = "g-head4".into();
+            w.est_ms = 60_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s4, &mut seq4, 10_000, ConnId(3), head4)).is_empty()
+        );
+
+        let mut b4 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b4 {
+            w.task = "b4".into();
+            w.group = "g-b4".into();
+            w.est_ms = 10_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s4, &mut seq4, 10_000, ConnId(4), b4)),
+            vec![ConnId(4)]
+        );
+
+        let mut c4 = want_frame_mem(4, 4, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut c4 {
+            w.task = "c4".into();
+            w.group = "g-c4".into();
+            w.est_ms = 980_000;
+        }
+        assert!(granted_conns(&request_at(&mut s4, &mut seq4, 10_000, ConnId(5), c4)).is_empty());
+
+        let mut u4 = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut u4 {
+            w.task = "u4".into();
+            w.group = "g-u4".into();
+            w.est_ms = 0;
+        }
+        assert!(granted_conns(&request_at(&mut s4, &mut seq4, 10_000, ConnId(6), u4)).is_empty());
+
+        // F1 exits at t=20_000 while B is overdue (`end = 20_000 <= 20_000`): neither C nor U
+        // may backfill on F2's 1000s completion or phantom spare.
+        assert!(
+            granted_conns(&finish_task_at(&mut s4, &mut seq4, 20_000, ConnId(1))).is_empty(),
+            "{sched:?}: overdue backfill B must block C and U ahead of long future task F2"
+        );
+        assert_eq!(
+            granted_conns(&finish_task_at(&mut s4, &mut seq4, 20_005, ConnId(4))),
+            vec![ConnId(3)],
+            "{sched:?}: H must start immediately when B closes 5ms later"
+        );
+
+        // Case E: Pool = 6 CPUs. O (2 CPUs, est 10s, runs long) and X (2 CPUs, est 20s) start at
+        // t=0. At t=15s, H (4 CPUs) queues and B1 (2 CPUs, est 5s) backfills OnTime. At t=16s, X
+        // exits (2 CPUs free). At t=21s, B1 overruns while O is still active: O must NOT reopen a
+        // fresh 10s horizon for B2 (2 CPUs, est 5s), so H starts when B1 exits at t=22s instead of
+        // starving behind chained backfills B1 -> B2 -> B3.
+        let mut cfg5 = EngineConfig::new(6, 8_000);
+        cfg5.sched = sched;
+        cfg5.reserve = 0;
+        let mut s5 = EngineState::new(cfg5, 1_700_000_000_000);
+        let mut seq5 = 0u64;
+
+        let mut o5 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut o5 {
+            w.task = "o5".into();
+            w.group = "g-o5".into();
+            w.est_ms = 10_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s5, &mut seq5, 0, ConnId(1), o5)),
+            vec![ConnId(1)]
+        );
+
+        let mut x5 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut x5 {
+            w.task = "x5".into();
+            w.group = "g-x5".into();
+            w.est_ms = 20_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s5, &mut seq5, 0, ConnId(2), x5)),
+            vec![ConnId(2)]
+        );
+
+        let mut head5 = want_frame_mem(4, 4, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head5 {
+            w.task = "head5".into();
+            w.group = "g-head5".into();
+            w.est_ms = 60_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s5, &mut seq5, 15_000, ConnId(3), head5)).is_empty()
+        );
+
+        let mut b1_5 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b1_5 {
+            w.task = "b1_5".into();
+            w.group = "g-b1_5".into();
+            w.est_ms = 5_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s5, &mut seq5, 15_000, ConnId(4), b1_5)),
+            vec![ConnId(4)]
+        );
+
+        assert!(granted_conns(&finish_task_at(&mut s5, &mut seq5, 16_000, ConnId(2))).is_empty());
+
+        let mut b2_5 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b2_5 {
+            w.task = "b2_5".into();
+            w.group = "g-b2_5".into();
+            w.est_ms = 5_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s5, &mut seq5, 21_000, ConnId(5), b2_5)).is_empty(),
+            "{sched:?}: overrunning backfill B1 must suppress O's overrun horizon so B2 cannot chain"
+        );
+
+        assert_eq!(
+            granted_conns(&finish_task_at(&mut s5, &mut seq5, 22_000, ConnId(4))),
+            vec![ConnId(3)],
+            "{sched:?}: H must start immediately once B1 exits"
+        );
     }
 }
 
