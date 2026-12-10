@@ -324,9 +324,12 @@ terminal's named palette so light and dark themes both read cleanly.
 |---|---|
 | `↑` / `k`, `↓` / `j` | Move selection across visible running and queued tasks |
 | `Enter` | Toggle the detail modal for the selected task (PID, PGID, enforcement mode, history, CPU now · peak · mean against the grant, current and peak memory, daemon memory for `--unmeasured` tasks, task ID, thread ID, blocking reason) |
-| `Esc` | Close the detail modal |
+| `Esc` | Close the detail modal, or unzoom the focused pane |
+| `Tab` / `Shift-Tab` | Move focus across visible panes (`Runs`, `Running`, `Queue`, `Events`) |
+| `z` | Zoom the focused pane to full screen, or restore the previous layout |
+| `e` | Cycle the `Events` pane (`wide` → `narrow` → `hidden` → `wide`) |
 | `1` / `2` / `3` / `4` | Toggle the `Runs`, `Running`, `Queue`, and `Events` panes |
-| `0` | Show all panes |
+| `0` | Show all panes (resets `Events` to wide and exits zoom) |
 | `q` / `Ctrl-C` | Quit |
 
 ### `nicely status [--brief|--json]`

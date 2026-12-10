@@ -173,6 +173,33 @@ fn top_shows_the_live_server_at_every_size() {
     ] {
         assert!(s.contains(want), "{want:?} missing from\n{s}");
     }
+
+    // Initial layout overrides via NICELY_TEST_TOP work end-to-end against a real server.
+    let hidden = e
+        .nicely(&["top"])
+        .env("NICELY_TEST_TOP", "160x40,events=hidden")
+        .output()
+        .unwrap();
+    assert!(hidden.status.success());
+    let hidden = String::from_utf8(hidden.stdout).unwrap();
+    assert!(
+        !hidden.lines().skip(3).any(|l| l.contains("Events")),
+        "events=hidden should omit Events pane:\n{hidden}"
+    );
+    assert!(hidden.contains("web:e2e"), "{hidden}");
+
+    let zoomed = e
+        .nicely(&["top"])
+        .env("NICELY_TEST_TOP", "80x24,zoom=queue")
+        .output()
+        .unwrap();
+    assert!(zoomed.status.success());
+    let zoomed = String::from_utf8(zoomed.stdout).unwrap();
+    assert!(zoomed.contains("api:test"), "{zoomed}");
+    assert!(
+        !zoomed.lines().skip(3).any(|l| l.contains("Running")),
+        "zoom=queue should omit Running pane:\n{zoomed}"
+    );
 }
 
 #[test]

@@ -4,12 +4,15 @@
 //! The layout adapts to the terminal: a header of machine load (CPU and memory bars), then runs,
 //! running tasks, the queue and recent events. Each section gets at least one row when it fits,
 //! spare rows fill `Running` first, then whichever of `Runs`/`Queue` has the most still hidden,
-//! and `Events` takes whatever is left; `1`–`4` toggle individual panes (`0` restores all).
+//! and `Events` takes whatever is left; `1`–`4` toggle individual panes (`0` restores all), `e`
+//! cycles `Events` (wide → narrow → hidden), `Tab` moves pane focus, and `z` zooms the focused
+//! pane to full screen.
 //! Columns drop by rank as width runs out, and a small pane gets a one-line header and no column
 //! headers. Colours are the terminal's named ones, so its own theme (light or dark) picks the
 //! shades.
 use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur, start_text};
 use ratatui::Frame;
+#[cfg(any(debug_assertions, test))]
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -32,6 +35,25 @@ const GOOD: Color = Color::Green;
 const WARN: Color = Color::Yellow;
 const BAD: Color = Color::Red;
 
+/// Width/visibility state for the Events pane, cycled with `e`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EventsMode {
+    #[default]
+    Wide,
+    Narrow,
+    Hidden,
+}
+
+impl EventsMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Wide => Self::Narrow,
+            Self::Narrow => Self::Hidden,
+            Self::Hidden => Self::Wide,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct App {
     pub sock: String,
@@ -45,8 +67,14 @@ pub struct App {
     /// The selected task (running or queued) and whether its detail is open.
     pub selected: Option<u64>,
     pub detail: bool,
-    /// Panes hidden by the user (indexed by `Sec as usize`).
-    pub hidden: [bool; 4],
+    /// Non-Events panes hidden by the user (indexed by `Sec as usize`; Events uses `events_mode`).
+    pub hidden: [bool; 3],
+    /// Events pane layout mode (wide, narrow, or hidden).
+    pub events_mode: EventsMode,
+    /// Currently focused pane (marked in its title; target of `z` zoom).
+    pub focused: Sec,
+    /// Whether the focused pane is zoomed to fill the body.
+    pub zoomed: bool,
     /// Why there is no snapshot (no server, lost connection).
     pub down: Option<String>,
 }
@@ -63,28 +91,132 @@ impl App {
     }
 
     fn is_hidden(&self, s: Sec) -> bool {
-        self.hidden[s as usize]
+        match s {
+            Sec::Events => self.events_mode == EventsMode::Hidden,
+            _ => self.hidden[s as usize],
+        }
     }
 
-    fn toggle(&mut self, s: Sec) {
-        self.hidden[s as usize] = !self.hidden[s as usize];
+    fn is_visible(&self, s: Sec) -> bool {
+        if self.zoomed {
+            self.focused == s && !self.is_hidden(s)
+        } else {
+            !self.is_hidden(s)
+        }
+    }
+
+    fn drop_invisible_selection(&mut self) {
         if self.selected.is_some_and(|id| !self.ids().contains(&id)) {
             (self.selected, self.detail) = (None, false);
         }
     }
 
+    fn reconcile_focus(&mut self, newly_shown: Option<Sec>) {
+        if let Some(s) = newly_shown
+            && !self.is_hidden(s)
+        {
+            self.focused = s;
+            return;
+        }
+        if self.is_hidden(self.focused) {
+            self.zoomed = false;
+            let start = self.focused as usize;
+            if let Some(next) = (1..=Sec::ALL.len())
+                .map(|step| Sec::ALL[(start + step) % Sec::ALL.len()])
+                .find(|&s| !self.is_hidden(s))
+            {
+                self.focused = next;
+            }
+        }
+    }
+
+    fn toggle(&mut self, s: Sec) {
+        let was_all_hidden = Sec::ALL.into_iter().all(|sec| self.is_hidden(sec));
+        if s == Sec::Events {
+            self.events_mode = if self.is_hidden(Sec::Events) {
+                EventsMode::Wide
+            } else {
+                EventsMode::Hidden
+            };
+        } else {
+            self.hidden[s as usize] = !self.hidden[s as usize];
+        }
+        self.reconcile_focus(was_all_hidden.then_some(s));
+        self.drop_invisible_selection();
+    }
+
+    fn cycle_events(&mut self) {
+        let was_all_hidden = Sec::ALL.into_iter().all(|sec| self.is_hidden(sec));
+        self.events_mode = self.events_mode.next();
+        self.reconcile_focus(was_all_hidden.then_some(Sec::Events));
+        self.drop_invisible_selection();
+    }
+
+    fn focus_step(&mut self, dir: isize) {
+        let len = Sec::ALL.len() as isize;
+        let start = self.focused as isize;
+        for step in 1..=len {
+            let idx = (start + dir * step).rem_euclid(len) as usize;
+            let candidate = Sec::ALL[idx];
+            if !self.is_hidden(candidate) {
+                self.focused = candidate;
+                self.drop_invisible_selection();
+                return;
+            }
+        }
+    }
+
+    fn toggle_zoom(&mut self) {
+        if self.zoomed {
+            self.zoomed = false;
+        } else if !self.is_hidden(self.focused) {
+            self.zoomed = true;
+            self.drop_invisible_selection();
+        }
+    }
+
     fn show_all(&mut self) {
-        self.hidden = [false; 4];
+        self.hidden = [false; 3];
+        self.events_mode = EventsMode::Wide;
+        self.zoomed = false;
+    }
+
+    fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        match code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => return true,
+            KeyCode::Esc => {
+                if self.detail {
+                    self.detail = false;
+                } else if self.zoomed {
+                    self.zoomed = false;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::Enter => self.detail = !self.detail && self.selected.is_some(),
+            KeyCode::Tab => self.focus_step(1),
+            KeyCode::BackTab => self.focus_step(-1),
+            KeyCode::Char('e') => self.cycle_events(),
+            KeyCode::Char('z') => self.toggle_zoom(),
+            KeyCode::Char('1') => self.toggle(Sec::Runs),
+            KeyCode::Char('2') => self.toggle(Sec::Running),
+            KeyCode::Char('3') => self.toggle(Sec::Queue),
+            KeyCode::Char('4') => self.toggle(Sec::Events),
+            KeyCode::Char('0') => self.show_all(),
+            _ => {}
+        }
+        false
     }
 
     /// Running tasks, then queued ones (from visible panes): what ↑/↓ moves over.
     fn ids(&self) -> Vec<u64> {
         self.snap.as_ref().map_or_else(Vec::new, |s| {
             let mut out = Vec::new();
-            if !self.is_hidden(Sec::Running) {
+            if self.is_visible(Sec::Running) {
                 out.extend(s.running.iter().map(|t| t.id));
             }
-            if !self.is_hidden(Sec::Queue) {
+            if self.is_visible(Sec::Queue) {
                 out.extend(s.queue.iter().map(|t| t.id));
             }
             out
@@ -258,6 +390,7 @@ fn clip(s: &str, w: usize) -> String {
 }
 
 /// Text of a drawn screen, one line per row, trailing spaces trimmed.
+#[cfg(any(debug_assertions, test))]
 fn dump(buf: &Buffer) -> String {
     (0..buf.area.height)
         .map(|y| {
@@ -529,12 +662,25 @@ fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
         .filter(|&sec| app.is_hidden(sec))
         .map(Sec::key_label)
         .collect();
-    let keys_full = if hidden_labels.is_empty() {
-        "1-4 panes  ↑↓ select  ⏎ details  q quit"
+    let (keys_full, keys_med, keys_short) = if app.zoomed {
+        (
+            "z unzoom  tab focus  1-4 panes  e events  ↑↓ select  ⏎ details  q quit",
+            "z unzoom  tab focus  e events  q quit",
+            "z unzoom  q quit",
+        )
+    } else if hidden_labels.is_empty() {
+        (
+            "1-4 panes  e events  tab focus  z zoom  ↑↓ select  ⏎ details  q quit",
+            "1-4 panes  e events  tab focus  z zoom  q quit",
+            "1-4 panes  q quit",
+        )
     } else {
-        "0 all  1-4 panes  ↑↓ select  ⏎ details  q quit"
+        (
+            "0 all  1-4 panes  e events  tab focus  z zoom  ↑↓ select  ⏎ details  q quit",
+            "0 all  1-4  e events  tab/z  q quit",
+            "1-4 panes  q quit",
+        )
     };
-    let keys_short = "1-4 panes  q quit";
 
     // Priority 0: brand + version + scheduler. Lower rank survives narrower panes.
     let mut brand = vec![Span::styled("nicely", Style::new().fg(OURS).bold())];
@@ -559,6 +705,15 @@ fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
         };
         parts.push((1, vec![Span::styled(note, Style::new().fg(WARN))]));
     }
+    if app.zoomed {
+        parts.push((
+            1,
+            vec![Span::styled(
+                format!("zoom: {}", app.focused.key_label()),
+                Style::new().fg(WARN),
+            )],
+        ));
+    }
     if !hidden_labels.is_empty() {
         parts.push((
             1,
@@ -576,9 +731,31 @@ fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
     }
 
     let brand_w = Line::from(parts[0].1.clone()).width();
-    let chosen_keys = [keys_full, keys_short]
+    let must_w = Line::from(
+        parts
+            .iter()
+            .filter(|(rank, _)| *rank <= 1)
+            .enumerate()
+            .flat_map(|(i, (_, spans))| {
+                let mut out = Vec::new();
+                if i > 0 {
+                    out.push(Span::raw(" · "));
+                }
+                out.extend(spans.iter().cloned());
+                out
+            })
+            .collect::<Vec<_>>(),
+    )
+    .width();
+    let candidates = [keys_full, keys_med, keys_short];
+    let chosen_keys = candidates
         .into_iter()
-        .find(|k| (w as usize) >= brand_w + width(k) + 2);
+        .find(|k| (w as usize) >= must_w + width(k) + 2)
+        .or_else(|| {
+            candidates
+                .into_iter()
+                .find(|k| (w as usize) >= brand_w + width(k) + 2)
+        });
     let left_budget = match chosen_keys {
         Some(k) => (w as usize).saturating_sub(width(k) + 2),
         None => w as usize,
@@ -790,12 +967,22 @@ fn widest<'a>(items: impl Iterator<Item = &'a str>) -> u16 {
     items.map(width).max().unwrap_or(0).min(u16::MAX as usize) as u16
 }
 
-/// "Running 2 ───── note ─": a section's title, count and note over a rule.
-fn heading(title: &str, count: String, note: Vec<Span<'static>>, w: u16) -> Line<'static> {
-    let mut spans = vec![Span::styled(
+/// "▸ Running 2 ───── note ─": a section's title, count and note over a rule.
+fn heading(
+    title: &str,
+    count: String,
+    note: Vec<Span<'static>>,
+    focused: bool,
+    w: u16,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    if focused {
+        spans.push(Span::styled("▸ ", Style::new().fg(OURS).bold()));
+    }
+    spans.push(Span::styled(
         title.to_string(),
         Style::new().fg(OURS).bold(),
-    )];
+    ));
     if !count.is_empty() {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(count, Style::new().bold()));
@@ -806,9 +993,14 @@ fn heading(title: &str, count: String, note: Vec<Span<'static>>, w: u16) -> Line
     }
     let used = Line::from(spans.clone()).width();
     if (w as usize) > used + 1 {
+        let rule_style = if focused {
+            Style::new().fg(OURS)
+        } else {
+            dim()
+        };
         spans.push(Span::styled(
             format!(" {}", "─".repeat(w as usize - used - 1)),
-            dim(),
+            rule_style,
         ));
     }
     Line::from(spans)
@@ -823,9 +1015,11 @@ fn run_name(s: &Snapshot, label: &str, group: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Sec {
+/// A pane in `nicely top`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sec {
     Runs = 0,
+    #[default]
     Running = 1,
     Queue = 2,
     Events = 3,
@@ -891,18 +1085,6 @@ pub fn render(f: &mut Frame, app: &App) {
     .areas(area);
     f.render_widget(Paragraph::new(head), top);
 
-    // A wide screen gives events a column of their own beside the tasks (unless Events is hidden).
-    let (body, beside) = if w >= 150 && !app.is_hidden(Sec::Events) {
-        let [main, _, ev] = Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Length(2),
-            Constraint::Length((w / 5 * 2).min(100)),
-        ])
-        .areas(body);
-        (main, Some(ev))
-    } else {
-        (body, None)
-    };
     let rows = |s: Sec| {
         match s {
             Sec::Runs => snap.runs.len(),
@@ -913,6 +1095,36 @@ pub fn render(f: &mut Frame, app: &App) {
         .min(u16::MAX as usize) as u16
     };
     let col_head = |s: Sec| u16::from(!compact && s != Sec::Events && rows(s) > 0);
+
+    if app.zoomed && !app.is_hidden(app.focused) {
+        if body.height > 0 {
+            section(f, app, snap, app.focused, body, col_head(app.focused) == 1);
+        }
+        if app.detail
+            && let Some(t) = app.selected.and_then(|id| app.task(id))
+        {
+            detail(f, t);
+        }
+        return;
+    }
+
+    // A wide screen gives events a column of their own beside the tasks (unless Events is hidden).
+    let (body, beside) = if w >= 150 && !app.is_hidden(Sec::Events) {
+        let ev_w = match app.events_mode {
+            EventsMode::Wide => (w / 5 * 2).min(100),
+            EventsMode::Narrow => (w / 5).clamp(24, 48),
+            EventsMode::Hidden => unreachable!(),
+        };
+        let [main, _, ev] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(2),
+            Constraint::Length(ev_w),
+        ])
+        .areas(body);
+        (main, Some(ev))
+    } else {
+        (body, None)
+    };
     let need = |s: Sec| {
         let base = 1 + col_head(s) + gap;
         (base + rows(s).min(1), base.saturating_add(rows(s)))
@@ -946,7 +1158,8 @@ pub fn render(f: &mut Frame, app: &App) {
             got
         })
         .collect();
-    // Show every running task before giving spare rows to Queue/Runs; Events take whatever is left.
+    // Show every running task before giving spare rows to Queue/Runs; Events take whatever is left
+    // when wide, or stay at one row when narrow in stacked layout.
     let caps = |keep: fn(Sec) -> bool| -> Vec<u16> {
         order
             .iter()
@@ -960,7 +1173,9 @@ pub fn render(f: &mut Frame, app: &App) {
         &mut heights,
         &caps(|s| matches!(s, Sec::Runs | Sec::Queue)),
     );
-    distribute(&mut left, &mut heights, &caps(|s| s == Sec::Events));
+    if app.events_mode == EventsMode::Wide {
+        distribute(&mut left, &mut heights, &caps(|s| s == Sec::Events));
+    }
     let height = |s: Sec| order.iter().position(|o| *o == s).map_or(0, |i| heights[i]);
     let shown: Vec<Sec> = Sec::ALL
         .into_iter()
@@ -1024,14 +1239,14 @@ fn section(f: &mut Frame, app: &App, snap: &Snapshot, s: Sec, r: Rect, col_head:
             let note = match &snap.head {
                 Some(h) => match h.reservation_in_s {
                     // Overdue: the running tasks it waits for have outrun their history.
-                    Some(r) if r < 0.5 => Span::styled("head due now", Style::new().fg(WARN)),
-                    Some(r) => Span::styled(format!("head reserved in {}", dur(r)), dim()),
-                    None => Span::styled("head: no estimate yet", dim()),
+                    Some(r) if r < 0.5 => vec![Span::styled("head due now", Style::new().fg(WARN))],
+                    Some(r) => vec![Span::styled(format!("head reserved in {}", dur(r)), dim())],
+                    None => vec![Span::styled("head: no estimate yet", dim())],
                 },
-                None if snap.queue.is_empty() => Span::styled("empty", dim()),
-                None => Span::raw(""),
+                None if snap.queue.is_empty() => vec![Span::styled("empty", dim())],
+                None => vec![],
             };
-            ("Queue", of(snap.queue.len()), vec![note])
+            ("Queue", of(snap.queue.len()), note)
         }
         Sec::Events => (
             "Events",
@@ -1043,8 +1258,23 @@ fn section(f: &mut Frame, app: &App, snap: &Snapshot, s: Sec, r: Rect, col_head:
             },
         ),
     };
+    let mut note = note;
+    if app.zoomed {
+        if !note.is_empty() {
+            note.push(Span::styled(" · ", dim()));
+        }
+        note.push(Span::styled("zoom", Style::new().fg(OURS)));
+    } else if s == Sec::Events && app.events_mode == EventsMode::Narrow {
+        if !note.is_empty() {
+            note.push(Span::styled(" · ", dim()));
+        }
+        note.push(Span::styled("narrow", dim()));
+    }
     let [top, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(r);
-    f.render_widget(Paragraph::new(heading(title, count, note, w)), top);
+    f.render_widget(
+        Paragraph::new(heading(title, count, note, app.focused == s, w)),
+        top,
+    );
     if rest.height == 0 {
         return;
     }
@@ -1640,9 +1870,52 @@ fn detail(f: &mut Frame, t: &TaskView) {
     );
 }
 
+/// Test-only: parse `NICELY_TEST_TOP=WxH[,events=wide|narrow|hidden][,focus=runs|running|queue|events][,zoom[=pane]]`.
+#[cfg(debug_assertions)]
+fn parse_test_top(v: &str, app: &mut App) -> Option<(u16, u16)> {
+    let mut parts = v.split(',');
+    let (w, h) = parts.next()?.split_once('x')?;
+    let dims = (w.parse().ok()?, h.parse().ok()?);
+    let parse_sec = |s: &str| match s {
+        "runs" => Some(Sec::Runs),
+        "running" => Some(Sec::Running),
+        "queue" => Some(Sec::Queue),
+        "events" => Some(Sec::Events),
+        _ => None,
+    };
+    for opt in parts {
+        if let Some(mode) = opt.strip_prefix("events=") {
+            app.events_mode = match mode {
+                "wide" => EventsMode::Wide,
+                "narrow" => EventsMode::Narrow,
+                "hidden" => EventsMode::Hidden,
+                _ => continue,
+            };
+            app.reconcile_focus(None);
+        } else if let Some(sec) = opt.strip_prefix("focus=") {
+            if let Some(s) = parse_sec(sec)
+                && !app.is_hidden(s)
+            {
+                app.focused = s;
+            }
+        } else if let Some(sec) = opt.strip_prefix("zoom=") {
+            if let Some(s) = parse_sec(sec)
+                && !app.is_hidden(s)
+            {
+                app.focused = s;
+                app.zoomed = true;
+            }
+        } else if opt == "zoom" && !app.is_hidden(app.focused) {
+            app.zoomed = true;
+        }
+    }
+    Some(dims)
+}
+
 /// Test-only: `NICELY_TEST_TOP=WxH` draws one frame as text at that size and exits: for end-to-end
 /// tests and size captures without a terminal. The frame is the second snapshot, so the recent
 /// events the server sends after the first are in it.
+#[cfg(debug_assertions)]
 fn once(rx: &mpsc::Receiver<Result<Msg, String>>, mut app: App, w: u16, h: u16) -> i32 {
     let mut snapshots = 0;
     while snapshots < 2 {
@@ -1704,10 +1977,10 @@ pub fn main() -> i32 {
     };
     app.refresh_identity();
     #[cfg(debug_assertions)]
-    if let Some((w, h)) = std::env::var("NICELY_TEST_TOP").ok().and_then(|v| {
-        let (w, h) = v.split_once('x')?;
-        Some((w.parse().ok()?, h.parse().ok()?))
-    }) {
+    if let Some((w, h)) = std::env::var("NICELY_TEST_TOP")
+        .ok()
+        .and_then(|v| parse_test_top(&v, &mut app))
+    {
         return once(&rx, app, w, h);
     }
     let mut term = ratatui::init();
@@ -1733,19 +2006,8 @@ pub fn main() -> i32 {
         if k.kind != KeyEventKind::Press {
             continue;
         }
-        match k.code {
-            KeyCode::Char('q') => break 0,
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break 0,
-            KeyCode::Esc => app.detail = false,
-            KeyCode::Up | KeyCode::Char('k') => app.step(-1),
-            KeyCode::Down | KeyCode::Char('j') => app.step(1),
-            KeyCode::Enter => app.detail = !app.detail && app.selected.is_some(),
-            KeyCode::Char('1') => app.toggle(Sec::Runs),
-            KeyCode::Char('2') => app.toggle(Sec::Running),
-            KeyCode::Char('3') => app.toggle(Sec::Queue),
-            KeyCode::Char('4') => app.toggle(Sec::Events),
-            KeyCode::Char('0') => app.show_all(),
-            _ => {}
+        if app.handle_key(k.code, k.modifiers) {
+            break 0;
         }
     };
     ratatui::restore();
@@ -2038,10 +2300,15 @@ mod tests {
 
         // Busy older server: top stays in newer binary and surfaces the pending upgrade.
         app.server_version = Some("0.7.0".into());
-        let mismatch = text_at(&app, 140, 24);
-        let first = mismatch.lines().next().unwrap();
-        assert!(first.contains("server v0.7.0 (upgrade pending)"), "{first}");
-        assert!(first.contains("1-4 panes"), "{first}");
+        for w in [140, 120] {
+            let mismatch = text_at(&app, w, 24);
+            let first = mismatch.lines().next().unwrap();
+            assert!(
+                first.contains("server v0.7.0 (upgrade pending)"),
+                "{w}: {first}"
+            );
+            assert!(first.contains("1-4 panes"), "{w}: {first}");
+        }
 
         // Narrow screen drops lower-priority metadata cleanly without panicking.
         let narrow = text_at(&app, 64, 24);
@@ -2799,6 +3066,427 @@ mod tests {
         assert!(
             det.contains("180 MB") && det.contains("350 MB"),
             "detail missing daemon memory:\n{det}"
+        );
+    }
+
+    fn layout_fixture() -> App {
+        let mut app = fixture();
+        let s = snap(&mut app);
+        let t = &mut s.running[0];
+        t.task = "platform:e2e-suite".into();
+        t.run = "feat/top-layout".into();
+        t.class = "background".into();
+        t.cpus = 8;
+        t.mem = 3000;
+        t.current_mb = Some(420);
+        t.peak_mb = 2140;
+        t.cores = Some(1.4);
+        t.cores_now = Some(0.3);
+        t.cores_peak = Some(8.4);
+        t.elapsed_s = 95.0;
+        t.est_s = Some(240.0);
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        assert!(!app.handle_key(code, KeyModifiers::NONE));
+    }
+
+    fn body_lines(screen: &str) -> Vec<&str> {
+        // Skip the 3-line header (title + CPU + MEM).
+        screen.lines().skip(3).collect()
+    }
+
+    fn has_section_heading(screen: &str, name: &str) -> bool {
+        body_lines(screen).iter().any(|l| {
+            l.contains('─')
+                && (l.starts_with(name)
+                    || l.starts_with(&format!("▸ {name}"))
+                    || l.contains(&format!("  {name}"))
+                    || l.contains(&format!("  ▸ {name}")))
+        })
+    }
+
+    #[test]
+    fn events_cycle_wide_narrow_hidden_at_160_and_80() {
+        let mut app = layout_fixture();
+
+        // --- 160x40 ---
+        let wide_160 = text_at(&app, 160, 40);
+        let wide_ev_row = wide_160
+            .lines()
+            .find(|l| l.contains("Runs") && l.contains("Events"))
+            .unwrap_or_else(|| panic!("wide 160 must place Events beside Runs:\n{wide_160}"));
+        let wide_ev_col = wide_ev_row.find("Events").unwrap();
+        let wide_run_row = wide_160
+            .lines()
+            .find(|l| l.contains("platform:e2e-suite"))
+            .unwrap();
+        assert!(
+            !wide_run_row.contains("420M") && !wide_run_row.contains("background"),
+            "at 160 with wide Events, current mem and class drop by width:\n{wide_160}"
+        );
+
+        // First press of `e`: wide -> narrow.
+        press(&mut app, KeyCode::Char('e'));
+        let narrow_160 = text_at(&app, 160, 40);
+        let narrow_ev_row = narrow_160
+            .lines()
+            .find(|l| l.contains("Runs") && l.contains("Events"))
+            .unwrap_or_else(|| panic!("narrow 160 keeps Events beside Runs:\n{narrow_160}"));
+        let narrow_ev_col = narrow_ev_row.find("Events").unwrap();
+        assert!(
+            narrow_ev_col > wide_ev_col,
+            "narrow Events must give more horizontal room to tasks ({narrow_ev_col} <= {wide_ev_col}):\n{narrow_160}"
+        );
+        let narrow_run_row = narrow_160
+            .lines()
+            .find(|l| l.contains("platform:e2e-suite"))
+            .unwrap();
+        assert!(
+            narrow_run_row.contains("420M"),
+            "narrow Events gives Running enough width for current mem:\n{narrow_160}"
+        );
+
+        // Second press of `e`: narrow -> hidden.
+        press(&mut app, KeyCode::Char('e'));
+        let hidden_160 = text_at(&app, 160, 40);
+        assert!(
+            !has_section_heading(&hidden_160, "Events"),
+            "hidden state has no Events heading:\n{hidden_160}"
+        );
+        let hidden_run_row = hidden_160
+            .lines()
+            .find(|l| l.contains("platform:e2e-suite"))
+            .unwrap();
+        assert!(
+            hidden_run_row.contains("420M") && hidden_run_row.contains("background"),
+            "hidden Events lets Running take full 160 cols so mem and class return:\n{hidden_160}"
+        );
+
+        // Third press of `e`: hidden -> wide (full cycle).
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(text_at(&app, 160, 40), wide_160);
+
+        // --- 80x24 ---
+        let wide_80 = text_at(&app, 80, 24);
+        assert!(
+            has_section_heading(&wide_80, "Events")
+                && wide_80.contains("ahead of api:test")
+                && wide_80.contains("OOM")
+                && wide_80.contains("backstop"),
+            "default 80x24 keeps stacked Events with all fixture events:\n{wide_80}"
+        );
+
+        press(&mut app, KeyCode::Char('e')); // narrow
+        let narrow_80 = text_at(&app, 80, 24);
+        assert!(
+            has_section_heading(&narrow_80, "Events"),
+            "narrow 80x24 still shows Events:\n{narrow_80}"
+        );
+        assert!(
+            narrow_80.contains("backstop") && !narrow_80.contains("ahead of api:test"),
+            "narrow 80x24 trims stacked Events to the newest row:\n{narrow_80}"
+        );
+
+        press(&mut app, KeyCode::Char('e')); // hidden
+        let hidden_80 = text_at(&app, 80, 24);
+        assert!(
+            !has_section_heading(&hidden_80, "Events") && !hidden_80.contains("backstop"),
+            "hidden 80x24 removes Events completely:\n{hidden_80}"
+        );
+
+        press(&mut app, KeyCode::Char('e')); // wide
+        assert_eq!(text_at(&app, 80, 24), wide_80);
+    }
+
+    #[test]
+    fn focus_and_zoom_of_every_pane_at_80_and_160() {
+        let mut app = layout_fixture();
+        // Populate plenty of events so zooming Events visibly expands its history.
+        for i in 0..25 {
+            app.push_event(&serde_json::json!({
+                "t": 1_000_000 + i * 1000,
+                "ev": "want",
+                "run": "feat/top-layout",
+                "task": format!("ev-task-{i}"),
+                "cpus": "1..1"
+            }));
+        }
+
+        // Default focus starts on Running and Tab cycles Running -> Queue -> Events -> Runs -> Running.
+        let panes = [
+            (Sec::Running, "Running", "platform:e2e-suite"),
+            (Sec::Queue, "Queue", "api:test"),
+            (Sec::Events, "Events", "ev-task-24"),
+            (Sec::Runs, "Runs", "fix-login"),
+        ];
+        let all_names = ["Runs", "Running", "Queue", "Events"];
+
+        for (w, h) in [(80, 24), (160, 40)] {
+            for (sec, name, sample_text) in panes {
+                assert_eq!(app.focused, sec);
+                let before = text_at(&app, w, h);
+                // Focused pane carries a visible marker on its title; unfocused panes do not.
+                let focused_line = body_lines(&before)
+                    .into_iter()
+                    .find(|l| l.contains(&format!("▸ {name}")));
+                assert!(
+                    focused_line.is_some(),
+                    "{w}x{h}: focused pane {name} missing title marker:\n{before}"
+                );
+                for other in all_names.into_iter().filter(|&o| o != name) {
+                    assert!(
+                        !body_lines(&before)
+                            .iter()
+                            .any(|l| l.contains(&format!("▸ {other}"))),
+                        "{w}x{h}: unfocused pane {other} must not have focus marker:\n{before}"
+                    );
+                }
+
+                // Zoom shows only the focused pane and its content.
+                press(&mut app, KeyCode::Char('z'));
+                let zoomed = text_at(&app, w, h);
+                for line in zoomed.lines() {
+                    assert!(
+                        width(line) <= w as usize,
+                        "{w}x{h} zoom {name}: line overflowed: {line:?}"
+                    );
+                }
+                assert!(
+                    has_section_heading(&zoomed, name),
+                    "{w}x{h}: zoomed {name} missing its heading:\n{zoomed}"
+                );
+                assert!(
+                    zoomed.contains(sample_text),
+                    "{w}x{h}: zoomed {name} missing {sample_text:?}:\n{zoomed}"
+                );
+                for other in all_names.into_iter().filter(|&o| o != name) {
+                    assert!(
+                        !has_section_heading(&zoomed, other),
+                        "{w}x{h}: zoomed {name} must not render {other}:\n{zoomed}"
+                    );
+                }
+                if sec == Sec::Running && w == 160 {
+                    let row = zoomed
+                        .lines()
+                        .find(|l| l.contains("platform:e2e-suite"))
+                        .unwrap();
+                    assert!(
+                        row.contains("420M") && row.contains("background"),
+                        "zoomed Running at 160 gets full width for mem and class:\n{zoomed}"
+                    );
+                }
+                if sec == Sec::Events {
+                    // Zoomed Events fills the body and shows older events that didn't fit before.
+                    assert!(
+                        zoomed.contains("ev-task-10"),
+                        "{w}x{h}: zoomed Events should show many more rows:\n{zoomed}"
+                    );
+                }
+
+                // Pressing `z` again restores the exact pre-zoom screen.
+                press(&mut app, KeyCode::Char('z'));
+                assert_eq!(
+                    text_at(&app, w, h),
+                    before,
+                    "{w}x{h}: unzooming {name} must restore previous layout"
+                );
+
+                // Move focus to the next pane.
+                press(&mut app, KeyCode::Tab);
+            }
+            assert_eq!(app.focused, Sec::Running);
+        }
+
+        // Shift-Tab moves focus backward.
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.focused, Sec::Runs);
+    }
+
+    #[test]
+    fn layout_state_survives_terminal_resize() {
+        let mut app = layout_fixture();
+
+        // Events narrow survives 160x40 -> 80x24 -> 160x40.
+        press(&mut app, KeyCode::Char('e'));
+        let narrow_160 = text_at(&app, 160, 40);
+        let narrow_80 = text_at(&app, 80, 24);
+        assert!(narrow_80.contains("backstop") && !narrow_80.contains("ahead of api:test"));
+        assert_eq!(text_at(&app, 160, 40), narrow_160);
+
+        // Events hidden survives 160x40 -> 80x24 -> 160x40.
+        press(&mut app, KeyCode::Char('e'));
+        let hidden_80 = text_at(&app, 80, 24);
+        assert!(!has_section_heading(&hidden_80, "Events"));
+        let hidden_160 = text_at(&app, 160, 40);
+        assert!(!has_section_heading(&hidden_160, "Events"));
+        let row = hidden_160
+            .lines()
+            .find(|l| l.contains("platform:e2e-suite"))
+            .unwrap();
+        assert!(row.contains("420M") && row.contains("background"));
+
+        // Zoom on Queue survives 160x40 -> 80x24 -> 160x40 and restores Events hidden on unzoom.
+        press(&mut app, KeyCode::Tab); // Running -> Queue (Events is hidden)
+        assert_eq!(app.focused, Sec::Queue);
+        let before_zoom = text_at(&app, 160, 40);
+        press(&mut app, KeyCode::Char('z'));
+        for (w, h) in [(160, 40), (80, 24), (160, 40)] {
+            let out = text_at(&app, w, h);
+            assert!(has_section_heading(&out, "Queue"), "{w}x{h}:\n{out}");
+            assert!(!has_section_heading(&out, "Running"), "{w}x{h}:\n{out}");
+            assert!(!has_section_heading(&out, "Runs"), "{w}x{h}:\n{out}");
+            assert!(!has_section_heading(&out, "Events"), "{w}x{h}:\n{out}");
+        }
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(text_at(&app, 160, 40), before_zoom);
+    }
+
+    #[test]
+    fn key_hints_and_edge_cases_work_cleanly() {
+        let mut app = layout_fixture();
+        app.version = "0.9.1".into();
+
+        // Title bar fits within 80 and 160 cols, and each layout key visibly updates the frame.
+        for (w, h) in [(80, 24), (160, 40)] {
+            let base = text_at(&app, w, h);
+            let top = base.lines().next().unwrap();
+            assert!(width(top) <= w as usize, "{w}: {top:?}");
+
+            press(&mut app, KeyCode::Char('e'));
+            assert_ne!(text_at(&app, w, h), base, "{w}x{h}: `e` must update layout");
+            press(&mut app, KeyCode::Char('0'));
+
+            press(&mut app, KeyCode::Tab);
+            assert_ne!(
+                text_at(&app, w, h),
+                base,
+                "{w}x{h}: `Tab` must move visible focus"
+            );
+            press(&mut app, KeyCode::BackTab);
+
+            press(&mut app, KeyCode::Char('z'));
+            assert_ne!(text_at(&app, w, h), base, "{w}x{h}: `z` must zoom");
+            press(&mut app, KeyCode::Char('z'));
+        }
+
+        // Zooming Running restricts task selection to Running; Esc closes detail before unzooming.
+        press(&mut app, KeyCode::Char('z'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected, Some(11));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected, Some(12));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.selected,
+            Some(12),
+            "queued tasks excluded while Running is zoomed"
+        );
+        press(&mut app, KeyCode::Enter);
+        assert!(app.detail);
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.detail && app.zoomed, "first Esc closes detail only");
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.zoomed, "second Esc unzooms");
+
+        // Focusing Events, zooming it, then cycling Events to hidden unzooms and moves focus.
+        app.focused = Sec::Events;
+        press(&mut app, KeyCode::Char('z'));
+        assert!(app.zoomed);
+        press(&mut app, KeyCode::Char('e')); // wide -> narrow (still zoomed on Events)
+        assert!(app.zoomed && app.focused == Sec::Events);
+        press(&mut app, KeyCode::Char('e')); // narrow -> hidden
+        assert!(!app.zoomed);
+        assert_ne!(app.focused, Sec::Events);
+
+        // `0` restores all panes, resets Events to wide, and clears zoom.
+        press(&mut app, KeyCode::Char('z'));
+        press(&mut app, KeyCode::Char('0'));
+        assert!(!app.zoomed);
+        assert_eq!(app.events_mode, EventsMode::Wide);
+        assert!(!app.is_hidden(Sec::Events));
+
+        // No panics across every terminal size in any layout mode.
+        for mode in [EventsMode::Wide, EventsMode::Narrow, EventsMode::Hidden] {
+            app.events_mode = mode;
+            app.zoomed = false;
+            for (w, h) in SIZES {
+                screen(&app, w, h);
+            }
+        }
+        app.show_all();
+        app.zoomed = true;
+        for sec in Sec::ALL {
+            app.focused = sec;
+            for (w, h) in SIZES {
+                screen(&app, w, h);
+            }
+        }
+    }
+
+    #[test]
+    fn focus_and_zoom_handle_hidden_panes_cleanly() {
+        let mut app = layout_fixture();
+
+        // Tab steps over a hidden pane: Queue -> Runs when Events is hidden.
+        press(&mut app, KeyCode::Char('4')); // hide Events
+        press(&mut app, KeyCode::Tab); // Running -> Queue
+        assert_eq!(app.focused, Sec::Queue);
+        press(&mut app, KeyCode::Tab); // skips hidden Events -> Runs
+        assert_eq!(app.focused, Sec::Runs);
+        let out = text_at(&app, 120, 30);
+        assert!(
+            body_lines(&out).iter().any(|l| l.contains("▸ Runs")),
+            "focus marker should land on Runs after skipping hidden Events:\n{out}"
+        );
+        assert!(!has_section_heading(&out, "Events"));
+        press(&mut app, KeyCode::BackTab); // skips hidden Events -> Queue
+        assert_eq!(app.focused, Sec::Queue);
+
+        // Hiding the currently focused pane via 1-4 moves focus to a visible pane (and unzooms).
+        press(&mut app, KeyCode::Char('0'));
+        press(&mut app, KeyCode::BackTab); // Queue -> Running
+        assert_eq!(app.focused, Sec::Running);
+        press(&mut app, KeyCode::Char('2')); // hide Running
+        assert_eq!(app.focused, Sec::Queue);
+        let after_hide = text_at(&app, 120, 30);
+        assert!(!has_section_heading(&after_hide, "Running"));
+        assert!(
+            body_lines(&after_hide)
+                .iter()
+                .any(|l| l.contains("▸ Queue")),
+            "hiding focused Running must move focus marker to Queue:\n{after_hide}"
+        );
+        press(&mut app, KeyCode::Char('z')); // zoom Queue
+        assert!(app.zoomed);
+        press(&mut app, KeyCode::Char('3')); // hide zoomed Queue -> unzoom and focus Events
+        assert!(!app.zoomed);
+        assert_eq!(app.focused, Sec::Events);
+        let after_hide_zoomed = text_at(&app, 120, 30);
+        assert!(has_section_heading(&after_hide_zoomed, "Runs"));
+        assert!(has_section_heading(&after_hide_zoomed, "Events"));
+        assert!(!has_section_heading(&after_hide_zoomed, "Queue"));
+
+        // Pressing `z` when all four panes are hidden is a no-op; unhiding one focuses it and allows zoom.
+        press(&mut app, KeyCode::Char('1')); // hide Runs
+        press(&mut app, KeyCode::Char('4')); // hide Events (now all 4 hidden)
+        let all_hidden = text_at(&app, 120, 30);
+        assert!(all_hidden.contains("all panes hidden"), "{all_hidden}");
+        press(&mut app, KeyCode::Char('z'));
+        assert!(!app.zoomed);
+        assert_eq!(text_at(&app, 120, 30), all_hidden);
+
+        press(&mut app, KeyCode::Char('3')); // unhide Queue
+        assert_eq!(app.focused, Sec::Queue);
+        let one_shown = text_at(&app, 120, 30);
+        assert!(has_section_heading(&one_shown, "Queue"), "{one_shown}");
+        press(&mut app, KeyCode::Char('z'));
+        assert!(app.zoomed);
+        let zoomed_queue = text_at(&app, 120, 30);
+        assert!(
+            has_section_heading(&zoomed_queue, "Queue") && zoomed_queue.contains("api:test"),
+            "{zoomed_queue}"
         );
     }
 }

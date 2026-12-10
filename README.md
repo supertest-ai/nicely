@@ -162,7 +162,7 @@ Use these commands any time to inspect the shared pool, active runs, and queue:
 
 | Command | Best for |
 |---|---|
-| `nicely top` | Live terminal dashboard: CPU and memory bars, runs, running tasks (CPU now · peak / grant with the mean, memory now and peak vs grant, `[unm]` for `--unmeasured` stand-ins, elapsed vs expected), queue with blocking reasons and start estimates, and recent events. Use `↑`/`↓` (`k`/`j`) to select a task, `Enter` for details, `Esc` to close details, `1`–`4` to toggle panes (`0` to show all), `q` to quit. |
+| `nicely top` | Live terminal dashboard: CPU and memory bars, runs, running tasks (CPU now · peak / grant with the mean, memory now and peak vs grant, `[unm]` for `--unmeasured` stand-ins, elapsed vs expected), queue with blocking reasons and start estimates, and recent events. Use `↑`/`↓` (`k`/`j`) to select a task, `Enter` for details, `Esc` to close details or unzoom, `Tab`/`Shift-Tab` to move pane focus, `z` to zoom/restore the focused pane, `e` to cycle Events (`wide`/`narrow`/`hidden`), `1`–`4` to toggle panes (`0` to show all), `q` to quit. |
 | `nicely status --brief` | Compact multi-line summary of the machine, runs, running tasks, and queued tasks (easy to read or paste into an agent's context). |
 | `nicely status` | One-line pool summary plus whether **this shell** governs and why (`NICELY=...`, `config.toml`, or `default`). |
 | `nicely status --json` | Machine-readable snapshot (`schema: 1`) including `governing`, `cpus_used`, `cpus_outside`, `cpus_competing`, `mem_ceiling_cgroup`/`mem_ceiling_mb` (Linux when capped), `container_budget_mb`/`container_reserved_mb`/`container_vm_mem_mb` (macOS once a `--container-mem` task activates the Docker VM probe), `runs`, `running`, and `queue`. |
