@@ -256,20 +256,27 @@ fn machine_busy() -> f64 {
     }
 }
 
-/// Memory (KB) and CPU time (s) of a task: the tree under `root` plus anything still in its
-/// process group (`root` leads one), so a descendant reparented away from the tree is still counted.
-pub(crate) fn task_usage(root: i32) -> (u64, f64, Vec<i32>) {
+/// Memory (KB) and CPU time (s) of a task: the `ppid` tree under `root`, plus anything still in
+/// its process group when `own_pgrp` is true (so a descendant reparented away from the tree is
+/// still counted). When `own_pgrp` is false (Case 4: CMD shares the caller's foreground process
+/// group), walks only the `ppid` tree rooted at `root` so siblings in the caller's group are
+/// never sampled or killed.
+pub(crate) fn task_usage(root: i32, own_pgrp: bool) -> (u64, f64, Vec<i32>) {
     let table = proc_table();
     let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
     for (&pid, &(ppid, ..)) in &table {
         kids.entry(ppid).or_default().push(pid);
     }
     let mut seen = HashSet::new();
-    let mut stack: Vec<i32> = table
-        .iter()
-        .filter(|(_, e)| e.3 == root)
-        .map(|(&p, _)| p)
-        .collect();
+    let mut stack: Vec<i32> = if own_pgrp {
+        table
+            .iter()
+            .filter(|(_, e)| e.3 == root)
+            .map(|(&p, _)| p)
+            .collect()
+    } else {
+        Vec::new()
+    };
     stack.push(root);
     while let Some(p) = stack.pop() {
         if seen.insert(p) {
@@ -669,12 +676,12 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
     };
     let rc = supervise(
         c,
-        |_| {},
+        |_, _| {},
         |line| {
             let _ = writeln!(&s, "{line}");
         },
     )
-    .0;
+    .rc;
     drop(_fds);
     rc
 }

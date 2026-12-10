@@ -463,6 +463,11 @@ pub struct TaskRecord {
     pub clean: bool,
     #[serde(default)]
     pub reclaimed: bool,
+    /// Signal name (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`) when the wrapper terminated a stopped
+    /// child to avoid holding a grant indefinitely. Omitted on normal runs. Stays local (not
+    /// shipped by OTel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_sig: Option<String>,
     // #45 decision context fields (all explicitly null when unknown / ungranted).
     #[serde(default)]
     pub pool_at_grant: Option<usize>,
@@ -642,6 +647,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         oom: t.oom,
         clean: t.done,
         reclaimed: t.grant.is_some() && !t.done,
+        stopped_sig: t.stopped_sig.clone(),
         pool_at_grant: ctx.map(|c| c.decision.pool),
         free_at_grant: ctx.map(|c| c.decision.free_mc / 1000),
         free_mc_at_grant: ctx.map(|c| c.decision.free_mc),
@@ -1376,7 +1382,7 @@ pub fn project_effects(
             record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
         });
         if let Some(g) = t.grant {
-            let ev = serde_json::json!({
+            let mut ev = serde_json::json!({
                 "t": w.now_wall_ms,
                 "ev": "grant_end",
                 "id": t.id.0,
@@ -1388,6 +1394,9 @@ pub fn project_effects(
                 "clean": t.done,
                 "reclaimed": !t.done,
             });
+            if let Some(ref sig) = t.stopped_sig {
+                ev["stopped_sig"] = sig.clone().into();
+            }
             effects.push(Effect::DebugLog {
                 line: ev.to_string(),
             });
@@ -1693,6 +1702,7 @@ mod tests {
             leader_start_time: None,
             done: false,
             cancelled: false,
+            stopped_sig: None,
             exit_rc: None,
             peak_mb: None,
             oom: false,

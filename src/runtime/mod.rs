@@ -666,8 +666,8 @@ fn append_event_record(dir: &Path, record: &EventRecord) {
     });
 }
 
-/// Safely signals `pgid` with `SIGTERM`, validating `leader` `ProcKey` when known to prevent
-/// killing a recycled PID.
+/// Safely signals `pgid` with `SIGTERM` followed by `SIGCONT` (so stopped processes wake and
+/// handle `SIGTERM`), validating `leader` `ProcKey` when known to prevent killing a recycled PID.
 fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
     if pgid <= 0 {
         return false;
@@ -698,6 +698,16 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
                     )
                 };
                 if rc == 0 {
+                    // Wake stopped group members so queued SIGTERM is delivered immediately.
+                    let _ = unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            pidfd as libc::c_int,
+                            libc::SIGCONT,
+                            std::ptr::null::<libc::siginfo_t>(),
+                            libc::PIDFD_SIGNAL_PROCESS_GROUP,
+                        )
+                    };
                     Some(true)
                 } else {
                     let err = io::Error::last_os_error().raw_os_error();
@@ -716,7 +726,11 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
             }
         }
     }
-    unsafe { libc::killpg(pgid, libc::SIGTERM) == 0 }
+    let ok = unsafe { libc::killpg(pgid, libc::SIGTERM) == 0 };
+    if ok {
+        unsafe { libc::killpg(pgid, libc::SIGCONT) };
+    }
+    ok
 }
 
 fn leave_cleanup(sock: &Path) {

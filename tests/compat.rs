@@ -2,8 +2,13 @@
 //! become the command with placeholders expanded. Add lines for new syntax; never edit or delete a
 //! line's flags or command (before stabilisation, an intentional breaking change updates only the
 //! line's expected outcome).
-use std::io::{BufRead, BufReader};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
@@ -956,4 +961,265 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
     let _ = server.kill();
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopped_sig: bool) {
+    let dir = PathBuf::from("/tmp").join(format!("ncompat-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("s");
+    let mut server = Command::new(server_bin)
+        .args(["serve", "--pool", "4"])
+        .env("NICELY_SOCK", &sock)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_TEST_MACHINE", "cpus=4,mem_avail=8000")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_sock = Instant::now();
+    while !sock.exists() {
+        assert!(
+            wait_sock.elapsed() < Duration::from_secs(10),
+            "server {server_bin:?} never bound socket {}",
+            sock.display()
+        );
+        sleep(Duration::from_millis(20));
+    }
+
+    // 1. Send the exact additive `STOPPED SIGTTOU` wire line before `EXIT` without bumping proto.
+    {
+        let mut s = UnixStream::connect(&sock).unwrap();
+        writeln!(
+            s,
+            "WANT 1 1 0 0 background 0 g task=wire-stopped run=compat pid=1 enforce=watchdog wait=1 proto=1"
+        )
+        .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut reply = String::new();
+        r.read_line(&mut reply).unwrap();
+        assert!(reply.starts_with("GRANT 1 "), "{tag}: unexpected {reply:?}");
+        writeln!(s, "DONE").unwrap();
+        writeln!(s, "STOPPED SIGTTOU").unwrap();
+        writeln!(s, "CPU 12").unwrap();
+        writeln!(s, "PEAK_MC 100").unwrap();
+        writeln!(s, "EXIT 150 5").unwrap();
+    }
+
+    // 2. Also send an unknown STOPPED token to prove unrecognized values stay ignored cleanly.
+    {
+        let mut s = UnixStream::connect(&sock).unwrap();
+        writeln!(
+            s,
+            "WANT 1 1 0 0 background 0 g task=wire-unknown run=compat pid=1 enforce=watchdog wait=1 proto=1"
+        )
+        .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut reply = String::new();
+        r.read_line(&mut reply).unwrap();
+        assert!(reply.starts_with("GRANT 1 "), "{tag}: unexpected {reply:?}");
+        writeln!(s, "DONE").unwrap();
+        writeln!(s, "STOPPED FUTURE_SIG").unwrap();
+        writeln!(s, "EXIT 0 5").unwrap();
+    }
+
+    // 3. Also run the new wrapper binary directly against this server (NICELY_HANDOFF=1) in a
+    //    background pgrp on a PTY so it emits real `DONE` + `STOPPED SIGTTOU` + `EXIT 150`.
+    let py_script = r#"
+import fcntl, os, pty, select, subprocess, sys, termios, time
+
+nicely, sock, work = sys.argv[1:4]
+m, s = pty.openpty()
+env = dict(os.environ)
+for k in ("NICELY_PARENT", "NICELY_PARENT_START", "NICELY_CLASS", "NICELY_GROUP", "NICELY_TASK_ID"):
+    env.pop(k, None)
+env.update({
+    "NICELY": "1",
+    "NICELY_HANDOFF": "1",
+    "NICELY_SOCK": sock,
+    "XDG_RUNTIME_DIR": work,
+    "XDG_STATE_HOME": work,
+    "XDG_CONFIG_HOME": "/nonexistent",
+    "NICELY_CGROUP": "0",
+    "NICELY_TEST_MACHINE": "cpus=4,mem_avail=8000",
+})
+def session_leader():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+out = bytearray()
+p = None
+try:
+    p = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            (
+                "import os, subprocess, sys; "
+                "p = subprocess.Popen("
+                "[sys.argv[1], '--cpus', '1', '--key', 'e2e-stopped', '--', 'sh', '-c', 'stty -echo'], "
+                "preexec_fn=lambda: os.setpgid(0, 0)); "
+                "sys.exit(p.wait(timeout=8.0))"
+            ),
+            nicely,
+        ],
+        stdin=s, stdout=s, stderr=s,
+        preexec_fn=session_leader,
+        env=env,
+    )
+    os.close(s)
+    s = -1
+    deadline = time.monotonic() + 10.0
+    while p.poll() is None and time.monotonic() < deadline:
+        r, _, _ = select.select([m], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(m, 4096)
+                if not chunk:
+                    break
+                out.extend(chunk)
+            except OSError:
+                break
+    if p.poll() is None:
+        p.kill()
+        p.wait(timeout=2.0)
+        sys.stderr.write(f"timed out! pty out={bytes(out)!r}\n")
+        sys.exit(124)
+    rc = p.returncode
+    if rc != 150:
+        sys.stderr.write(f"unexpected rc={rc}, pty out={bytes(out)!r}\n")
+    sys.exit(rc)
+finally:
+    os.close(m)
+    if s >= 0:
+        os.close(s)
+"#;
+    let e2e_st = Command::new("python3")
+        .args(["-c", py_script, NICELY])
+        .arg(&sock)
+        .arg(&dir)
+        .status()
+        .unwrap();
+    assert_eq!(
+        e2e_st.code(),
+        Some(128 + libc::SIGTTOU),
+        "{tag}: new wrapper against server exited {e2e_st:?}"
+    );
+
+    // Wait for all three tasks to be recorded and grants released.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stopped_ev = None;
+    let mut unknown_ev = None;
+    let mut e2e_ev = None;
+    let state = dir.join("nicely");
+    while Instant::now() < deadline {
+        for entry in fs::read_dir(&state).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("events-") && s.ends_with(".jsonl") {
+                for line in fs::read_to_string(entry.path()).unwrap_or_default().lines() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                        && v["kind"] == "task"
+                    {
+                        if v["task"] == "wire-stopped" {
+                            stopped_ev = Some(v);
+                        } else if v["task"] == "wire-unknown" {
+                            unknown_ev = Some(v);
+                        } else if v["task"] == "e2e-stopped" {
+                            e2e_ev = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        if stopped_ev.is_some() && unknown_ev.is_some() && e2e_ev.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(20));
+    }
+
+    // Verify server is still healthy and holds 0 running tasks.
+    let mut status_conn = UnixStream::connect(&sock).unwrap();
+    writeln!(status_conn, "STATUS").unwrap();
+    let mut status_line = String::new();
+    BufReader::new(status_conn)
+        .read_line(&mut status_line)
+        .unwrap();
+
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        status_line.contains("tasks_running=0") && status_line.contains("tasks_waiting=0"),
+        "{tag}: server status after STOPPED line: {status_line:?}"
+    );
+    let ev = stopped_ev.unwrap_or_else(|| panic!("{tag}: wire-stopped task event missing"));
+    assert_eq!(ev["ran"], true, "{tag}: {ev}");
+    assert_eq!(ev["exit"], 150, "{tag}: {ev}");
+    assert_eq!(ev["clean"], true, "{tag}: {ev}");
+    assert_eq!(ev["reclaimed"], false, "{tag}: {ev}");
+    if expect_stopped_sig {
+        assert_eq!(ev["stopped_sig"], "SIGTTOU", "{tag}: {ev}");
+    } else {
+        assert!(ev.get("stopped_sig").is_none(), "{tag}: {ev}");
+    }
+
+    let uev = unknown_ev.unwrap_or_else(|| panic!("{tag}: wire-unknown task event missing"));
+    assert_eq!(uev["exit"], 0, "{tag}: {uev}");
+    assert_eq!(uev["clean"], true, "{tag}: {uev}");
+    assert!(uev.get("stopped_sig").is_none(), "{tag}: {uev}");
+
+    let eev = e2e_ev.unwrap_or_else(|| panic!("{tag}: e2e-stopped task event missing"));
+    assert_eq!(eev["ran"], true, "{tag}: {eev}");
+    assert_eq!(eev["exit"], 128 + libc::SIGTTOU, "{tag}: {eev}");
+    assert_eq!(eev["clean"], true, "{tag}: {eev}");
+    assert_eq!(eev["reclaimed"], false, "{tag}: {eev}");
+    if expect_stopped_sig {
+        assert_eq!(eev["stopped_sig"], "SIGTTOU", "{tag}: {eev}");
+    } else {
+        assert!(eev.get("stopped_sig").is_none(), "{tag}: {eev}");
+    }
+}
+
+#[test]
+fn additive_stopped_wire_line_before_exit_is_accepted_without_protocol_bump() {
+    verify_stopped_wire_against_server(Path::new(NICELY), "current", true);
+}
+
+fn find_old_binary(ver: &str, env_var: &str) -> PathBuf {
+    if let Ok(p) = std::env::var(env_var) {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var("HOME").expect("HOME must be set");
+    let cand = PathBuf::from(home)
+        .join(".local/share/mise/installs/github-supertest-ai-nicely")
+        .join(ver)
+        .join("nicely");
+    assert!(
+        cand.is_file(),
+        "old nicely {ver} binary not found at {} (set {env_var})",
+        cand.display()
+    );
+    cand
+}
+
+#[test]
+#[ignore = "requires installed 0.9.3 and 0.8.21 binaries (or NICELY_COMPAT_0_9_3 / NICELY_COMPAT_0_8_21)"]
+fn old_servers_0_9_3_and_0_8_21_ignore_stopped_wire_line() {
+    for (ver, env_var) in [
+        ("0.9.3", "NICELY_COMPAT_0_9_3"),
+        ("0.8.21", "NICELY_COMPAT_0_8_21"),
+    ] {
+        let bin = find_old_binary(ver, env_var);
+        let ver_out = Command::new(&bin).arg("--version").output().unwrap();
+        let ver_str = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+        assert_eq!(
+            ver_str,
+            format!("nicely {ver}"),
+            "unexpected binary version"
+        );
+        verify_stopped_wire_against_server(&bin, &ver.replace('.', "_"), false);
+    }
 }

@@ -1,5 +1,6 @@
 //! End-to-end tests of `nicely --cpus ... -- cmd` against a real `nicely serve`.
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -88,6 +89,14 @@ impl Env {
             .env_remove("NICELY_TASK_ID")
             .env("NICELY_TEST_MACHINE", self.machine) // a server it starts, if any
             .current_dir(&self.dir);
+        unsafe {
+            // Detach from any controlling terminal the test runner inherits so non-TTY process-
+            // group and crash-reclaim tests behave the same interactively as in CI.
+            c.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
         c
     }
 

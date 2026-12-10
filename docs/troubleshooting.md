@@ -190,6 +190,40 @@ Linux task slice).
 - To audit memory usage across all tasks, run Query 2 in
   [docs/analysis.md](analysis.md#2-memory-estimate-and-grant-against-what-was-used).
 
+### Task stopped by `SIGTTOU`, `SIGTTIN`, `SIGSTOP`, or `SIGTSTP` (exits 145–150)
+
+When a wrapped command stops without interactive job control, `nicely` refuses to hold its CPU and
+memory grant indefinitely and prints one of these lines to stderr:
+
+```text
+nicely: child (pid 12345) stopped by SIGTTOU (background process group on controlling terminal); terminating and releasing grant
+nicely: child (pid 12345) stopped by SIGSTOP; will terminate and release grant in 30s if not resumed
+nicely: child (pid 12345) still stopped by SIGSTOP after 30s; terminating and releasing grant
+```
+
+`nicely` terminates the stopped child (`SIGTERM` + `SIGCONT`, escalating to `SIGKILL` after
+500 ms), releases the grant immediately, excludes the run from task sizing history, records
+`stopped_sig` on the local `task` event (and in `nicely top`'s Events pane), and exits
+`128 + stop_sig`:
+
+| Signal | Exit code (Linux) | Exit code (macOS) | Grace period |
+|---|---|---|---|
+| `SIGTTIN` | `149` | `149` | 0 s (fail fast) |
+| `SIGTTOU` | `150` | `150` | 0 s (fail fast) |
+| `SIGSTOP` | `147` | `145` | 30 s (fixed) |
+| `SIGTSTP` | `148` | `146` | 30 s (fixed) |
+
+Common causes and fixes:
+
+- **Backgrounded task touching the terminal (`nicely … &`):** A job started in a background process
+  group on a controlling terminal receives `SIGTTIN` on terminal reads or `SIGTTOU` on terminal
+  attribute changes (such as Python `libedit` `import readline` / `pytest` or `stty`). Run it in the
+  foreground, or redirect its standard descriptors away from the terminal (for example
+  `< /dev/null`).
+- **External `SIGSTOP` (or non-job-control `SIGTSTP`):** Resume the command with `SIGCONT` within
+  30 s to let the task continue. (Interactive foreground `Ctrl-Z` / `fg` in a job-control shell
+  still mirrors stops and resumes without a timeout.)
+
 ### Handoff failed: server binary missing or changed
 
 ```text

@@ -197,6 +197,9 @@ pub struct TaskState {
     pub leader_start_time: Option<u64>,
     pub done: bool,
     pub cancelled: bool,
+    /// Stop signal name when the wrapper terminated a stopped child (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_sig: Option<String>,
     pub exit_rc: Option<i32>,
     pub peak_mb: Option<u64>,
     pub oom: bool,
@@ -1204,6 +1207,7 @@ impl WorldState {
                         leader_start_time: None,
                         done: false,
                         cancelled: false,
+                        stopped_sig: None,
                         exit_rc: None,
                         peak_mb: None,
                         oom: false,
@@ -1308,6 +1312,13 @@ impl WorldState {
             DomainFact::TaskContainerLeftRunning { task } => {
                 if let Some(t) = self.tasks.get_mut(&task) {
                     t.container_left_running = true;
+                } else {
+                    self.dropped_results += 1;
+                }
+            }
+            DomainFact::TaskStopped { task, sig } => {
+                if let Some(t) = self.tasks.get_mut(&task) {
+                    t.stopped_sig = Some(sig);
                 } else {
                     self.dropped_results += 1;
                 }

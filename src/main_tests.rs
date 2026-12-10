@@ -1133,29 +1133,27 @@ static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn a_signal_as_the_command_starts_is_passed_on() {
     let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     let t = Instant::now();
-    let (rc, stopped) = supervise(
+    let res = supervise(
         {
             let mut c = Command::new("sleep");
             c.arg("30");
             c
         },
-        |_| {},
-        |line| {
-            if line.starts_with("PGID ") {
-                unsafe { libc::raise(libc::SIGTERM) };
-            }
+        |_, _| {
+            unsafe { libc::raise(libc::SIGTERM) };
         },
+        |_| {},
     );
-    assert_eq!((rc, stopped), (128 + libc::SIGTERM, true));
+    assert_eq!((res.rc, res.cancelled), (128 + libc::SIGTERM, true));
     assert!(t.elapsed() < Duration::from_secs(20));
 }
 
 #[test]
 fn a_signal_after_the_command_exits_does_not_mark_it_stopped() {
     let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
-    let (rc, stopped) = supervise(
+    let res = supervise(
         Command::new("true"),
-        |_| {},
+        |_, _| {},
         |line| {
             if line == "DONE" {
                 unsafe { libc::raise(libc::SIGTERM) };
@@ -1163,7 +1161,7 @@ fn a_signal_after_the_command_exits_does_not_mark_it_stopped() {
             }
         },
     );
-    assert_eq!((rc, stopped), (0, false));
+    assert_eq!((res.rc, res.cancelled), (0, false));
 }
 
 #[test]
@@ -1395,13 +1393,13 @@ fn done_is_said_only_once_the_command_has_really_exited() {
     let _one = SIGNALS.lock().unwrap_or_else(|e| e.into_inner());
     let mut calls = 0;
     let mut saw_done = false;
-    let (rc, stopped) = supervise_with_waiter(
+    let res = supervise_with_waiter(
         {
             let mut c = Command::new("sh");
             c.args(["-c", "sleep 0.05; exit 7"]);
             c
         },
-        |_| {},
+        |_, _| {},
         |line| {
             if line == "DONE" {
                 saw_done = true;
@@ -1418,7 +1416,7 @@ fn done_is_said_only_once_the_command_has_really_exited() {
     );
     assert_eq!(calls, 2);
     assert!(saw_done);
-    assert_eq!((rc, stopped), (7, false));
+    assert_eq!((res.rc, res.cancelled), (7, false));
 }
 
 #[test]
@@ -1432,21 +1430,21 @@ fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
     let leader_pid = Arc::new(AtomicI32::new(0));
     let leader_pid_spawn = leader_pid.clone();
     let mut alive_at_done = false;
-    let (rc, stopped) = supervise(
+    let res = supervise(
         {
             let mut c = Command::new("sh");
             c.args(["-c", &script]);
             c
         },
-        |pgid| {
-            leader_pid_spawn.store(pgid, Ordering::Relaxed);
+        |pid, _| {
+            leader_pid_spawn.store(pid, Ordering::Relaxed);
             let f = flag_for_thread.clone();
             thread::spawn(move || {
                 let t = Instant::now();
                 while !f.exists() && t.elapsed() < Duration::from_secs(10) {
                     thread::sleep(Duration::from_millis(10));
                 }
-                unsafe { libc::kill(pgid, libc::SIGKILL) };
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             });
         },
         |line| {
@@ -1458,8 +1456,8 @@ fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
         },
     );
     let _ = std::fs::remove_file(&flag);
-    assert_eq!(rc, 128 + libc::SIGKILL);
-    assert!(stopped);
+    assert_eq!(res.rc, 128 + libc::SIGKILL);
+    assert!(res.cancelled);
     assert!(
         alive_at_done,
         "leader must still be unreaped zombie at DONE"

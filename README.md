@@ -291,7 +291,9 @@ When governing is on:
    pass `$NICELY_CONTAINER_ARGS` unquoted (`docker run $NICELY_CONTAINER_ARGS …`); what it limits
    on each OS is in [the reference](docs/reference.md). On macOS, a 200 ms watchdog enforces
    the same memory cap (`max(⌊1.5·grant⌋, grant + 256)` MB), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
-   grant when the socket closes and stops the task's process group. On Linux the server also kills
+   grant when the socket closes and stops the task's process group (except when the task shares
+   its caller's terminal foreground group; see
+   [how it works](docs/how-it-works.md#1-enforcement-and-crash-recovery)). On Linux the server also kills
    and stops the task's slice immediately, and `nicely serve` sweeps any stale slices at server
    start. When
    the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),

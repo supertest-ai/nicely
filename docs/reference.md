@@ -256,10 +256,11 @@ enforcement, teardown, and macOS Docker VM budgeting, see
 [Governing Containers](containers.md#container-environment-variables-nicely_container_args-nicely_cgroup_parent)
 and [Enforcement by platform](containers.md#enforcement-by-platform).
 
-**Process group, signals, and controlling terminal:** when governing is on, `nicely` runs `CMD` in
-its own process group and handles signal forwarding, controlling-terminal foreground transfer, and
-job-control stop forwarding as described in
-[Enforcement and crash recovery](how-it-works.md#1-enforcement-and-crash-recovery).
+**Process group, signals, and controlling terminal:** when governing is on, `nicely` normally runs
+`CMD` in its own process group, or in the caller's when it cannot take the terminal foreground.
+See
+[Enforcement and crash recovery](how-it-works.md#1-enforcement-and-crash-recovery) and
+[Troubleshooting](troubleshooting.md#task-stopped-by-sigttou-sigttin-sigstop-or-sigtstp-exits-145150).
 
 **When governing is off:** `{cpus}` and `{workers}` become `min(max_cpus, available_cpus)` (or
 `available_cpus` for open-ended `A..` / `A..all`; `min(off_cpus, available_cpus)` with `--off-cpus`), `{mem}` becomes `mem_fixed + width * mem_per_worker`,
@@ -694,7 +695,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call), or `nicely top --once` saw a protocol mismatch. |
 | `127` | Wrapped command could not be executed or spawned. |
-| `128 + sig` | Command terminated by signal `sig` (memory cap kills exit `137` if the command returned `0`, otherwise preserve its nonzero exit code). |
+| `128 + sig` | Command terminated by signal `sig` (memory cap kills exit `137` if the command returned `0`, otherwise preserve its nonzero exit code; stopped-child teardowns exit `128 + stop_sig`: `149` `SIGTTIN`, `150` `SIGTTOU`, `147`/`145` `SIGSTOP`, `148`/`146` `SIGTSTP`). |
 
 ## Environment variables
 

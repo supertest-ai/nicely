@@ -44,7 +44,7 @@ fn a_processs_own_peak_outlasts_the_memory_it_freed() {
         thread::sleep(Duration::from_millis(20));
     }
     let pid = child.id() as i32;
-    let (now_kb, _, _) = task_usage(pid);
+    let (now_kb, _, _) = task_usage(pid, true);
     let own = largest_peak_kb(&[pid]);
     let _ = std::fs::remove_file(&d);
     child.wait().unwrap();
@@ -787,6 +787,7 @@ fn resolve_task_id_and_nested_record_enforce_task_id_validator() {
         peak: Some(10),
         container_peak_mb: None,
         clean: true,
+        stopped_sig: None,
         cpu: Some(5),
         peak_mc: Some(500),
         pool_at_grant: 2,

@@ -949,6 +949,7 @@ mod tests {
             oom: false,
             clean: true,
             reclaimed: false,
+            stopped_sig: None,
             pool_at_grant: None,
             free_at_grant: None,
             free_mc_at_grant: None,
