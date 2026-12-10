@@ -196,6 +196,10 @@ pub struct ServerStartRecord {
     /// `Some(true)` for `nicely serve --supervised`, which never idle-exits whatever `idle_exit_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervised: Option<bool>,
+    /// Error from binding `--status-http` when an unsupervised server kept governing without HTTP
+    /// status (absent when `--status-http` wasn't requested or bound cleanly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_http_error: Option<String>,
     #[serde(default)]
     pub reserve: usize,
     #[serde(default)]
@@ -1128,6 +1132,7 @@ pub fn project_effects(
                 feedback: w.config.feedback,
                 queue_aware_growth: w.config.queue_aware_growth.then_some(true),
                 supervised: w.config.supervised.then_some(true),
+                status_http_error: w.config.status_http_error.clone(),
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,
@@ -2614,5 +2619,73 @@ mod tests {
         let ser: serde_json::Value = serde_json::to_value(&parsed).unwrap();
         assert_eq!(ser["kind"], "task");
         assert_eq!(ser["parent"], "outer");
+    }
+
+    #[test]
+    fn server_start_records_status_http_error_only_when_set() {
+        use crate::engine::wire::WireKind;
+        use crate::engine::{self, EngineState, WirePacket};
+
+        let mut plain = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
+        let effs = engine::step(
+            &mut plain,
+            &WirePacket {
+                seq: 1,
+                batch_id: 1,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let plain_val = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::ServerStart(s) => Some(serde_json::to_value(s).unwrap()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("server_start emitted");
+        assert!(
+            plain_val.get("status_http_error").is_none(),
+            "normal server_start should omit status_http_error: {plain_val}"
+        );
+
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.status_http_error = Some("--status-http 127.0.0.1:9448: Address already in use".into());
+        let mut failed = EngineState::new(cfg, 1_700_000_000_000);
+        let effs = engine::step(
+            &mut failed,
+            &WirePacket {
+                seq: 1,
+                batch_id: 1,
+                mono_ms: 0,
+                wall_ms: 1_700_000_000_000,
+                kind: WireKind::Tick,
+            },
+        );
+        let failed_val = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::ServerStart(_) => Some(serde_json::to_value(record).unwrap()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("server_start emitted");
+        assert_eq!(
+            failed_val["status_http_error"],
+            "--status-http 127.0.0.1:9448: Address already in use"
+        );
+        let roundtrip: EventRecord = serde_json::from_value(failed_val).unwrap();
+        match roundtrip {
+            EventRecord::ServerStart(s) => assert_eq!(
+                s.status_http_error.as_deref(),
+                Some("--status-http 127.0.0.1:9448: Address already in use")
+            ),
+            other => panic!("expected ServerStart, got {other:?}"),
+        }
     }
 }

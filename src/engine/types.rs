@@ -345,6 +345,10 @@ pub struct EngineConfig {
     /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
     pub supervised: bool,
+    /// Error from binding `--status-http` when an unsupervised server kept governing without HTTP
+    /// status (absent when `--status-http` wasn't requested or bound cleanly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_http_error: Option<String>,
     pub governed_share_floor: usize,
     pub shrink_dwell: u32,
     pub grow_dwell: u32,
@@ -376,6 +380,7 @@ impl EngineConfig {
             idle_exit_s: 300,
             alone_grace_s: DEFAULT_ALONE_GRACE_S,
             supervised: false,
+            status_http_error: None,
             governed_share_floor: (cpus_nominal / 2).max(1),
             shrink_dwell: 5,
             grow_dwell: 15,

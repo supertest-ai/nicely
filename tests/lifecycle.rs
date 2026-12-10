@@ -33,28 +33,22 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let mut command = Command::new(NICELY);
-        if trace {
-            command.env("NICELY_OTEL_TRACES_FILE", dir.join("spans.jsonl"));
-        } else {
-            command.env_remove("NICELY_OTEL_TRACES_FILE");
-        }
-        let server = command
-            .arg("serve")
-            .args(serve_args)
-            .env("NICELY_SOCK", dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &dir)
-            .env("XDG_STATE_HOME", &dir)
-            .env("NICELY_LOG", dir.join("server.jsonl"))
-            .env("NICELY_TEST_MACHINE", machine)
-            .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
-            .spawn()
-            .unwrap();
+        let server = spawn_server(&dir, serve_args, machine, trace);
         let e = Env { dir, server };
-        until(30, "the server listens with an identity", || {
-            e.identity().is_some() && e.dir.join("s").exists()
-        });
+        e.listening();
         e
+    }
+
+    /// Starts a replacement server on the same socket, as a waiting wrapper would.
+    fn respawn(&mut self, serve_args: &[&str]) {
+        self.server = spawn_server(&self.dir, serve_args, MACHINE, false);
+        self.listening();
+    }
+
+    fn listening(&self) {
+        until(30, "the server listens with an identity", || {
+            self.identity().is_some() && self.dir.join("s").exists()
+        });
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
@@ -66,6 +60,7 @@ impl Env {
         c.args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env_remove("NICELY_SERVE_ARGS")
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
@@ -132,6 +127,33 @@ impl Drop for Env {
     }
 }
 
+fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, trace: bool) -> Child {
+    let mut command = Command::new(NICELY);
+    if trace {
+        command.env("NICELY_OTEL_TRACES_FILE", dir.join("spans.jsonl"));
+    } else {
+        command.env_remove("NICELY_OTEL_TRACES_FILE");
+    }
+    let stderr = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("server.stderr"))
+        .unwrap();
+    command
+        .arg("serve")
+        .args(serve_args)
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_STATE_HOME", dir)
+        .env("NICELY_LOG", dir.join("server.jsonl"))
+        .env("NICELY_TEST_MACHINE", machine)
+        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env_remove("NICELY_SERVE_ARGS")
+        .stderr(stderr)
+        .spawn()
+        .unwrap()
+}
+
 fn until(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
     while !f() {
@@ -179,6 +201,94 @@ fn sigterm_is_a_clean_exit() {
     unsafe { libc::kill(e.server.id() as i32, libc::SIGTERM) };
     assert!(e.exited(30).success());
     e.cleaned_up();
+}
+
+#[test]
+fn a_socket_that_cannot_be_bound_is_named_in_the_error() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-sockbind-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    // A non-empty directory where the socket belongs can't be removed or bound over.
+    fs::create_dir_all(dir.join("s/occupied")).unwrap();
+    let sock = dir.join("s");
+    let out = Command::new(NICELY)
+        .arg("serve")
+        .env("NICELY_SOCK", &sock)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_SERVE_ARGS")
+        .env_remove("NICELY_LOG")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&sock.display().to_string()),
+        "the bind error doesn't name the socket: {stderr}"
+    );
+}
+
+/// The wrapper's side of `start_server`: wait on `<sock>.start`, then the server lock must be
+/// free, or a replacement it spawns now would find a server "already running" (exit 75).
+fn start_lock_implies_server_lock_free(sock: &Path) {
+    let start = fs::File::create(sock.with_extension("start")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&start), libc::LOCK_EX) },
+        0
+    );
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(sock.with_extension("lock"))
+        .unwrap();
+    let free = unsafe {
+        libc::flock(
+            std::os::fd::AsRawFd::as_raw_fd(&lock),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+    } == 0;
+    assert!(free, "<sock>.start was released while <sock>.lock was held");
+}
+
+fn retire_and_replace(tag: &str, status_http: bool) {
+    for round in 0..5 {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let mut args = vec!["--pool", "2"];
+        if status_http {
+            args.extend(["--status-http", addr.as_str()]);
+        }
+        let mut e = Env::new(&format!("{tag}{round}"), &args);
+        assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+        start_lock_implies_server_lock_free(&e.dir.join("s"));
+        assert!(e.exited(30).success());
+
+        // The replacement a waiting wrapper spawns comes up governing, on the same address.
+        e.respawn(&args);
+        if status_http {
+            until(30, "replacement status http", || {
+                std::net::TcpStream::connect(&addr).is_ok()
+            });
+        }
+        let ran = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+        assert!(e.exited(30).success());
+    }
+}
+
+#[test]
+fn a_retiring_server_frees_its_lock_before_its_start_lock() {
+    retire_and_replace("retire", false);
+}
+
+#[test]
+fn a_retiring_server_with_status_http_frees_its_lock_before_its_start_lock() {
+    retire_and_replace("retireh", true);
 }
 
 #[test]

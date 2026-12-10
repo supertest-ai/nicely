@@ -239,6 +239,15 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
             && s["cpus_used"] == 0
             && s["active_threads"] == serde_json::json!([])
     });
+
+    // Normal --status-http start omits status_http_error from server_start.
+    let starts = server_start_records(&env.dir);
+    assert_eq!(starts.len(), 1, "expected one server_start: {starts:?}");
+    assert!(
+        starts[0].get("status_http_error").is_none(),
+        "normal start must omit status_http_error: {:?}",
+        starts[0]
+    );
 }
 
 #[test]
@@ -393,4 +402,124 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     let _ = server.kill();
     let _ = server.wait();
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Read all `server_start` records from `$XDG_STATE_HOME/nicely/events-*.jsonl`.
+fn server_start_records(state_home: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(state_home.join("nicely")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("events-") && name.ends_with(".jsonl")) {
+            continue;
+        }
+        let content = fs::read_to_string(entry.path()).unwrap();
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v["kind"] == "server_start" {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// `nicely serve --status-http <addr>` on an isolated socket, with stderr kept in `dir`.
+fn serve_on_taken_port(dir: &std::path::Path, addr: &str, extra: &[&str]) -> Command {
+    let mut c = Command::new(NICELY);
+    c.args(["serve", "--pool", "8", "--status-http", addr])
+        .args(extra)
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_STATE_HOME", dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_LOG", dir.join("server.jsonl"))
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_SERVE_ARGS");
+    c
+}
+
+#[test]
+fn an_unsupervised_server_on_a_taken_status_port_warns_and_still_governs() {
+    let dir = PathBuf::from("/tmp").join(format!("nh-taken-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let mut server = serve_on_taken_port(&dir, &addr, &[])
+        .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
+        .spawn()
+        .unwrap();
+    until("server unix socket", || dir.join("s").exists());
+
+    let ran = Command::new(NICELY)
+        .args(["--cpus", "1", "--key", "taken-port-task", "--", "true"])
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_CGROUP", "0")
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_SERVE_ARGS")
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_CLASS")
+        .env_remove("NICELY_GROUP")
+        .output()
+        .unwrap();
+    let alive = server.try_wait().unwrap().is_none();
+    let _ = server.kill();
+    let _ = server.wait();
+    let stderr = fs::read_to_string(dir.join("server.stderr")).unwrap();
+    let log = fs::read_to_string(dir.join("server.jsonl")).unwrap_or_default();
+    let starts = server_start_records(&dir);
+    let _ = fs::remove_dir_all(&dir);
+    drop(taken);
+
+    assert!(alive, "the server gave up on a taken status port: {stderr}");
+    assert!(ran.status.success(), "{ran:?}");
+    assert!(
+        log.contains("taken-port-task"),
+        "the task wasn't governed by the server: {log}"
+    );
+    assert_eq!(
+        stderr.matches(&addr).count(),
+        1,
+        "expected one warning naming {addr}: {stderr}"
+    );
+    assert_eq!(starts.len(), 1, "expected one server_start: {starts:?}");
+    let recorded_err = starts[0]["status_http_error"]
+        .as_str()
+        .expect("server_start should record status_http_error");
+    let prefix = format!("--status-http {addr}: ");
+    assert!(
+        recorded_err.starts_with(&prefix) && recorded_err.len() > prefix.len(),
+        "status_http_error should name {addr} and OS error: {recorded_err}"
+    );
+}
+
+#[test]
+fn a_supervised_server_on_a_taken_status_port_fails_naming_it() {
+    let dir = PathBuf::from("/tmp").join(format!("nh-takensup-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    let out = serve_on_taken_port(&dir, &addr, &["--supervised"])
+        .output()
+        .unwrap();
+    let left_socket = dir.join("s").exists();
+    let _ = fs::remove_dir_all(&dir);
+    drop(taken);
+
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!left_socket, "a failed supervised server left a socket");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&addr),
+        "the bind error doesn't name {addr}: {stderr}"
+    );
 }
