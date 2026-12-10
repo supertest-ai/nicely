@@ -197,6 +197,30 @@ A script wraps the heavy command and `exec`s it, so signals and the exit code pa
 exec nicely --cpus 1..8 --mem-per-worker 600M --key app:build -- cargo build --release -j {cpus} "$@"
 ```
 
+## New tasks (`--provisional`)
+
+For a new task whose CPU and memory needs are not yet measured, start with `--provisional` (with
+a rough guess, or with no sizing flags at all) rather than `--unmeasured`:
+
+```sh
+nicely --provisional --key api:new-check -- pytest -n {cpus}
+nicely --provisional --cpus 1..4 --mem 1G --key api:new-suite -- pytest -n {cpus}
+```
+
+- When no prior measured history exists, `--provisional` books any declared flags and otherwise
+  uses conservative defaults (`1..2` CPUs and `512M` fixed memory without a hard OOM kill cap).
+- At exit, a governed `--provisional` run (or an undeclared, history-less key) prints a
+  paste-ready suggestion to stderr (`nicely: provisional sizing (confidence …): --cpus 1..N --mem X`),
+  or a single JSON line with `--probe-json` / `NICELY_PROBE_JSON=1`.
+- `--container-mem` is proposed only on sliced Linux (elsewhere the line notes `container-mem not
+  observable here`). If a `docker` or `compose` task is refused with `containers_outside_slice`,
+  pass `$NICELY_CONTAINER_ARGS` to its container invocations (or use `--unmeasured` for daemon-only
+  work like `docker build`).
+- Check the confidence and reasons (`short_run`, `throttled`, `over_grant_peak`, `noisy_host`,
+  `suspected_cache_hit`) before replacing `--provisional` with the suggested flags. Do not repeat
+  sizing flags (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
+  `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`): duplicates exit `64`.
+
 ## Re-declare from history
 
 `nicely status --brief` and `nicely top` show running tasks' use against their grant. To re-declare

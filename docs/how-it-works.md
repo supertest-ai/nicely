@@ -208,6 +208,37 @@ grants whole worker counts (`{cpus}`):
 - Under **`--charge-rule whole`** (`v0_whole`), every granted worker always charges `1000 mc`,
   matching v0.5.0 accounting.
 
+### Provisional declarations and one-run advisory probe
+
+`--provisional` marks a task's declaration as unmeasured guesswork while keeping it distinct from
+`--unmeasured` (whose work runs where `nicely` cannot observe it, such as BuildKit):
+
+- **Booking with no history:** When a `--provisional` key has no prior measured history, the server
+  books any explicit declaration (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
+  `--container-mem-per-worker`). For omitted dimensions, the wrapper applies conservative defaults:
+  `1..2` CPUs (work-conserving, capped at the machine's CPUs) when `--cpus` is omitted, and `512 MB`
+  fixed memory when neither `--mem` nor `--mem-per-worker` is declared. That default memory is
+  booked against the server's budget without enabling a hard OOM kill cap, so an unmeasured
+  discovery run is not killed prematurely. Once measured history exists, undeclared memory is sized
+  from history as usual.
+- **One-run advisory probe:** At exit, governed runs with `--provisional` — and undeclared runs
+  (no `--cpus`, `--mem*`, or `--container-mem*` flags) whose key had no prior measured history —
+  print one paste-ready sizing line to stderr (never for `--unmeasured` keys).
+  - **CPU:** `hi = max(ceil(cpu_ms / dur_ms), ceil(peak_mc / 1000))`, clamped to `2..=8`, proposed
+    as a work-conserving range `1..hi`.
+  - **Memory:** Fixed `--mem` from the client scope (or process-tree) peak with `25%` headroom
+    (`1.25×`, rounded up), plus `--container-mem` from `slice_peak − scope_peak` with `25%` headroom
+    when positive on sliced Linux. Outside sliced Linux (macOS or unsliced Linux), container memory
+    is reported as `not observable here` and never proposed as `0`. Runs under `400 ms` propose no
+    `--mem` or `--container-mem`.
+  - **Confidence and refusal:** Clean single runs report `confidence medium`; any caveat lowers
+    confidence to `low` with explicit reason codes (`short_run`, `throttled` on Linux with
+    `throttled_ratio > 0.2`, `over_grant_peak` on macOS/uncapped runs with `peak_mc > grant × 1.25`,
+    `noisy_host` on short grants, outside load, or memory pressure, and `suspected_cache_hit` under
+    `2 s`). When `CMD` runs `docker` or `compose` with `slice_peak == scope_peak` and average usage
+    below `0.1` cores, the probe refuses a proposal and tells the author to pass
+    `$NICELY_CONTAINER_ARGS`.
+
 ## 3. Scheduling policies
 
 Leaf tasks (`nicely [flags] -- CMD`) and top-level jobserver leases (`nicely run -n N -- CMD`) share

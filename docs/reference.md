@@ -77,7 +77,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **additive-only, forever**
@@ -85,15 +85,72 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--cpus N\|A..B\|A..\|A..all` | `1` | Whole CPU count (`4`, rigid), bounded work-conserving range (`2..6`), or open-ended range (`1..`, `1..all`) whose ceiling resolves to the machine's available CPUs (at least `A` when `A` exceeds available CPUs, matching `A..A`). Choose a bounded top near a known scaling knee, or use an open-ended range when the task scales to the machine. |
+| `--cpus N\|A..B\|A..\|A..all` | `1` (`1..2` with `--provisional`) | Whole CPU count (`4`, rigid), bounded work-conserving range (`2..6`), or open-ended range (`1..`, `1..all`) whose ceiling resolves to the machine's available CPUs (at least `A` when `A` exceeds available CPUs, matching `A..A`). Choose a bounded top near a known scaling knee, or use an open-ended range when the task scales to the machine. |
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises bookings above the declared floor at every width (including clamped `< lo` grants and `--off-cpus` fallbacks) and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
-| `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises bookings above the declared floor and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
+| `--mem SIZE` | `0` (`512M` with `--provisional` and no history) | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises bookings above the declared floor and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
 | `--container-mem SIZE` | `0` | Fixed memory (`Cfix`) of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.14`). Combines with `--container-mem-per-worker` (`Cpw`) as `C(w) = Cfix + Cpw·w` at the granted width `w`; either may be given alone. On Linux, books `CMD`'s memory `client(w)` plus `C(w)` on the host budget. On macOS, books `client(w)` on the host budget and `C(w)` against the Docker VM budget (probed lazily on the first container-memory task; see [macOS VM budget](containers.md#lazy-docker-vm-probe-and-vm-budget-macos)). `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own memory, and history learns `CMD`'s memory separately (see [Memory learning](how-it-works.md#memory-learning)). |
 | `--container-mem-per-worker SIZE` | `0` | Per-worker memory of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.21`). Adds a slope to `--container-mem` so container memory scales with the granted width `w`: `C(w) = Cfix + Cpw·w`, acting as a floor at every width `1..=hi` (including clamped grants and `--off-cpus` fallbacks). Either flag may be given alone; on an older server the wrapper waits to replace it or exits `76` when waiting is unsafe (see [Exit codes](#exit-codes)). |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
-| `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. On Linux, when a `docker.service` cgroup is readable, the server records telemetry-only daemon deltas while `--unmeasured` tasks run (see [Memory learning](how-it-works.md#memory-learning) and [`task` event fields](analysis.md#task-one-per-task-when-it-ends)). |
+| `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. On Linux, when a `docker.service` cgroup is readable, the server records telemetry-only daemon deltas while `--unmeasured` tasks run (see [Memory learning](how-it-works.md#memory-learning) and [`task` event fields](analysis.md#task-one-per-task-when-it-ends)). Never prints an advisory sizing probe. |
+| `--provisional` | off | Marks a declaration as unmeasured guesswork (requires server ≥ `0.8.24`; on an older server the wrapper waits to replace it or exits `76` when supervised/unsafe). When governed with no prior measured history, books any declared sizing flags and otherwise falls back to conservative defaults (`--cpus 1..2` when `--cpus` is omitted; `512M` fixed memory without a hard kill cap when neither `--mem` nor `--mem-per-worker` is declared). Prints a one-run advisory sizing proposal on stderr at exit unless `--unmeasured` is set. No effect when governing is off. |
+| `--probe-json` | off | Emits the one-run advisory sizing proposal on stderr as a single compact JSON line instead of text (requires server ≥ `0.8.24`). Equivalent to setting `NICELY_PROBE_JSON=1` in the environment. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
+
+**Repeated flags:** Passing `--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
+`--container-mem-per-worker`, `--off-cpus`, `--key`, or `--class` more than once (in the task
+wrapper, `nicely bench`, or `nicely run`) is a usage error: `nicely` exits `64` and names both
+values without running `CMD`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`) are
+idempotent.
+
+### One-run advisory probe
+
+When governed and not `--unmeasured`, `nicely` prints one advisory sizing line on stderr after
+`CMD` exits if either:
+
+1. `--provisional` was passed, or
+2. no sizing flag (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
+   `--container-mem-per-worker`) was passed and the key had no prior measured history.
+
+The probe never writes to stdout and never changes `CMD`'s exit code. Pass `--probe-json` or set
+`NICELY_PROBE_JSON=1` to emit the structured JSON form instead of text.
+
+**Text line format (stable, paste-ready after `): `):**
+
+```text
+nicely: provisional sizing (confidence medium): --cpus 1..4 --mem 500M --container-mem 1000M
+nicely: provisional sizing (confidence medium; container-mem not observable here): --cpus 1..4 --mem 640M
+nicely: provisional sizing (confidence low: short_run, suspected_cache_hit; container-mem not observable here): --cpus 1..2
+nicely: provisional sizing refused (containers_outside_slice): pass $NICELY_CONTAINER_ARGS so containers run inside the task slice
+```
+
+- CPU proposes `1..hi` where `hi = max(ceil(cpu_ms / dur_ms), ceil(peak_mc / 1000))`, floored at
+  `2` and capped at `8`.
+- Memory proposes fixed `--mem` from client peak × `1.25` (rounded up) and, on sliced Linux when
+  `slice_peak > scope_peak`, `--container-mem` from `(slice_peak − scope_peak)` × `1.25`. Outside
+  sliced Linux, container memory is reported as `not observable here` and never proposed as `0`.
+  Runs shorter than `400 ms` omit `--mem` and `--container-mem`.
+- Low-confidence reasons: `short_run` (`dur_ms < 400`), `throttled` (Linux cgroup
+  `throttled_ratio > 0.2`), `over_grant_peak` (macOS or uncapped run with
+  `peak_mc > grant × 1.25`), `noisy_host` (grant below requested ceiling, covering server sample
+  with outside cores `> max(1, machine_cpus / 8)`, or memory pressure), `suspected_cache_hit`
+  (`dur_ms < 2000`), and `containers_outside_slice` (refusal when `CMD` runs `docker` or `compose`
+  with `slice_peak == scope_peak` and `used_cores < 0.1`).
+
+**JSON format (`schema: 1`, single compact line on stderr; shared with history-based suggestions):**
+
+```json
+{"schema":1,"kind":"sizing_proposal","source":"probe","key":"api:test","runs":1,"confidence":"medium","reasons":[],"refused":false,"refusal_reason":null,"advice":null,"proposed":{"cpus":"1..4","mem":"500M","mem_per_worker":null,"container_mem":"1000M","container_mem_per_worker":null,"flags":"--cpus 1..4 --mem 500M --container-mem 1000M"},"container_mem_observable":true,"container_mem_note":null,"bounds":{"cpu_floor":2,"cpu_cap":8,"cpu_capped":false,"headroom":1.25},"observed":{"granted_cpus":4,"dur_ms":5000,"cpu_ms":12000,"used_cores":2.4,"peak_mc":3600,"client_peak_mb":400,"slice_peak_mb":1200,"container_peak_mb":800,"throttled_usec":0,"throttled_ratio":0.0}}
+```
+
+- `source`: `"probe"` for a one-run advisory probe (`runs: 1`); `"history"` for multi-run
+  suggestions.
+- `confidence`: `"low"`, `"medium"`, or `"high"`.
+- `proposed`: `null` when `refused` is `true`; otherwise carries `cpus`, optional `mem`,
+  `mem_per_worker`, `container_mem`, `container_mem_per_worker`, and the paste-ready `flags`
+  string.
+- `container_mem_observable`: `true` on sliced Linux when client scope peak is observed; `false`
+  elsewhere, with `container_mem_note: "not observable here"` and `observed.container_peak_mb: null`.
 
 **Memory size syntax (`SIZE`):** `1.5G`, `450M`, `1024K`, or plain MB (`450`). Suffixes are
 case-insensitive (`G`/`g` = 1024 MB, `M`/`m` = 1 MB, `K`/`k` = 1/1024 MB), rounded to whole MB.
