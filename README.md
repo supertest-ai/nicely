@@ -10,22 +10,13 @@ and returns the grant when the command exits:
 nicely --cpus 1..6 -- playwright test --workers={cpus}
 ```
 
-## Why nicely?
+## Why nicely
 
-When several people or coding agents share one development machine, every heavy tool sizes itself as
-if it owned the box:
+Without a shared governor, every layer guesses the machine size on its own: a task runner starts several jobs at once, each test runner grabs most or all of the cores, and compilers inside those jobs spawn their own threads. Run a few checks together on a shared build host or laptop and the layers multiply — CPU thrashes, memory spikes, and tests fail with timeouts or OOM kills that look flaky. Hardcoding small worker counts wastes cores when the machine is quiet; serializing everything is safe but slow.
 
-- Playwright takes half the cores;
-- Vitest takes all but one;
-- `pytest -n auto` takes all of them;
-- bundlers and compilers grab every core they see.
+`nicely` puts one admission point in front of every heavy task on the machine. Each task states only what it is — a worker range, and optionally memory — never the size of the host. The machine decides how much width it gets right now, and history corrects sizing from real runs.
 
-Run three full checks at once and the machine thrashes, hits memory limits, and OOM-kills tests that
-then look flaky. Lowering every tool's worker count by hand wastes cores when only one check is
-running; serializing everything is safe but slow.
-
-`nicely` decides each task's worker count at the moment it starts, based on what the whole machine
-is doing right now and what recent runs of that task actually used.
+See [Why nicely](docs/sizing.md#why-nicely) for a worked example on a 32-core host and a 10-core laptop, or jump straight to [Base case: get governed in two minutes](docs/sizing.md#base-case-get-governed-in-two-minutes).
 
 ## Install
 
@@ -135,7 +126,7 @@ knee, or widths history has never seen, sweep widths with `nicely bench`:
 nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
 ```
 
-See [Sizing Tasks — When to run `nicely bench`](docs/sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees)
+See [Sizing Tasks — Benchmarking with `nicely bench`](docs/sizing.md#benchmarking-with-nicely-bench)
 for how to interpret results and container caveats, or
 [`nicely bench`](docs/reference.md#sizing-tasks-nicely-bench) for flags and the JSON schema.
 
@@ -318,7 +309,7 @@ flowchart LR
 
 | Guide | What you will find |
 |---|---|
-| [Sizing Tasks](docs/sizing.md) | Ordered workflow for task authors: day-one leaf wrapping and `--provisional`, letting history size tasks, when to declare memory, when to run `nicely bench`, picking CPU knees, refining from telemetry, and container/build caveats. |
+| [Sizing Tasks](docs/sizing.md) | Why `nicely` exists, the two-minute base case for wrapping leaf tasks, and the optional tuning and monitoring track (finding mis-sized tasks, history and auto-fit, declaring memory, `nicely bench`, containers and image builds, and when to stop tuning). |
 | [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely bench`/`top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
 | [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
 | [Governing Containers](docs/containers.md) | Client integration guide for container workloads: Linux task slices, `NICELY_CONTAINER_ARGS` and `NICELY_CGROUP_PARENT`, `--container-mem` / `--container-mem-per-worker`, macOS Docker VM budgets, platform enforcement, known gaps, and sizing. |

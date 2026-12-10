@@ -304,7 +304,7 @@ ORDER BY waited_s DESC;
 How to read it:
 
 - Mostly `cpu` or `reservation`: the CPU pool is the bottleneck (`reservation` is specifically wait time where the task fit the current room but was held for the queue head).
-- `cpu_feedback`: competing outside CPU load shrank the governed pool (`--feedback`), and the task would have fit at nominal. When the pool shrink and the memory backstop apply at once, the wait is charged to `cpu_feedback` (CPU is checked first).
+- `cpu_feedback`: competing outside CPU load shrank the governed pool (`--feedback`), and the task would have fit at nominal (split out of `backstop` in `0.9.0`, leaving `backstop` for OS memory-pressure pauses). When the pool shrink and the memory backstop apply at once, the wait is charged to `cpu_feedback` (CPU is checked first).
 - `mem`: the memory budget or overestimated memory grants (check Query 2).
 - `container_mem`: the macOS Docker VM memory budget (75% of the VM's `MemTotal`).
 - `backstop`: OS memory pressure paused new memory grants (`mem_backstop`).
@@ -329,7 +329,7 @@ GROUP BY hour ORDER BY hour;
 ```
 
 When both `competing` and `avg_queued` are high, outside work is crowding out governed tasks—the
-exact case `--feedback` is built for.
+exact case `--feedback` is built for. Outside CPU load is recorded on `sample` events (`cores_outside`, `cores_competing_ema`) rather than as a column on `task` records.
 
 ## Shipping with OpenTelemetry
 

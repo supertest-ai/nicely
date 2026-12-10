@@ -22,7 +22,9 @@ until it exits:
   granted width `w`, clamped to `mem_budget_mb`) while `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own
   `client(w)` share. A task that declared no memory is charged what its history measured, with no
   memory limit, since a measurement can miss its real work (a `docker build` measures only the
-  client). Declaring memory with `--unmeasured` still enforces hard limits (see
+  client). Declaring memory with `--unmeasured` still enforces hard limits, and because
+  `--unmeasured` ignores history, an OOM kill on an `--unmeasured` task is never doubled
+  automatically and repeats until you raise the declaration (see
   [Floors, hard caps, and `--unmeasured`](sizing.md#floors-hard-caps-and---unmeasured)).
   Under rootless Docker with the systemd cgroup driver, `docker run` / `docker create` containers
   started with `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`) share the
@@ -116,7 +118,7 @@ until it exits:
 memory or benching, see [Sizing Tasks](sizing.md).)*
 
 After each run, the wrapper records a compact line under `$XDG_STATE_HOME/nicely/mem/` (keeping the
-last 10 runs per task key) with workers, peak MB, wall duration, CPU time, peak 1-second CPU load
+last 10 runs per task key, `KEEP = 10`) with workers, peak MB, wall duration, CPU time, peak 1-second CPU load
 (`peak_mc`, in millicores), optional trailing markers (`killed`, `unmeasured`, or `client_only`),
 and optional telemetry-only tokens (`cmb=<MB>`, `dmb=<MB>`, `dsh=<N>`, `danon=<MB>`), plus `cg=rootful-twin`
 when Linux containers were measured through rootful Docker's root-level slice (see
@@ -228,10 +230,22 @@ without its containers, a **marked** entry is a history line carrying the `clien
     under memory pressure are not excluded from the fit. (OOM-killed runs are marked `killed` and
     excluded above.)
 
+### Run outcomes and history
+
+| Run outcome | Memory booking & fit | Duration (`est_ms`) & CPU (`peak_mc`, `cap`) |
+|---|---|---|
+| **Clean run** (exit `0`, `≥ 400 ms`) | Feeds memory estimate and multi-width fit; settles older `killed` runs (at `≤ workers` for declared per-worker and auto-fitted undeclared ranged tasks; any width for flat estimates). | Feeds duration, Amdahl model, `cores`, `peak_mc`, and width `cap`. |
+| **Clean short run** (`< 400 ms`) | Excluded from multi-width fit points, but still enforces the `1.25 × peak` floor if its peak is high and settles older `killed` runs under the same width rule. | Same as clean run. |
+| **OOM-killed run** (`killed`) | Excluded from fit points. Records `2 × max(peak, cap)` — or `2 × max(scope_peak, cap_mb(client_mem))` on sliced Linux with container memory — as a floor until a later clean run (with the same `client_only` tag) settles it. | Excluded from duration. Feeds `cores`, `peak_mc`, and `cap` only if no clean run is in the ring. |
+| **Failed run** (`failed`, nonzero exit without OOM) | Excluded from fit points. Acts as a memory floor only (never lowers a declaration; when every run in the ring is `failed`, only raises above declared memory). | Excluded from duration and CPU metrics. |
+| **Cancelled run** | Signal cancellation (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`, or leader `SIGKILL`) records as `failed` (memory floor only). Unclean wrapper `SIGKILL` or cancellation while queued writes no history entry (`reclaimed: true` or `ran: false`). | Excluded. |
+| **Unmeasured run** (`--unmeasured`) | Ignored by all measured memory sizing and floors; an `--unmeasured` task ignores all measured memory history (and an OOM kill on it is never doubled). | Ignored by CPU metrics; finished runs still inform wall duration (`est_ms`). |
+
 ### Width caps and Amdahl duration estimates
 
 - **Learned width cap:** If a run had more workers than it kept busy over 1-second windows, `nicely`
-  caps future widths at `peak + 25%` (never below `--cpus` minimum). A suite that never uses more
+  caps future widths at `peak + 25%` (never below `--cpus` minimum; applied under `--sched group`
+  and `easy`, ignored under `--sched fifo`). A suite that never uses more
   than 2 cores will not be handed 10. Conversely, a run that saturated every worker it was given
   lifts an unconfirmed cap, so a narrow run or no-op build does not permanently pin the next full
   run narrow.
@@ -525,7 +539,7 @@ For the historical design record behind the 0.6.0 rewrite and token-ownership mo
 - **Scaling knees are declared on `--cpus`, not auto-capped by contention.** History caps a task at
   its observed 1-second peak + 25% (missing sub-second bursts, and on macOS unscoped processes that
   exit unreaped leave the sum). To measure a task's scaling knee, run `nicely bench` (see
-  [Sizing Tasks — When to run `nicely bench`](sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees))
+  [Sizing Tasks — Benchmarking with `nicely bench`](sizing.md#benchmarking-with-nicely-bench))
   or Query 1 in [docs/analysis.md](analysis.md#1-the-knee-per-task-width-against-duration) from
   natural width variation.
 - **Backfilling on time requires duration history.** A first run with no duration history can only

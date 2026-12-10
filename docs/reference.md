@@ -133,7 +133,7 @@ and refining these flags, see [Sizing Tasks](sizing.md).
 | `--probe-json` | off | Emits the one-run advisory sizing proposal on stderr as a single compact JSON line instead of text (requires server ≥ `0.8.24`). Equivalent to setting `NICELY_PROBE_JSON=1` in the environment. Silenced when `NICELY_PROBE=0` is set. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
 
-**Repeated flags:** Passing `--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
+**Repeated flags (`≥ 0.8.24`):** Passing `--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
 `--container-mem-per-worker`, `--off-cpus`, `--key`, or `--class` more than once (in the task
 wrapper, `nicely bench`, or `nicely run`, including `=` forms) is a usage error: `nicely` exits
 `64` and names both values without running `CMD`. Boolean flags (`--unmeasured`, `--provisional`,
@@ -321,7 +321,7 @@ terminal's named palette so light and dark themes both read cleanly.
 
 - **Interactive mode (`nicely top`):** requires a terminal on both stdin and stdout. If either is
   not a terminal, `nicely top` prints a one-line error to stderr and exits `2`.
-- **One-shot mode (`nicely top --once [WxH]`):** renders one plain-text frame to stdout (using the
+- **One-shot mode (`nicely top --once [WxH]`, `≥ 0.9.3`):** renders one plain-text frame to stdout (using the
   second snapshot so recent events are included) and exits `0`, or `1` if the server is down. `WxH`
   defaults to the stdout terminal size when stdout is a terminal, otherwise `160x40`. Unknown
   arguments or invalid sizes print a message to stderr and exit `2`.
@@ -434,7 +434,7 @@ Key behavioral details:
 
 ## Sizing tasks: `nicely bench`
 
-*(Flag and JSON schema reference below; see [Sizing Tasks — When to run `nicely bench`](sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees)
+*(Flag and JSON schema reference below; see [Sizing Tasks — Benchmarking with `nicely bench`](sizing.md#benchmarking-with-nicely-bench)
 for when to bench vs. letting history size a task.)*
 
 ```sh
@@ -510,8 +510,15 @@ Key behavioral details:
   `proposed.mem_per_worker` `null`, with remediation advice in `mem.advice` and on stderr) occurs
   only when memory-invalid widths leave fewer than 2 usable widths with evidence (with at least one
   run `>= 400 ms`), or when a per-width check fails. Memory never lowers `proposed.cpus`.
-- **Containers:** `nicely bench` does not accept `--container-mem` or `--container-mem-per-worker`;
-  see [Sizing Tasks — Container caveat](sizing.md#container-caveat) and
+- **Containers:** `nicely bench` does not accept `--container-mem` or `--container-mem-per-worker`.
+  Container memory visibility during a sweep depends on the host and Docker cgroup driver (assuming
+  `CMD` passes `$NICELY_CONTAINER_ARGS` or `NICELY_CGROUP_PARENT`): on sliced Linux with rootless
+  Docker (systemd driver) or rootful Docker with the `systemd` cgroup driver (`≥ 0.9.3`, via
+  `container_cgroup: "rootful-twin"`), `nicely bench` sees container memory alongside `CMD` and
+  folds combined client + container `peak_mb` into one `mem` proposal (split client from container
+  memory manually when declaring `--container-mem*`); on macOS (Docker VM) and unsliced Linux (or
+  rootful Docker without the `systemd` cgroup driver), `nicely bench` cannot observe container
+  memory. See [Sizing Tasks — Container caveat](sizing.md#container-caveat) and
   [Sizing a container lane](containers.md#sizing-a-container-lane).
 
 **Output schema (`schema: 1`):**
