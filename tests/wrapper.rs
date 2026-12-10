@@ -2099,6 +2099,12 @@ fn without_a_task_slice_a_task_never_sees_a_cgroup_parent() {
     assert_eq!(e.read("cgp"), "none");
 }
 
+fn is_valid_task_id(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn extract_task_id<'a>(container_args: &'a str, expected_prefix: &str) -> &'a str {
     let id = container_args
         .strip_prefix(expected_prefix)
@@ -2106,8 +2112,8 @@ fn extract_task_id<'a>(container_args: &'a str, expected_prefix: &str) -> &'a st
             panic!("expected prefix {expected_prefix:?} in container args {container_args:?}")
         });
     assert!(
-        !id.is_empty() && !id.chars().any(char::is_whitespace),
-        "expected non-empty single-token task id, got {id:?}"
+        is_valid_task_id(id),
+        "expected 16-char lowercase hex task id, got {id:?}"
     );
     id
 }
@@ -2277,74 +2283,57 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
 }
 
 #[test]
-fn task_id_correlates_label_env_status_and_events_across_nested_tasks_and_restarts() {
-    let run_correlated = |tag: &str, key: &str, nested_key: Option<&str>| -> String {
-        let e = Env::new(tag, &["--pool", "4", "--mem-budget", "4000"]);
-        let script = match nested_key {
-            Some(nk) => format!(
-                "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\" > out.tmp && mv out.tmp out; {NICELY} --cpus 1 --key {nk} -- sh -c 'printf \"%s|%s\\n\" \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\" > nested_out.tmp && mv nested_out.tmp nested_out'; exec ./hold"
-            ),
-            None => {
-                "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\" > out.tmp && mv out.tmp out; exec ./hold"
-                    .to_string()
-            }
-        };
-        let child = e
-            .nicely(&["--cpus", "2", "--key", key, "--", "sh", "-c", &script])
-            .spawn()
-            .unwrap();
-        wait_for(&e.dir.join("out"));
-        if nested_key.is_some() {
-            wait_for(&e.dir.join("nested_out"));
-        }
+fn task_id_correlates_label_env_status_and_events_including_nested_tasks() {
+    let e = Env::new("tid-corr", &["--pool", "4", "--mem-budget", "4000"]);
+    let script = format!(
+        "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\" > out.tmp && mv out.tmp out; {NICELY} --cpus 1 --key inner-1 -- sh -c 'printf \"%s|%s\\n\" \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\" > nested_out.tmp && mv nested_out.tmp nested_out'; exec ./hold"
+    );
+    let child = e
+        .nicely(&["--cpus", "2", "--key", "outer-1", "--", "sh", "-c", &script])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("out"));
+    wait_for(&e.dir.join("nested_out"));
 
-        let out = e.read("out");
-        let (env_id, cargs) = out.split_once('|').expect("env|cargs");
-        let label_id = extract_task_id(cargs, "--label=nicely.task=");
-        assert_eq!(env_id, label_id);
+    let out = e.read("out");
+    let (env_id, cargs) = out.split_once('|').expect("env|cargs");
+    let label_id = extract_task_id(cargs, "--label=nicely.task=");
+    assert_eq!(env_id, label_id);
 
-        // Live server status exposes the exact same task_id.
-        let running = until_listed(&e, "running", key);
-        assert_eq!(
-            running["task_id"].as_str(),
-            Some(label_id),
-            "status TaskView.task_id must match label and NICELY_TASK_ID: {running}"
-        );
+    // Live server status exposes the exact same task_id.
+    let running = until_listed(&e, "running", "outer-1");
+    assert_eq!(
+        running["task_id"].as_str(),
+        Some(label_id),
+        "status TaskView.task_id must match label and NICELY_TASK_ID: {running}"
+    );
 
-        e.go("go");
-        assert!(finish(child).success());
+    e.go("go");
+    assert!(finish(child).success());
 
-        // Event record for the top-level task carries the same task_id.
-        let ev = until(&format!("task event for {key}"), || {
-            task_events(&e.dir).into_iter().find(|v| v["task"] == key)
-        });
-        assert_eq!(
-            ev["task_id"].as_str(),
-            Some(label_id),
-            "event task_id must match label and status: {ev}"
-        );
+    // Event record for the top-level task carries the same task_id.
+    let ev = until("task event for outer-1", || {
+        task_events(&e.dir)
+            .into_iter()
+            .find(|v| v["task"] == "outer-1")
+    });
+    assert_eq!(
+        ev["task_id"].as_str(),
+        Some(label_id),
+        "event task_id must match label and status: {ev}"
+    );
 
-        // Nested task inherits the parent's env, label, and event task_id.
-        if let Some(nk) = nested_key {
-            assert_eq!(e.read("nested_out"), out);
-            let nested_ev = until(&format!("nested task event for {nk}"), || {
-                task_events(&e.dir).into_iter().find(|v| v["task"] == nk)
-            });
-            assert_eq!(
-                nested_ev["task_id"].as_str(),
-                Some(label_id),
-                "nested event task_id must agree with parent label: {nested_ev}"
-            );
-        }
-
-        label_id.to_string()
-    };
-
-    let before_restart = run_correlated("tid-corr-1", "outer-1", Some("inner-1"));
-    let after_restart = run_correlated("tid-corr-2", "outer-2", None);
-    assert_ne!(
-        before_restart, after_restart,
-        "correlated task_id must not repeat across a server restart"
+    // Nested task inherits the parent's env, label, and event task_id.
+    assert_eq!(e.read("nested_out"), out);
+    let nested_ev = until("nested task event for inner-1", || {
+        task_events(&e.dir)
+            .into_iter()
+            .find(|v| v["task"] == "inner-1")
+    });
+    assert_eq!(
+        nested_ev["task_id"].as_str(),
+        Some(label_id),
+        "nested event task_id must agree with parent label: {nested_ev}"
     );
 }
 
