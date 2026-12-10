@@ -11,9 +11,10 @@ and memory so everyone can keep working. It works when everyone participates.
   `git status` alone.
 - Choose a stable `--key` for the task. If its worker count can vary, start with floor `1`
   (`--cpus 1..N`) and pass `{cpus}` to its worker flag. Leave memory undeclared by default so
-  history sizes it without a hard kill cap (add `--provisional` for a first-run sizing line).
-  Declare memory only when first runs must not overshoot, a hard cap is needed, or a ranged
-  task needs base `--mem` + `--mem-per-worker` so narrower grants book less:
+  history sizes it without a hard kill cap—from `0.9.2`, ranged tasks fit base + per-worker on
+  their own once runs span `≥ 2×` in width (add `--provisional` for a first-run sizing line).
+  Declare memory only when first runs must not overshoot, a hard cap is needed, or a ranged task
+  needs width-proportional bookings from run one:
 
   ```sh
   nicely --cpus 1..8 --key myproject:rust-tests -- cargo test -j '{cpus}' -- --test-threads='{cpus}'

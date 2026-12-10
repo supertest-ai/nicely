@@ -1875,6 +1875,623 @@ mod fit_proptests {
                 }
             }
         }
+
+        #[test]
+        fn undeclared_multi_width_sizing_satisfies_floor_cap_and_span_gate(
+            lo in 1usize..=12,
+            span in 1usize..=20,
+            client_only in any::<bool>(),
+            runs in proptest::collection::vec(arb_run(), 1..=10),
+        ) {
+            let hi = lo + span;
+            let undeclared = Want {
+                cpu_min: lo,
+                cpu_max: hi,
+                mem_fixed: 0,
+                mem_per_worker: 0,
+            };
+            let (got, _) = sized(undeclared, &runs, client_only);
+
+            let eligible: Vec<&history::Run> = runs
+                .iter()
+                .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
+                .collect();
+            let fit_points: Vec<(usize, u64)> = eligible
+                .iter()
+                .filter(|r| !r.killed && !r.failed && r.dur_ms >= history::MIN_MEM_EVIDENCE_MS)
+                .map(|r| (r.workers.max(1), r.mb))
+                .collect();
+
+            let w_min = fit_points.iter().map(|&(w, _)| w).min();
+            let w_max = fit_points.iter().map(|&(w, _)| w).max();
+            let qualifies = match (w_min, w_max) {
+                (Some(mn), Some(mx)) => mx >= mn.saturating_mul(2),
+                _ => false,
+            };
+
+            if !qualifies {
+                let expected = history::estimate(&runs, 0, 0, hi, client_only).unwrap_or(0);
+                prop_assert_eq!(got.mem_per_worker, 0);
+                prop_assert_eq!(got.mem_fixed, expected);
+            } else {
+                let w_max = w_max.unwrap();
+                let (f_raw, p_raw) = history::fit_upper_envelope(&fit_points).unwrap();
+                let f_fit = f_raw * history::HEADROOM;
+                let p_fit = p_raw * history::HEADROOM;
+                let fit_at_w_max = f_fit + p_fit * w_max as f64;
+
+                // Independently collect active floor runs directly from the raw ring by scanning
+                // newest-to-oldest and tracking the narrowest later clean measured run.
+                let mut active_floors: Vec<(usize, usize)> = Vec::new();
+                let mut min_later_clean_w: Option<usize> = None;
+                for r in runs.iter().rev() {
+                    if r.unmeasured || r.mb == 0 || r.client_only != client_only {
+                        continue;
+                    }
+                    let need = (r.mb as f64 * history::HEADROOM).ceil() as usize;
+                    if r.killed {
+                        if min_later_clean_w.is_none_or(|w| w > r.workers) {
+                            active_floors.push((r.workers.max(1), need));
+                        }
+                    } else {
+                        active_floors.push((r.workers.max(1), need));
+                        if !r.failed {
+                            min_later_clean_w =
+                                Some(min_later_clean_w.map_or(r.workers, |m| m.min(r.workers)));
+                        }
+                    }
+                }
+                let flat_need = active_floors
+                    .iter()
+                    .map(|&(_, need)| need)
+                    .max()
+                    .unwrap_or(0);
+
+                // Per-run floor holds for every active floor run at its own width w_r <= hi
+                // (and, since booking is non-decreasing, at every width in w_r..=hi).
+                for &(w_r, need) in &active_floors {
+                    if w_r <= hi {
+                        prop_assert!(
+                            booking(got, w_r) >= need,
+                            "floor violated at w={w_r}: booking={} < need={need} (got={got:?})",
+                            booking(got, w_r)
+                        );
+                    }
+                }
+
+                // Rule 4: never below flat at w >= W, and never above the linear extrapolation cap
+                // max(flat, fit(W)) + p_fit * (w - W) at w > W.
+                let anchor_f64 = (flat_need as f64).max(fit_at_w_max);
+                let top = hi.max(w_max + 4);
+                for w in w_max..=top {
+                    prop_assert!(
+                        booking(got, w) >= flat_need,
+                        "below flat at w={w} >= W={w_max}: booking={} < flat={flat_need} (got={got:?})",
+                        booking(got, w)
+                    );
+                    if w > w_max {
+                        let cap = (anchor_f64 + p_fit * (w - w_max) as f64).ceil() as usize;
+                        prop_assert!(
+                            booking(got, w) <= cap,
+                            "extrapolation cap exceeded at w={w} > W={w_max}: booking={} > cap={cap} (got={got:?})",
+                            booking(got, w)
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn fixed_width_undeclared_keeps_pre_change_flat_estimate(
+            cpus in 1usize..=32,
+            client_only in any::<bool>(),
+            runs in proptest::collection::vec(arb_run(), 0..=10),
+        ) {
+            let fixed = Want {
+                cpu_min: cpus,
+                cpu_max: cpus,
+                mem_fixed: 0,
+                mem_per_worker: 0,
+            };
+            let (got, hist_mb) = sized(fixed, &runs, client_only);
+            let pre_est = history::estimate(&runs, 0, 0, cpus, client_only);
+            prop_assert_eq!(
+                got.mem_per_worker,
+                0,
+                "fixed-width undeclared must stay flat: {:?}",
+                got
+            );
+            prop_assert_eq!(got.mem_fixed, pre_est.unwrap_or(0));
+            prop_assert_eq!(hist_mb, pre_est);
+            prop_assert_eq!(booking(got, cpus), pre_est.unwrap_or(0));
+        }
+    }
+}
+
+#[test]
+fn undeclared_bursty_build_tightens_narrow_and_covers_wide() {
+    let want = Want {
+        cpu_min: 4,
+        cpu_max: 32,
+        mem_fixed: 0,
+        mem_per_worker: 0,
+    };
+
+    // Real audit numbers (bursty-build, 4..32) before its first w=31 run:
+    // flat booking was ceil(1747 * 1.25) = 2184 MB (over-booked at w=4, under-booked at w=31).
+    let pre_wide = [
+        clean_run(4, 686, 67_162),
+        clean_run(16, 1747, 25_379),
+        clean_run(4, 781, 39_794),
+    ];
+    let flat_pre = (1747.0 * history::HEADROOM).ceil() as usize;
+    let (got_pre, _) = sized(want, &pre_wide, false);
+    assert!(
+        got_pre.mem_per_worker > 0,
+        "scaling fixture should fit a positive slope: {got_pre:?}"
+    );
+    assert!(
+        booking(got_pre, 4) < flat_pre,
+        "narrow width should tighten below flat {flat_pre}: {got_pre:?}"
+    );
+    assert!(
+        booking(got_pre, 4) >= (781.0 * history::HEADROOM).ceil() as usize,
+        "narrow width must still cover w=4 peak * 1.25: {got_pre:?}"
+    );
+    assert!(
+        booking(got_pre, 16) >= flat_pre,
+        "widest observed width must stay at or above flat {flat_pre}: {got_pre:?}"
+    );
+    assert!(
+        booking(got_pre, 31) > 3072,
+        "first wide w=31 run must cover the 3072 MB peak (flat {flat_pre} under-booked it): got {}",
+        booking(got_pre, 31)
+    );
+
+    // Full ring for bursty-build after w=31 and subsequent runs: flat was 3840 MB at every width.
+    let full_ring = [
+        clean_run(4, 686, 67_162),
+        clean_run(16, 1747, 25_379),
+        clean_run(4, 781, 39_794),
+        clean_run(31, 3072, 26_377),
+        clean_run(10, 1497, 37_280),
+        clean_run(16, 1954, 14_533),
+        clean_run(16, 1909, 21_475),
+    ];
+    let flat_full = (3072.0 * history::HEADROOM).ceil() as usize;
+    let (got_full, _) = sized(want, &full_ring, false);
+    assert!(
+        booking(got_full, 4) < flat_full / 2,
+        "narrow w=4 booking should be under half of flat {flat_full}, got {}",
+        booking(got_full, 4)
+    );
+    for run in &full_ring {
+        let need = (run.mb as f64 * history::HEADROOM).ceil() as usize;
+        assert!(
+            booking(got_full, run.workers) >= need,
+            "ring entry w={} peak={} not covered: got {} < {need}",
+            run.workers,
+            run.mb,
+            booking(got_full, run.workers)
+        );
+    }
+    assert!(booking(got_full, 31) >= flat_full);
+    assert!(booking(got_full, 32) >= flat_full);
+
+    // Second scaling fixture (scaling-suite, 4..31): flat was ceil(3082 * 1.25) = 3853 MB.
+    let suite_want = Want {
+        cpu_min: 4,
+        cpu_max: 31,
+        mem_fixed: 0,
+        mem_per_worker: 0,
+    };
+    let scaling_suite = [
+        clean_run(6, 792, 23_202),
+        clean_run(26, 2717, 19_654),
+        clean_run(5, 673, 7_332),
+        clean_run(18, 1918, 3_268),
+        clean_run(30, 3082, 3_665),
+    ];
+    let flat_suite = (3082.0 * history::HEADROOM).ceil() as usize;
+    let (got_suite, _) = sized(suite_want, &scaling_suite, false);
+    assert!(
+        booking(got_suite, 4) < flat_suite / 4,
+        "scaling-suite w=4 should tighten sharply from flat {flat_suite}, got {}",
+        booking(got_suite, 4)
+    );
+    assert!(booking(got_suite, 30) >= flat_suite);
+    assert!(booking(got_suite, 31) >= flat_suite);
+}
+
+#[test]
+fn undeclared_flat_check_stays_flat() {
+    // Real audit numbers (flat-check, 1..32): flat peaks 706..802 MB across widths 6..32.
+    let check_want = Want {
+        cpu_min: 1,
+        cpu_max: 32,
+        mem_fixed: 0,
+        mem_per_worker: 0,
+    };
+    let flat_check = [
+        clean_run(10, 727, 5_085),
+        clean_run(6, 717, 20_553),
+        clean_run(10, 723, 8_532),
+        clean_run(10, 720, 10_035),
+        clean_run(10, 728, 10_787),
+        clean_run(8, 706, 12_869),
+        clean_run(8, 710, 11_431),
+        clean_run(8, 711, 21_853),
+        clean_run(32, 802, 10_708),
+        clean_run(12, 781, 8_134),
+    ];
+    let flat_check_need = (802.0 * history::HEADROOM).ceil() as usize;
+    let (got_check, _) = sized(check_want, &flat_check, false);
+    assert!(
+        booking(got_check, 1) >= (717.0 * history::HEADROOM).ceil() as usize,
+        "flat-check w=1 should stay near flat: {got_check:?}"
+    );
+    assert!(
+        booking(got_check, 32) <= flat_check_need + 32,
+        "flat-check w=32 should stay near flat {flat_check_need}: got {} ({got_check:?})",
+        booking(got_check, 32)
+    );
+    assert!(
+        booking(got_check, 32) - booking(got_check, 1) <= 64,
+        "flat-check spread across 1..32 should remain nearly flat: {got_check:?}"
+    );
+
+    // Strictly flat / non-growing fixture (flat-worker-suite, 1..8): slope clamps to 0.
+    let worker_want = Want {
+        cpu_min: 1,
+        cpu_max: 8,
+        mem_fixed: 0,
+        mem_per_worker: 0,
+    };
+    let flat_worker = [
+        clean_run(8, 3277, 75_656),
+        clean_run(8, 3734, 76_709),
+        clean_run(4, 3551, 142_495),
+        clean_run(4, 3941, 96_647),
+        clean_run(1, 3754, 246_865),
+        clean_run(4, 4040, 88_599),
+    ];
+    let flat_worker_need = (4040.0 * history::HEADROOM).ceil() as usize;
+    let (got_worker, _) = sized(worker_want, &flat_worker, false);
+    assert_eq!(got_worker.mem_per_worker, 0, "flat fixture must stay flat");
+    assert_eq!(booking(got_worker, 1), flat_worker_need);
+    assert_eq!(booking(got_worker, 8), flat_worker_need);
+}
+
+#[test]
+fn undeclared_falls_back_on_single_width_and_sub_2x_span() {
+    let want = Want {
+        cpu_min: 1,
+        cpu_max: 32,
+        mem_fixed: 0,
+        mem_per_worker: 0,
+    };
+
+    // 1. Single distinct clean width falls back to flat max * 1.25.
+    let single = [clean_run(4, 800, 10_000), clean_run(4, 960, 10_000)];
+    let (got_single, est_single) = sized(want, &single, false);
+    let legacy_single = history::estimate(&single, 0, 0, want.cpu_max, false);
+    assert_eq!(got_single.mem_per_worker, 0);
+    assert_eq!(got_single.mem_fixed, legacy_single.unwrap());
+    assert_eq!(est_single, legacy_single);
+
+    // Non-clean second width (short < 400ms, failed, killed, unmeasured) does not unlock fit.
+    let short_wide = clean_run(16, 1600, 399);
+    let mut failed_wide = clean_run(16, 1600, 10_000);
+    failed_wide.failed = true;
+    let mut killed_wide = clean_run(16, 3200, 10_000);
+    killed_wide.killed = true;
+    let mut unmeasured_wide = clean_run(16, 9999, 10_000);
+    unmeasured_wide.unmeasured = true;
+    for extra in [short_wide, failed_wide, killed_wide, unmeasured_wide] {
+        let ring = [single[0], extra];
+        let (got, est) = sized(want, &ring, false);
+        let legacy = history::estimate(&ring, 0, 0, want.cpu_max, false);
+        assert_eq!(
+            got.mem_per_worker, 0,
+            "ineligible run must not unlock fit: {extra:?}"
+        );
+        assert_eq!(got.mem_fixed, legacy.unwrap());
+        assert_eq!(est, legacy);
+    }
+
+    // 2. Span strictly under 2x falls back to flat max * 1.25.
+    for (w_lo, w_hi) in [(4usize, 7usize), (3, 5), (2, 3), (4, 5)] {
+        let ring = [
+            clean_run(w_lo, (w_lo as u64) * 200, 10_000),
+            clean_run(w_hi, (w_hi as u64) * 200, 10_000),
+        ];
+        let (got, est) = sized(want, &ring, false);
+        let legacy = history::estimate(&ring, 0, 0, want.cpu_max, false);
+        assert_eq!(
+            got.mem_per_worker, 0,
+            "span {w_lo}..{w_hi} (< 2x) must fall back to flat: {got:?}"
+        );
+        assert_eq!(got.mem_fixed, legacy.unwrap());
+        assert_eq!(est, legacy);
+    }
+
+    // 3. Exact 2x span boundary (4..8 and 3..6) qualifies for the fit.
+    for (w_lo, w_hi) in [(4usize, 8usize), (3, 6)] {
+        let ring = [
+            clean_run(w_lo, (w_lo as u64) * 200, 10_000),
+            clean_run(w_hi, (w_hi as u64) * 200, 10_000),
+        ];
+        let flat = ((w_hi as f64) * 200.0 * history::HEADROOM).ceil() as usize;
+        let (got, _) = sized(want, &ring, false);
+        assert!(
+            got.mem_per_worker > 0,
+            "exact 2x span {w_lo}..{w_hi} should fit: {got:?}"
+        );
+        assert!(
+            booking(got, w_lo) < flat,
+            "exact 2x span {w_lo}..{w_hi} should tighten narrow booking below {flat}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn undeclared_extrapolation_cap_and_floor_invariants() {
+    let want = Want {
+        cpu_min: 4,
+        cpu_max: 32,
+        mem_fixed: 0,
+        mem_per_worker: 0,
+    };
+
+    // 1. Clean extrapolation past W=8: booking(w > 8) <= max(flat, fit(8)) + p * (w - 8),
+    //    and booking(w >= 8) >= flat.
+    let clean_ring = [clean_run(4, 800, 10_000), clean_run(8, 1600, 10_000)];
+    let (got_clean, _) = sized(want, &clean_ring, false);
+    let flat_clean = (1600.0 * history::HEADROOM).ceil() as usize;
+    for w in 8..=32 {
+        assert!(booking(got_clean, w) >= flat_clean, "w={w}: {got_clean:?}");
+        let cap = flat_clean + 250 * (w - 8);
+        assert!(
+            booking(got_clean, w) <= cap,
+            "clean extrapolation exceeded cap at w={w}: {} > {cap}",
+            booking(got_clean, w)
+        );
+    }
+
+    // 2. Active floor run at w_r < W exceeding fit(w_r) (and below fit(W)):
+    //    a naive `f_out += deficit` keeping full slope p=250 would push w>8 above the cap,
+    //    so the single linear (F, p) must pivot at (W, anchor) to honour BOTH floor and cap.
+    let mut mid_failed = clean_run(4, 1200, 10_000); // need = 1500 (between fit(4)=1000 and fit(8)=2000)
+    mid_failed.failed = true;
+    let (got_mid, _) = sized(want, &[clean_ring[0], clean_ring[1], mid_failed], false);
+    let mid_need = (1200.0 * history::HEADROOM).ceil() as usize;
+    assert!(booking(got_mid, 4) >= mid_need);
+    assert!(booking(got_mid, 8) >= flat_clean);
+    for w in 9..=32 {
+        let cap = flat_clean + 250 * (w - 8);
+        assert!(
+            booking(got_mid, w) <= cap,
+            "mid-failed floor broke extrapolation cap at w={w}: {} > {cap} ({got_mid:?})",
+            booking(got_mid, w)
+        );
+        assert!(booking(got_mid, w) >= flat_clean);
+    }
+
+    // 3. Active floor run at w_r < W exceeding fit(W) (e.g. unsettled kill at w=4 with peak 3000):
+    //    floor requires B(4) >= 3750, cap requires B(w > 8) <= 3750 + 250*(w - 8).
+    let mut high_kill = clean_run(4, 3000, 10_000);
+    high_kill.killed = true;
+    let kill_need = (3000.0 * history::HEADROOM).ceil() as usize;
+    let (got_kill, _) = sized(want, &[clean_ring[0], clean_ring[1], high_kill], false);
+    assert!(booking(got_kill, 4) >= kill_need);
+    for w in 8..=32 {
+        assert!(booking(got_kill, w) >= kill_need);
+        if w > 8 {
+            let cap = kill_need + 250 * (w - 8);
+            assert!(
+                booking(got_kill, w) <= cap,
+                "high-kill floor broke extrapolation cap at w={w}: {} > {cap} ({got_kill:?})",
+                booking(got_kill, w)
+            );
+        }
+    }
+
+    // Kill settlement: later clean run at wider width (8 > 4) does NOT settle kill at 4;
+    // later clean run at <= 4 DOES settle it back to the clean fit.
+    let (not_settled, _) = sized(want, &[clean_ring[0], high_kill, clean_ring[1]], false);
+    assert!(booking(not_settled, 4) >= kill_need);
+    let (settled, _) = sized(want, &[clean_ring[1], high_kill, clean_ring[0]], false);
+    assert_eq!(settled, got_clean);
+
+    // 4. Short (< 400ms) spike run enforces floor while obeying extrapolation cap.
+    let short_spike = clean_run(4, 1400, 200);
+    let short_need = (1400.0 * history::HEADROOM).ceil() as usize;
+    let (got_short, _) = sized(want, &[clean_ring[0], clean_ring[1], short_spike], false);
+    assert!(booking(got_short, 4) >= short_need);
+    for w in 9..=32 {
+        let cap = flat_clean + 250 * (w - 8);
+        assert!(booking(got_short, w) <= cap);
+    }
+
+    // 5. Active floor run at w_r > W (e.g. failed run at w=12 with peak 2400 -> need 3000):
+    //    booking(w >= W) must never fall below flat=3000, and booking(w > W) stays within cap.
+    let mut wide_failed = clean_run(12, 2400, 10_000);
+    wide_failed.failed = true;
+    let wide_need = (2400.0 * history::HEADROOM).ceil() as usize;
+    let (got_wide, _) = sized(want, &[clean_ring[0], clean_ring[1], wide_failed], false);
+    assert!(booking(got_wide, 4) >= (800.0 * history::HEADROOM).ceil() as usize);
+    assert!(
+        booking(got_wide, 8) >= wide_need,
+        "booking at W=8 fell below flat {wide_need}: {got_wide:?}"
+    );
+    assert!(booking(got_wide, 12) >= wide_need);
+    for w in 9..=32 {
+        let cap = wide_need + 250 * (w - 8);
+        assert!(
+            booking(got_wide, w) <= cap,
+            "wide-failed broke cap at w={w}: {} > {cap} ({got_wide:?})",
+            booking(got_wide, w)
+        );
+        assert!(booking(got_wide, w) >= wide_need);
+    }
+}
+
+#[test]
+fn undeclared_mixed_client_only_ring_never_mixes_populations() {
+    let want = Want {
+        cpu_min: 4,
+        cpu_max: 32,
+        mem_fixed: 0,
+        mem_per_worker: 0,
+    };
+
+    let unmarked_4 = clean_run(4, 800, 10_000);
+    let unmarked_16 = clean_run(16, 3200, 10_000);
+
+    let mut marked_4 = clean_run(4, 300, 10_000);
+    marked_4.client_only = true;
+    let mut marked_16 = clean_run(16, 600, 10_000);
+    marked_16.client_only = true;
+    let mut marked_spike = clean_run(8, 50_000, 10_000);
+    marked_spike.client_only = true;
+
+    // 1. Unmarked request ignores marked runs (including a 50 GB marked spike).
+    let (unmarked_clean, _) = sized(want, &[unmarked_4, unmarked_16], false);
+    let (unmarked_mixed, _) = sized(
+        want,
+        &[unmarked_4, unmarked_16, marked_4, marked_16, marked_spike],
+        false,
+    );
+    assert_eq!(unmarked_mixed, unmarked_clean);
+    assert!(unmarked_mixed.mem_per_worker > 0);
+
+    // 2. Marked request ignores unmarked runs (including a 50 GB unmarked spike).
+    let unmarked_spike = clean_run(8, 50_000, 10_000);
+    let (marked_clean, _) = sized(want, &[marked_4, marked_16], true);
+    let (marked_mixed, _) = sized(
+        want,
+        &[marked_4, marked_16, unmarked_4, unmarked_16, unmarked_spike],
+        true,
+    );
+    assert_eq!(marked_mixed, marked_clean);
+    assert!(marked_mixed.mem_per_worker > 0);
+    assert!(
+        booking(marked_mixed, 16) < booking(unmarked_mixed, 16),
+        "marked and unmarked fits should stay completely independent"
+    );
+
+    // 3. Opposite-population width cannot supply the second width for the 2x span gate.
+    let (unmarked_one_width, _) = sized(want, &[unmarked_4, marked_16], false);
+    assert_eq!(unmarked_one_width.mem_per_worker, 0);
+    assert_eq!(
+        unmarked_one_width.mem_fixed,
+        (800.0 * history::HEADROOM).ceil() as usize
+    );
+    let (marked_one_width, _) = sized(want, &[marked_4, unmarked_16], true);
+    assert_eq!(marked_one_width.mem_per_worker, 0);
+    assert_eq!(
+        marked_one_width.mem_fixed,
+        (300.0 * history::HEADROOM).ceil() as usize
+    );
+}
+
+#[test]
+fn fixed_width_undeclared_tasks_keep_pre_change_booking() {
+    let assert_matches_estimate = |cpus: usize, ring: &[history::Run], client_only: bool| {
+        let want = Want {
+            cpu_min: cpus,
+            cpu_max: cpus,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+        };
+        let (got, hist_mb) = sized(want, ring, client_only);
+        let pre_est = history::estimate(ring, 0, 0, cpus, client_only);
+        assert_eq!(
+            got.mem_per_worker, 0,
+            "fixed-width --cpus {cpus} (client_only={client_only}) must not fit a slope: {got:?}"
+        );
+        assert_eq!(
+            got.mem_fixed,
+            pre_est.unwrap_or(0),
+            "fixed-width --cpus {cpus} (client_only={client_only}) mem_fixed drifted from estimate"
+        );
+        assert_eq!(hist_mb, pre_est);
+        assert_eq!(booking(got, cpus), pre_est.unwrap_or(0));
+    };
+
+    // 1. Mixed-width >= 2x scaling ring from an older ranged line.
+    //    Confirm the same ring DOES fit a slope when ranged, so this test is non-vacuous.
+    let scaling_ring = [
+        clean_run(1, 100, 2_000),
+        clean_run(4, 400, 2_000),
+        clean_run(16, 1600, 2_000),
+    ];
+    let (ranged_got, _) = sized(
+        Want {
+            cpu_min: 1,
+            cpu_max: 16,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+        },
+        &scaling_ring,
+        false,
+    );
+    assert!(ranged_got.mem_per_worker > 0);
+    for cpus in [1usize, 2, 4, 8, 16, 32] {
+        assert_matches_estimate(cpus, &scaling_ring, false);
+    }
+
+    // 2. Real audit mixed-width ring (bursty-build w=4..31): fixed widths N < W, N == W, N > W
+    //    all keep flat ceil(3072 * 1.25) = 3840 MB with mem_per_worker == 0.
+    let audit_ring = [
+        clean_run(4, 781, 39_794),
+        clean_run(16, 1954, 14_533),
+        clean_run(31, 3072, 26_377),
+    ];
+    for cpus in [1usize, 4, 16, 31, 32] {
+        assert_matches_estimate(cpus, &audit_ring, false);
+    }
+
+    // 3. Mixed-width rings with failed, short, unsettled kill, and settled kill runs.
+    let mut failed = clean_run(2, 900, 5_000);
+    failed.failed = true;
+    let short_spike = clean_run(2, 1200, 200);
+    let mut kill = clean_run(4, 2400, 5_000);
+    kill.killed = true;
+    for ring in [
+        vec![scaling_ring[0], scaling_ring[1], failed],
+        vec![scaling_ring[0], scaling_ring[1], short_spike],
+        vec![scaling_ring[0], scaling_ring[1], kill],
+        vec![scaling_ring[1], kill, scaling_ring[0]],
+        vec![],
+    ] {
+        for cpus in [1usize, 2, 4, 8] {
+            assert_matches_estimate(cpus, &ring, false);
+        }
+    }
+
+    // 4. Undeclared container lanes (--container-mem declared, client memory undeclared,
+    //    client_only == true) with mixed-width >= 2x marked rings and mixed populations.
+    let mut marked_1 = clean_run(1, 120, 2_000);
+    marked_1.client_only = true;
+    let mut marked_4 = clean_run(4, 480, 2_000);
+    marked_4.client_only = true;
+    let mut marked_8 = clean_run(8, 960, 2_000);
+    marked_8.client_only = true;
+    let container_ring = [marked_1, marked_4, marked_8, clean_run(16, 9_000, 2_000)];
+    let (ranged_container, _) = sized(
+        Want {
+            cpu_min: 1,
+            cpu_max: 8,
+            mem_fixed: 0,
+            mem_per_worker: 0,
+        },
+        &container_ring,
+        true,
+    );
+    assert!(ranged_container.mem_per_worker > 0);
+    for cpus in [1usize, 2, 4, 8, 16] {
+        assert_matches_estimate(cpus, &container_ring, true);
     }
 }
 

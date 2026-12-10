@@ -95,7 +95,7 @@ To make a repository's tasks play nicely, when asked to:
 5. **Leave memory undeclared by default.** Let history size most tasks (add `--provisional` for a
    first-run sizing line if you want to inspect peaks right away). Declare memory only when first
    runs must not overshoot, a hard cap is required, containers need `--container-mem*`, or a ranged
-   task needs base `--mem` + `--mem-per-worker` (see [Choosing memory](#choosing-memory) and
+   task needs width-proportional bookings from run one (see [Choosing memory](#choosing-memory) and
    [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md)).
 6. **Class and key.** Pick the class (below). Give every non-moon task a stable `--key
    <project>:<task>`, unique per command; inside a moon task leave it out.
@@ -125,8 +125,10 @@ To make a repository's tasks play nicely, when asked to:
 ## Choosing memory
 
 - **Default: declare no memory.** Without `--mem` or `--mem-per-worker`, history sizes the booking
-  charge from the last 10 runs (`max × 1.25`) without turning on a hard OOM kill cap (`≥ 0.8.9`).
-  For a first-run sizing line on a new task, add `--provisional` (`≥ 0.8.24`):
+  charge from the last 10 runs without turning on a hard OOM kill cap (`≥ 0.8.9`): from `0.9.2`,
+  ranged tasks automatically fit base + per-worker once clean runs span `≥ 2×` in width (falling
+  back to flat `max × 1.25` otherwise; fixed-width tasks stay flat). For a first-run sizing line on
+  a new task, add `--provisional` (`≥ 0.8.24`):
 
   ```sh
   nicely --provisional --cpus 1..8 --key api:new-check -- pytest -n {cpus}
@@ -137,12 +139,13 @@ To make a repository's tasks play nicely, when asked to:
   for confidence words and reason codes.)
 - **When to declare memory:** declare `--mem` and/or `--mem-per-worker` only when first runs must
   not overshoot, the lane needs a hard OOM cap (`max(1.5× grant, grant + 256 MB)`), `{mem}` is read
-  ungoverned, or a ranged task's memory grows with workers.
-- **Ranged tasks use base + per-worker:** declare `--mem <base>` + `--mem-per-worker <slope>` so
-  the server picks the widest width that fits free memory and history activates multi-width
-  upper-envelope fitting (`≥ 0.8.17`). Check `mem + mem_per_worker × w ≥ ceil(peak × 1.25)` at every
-  measured width. Remember declarations are floors: history raises bookings above them and never
-  lowers them.
+  ungoverned, or a ranged task needs width-proportional bookings from run one (or over a `< 2×`
+  width span).
+- **Ranged declarations use base + per-worker:** when declaring memory on a ranged task, declare
+  `--mem <base>` + `--mem-per-worker <slope>` so the server picks the widest width that fits free
+  memory from run one and history activates multi-width upper-envelope fitting at any two widths
+  (`≥ 0.8.17`). Check `mem + mem_per_worker × w ≥ ceil(peak × 1.25)` at every measured width.
+  Remember declarations are floors: history raises bookings above them and never lowers them.
 - **Containers and image builds:** pass `$NICELY_CONTAINER_ARGS` unquoted on `docker run` /
   `docker create` (`≥ 0.8.12`), declare `--container-mem` (`≥ 0.8.14`) and/or
   `--container-mem-per-worker` (`≥ 0.8.21`) alongside client memory, and use `--unmeasured`

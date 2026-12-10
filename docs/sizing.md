@@ -91,8 +91,8 @@ history size the task.
 ## 2. Let history size it (the default)
 
 *Requires `≥ 0.8.9` for no-cap undeclared history and `--unmeasured`, `≥ 0.8.16` for `client_only`
-separation, `≥ 0.8.17` for multi-width upper-envelope fitting, and `≥ 0.6.0` for fractional peak
-CPU charging.*
+separation, `≥ 0.8.17` for declared multi-width upper-envelope fitting, `≥ 0.9.2` for undeclared
+ranged multi-width fitting, and `≥ 0.6.0` for fractional peak CPU charging.*
 
 For most tasks, leaving memory undeclared and keeping `--cpus 1..N` is the right steady state. After
 each run, `nicely` appends one line to `$XDG_STATE_HOME/nicely/mem/<key>-<hash>` and uses it on the
@@ -101,11 +101,12 @@ next run:
 - **Window:** the last **10** runs per key (`KEEP = 10`).
 - **Headroom:** **25%** (`HEADROOM = 1.25`, rounded up) above the **maximum** observed peak in the
   window (not a percentile, so a 1-in-10 spike still fits).
-- **Undeclared memory:** `nicely` books `ceil(max(peak_mb) × 1.25)` as a flat charge without
-  enabling a hard OOM kill limit (`≥ 0.8.9`). That charge is the same at every width the server
-  could grant: a task that once ran at 8 workers is booked its 8-worker peak at 1 worker, and its
-  first run wider than any in its history is booked no more than its widest peak so far. Declare
-  `--mem-per-worker` if memory grows with width.
+- **Undeclared memory:** without `--mem` or `--mem-per-worker`, `nicely` sizes bookings from
+  history without enabling a hard OOM kill limit (`≥ 0.8.9`). For ranged tasks (`lo < hi`,
+  `≥ 0.9.2`), once clean runs span at least `2×` in width, `nicely` fits `F + p·w` so narrow grants
+  book less when memory grows with width while flat tasks stay flat; fixed-width tasks (`--cpus N`)
+  and narrower spans keep flat `ceil(max(peak_mb) × 1.25)`. Auto-fitting never enables a hard cap
+  (see [Memory learning](how-it-works.md#memory-learning) for the pivot and extrapolation cap).
 - **Declared memory is a floor:** history raises bookings above your declared `--mem` /
   `--mem-per-worker` when measured peaks are higher, and never drops below your declaration.
 - **CPU width cap and peak charging:** if runs with extra workers stay below their width over
@@ -142,21 +143,25 @@ Declare `--mem` and/or `--mem-per-worker` only when one of these applies:
    watchdog kill limit (macOS). Only declaring memory enables the hard cap
    `cap_mb(m) = max(1.5 × m, m + 256 MB)` (bounded by any Linux ancestor cgroup `memory.max`
    ceiling, `≥ 0.8.20`).
-3. **A ranged task's memory grows with worker count.** Without `--mem-per-worker`, history books one
-   flat worst-case peak at every width. Declaring base `--mem` + `--mem-per-worker` lets the server
-   pick the widest width that fits free memory (`mem_fixed + w × mem_per_worker`), and activates
-   multi-width shape fitting in history (`≥ 0.8.17`).
+3. **A ranged task needs width-proportional bookings from run one (or over a narrow width span).**
+   Undeclared ranged tasks automatically fit `F + p·w` once clean history spans `≥ 2×` in width
+   (`≥ 0.9.2`), falling back to a flat charge before then (fixed-width undeclared tasks and
+   fixed-only `--mem` declarations always stay flat). Declaring base `--mem` + `--mem-per-worker`
+   gives width-proportional bookings from run one and activates multi-width fitting (`≥ 0.8.17`) at
+   any two distinct widths.
 4. **The command reads `{mem}` / `NICELY_MEM_MB` when governing is off** (ungoverned `{mem}` is
    `mem_fixed + width × mem_per_worker`, which is `0` unless declared), or **starts containers**
    (`--container-mem` / `--container-mem-per-worker`; see Section 7).
 
-### The `1.25 × peak` rule at every measured width (`≥ 0.8.17`)
+### The `1.25 × peak` rule at every measured width (`≥ 0.8.17`; undeclared ranged `≥ 0.9.2`)
 
-Starting in `0.8.17`, when `--mem-per-worker` is declared and the 10-run ring holds clean runs
-(`≥ 400 ms`) at two or more distinct widths, `nicely` fits the tightest non-decreasing upper
-envelope `mem(w) = F + p·w` (`F ≥ 0`, `p ≥ 0`), applies `1.25×` headroom (`HEADROOM = 1.25`), and
-combines it with your declaration. At **every** width `w` in `1..=hi` (including grants clamped
-below your floor `lo` and `--off-cpus` fallbacks), the resulting booking satisfies both:
+Starting in `0.8.17`, declared `--mem-per-worker` tasks with clean runs (`≥ 400 ms`) at two or more
+distinct widths fit `mem(w) = F + p·w` (`F ≥ 0`, `p ≥ 0`) with `1.25×` headroom combined with the
+declaration. Starting in `0.9.2`, undeclared ranged tasks (`lo < hi`) run the same fit once clean
+runs span `≥ 2×` in width without enabling a hard cap (see
+[Memory learning](how-it-works.md#memory-learning) for details). At **every** width `w` in `1..=hi`
+(including grants clamped below your floor `lo` and `--off-cpus` fallbacks), the resulting booking
+satisfies both:
 
 ```text
 F + p·w >= ceil(peak_mb(r) × 1.25)        for every active run r with workers <= w

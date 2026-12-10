@@ -121,25 +121,39 @@ without its containers, a **marked** entry is a history line carrying the `clien
   every width—not only inside its declared `--cpus` range, but also when a server or nested parent
   clamps the grant below the declared minimum or when a no-server fallback runs at `--off-cpus`.
   History raises bookings above that floor and never lowers them below it. A task that declares no
-  memory asks for its measured peak plus 25% headroom.
+  memory is sized from history with 25% headroom without enabling a hard memory limit (`MemoryMax`
+  or the watchdog kill cap).
 - **Single-width vs. multi-width fitting:**
-  - With **one** distinct evidence width (or when `--mem-per-worker` is not declared), `nicely`
-    uses the conservative single-width estimate: `max(peak) × 1.25` for fixed-only/undeclared
-    tasks, or `max(peak / w − fixed / max(hi, w)) × 1.25` per worker when `--mem-per-worker` is
-    declared, because one width cannot separate fixed memory from per-worker memory.
-  - When `--mem-per-worker` is declared and the ring holds clean evidence runs at **two or more**
-    distinct widths, `nicely` fits the smallest non-decreasing line `mem(w) = F + p·w` (`F ≥ 0`,
-    `p ≥ 0`, minimizing area across the observed width span) lying on or above every point on the
-    upper envelope, applies 25% headroom (`1.25×`), and combines it with the declared floor across
-    `1..=hi` (preserving flat/sub-linear fits on `[lo, hi]` and flooring `--off-cpus` fallback
-    widths above `hi` at the declaration). A mostly-fixed task's slope clamps to `0`, so wide runs
-    drop toward the fixed peak instead of scaling linearly with width; a linear task tracks its
-    observed slope. `nicely bench` uses the same upper-envelope helper.
+  - **Declared fixed-only (`--mem` without `--mem-per-worker`):** always uses the conservative flat
+    estimate `max(peak) × 1.25` (floored at `--mem`).
+  - **Declared `--mem-per-worker`:** with **one** distinct clean evidence width, uses the
+    conservative single-width per-worker estimate `max(peak / w − fixed / max(hi, w)) × 1.25`
+    because one width cannot separate fixed memory from per-worker memory. With **two or more**
+    distinct clean evidence widths, `nicely` fits the smallest non-decreasing line
+    `mem(w) = F + p·w` (`F ≥ 0`, `p ≥ 0`, minimizing area across the observed width span) lying on
+    or above every point on the upper envelope, applies 25% headroom (`1.25×`), and combines it with
+    the declared floor across `1..=hi` (preserving flat/sub-linear fits on `[lo, hi]` and flooring
+    `--off-cpus` fallback widths above `hi` at the declaration). A mostly-fixed task's slope clamps
+    to `0`, so wide runs drop toward the fixed peak instead of scaling linearly with width; a linear
+    task tracks its observed slope. `nicely bench` uses the same upper-envelope helper.
+  - **Undeclared memory (neither `--mem` nor `--mem-per-worker`, `≥ 0.9.2`):** for **ranged** tasks
+    (`lo < hi`), runs the same per-width upper-envelope fit (`F + p·w`, `F ≥ 0`, `p ≥ 0`, times
+    `1.25`) once clean evidence runs span at least **2×** in width (`widest ≥ 2 × narrowest`, which
+    also requires at least two distinct widths). Fixed-width undeclared tasks (`--cpus N`,
+    `lo == hi`), rings with fewer than two distinct clean widths, and spans under `2×` all fall back
+    to flat `max(peak) × 1.25`. Because the wire protocol and server evaluate a single integer line
+    `F + p·w`, the undeclared fit anchors at `(W, max(flat, ceil(fit(W))))` (where `W` is the widest
+    clean evidence width) with the steepest integer slope `p ≤ floor(p_fit)` that clears every
+    active floor run at `w_r < W` (`w_r ≤ hi`). That honours per-run floors, keeps bookings at
+    `w ≥ W` at or above the flat figure, and caps extrapolation past `W` at
+    `max(flat, fit(W)) + p_fit·(w − W)`. Auto-fitting a per-worker term never turns on a hard memory
+    cap (`client_mem_declared` is computed from the user's flags before sizing).
 - **Hard invariant and extrapolation:** At every width `w` up to the declared ceiling (`1..=hi`),
   the booking is enforced by construction to never fall below `(highest active observed peak at any
   width ≤ w) × 1.25`—and in particular never below any active run's `peak × 1.25` at its own width.
-  Beyond the widest observed width, the booking extrapolates linearly with non-negative slope `p`
-  (flat when `p = 0`), so it never falls below `(widest observed peak) × 1.25`.
+  Beyond the widest observed width `W`, declared per-worker tasks extrapolate linearly with
+  non-negative slope `p` (flat when `p = 0`), while undeclared fits additionally cap extrapolation
+  at `max(flat, fit(W)) + p_fit·(w − W)` and never fall below the flat figure at `w ≥ W`.
 - **Exclusions from the fit:**
   - **OOM-killed runs (`killed`):** Excluded from the fit points. Their recorded peak is doubled
     (`2 × max(peak, cap)`) so the next run jumps past the cap instead of creeping up 25% per crash,
