@@ -45,17 +45,9 @@ struct Checkpoint<S> {
     state: S,
 }
 
-/// Format UTC `YYYY-MM-DD` from epoch milliseconds (Hinnant's civil date algorithm).
+/// Format UTC `YYYY-MM-DD` from epoch milliseconds.
 pub fn utc_date_str(wall_ms: u64) -> String {
-    let z = (wall_ms / 86_400_000) as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + (m <= 2) as i64;
-    let d = doy - (153 * mp + 2) / 5 + 1;
+    let (y, m, d) = crate::events::civil_from_days((wall_ms / 86_400_000) as i64);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
