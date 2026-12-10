@@ -163,6 +163,7 @@ Use these commands any time to inspect the shared pool, active runs, and queue:
 | `nicely status --brief` | Compact multi-line summary of the machine, runs, running tasks, and queued tasks (easy to read or paste into an agent's context). |
 | `nicely status` | One-line pool summary plus whether **this shell** governs and why (`NICELY=...`, `config.toml`, or `default`). |
 | `nicely status --json` | Machine-readable snapshot (`schema: 1`) including `governing`, `cpus_used`, `cpus_outside`, `cpus_competing`, `mem_ceiling_cgroup`/`mem_ceiling_mb` (Linux when capped), `container_budget_mb`/`container_reserved_mb`/`container_vm_mem_mb` (macOS once a `--container-mem` task activates the Docker VM probe), `runs`, `running`, and `queue`. |
+| `nicely serve --status-http ADDR --status-page` | Opt-in (off by default) read-only mobile web status page (`GET /`) and allowlisted `/v1/top` projection for checking one or more build hosts from an iPhone, plus a Scriptable iOS Home Screen widget. See [Live Status Page & iOS Widget](docs/status-page.md). |
 
 If a wrapped command waits in the queue for more than 15 seconds (configurable with
 `NICELY_WAIT_EVERY`), the wrapper prints its position, blocking reason, and estimated start time to
@@ -320,6 +321,7 @@ flowchart LR
 |---|---|
 | [Sizing Tasks](docs/sizing.md) | Ordered workflow for task authors: day-one leaf wrapping and `--provisional`, letting history size tasks, when to declare memory, when to run `nicely bench`, picking CPU knees, refining from telemetry, and container/build caveats. |
 | [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely bench`/`top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
+| [Live Status Page & iOS Widget](docs/status-page.md) | Opt-in (`--status-page`) mobile status page (`GET /`, `/v1/top`), multi-host `--status-http-peer` setup, exact exposed field list, tailnet-only `tailscale serve` + ACL guidance, iPhone Home Screen install, and Scriptable multi-host widget (`contrib/ios/nicely-widget.js`). |
 | [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
 | [Governing Containers](docs/containers.md) | Client integration guide for container workloads: Linux task slices, `NICELY_CONTAINER_ARGS` and `NICELY_CGROUP_PARENT`, `--container-mem` / `--container-mem-per-worker`, macOS Docker VM budgets, platform enforcement, known gaps, and sizing. |
 | [Container Governing: Design History and Trade-offs](docs/container-design-history.md) | Multi-release design history (`v0.8.8`–`v0.8.21`), client-reported experiments and BuildKit spikes, accepted trade-offs, planned fixes, and open proposals. |
