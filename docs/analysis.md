@@ -111,7 +111,9 @@ Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched`
 `idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and `ema_alpha`. The optional boolean
 `queue_aware_growth` appears when the daemon opts into the trial rule, `supervised` when it runs
 as `nicely serve --supervised` (it then never idle-exits, whatever `idle_exit_s` says; the OTel
-recipe doesn't ship it), and on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
+recipe doesn't ship it), `status_http_error` when an unsupervised server asked for `--status-http`
+and binding failed so it keeps governing without HTTP status (omitted otherwise; not shipped by the
+OTel recipe), and on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
 cgroup v2 sets `memory.max` (not shipped by the OTel recipe). Container VM fields
 (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`) are omitted at server start
 because `docker info` is probed lazily on the first `--container-mem` task.
@@ -360,7 +362,8 @@ OTel in the tables above is stripped by [`docs/otel/collector.yaml`](otel/collec
   (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`), and measured memory
   fields (`mem_ours_mb`, `daemon_mem_mb`, `daemon_anon_mb`).
 - **`server_start`:** ships the documented fields (`version` must match semver
-  `X.Y.Z[-(alpha|beta|rc).N]`) **except** `supervised`, `mem_ceiling_cgroup`, and `mem_ceiling_mb`.
+  `X.Y.Z[-(alpha|beta|rc).N]`) **except** `supervised`, `status_http_error`, `mem_ceiling_cgroup`,
+  and `mem_ceiling_mb`.
 - **Unknown kinds:** sent as `kind: "other"` with only `t`.
 - **Type & enum checks:** numbers are kept only as numbers, booleans only as booleans, enums
   (`class`, `enforce`, `pressure`, `cap_reason`, `backfill_kind`, `charge_rule`, `pool_reason`,

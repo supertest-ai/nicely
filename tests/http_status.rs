@@ -239,6 +239,15 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
             && s["cpus_used"] == 0
             && s["active_threads"] == serde_json::json!([])
     });
+
+    // Normal --status-http start omits status_http_error from server_start.
+    let starts = server_start_records(&env.dir);
+    assert_eq!(starts.len(), 1, "expected one server_start: {starts:?}");
+    assert!(
+        starts[0].get("status_http_error").is_none(),
+        "normal start must omit status_http_error: {:?}",
+        starts[0]
+    );
 }
 
 #[test]
@@ -395,6 +404,29 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Read all `server_start` records from `$XDG_STATE_HOME/nicely/events-*.jsonl`.
+fn server_start_records(state_home: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(state_home.join("nicely")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("events-") && name.ends_with(".jsonl")) {
+            continue;
+        }
+        let content = fs::read_to_string(entry.path()).unwrap();
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v["kind"] == "server_start" {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 /// `nicely serve --status-http <addr>` on an isolated socket, with stderr kept in `dir`.
 fn serve_on_taken_port(dir: &std::path::Path, addr: &str, extra: &[&str]) -> Command {
     let mut c = Command::new(NICELY);
@@ -443,6 +475,7 @@ fn an_unsupervised_server_on_a_taken_status_port_warns_and_still_governs() {
     let _ = server.wait();
     let stderr = fs::read_to_string(dir.join("server.stderr")).unwrap();
     let log = fs::read_to_string(dir.join("server.jsonl")).unwrap_or_default();
+    let starts = server_start_records(&dir);
     let _ = fs::remove_dir_all(&dir);
     drop(taken);
 
@@ -456,6 +489,15 @@ fn an_unsupervised_server_on_a_taken_status_port_warns_and_still_governs() {
         stderr.matches(&addr).count(),
         1,
         "expected one warning naming {addr}: {stderr}"
+    );
+    assert_eq!(starts.len(), 1, "expected one server_start: {starts:?}");
+    let recorded_err = starts[0]["status_http_error"]
+        .as_str()
+        .expect("server_start should record status_http_error");
+    let prefix = format!("--status-http {addr}: ");
+    assert!(
+        recorded_err.starts_with(&prefix) && recorded_err.len() > prefix.len(),
+        "status_http_error should name {addr} and OS error: {recorded_err}"
     );
 }
 

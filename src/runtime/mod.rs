@@ -245,6 +245,7 @@ pub(crate) fn serve(
         Some(Err(e)) if state.world.config.supervised => return Err(e.into()),
         Some(Err(e)) => {
             eprintln!("nicely: warning: {e}; serving without HTTP status");
+            state.world.config.status_http_error = Some(e.to_string());
             None
         }
     };

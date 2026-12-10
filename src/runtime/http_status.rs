@@ -35,6 +35,8 @@ impl StatusHttpServer {
             ));
         }
 
+        let ctx = |e: io::Error| io::Error::new(e.kind(), format!("--status-http {addr}: {e}"));
+
         // Briefly retry EADDRINUSE so immediate server restarts/upgrades on BSD/macOS don't race
         // with loopback FIN_WAIT_2 -> TIME_WAIT kernel teardown of a just-closed request socket.
         let bind_deadline = Instant::now() + BIND_RETRY_WINDOW;
@@ -48,19 +50,14 @@ impl StatusHttpServer {
                 {
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => {
-                    return Err(io::Error::new(
-                        e.kind(),
-                        format!("--status-http {addr}: {e}"),
-                    ));
-                }
+                Err(e) => return Err(ctx(e)),
             }
         };
-        let bound_addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
+        let bound_addr = listener.local_addr().map_err(ctx)?;
+        listener.set_nonblocking(true).map_err(ctx)?;
 
-        let (stop_tx, stop_rx) = UnixStream::pair()?;
-        stop_rx.set_nonblocking(true)?;
+        let (stop_tx, stop_rx) = UnixStream::pair().map_err(ctx)?;
+        stop_rx.set_nonblocking(true).map_err(ctx)?;
 
         let payload = Arc::new(RwLock::new(Arc::new(initial_json)));
         let active = Arc::new(AtomicUsize::new(0));
@@ -69,7 +66,8 @@ impl StatusHttpServer {
         let thread_active = Arc::clone(&active);
         let accept_thread = thread::Builder::new()
             .name("nicely-status-http".into())
-            .spawn(move || accept_loop(listener, stop_rx, thread_payload, thread_active))?;
+            .spawn(move || accept_loop(listener, stop_rx, thread_payload, thread_active))
+            .map_err(ctx)?;
 
         Ok(Self {
             bound_addr,
