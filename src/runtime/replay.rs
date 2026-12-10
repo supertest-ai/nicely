@@ -581,6 +581,12 @@ pub fn convert_events_jsonl_to_trace(
                             .get("thread")
                             .and_then(|x| x.as_str())
                             .map(str::to_string),
+                        task_id: ev
+                            .v
+                            .get("task_id")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| crate::engine::wire::is_valid_task_id(s))
+                            .map(str::to_string),
                         pid: None,
                         enforce: ev
                             .v
@@ -891,6 +897,7 @@ mod tests {
                         task: "t1".into(),
                         run: "r1".into(),
                         thread: None,
+                        task_id: None,
                         pid: None,
                         enforce: None,
                         hist_mb: None,
@@ -1239,6 +1246,51 @@ mod tests {
                 }
             )),
             "expected legacy sample-first log to grant 7000 MB without double-subtracting 8192 MB to 0: {effects2:?}"
+        );
+    }
+
+    #[test]
+    fn events_replay_keeps_valid_task_id_and_drops_invalid_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-task-id.jsonl");
+        let lines = [
+            serde_json::json!({
+                "t": 1_700_000_005_000u64, "kind": "task",
+                "run": "r", "task": "good", "group": "g1", "class": "gate",
+                "task_id": "0123456789abcdef",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 0,
+                "width": 1, "wait_ms": 0, "duration_ms": 1_000, "start_ms": 1_700_000_004_000u64,
+                "est_ms": 1_000, "cpu_ms": 500, "exit": 0, "peak_mb": 100
+            }),
+            serde_json::json!({
+                "t": 1_700_000_007_000u64, "kind": "task",
+                "run": "r", "task": "bad", "group": "g2", "class": "gate",
+                "task_id": "bad\n\x1b[31m=id",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 0,
+                "width": 1, "wait_ms": 0, "duration_ms": 1_000, "start_ms": 1_700_000_006_000u64,
+                "est_ms": 1_000, "cpu_ms": 500, "exit": 0, "peak_mb": 100
+            }),
+        ];
+        std::fs::write(
+            &ev_path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let (_, packets, _) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        let task_ids: Vec<(&str, Option<&str>)> = packets
+            .iter()
+            .filter_map(|p| match &p.kind {
+                WireKind::Frame {
+                    frame: ClientFrame::Want(w),
+                    ..
+                } => Some((w.task.as_str(), w.task_id.as_deref())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            task_ids,
+            vec![("good", Some("0123456789abcdef")), ("bad", None)]
         );
     }
 }

@@ -1357,6 +1357,9 @@ fn detail(f: &mut Frame, t: &TaskView) {
             lines.push(Line::raw(why.clone()));
         }
     }
+    if let Some(tid) = &t.task_id {
+        lines.push(Line::from(vec![key("task id"), Span::raw(tid.clone())]));
+    }
     if let Some(th) = &t.thread {
         lines.push(Line::from(vec![key("T3 thread"), Span::raw(th.clone())]));
     }
@@ -2156,6 +2159,13 @@ mod tests {
         ] {
             assert!(s.contains(want), "{want:?} missing from\n{s}");
         }
+
+        snap(&mut app).running[0].task_id = Some("0123456789abcdef".into());
+        let s = text(&app);
+        assert!(
+            s.contains("task id 0123456789abcdef"),
+            "task id missing from detail modal:\n{s}"
+        );
     }
 
     #[test]

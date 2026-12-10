@@ -511,6 +511,7 @@ mod tests {
                     task: "t".into(),
                     run: String::new(),
                     thread: None,
+                    task_id: None,
                     pid: None,
                     enforce: None,
                     hist_mb: None,

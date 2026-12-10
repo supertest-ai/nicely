@@ -165,6 +165,9 @@ pub struct TaskView {
     #[serde(rename = "history_cores", default)]
     pub hist_cores: Option<f64>,
     pub thread: Option<String>,
+    /// Unique per-task identifier matching `NICELY_TASK_ID` and `--label=nicely.task=<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 /// One line of a WATCH stream.

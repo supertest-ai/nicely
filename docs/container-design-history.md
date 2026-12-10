@@ -67,7 +67,9 @@ Trying to govern all three from one repository configuration creates six conflic
   - `v0.8.9` added `--unmeasured`, stopped history from adding a hard memory cap when no memory was
     declared, and added startup `sweep_stale_slices` for slices left by dead wrappers.
   - `v0.8.12` exported cross-OS `NICELY_CONTAINER_ARGS` (`--cgroup-parent` on sliced Linux,
-    `--memory` / `--memory-swap` otherwise, plus `--label=nicely.task=<pid>`). An initial `--cpus`
+    `--memory` / `--memory-swap` otherwise, plus `--label=nicely.task=<pid>`, later replaced with a
+    unique 16-character hex per-task ID so attribution cannot collide across PID reuse or server
+    restarts). An initial `--cpus`
     flag was dropped before release because `dockerd` rejects `--cpus` values larger than the
     Docker VM's core count, which the wrapper cannot see.
   - `v0.8.18` added immediate server-side slice reaping (`reap_task_slice`) on unclean wrapper

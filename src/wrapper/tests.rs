@@ -741,15 +741,74 @@ fn a_slice_is_stale_once_its_wrapper_is_gone() {
 
 #[test]
 fn container_args_use_the_slice_when_there_is_one_and_a_declared_memory_cap_otherwise() {
+    let id = "0123456789abcdef";
     assert_eq!(
-        container_args(Some("nicely_42.slice"), 356, 42),
-        "--cgroup-parent=nicely_42.slice --label=nicely.task=42"
+        container_args(Some("nicely_42.slice"), 356, id),
+        format!("--cgroup-parent=nicely_42.slice --label=nicely.task={id}")
     );
     assert_eq!(
-        container_args(None, 356, 42),
-        "--memory=356m --memory-swap=356m --label=nicely.task=42"
+        container_args(None, 356, id),
+        format!("--memory=356m --memory-swap=356m --label=nicely.task={id}")
     );
-    assert_eq!(container_args(None, 0, 42), "--label=nicely.task=42");
+    assert_eq!(
+        container_args(None, 0, id),
+        format!("--label=nicely.task={id}")
+    );
+}
+
+#[test]
+fn resolve_task_id_and_nested_record_enforce_task_id_validator() {
+    use crate::engine::wire::is_valid_task_id;
+
+    let valid = "0123456789abcdef";
+    assert_eq!(resolve_task_id(true, Some(valid)), valid);
+
+    let top = resolve_task_id(false, Some(valid));
+    assert!(is_valid_task_id(&top));
+    assert_ne!(top, valid, "top-level task must mint a fresh id");
+
+    // The full malformed-input matrix is in engine::wire's is_valid_task_id tests.
+    let bad = "bad id --all";
+    let minted = resolve_task_id(true, Some(bad));
+    assert!(is_valid_task_id(&minted), "got {minted:?}");
+    assert_ne!(minted, bad);
+
+    let done = Done {
+        grant: Grant { cpus: 1, mem: 0 },
+        cmem_host_mb: 0,
+        arrival_ms: 100,
+        wait_ms: 0,
+        start_ms: 100,
+        duration_ms: 10,
+        exit: Some(0),
+        oom: false,
+        peak: Some(10),
+        container_peak_mb: None,
+        clean: true,
+        cpu: Some(5),
+        peak_mc: Some(500),
+        pool_at_grant: 2,
+        free_at_grant: 2,
+        behind: 0,
+        mem_room_mb: None,
+        share: 2,
+        cap: 1,
+        cap_reason: "declared",
+    };
+
+    let ok_rec = nested_record(
+        "WANT 1 1 0 0 background 0 g task=c run=r pid=1 enforce=watchdog wait=1 proto=1 task_id=0123456789abcdef",
+        "p",
+        &done,
+    );
+    assert_eq!(ok_rec["task_id"].as_str(), Some(valid));
+
+    let rec = nested_record(
+        "WANT 1 1 0 0 background 0 g task=c run=r pid=1 enforce=watchdog wait=1 proto=1 task_id=0123456789ABCDEF",
+        "p",
+        &done,
+    );
+    assert!(rec.get("task_id").is_none(), "{rec}");
 }
 
 #[test]
