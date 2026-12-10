@@ -325,7 +325,7 @@ pub(super) fn plan_easy_walk(
                     let is_overrun = r.order == 0 && !r.done && !backfilled_after_head;
                     let (eff_order, projected_at) = if honour && r.past_head == Some(head) {
                         (
-                            3u8,
+                            4u8,
                             if is_overrun {
                                 Some(overrun_at)
                             } else {
@@ -335,11 +335,13 @@ pub(super) fn plan_easy_walk(
                     } else if is_overrun {
                         (1u8, Some(overrun_at))
                     } else if r.order == 0 && !r.done {
-                        // Active overrunning backfill excluded from the bounded horizon: treat its
-                        // completion as unknown (eff_order = 2) so it sorts after active overrun
-                        // tasks and known future completions instead of inventing phantom spare
-                        // capacity ahead of them.
+                        // Active overrunning backfill excluded from the bounded horizon: sort
+                        // after active overruns and known future completions (eff_order = 1),
+                        // but before unknown-duration tasks (eff_order = 3), with at = None so
+                        // it neither invents phantom spare capacity nor opens another horizon.
                         (2u8, None)
+                    } else if r.order == 2 {
+                        (3u8, None)
                     } else {
                         (r.order, r.end_mono_ms.filter(|&e| e > now))
                     };

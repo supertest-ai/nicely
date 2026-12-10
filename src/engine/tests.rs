@@ -8269,6 +8269,86 @@ fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent
             granted_conns(&request_at(&mut s2, &mut seq2, 21_000, ConnId(4), b2)).is_empty(),
             "{sched:?}: short B2 must not backfill OnTime when H depends on overrunning backfill B1"
         );
+
+        // Case C: Pool = 7 CPUs. F (3 CPUs, est 30s) and U (2 CPUs, unknown est 0) start at t=0
+        // (free = 2). At t=10s, H (5 CPUs) queues and B (1 CPU, est 5s) backfills OnTime (free=1).
+        // At t=16s, B overruns. B must sort after F (eff_order = 1) but before U (eff_order = 3)
+        // so F + B yields 1 + 3 + 1 = 5 (spare = 0) and long task L (1 CPU, est 300s) is blocked.
+        let mut cfg3 = EngineConfig::new(7, 8_000);
+        cfg3.sched = sched;
+        cfg3.reserve = 0;
+        let mut s3 = EngineState::new(cfg3, 1_700_000_000_000);
+        let mut seq3 = 0u64;
+
+        let mut f = want_frame_mem(3, 3, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut f {
+            w.task = "f".into();
+            w.group = "g-f".into();
+            w.est_ms = 30_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s3, &mut seq3, 0, ConnId(1), f)),
+            vec![ConnId(1)]
+        );
+
+        let mut u = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut u {
+            w.task = "u".into();
+            w.group = "g-u".into();
+            w.est_ms = 0;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s3, &mut seq3, 0, ConnId(2), u)),
+            vec![ConnId(2)]
+        );
+
+        let mut head3 = want_frame_mem(5, 5, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head3 {
+            w.task = "head3".into();
+            w.group = "g-head3".into();
+            w.est_ms = 60_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s3, &mut seq3, 10_000, ConnId(3), head3)).is_empty()
+        );
+
+        let mut b = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b {
+            w.task = "b".into();
+            w.group = "g-b".into();
+            w.est_ms = 5_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s3, &mut seq3, 10_000, ConnId(4), b)),
+            vec![ConnId(4)],
+            "{sched:?}: B should backfill OnTime behind F"
+        );
+
+        let mut long_cand3 = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut long_cand3 {
+            w.task = "long3".into();
+            w.group = "g-long3".into();
+            w.est_ms = 300_000;
+        }
+        assert!(
+            granted_conns(&request_at(
+                &mut s3,
+                &mut seq3,
+                16_000,
+                ConnId(5),
+                long_cand3
+            ))
+            .is_empty(),
+            "{sched:?}: overrunning backfill B must sort before unknown-duration U and not invent phantom spare"
+        );
+
+        // Once F and B finish, H starts immediately ahead of L.
+        assert!(granted_conns(&finish_task_at(&mut s3, &mut seq3, 17_000, ConnId(1))).is_empty());
+        assert_eq!(
+            granted_conns(&finish_task_at(&mut s3, &mut seq3, 17_000, ConnId(4))),
+            vec![ConnId(3)],
+            "{sched:?}: H must start immediately once F and B exit"
+        );
     }
 }
 
