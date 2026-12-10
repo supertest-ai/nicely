@@ -1,306 +1,351 @@
 # Sizing Tasks
 
-An ordered workflow for picking `nicely` flags in a client repository and refining them from real
-runs.
+The workflow for choosing `nicely` flags in a client repository and refining them from real runs.
 
-- Need flag syntax, defaults, or JSON schemas? See [CLI, Config & Environment Reference](reference.md).
-- Want scheduler, history, and backstop internals? See [How nicely Works](how-it-works.md).
-- Wrapping Docker or testcontainers tasks? See [Governing Containers](containers.md).
+- Need exact flag syntax, defaults, or JSON schemas? See [CLI, Config & Environment Reference](reference.md).
+- Want scheduler, hull-fit, and backstop internals? See [How nicely Works](how-it-works.md).
+- Wrapping Docker or testcontainers workloads? See [Governing Containers](containers.md).
 - Querying `events-YYYY-MM.jsonl` with DuckDB? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+- Running against an older server binary? See [Versions, Handoff & Troubleshooting](troubleshooting.md#how-a-wrapper-handles-version-differences) for flag minimum versions (exit `76`).
 
-Every step below describes released behavior only and notes the minimum `nicely` version it needs.
+## Quick decision guide
 
-## 1. Day one: wrap the leaf and get a first line
+| Task shape | Starting line | Notes |
+|---|---|---|
+| Parallel task with a worker knob | `nicely --cpus 1..N --key <project>:<task> -- CMD {cpus}` | Leave memory undeclared; history and ranged auto-fit learn without a hard kill cap. |
+| Single-core or no worker knob | `nicely --cpus 1 --key <project>:<task> -- CMD` | Leave memory undeclared; flat history learns with `1.25×` headroom. |
+| Task starting containers | `nicely --cpus 1..N --container-mem … --key <project>:<task> -- CMD {cpus}` | Pass `$NICELY_CONTAINER_ARGS` (or `NICELY_CGROUP_PARENT`) and `{cpus}`; client `--mem` is optional. See [§ 6](#6-containers-and-image-builds). |
+| Daemon-only work (`docker build` / BuildKit) | `nicely --cpus N --mem M --unmeasured --key <project>:<task> -- CMD` | Stand-in booking only. `MemoryMax` / watchdog still applies to `CMD` itself and never auto-heals on OOM. |
 
-*Requires `≥ 0.8.24` for `--provisional` and the one-run probe (`≥ 0.8.0` for `1..` / `1..all`,
-`≥ 0.8.6` for `--off-cpus`, `≥ 0.8.9` for no-cap undeclared history).*
+## 1. Day one: wrap the leaf and leave memory undeclared
 
 Wrap the **leaf** command that does the real work, never an orchestrator (`mise run`, `moon run`,
 `npm run`) that calls other tasks. Give every non-moon task a stable `--key <project>:<task>`
-(inside a moon task, leave `--key` out so `MOON_TARGET` names it).
+(inside a moon task, omit `--key` so `MOON_TARGET` names it).
 
-1. **Declare `--cpus`:**
-   - If the tool accepts a worker count, declare a range `--cpus A..N` and pass `{cpus}` to its
-     worker flag. Set the floor `A` to the lowest width that passes reliably (almost always `1`).
-     Set `N` to a reasonable ceiling, or use open-ended `--cpus 1..all` (`≥ 0.8.0`) when no lower
-     ceiling is known.
+1. **Choose `--cpus`:**
+   - If the tool accepts a worker count, declare a range `--cpus 1..N` and pass `{cpus}` to its
+     worker flag. Keep the floor at `1` (or the lowest width that passes reliably) so tasks can
+     narrow under load or tight memory. Use open-ended `--cpus 1..all` (or `--cpus 1..`) when no
+     lower ceiling is known.
    - If the tool has no worker knob, use `--cpus 1`.
    - If the task also runs on ungoverned CI hosts that need a different width than the ceiling, add
-     `--off-cpus M` (`≥ 0.8.6`).
-2. **Declare no memory.** Leave `--mem` and `--mem-per-worker` off at first. Without declared
-   memory, `nicely` learns the task's booking charge from history without turning on a hard OOM kill
-   cap (`≥ 0.8.9`), so a new task will not die on its first run from a bad guess.
-3. **Add `--provisional` for a first-run sizing line (`≥ 0.8.24`):**
+     `--off-cpus M`.
+2. **Leave memory undeclared.** Omit `--mem` and `--mem-per-worker` by default. Without declared
+   memory, `nicely` learns bookings from history with `1.25×` headroom and **no hard OOM kill cap**,
+   so a new task will not die on run one from a bad guess. For ranged tasks (`lo < hi`), once clean
+   runs span at least `2×` in width, `nicely` automatically fits a base + per-worker line without
+   turning on a hard cap.
 
-   ```sh
-   nicely --provisional --cpus 1..8 --key api:test -- pytest -n {cpus}
-   ```
+Passing any value flag (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
+`--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`) more than once exits `64` without
+running `CMD` (`≥ 0.8.24`; boolean flags `--unmeasured`, `--provisional`, `--probe-json` are
+idempotent).
 
-   On a governed host, `--provisional` keeps any flags you declared and books conservative
-   defaults for omitted ones: `--cpus 1..2` whenever `--cpus` is omitted, and, while the key has no
-   measured history, `512M` fixed memory (with no kill cap) when neither `--mem` nor
-   `--mem-per-worker` is declared. When `CMD` exits,
-   `nicely` prints one paste-ready sizing line on stderr:
+### Using `--provisional` and reading the probe
 
-   ```text
-   nicely: provisional sizing (confidence medium): --cpus 1..4 --mem 500M
-   ```
+To inspect observed CPU and memory peaks on a new task's first run, add `--provisional`:
 
-   Pass `--probe-json` (or set `NICELY_PROBE_JSON=1`) for single-line JSON instead of text; set
-   `NICELY_PROBE=0` to silence the probe.
+```sh
+nicely --provisional --cpus 1..8 --key api:test -- pytest -n {cpus}
+```
 
-   > [!NOTE]
-   > The probe also fires automatically **without** `--provisional`, but only when **no** sizing
-   > flag (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`, `--container-mem-per-worker`)
-   > is passed on a history-less named key (`--key` or `MOON_TARGET`). Because declaring
-   > `--cpus 1..N` counts as a sizing flag, include `--provisional` whenever you declare `--cpus`
-   > and want the probe line. Omitting both `--provisional` and `--cpus` defaults `--cpus` to `1`.
+On a governed host (unless `--unmeasured` is also set), the wrapper keeps any flags you declared
+and applies conservative defaults for omitted ones:
 
-### Reading the probe line (`≥ 0.8.24`)
+- `--cpus 1..2` whenever `--cpus` is omitted (regardless of whether measured history exists);
+- `512M` fixed memory (with **no** hard kill cap) when neither `--mem` nor `--mem-per-worker` is
+  declared and no history estimate applies.
 
-- **Confidence words:** The probe emits only **`medium`** (no caveats) or **`low`** (followed by
-  reason codes). One run never produces `high`.
-- **Low-confidence reasons:**
-  - `short_run`: run lasted under `400 ms` (too short for the 200 ms memory sampler, so `--mem` and
-    `--container-mem` are omitted).
-  - `throttled`: Linux cgroup CPU throttling exceeded `20%` of wall time (`throttled_ratio > 0.2`) —
-    the command likely spawned more threads than `{cpus}`.
-  - `over_grant_peak`: on macOS or uncapped runs without `throttled_usec`, 1-second peak CPU
-    exceeded `1.25 × granted_cpus`.
-  - `noisy_host`: the server granted fewer CPUs than requested, outside host load exceeded
-    `max(1, machine_cpus / 8)` cores, or host memory pressure was active.
-  - `suspected_cache_hit`: run finished in under `2000 ms`, so peaks may reflect a cached run.
-- **What the probe proposes:**
-  - CPU: `1..hi` where `hi = max(ceil(cpu_ms / dur_ms), ceil(peak_mc / 1000))`, clamped to `2..=8`
-    (if the raw ceiling exceeded `8`, the line adds `; cpu capped at 8`).
-  - Memory: fixed `--mem` = `ceil(client_peak_mb × 1.25)`. The one-run probe never proposes
-    `--mem-per-worker`. On sliced Linux, it also proposes `--container-mem` when the task slice peak
-    exceeded the client scope peak; elsewhere it notes `; container-mem not observable here`.
-- **Refusal (`containers_outside_slice`, sliced Linux only):** If a container CLI (`docker`,
-  `podman`, `nerdctl`, `compose`) ran outside the task slice (`slice_peak == scope_peak` and
-  `used_cores < 0.1`), the probe refuses to guess and tells you to pass `$NICELY_CONTAINER_ARGS`.
+At exit, `nicely` prints a one-run advisory line to stderr (or compact JSON with `--probe-json` /
+`NICELY_PROBE_JSON=1`; silence with `NICELY_PROBE=0`):
 
-**Repeated flags (`≥ 0.8.24`):** Passing any value flag (`--cpus`, `--mem`, `--mem-per-worker`,
-`--container-mem`, `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`) more than once
-exits `64` without running `CMD`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`)
-are idempotent.
+```text
+nicely: provisional sizing (confidence medium): --cpus 1..4 --mem 500M
+```
 
-Once the first run looks sane, remove `--provisional`. For most tasks, you can stop here and let
-history size the task.
+> [!WARNING]
+> **Do not blindly paste `--mem` from the probe onto a ranged task.** The one-run probe always
+> emits fixed `--mem` (for runs `≥ 400 ms`) and never emits `--mem-per-worker`. Pasting `--mem`
+> onto a ranged task disables undeclared ranged auto-fit (forcing flat bookings across all widths),
+> locks in an irrevocable floor, and turns on `MemoryMax` / watchdog from a single run. Treat the
+> probe's `--mem` as a diagnostic reading on ranged tasks: keep only `--cpus 1..N` with memory
+> undeclared, and copy `--mem` only when you intentionally want a fixed run-one floor and kill cap.
 
-## 2. Let history size it (the default)
+How to interpret the probe output:
 
-*Requires `≥ 0.8.9` for no-cap undeclared history and `--unmeasured`, `≥ 0.8.16` for `client_only`
-separation, `≥ 0.8.17` for declared multi-width upper-envelope fitting, `≥ 0.9.2` for undeclared
-ranged multi-width fitting, and `≥ 0.6.0` for fractional peak CPU charging.*
+- **Confidence:** `medium` (no caveats) or `low` with reason codes (`short_run` `< 400 ms` omits
+  memory; `throttled` / `over_grant_peak` means the command spawned more threads than `{cpus}`;
+  `noisy_host` means a short grant, outside load, or memory pressure; `suspected_cache_hit` means
+  `< 2000 ms`). One run never produces `high`.
+- **Container refusal (`containers_outside_slice`, sliced Linux only):** If a container CLI ran
+  outside the task slice, the probe refuses to guess and tells you to pass `$NICELY_CONTAINER_ARGS`.
+- **Auto-probe without `--provisional`:** Also fires when **no** sizing flag is passed on a
+  history-less named key (`--key` or `MOON_TARGET`). Because declaring `--cpus 1..N` counts as a
+  sizing flag, include `--provisional` when you declare `--cpus` and want the probe line.
 
-For most tasks, leaving memory undeclared and keeping `--cpus 1..N` is the right steady state. After
-each run, `nicely` appends one line to `$XDG_STATE_HOME/nicely/mem/<key>-<hash>` and uses it on the
-next run:
+Once the first run looks sane, remove `--provisional`. For exact trigger rules, thresholds, and the
+JSON schema, see [One-run advisory probe](reference.md#one-run-advisory-probe).
 
-- **Window:** the last **10** runs per key (`KEEP = 10`).
-- **Headroom:** **25%** (`HEADROOM = 1.25`, rounded up) above the **maximum** observed peak in the
-  window (not a percentile, so a 1-in-10 spike still fits).
-- **Undeclared memory:** without `--mem` or `--mem-per-worker`, `nicely` sizes bookings from
-  history without enabling a hard OOM kill limit (`≥ 0.8.9`). For ranged tasks (`lo < hi`,
-  `≥ 0.9.2`), once clean runs span at least `2×` in width, `nicely` fits `F + p·w` so narrow grants
-  book less when memory grows with width while flat tasks stay flat; fixed-width tasks (`--cpus N`)
-  and narrower spans keep flat `ceil(max(peak_mb) × 1.25)`. Auto-fitting never enables a hard cap
-  (see [Memory learning](how-it-works.md#memory-learning) for the pivot and extrapolation cap).
-- **Declared memory is a floor:** history raises bookings above your declared `--mem` /
-  `--mem-per-worker` when measured peaks are higher, and never drops below your declaration.
-- **CPU width cap and peak charging:** if runs with extra workers stay below their width over
-  1-second windows, history caps future grants at `peak + 25%` (never below `--cpus` floor), and
-  `v1_peak` (`≥ 0.6.0`) charges the CPU pool by learned 1-second peak millicores rather than full
-  width.
-- **`client_only` marks (`≥ 0.8.16`):** runs declaring `--container-mem` or
-  `--container-mem-per-worker` record client-only peaks marked `client_only`. Memory fitting,
-  floors, and kill settlement read only entries with the same `client_only` mark as the request, so
-  container memory is neither double-counted nor dropped. Duration and CPU-peak learning use all
-  measured runs regardless of `client_only`.
+## 2. How history and auto-fit learn
 
-### What each run outcome contributes to history
+For most tasks, leaving memory undeclared with `--cpus 1..N` (or `--cpus 1`) is the right steady
+state. After each run, `nicely` appends one entry to `$XDG_STATE_HOME/nicely/mem/<key>-<hash>`:
+
+- **Window and headroom:** Rolling window of the last **10** runs (`KEEP = 10`), sized at
+  **`1.25×`** (rounded up) above the **maximum** observed peak in the window (not a percentile, so a
+  1-in-10 spike still fits). Runs shorter than **`400 ms`** are excluded from multi-width fit points
+  because the 200 ms sampler may miss their peak, though a high short-run peak still enforces the
+  `1.25×` floor.
+- **Auto-fit for undeclared ranged tasks (`hi > lo`, `≥ 0.9.2`):**
+  - Activates once clean `≥ 400 ms` runs span at least **`2×` in width** (`widest ≥ 2 × narrowest`,
+    even two runs such as widths `2` and `4`).
+  - Fits the upper envelope `F + p·w` (`F ≥ 0`, `p ≥ 0`) with `1.25×` headroom, anchored at
+    `(W, max(flat, ceil(fit(W))))` where `W` is the widest clean evidence width, using the steepest
+    integer slope `p ≤ floor(p_fit)` that still clears every active floor run at `w_r < W`
+    (`w_r ≤ hi`).
+  - **Extrapolation cap (`2·W`):** When `p > 0` and `2·W < hi`, the wrapper sends
+    `mem_cap_mb = F + p·(2·W)` so the server books:
+
+    ```text
+    mem_mb(w) = min(F + p·w, mem_cap_mb)
+    ```
+
+    Bookings grow along the slope up to `2·W` and hold flat beyond `2·W` until a wider run updates
+    `W`. Neither auto-fitting nor `mem_cap_mb` ever enables a hard kill limit.
+  - Fixed-width undeclared tasks (`--cpus N`) and ranged tasks whose clean history spans `< 2×` stay
+    at flat `ceil(max(peak_mb) × 1.25)`.
+- **CPU learning:** If runs with extra workers stay below their granted width over 1-second windows,
+  history caps future widths at `peak + 25%` (never below the `--cpus` floor; applied under
+  `--sched group` and `easy`, ignored under `--sched fifo`), and default `v1_peak` charging books
+  the CPU pool by learned 1-second peak millicores rather than full width.
+- **`client_only` isolation:** Runs declaring `--container-mem` or `--container-mem-per-worker`
+  record client-only peaks tagged `client_only`. Memory fitting, floors, and kill settlement match
+  only entries with the same `client_only` tag, so container memory is neither double-counted nor
+  dropped. Duration and CPU-peak learning use all measured runs regardless of `client_only`.
+- **Rootful Docker upgrade cutover (`≥ 0.9.3`):** On Linux hosts running rootful Docker with the
+  systemd driver, once a key records a `cg=rootful-twin` run (measuring containers alongside `CMD`),
+  memory sizing drops older wrapper-only entries preceding that first twin run without modifying
+  files on disk.
+
+See [Memory learning](how-it-works.md#memory-learning) for the upper-convex-hull and pivot details.
+
+### What each run outcome contributes
 
 | Run outcome | Memory booking & fit | Duration (`est_ms`) & CPU (`peak_mc`, `cap`) |
 |---|---|---|
-| **Clean run** (exit `0`, `≥ 400 ms`) | Feeds memory estimate and multi-width fit; settles older `killed` runs (at `≤ workers` for per-worker, any width for fixed). | Feeds duration, Amdahl model, `cores`, `peak_mc`, and width `cap`. |
-| **Clean short run** (`< 400 ms`) | Excluded from multi-width fit points (200 ms sampler may miss its peak), but still enforces the `1.25 × peak` floor if its peak is high. | Same as clean run. |
-| **OOM-killed run** (`killed`) | Excluded from multi-width fit points. Records `2 × max(peak, cap)` (or `2 × max(scope_peak, cap_mb(client_mem))` on sliced Linux with container memory) as a floor until a later clean run with the same `client_only` mark settles it. | Excluded from duration. Feeds `cores`, `peak_mc`, and `cap` only if no clean run is in the ring. |
-| **Failed run** (`failed`, nonzero exit without OOM) | Excluded from multi-width fit points. Acts as a memory floor only (never lowers a declaration; when every run in the ring is `failed`, only raises above declared memory). | Excluded from duration and CPU metrics. |
-| **Cancelled run** | Signal cancellation (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`, or leader `SIGKILL`) is recorded as `failed` (memory floor only). Unclean wrapper `SIGKILL` or cancellation while queued writes no history entry (`reclaimed: true` or `ran: false` in `events-*.jsonl`). | Excluded. |
-| **Unmeasured run** (`--unmeasured`, `≥ 0.8.9`) | Ignored by all measured memory sizing and floors; an `--unmeasured` task ignores measured memory history. | Ignored by CPU metrics; finished runs still inform wall duration (`est_ms`). |
+| **Clean run** (exit `0`, `≥ 400 ms`) | Feeds memory estimate and multi-width fit; settles older `killed` runs (at `≤ workers` for declared per-worker and auto-fitted undeclared ranged tasks; any width for flat estimates). | Feeds duration, Amdahl model, `cores`, `peak_mc`, and width `cap`. |
+| **Clean short run** (`< 400 ms`) | Excluded from multi-width fit points, but still enforces the `1.25 × peak` floor if its peak is high and settles older `killed` runs under the same width rule. | Same as clean run. |
+| **OOM-killed run** (`killed`) | Excluded from fit points. Records `2 × max(peak, cap)` — or `2 × max(scope_peak, cap_mb(client_mem))` on sliced Linux with container memory — as a floor until a later clean run (with the same `client_only` tag) settles it. | Excluded from duration. Feeds `cores`, `peak_mc`, and `cap` only if no clean run is in the ring. |
+| **Failed run** (`failed`, nonzero exit without OOM) | Excluded from fit points. Acts as a memory floor only (never lowers a declaration; when every run in the ring is `failed`, only raises above declared memory). | Excluded from duration and CPU metrics. |
+| **Cancelled run** | Signal cancellation (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`, or leader `SIGKILL`) records as `failed` (memory floor only). Unclean wrapper `SIGKILL` or cancellation while queued writes no history entry (`reclaimed: true` or `ran: false`). | Excluded. |
+| **Unmeasured run** (`--unmeasured`) | Ignored by all measured memory sizing and floors; an `--unmeasured` task ignores all measured memory history. | Ignored by CPU metrics; finished runs still inform wall duration (`est_ms`). |
 
 ## 3. When to declare memory
 
-*Requires `≥ 0.8.17` for multi-width upper-envelope shape fitting and the `1..=hi` floor invariant,
-and `≥ 0.8.20` for Linux ancestor cgroup ceiling bounds.*
-
-Declare `--mem` and/or `--mem-per-worker` only when one of these applies:
+Declare `--mem` and/or `--mem-per-worker` only when one of these four cases applies:
 
 1. **First runs must not overshoot.** On a fresh host or new key with no history, an undeclared task
    books `0 MB` (`512M` with `--provisional`). Declaring memory reserves its budget from run one.
 2. **The lane needs a hard memory limit.** Undeclared tasks have no `MemoryMax` (Linux) and no
-   watchdog kill limit (macOS). Only declaring memory enables the hard cap
-   `cap_mb(m) = max(1.5 × m, m + 256 MB)` (bounded by any Linux ancestor cgroup `memory.max`
-   ceiling, `≥ 0.8.20`).
-3. **A ranged task needs width-proportional bookings from run one (or over a narrow width span).**
-   Undeclared ranged tasks automatically fit `F + p·w` once clean history spans `≥ 2×` in width
-   (`≥ 0.9.2`), falling back to a flat charge before then (fixed-width undeclared tasks and
-   fixed-only `--mem` declarations always stay flat). Declaring base `--mem` + `--mem-per-worker`
-   gives width-proportional bookings from run one and activates multi-width fitting (`≥ 0.8.17`) at
-   any two distinct widths.
+   watchdog kill limit (macOS). Only declaring memory enables the hard cap.
+3. **A ranged task needs width-proportional bookings from run one (or over a `< 2×` width span).**
+   Declaring base `--mem` + `--mem-per-worker` gives width-proportional bookings immediately and
+   activates multi-width upper-envelope fitting at **any two** distinct clean `≥ 400 ms` widths
+   (instead of waiting for a `≥ 2×` span). Note that fixed-only `--mem` without `--mem-per-worker`
+   always stays flat.
 4. **The command reads `{mem}` / `NICELY_MEM_MB` when governing is off** (ungoverned `{mem}` is
    `mem_fixed + width × mem_per_worker`, which is `0` unless declared), or **starts containers**
-   (`--container-mem` / `--container-mem-per-worker`; see Section 7).
+   requiring `--container-mem` / `--container-mem-per-worker` (see [§ 6](#6-containers-and-image-builds)).
 
-### The `1.25 × peak` rule at every measured width (`≥ 0.8.17`; undeclared ranged `≥ 0.9.2`)
+### Floors, hard caps, and `--unmeasured`
 
-Starting in `0.8.17`, declared `--mem-per-worker` tasks with clean runs (`≥ 400 ms`) at two or more
-distinct widths fit `mem(w) = F + p·w` (`F ≥ 0`, `p ≥ 0`) with `1.25×` headroom combined with the
-declaration. Starting in `0.9.2`, undeclared ranged tasks (`lo < hi`) run the same fit once clean
-runs span `≥ 2×` in width without enabling a hard cap (see
-[Memory learning](how-it-works.md#memory-learning) for details). At **every** width `w` in `1..=hi`
-(including grants clamped below your floor `lo` and `--off-cpus` fallbacks), the resulting booking
-satisfies both:
+- **Declarations are floors:** History raises bookings above declared `--mem` / `--mem-per-worker`
+  and never drops below them. At every width `w` in `1..=hi` (including clamped grants below `lo`
+  and `--off-cpus` fallbacks), a declared per-worker task satisfies both:
 
-```text
-F + p·w >= ceil(peak_mb(r) × 1.25)        for every active run r with workers <= w
-F + p·w >= declared_fixed + declared_pw·w
-```
+  ```text
+  F + p·w >= ceil(peak_mb(r) × 1.25)        for every active run r with workers <= w
+  F + p·w >= declared_fixed + declared_pw·w
+  ```
 
-Apply the same rule when writing a ranged declaration by hand: check that
-`mem + mem_per_worker × w ≥ ceil(peak_mb × 1.25)` at every measured width `w`, not just at the top
-width.
+  Apply the same check when writing a ranged declaration by hand: verify
+  `mem + mem_per_worker × w ≥ ceil(peak_mb × 1.25)` at every measured width `w`, not just at the top
+  width. (By contrast, an undeclared ranged auto-fit has no declared floor and books
+  `min(F + p·w, mem_cap_mb)` past `2·W`.)
+- **Hard kill cap:** Declaring `--mem` or `--mem-per-worker` (or `--container-mem*` on a Linux task
+  slice) turns on the hard limit:
 
-## 4. When to bench (`nicely bench`)
+  ```text
+  cap_mb(m) = max(floor(1.5 × m), m + 256 MB)
+  ```
 
-*Requires `≥ 0.8.12` for `nicely bench`, `≥ 0.8.13` for the `400 ms` memory threshold, `≥ 0.8.15`
-for `--class` and separate run/queue timing, and `≥ 0.8.25` for separate timing vs. memory validity,
-verified ranged fits, and exit `1` with rerun advice.*
+  On Linux, this sets `MemoryMax` with `MemorySwapMax = 0` (bounded by any ancestor cgroup v2
+  `memory.max` ceiling); on macOS, the 200 ms `phys_footprint` watchdog enforces it on `CMD`'s
+  process tree.
+- **`--unmeasured` is not exempt:** Declaring `--mem` / `--mem-per-worker` (or `--container-mem*` on
+  a Linux task slice) alongside `--unmeasured` **still enforces** `MemoryMax` / watchdog
+  (`cap_mb(m)`) and `CPUQuota` against `CMD`'s own process tree or slice. Furthermore, because
+  `--unmeasured` ignores history, an OOM kill on an `--unmeasured` task is **never doubled** on the
+  next run and will repeat until you raise the declaration.
 
-`nicely bench` is the exception, not step one. Run it when:
+## 4. When to run `nicely bench` (and picking CPU knees)
 
-- you are adding a ranged task and need a verified `--mem` + `--mem-per-worker` split; or
-- normal runs have clustered at one width, leaving widths never observed in history.
+`nicely bench` is an opt-in tool, not step one. Run it when:
+
+1. you need a verified declared `--mem` + `--mem-per-worker` split from run one (or when natural
+   widths stay `< 2×` so undeclared auto-fit cannot activate);
+2. a core-hour-heavy or fixed-width (`--cpus N`) task needs a measured CPU scaling knee; or
+3. normal runs have clustered at one width and you want to sweep widths history has never seen.
 
 ```sh
 nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
 ```
 
-- Always pass `{cpus}` (or read `NICELY_CPUS`) in `CMD` so each width changes worker count; without
-  it `nicely bench` warns on stderr, and on macOS there is no OS CPU cap to force narrower runs.
-- Pass `--class gate` (`≥ 0.8.15`) so bench runs queue ahead of background CI.
-- By default, `--widths auto` sweeps `1, 2, 4, …` up to host cores (always including `1` and host
-  cores) with `--repeat 3`, then bisects one midpoint `(lo + hi) / 2` across the knee.
-- `runs[].duration_ms` and `widths[].median_ms` exclude grant wait (`runs[].wait_ms` is tracked
-  separately and broken out on stderr).
+- Pass `{cpus}` (or read `NICELY_CPUS`) in `CMD` so each width changes worker count; otherwise
+  `nicely bench` warns on stderr, and on macOS there is no OS CPU cap to force narrower runs.
+- Pass `--class gate` so bench runs queue ahead of background CI.
+- By default, `--widths auto` sweeps `1, 2, 4, …` up to host cores (plus host cores) with
+  `--repeat 3`, then bisects one midpoint across the knee. `runs[].duration_ms` and
+  `widths[].median_ms` exclude queue wait (`runs[].wait_ms` is reported separately).
 - Output is one JSON object (`schema: 1`) on stdout (`widths`, `knee`, `mem`, `proposed`, `notes`).
+  See [`nicely bench`](reference.md#sizing-tasks-nicely-bench) for all flags and the full schema.
 
-### What outside load invalidates — and what it doesn't (`≥ 0.8.25`)
+### Timing vs. memory validity and exit `1`
 
-Timing validity (`widths[].valid`) and memory validity (`widths[].mem_valid`) are checked
+Timing validity (`widths[].valid`) and memory validity (`widths[].mem_valid`) are evaluated
 separately:
 
 - **Disqualifies timing only:** `outside_load` (`cpus_outside_max > max(1, machine_cpus / 8)`) and
   `unsampled` (no covering server sample). Memory peaks barely move under outside CPU load, so
-  `mem.fit` and `proposed.mem` / `proposed.mem_per_worker` can still succeed even when a busy host
-  causes `knee.verdict: "INSUFFICIENT"`.
-- **Disqualifies both timing and memory:** `failed` (nonzero exit or missing events), `short_grant`
-  (`granted < width`), `nested_clamp` (an inner `nicely` declared a narrower CPU top than the bench
-  width), and `mem_pressure` (`mem_backstop` true, macOS pressure above `normal`, or Linux PSI
-  `≥ 10%`).
-- Runs under `400 ms` (`MIN_MEM_EVIDENCE_MS`) contribute no memory evidence.
+  `mem.fit` and `proposed.mem` / `proposed.mem_per_worker` can still succeed even if a busy host
+  yields `knee.verdict: "INSUFFICIENT"`.
+- **Disqualifies both timing and memory:** `failed`, `short_grant`, `nested_clamp` (an inner
+  `nicely` declared a narrower CPU top than the bench width), and `mem_pressure`.
+- Runs shorter than `400 ms` contribute no memory evidence.
 
-### Reading exit `1`, repeats, and nested-clamp advice (`≥ 0.8.25`)
+Possible `mem.fit` outcomes:
 
-`nicely bench` exits `1` if any run failed, events were missing, or a ranged sweep could not verify
-`fixed_mb + per_worker_mb × w ≥ peak_mb × 1.25` at every memory-valid width (`mem.checks` or fewer
-than 2 memory-valid widths with runs `≥ 400 ms`). It still prints the full JSON report on stdout
-(`mem.fit: "failed"`, `proposed.mem: null`, `proposed.mem_per_worker: null`) and writes remediation
-advice (`mem.advice`) to stderr:
+- `"per_worker"` / `"fixed_only"` (exit `0`): verified `fixed_mb + per_worker_mb × w ≥ peak_mb × 1.25`
+  at every memory-valid width with a run `≥ 400 ms` (`mem.checks`).
+- `"unmeasured"` (exit `0`, no memory proposal): no run reached `400 ms`, **or** all widths were
+  memory-valid (`mem_valid: true`) and fewer than 2 widths had a run `≥ 400 ms`.
+- `"failed"` (exit `1`, `proposed.mem` and `proposed.mem_per_worker` are `null`): memory-invalid
+  widths left fewer than 2 usable widths with `≥ 400 ms` evidence, or a per-width check in
+  `mem.checks` failed. `nicely bench` still prints the full JSON on stdout and writes `mem.advice`
+  to stderr:
+  - For retryable failures (`failed`, `short_grant`, `mem_pressure`, failed check), rerun the widths
+    named in `mem.advice` with `--widths … --repeat N` (increase `--repeat` if timing steps are
+    marked `"noisy": true`).
+  - For `nested_clamp`, bench the **unwrapped inner leaf command** instead of the outer wrapper.
 
-- **Retryable failures** (`failed`, `short_grant`, `mem_pressure`, failed check): rerun the widths
-  named in `mem.advice` with `--widths … --repeat N` (bench recommends at least `max(runs_seen, 2)`;
-  increase `--repeat` further when timing steps are marked `"noisy": true`).
-- **`nested_clamp`:** the command you benched already calls `nicely` internally with a smaller
-  `--cpus` ceiling. `mem.advice` tells you to bench the **unwrapped inner leaf command** instead of
-  the outer wrapper.
+### Reading CPU knees (`marginal_eff` vs. `util`)
 
-## 5. Picking the CPU knee
-
-*Requires `≥ 0.8.12` for `nicely bench` (`≥ 0.6.0` for `v1_peak` peak charging).*
-
-Most ranged tasks do not need a tight manual CPU ceiling: history's learned width cap (`peak + 25%`)
-and `v1_peak` peak charging already prevent idle-core waste. Invest in finding an exact knee only
-for **core-hour-heavy tasks** (especially contention-bound ones) or **fixed-width tasks**
-(`--cpus N`).
+Most ranged tasks do not need a tight manual CPU ceiling: history's learned width cap (`peak + 25%`,
+under `--sched group` or `easy`) and `v1_peak` peak charging already prevent idle-core waste. Invest
+in a tight knee mainly for core-hour-heavy (especially contention-bound) or fixed-width tasks.
 
 In `nicely bench` JSON, read two distinct metrics per width:
 
 - **`widths[].marginal_eff`:** marginal speedup per added core,
-  `(speedup(w) - speedup(prev)) / (w - prev)`. `nicely bench`'s built-in `--knee-eff` default is
-  **`0.5`** — that threshold governs `knee.width` and `proposed.cpus` based on marginal speedup, not
-  core utilisation.
-- **`widths[].util`:** mean core utilisation, `cpu_ms / (width × duration_ms)` across runs at that
-  width. `nicely bench` compares `util` against `0.6` (`UTIL_PARALLELISM_THRESHOLD`) only to label
-  `knee.reason` at the first width past the knee (`PARALLELISM` if `< 0.6`, meaning extra cores sat
-  idle; `CONTENTION` if `≥ 0.6`, meaning cores stayed busy without speeding up). It does not cut off
-  `proposed.cpus` on `util`.
+  `(speedup(w) - speedup(prev)) / (w - prev)`. `--knee-eff` (default **`0.5`**) governs `knee.width`
+  and `proposed.cpus` based on marginal speedup, not core utilisation.
+- **`widths[].util`:** mean core utilisation, `cpu_ms / (width × duration_ms)`. `nicely bench`
+  compares `util` against `0.6` only to label `knee.reason` at the first width past the knee
+  (`PARALLELISM` if `< 0.6`, `CONTENTION` if `≥ 0.6`); it does not cut off `proposed.cpus` on
+  `util`.
 
 If your repository enforces a core-hour efficiency policy on heavy tasks, read `widths[].util`
 directly (or `cpu_ms / duration_ms / width` from production logs via
-[Query 3 in docs/analysis.md](analysis.md#3-cpu-cores-used-against-cores-granted)). For example, a
-client policy might cap `--cpus 1..N` at the widest width where `util >= 0.5` — treat that `0.5`
-utilisation cut-off as an example client policy, not a `nicely` constant.
+[Query 3 in docs/analysis.md](analysis.md#3-cpu-cores-used-against-cores-granted))—for example,
+capping `--cpus 1..N` at the widest width where `util >= 0.5` is a client policy choice, not a
+`nicely` constant.
 
-## 6. Refining over time
+### Container caveat
 
-*Requires `≥ 0.6.0` for `events-YYYY-MM.jsonl` task records, `nicely status`, and `nicely top`;
-`≥ 0.8.12` for `throttled_usec`; `≥ 0.8.14` for `container_mem` waits; `≥ 0.8.23` for
-`container_peak_mb` and `daemon_peak_mb`.*
+`nicely bench` accepts `--mem` and `--mem-per-worker`, not `--container-mem` or
+`--container-mem-per-worker`. On sliced Linux (rootless Docker, or rootful Docker with the systemd
+cgroup driver on `≥ 0.9.3`), it folds combined client + container `peak_mb` into one `mem` proposal
+(split client from container memory manually when declaring `--container-mem*`). On macOS and
+unsliced Linux, `nicely bench` cannot observe container memory. See
+[Governing Containers — Sizing a container lane](containers.md#sizing-a-container-lane).
 
-Watch four signals across `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` (`kind: "task"` records),
-`nicely status --brief` / `--json`, and `nicely top`:
+## 5. Checking and refining sizing from events and live views
+
+For live inspection, use:
+
+- `nicely status --brief` (or `--json`) for a quick snapshot of pool usage, running tasks, and
+  queue reasons;
+- `nicely top` for the interactive dashboard (requires a TTY; exits `2` without one);
+- `nicely top --once [WxH]` (`≥ 0.9.3`) to render one plain-text frame and exit (`0` if the server
+  answers, `1` if down; defaults to terminal size or `160x40`) — use this in scripts and agent
+  shells.
+
+### Reading `events-YYYY-MM.jsonl`
+
+The monthly log under `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` records `kind: "task"` and
+10-second `kind: "sample"` lines (DuckDB queries live in [docs/analysis.md](analysis.md#queries-duckdb)):
+
+- **`peak_mb` vs. `mem_mb` (+ `container_mem_host_mb`):** Compare `peak_mb` against total host
+  booking `mem_mb + coalesce(container_mem_host_mb, 0)`. On sliced Linux with declared container
+  memory, `peak_mb` is whole-group (client + containers) while `mem_mb` is client-only, so comparing
+  `peak_mb / mem_mb` alone falsely flags container tasks as over-budget. Use
+  [Query 2](analysis.md#2-memory-estimate-and-grant-against-what-was-used).
+- **`mem_cap_mb` and `mem_cap_bound`:** On undeclared ranged auto-fits (`≥ 0.9.2`), `mem_cap_mb` is
+  the `2·W` extrapolation ceiling, and `mem_cap_bound: true` marks runs that were granted wider than
+  `2·W` and booked at the capped value. Each wide clean run updates `W` for the next run; if wide
+  runs are rare enough to age out of the 10-run window before another arrives, consider benching or
+  declaring `--mem` + `--mem-per-worker`.
+- **`container_cgroup` and `container_left_running` (`≥ 0.9.3`):** On Linux with rootful Docker
+  (systemd cgroup driver), `container_cgroup: "rootful-twin"` confirms containers were measured in
+  `peak_mb` and `cpu_ms` (though not limited or stopped). `container_left_running: true` flags tasks
+  whose containers outlived `CMD` — add a cleanup trap or reaper (see
+  [Governing Containers](containers.md#6-reap-containers-on-runner-crash-where-nicely-does-not-stop-them)).
+- **Outside load:** Outside CPU load is not stored as a column on `task` records. Check
+  `cores_outside` / `cores_competing_ema` on `kind: "sample"` events
+  ([Query 5](analysis.md#5-the-machine-by-hour-our-cores-against-everyone-elses)),
+  `wait_by.cpu_feedback` on `task` records (wait caused by `--feedback` shrinking the pool), and
+  `invalid_reason: "outside_load"` / `cpus_outside_max` in `nicely bench` JSON.
+
+### Symptom-to-action guide
 
 | Signal | Where to read it | What to change |
 |---|---|---|
-| **Waits labelled `mem` (or `container_mem`)** | `wait_by.mem` / `wait_by.container_mem` in `events-*.jsonl` ([Query 4](analysis.md#4-where-the-waiting-went)); `blocked by mem` / `container_mem` in `nicely status --brief` (`--json` `blocked`/`why`) and `nicely top` Queue pane. | Find tasks over-booking memory (row 3 below); split fixed `--mem` or `--container-mem` into base + per-worker on ranged tasks; lower a high `--cpus` floor (`A`) so tasks can start narrower. |
-| **OOM at its own cap** | Wrapper stderr (`nicely: killed, exceeded memory grant …`); `oom: true` in `events-*.jsonl`; trailing `killed` token in `$XDG_STATE_HOME/nicely/mem/<key>-<hash>`; `oom` entries in `nicely top` Events pane. *(An undeclared task hit by host OOM logs `no memory declared, so no cap` and sets `oom: false`.)* | Remember `cap_mb(m) = max(1.5 × m, m + 256 MB)`. Locally, history already doubles the killed run (`2 × max(peak, cap)`) until settled. If kills recur on fresh hosts/keys (or under `--unmeasured`), raise `--mem` / `--mem-per-worker`, bench a ranged task for base + per-worker, or drop declared memory if a hard cap is unnecessary. |
-| **Booking far above peak** | `mem_mb` vs `peak_mb` in `events-*.jsonl` ([Query 2](analysis.md#2-memory-estimate-and-grant-against-what-was-used)), plus `container_mem_*` vs `container_peak_mb` (sliced Linux; `daemon_peak_mb` is not a sizing signal, see [§ 7](#7-containers-and-image-builds)); live `peak_mb` vs `mem_mb` under `running` in `nicely status --json`, and `mem` (now) and `peak/grant` in the `nicely top` Running pane. | History raises declarations and never lowers them. If `peak_mb` stays far below `mem_mb` (after ruling out a single spike in the last 10 runs), lower the declared `--mem` / `--mem-per-worker`, remove it so history sizes it, or re-bench a ranged task to move fixed memory into `--mem-per-worker`. |
-| **High throttled time** | Linux cgroup slice/scope runs only (`≥ 0.8.12`, absent on macOS and non-cgroup runs): `throttled_usec` in `events-*.jsonl` (`throttled_usec / (duration_ms * 1000) > 0.2` indicates overthreading), `throttled_ratio` / `"warning": "overthreaded"` in `nicely bench`, and `observed.throttled_ratio` / `throttled` in `--probe-json`. *(Not shown in `nicely status` or `nicely top`.)* | The command is spawning more threads than `{cpus}`. Wire `{cpus}` or `NICELY_CPUS` into the tool's thread/worker flag (e.g. `RAYON_NUM_THREADS={cpus}`, `-j {cpus}`), or raise `--cpus` if the tool has no knob. |
+| **Waits labelled `mem` or `container_mem`** | `wait_by.mem` / `wait_by.container_mem` ([Query 4](analysis.md#4-where-the-waiting-went)); `blocked by mem` / `container_mem` in `nicely status --brief` and `nicely top` / `top --once`. | Find over-booked tasks (row below); remove guessed fixed `--mem` so undeclared auto-fit learns, or split declared `--mem` / `--container-mem` into base + per-worker; lower a high `--cpus` floor (`A`) so tasks can narrow. |
+| **OOM at its own cap** | Wrapper stderr (`nicely: killed, exceeded memory grant …`); `oom: true` in `events-*.jsonl`; `killed` in `$XDG_STATE_HOME/nicely/mem/<key>-<hash>`; `oom` in `nicely top` Events. *(An undeclared task hit by host OOM logs `no memory declared, so no cap` and sets `oom: false`.)* | Remember `cap_mb(m) = max(floor(1.5 × m), m + 256 MB)`. Measured tasks automatically double the killed run in history until settled. If kills recur on fresh hosts/keys (or under `--unmeasured`, which never auto-doubles), raise the declaration, bench for base + per-worker, or drop declared memory if a hard cap is unnecessary. |
+| **Booking far above peak** | `peak_mb` vs. `mem_mb + coalesce(container_mem_host_mb, 0)` ([Query 2](analysis.md#2-memory-estimate-and-grant-against-what-was-used)); `container_mem_*` vs. `container_peak_mb` on sliced Linux; live `peak/grant` in `nicely top` / `top --once`. | History raises declarations and never lowers them. After ruling out a single spike in the last 10 runs, remove declared `--mem` / `--mem-per-worker` so history sizes it, lower the declaration, or bench to move fixed memory into `--mem-per-worker`. |
+| **High throttled time (Linux cgroup)** | `throttled_usec` in `events-*.jsonl` (`throttled_usec / (duration_ms * 1000) > 0.2`), `throttled_ratio` / `"warning": "overthreaded"` in `nicely bench`, or `throttled` in `--probe-json`. *(Absent on macOS and non-cgroup runs.)* | The command is spawning more threads than `{cpus}`. Wire `{cpus}` or `NICELY_CPUS` into its worker/thread flag (e.g. `RAYON_NUM_THREADS={cpus}`, `-j {cpus}`), or raise `--cpus` if it has no knob. |
 
-Released `wait_by` labels (through `0.8.26`) are `cpu`, `mem`, `container_mem`, `reservation`,
-`backstop` (CPU feedback or OS memory pressure), `priority`, `unknown`, and `parent` (nested
-tasks). From `0.9.0`: `cpu_feedback` splits out of `backstop` (leaving `backstop` for OS
-memory-pressure pauses only), and queued tail tasks that cannot fit the current room charge their
-own shortfall (`mem`, `cpu`, `cpu_feedback`, `container_mem`, `backstop`) instead of `reservation`
-or `priority`.
+`wait_by` labels are `cpu`, `cpu_feedback` (split out of `backstop` in `0.9.0`, leaving `backstop`
+for OS memory-pressure pauses), `mem`, `container_mem`, `reservation`, `backstop`, `priority`,
+`unknown`, and `parent` (nested tasks).
 
-## 7. Containers and image builds
+## 6. Containers and image builds
 
-**Containers** (*requires `≥ 0.8.12` for `NICELY_CONTAINER_ARGS`, `≥ 0.8.14` for `--container-mem`,
-`≥ 0.8.21` for `--container-mem-per-worker`, `≥ 0.8.23` for `container_peak_mb` telemetry*):
-declare client memory (`--mem` / `--mem-per-worker`) alongside container memory (`--container-mem` /
-`--container-mem-per-worker`), pass `$NICELY_CONTAINER_ARGS` unquoted (or `NICELY_CGROUP_PARENT` for
-Docker API callers such as testcontainers), and forward `{cpus}` to the container's worker count.
-On Linux hosts with systemd task slices (`systemd-run` and `busctl` available, `NICELY_CGROUP` not
-`0`), container usage is measured and limited under rootless Docker (systemd cgroup driver), and
-measured without `MemoryMax`, `CPUQuota`, or automatic teardown under rootful Docker (systemd cgroup
-driver); see [Governing Containers — Enforcement by platform](containers.md#enforcement-by-platform).
-On macOS (Docker VM) and Linux without task slices, containers run outside the task's cgroup and
-cannot be measured by history, `nicely bench`, or the one-run probe (`container-mem not observable
-here`). Measure container lanes on Linux with systemd task slices and split client from container
-memory following [Governing Containers — Sizing a container lane](containers.md#sizing-a-container-lane).
-
-**Image builds** (*requires `≥ 0.8.9` for `--unmeasured`, `≥ 0.8.23` for Linux daemon telemetry*):
-`docker build`, `docker buildx`, and BuildKit execute inside the Docker daemon outside any task
-slice and cannot be placed inside the task's cgroup via `NICELY_CONTAINER_ARGS`. Wrap them with
-`--unmeasured` and explicit stand-in `--cpus` and `--mem` declarations so admission books their
-share without letting near-zero CLI measurements shrink future runs (`--unmeasured` suppresses
-`--provisional` and the one-run probe, and its runs never feed measured memory/CPU history; on
-Linux, `daemon_peak_mb` and `daemon_shared` record telemetry-only `docker.service` deltas for
-observation only). Don't size stand-ins from `daemon_peak_mb`; see
-[Governing Containers — What is not covered and known gaps](containers.md#what-is-not-covered-and-known-gaps).
+- **Containers:** Pass `$NICELY_CONTAINER_ARGS` unquoted on `docker run` / `docker create` (or
+  `NICELY_CGROUP_PARENT` for Docker API callers such as testcontainers) and forward `{cpus}` to the
+  container's worker count:
+  - **Linux, sliced, rootless Docker (systemd driver):** Containers are measured and limited
+    (`CPUQuota`, `MemoryMax`, and automatic teardown) with `CMD`.
+  - **Linux, sliced, rootful Docker (systemd driver, `≥ 0.9.3`):** Containers are measured for
+    memory and CPU (`container_cgroup: "rootful-twin"`), without `MemoryMax`, `CPUQuota`, or
+    automatic teardown.
+  - **macOS (Docker VM) and unsliced Linux:** Containers are not measured by history, `nicely bench`,
+    or the one-run probe.
+  - Declare `--container-mem` and/or `--container-mem-per-worker` for cross-OS and macOS Docker VM
+    budgeting. Client `--mem` / `--mem-per-worker` is optional alongside `--container-mem*` (history
+    learns `client_only` client memory, including undeclared ranged auto-fit), unless you need a
+    run-one client floor under Linux slice `MemoryMax`. **Never add `--unmeasured` to ranged
+    `--container-mem*` tasks** — it disables elastic narrowing and client history. See
+    [Governing Containers — Sizing a container lane](containers.md#sizing-a-container-lane).
+- **Image builds (`docker build`, `docker buildx`, BuildKit):** Builds run inside the Docker daemon
+  outside any task slice. Wrap them with `--unmeasured` and stand-in `--cpus` + `--mem` so admission
+  books their share without letting near-zero CLI measurements shrink future bookings. Remember that
+  `MemoryMax` / watchdog still applies to `CMD` itself and `--unmeasured` OOM kills never
+  auto-double. **Never size stand-ins from `daemon_peak_mb` (`dmb=`/`dsh=`)** — `docker.service`'s
+  `memory.current` includes page cache and misses BuildKit `RUN` steps in sibling cgroups, so it is
+  telemetry-only and unsuitable for sizing. See
+  [Governing Containers — What is not covered and known gaps](containers.md#what-is-not-covered-and-known-gaps).
 
 ## Planned, not released
 
