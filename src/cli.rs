@@ -46,13 +46,6 @@ pub(crate) struct ServeOptions {
     pub supervised: bool,
 }
 
-impl ServeOptions {
-    /// Feedback defaults to on; `--no-feedback` disables it unless a later `--feedback` re-enables it.
-    pub fn feedback_enabled(&self) -> bool {
-        !self.no_feedback
-    }
-}
-
 #[derive(Parser)]
 #[command(
     no_binary_name = true,
