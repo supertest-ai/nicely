@@ -12,7 +12,6 @@
 //! shades.
 use crate::snapshot::{Line as Msg, Snapshot, TaskView, dur, start_text};
 use ratatui::Frame;
-#[cfg(any(debug_assertions, test))]
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -20,7 +19,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -390,7 +389,6 @@ fn clip(s: &str, w: usize) -> String {
 }
 
 /// Text of a drawn screen, one line per row, trailing spaces trimmed.
-#[cfg(any(debug_assertions, test))]
 fn dump(buf: &Buffer) -> String {
     (0..buf.area.height)
         .map(|y| {
@@ -1870,12 +1868,35 @@ fn detail(f: &mut Frame, t: &TaskView) {
     );
 }
 
+/// Default one-shot render size when stdout is not a terminal.
+const DEFAULT_ONCE_SIZE: (u16, u16) = (160, 40);
+
+/// Parses a `WxH` terminal size (strictly positive decimal integers).
+pub(crate) fn parse_size(s: &str) -> Option<(u16, u16)> {
+    let (w, h) = s.split_once('x')?;
+    if !w.bytes().all(|b| b.is_ascii_digit()) || !h.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (w, h): (u16, u16) = (w.parse().ok()?, h.parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn default_once_size() -> (u16, u16) {
+    if std::io::stdout().is_terminal()
+        && let Ok((w, h)) = ratatui::crossterm::terminal::size()
+        && w > 0
+        && h > 0
+    {
+        return (w, h);
+    }
+    DEFAULT_ONCE_SIZE
+}
+
 /// Test-only: parse `NICELY_TEST_TOP=WxH[,events=wide|narrow|hidden][,focus=runs|running|queue|events][,zoom[=pane]]`.
 #[cfg(debug_assertions)]
 fn parse_test_top(v: &str, app: &mut App) -> Option<(u16, u16)> {
     let mut parts = v.split(',');
-    let (w, h) = parts.next()?.split_once('x')?;
-    let dims = (w.parse().ok()?, h.parse().ok()?);
+    let dims = parse_size(parts.next()?)?;
     let parse_sec = |s: &str| match s {
         "runs" => Some(Sec::Runs),
         "running" => Some(Sec::Running),
@@ -1912,10 +1933,9 @@ fn parse_test_top(v: &str, app: &mut App) -> Option<(u16, u16)> {
     Some(dims)
 }
 
-/// Test-only: `NICELY_TEST_TOP=WxH` draws one frame as text at that size and exits: for end-to-end
-/// tests and size captures without a terminal. The frame is the second snapshot, so the recent
+/// Draws one frame as text at `(w, h)` and exits: used by `nicely top --once [WxH]` and
+/// (in debug builds) `NICELY_TEST_TOP=WxH`. The frame is the second snapshot, so the recent
 /// events the server sends after the first are in it.
-#[cfg(debug_assertions)]
 fn once(rx: &mpsc::Receiver<Result<Msg, String>>, mut app: App, w: u16, h: u16) -> i32 {
     let mut snapshots = 0;
     while snapshots < 2 {
@@ -1939,8 +1959,38 @@ fn once(rx: &mpsc::Receiver<Result<Msg, String>>, mut app: App, w: u16, h: u16) 
 }
 
 /// Reads the WATCH stream on a thread, reconnecting every second; draws every 250 ms or on a key.
-pub fn main() -> i32 {
+/// When `once_arg` is `Some` (or `NICELY_TEST_TOP` is set in debug builds), renders a single frame
+/// as plain text and exits without touching a terminal.
+pub fn main(once_arg: Option<Option<(u16, u16)>>) -> i32 {
     let sock = crate::sock_path();
+    let mut app = App {
+        sock: sock.display().to_string(),
+        version: crate::identity::current_version(),
+        host: short_hostname(),
+        down: Some("connecting".into()),
+        ..Default::default()
+    };
+    let once_dims = match once_arg {
+        Some(Some(dims)) => Some(dims),
+        Some(None) => Some(default_once_size()),
+        None => {
+            #[cfg(debug_assertions)]
+            {
+                std::env::var("NICELY_TEST_TOP")
+                    .ok()
+                    .and_then(|v| parse_test_top(&v, &mut app))
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                None
+            }
+        }
+    };
+    if once_dims.is_none() && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal())
+    {
+        eprintln!("nicely top: needs a terminal; use --once for a one-shot render");
+        return 2;
+    }
     let (tx, rx) = mpsc::channel::<Result<Msg, String>>();
     {
         let sock = sock.clone();
@@ -1968,22 +2018,19 @@ pub fn main() -> i32 {
             }
         });
     }
-    let mut app = App {
-        sock: sock.display().to_string(),
-        version: crate::identity::current_version(),
-        host: short_hostname(),
-        down: Some("connecting".into()),
-        ..Default::default()
-    };
     app.refresh_identity();
-    #[cfg(debug_assertions)]
-    if let Some((w, h)) = std::env::var("NICELY_TEST_TOP")
-        .ok()
-        .and_then(|v| parse_test_top(&v, &mut app))
-    {
+    if let Some((w, h)) = once_dims {
         return once(&rx, app, w, h);
     }
-    let mut term = ratatui::init();
+    let mut term = match ratatui::try_init() {
+        Ok(term) => term,
+        Err(e) => {
+            eprintln!(
+                "nicely top: cannot initialize terminal: {e}; use --once for a one-shot render"
+            );
+            return 2;
+        }
+    };
     let rc = loop {
         while let Ok(m) = rx.try_recv() {
             match m {
@@ -3488,5 +3535,18 @@ mod tests {
             has_section_heading(&zoomed_queue, "Queue") && zoomed_queue.contains("api:test"),
             "{zoomed_queue}"
         );
+    }
+
+    #[test]
+    fn parse_size_accepts_positive_wxh_and_rejects_bad_values() {
+        assert_eq!(parse_size("80x24"), Some((80, 24)));
+        assert_eq!(parse_size("160x40"), Some((160, 40)));
+        assert_eq!(parse_size("1x1"), Some((1, 1)));
+        for bad in [
+            "", "80", "80x", "x24", "0x24", "80x0", "0x0", "-80x24", "+80x24", "80x24x1", "80X24",
+            "abcxdef", "99999x24", "80x99999", " 80x24", "80x24 ",
+        ] {
+            assert_eq!(parse_size(bad), None, "{bad:?} must be rejected");
+        }
     }
 }

@@ -1491,4 +1491,64 @@ fn top_handoff_stays_in_newer_binary_on_same_protocol() {
         "0.8.2",
         &server("0.7.0", identity::PROTOCOL + 1)
     ));
+
+    // Interactive `top` matches `should_handoff_top`.
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.7.0", identity::PROTOCOL), false),
+        TopHandoff::Stay
+    );
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.9.3", identity::PROTOCOL), false),
+        TopHandoff::Stay
+    );
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.10.0", identity::PROTOCOL), false),
+        TopHandoff::Handoff
+    );
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.7.0", identity::PROTOCOL + 1), false),
+        TopHandoff::Handoff
+    );
+
+    // `--once` stays in this binary whenever the protocol matches, and flags a mismatch otherwise.
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.7.0", identity::PROTOCOL), true),
+        TopHandoff::Stay
+    );
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.9.3", identity::PROTOCOL), true),
+        TopHandoff::Stay
+    );
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.10.0", identity::PROTOCOL), true),
+        TopHandoff::Stay
+    );
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.7.0", identity::PROTOCOL + 1), true),
+        TopHandoff::ProtocolMismatch
+    );
+    assert_eq!(
+        top_handoff("0.9.3", &server("0.10.0", identity::PROTOCOL + 1), true),
+        TopHandoff::ProtocolMismatch
+    );
+}
+
+#[test]
+fn top_options_parse_once_and_reject_unknown_args() {
+    let parse = |args: &[&str]| cli::TopOptions::try_parse_from(args);
+    assert_eq!(parse(&[]).unwrap().once, None);
+    assert_eq!(parse(&["--once"]).unwrap().once, Some(None));
+    assert_eq!(
+        parse(&["--once", "80x24"]).unwrap().once,
+        Some(Some("80x24".into()))
+    );
+    assert_eq!(
+        parse(&["--once=80x24"]).unwrap().once,
+        Some(Some("80x24".into()))
+    );
+    assert_eq!(parse(&["--once="]).unwrap().once, Some(Some(String::new())));
+    assert!(parse(&["--bogus"]).is_err());
+    assert!(parse(&["extra"]).is_err());
+    assert!(parse(&["--once", "80x24", "extra"]).is_err());
+    assert!(parse(&["--help"]).is_err());
 }
