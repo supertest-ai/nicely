@@ -2759,9 +2759,10 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
             .any(|ef| matches!(ef, Effect::ProbeContainerVm { .. }))
     );
 
-    // 5. Probe completes with 4096 MB VM (3072 MB container budget): default host budget drops by
-    //    VM RAM to 12000 - 4096 = 7904 MB, Task 2 starts booking ONLY client (500) on host (plus
-    //    Task 1's 2000 = 2500) and 2000 on VM, while Task 3 waits on container_mem (2000+2000 > 3072).
+    // 5. Probe completes with 4096 MB VM (3072 MB container budget): Task 2 starts booking ONLY
+    //    client (500) on host (plus Task 1's 2000 = 2500) and 2000 on VM, so default host budget
+    //    switches to floor(0.75 * (16000 - 4096)) = 8928 MB while Task 2 runs; Task 3 waits on
+    //    container_mem (2000+2000 > 3072).
     let e_probed = push(
         &mut s,
         100,
@@ -2771,7 +2772,7 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
         },
     );
     assert!(s.world.container_vm_probed);
-    assert_eq!(s.world.host_mem_budget_mb(), 7_904);
+    assert_eq!(s.world.host_mem_budget_mb(), 8_928);
     assert_eq!(s.world.container_budget_mb(), Some(3_072));
     assert!(e_probed.iter().any(|ef| matches!(
         ef,
@@ -2809,11 +2810,11 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
     let mut cfg = EngineConfig::new(8, 12_000);
     cfg.sched = SchedMode::Group;
     cfg.initial_mem_avail_mb = 16_000;
-    cfg.container_vm_mem_mb = Some(8_192); // 6144 MB VM budget; host budget = 12000 - 8192 = 3808 MB
+    cfg.container_vm_mem_mb = Some(8_192); // 6144 MB VM budget; active host budget = floor(0.75 * (16000 - 8192)) = 5856 MB
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq = 0u64;
 
-    // Two 2500 MB cmem tasks run concurrently (VM 5000 <= 6144, host 0 <= 3808).
+    // Two 2500 MB cmem tasks run concurrently (VM 5000 <= 6144, host 0 <= 5856).
     for id in 1..=2 {
         let eff = request(
             &mut s,
@@ -2834,12 +2835,13 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
             } if *conn == ConnId(id)
         )));
     }
-    assert_eq!(s.world.host_mem_budget_mb(), 3_808);
+    assert_eq!(s.world.host_mem_budget_mb(), 5_856);
     assert_eq!(s.world.reserved_mem_mb(), 0);
     assert_eq!(s.world.reserved_container_mem_mb(), 5_000);
 
-    // VM shrinks to 4096 MB (3072 MB VM budget) on a sample: host budget rises to 12000 - 4096 = 7904 MB,
-    // container_mem_debt_mb books the 1928 MB overshoot while both tasks keep running.
+    // VM shrinks to 4096 MB (3072 MB VM budget) on a sample: active host budget rises to
+    // floor(0.75 * (16000 - 4096)) = 8928 MB, and container_mem_debt_mb books the 1928 MB
+    // overshoot while both tasks keep running.
     let tick0 = send(&mut s, &mut seq, WireKind::Tick);
     let op = tick0
         .iter()
@@ -2871,7 +2873,7 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
             },
         },
     );
-    assert_eq!(s.world.host_mem_budget_mb(), 7_904);
+    assert_eq!(s.world.host_mem_budget_mb(), 8_928);
     assert_eq!(s.world.container_budget_mb(), Some(3_072));
     assert_eq!(s.world.container_mem_debt_mb, 1_928);
     s.world.check_invariants().unwrap();
@@ -4296,7 +4298,7 @@ fn oversize_container_vm_task_waits_for_non_container_tasks_and_runs_alone() {
             s.world.host_mem_budget_mb(),
             "{sched:?}"
         );
-        assert_eq!(s.world.host_mem_budget_mb(), 11_904, "{sched:?}");
+        assert_eq!(s.world.host_mem_budget_mb(), 12_928, "{sched:?}");
 
         // Non-container task 3 arriving while oversize VM task runs alone must queue.
         let e3 = request(
@@ -5125,9 +5127,11 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
         );
         assert_eq!(s.world.reserved_mem_mb(), 11_512, "{sched:?}");
 
-        // 2. VM starts dynamically while server runs (4096 MB -> host budget drops to 7904 MB):
-        //    already-running tasks stay alive under host memory debt; invariants hold; new host
-        //    memory tasks wait until running tasks finish.
+        // 2. VM starts dynamically while server runs (4096 MB -> VM budget 3072 MB):
+        //    no task currently holds cmem_vm > 0, so host budget stays 12000 MB until a container
+        //    task books the VM. Once a container task books the VM, host budget switches to
+        //    floor(0.75 * (16000 - 4096)) = 8928 MB, tracking overshoot in host_mem_debt_mb until
+        //    running tasks finish, then returning to 12000 MB when the container task exits.
         let tick = send(&mut s, &mut seq, WireKind::Tick);
         let sample_op = tick
             .iter()
@@ -5147,7 +5151,7 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
                     ours_mc: 0,
                     yielding_mc: 0,
                     per_root: Vec::new(),
-                    mem_avail_mb: 8_000,
+                    mem_avail_mb: 12_000,
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: Some(4_096),
                     daemon_mem_mb: None,
@@ -5161,9 +5165,23 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
         );
         s.world.check_invariants().unwrap();
         assert_eq!(s.world.container_budget_mb(), Some(3_072), "{sched:?}");
-        assert_eq!(s.world.free_mem_mb(), 0, "{sched:?}");
+        assert_eq!(s.world.host_mem_budget_mb(), 12_000, "{sched:?}");
 
-        // Finish both tasks -> host debt clears, free_mem_mb reflects 12000 - 4096 = 7904 MB.
+        // A container task arrives and books the VM -> host budget switches to 8928 MB;
+        // running host tasks overshoot by 11512 + 100 - 8928 = 2684 MB in host_mem_debt_mb.
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem_and_cmem(1, 1, 0, 100, 1_024, PriorityClass::Gate),
+        );
+        assert_eq!(granted_conns(&e3), vec![ConnId(3)], "{sched:?}");
+        assert_eq!(s.world.host_mem_budget_mb(), 8_928, "{sched:?}");
+        assert_eq!(s.world.free_mem_mb(), 0, "{sched:?}");
+        s.world.check_invariants().unwrap();
+
+        // Finish the two non-container tasks -> host debt clears, free_mem_mb = 8928 - 100 = 8828 MB.
         for conn in [ConnId(1), ConnId(2)] {
             send(
                 &mut s,
@@ -5175,8 +5193,22 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
             );
             send(&mut s, &mut seq, WireKind::ConnClosed { conn });
         }
+        assert_eq!(s.world.reserved_mem_mb(), 100, "{sched:?}");
+        assert_eq!(s.world.free_mem_mb(), 8_828, "{sched:?}");
+
+        // Finish the container task -> host budget returns to 12000 MB.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: ClientFrame::Done,
+            },
+        );
+        send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(3) });
         assert_eq!(s.world.reserved_mem_mb(), 0, "{sched:?}");
-        assert_eq!(s.world.free_mem_mb(), 7_904, "{sched:?}");
+        assert_eq!(s.world.host_mem_budget_mb(), 12_000, "{sched:?}");
+        assert_eq!(s.world.free_mem_mb(), 12_000, "{sched:?}");
         s.world.check_invariants().unwrap();
     }
 }
@@ -5771,4 +5803,116 @@ fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
         assert_eq!(s.world.host_mem_debt_mb, 0);
         s.world.check_invariants().unwrap();
     }
+}
+
+#[test]
+fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
+    let mut cfg = EngineConfig::new(8, 16_000);
+    cfg.mem_phys_mb = Some(36_864);
+    cfg.mem_budget_explicit = true;
+    cfg.sched = SchedMode::Group;
+    cfg.reserve = 0;
+    cfg.initial_mem_avail_mb = 36_864;
+    cfg.container_vm_probe_enabled = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    // Trigger lazy probe with a container task; VM is 8192 MB (< explicit 16000 MB) -> no warning.
+    let e_want = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_frame_mem_and_cmem(1, 1, 0, 512, 2_048, PriorityClass::Gate),
+    );
+    let probe_op = e_want
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::ProbeContainerVm { op } => Some(*op),
+            _ => None,
+        })
+        .expect("probe op");
+    let e_probed = send(
+        &mut s,
+        &mut seq,
+        WireKind::ContainerVmProbed {
+            op: probe_op,
+            vm_mem_mb: Some(8_192),
+        },
+    );
+    assert!(
+        !e_probed.iter().any(|ef| matches!(ef, Effect::Warn { .. })),
+        "no warning expected when VM (8192) < explicit budget (16000): {e_probed:?}"
+    );
+    assert_eq!(s.world.host_mem_budget_mb(), 16_000);
+
+    // VM grows to 16000 MB (>= explicit 16000 MB) -> emits exactly ONE warning and keeps budget 16000.
+    let sample_vm = |s: &mut EngineState, seq: &mut u64, vm_mb: usize| {
+        let tick = send(s, seq, WireKind::Tick);
+        let op = tick
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("sample op");
+        send(
+            s,
+            seq,
+            WireKind::Sampled {
+                op,
+                sample: crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 0,
+                    ours_mc: 0,
+                    yielding_mc: 0,
+                    per_root: Vec::new(),
+                    mem_avail_mb: 36_864,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: Some(vm_mb),
+                    daemon_mem_mb: None,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 0.0,
+                    psi_cpu_pct: None,
+                    run_liveness: Vec::new(),
+                },
+            },
+        )
+    };
+
+    let e_at = sample_vm(&mut s, &mut seq, 16_000);
+    let warns_at = e_at
+        .iter()
+        .filter(|ef| matches!(ef, Effect::Warn { .. }))
+        .count();
+    assert_eq!(warns_at, 1, "expected exactly one warning when V >= budget: {e_at:?}");
+    assert_eq!(s.world.host_mem_budget_mb(), 16_000);
+
+    // Subsequent samples with even larger VM (28672 MB) keep budget at 16000 and emit no repeat warning.
+    let e_bigger = sample_vm(&mut s, &mut seq, 28_672);
+    assert!(
+        !e_bigger.iter().any(|ef| matches!(ef, Effect::Warn { .. })),
+        "warning must be logged only once: {e_bigger:?}"
+    );
+    assert_eq!(s.world.host_mem_budget_mb(), 16_000);
+
+    // Explicit 16000 MB budget still admits concurrent host tasks (512 + 7000 + 7000 <= 16000).
+    let e2 = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        None,
+        want_frame_mem(1, 1, PriorityClass::Gate, 7_000),
+    );
+    let e3 = request(
+        &mut s,
+        &mut seq,
+        ConnId(3),
+        None,
+        want_frame_mem(1, 1, PriorityClass::Gate, 7_000),
+    );
+    assert_eq!(granted_conns(&e2), vec![ConnId(2)]);
+    assert_eq!(granted_conns(&e3), vec![ConnId(3)]);
+    s.world.check_invariants().unwrap();
 }

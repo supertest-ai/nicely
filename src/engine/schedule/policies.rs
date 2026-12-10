@@ -60,9 +60,7 @@ pub(super) fn plan_fifo_walk(
                             head_reserved_mono_ms: None,
                         },
                     );
-                    room.free_mc -= out.charge_mc as i64;
-                    room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
-                    room.reserved_cmem = room.reserved_cmem.saturating_add(out.cmem_vm_mb);
+                    room.admit_task(w, out.charge_mc, out.host_mem_mb(), out.cmem_vm_mb);
                     plan.task_admits.push(PlannedTaskAdmit {
                         task: tid,
                         grant: out.grant,
@@ -269,6 +267,11 @@ pub(super) fn plan_easy_walk(
                 })
                 .collect();
             ends.sort_by_key(|&(order, end, id, _, _, _)| (order, end, id));
+            let vm_budget_lift = w
+                .config
+                .mem_budget_mb
+                .saturating_sub(w.host_mem_budget_for(true));
+            let drained_mem_cap = w.max_free_mem_if_drained_mb();
             let mut points: Vec<(Option<u64>, i64, usize, usize)> = vec![(
                 Some(now),
                 room.free_mc + head_credit_mc,
@@ -280,13 +283,21 @@ pub(super) fn plan_easy_walk(
                 let n = points.len();
                 let (at, cur_mc, cur_mem, cur_cmem) = points.last_mut().unwrap();
                 if n > 1 && end.is_some() && *at == end {
+                    let prev_cmem = *cur_cmem;
                     *cur_mc += mc as i64;
                     *cur_mem += mem;
                     *cur_cmem = cur_cmem.saturating_sub(cmem);
+                    if prev_cmem > 0 && *cur_cmem == 0 && vm_budget_lift > 0 {
+                        *cur_mem = cur_mem.saturating_add(vm_budget_lift).min(drained_mem_cap);
+                    }
                 } else {
+                    let prev_cmem = *cur_cmem;
                     let next_mc = *cur_mc + mc as i64;
-                    let next_mem = *cur_mem + mem;
+                    let mut next_mem = *cur_mem + mem;
                     let next_cmem = cur_cmem.saturating_sub(cmem);
+                    if prev_cmem > 0 && next_cmem == 0 && vm_budget_lift > 0 {
+                        next_mem = next_mem.saturating_add(vm_budget_lift).min(drained_mem_cap);
+                    }
                     points.push((end, next_mc, next_mem, next_cmem));
                 }
             }
@@ -309,6 +320,7 @@ pub(super) fn plan_easy_walk(
                                 SimRoom {
                                     free_mc: free_without_credit,
                                     free_mem: pt_mem,
+                                    reserved_mem: 0,
                                     reserved_cmem: pt_cmem,
                                 },
                                 0,
@@ -466,9 +478,7 @@ pub(super) fn plan_easy_walk(
                             head_reserved_mono_ms: None,
                         },
                     );
-                    room.free_mc -= out.charge_mc as i64;
-                    room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
-                    room.reserved_cmem = room.reserved_cmem.saturating_add(out.cmem_vm_mb);
+                    room.admit_task(w, out.charge_mc, out.host_mem_mb(), out.cmem_vm_mb);
                     let end = expected_ms(t, out.grant.cpus).map(|d| now.saturating_add(d));
                     let order = if end.is_some() { 1 } else { 2 };
                     running_ends_base.push(RunningEnd {
@@ -674,9 +684,7 @@ pub(super) fn plan_easy_walk(
                                 head_reserved_mono_ms: deciding_shadow,
                             },
                         );
-                        room.free_mc -= out.charge_mc as i64;
-                        room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
-                        room.reserved_cmem = room.reserved_cmem.saturating_add(out.cmem_vm_mb);
+                        room.admit_task(w, out.charge_mc, out.host_mem_mb(), out.cmem_vm_mb);
                         plan.task_admits.push(PlannedTaskAdmit {
                             task: tid,
                             grant: out.grant,

@@ -748,7 +748,7 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
         "first --container-mem task must trigger the docker info probe"
     );
     let st_active = e.status();
-    assert_eq!(st_active["mem_budget_mb"], 7_904, "{st_active}");
+    assert_eq!(st_active["mem_budget_mb"], 8_928, "{st_active}");
     assert_eq!(st_active["container_vm_mem_mb"], 4096, "{st_active}");
     assert_eq!(st_active["container_budget_mb"], 3072, "{st_active}");
     assert_eq!(st_active["container_reserved_mb"], 2048, "{st_active}");
@@ -797,6 +797,12 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
 
     assert!(first.wait_with_output().unwrap().status.success());
     assert!(second.wait_with_output().unwrap().status.success());
+
+    // After both container tasks finish, default host budget returns to 12000 MB.
+    until(30, "host budget returns to 12000 MB when idle", || {
+        let s = e.status();
+        s["running"].as_array().is_some_and(Vec::is_empty) && s["mem_budget_mb"] == 12_000
+    });
 
     let t1 = e.task("cmem-first");
     assert_eq!(t1["container_mem_mb"], 2048, "{t1}");
@@ -902,6 +908,16 @@ fn vm_host_serialises_when_client_mem_fits_vm_but_exceeds_explicit_host_budget()
     assert!(
         t2["wait_by"].get("container_mem").is_none(),
         "host-bound task must wait on mem, not container_mem: {t2}"
+    );
+    // VM (8192 MB) >= explicit --mem-budget (4000 MB) must log one warning to server stderr.
+    let stderr = fs::read_to_string(e.dir.join("server.stderr")).unwrap();
+    let warn_count = stderr
+        .lines()
+        .filter(|l| l.contains("explicit --mem-budget"))
+        .count();
+    assert_eq!(
+        warn_count, 1,
+        "expected exactly one warning when VM >= explicit --mem-budget: {stderr}"
     );
 }
 

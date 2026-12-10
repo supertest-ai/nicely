@@ -168,7 +168,47 @@ pub struct CommitDelta {
 pub(super) struct SimRoom {
     pub free_mc: i64,
     pub free_mem: usize,
+    pub reserved_mem: usize,
     pub reserved_cmem: usize,
+}
+
+impl SimRoom {
+    pub(super) fn from_world(w: &WorldState) -> Self {
+        Self {
+            free_mc: w.free_mc(),
+            free_mem: w.free_mem_mb(),
+            reserved_mem: w.reserved_mem_mb(),
+            reserved_cmem: w.reserved_container_mem_mb(),
+        }
+    }
+
+    pub(super) fn host_budget_mb(self, w: &WorldState) -> usize {
+        w.host_mem_budget_for(self.reserved_cmem > 0)
+    }
+
+    /// Updates simulated capacity after planning a task admission in the current step.
+    /// When the first VM container-memory task is admitted (`reserved_cmem` transitions from `0`
+    /// to `> 0`), the host budget switches to `floor(fraction * (physical - V))`, clamping
+    /// `free_mem` so subsequent tasks planned in the same pass respect the new host budget.
+    pub(super) fn admit_task(
+        &mut self,
+        w: &WorldState,
+        charge_mc: u64,
+        host_mem_mb: usize,
+        cmem_vm_mb: usize,
+    ) {
+        self.free_mc -= charge_mc as i64;
+        self.reserved_mem = self.reserved_mem.saturating_add(host_mem_mb);
+        self.reserved_cmem = self.reserved_cmem.saturating_add(cmem_vm_mb);
+        self.free_mem = self.free_mem.saturating_sub(host_mem_mb);
+        let new_budget = self.host_budget_mb(w);
+        self.free_mem = self
+            .free_mem
+            .min(new_budget.saturating_sub(self.reserved_mem));
+        if w.machine.mem_pressure && self.reserved_mem > 0 {
+            self.free_mem = 0;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -259,7 +299,8 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
                 policy,
                 SimRoom {
                     free_mc: w.pool_mc(),
-                    free_mem: w.host_mem_budget_mb(),
+                    free_mem: w.config.mem_budget_mb,
+                    reserved_mem: 0,
                     reserved_cmem: 0,
                 },
                 0,
@@ -274,7 +315,7 @@ pub(crate) fn lowest_booking(w: &WorldState, t: &TaskState, policy: PolicyBounds
     let asked_host_mb = asked_client_mb.saturating_add(w.cmem_host_at(t, mem_cpus));
     let asked_cmem_vm_mb = w.cmem_vm_at(t, mem_cpus);
 
-    let host_budget = w.host_mem_budget_mb();
+    let host_budget = w.config.mem_budget_mb;
     let over_host = asked_host_mb > host_budget;
     let vm_budget = w.container_budget_mb();
     let over_vm = vm_budget.is_some_and(|b| asked_cmem_vm_mb > b);
@@ -753,7 +794,7 @@ fn task_decide_input(
         credit,
         free_mc: room.free_mc,
         free_mem_mb: room.free_mem,
-        mem_budget_mb: w.host_mem_budget_mb(),
+        mem_budget_mb: room.host_budget_mb(w),
         behind,
         hist_cap: t.want.hist_cap,
         hist_peak_mc: t.want.hist_peak_mc,
@@ -788,11 +829,7 @@ pub(super) fn a_task_fits_with_another_pool_core(w: &WorldState) -> bool {
     }) {
         return false;
     }
-    let room = SimRoom {
-        free_mc: w.free_mc(),
-        free_mem: w.free_mem_mb(),
-        reserved_cmem: w.reserved_container_mem_mb(),
-    };
+    let room = SimRoom::from_world(w);
     w.tasks
         .values()
         .filter(|t| t.grant.is_none() && !t.done && container_vm_ready(w, t))
@@ -874,6 +911,7 @@ pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBo
                 SimRoom {
                     free_mc: w.pool_mc(),
                     free_mem: w.max_free_mem_if_drained_mb(),
+                    reserved_mem: 0,
                     reserved_cmem: 0,
                 },
                 0,
@@ -895,7 +933,7 @@ pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBo
 }
 
 fn unhelpable_mem_why(w: &WorldState, need_host_mem: usize, free_mem_mb: usize) -> String {
-    let budget = w.host_mem_budget_mb();
+    let budget = w.config.mem_budget_mb;
     let outside_mb = budget.saturating_sub(w.max_free_mem_if_drained_mb());
     if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
         format!(
@@ -1059,11 +1097,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let targets = compute_lease_targets(w, &queue);
 
     // Track simulated free capacity as we plan admissions within this step.
-    let mut room = SimRoom {
-        free_mc: w.free_mc(),
-        free_mem: w.free_mem_mb(),
-        reserved_cmem: w.reserved_container_mem_mb(),
-    };
+    let mut room = SimRoom::from_world(w);
 
     // ------------------------------------------------------------------
     // Sub-pass 0a: Queue-first settlement of taken bytes (ADR §3 P1 #3).
@@ -1582,6 +1616,7 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
     }
 
     // 3. Commit task admissions.
+    let prev_host_budget = w.host_mem_budget_mb();
     let mut admitted_unmeasured = false;
     for adm in &plan.task_admits {
         if let Some(t) = w.tasks.get_mut(&adm.task) {
@@ -1616,6 +1651,9 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 other.past_head = None;
             }
         }
+    }
+    if w.host_mem_budget_mb() < prev_host_budget {
+        w.sync_host_mem_debt();
     }
     if admitted_unmeasured {
         let active_unmeasured = w

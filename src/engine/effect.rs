@@ -77,6 +77,9 @@ pub enum Effect {
     DebugLog {
         line: String,
     },
+    Warn {
+        line: String,
+    },
     Publish {
         line: String,
     },
@@ -138,6 +141,8 @@ pub struct ServerStartRecord {
     pub reserve: usize,
     pub baseline: f64,
     pub mem_budget_mb: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_phys_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_budget_explicit: Option<bool>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
@@ -201,6 +206,12 @@ pub struct SampleRecord {
     pub cores_yielding: f64,
     pub cores_competing_ema: f64,
     pub mem_budget_mb: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_budget_base_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_budget_explicit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_phys_mb: Option<usize>,
     pub mem_reserved_mb: usize,
     pub mem_avail_mb: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +471,18 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         cores_yielding: w.machine.yielding_cores,
         cores_competing_ema: w.machine.competing_ema,
         mem_budget_mb: w.host_mem_budget_mb(),
+        mem_budget_base_mb: w
+            .machine
+            .container_vm_mem_mb
+            .is_some()
+            .then_some(w.config.mem_budget_mb),
+        mem_budget_explicit: w.config.mem_budget_explicit.then_some(true),
+        mem_phys_mb: w
+            .machine
+            .container_vm_mem_mb
+            .is_some()
+            .then_some(w.config.mem_phys_mb)
+            .flatten(),
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
         container_budget_mb,
@@ -844,6 +867,7 @@ pub fn project_effects(
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,
+                mem_phys_mb: w.config.mem_phys_mb,
                 mem_budget_explicit: w.config.mem_budget_explicit.then_some(true),
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
@@ -860,6 +884,20 @@ pub fn project_effects(
                 band: w.config.band,
                 ema_alpha: w.config.ema_alpha,
             })),
+        });
+    }
+
+    if w.config.mem_budget_explicit
+        && !w.explicit_budget_vm_warned
+        && let Some(vm_mb) = w.machine.container_vm_mem_mb
+        && vm_mb >= w.config.mem_budget_mb
+    {
+        w.explicit_budget_vm_warned = true;
+        effects.push(Effect::Warn {
+            line: format!(
+                "nicely: warning: Docker VM RAM ({vm_mb} MB) >= explicit --mem-budget ({} MB); keeping explicit budget as declared",
+                w.config.mem_budget_mb
+            ),
         });
     }
 

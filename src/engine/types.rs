@@ -178,10 +178,20 @@ impl BackfillKind {
     }
 }
 
+/// Default memory budget fraction (`3/4`, rounded down) applied to host RAM (minus any active
+/// Docker VM while a container task is booked) and to Docker VM total RAM.
+pub const DEFAULT_MEM_BUDGET_NUM: usize = 3;
+pub const DEFAULT_MEM_BUDGET_DEN: usize = 4;
+
+/// Applies the default memory budget fraction (`3/4`, rounded down) to `mem_mb`.
+pub const fn default_mem_fraction_mb(mem_mb: usize) -> usize {
+    mem_mb.saturating_mul(DEFAULT_MEM_BUDGET_NUM) / DEFAULT_MEM_BUDGET_DEN
+}
+
 /// Container memory budget (MB) derived from the VM's total RAM (`3/4`); dockerd, the VM kernel
 /// and page cache need the rest.
 pub fn container_budget_from_vm_mb(vm_mem_mb: usize) -> usize {
-    vm_mem_mb.saturating_mul(3) / 4
+    default_mem_fraction_mb(vm_mem_mb)
 }
 
 /// Default `--mem-budget` (MB): 3/4 of `min(physical RAM, ceiling memory.max)` on every OS.
@@ -193,7 +203,7 @@ pub fn default_mem_budget_mb(
 ) -> usize {
     explicit_budget_mb.unwrap_or_else(|| {
         let cap = ceiling_limit_mb.map_or(phys_mb, |limit| phys_mb.min(limit));
-        cap.saturating_mul(3) / 4
+        default_mem_fraction_mb(cap)
     })
 }
 
@@ -303,9 +313,12 @@ pub struct EngineConfig {
     pub queue_aware_growth: bool,
     pub baseline: f64,
     pub mem_budget_mb: usize,
-    /// True when `--mem-budget` was passed explicitly (stays fixed even when a macOS Docker VM
-    /// starts, stops, or resizes). When false, an active macOS Docker VM's RAM is deducted once
-    /// from the default host budget.
+    /// Physical host RAM (MB) when known at server start; used with the default budget fraction to
+    /// compute `floor(fraction * (physical - V))` while a macOS container-memory task is booked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_phys_mb: Option<usize>,
+    /// True when `--mem-budget` was passed explicitly (stays fixed even when a macOS container
+    /// task is booked against a Docker VM).
     #[serde(default)]
     pub mem_budget_explicit: bool,
     #[serde(default)]
@@ -355,6 +368,7 @@ impl EngineConfig {
             queue_aware_growth: false,
             baseline: 0.0,
             mem_budget_mb,
+            mem_phys_mb: None,
             mem_budget_explicit: false,
             initial_mem_avail_mb: mem_budget_mb,
             mem_ceiling_cgroup: None,

@@ -321,6 +321,7 @@ pub fn convert_events_jsonl_to_trace(
 
     let mut cpus_nominal: Option<usize> = None;
     let mut mem_budget_mb: Option<usize> = None;
+    let mut mem_phys_mb: Option<usize> = None;
     let mut mem_budget_explicit = false;
     let mut mem_ceiling_cgroup: Option<String> = None;
     let mut mem_ceiling_mb: Option<usize> = None;
@@ -353,6 +354,10 @@ pub fn convert_events_jsonl_to_trace(
                     .map(|x| x as usize);
                 mem_budget_mb = v
                     .get("mem_budget_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize);
+                mem_phys_mb = v
+                    .get("mem_phys_mb")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
                 mem_budget_explicit = v
@@ -391,14 +396,36 @@ pub fn convert_events_jsonl_to_trace(
                     .get("cpus_nominal")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
-                mem_budget_mb = v
-                    .get("mem_budget_mb")
+                let sample_vm = v
+                    .get("container_vm_mem_mb")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
-                mem_budget_explicit = v
+                container_vm_mem_mb = sample_vm;
+                mem_phys_mb = v
+                    .get("mem_phys_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize);
+                let explicit = v
                     .get("mem_budget_explicit")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false);
+                if let Some(base_mb) = v
+                    .get("mem_budget_base_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize)
+                {
+                    mem_budget_mb = Some(base_mb);
+                    mem_budget_explicit = explicit;
+                } else {
+                    mem_budget_mb = v
+                        .get("mem_budget_mb")
+                        .and_then(|x| x.as_u64())
+                        .map(|x| x as usize);
+                    // Legacy sample-first logs lack `mem_budget_base_mb`; when a VM is already
+                    // active on that first sample, treat `mem_budget_mb` as fixed so replay never
+                    // deducts the VM a second time.
+                    mem_budget_explicit = explicit || sample_vm.is_some();
+                }
             }
             _ => {}
         }
@@ -409,6 +436,7 @@ pub fn convert_events_jsonl_to_trace(
     let cpus = cpus_nominal.unwrap_or(8).max(1);
     let mem_budget = mem_budget_mb.unwrap_or(16_000).max(1);
     let mut cfg = EngineConfig::new(cpus, mem_budget);
+    cfg.mem_phys_mb = mem_phys_mb;
     cfg.mem_budget_explicit = mem_budget_explicit;
     cfg.sched = sched;
     cfg.feedback = feedback;

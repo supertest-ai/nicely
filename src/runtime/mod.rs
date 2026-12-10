@@ -436,6 +436,9 @@ pub fn serve(
                         let _ = writeln!(f, "{line}");
                     }
                 }
+                Effect::Warn { line } => {
+                    eprintln!("{line}");
+                }
                 Effect::Publish { line } => {
                     if line.starts_with("{\"event\":") {
                         if recent_events.len() == RECENT_EVENTS_CAP {
@@ -578,6 +581,7 @@ fn effect_name(eff: &Effect) -> &'static str {
         Effect::ProbeContainerVm { .. } => "probe_container_vm",
         Effect::Record { .. } => "record",
         Effect::DebugLog { .. } => "debug_log",
+        Effect::Warn { .. } => "warn",
         Effect::Publish { .. } => "publish",
         Effect::StartWatch { .. } => "start_watch",
         Effect::Leave { .. } => "leave",

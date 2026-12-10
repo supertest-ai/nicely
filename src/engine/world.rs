@@ -610,6 +610,7 @@ pub struct WorldState {
     pub leave_in_flight: Option<OpId>,
     pub dropped_results: u64,
     pub emitted_server_start: bool,
+    pub explicit_budget_vm_warned: bool,
 }
 
 impl WorldState {
@@ -655,6 +656,7 @@ impl WorldState {
             leave_in_flight: None,
             dropped_results: 0,
             emitted_server_start: false,
+            explicit_budget_vm_warned: false,
         }
     }
 
@@ -715,19 +717,38 @@ impl WorldState {
         self.pool_mc() - self.total_root_charge_mc() as i64
     }
 
-    /// Effective host memory budget (MB).
+    /// Host memory budget (MB) for a given container-booking state.
     ///
-    /// On a macOS host with an active Docker VM (and without an explicit `--mem-budget`), the VM's
-    /// total RAM is deducted once from the default host budget so host tasks never oversubscribe
-    /// RAM reserved for the VM while container tasks book only the VM budget.
-    pub fn host_mem_budget_mb(&self) -> usize {
-        if self.config.mem_budget_explicit {
+    /// An explicit `--mem-budget` stays as declared. Otherwise, when no container-memory task is
+    /// booked on the VM (`container_task_booked == false`), the full default budget applies
+    /// (identical to 0.8.22; any live VM RSS lowers `mem_avail`). While at least one
+    /// container-memory task is booked (`cmem_vm > 0`) and a VM of size `V` is active, the default
+    /// fraction is applied to host RAM not given to the VM: `floor(fraction * (physical - V))`.
+    pub fn host_mem_budget_for(&self, container_task_booked: bool) -> usize {
+        if self.config.mem_budget_explicit || !container_task_booked {
             return self.config.mem_budget_mb;
         }
         match self.machine.container_vm_mem_mb {
-            Some(vm_mb) => self.config.mem_budget_mb.saturating_sub(vm_mb),
+            Some(vm_mb) => {
+                let phys_mb = self.config.mem_phys_mb.unwrap_or_else(|| {
+                    self.config
+                        .mem_budget_mb
+                        .saturating_mul(crate::engine::types::DEFAULT_MEM_BUDGET_DEN)
+                        .div_ceil(crate::engine::types::DEFAULT_MEM_BUDGET_NUM)
+                });
+                let cap = self
+                    .config
+                    .mem_ceiling_mb
+                    .map_or(phys_mb, |limit| phys_mb.min(limit));
+                crate::engine::types::default_mem_fraction_mb(cap.saturating_sub(vm_mb))
+            }
             None => self.config.mem_budget_mb,
         }
+    }
+
+    /// Effective host memory budget (MB) given currently booked VM container tasks.
+    pub fn host_mem_budget_mb(&self) -> usize {
+        self.host_mem_budget_for(self.granted_container_mem_count() > 0)
     }
 
     /// True when declared container memory is booked against the host memory budget (Linux, where
@@ -842,7 +863,7 @@ impl WorldState {
     /// `mem_pressure && reserved > 0` backstop) and OS `mem_avail_mb` rises by at most
     /// `releasable_host_mem_mb()`.
     pub fn max_free_mem_if_drained_mb(&self) -> usize {
-        self.host_mem_budget_mb().min(
+        self.config.mem_budget_mb.min(
             self.machine
                 .mem_avail_mb
                 .saturating_add(self.releasable_host_mem_mb()),
@@ -898,9 +919,10 @@ impl WorldState {
         };
     }
 
-    /// Books involuntary host-memory overshoot when a Docker VM starts or grows and lowers the
-    /// default host budget below already-running host reservations (never called during admission).
-    fn sync_host_mem_debt(&mut self) {
+    /// Books involuntary host-memory overshoot when the host budget steps down below
+    /// already-running host reservations (for example, when the first container-memory task is
+    /// admitted or a Docker VM grows while container tasks are booked).
+    pub(crate) fn sync_host_mem_debt(&mut self) {
         let budget = self.host_mem_budget_mb();
         self.host_mem_debt_mb = self.reserved_mem_mb().saturating_sub(budget);
     }
