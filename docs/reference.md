@@ -401,8 +401,8 @@ one-line error (exiting `76`) if the server speaks another protocol.
     this run, at the sampling interval, so it can read below the 1 s `peak_mc` in events),
     `current_mb` (memory now, beside `peak_mb`), optional Linux cgroup slice non-reclaimable memory
     `slice_nonreclaimable_current_mb` and `slice_nonreclaimable_peak_mb` (`memory.stat`, excluding
-    reclaimable page cache and `slab_reclaimable`; omitted on macOS, unsliced runs, or when
-    unavailable), `unmeasured` (an `--unmeasured` stand-in whose
+    reclaimable page cache and `slab_reclaimable`; excludes embedded BuildKit build steps, which run
+    outside the slice; omitted on macOS, unsliced runs, or when unavailable), `unmeasured` (an `--unmeasured` stand-in whose
     real work is in the Docker daemon), and, on Linux when daemon cgroups are observed,
     `daemon_current_mb` / `daemon_peak_mb` (`memory.current` growth since the task started) and
     `daemon_anon_current_mb` / `daemon_anon_peak_mb` (non-reclaimable `memory.stat` `anon` growth

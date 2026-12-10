@@ -384,11 +384,15 @@ task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
   `docker build --cgroup-parent=$NICELY_CGROUP_PARENT` is ignored: `RUN` steps land in
   `user@<uid>.service/app.slice/<25-char-id>` (`memory.max=max`) and never in `nicely_<pid>.slice`
   (host-verified in 6/6 builds on rootless Docker 29.9.1 with containerd store: the task event
-  recorded a 27 MB CLI peak while the `RUN` step used 286 MB). Govern image builds with
-  `--unmeasured` stand-in declarations (`--cpus`, `--mem`) so admission accounts for their share,
-  and get host-wide memory visibility via `0.9.6+`
-  [`daemon_cgroups`](reference.md#opt-in-and-configuration-precedence) (for example
-  `user.slice/user-<uid>.slice/user@<uid>.service/app.slice/+([a-z0-9])`).
+  recorded a 27 MB CLI peak while the `RUN` step used 286 MB). Task-slice non-reclaimable telemetry
+  (`slice_nonreclaimable_peak_mb`, `slice_nonreclaimable_current_mb`, and
+  `mem_ours_nonreclaimable_mb`) therefore covers `docker run` containers and processes inside
+  `nicely_<pid>.slice`, not embedded BuildKit build steps. Govern image builds with `--unmeasured`
+  stand-in declarations (`--cpus`, `--mem`) so admission accounts for their share, and get
+  host-wide memory visibility in `daemon_anon_mb` via `0.9.6+`
+  [`daemon_cgroups`](reference.md#opt-in-and-configuration-precedence) globs that match those
+  cgroups (for example `user.slice/user-<uid>.slice/user@<uid>.service/app.slice/+([a-z0-9])`;
+  default discovery reads only `docker.service`, see the `daemon_cgroups` gap below).
 - **Docker daemon memory:** `dockerd`, `containerd`, and BuildKit cache overhead outside task
   containers are not booked by `nicely` (on macOS, the `25%` headroom outside the VM's `75%`
   container budget absorbs daemon and kernel overhead). On Linux, the server continuously reads
