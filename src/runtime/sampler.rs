@@ -739,6 +739,7 @@ pub(crate) struct TwinSample {
     pub cpu_usec: u64,
     /// Current non-reclaimable memory (bytes, from `memory.stat`) across the task's containers in
     /// the root-level slice (populated when `read_nonreclaimable` is true and readable).
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub nonreclaimable_bytes: Option<u64>,
 }
 
@@ -858,14 +859,7 @@ impl RootfulTwinTracker {
                         0
                     };
                     let nonreclaimable_bytes = if read_nonreclaimable {
-                        #[cfg(any(target_os = "linux", test))]
-                        {
-                            read_cgroup_nonreclaimable_bytes(&self.twin_dir)
-                        }
-                        #[cfg(not(any(target_os = "linux", test)))]
-                        {
-                            None
-                        }
+                        read_cgroup_nonreclaimable_bytes(&self.twin_dir)
                     } else {
                         None
                     };
@@ -910,14 +904,7 @@ impl RootfulTwinTracker {
                             0
                         };
                         let nonreclaimable_bytes = if read_nonreclaimable {
-                            #[cfg(any(target_os = "linux", test))]
-                            {
-                                read_cgroup_nonreclaimable_bytes(&self.twin_dir)
-                            }
-                            #[cfg(not(any(target_os = "linux", test)))]
-                            {
-                                None
-                            }
+                            read_cgroup_nonreclaimable_bytes(&self.twin_dir)
                         } else {
                             None
                         };
@@ -948,12 +935,11 @@ impl RootfulTwinTracker {
                                 read_cgroup_u64(&scope_path, "memory.current").unwrap_or(0),
                             );
                         }
-                        if read_nonreclaimable {
-                            #[cfg(any(target_os = "linux", test))]
-                            if let Some(b) = read_cgroup_nonreclaimable_bytes(&scope_path) {
-                                nr_bytes = nr_bytes.saturating_add(b);
-                                nr_found = true;
-                            }
+                        if read_nonreclaimable
+                            && let Some(b) = read_cgroup_nonreclaimable_bytes(&scope_path)
+                        {
+                            nr_bytes = nr_bytes.saturating_add(b);
+                            nr_found = true;
                         }
                         let entry = scope_cpu_usec.entry(key).or_insert(0);
                         if let Some(raw_cpu) = read_cpu_stat_usec(&scope_path) {
@@ -1092,7 +1078,6 @@ fn task_slice_stats(
 /// (`slab`, `active_anon`, `inactive_anon`, `anon_thp`, `shmem_thp`, `unevictable`).
 ///
 /// Returns `None` (never `Some(0)`) when no valid `anon` line exists.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> {
     let mut anon: Option<u64> = None;
     let mut shmem: u64 = 0;
@@ -1157,7 +1142,6 @@ pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> 
     )
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn read_cgroup_nonreclaimable_bytes(dir: &Path) -> Option<u64> {
     use std::io::{ErrorKind, Read};
     let mut f = std::fs::File::open(dir.join("memory.stat")).ok()?;
