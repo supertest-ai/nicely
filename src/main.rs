@@ -879,6 +879,12 @@ fn main() {
         }
         Some("run") => {
             let machine_cpus = machine::from_env().ok().flatten().map_or(nproc, |m| m.cpus);
+            if let Err((flag, first, second)) =
+                cli::check_duplicate_flags(&args[1..], &["--class"], &["-n"])
+            {
+                eprintln!("nicely run: {flag} given more than once ({first:?} and {second:?})");
+                exit(64);
+            }
             let options = cli::RunOptions::try_parse_from(&args[1..]).unwrap_or_else(|_| usage());
             let n = options.n.unwrap_or(machine_cpus);
             if class(&options.class).is_none() || n == 0 {

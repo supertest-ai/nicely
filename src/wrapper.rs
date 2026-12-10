@@ -312,7 +312,24 @@ impl TaskOptions {
     }
 }
 
+const REPEATED_SIZING_FLAGS: &[&str] = &[
+    "--cpus",
+    "--mem",
+    "--mem-per-worker",
+    "--container-mem",
+    "--container-mem-per-worker",
+    "--off-cpus",
+    "--key",
+    "--class",
+];
+
 pub fn main(args: &[String], nproc: usize) -> i32 {
+    if let Err((flag, first, second)) =
+        crate::cli::check_duplicate_flags(args, REPEATED_SIZING_FLAGS, &[])
+    {
+        eprintln!("nicely: {flag} given more than once ({first:?} and {second:?})");
+        return 64;
+    }
     let Ok(options) = TaskOptions::try_parse_from(args) else {
         return usage();
     };

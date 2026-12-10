@@ -89,3 +89,47 @@ fn charge_rule(value: &str) -> Result<ChargeRule, &'static str> {
         _ => Err("expected whole or peak"),
     }
 }
+
+/// Checks `args` (up to the first `"--"`) for any repeated option in `checked_flags`.
+/// `other_value_flags` lists any other value-taking options on the command so their values are
+/// skipped rather than mistaken for flags. Returns `Err((flag, first, second))` on the first
+/// duplicate found, preserving the raw values from argv. Boolean flags stay idempotent.
+pub(crate) fn check_duplicate_flags<'a>(
+    args: &'a [String],
+    checked_flags: &[&'static str],
+    other_value_flags: &[&str],
+) -> Result<(), (&'static str, &'a str, &'a str)> {
+    let mut seen: std::collections::HashMap<&'static str, &'a str> =
+        std::collections::HashMap::new();
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut i = 0;
+    while i < end {
+        let arg = args[i].as_str();
+        if let Some((flag_part, val)) = arg.split_once('=') {
+            if let Some(&flag) = checked_flags.iter().find(|&&f| f == flag_part) {
+                if let Some(&prev) = seen.get(flag) {
+                    return Err((flag, prev, val));
+                }
+                seen.insert(flag, val);
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(&flag) = checked_flags.iter().find(|&&f| f == arg) {
+            if i + 1 < end {
+                let val = args[i + 1].as_str();
+                if let Some(&prev) = seen.get(flag) {
+                    return Err((flag, prev, val));
+                }
+                seen.insert(flag, val);
+                i += 2;
+                continue;
+            }
+        } else if other_value_flags.contains(&arg) && i + 1 < end {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
