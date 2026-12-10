@@ -64,6 +64,7 @@ fn history_estimate_is_the_highest_clean_peak_plus_a_quarter() {
         mb,
         killed,
         dur_ms: 0,
+        ..Default::default()
     };
     assert_eq!(history::estimate(&[], 0, 1, 1, false), None);
     assert_eq!(
@@ -103,6 +104,7 @@ fn history_raises_a_declaration_but_never_lowers_it() {
         mb,
         killed: false,
         dur_ms: 0,
+        ..Default::default()
     };
     let declared = |mem_fixed, mem_per_worker| Want {
         cpu_min: 1,
@@ -145,6 +147,7 @@ fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
         mb,
         killed: false,
         dur_ms: 0,
+        ..Default::default()
     };
     // `--mem 3000M --mem-per-worker 100M`: a 3500 MB peak at 2 workers is 250 MB each beyond
     // the 3000 fixed, so 313 with the quarter, not 1750 each on top of the 3000 again.
@@ -184,6 +187,7 @@ fn a_kill_counts_until_a_run_finishes_after_it_at_no_more_workers() {
         mb,
         killed,
         dur_ms: 0,
+        ..Default::default()
     };
     // 3000 MB at 8 workers, then killed at 2 (its guess: twice the 1407 MB cap). Per worker,
     // the run at 8 says nothing about 2: its footprint needn't shrink with its workers.
@@ -230,6 +234,7 @@ fn expected_duration_is_the_longest_recent_clean_run() {
         mb: 1,
         killed,
         dur_ms,
+        ..Default::default()
     };
     assert_eq!(history::duration(&[]), 0); // unknown
     assert_eq!(history::duration(&[run(0, false)]), 0); // recorded before durations were
@@ -264,6 +269,7 @@ fn history_learns_average_cores_as_cpu_time_over_wall_time_plus_a_quarter() {
         dur_ms,
         cpu_ms,
         peak_mc: None,
+        ..Default::default()
     };
     assert_eq!(history::cores(&[]), None);
     // Recorded before CPU time was, or too short to say.
@@ -304,6 +310,7 @@ fn peaked(workers: usize, peak_mc: u64) -> history::Run {
         dur_ms: 10_000,
         cpu_ms: Some(peak_mc * 5),
         peak_mc: Some(peak_mc),
+        ..Default::default()
     }
 }
 
@@ -376,6 +383,7 @@ fn history_splits_each_run_into_serial_time_parallel_work_and_spread() {
         dur_ms,
         cpu_ms: Some(cpu_ms),
         peak_mc: Some(peak_mc),
+        ..Default::default()
     };
     let m = |h: &[history::Run]| history::model(h);
     assert_eq!(m(&[]), vec![]);
@@ -469,6 +477,7 @@ fn duration_is_the_longest_run_that_finished() {
         dur_ms,
         cpu_ms: Some(dur_ms),
         peak_mc: None,
+        ..Default::default()
     };
     assert_eq!(history::duration(&[]), 0);
     assert_eq!(
@@ -828,6 +837,7 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
     let basic = |cpus, mem, cmem_host_mb| GrantReply {
         grant: Grant { cpus, mem },
         cmem_host_mb,
+        cmem_vm_mb: 0,
         alone: None,
         asked_client_mb: None,
         mem_ceiling_mb: None,
@@ -836,6 +846,13 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
     assert_eq!(
         parse_grant_line("GRANT 4 1200 cmem_host=300\n"),
         Some(basic(4, 1200, 300))
+    );
+    assert_eq!(
+        parse_grant_line("GRANT 4 1200 cmem_vm=2048\n"),
+        Some(GrantReply {
+            cmem_vm_mb: 2048,
+            ..basic(4, 1200, 0)
+        })
     );
     assert_eq!(
         parse_grant_line("GRANT 4 1200 future=1 cmem_host=300\n"),
@@ -851,6 +868,7 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
                 mem: 16_000,
             },
             cmem_host_mb: 0,
+            cmem_vm_mb: 0,
             alone: Some(crate::engine::types::OversizeKind::HostMem {
                 asked_mb: 20_000,
                 budget_mb: 16_000,
@@ -906,6 +924,7 @@ fn container_mem_sizing_uses_only_client_only_history_and_keeps_declared_floor()
         dur_ms: 10_000,
         cpu_ms: Some(15_000),
         peak_mc: Some(2000),
+        ..Default::default()
     };
     let declared = |mem_fixed, mem_per_worker| Want {
         cpu_min: 1,
@@ -982,6 +1001,7 @@ fn client_only_marker_round_trips_through_write_and_load() {
             dur_ms: 12_000,
             cpu_ms: Some(18_000),
             peak_mc: Some(2400),
+            ..Default::default()
         },
         history::Run {
             workers: 2,
@@ -993,6 +1013,7 @@ fn client_only_marker_round_trips_through_write_and_load() {
             dur_ms: 11_000,
             cpu_ms: Some(15_000),
             peak_mc: Some(2000),
+            ..Default::default()
         },
         history::Run {
             workers: 4,
@@ -1004,6 +1025,7 @@ fn client_only_marker_round_trips_through_write_and_load() {
             dur_ms: 5_000,
             cpu_ms: Some(8_000),
             peak_mc: Some(3000),
+            ..Default::default()
         },
         history::Run {
             workers: 1,
@@ -1015,6 +1037,7 @@ fn client_only_marker_round_trips_through_write_and_load() {
             dur_ms: 2_000,
             cpu_ms: None,
             peak_mc: None,
+            ..Default::default()
         },
     ];
     for r in runs {
@@ -1045,6 +1068,7 @@ fn recorded_line_sets_client_only_iff_recorded_peak_excludes_containers() {
                 dur_ms: 1000,
                 cpu_ms: Some(1000),
                 peak_mc: Some(1000),
+                ..Default::default()
             },
         );
         std::fs::read_to_string(&file).unwrap()
@@ -1104,6 +1128,7 @@ fn oversize_sliced_history_uses_unclamped_container_mem_when_client_fills_budget
             mem: 16_000,
         },
         cmem_host_mb: 0,
+        cmem_vm_mb: 0,
         alone: Some(crate::engine::types::OversizeKind::HostMem {
             asked_mb: 20_000,
             budget_mb: 16_000,
@@ -1124,6 +1149,7 @@ fn oversize_per_worker_container_mem_uses_unclamped_cmem_for_caps_and_history() 
     let reply = GrantReply {
         grant: Grant { cpus: 4, mem: 500 },
         cmem_host_mb: 3_500,
+        cmem_vm_mb: 0,
         alone: Some(crate::engine::types::OversizeKind::HostMem {
             asked_mb: 5_500,
             budget_mb: 4_000,
@@ -1158,6 +1184,7 @@ fn clean_run(workers: usize, mb: u64, dur_ms: u64) -> history::Run {
         dur_ms,
         cpu_ms: Some(dur_ms),
         peak_mc: Some(workers as u64 * 1000),
+        ..Default::default()
     }
 }
 
@@ -1686,6 +1713,7 @@ mod fit_proptests {
                     dur_ms,
                     cpu_ms: Some(dur_ms),
                     peak_mc: Some(workers as u64 * 1000),
+                    ..Default::default()
                 },
             )
     }
@@ -1905,4 +1933,95 @@ fn reap_slice_if_writes_cgroup_kill_and_stops_when_stale_and_skips_reused_or_rec
         stopped.is_empty(),
         "recreated slice must not be stopped: {stopped:?}"
     );
+}
+
+#[test]
+fn history_parses_optional_cmb_dmb_dsh_keeps_old_lines_unchanged_and_does_not_alter_sizing() {
+    // Old history lines parse unchanged with telemetry fields absent.
+    let old_short = history::parse("4 512").expect("old short line");
+    assert_eq!(old_short.workers, 4);
+    assert_eq!(old_short.mb, 512);
+    assert_eq!(old_short.container_peak_mb, None);
+    assert_eq!(old_short.daemon_peak_mb, None);
+    assert_eq!(old_short.daemon_shared, None);
+
+    let old_full = history::parse("4 420 12000 18000 2400 client_only").expect("old full line");
+    assert!(old_full.client_only);
+    assert_eq!(old_full.container_peak_mb, None);
+    assert_eq!(old_full.daemon_peak_mb, None);
+    assert_eq!(old_full.daemon_shared, None);
+
+    // New telemetry tokens parse cleanly in trailing positions and round-trip through record_to/load_from.
+    let with_cmb =
+        history::parse("4 420 12000 18000 2400 client_only cmb=1650").expect("line with cmb");
+    assert_eq!(with_cmb.workers, 4);
+    assert_eq!(with_cmb.mb, 420);
+    assert!(with_cmb.client_only);
+    assert_eq!(with_cmb.container_peak_mb, Some(1650));
+    assert_eq!(with_cmb.daemon_peak_mb, None);
+    assert_eq!(with_cmb.daemon_shared, None);
+
+    let with_daemon =
+        history::parse("2 100 5000 400 200 unmeasured dmb=1200 dsh=1").expect("line with daemon");
+    assert!(with_daemon.unmeasured);
+    assert_eq!(with_daemon.container_peak_mb, None);
+    assert_eq!(with_daemon.daemon_peak_mb, Some(1200));
+    assert_eq!(with_daemon.daemon_shared, Some(1));
+
+    let shared_upper = history::parse("failed 2 100 5000 400 200 unmeasured dmb=2400 dsh=3")
+        .expect("failed unmeasured line with dsh>1");
+    assert!(shared_upper.failed);
+    assert!(shared_upper.unmeasured);
+    assert_eq!(shared_upper.daemon_peak_mb, Some(2400));
+    assert_eq!(shared_upper.daemon_shared, Some(3));
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mem/telemetry");
+    for r in [old_full, with_cmb, with_daemon, shared_upper] {
+        history::record_to(&file, r);
+    }
+    assert_eq!(
+        history::load_from(&file),
+        vec![old_full, with_cmb, with_daemon, shared_upper]
+    );
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("cmb=1650"), "{raw}");
+    assert!(raw.contains("dmb=1200 dsh=1"), "{raw}");
+    assert!(raw.contains("dmb=2400 dsh=3"), "{raw}");
+
+    // Telemetry only: sizing decisions must produce the exact same result regardless of cmb=/dmb=/dsh=.
+    let declared = Want {
+        cpu_min: 1,
+        cpu_max: 4,
+        mem_per_worker: 100,
+        mem_fixed: 200,
+    };
+    let plain_sized = sized(declared, &[old_full], true);
+    let telemetry_sized = sized(declared, &[with_cmb], true);
+    assert_eq!(plain_sized, telemetry_sized);
+}
+
+#[test]
+fn observed_container_peak_and_daemon_wire_parser_cover_present_and_absent_cases() {
+    // Linux sliced with declared container memory and observed client scope peak -> slice - scope.
+    assert_eq!(
+        observed_container_peak_mb(true, true, 2450, 420),
+        Some(2030)
+    );
+    assert_eq!(observed_container_peak_mb(true, true, 400, 420), Some(0));
+    // Absent when unsliced (macOS / no slice), when scope was not sampled, or when non-container.
+    assert_eq!(observed_container_peak_mb(false, true, 2450, 420), None);
+    assert_eq!(observed_container_peak_mb(true, true, 2450, 0), None);
+    assert_eq!(observed_container_peak_mb(true, false, 2450, 420), None);
+
+    // DAEMON response line parser handles usable dsh=1, upper-bound dsh>1, and ignores other lines.
+    assert_eq!(
+        parse_daemon_stats_line("DAEMON dmb=1200 dsh=1\n"),
+        Some((Some(1200), Some(1)))
+    );
+    assert_eq!(
+        parse_daemon_stats_line("DAEMON dmb=2400 dsh=3 future=1\n"),
+        Some((Some(2400), Some(3)))
+    );
+    assert_eq!(parse_daemon_stats_line("BYE\n"), None);
 }

@@ -82,6 +82,7 @@ struct SampleJob {
     op: OpId,
     roots: Vec<SampleRoot>,
     run_pids: Vec<RunId>,
+    sample_daemon_mem: bool,
 }
 
 fn now_wall_ms() -> u64 {
@@ -187,8 +188,9 @@ pub fn serve(
                         op,
                         roots,
                         run_pids,
+                        sample_daemon_mem,
                     }) => {
-                        let sample = sampler.sample(&roots, &run_pids);
+                        let sample = sampler.sample(&roots, &run_pids, sample_daemon_mem);
                         WireKind::Sampled { op, sample }
                     }
                     SamplerMsg::ProbeContainerVm(op) => {
@@ -315,9 +317,11 @@ pub fn serve(
         let mono_ms = start_mono.elapsed().as_millis() as u64;
         let wall_ms = now_wall_ms();
         let mut batch: Vec<WirePacket> = Vec::with_capacity(8);
+        let mut closed_conns: Vec<ConnId> = Vec::new();
 
         let mut push_msg = |msg: RuntimeMsg,
                             conns: &mut HashMap<ConnId, UnixStream>,
+                            closed_conns: &mut Vec<ConnId>,
                             batch: &mut Vec<WirePacket>| {
             let kind = match msg {
                 RuntimeMsg::Opened { conn, peer, stream } => {
@@ -327,7 +331,7 @@ pub fn serve(
                 RuntimeMsg::Wire(wk) => {
                     fifo_mgr.on_wire_result(&wk);
                     if let WireKind::ConnClosed { conn } = &wk {
-                        conns.remove(conn);
+                        closed_conns.push(*conn);
                     }
                     wk
                 }
@@ -342,10 +346,10 @@ pub fn serve(
             });
         };
 
-        push_msg(first, &mut conns, &mut batch);
+        push_msg(first, &mut conns, &mut closed_conns, &mut batch);
         while batch.len() < MAX_BATCH {
             match rx.try_recv() {
-                Ok(msg) => push_msg(msg, &mut conns, &mut batch),
+                Ok(msg) => push_msg(msg, &mut conns, &mut closed_conns, &mut batch),
                 Err(_) => break,
             }
         }
@@ -416,11 +420,13 @@ pub fn serve(
                     op,
                     snapshot_roots,
                     run_pids,
+                    sample_daemon_mem,
                 } => {
                     let _ = sample_tx.send(SamplerMsg::Sample(SampleJob {
                         op,
                         roots: snapshot_roots,
                         run_pids,
+                        sample_daemon_mem,
                     }));
                 }
                 Effect::ProbeContainerVm { op } => {
@@ -433,6 +439,9 @@ pub fn serve(
                     if let Some(f) = debug_log.as_mut() {
                         let _ = writeln!(f, "{line}");
                     }
+                }
+                Effect::Warn { line } => {
+                    eprintln!("{line}");
                 }
                 Effect::Publish { line } => {
                     if line.starts_with("{\"event\":") {
@@ -520,6 +529,10 @@ pub fn serve(
             }
         }
 
+        for conn in closed_conns {
+            conns.remove(&conn);
+        }
+
         if state.world.lifecycle == ServerLifecycle::Exited {
             if left_via_effect {
                 left_identity(&sock);
@@ -572,6 +585,7 @@ fn effect_name(eff: &Effect) -> &'static str {
         Effect::ProbeContainerVm { .. } => "probe_container_vm",
         Effect::Record { .. } => "record",
         Effect::DebugLog { .. } => "debug_log",
+        Effect::Warn { .. } => "warn",
         Effect::Publish { .. } => "publish",
         Effect::StartWatch { .. } => "start_watch",
         Effect::Leave { .. } => "leave",

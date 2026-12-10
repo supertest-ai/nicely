@@ -321,6 +321,8 @@ pub fn convert_events_jsonl_to_trace(
 
     let mut cpus_nominal: Option<usize> = None;
     let mut mem_budget_mb: Option<usize> = None;
+    let mut mem_phys_mb: Option<usize> = None;
+    let mut mem_budget_explicit = false;
     let mut mem_ceiling_cgroup: Option<String> = None;
     let mut mem_ceiling_mb: Option<usize> = None;
     let mut container_vm_mem_mb: Option<usize> = None;
@@ -354,6 +356,14 @@ pub fn convert_events_jsonl_to_trace(
                     .get("mem_budget_mb")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
+                mem_phys_mb = v
+                    .get("mem_phys_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize);
+                mem_budget_explicit = v
+                    .get("mem_budget_explicit")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
                 mem_ceiling_cgroup = v
                     .get("mem_ceiling_cgroup")
                     .and_then(|x| x.as_str())
@@ -386,10 +396,36 @@ pub fn convert_events_jsonl_to_trace(
                     .get("cpus_nominal")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
-                mem_budget_mb = v
-                    .get("mem_budget_mb")
+                let sample_vm = v
+                    .get("container_vm_mem_mb")
                     .and_then(|x| x.as_u64())
                     .map(|x| x as usize);
+                container_vm_mem_mb = sample_vm;
+                mem_phys_mb = v
+                    .get("mem_phys_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize);
+                let explicit = v
+                    .get("mem_budget_explicit")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                if let Some(base_mb) = v
+                    .get("mem_budget_base_mb")
+                    .and_then(|x| x.as_u64())
+                    .map(|x| x as usize)
+                {
+                    mem_budget_mb = Some(base_mb);
+                    mem_budget_explicit = explicit;
+                } else {
+                    mem_budget_mb = v
+                        .get("mem_budget_mb")
+                        .and_then(|x| x.as_u64())
+                        .map(|x| x as usize);
+                    // Legacy sample-first logs lack `mem_budget_base_mb`; when a VM is already
+                    // active on that first sample, treat `mem_budget_mb` as fixed so replay never
+                    // deducts the VM a second time.
+                    mem_budget_explicit = explicit || sample_vm.is_some();
+                }
             }
             _ => {}
         }
@@ -400,6 +436,8 @@ pub fn convert_events_jsonl_to_trace(
     let cpus = cpus_nominal.unwrap_or(8).max(1);
     let mem_budget = mem_budget_mb.unwrap_or(16_000).max(1);
     let mut cfg = EngineConfig::new(cpus, mem_budget);
+    cfg.mem_phys_mb = mem_phys_mb;
+    cfg.mem_budget_explicit = mem_budget_explicit;
     cfg.sched = sched;
     cfg.feedback = feedback;
     cfg.queue_aware_growth = queue_aware_growth;
@@ -561,6 +599,7 @@ pub fn convert_events_jsonl_to_trace(
                         wait_updates: false,
                         container_mem_mb,
                         container_mem_per_worker_mb,
+                        unmeasured: false,
                     })),
                 },
             ));
@@ -656,6 +695,7 @@ pub fn convert_events_jsonl_to_trace(
                             .get("container_vm_mem_mb")
                             .and_then(|x| x.as_u64())
                             .map(|x| x as usize),
+                        daemon_mem_mb: None,
                         mem_pressure,
                         pressure_label,
                         load1,
@@ -861,6 +901,7 @@ mod tests {
                         wait_updates: false,
                         container_mem_mb: 0,
                         container_mem_per_worker_mb: 0,
+                        unmeasured: false,
                     })),
                 },
             },
@@ -996,22 +1037,22 @@ mod tests {
     }
 
     #[test]
-    fn events_jsonl_replay_keeps_host_budget_fixed_when_container_vm_appears() {
+    fn events_jsonl_replay_adjusts_host_budget_and_books_vm_only_when_container_vm_appears() {
         let dir = tempfile::tempdir().unwrap();
         let ev_path = dir.path().join("events-2026-12.jsonl");
         let lines = [
             serde_json::json!({
                 "t": 1_700_000_000_000u64, "kind": "server_start",
-                "version": "0.8.12", "protocol": 1, "pid": 42, "sched": "group",
+                "version": "0.8.22", "protocol": 1, "pid": 42, "sched": "group",
                 "charge_rule": "v1_peak", "feedback": false, "reserve": 1, "baseline": 0.0,
-                "mem_budget_mb": 12000,
+                "mem_budget_mb": 16000,
                 "cpus_nominal": 8, "cpus_pool": 8, "pool_reason": "nominal",
                 "governed_share_floor": 4, "idle_exit_s": 600,
                 "shrink_dwell": 5, "grow_dwell": 15, "band": 2, "ema_alpha": 0.095
             }),
             serde_json::json!({
                 "t": 1_700_000_001_000u64, "kind": "sample",
-                "cpus_nominal": 8, "cpus_pool": 8, "mem_budget_mb": 12000,
+                "cpus_nominal": 8, "cpus_pool": 8, "mem_budget_mb": 7808,
                 "container_vm_mem_mb": 8192, "container_budget_mb": 6144, "container_reserved_mb": 0,
                 "cores_busy": 0.0, "cores_ours": 0.0, "cores_yielding": 0.0,
                 "mem_avail_mb": 16000, "mem_backstop": false, "load1": 0.5, "pressure": "normal"
@@ -1041,23 +1082,26 @@ mod tests {
             run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
         assert!(report.deterministic);
         assert!(report.invariant_violations.is_empty(), "{report:?}");
-        // Host budget stays 12000 MB when VM appears, and the task books client 7000 + cmem 2000.
+        // With mem_budget_mb=16000 (inferred phys=21334) and V=8192, active host budget is
+        // floor(0.75 * (21334 - 8192)) = 9856 MB while a container task runs; task `a` books client
+        // 7000 on host (cmem_host=0) and 2000 on VM (cmem_vm=2000), fitting without oversize clamping.
         assert!(
             effects.iter().any(|ef| matches!(
                 ef,
                 Effect::Send {
                     frame: crate::engine::wire::ServerFrame::GrantTask {
                         mem_mb: 7_000,
-                        cmem_host_mb: 2_000,
+                        cmem_host_mb: 0,
+                        cmem_vm_mb: 2_000,
                         ..
                     },
                     ..
                 }
             )),
-            "expected full 7000 MB client + 2000 MB cmem_host under fixed 12000 MB budget: {effects:?}"
+            "expected client 7000 MB on host and 2000 MB on VM under 9856 MB active host budget: {effects:?}"
         );
         // Task `b` carries container_mem_per_worker_mb=600 through events conversion and books
-        // client(8)=1000 MB + C(8)=300+600*8=5100 MB (fits 6144 MB VM and 12000 MB host).
+        // client(8)=1000 MB on host and C(8)=300+600*8=5100 MB on VM (fits 6144 MB VM and 9856 MB host).
         assert!(
             packets.iter().any(|p| matches!(
                 &p.kind,
@@ -1077,13 +1121,124 @@ mod tests {
                     frame: crate::engine::wire::ServerFrame::GrantTask {
                         cpus: 8,
                         mem_mb: 1_000,
-                        cmem_host_mb: 5_100,
+                        cmem_host_mb: 0,
+                        cmem_vm_mb: 5_100,
                         ..
                     },
                     ..
                 }
             )),
-            "expected task b replay grant with client 1000 MB + C(8) 5100 MB: {effects:?}"
+            "expected task b replay grant with client 1000 MB on host and C(8) 5100 MB on VM: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn events_jsonl_replay_starting_from_sample_does_not_double_subtract_vm() {
+        // 1. Log starting with a `sample` record (no `server_start`, as in a new monthly events
+        //    file rotated while a container task is active) carrying `mem_budget_base_mb`: replay
+        //    restores the base budget instead of reducing it for the VM a second time.
+        let dir = tempfile::tempdir().unwrap();
+        let ev_with_base = dir.path().join("events-with-base.jsonl");
+        let lines = [
+            serde_json::json!({
+                "t": 1_700_000_001_000u64, "kind": "sample",
+                "cpus_nominal": 8, "cpus_pool": 8,
+                "mem_budget_mb": 21_504, "mem_budget_base_mb": 27_648, "mem_phys_mb": 36_864,
+                "container_vm_mem_mb": 8_192, "container_budget_mb": 6_144, "container_reserved_mb": 2_048,
+                "cores_busy": 0.0, "cores_ours": 0.0, "cores_yielding": 0.0,
+                "mem_avail_mb": 28_000, "mem_backstop": false, "load1": 0.5, "pressure": "normal"
+            }),
+            serde_json::json!({
+                "t": 1_700_000_005_000u64, "kind": "task",
+                "run": "r", "task": "c1", "group": "g1", "class": "gate",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 512,
+                "container_mem_mb": 2_048,
+                "width": 1, "wait_ms": 0, "duration_ms": 3_000, "start_ms": 1_700_000_002_000u64,
+                "est_ms": 3_000, "cpu_ms": 1_000, "exit": 0, "peak_mb": 500
+            }),
+            serde_json::json!({
+                "t": 1_700_000_005_000u64, "kind": "task",
+                "run": "r", "task": "h1", "group": "g2", "class": "gate",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 18_000,
+                "width": 1, "wait_ms": 0, "duration_ms": 2_000, "start_ms": 1_700_000_002_500u64,
+                "est_ms": 2_000, "cpu_ms": 1_000, "exit": 0, "peak_mb": 500
+            }),
+        ];
+        std::fs::write(
+            &ev_with_base,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let (header, packets, truth) = convert_events_jsonl_to_trace(&ev_with_base, None).unwrap();
+        let (effects, report) =
+            run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
+        assert!(report.deterministic);
+        assert!(report.invariant_violations.is_empty(), "{report:?}");
+        // h1 (18000 MB) fits concurrently alongside c1 (512 MB) under the 21504 MB active budget
+        // without becoming oversize run-alone (double-deduction would leave only ~15360 MB or less).
+        assert!(
+            effects.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    frame: crate::engine::wire::ServerFrame::GrantTask {
+                        mem_mb: 18_000,
+                        alone: None,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "expected h1 to be granted normally under 21504 MB budget without double-subtraction: {effects:?}"
+        );
+
+        // 2. Legacy log starting with a `sample` record without `mem_budget_base_mb`: must not
+        //    subtract the container VM memory a second time.
+        let ev_legacy = dir.path().join("events-legacy-sample.jsonl");
+        let legacy_lines = [
+            serde_json::json!({
+                "t": 1_700_000_001_000u64, "kind": "sample",
+                "cpus_nominal": 8, "cpus_pool": 8, "mem_budget_mb": 7_808,
+                "container_vm_mem_mb": 8_192, "container_budget_mb": 6_144, "container_reserved_mb": 0,
+                "cores_busy": 0.0, "cores_ours": 0.0, "cores_yielding": 0.0,
+                "mem_avail_mb": 16_000, "mem_backstop": false, "load1": 0.5, "pressure": "normal"
+            }),
+            serde_json::json!({
+                "t": 1_700_000_005_000u64, "kind": "task",
+                "run": "r", "task": "a", "group": "g1", "class": "gate",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 7_000,
+                "container_mem_mb": 2_000,
+                "width": 1, "wait_ms": 0, "duration_ms": 3_000, "start_ms": 1_700_000_002_000u64,
+                "est_ms": 3_000, "cpu_ms": 1_000, "exit": 0, "peak_mb": 500
+            }),
+        ];
+        std::fs::write(
+            &ev_legacy,
+            legacy_lines
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let (header2, packets2, truth2) = convert_events_jsonl_to_trace(&ev_legacy, None).unwrap();
+        let (effects2, report2) =
+            run_checked_replay(EngineState::from_header(&header2), &packets2, true, &truth2);
+        assert!(report2.deterministic);
+        assert!(report2.invariant_violations.is_empty(), "{report2:?}");
+        assert!(
+            effects2.iter().any(|ef| matches!(
+                ef,
+                Effect::Send {
+                    frame: crate::engine::wire::ServerFrame::GrantTask {
+                        mem_mb: 7_000,
+                        alone: None,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "expected legacy sample-first log to grant 7000 MB without double-subtracting 8192 MB to 0: {effects2:?}"
         );
     }
 }

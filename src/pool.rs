@@ -83,7 +83,7 @@ pub fn charge_mc(width: usize, hist_peak_mc: Option<u64>, rule: ChargeRule) -> u
     }
 }
 
-fn is_zero_usize(v: &usize) -> bool {
+pub(crate) fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
@@ -116,12 +116,18 @@ pub struct DecideInput {
     pub guard_cpu_mc: Option<u64>,
     /// Optional EASY/group backfill memory cap from the head's guards (MB).
     pub guard_mem_mb: Option<usize>,
-    /// Container memory (MB) booked on the host alongside client memory (`0` when undeclared).
+    /// Container memory (MB) booked on the host alongside client memory (`0` on VM hosts or when undeclared).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub cmem_host_mb: usize,
-    /// Per-worker container memory (MB) booked alongside client memory (`0` when undeclared).
+    /// Per-worker container memory (MB) booked on the host (`0` on VM hosts or when undeclared).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub cmem_host_per_worker_mb: usize,
+    /// Container memory (MB) booked against the container VM budget (`0` when no VM budget is active or undeclared).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cmem_vm_mb: usize,
+    /// Per-worker container memory (MB) booked against the container VM budget (`0` when no VM budget is active or undeclared).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub cmem_vm_per_worker_mb: usize,
     /// Active container VM memory budget (MB) on a VM host (`None` when off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_budget_mb: Option<usize>,
@@ -214,23 +220,25 @@ pub fn mem_width_for(inp: &DecideInput, cpus: usize) -> usize {
     mem_width(&inp.want, inp.policy, inp.nominal, inp.credit, cpus)
 }
 
-/// Declared container memory (MB) at width `cpus`: `C(w) = cmem_host_mb + cmem_host_per_worker_mb * w`.
+/// Host-booked container memory (MB) at width `cpus`: `cmem_host_mb + cmem_host_per_worker_mb * w`.
 pub fn cmem_for(inp: &DecideInput, cpus: usize) -> usize {
     inp.cmem_host_mb
         .saturating_add(cpus.saturating_mul(inp.cmem_host_per_worker_mb))
 }
 
-/// Container memory (MB) booked at the effective memory width for `inp` at `cpus`.
-pub fn cmem_at_mem_width(inp: &DecideInput, cpus: usize) -> usize {
-    cmem_for(inp, mem_width_for(inp, cpus))
-}
-
-fn cmem_vm_for(inp: &DecideInput, cpus: usize) -> usize {
+/// VM-booked container memory (MB) at width `cpus` when a container VM budget is active (`0` when off).
+pub fn cmem_vm_for(inp: &DecideInput, cpus: usize) -> usize {
     if inp.container_budget_mb.is_some() {
-        cmem_for(inp, cpus)
+        inp.cmem_vm_mb
+            .saturating_add(cpus.saturating_mul(inp.cmem_vm_per_worker_mb))
     } else {
         0
     }
+}
+
+/// VM-booked container memory (MB) at the effective memory width for `inp` at `cpus`.
+pub fn cmem_vm_at_mem_width(inp: &DecideInput, cpus: usize) -> usize {
+    cmem_vm_for(inp, mem_width_for(inp, cpus))
 }
 
 fn host_mem_for(inp: &DecideInput, cpus: usize) -> usize {
@@ -281,13 +289,13 @@ fn max_workers_for_vm(inp: &DecideInput) -> Option<usize> {
     let Some(budget) = inp.container_budget_mb else {
         return Some(usize::MAX);
     };
-    if inp.cmem_host_mb == 0 && inp.cmem_host_per_worker_mb == 0 {
+    if inp.cmem_vm_mb == 0 && inp.cmem_vm_per_worker_mb == 0 {
         return Some(usize::MAX);
     }
     let free_vm = budget.saturating_sub(inp.reserved_cmem_mb);
     let eff_vm = inp.guard_cmem_mb.map_or(free_vm, |g| free_vm.min(g));
-    let room = eff_vm.checked_sub(inp.cmem_host_mb)?;
-    match room.checked_div(inp.cmem_host_per_worker_mb) {
+    let room = eff_vm.checked_sub(inp.cmem_vm_mb)?;
+    match room.checked_div(inp.cmem_vm_per_worker_mb) {
         Some(workers) => Some(workers),
         None => Some(usize::MAX),
     }
@@ -653,6 +661,8 @@ mod tests {
             guard_mem_mb: None,
             cmem_host_mb: 0,
             cmem_host_per_worker_mb: 0,
+            cmem_vm_mb: 0,
+            cmem_vm_per_worker_mb: 0,
             container_budget_mb: None,
             reserved_cmem_mb: 0,
             guard_cmem_mb: None,
@@ -887,17 +897,17 @@ mod tests {
             assert!(out.cmem_host_mb >= cmem_for(&pool_low, out.grant.cpus));
         }
 
-        // 3. Container VM budget narrows width according to C(w), and lone-oversize runs at lo
-        //    only when reserved_cmem == 0.
+        // 3. Container VM budget narrows width according to C(w) without booking host memory,
+        //    and lone-oversize runs at lo only when reserved_cmem == 0.
         for policy in [PolicyBounds::Fifo, PolicyBounds::EasyOrGroup] {
             let mut vm = base_input(want(2, 8, 0, 100), policy, ChargeRule::V0Whole);
-            vm.cmem_host_mb = 500;
-            vm.cmem_host_per_worker_mb = 1_000;
+            vm.cmem_vm_mb = 500;
+            vm.cmem_vm_per_worker_mb = 1_000;
             vm.container_budget_mb = Some(6_000);
             vm.reserved_cmem_mb = 2_000; // 4000 free => w=3 needs 3500 <= 4000, w=4 needs 4500.
             let out = decide_mc(&vm).unwrap();
             assert_eq!(out.grant.cpus, 3, "{policy:?}");
-            assert_eq!(out.cmem_host_mb, 3_500, "{policy:?}");
+            assert_eq!(out.cmem_host_mb, 0, "{policy:?}");
             assert_eq!(out.cmem_vm_mb, 3_500, "{policy:?}");
 
             // Guard narrows backfill candidate further.
@@ -906,13 +916,14 @@ mod tests {
             guarded.guard_cmem_mb = Some(2_600); // w=2 needs 2500 <= 2600, w=3 needs 3500.
             let out_g = decide_mc(&guarded).unwrap();
             assert_eq!(out_g.grant.cpus, 2, "{policy:?}");
+            assert_eq!(out_g.cmem_host_mb, 0, "{policy:?}");
             assert_eq!(out_g.cmem_vm_mb, 2_500, "{policy:?}");
 
             // Rigid VM-oversize (lo=hi=8 => C(8)=8500 > 6000) is rejected on the normal path and
             // must enter via `run_alone = true`.
             let mut over = base_input(want(8, 8, 0, 100), policy, ChargeRule::V0Whole);
-            over.cmem_host_mb = 500;
-            over.cmem_host_per_worker_mb = 1_000;
+            over.cmem_vm_mb = 500;
+            over.cmem_vm_per_worker_mb = 1_000;
             over.container_budget_mb = Some(6_000);
             over.reserved_cmem_mb = 0;
             assert!(decide_mc(&over).is_none(), "{policy:?}");

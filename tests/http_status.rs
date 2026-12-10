@@ -336,9 +336,22 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
         "docker probe must not run before any --container-mem task"
     );
 
-    // First --container-mem task triggers the probe and populates container_* fields.
-    let out = Command::new(NICELY)
-        .args(["--cpus", "1", "--container-mem", "1G", "--", "true"])
+    // First --container-mem task triggers the probe; while running, default host budget switches
+    // to floor(0.75 * (16000 - 8192)) = 5856 MB, then returns to 12000 MB after completion.
+    let mut task = Command::new(NICELY)
+        .args([
+            "--cpus",
+            "1",
+            "--container-mem",
+            "1G",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "while [ ! -e \"{}\" ]; do sleep 0.02; done",
+                dir.join("go").display()
+            ),
+        ])
         .env("NICELY", "1")
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_SOCK", dir.join("s"))
@@ -348,10 +361,22 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
         .env("NICELY_TEST_MACHINE", MACHINE)
         .env_remove("NICELY_PARENT")
         .env_remove("NICELY_CLASS")
-        .output()
+        .spawn()
         .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    until("first cmem task running on server", || {
+        let s = get_status(addr);
+        s["running"] == 1 && s["container_reserved_mb"] == 1024
+    });
     assert!(probe_marker.exists(), "first cmem task must run the probe");
+    let active = get_status(addr);
+    assert_eq!(active["mem_budget_mb"], 5_856, "{active}");
+    assert_eq!(active["mem_reserved_mb"], 0, "{active}");
+    assert_eq!(active["container_vm_mem_mb"], 8192, "{active}");
+    assert_eq!(active["container_budget_mb"], 6144, "{active}");
+    assert_eq!(active["container_reserved_mb"], 1024, "{active}");
+
+    fs::write(dir.join("go"), "").unwrap();
+    assert!(task.wait().unwrap().success());
 
     // Wait for the server to process the finished task's disconnect and refresh the HTTP snapshot.
     until("first cmem task completes on server", || {

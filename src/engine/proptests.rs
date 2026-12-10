@@ -36,12 +36,14 @@ pub fn assert_safety_invariants(
         w.config.reserve,
         w.debt_mc
     );
-    let mem_budget = w.config.mem_budget_mb;
+    let mem_budget = w.host_mem_budget_mb();
+    let allowed_mem = mem_budget.saturating_add(w.host_mem_debt_mb);
     assert!(
-        w.reserved_mem_mb() <= mem_budget,
-        "memory conservation violated: reserved={} > budget={}",
+        w.reserved_mem_mb() <= allowed_mem,
+        "memory conservation violated: reserved={} > budget={} (+ debt={})",
         w.reserved_mem_mb(),
-        mem_budget
+        mem_budget,
+        w.host_mem_debt_mb
     );
     if let Err(err) = w.check_invariants() {
         panic!("world invariant violated: {err}");
@@ -70,6 +72,12 @@ pub fn assert_safety_invariants(
                 t.cmem_vm_mb
             );
         } else {
+            assert!(
+                t.cmem_host_mb == 0 || t.cmem_vm_mb == 0,
+                "task {tid:?} double-booked container memory on host ({}) and VM ({})",
+                t.cmem_host_mb,
+                t.cmem_vm_mb
+            );
             assert!(
                 t.cmem_host_mb <= t.want.container_mem_mb,
                 "task {tid:?} host container booking {} exceeds declared {}",
@@ -392,6 +400,7 @@ proptest! {
                             wait_updates: false,
                             container_mem_mb: cmem,
                             container_mem_per_worker_mb: 0,
+                            unmeasured: false,
                         })),
                     }, 5);
                 }
@@ -482,6 +491,7 @@ proptest! {
                                         mem_avail_mb,
                                         mem_ceiling_mb,
                                         container_vm_mem_mb: sample_vm_mb,
+                                        daemon_mem_mb: None,
                                         mem_pressure: false,
                                         pressure_label: "normal".into(),
                                         load1: 0.5,
@@ -519,6 +529,7 @@ proptest! {
                                     mem_avail_mb: if mem_pressure { 0 } else { mem_avail_mb },
                                     mem_ceiling_mb,
                                     container_vm_mem_mb: sample_vm_mb,
+                                    daemon_mem_mb: None,
                                     mem_pressure,
                                     pressure_label: if mem_pressure {
                                         "warn".into()
@@ -748,6 +759,7 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
                 wait_updates: false,
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
+                unmeasured: false,
             })),
         },
     );
@@ -1154,6 +1166,7 @@ fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
                             wait_updates: false,
                             container_mem_mb: 0,
                             container_mem_per_worker_mb: 0,
+                            unmeasured: false,
                         })),
                     },
                 )
@@ -1239,6 +1252,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
             wait_updates: false,
             container_mem_mb: 0,
             container_mem_per_worker_mb: 0,
+            unmeasured: false,
         }))
     };
 
@@ -1397,6 +1411,7 @@ impl LeaseHarness {
                 wait_updates: false,
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
+                unmeasured: false,
             })),
         });
         let task = self

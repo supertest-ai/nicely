@@ -60,9 +60,7 @@ pub(super) fn plan_fifo_walk(
                             head_reserved_mono_ms: None,
                         },
                     );
-                    room.free_mc -= out.charge_mc as i64;
-                    room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
-                    room.reserved_cmem = room.reserved_cmem.saturating_add(out.cmem_vm_mb);
+                    room.admit_task(w, out.charge_mc, out.host_mem_mb(), out.cmem_vm_mb);
                     plan.task_admits.push(PlannedTaskAdmit {
                         task: tid,
                         grant: out.grant,
@@ -78,7 +76,8 @@ pub(super) fn plan_fifo_walk(
                 } else {
                     let (need_cpus, need_host_mem, need_cmem) = pool::fifo_clamped(&inp).map_or(
                         {
-                            let cmem = pool::cmem_for(&inp, t.want.want.cpu_min);
+                            let cmem_host = pool::cmem_for(&inp, t.want.want.cpu_min);
+                            let cmem_vm = pool::cmem_vm_for(&inp, t.want.want.cpu_min);
                             (
                                 t.want.want.cpu_min,
                                 t.want
@@ -90,15 +89,15 @@ pub(super) fn plan_fifo_walk(
                                             .cpu_min
                                             .saturating_mul(t.want.want.mem_per_worker),
                                     )
-                                    .saturating_add(cmem),
-                                cmem,
+                                    .saturating_add(cmem_host),
+                                cmem_vm,
                             )
                         },
                         |(g, cmem_host, _, _)| {
                             (
                                 g.cpus,
                                 g.mem.saturating_add(cmem_host),
-                                pool::cmem_at_mem_width(&inp, g.cpus),
+                                pool::cmem_vm_at_mem_width(&inp, g.cpus),
                             )
                         },
                     );
@@ -247,6 +246,36 @@ pub(super) fn plan_easy_walk(
             _ => 0,
         };
 
+        // Host-memory budget reduction (MB) while any container-memory task is booked against the
+        // macOS Docker VM (`base_budget - active_vm_budget`; 0 when no VM budget drop applies).
+        let vm_host_budget_drop = w
+            .config
+            .mem_budget_mb
+            .saturating_sub(w.host_mem_budget_for(true));
+        let drained_mem_cap = w.max_free_mem_if_drained_mb();
+
+        #[derive(Clone, Copy)]
+        struct TimelinePoint {
+            at: Option<u64>,
+            mc: i64,
+            /// Signed budget headroom (`budget - reserved_mem`); negative while in host_mem_debt_mb
+            /// so released memory repays debt before raising projected free memory.
+            budget_free_mb: i64,
+            avail_free_mb: usize,
+            reserved_mem_mb: usize,
+            cmem_mb: usize,
+        }
+        impl TimelinePoint {
+            fn free_mem_mb(self, mem_pressure: bool, drained_mem_cap: usize) -> usize {
+                if mem_pressure && self.reserved_mem_mb > 0 {
+                    return 0;
+                }
+                (self.budget_free_mb.max(0) as usize)
+                    .min(self.avail_free_mb)
+                    .min(drained_mem_cap)
+            }
+        }
+
         // Build dual timelines (`honoured` vs `real`), ported verbatim from v0.5.0 in millicores!
         let build_timeline = |honour: bool| {
             let mut ends: Vec<(u8, Option<u64>, u64, u64, usize, usize)> = running_ends_base
@@ -268,76 +297,94 @@ pub(super) fn plan_easy_walk(
                 })
                 .collect();
             ends.sort_by_key(|&(order, end, id, _, _, _)| (order, end, id));
-            let mut points: Vec<(Option<u64>, i64, usize, usize)> = vec![(
-                Some(now),
-                room.free_mc + head_credit_mc,
-                room.free_mem,
-                room.reserved_cmem,
-            )];
+            let init_budget_free = (room.host_budget_mb(w) as i64) - (room.reserved_mem as i64);
+            let mut points: Vec<TimelinePoint> = vec![TimelinePoint {
+                at: Some(now),
+                mc: room.free_mc + head_credit_mc,
+                budget_free_mb: init_budget_free,
+                avail_free_mb: room.avail_mem,
+                reserved_mem_mb: room.reserved_mem,
+                cmem_mb: room.reserved_cmem,
+            }];
             for (_, end, _, mc, mem, cmem) in ends {
                 let end = end.filter(|&e| e > now);
                 let n = points.len();
-                let (at, cur_mc, cur_mem, cur_cmem) = points.last_mut().unwrap();
-                if n > 1 && end.is_some() && *at == end {
-                    *cur_mc += mc as i64;
-                    *cur_mem += mem;
-                    *cur_cmem = cur_cmem.saturating_sub(cmem);
+                let last = points.last_mut().unwrap();
+                if n > 1 && end.is_some() && last.at == end {
+                    let prev_cmem = last.cmem_mb;
+                    last.mc += mc as i64;
+                    last.budget_free_mb += mem as i64;
+                    last.avail_free_mb = last.avail_free_mb.saturating_add(mem);
+                    last.reserved_mem_mb = last.reserved_mem_mb.saturating_sub(mem);
+                    last.cmem_mb = last.cmem_mb.saturating_sub(cmem);
+                    if prev_cmem > 0 && last.cmem_mb == 0 && vm_host_budget_drop > 0 {
+                        last.budget_free_mb += vm_host_budget_drop as i64;
+                    }
                 } else {
-                    let next_mc = *cur_mc + mc as i64;
-                    let next_mem = *cur_mem + mem;
-                    let next_cmem = cur_cmem.saturating_sub(cmem);
-                    points.push((end, next_mc, next_mem, next_cmem));
+                    let prev_cmem = last.cmem_mb;
+                    let mut next = TimelinePoint {
+                        at: end,
+                        mc: last.mc + mc as i64,
+                        budget_free_mb: last.budget_free_mb + mem as i64,
+                        avail_free_mb: last.avail_free_mb.saturating_add(mem),
+                        reserved_mem_mb: last.reserved_mem_mb.saturating_sub(mem),
+                        cmem_mb: last.cmem_mb.saturating_sub(cmem),
+                    };
+                    if prev_cmem > 0 && next.cmem_mb == 0 && vm_host_budget_drop > 0 {
+                        next.budget_free_mb += vm_host_budget_drop as i64;
+                    }
+                    points.push(next);
                 }
             }
 
-            let pick = points
-                .iter()
-                .enumerate()
-                .find_map(|(k, &(_, pt_mc, pt_mem, pt_cmem))| {
-                    let free_without_credit = pt_mc - head_credit_mc;
-                    match head {
-                        QueueId::Task(tid) => {
-                            let t = &w.tasks[&tid];
-                            if !container_vm_ready(w, t) {
-                                return None;
-                            }
-                            let inp = task_decide_input(
-                                w,
-                                t,
-                                PolicyBounds::EasyOrGroup,
-                                SimRoom {
-                                    free_mc: free_without_credit,
-                                    free_mem: pt_mem,
-                                    reserved_cmem: pt_cmem,
-                                },
-                                0,
-                                None,
-                            );
-                            pool::decide_mc(&inp).map(|out| {
-                                (
-                                    k,
-                                    out.grant.cpus,
-                                    out.host_mem_mb(),
-                                    out.charge_mc,
-                                    out.cmem_vm_mb,
-                                    Some((inp, out)),
-                                )
-                            })
+            let pick = points.iter().enumerate().find_map(|(k, &pt)| {
+                let free_without_credit = pt.mc - head_credit_mc;
+                let pt_mem = pt.free_mem_mb(w.machine.mem_pressure, drained_mem_cap);
+                match head {
+                    QueueId::Task(tid) => {
+                        let t = &w.tasks[&tid];
+                        if !container_vm_ready(w, t) {
+                            return None;
                         }
-                        QueueId::Lease(lid) => {
-                            let l = &w.leases[&lid];
-                            let avail_tokens = (pt_mc.max(0) / 1000) as usize;
-                            if avail_tokens >= 1 {
-                                let target = targets.get(&lid).copied().unwrap_or(1).max(1);
-                                let give = l.want.min(target).min(avail_tokens).max(1);
-                                Some((k, give, 0, (give as u64) * 1000, 0, None))
-                            } else {
-                                None
-                            }
+                        let inp = task_decide_input(
+                            w,
+                            t,
+                            PolicyBounds::EasyOrGroup,
+                            SimRoom {
+                                free_mc: free_without_credit,
+                                free_mem: pt_mem,
+                                reserved_mem: pt.reserved_mem_mb,
+                                reserved_cmem: pt.cmem_mb,
+                                avail_mem: pt.avail_free_mb,
+                            },
+                            0,
+                            None,
+                        );
+                        pool::decide_mc(&inp).map(|out| {
+                            (
+                                k,
+                                out.grant.cpus,
+                                out.host_mem_mb(),
+                                out.charge_mc,
+                                out.cmem_vm_mb,
+                                Some((inp, out)),
+                            )
+                        })
+                    }
+                    QueueId::Lease(lid) => {
+                        let l = &w.leases[&lid];
+                        let avail_tokens = (pt.mc.max(0) / 1000) as usize;
+                        if avail_tokens >= 1 {
+                            let target = targets.get(&lid).copied().unwrap_or(1).max(1);
+                            let give = l.want.min(target).min(avail_tokens).max(1);
+                            Some((k, give, 0, (give as u64) * 1000, 0, None))
+                        } else {
+                            None
                         }
                     }
-                });
-            let at = pick.as_ref().map(|&(k, ..)| points[k].0);
+                }
+            });
+            let at = pick.as_ref().map(|&(k, ..)| points[k].at);
             (points, pick, at)
         };
 
@@ -367,7 +414,7 @@ pub(super) fn plan_easy_walk(
                     let (lo, _, _) = pool::easy_widths(&inp);
                     let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
                     let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
-                    let need_cmem = pool::cmem_at_mem_width(&inp, lo);
+                    let need_cmem = pool::cmem_vm_at_mem_width(&inp, lo);
                     let reason = unhelpable_shortfall_for_task(
                         w,
                         t,
@@ -391,7 +438,7 @@ pub(super) fn plan_easy_walk(
                     let (lo, _, _) = pool::easy_widths(&inp);
                     let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
                     let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
-                    let need_cmem = pool::cmem_at_mem_width(&inp, lo);
+                    let need_cmem = pool::cmem_vm_at_mem_width(&inp, lo);
                     let reason =
                         shortfall_for_task(w, t, min_g.cpus, min_host_mem, need_cmem, *room)
                             .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
@@ -422,7 +469,7 @@ pub(super) fn plan_easy_walk(
                     let (lo, _, _) = pool::easy_widths(&inp);
                     let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
                     let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
-                    let need_cmem = pool::cmem_at_mem_width(&inp, lo);
+                    let need_cmem = pool::cmem_vm_at_mem_width(&inp, lo);
                     let b =
                         match shortfall_for_task(w, lt, min_g.cpus, min_host_mem, need_cmem, *room)
                         {
@@ -465,9 +512,7 @@ pub(super) fn plan_easy_walk(
                             head_reserved_mono_ms: None,
                         },
                     );
-                    room.free_mc -= out.charge_mc as i64;
-                    room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
-                    room.reserved_cmem = room.reserved_cmem.saturating_add(out.cmem_vm_mb);
+                    room.admit_task(w, out.charge_mc, out.host_mem_mb(), out.cmem_vm_mb);
                     let end = expected_ms(t, out.grant.cpus).map(|d| now.saturating_add(d));
                     let order = if end.is_some() { 1 } else { 2 };
                     running_ends_base.push(RunningEnd {
@@ -505,7 +550,7 @@ pub(super) fn plan_easy_walk(
             continue;
         }
 
-        // Head waits with a reservation at `shown.0[*k].0`.
+        // Head waits with a reservation at `shown.0[*k].at`.
         let (head_min_mc, head_min_mem, head_min_cpus, head_min_cmem_vm) = match head {
             QueueId::Task(tid) => {
                 let t = &w.tasks[&tid];
@@ -515,15 +560,15 @@ pub(super) fn plan_easy_walk(
                 let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
                 let min_mc = pool::charge_mc(lo, t.want.hist_peak_mc, w.config.charge_rule);
                 let mem_w = pool::mem_width_for(&inp, lo);
-                let need_cmem = pool::cmem_for(&inp, mem_w);
+                let need_cmem = pool::cmem_vm_for(&inp, mem_w);
                 let reason = shortfall_for_task(w, t, min_g.cpus, min_host_mem, need_cmem, *room)
                     .unwrap_or((BlockReason::Cpu, "its minimum doesn't fit".into()));
                 plan.blocked.insert(tid, reason);
-                (min_mc, min_host_mem, min_g.cpus, w.cmem_vm_at(t, mem_w))
+                (min_mc, min_host_mem, min_g.cpus, need_cmem)
             }
             QueueId::Lease(_) => (1000, 0, 1, 0),
         };
-        let res_mono = shown.0[*k].0;
+        let res_mono = shown.0[*k].at;
         plan.head = Some(HeadView {
             id: head,
             reservation_mono_ms: res_mono,
@@ -535,8 +580,10 @@ pub(super) fn plan_easy_walk(
             .into_iter()
             .map(|(points, pick, _)| {
                 let (pk, _pcpus, pg_host_mem, pmc, p_cmem_vm, _) = pick.unwrap();
-                let (shadow, pt_mc, pt_mem, pt_cmem) = points[pk];
-                let pt_mc = pt_mc.max(0) as u64;
+                let pt = points[pk];
+                let pt_mc = pt.mc.max(0) as u64;
+                let pt_mem = pt.free_mem_mb(w.machine.mem_pressure, drained_mem_cap);
+                let pt_cmem = pt.cmem_mb;
                 let cmem_left = |head_need: usize| match container_budget {
                     None => usize::MAX,
                     Some(_) if head_need == 0 => usize::MAX,
@@ -544,13 +591,14 @@ pub(super) fn plan_easy_walk(
                     Some(b) => b.saturating_sub(pt_cmem).saturating_sub(head_need),
                 };
                 Guard {
-                    shadow_mono_ms: shadow,
+                    shadow_mono_ms: pt.at,
                     spare_mc: pt_mc.saturating_sub(head_min_mc),
                     spare_mem: pt_mem.saturating_sub(head_min_mem),
                     unused_mc: pt_mc.saturating_sub(pmc),
                     unused_mem: pt_mem.saturating_sub(pg_host_mem),
                     spare_cmem: cmem_left(head_min_cmem_vm),
                     unused_cmem: cmem_left(p_cmem_vm),
+                    vm_drop_if_cmem: if pt_cmem == 0 { vm_host_budget_drop } else { 0 },
                 }
             })
             .collect();
@@ -583,7 +631,7 @@ pub(super) fn plan_easy_walk(
                         let (lo, _, _) = pool::easy_widths(&inp_wide);
                         let (min_g, min_cmem_host) = pool::easy_grant_at(&inp_wide, lo);
                         let min_host_mem = min_g.mem.saturating_add(min_cmem_host);
-                        let need_cmem = pool::cmem_at_mem_width(&inp_wide, lo);
+                        let need_cmem = pool::cmem_vm_at_mem_width(&inp_wide, lo);
                         let b = match shortfall_for_task(
                             w,
                             t,
@@ -604,20 +652,36 @@ pub(super) fn plan_easy_walk(
 
                     let end_for = |cpus: usize| expected_ms(t, cpus).map(|d| now.saturating_add(d));
                     let on_time = |gd: &Guard, cpus: usize| matches!((end_for(cpus), gd.shadow_mono_ms), (Some(e), Some(sh)) if e <= sh);
+                    let guard_mem_cost = |gd: &Guard, out: &DecideOutput| {
+                        let vm_drop = if out.cmem_vm_mb > 0 {
+                            gd.vm_drop_if_cmem
+                        } else {
+                            0
+                        };
+                        out.host_mem_mb().saturating_add(vm_drop)
+                    };
                     let fits_guard = |gd: &Guard, out: &DecideOutput| {
                         let (cap_mc, cap_mem, cap_cmem) = cap_of(gd);
                         let cmem_ok = out.cmem_vm_mb == 0 || out.cmem_vm_mb <= cap_cmem;
                         on_time(gd, out.grant.cpus)
-                            || (out.charge_mc <= cap_mc && out.host_mem_mb() <= cap_mem && cmem_ok)
+                            || (out.charge_mc <= cap_mc
+                                && guard_mem_cost(gd, out) <= cap_mem
+                                && cmem_ok)
                     };
 
                     // Widest overall, OR widest within what every guard it runs past leaves.
+                    let cand_uses_cmem_vm = widest.cmem_vm_mb > 0;
                     let (lim_mc, lim_mem, lim_cmem) = guards
                         .iter()
                         .filter(|gd| !on_time(gd, widest.grant.cpus))
                         .fold((u64::MAX, usize::MAX, usize::MAX), |(mc, m, cm), gd| {
                             let (c_mc, c_m, c_cm) = cap_of(gd);
-                            (mc.min(c_mc), m.min(c_m), cm.min(c_cm))
+                            let eff_m = if cand_uses_cmem_vm {
+                                c_m.saturating_sub(gd.vm_drop_if_cmem)
+                            } else {
+                                c_m
+                            };
+                            (mc.min(c_mc), m.min(eff_m), cm.min(c_cm))
                         });
                     let narrowed = if lim_mc < u64::MAX
                         || lim_mem < usize::MAX
@@ -646,10 +710,16 @@ pub(super) fn plan_easy_walk(
                         let mut deciding_shadow = res_mono;
                         for gd in guards.iter_mut() {
                             if !on_time(gd, out.grant.cpus) {
+                                let vm_drop = if out.cmem_vm_mb > 0 {
+                                    std::mem::take(&mut gd.vm_drop_if_cmem)
+                                } else {
+                                    0
+                                };
+                                let mem_cost = out.host_mem_mb().saturating_add(vm_drop);
                                 gd.spare_mc = gd.spare_mc.saturating_sub(out.charge_mc);
-                                gd.spare_mem = gd.spare_mem.saturating_sub(out.host_mem_mb());
+                                gd.spare_mem = gd.spare_mem.saturating_sub(mem_cost);
                                 gd.unused_mc = gd.unused_mc.saturating_sub(out.charge_mc);
-                                gd.unused_mem = gd.unused_mem.saturating_sub(out.host_mem_mb());
+                                gd.unused_mem = gd.unused_mem.saturating_sub(mem_cost);
                                 gd.spare_cmem = gd.spare_cmem.saturating_sub(out.cmem_vm_mb);
                                 gd.unused_cmem = gd.unused_cmem.saturating_sub(out.cmem_vm_mb);
                                 past = true;
@@ -673,9 +743,7 @@ pub(super) fn plan_easy_walk(
                                 head_reserved_mono_ms: deciding_shadow,
                             },
                         );
-                        room.free_mc -= out.charge_mc as i64;
-                        room.free_mem = room.free_mem.saturating_sub(out.host_mem_mb());
-                        room.reserved_cmem = room.reserved_cmem.saturating_add(out.cmem_vm_mb);
+                        room.admit_task(w, out.charge_mc, out.host_mem_mb(), out.cmem_vm_mb);
                         plan.task_admits.push(PlannedTaskAdmit {
                             task: tid,
                             grant: out.grant,
@@ -696,10 +764,18 @@ pub(super) fn plan_easy_walk(
                         let (cap_mc, cap_mem, cap_cmem) = cap_of(gd);
                         let cap_cpus = cap_mc / 1000;
                         let cmem_blocked = widest.cmem_vm_mb > 0 && widest.cmem_vm_mb > cap_cmem;
+                        let vm_drop_blocked = widest.cmem_vm_mb > 0
+                            && gd.vm_drop_if_cmem > 0
+                            && guard_mem_cost(gd, &widest) > cap_mem;
                         let spare_msg = if cmem_blocked {
                             format!(
                                 "and needs {} MB container mem, more than the {cap_cmem} MB the head leaves",
                                 widest.cmem_vm_mb
+                            )
+                        } else if vm_drop_blocked {
+                            format!(
+                                "and booking container mem would lower the host budget by {} MB, leaving less than the head needs",
+                                gd.vm_drop_if_cmem
                             )
                         } else if older {
                             format!(

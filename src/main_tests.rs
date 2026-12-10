@@ -143,6 +143,7 @@ impl Harness {
                 wait_updates: false,
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
+                unmeasured: false,
             })),
         })
     }
@@ -203,6 +204,7 @@ impl Harness {
                 mem_avail_mb: self.state.world.machine.mem_avail_mb,
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: None,
+                daemon_mem_mb: None,
                 mem_pressure: self.state.world.machine.mem_pressure,
                 pressure_label: "normal".into(),
                 load1: 0.0,
@@ -691,6 +693,7 @@ fn easy_respects_priority_classes() {
                     wait_updates: false,
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
+                    unmeasured: false,
                 })),
             },
         },
@@ -719,6 +722,7 @@ fn easy_respects_priority_classes() {
                     wait_updates: false,
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
+                    unmeasured: false,
                 })),
             },
         },
@@ -955,6 +959,7 @@ fn the_machine_is_sampled_into_the_record_every_ten_seconds() {
                 mem_avail_mb: 1000,
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: None,
+                daemon_mem_mb: None,
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: 0.0,
@@ -1001,6 +1006,7 @@ fn runs_are_recorded_when_they_start_and_when_they_finish() {
             mem_avail_mb: 4000,
             mem_ceiling_mb: None,
             container_vm_mem_mb: None,
+            daemon_mem_mb: None,
             mem_pressure: false,
             pressure_label: "normal".into(),
             load1: 0.0,
@@ -1158,6 +1164,7 @@ fn the_server_reads_the_model_the_wrapper_sends() {
         dur_ms,
         cpu_ms,
         peak_mc,
+        ..Default::default()
     };
     let m = wrapper::history::model(&[
         run(8, 10_000, Some(40_000), Some(4000)),

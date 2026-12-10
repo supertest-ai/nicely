@@ -94,6 +94,10 @@ pub enum DomainFact {
         task: TaskId,
         us: u64,
     },
+    TaskContainerPeakMb {
+        task: TaskId,
+        mb: u64,
+    },
     TaskExit {
         task: TaskId,
         rc: i32,
@@ -353,6 +357,12 @@ pub fn project_wire(
                     }
                     _ => sessions.rejected_frames += 1,
                 },
+                ClientFrame::ContainerPeakMb { mb } => match entry.role {
+                    ConnRole::Task(task) => {
+                        out.push(DomainFact::TaskContainerPeakMb { task, mb: *mb })
+                    }
+                    _ => sessions.rejected_frames += 1,
+                },
                 ClientFrame::Exit { rc, peak_mb } => match entry.role {
                     ConnRole::Task(task) => out.push(DomainFact::TaskExit {
                         task,
@@ -511,6 +521,7 @@ mod tests {
                     wait_updates: false,
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
+                    unmeasured: false,
                 })),
             }),
             "0.5.0",

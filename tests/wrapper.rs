@@ -2806,13 +2806,22 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
         (25..=120).contains(&hist_mb),
         "expected history to record CMD scope peak (~40 MB), got {hist_mb} MB ({line:?})"
     );
+    let tokens: Vec<&str> = line.split_whitespace().collect();
     assert!(
-        line.ends_with(" client_only"),
-        "expected trailing `client_only` token on sliced --container-mem history line: {line:?}"
+        tokens.iter().skip(5).any(|&t| t == "client_only"),
+        "expected `client_only` token on sliced --container-mem history line: {line:?}"
     );
+    let cmb_mb: u64 = tokens
+        .iter()
+        .skip(5)
+        .find_map(|t| t.strip_prefix("cmb=")?.parse().ok())
+        .unwrap_or_else(|| {
+            panic!("expected `cmb=<MB>` token on sliced --container-mem history line: {line:?}")
+        });
 
-    // Task event peak_mb still records the slice peak (client + sibling >= 170 MB).
-    let event_peak_mb = until("task event for cmem-slice-scope", || {
+    // Task event peak_mb keeps the slice peak (client + sibling >= 170 MB) and mirrors the
+    // history `cmb=` (approximate container peak memory) token as `container_peak_mb`.
+    let (event_peak_mb, event_container_peak_mb) = until("task event for cmem-slice-scope", || {
         for f in fs::read_dir(e.dir.join("nicely"))
             .into_iter()
             .flatten()
@@ -2825,7 +2834,7 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
             for l in fs::read_to_string(f.path()).unwrap_or_default().lines() {
                 let v: serde_json::Value = serde_json::from_str(l).ok()?;
                 if v["kind"] == "task" && v["task"] == "cmem-slice-scope" {
-                    return v["peak_mb"].as_u64();
+                    return Some((v["peak_mb"].as_u64()?, v["container_peak_mb"].as_u64()));
                 }
             }
         }
@@ -2834,6 +2843,20 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
     assert!(
         event_peak_mb >= 170,
         "expected task event peak_mb to keep slice peak (>= 170 MB), got {event_peak_mb} MB"
+    );
+    assert_eq!(
+        event_container_peak_mb,
+        Some(cmb_mb),
+        "expected task event container_peak_mb to mirror history cmb={cmb_mb}"
+    );
+    assert_eq!(
+        cmb_mb,
+        event_peak_mb.saturating_sub(hist_mb),
+        "expected cmb= to equal slice peak ({event_peak_mb}) minus scope peak ({hist_mb}): {line:?}"
+    );
+    assert!(
+        cmb_mb >= 50,
+        "expected positive observed container peak for 160 MB sibling, got {cmb_mb} MB ({line:?})"
     );
 }
 
@@ -2911,8 +2934,11 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     let lines = history(&e, key);
     assert_eq!(lines.len(), 2, "history: {lines:?}");
     assert!(
-        lines[1].ends_with(" client_only"),
-        "expected trailing `client_only` token on --container-mem history line, got {:?}",
+        lines[1]
+            .split_whitespace()
+            .skip(5)
+            .any(|t| t == "client_only"),
+        "expected `client_only` token on --container-mem history line, got {:?}",
         lines[1]
     );
 
@@ -2984,7 +3010,9 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
     assert!(finish(no_cmem).success());
     let lines = history(&e, key);
     assert!(
-        lines.last().is_some_and(|l| !l.ends_with(" client_only")),
+        lines
+            .last()
+            .is_some_and(|l| !l.split_whitespace().skip(5).any(|t| t == "client_only")),
         "expected non-`--container-mem` history line to omit `client_only`, got {lines:?}"
     );
 }
@@ -3640,8 +3668,10 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
 
     let lines = history(&e, key);
     assert!(
-        lines.last().is_some_and(|l| l.ends_with(" client_only")),
-        "expected trailing `client_only` when only --container-mem-per-worker is set: {lines:?}"
+        lines
+            .last()
+            .is_some_and(|l| l.split_whitespace().skip(5).any(|t| t == "client_only")),
+        "expected `client_only` token when only --container-mem-per-worker is set: {lines:?}"
     );
 }
 

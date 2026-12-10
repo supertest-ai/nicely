@@ -118,6 +118,9 @@ pub enum ClientFrame {
     ThrottledUsec {
         us: u64,
     },
+    ContainerPeakMb {
+        mb: u64,
+    },
     Exit {
         rc: i32,
         peak_mb: u64,
@@ -169,6 +172,9 @@ pub struct WantFrame {
     /// Declared container memory per worker (MB) from the additive `cmem_pw=` wire key (`0` when absent).
     #[serde(default)]
     pub container_mem_per_worker_mb: usize,
+    /// True when the task ran with `--unmeasured` (`unmeasured=1` additive wire key).
+    #[serde(default)]
+    pub unmeasured: bool,
 }
 
 impl WantFrame {
@@ -246,6 +252,10 @@ pub struct MachineSample {
     /// Container VM total RAM (MB) on macOS when Docker is reachable (`None` when off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
+    /// Current memory usage (MB) of the Linux Docker daemon cgroup (`docker.service` or user
+    /// rootless `docker.service`), when readable (`None` on macOS or when absent). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_mem_mb: Option<u64>,
     /// True if OS memory pressure backstop is active.
     pub mem_pressure: bool,
     /// Human-readable pressure string (`normal` | `warn` | `critical` | `psi N%`).
@@ -258,9 +268,7 @@ pub struct MachineSample {
     pub run_liveness: Vec<(RunId, bool)>,
 }
 
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
+use crate::pool::is_zero_usize;
 
 /// Strongly typed frame emitted by Layer 4 to a client socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +279,8 @@ pub enum ServerFrame {
         mem_mb: usize,
         #[serde(default, skip_serializing_if = "is_zero_usize")]
         cmem_host_mb: usize,
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        cmem_vm_mb: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alone: Option<OversizeKind>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +294,12 @@ pub enum ServerFrame {
     },
     Wait {
         line: String,
+    },
+    /// Telemetry-only Docker daemon memory delta observed over an `--unmeasured` task's window
+    /// on Linux. Sent back to the wrapper on `DONE` so it can record `dmb=` and `dsh=` in history.
+    DaemonStats {
+        peak_mb: u64,
+        shared: usize,
     },
     StatusText {
         body: String,
@@ -314,6 +330,7 @@ impl ServerFrame {
                 cpus,
                 mem_mb,
                 cmem_host_mb,
+                cmem_vm_mb,
                 alone,
                 asked_client_mb,
                 mem_ceiling_mb,
@@ -321,6 +338,9 @@ impl ServerFrame {
                 let mut s = format!("GRANT {cpus} {mem_mb}");
                 if *cmem_host_mb > 0 {
                     s.push_str(&format!(" cmem_host={cmem_host_mb}"));
+                }
+                if *cmem_vm_mb > 0 {
+                    s.push_str(&format!(" cmem_vm={cmem_vm_mb}"));
                 }
                 if let Some(kind) = alone {
                     match *kind {
@@ -363,6 +383,7 @@ impl ServerFrame {
             }
             Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
             Self::Wait { line } => format!("WAIT {line}\n"),
+            Self::DaemonStats { peak_mb, shared } => format!("DAEMON dmb={peak_mb} dsh={shared}\n"),
             Self::StatusText { body } => body.clone(),
             Self::Bye => "BYE\n".into(),
             Self::Busy => "BUSY\n".into(),
@@ -467,6 +488,7 @@ pub fn parse_client_line(
             let mut wait_updates = false;
             let mut container_mem_mb = 0usize;
             let mut container_mem_per_worker_mb = 0usize;
+            let mut unmeasured = false;
 
             for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
                 match k {
@@ -483,6 +505,7 @@ pub fn parse_client_line(
                     "wait" => wait_updates = v == "1",
                     "cmem" => container_mem_mb = v.parse().unwrap_or(0),
                     "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
+                    "unmeasured" => unmeasured = v == "1",
                     _ => {}
                 }
             }
@@ -528,6 +551,7 @@ pub fn parse_client_line(
                         wait_updates,
                         container_mem_mb,
                         container_mem_per_worker_mb,
+                        unmeasured,
                     }))
                 }
                 _ => ClientFrame::BadRequest,
@@ -544,6 +568,12 @@ pub fn parse_client_line(
         ["THROTTLED_USEC", us] => us
             .parse()
             .map_or(ClientFrame::Unknown, |us| ClientFrame::ThrottledUsec { us }),
+        ["CONTAINER_PEAK_MB", mb] => {
+            mb.parse()
+                .map_or(ClientFrame::Unknown, |mb| ClientFrame::ContainerPeakMb {
+                    mb,
+                })
+        }
         ["EXIT", rc, peak] => match (rc.parse(), peak.parse()) {
             (Ok(rc), Ok(peak_mb)) => ClientFrame::Exit { rc, peak_mb },
             _ => ClientFrame::Unknown,
@@ -730,6 +760,7 @@ mod tests {
                 cpus: 2,
                 mem_mb: 100,
                 cmem_host_mb: 0,
+                cmem_vm_mb: 0,
                 alone: None,
                 asked_client_mb: None,
                 mem_ceiling_mb: None,
@@ -742,12 +773,65 @@ mod tests {
                 cpus: 2,
                 mem_mb: 100,
                 cmem_host_mb: 300,
+                cmem_vm_mb: 0,
                 alone: None,
                 asked_client_mb: None,
                 mem_ceiling_mb: None,
             }
             .to_wire(),
             "GRANT 2 100 cmem_host=300\n"
+        );
+        assert_eq!(
+            ServerFrame::GrantTask {
+                cpus: 2,
+                mem_mb: 100,
+                cmem_host_mb: 0,
+                cmem_vm_mb: 2048,
+                alone: None,
+                asked_client_mb: None,
+                mem_ceiling_mb: None,
+            }
+            .to_wire(),
+            "GRANT 2 100 cmem_vm=2048\n"
+        );
+    }
+
+    #[test]
+    fn telemetry_wire_frames_parse_unmeasured_container_peak_and_format_daemon_stats() {
+        let f_unm = parse_client_line(
+            "WANT 4 4 0 512 gate 0 g1 task=build run=ci unmeasured=1 proto=1",
+            1,
+            dummy_obs,
+        );
+        match f_unm {
+            ClientFrame::Want(w) => assert!(w.unmeasured),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        let f_meas = parse_client_line(
+            "WANT 4 4 0 512 gate 0 g1 task=test run=ci proto=1",
+            1,
+            dummy_obs,
+        );
+        match f_meas {
+            ClientFrame::Want(w) => assert!(!w.unmeasured),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        assert_eq!(
+            parse_client_line("CONTAINER_PEAK_MB 1450", 1, dummy_obs),
+            ClientFrame::ContainerPeakMb { mb: 1450 }
+        );
+        assert_eq!(
+            parse_client_line("CONTAINER_PEAK_MB nope", 1, dummy_obs),
+            ClientFrame::Unknown
+        );
+        assert_eq!(
+            ServerFrame::DaemonStats {
+                peak_mb: 980,
+                shared: 2,
+            }
+            .to_wire(),
+            "DAEMON dmb=980 dsh=2\n"
         );
     }
 }

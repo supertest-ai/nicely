@@ -13,7 +13,7 @@ use crate::engine::types::{
 };
 use crate::engine::wire::{RawNested, SampleRoot, ServerFrame};
 use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, WorldState};
-use crate::pool::{ChargeRule, DecideInput, Grant, PolicyBounds};
+use crate::pool::{ChargeRule, DecideInput, Grant, PolicyBounds, is_zero_usize};
 use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
 
 /// Exhaustive set of IO intents executed by the thin runtime handlers.
@@ -63,6 +63,8 @@ pub enum Effect {
         op: OpId,
         snapshot_roots: Vec<SampleRoot>,
         run_pids: Vec<RunId>,
+        #[serde(default)]
+        sample_daemon_mem: bool,
     },
     ProbeContainerVm {
         op: OpId,
@@ -71,6 +73,9 @@ pub enum Effect {
         record: Box<EventRecord>,
     },
     DebugLog {
+        line: String,
+    },
+    Warn {
         line: String,
     },
     Publish {
@@ -134,6 +139,10 @@ pub struct ServerStartRecord {
     pub reserve: usize,
     pub baseline: f64,
     pub mem_budget_mb: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_phys_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_budget_explicit: Option<bool>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_cgroup: Option<String>,
@@ -195,6 +204,14 @@ pub struct SampleRecord {
     pub cores_yielding: f64,
     pub cores_competing_ema: f64,
     pub mem_budget_mb: usize,
+    /// Unadjusted base host memory budget (`config.mem_budget_mb`), emitted only when a container
+    /// VM is present so logs that begin with a `sample` record can reconstruct the base budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_budget_base_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_budget_explicit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_phys_mb: Option<usize>,
     pub mem_reserved_mb: usize,
     pub mem_avail_mb: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +248,8 @@ pub struct TaskRecord {
     pub container_mem_per_worker_mb: usize,
     #[serde(default)]
     pub container_mem_host_mb: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub container_mem_vm_mb: usize,
     pub est_ms: u64,
     pub est_mem_mb: Option<usize>,
     pub enforce: Option<String>,
@@ -251,6 +270,21 @@ pub struct TaskRecord {
     /// Linux cgroup `cpu.stat` `throttled_usec` when the task ran in a slice/scope (stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throttled_usec: Option<u64>,
+    /// Observed container peak memory (MB) when measurable (Linux sliced: slice peak minus client
+    /// scope peak; absent on macOS and unsliced runs). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_peak_mb: Option<u64>,
+    /// Max positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's
+    /// window (`None` for measured tasks, on macOS, or when no daemon cgroup is readable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_peak_mb: Option<u64>,
+    /// Max concurrent `--unmeasured` tasks sharing the Docker daemon during this task's window
+    /// (`1` = usable figure; `>1` = upper bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_shared: Option<usize>,
+    /// Baseline Linux Docker daemon cgroup memory (MB) at the start of this `--unmeasured` task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_base_mb: Option<u64>,
     pub exit: Option<i32>,
     pub oom: bool,
     pub clean: bool,
@@ -363,6 +397,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         container_mem_mb: t.want.container_mem_mb,
         container_mem_per_worker_mb: t.want.container_mem_per_worker_mb,
         container_mem_host_mb: t.cmem_host_mb,
+        container_mem_vm_mb: t.cmem_vm_mb,
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
@@ -383,6 +418,13 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
             .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms)),
         peak_mc: t.reported_peak_mc.or(t.peak_mc_observed),
         throttled_usec: t.reported_throttled_usec,
+        container_peak_mb: t.reported_container_peak_mb,
+        daemon_peak_mb: t.want.unmeasured.then_some(t.daemon_peak_mb).flatten(),
+        daemon_shared: (t.want.unmeasured && t.daemon_peak_mb.is_some())
+            .then_some(t.daemon_shared_max.max(1)),
+        daemon_base_mb: (t.want.unmeasured && t.daemon_peak_mb.is_some())
+            .then_some(t.daemon_base_mb)
+            .flatten(),
         exit: t.exit_rc,
         oom: t.oom,
         clean: t.done,
@@ -428,7 +470,19 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         cores_outside: (w.machine.busy_cores - w.machine.ours_cores).max(0.0),
         cores_yielding: w.machine.yielding_cores,
         cores_competing_ema: w.machine.competing_ema,
-        mem_budget_mb: w.config.mem_budget_mb,
+        mem_budget_mb: w.host_mem_budget_mb(),
+        mem_budget_base_mb: w
+            .machine
+            .container_vm_mem_mb
+            .is_some()
+            .then_some(w.config.mem_budget_mb),
+        mem_budget_explicit: w.config.mem_budget_explicit.then_some(true),
+        mem_phys_mb: w
+            .machine
+            .container_vm_mem_mb
+            .is_some()
+            .then_some(w.config.mem_phys_mb)
+            .flatten(),
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
         container_budget_mb,
@@ -649,7 +703,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         outside: w.machine.outside_ema,
         competing: Some(w.machine.competing_ema),
         used: used_cpus,
-        mem_budget: w.config.mem_budget_mb,
+        mem_budget: w.host_mem_budget_mb(),
         mem_reserved: w.reserved_mem_mb(),
         mem_avail: w.machine.mem_avail_mb,
         mem_ceiling_cgroup: w
@@ -725,7 +779,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         cpus_outside: finite(w.machine.outside_ema),
         cpus_competing: finite(w.machine.competing_ema),
         cores_busy: finite(w.machine.busy_cores),
-        mem_budget_mb: w.config.mem_budget_mb,
+        mem_budget_mb: w.host_mem_budget_mb(),
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
         mem_ceiling_cgroup: w
@@ -774,7 +828,7 @@ pub fn format_status_text(w: &WorldState) -> String {
         active_tasks,
         waiting_tasks,
         w.reserved_mem_mb(),
-        w.config.mem_budget_mb,
+        w.host_mem_budget_mb(),
         container,
         if w.config.supervised {
             " supervised=1"
@@ -813,6 +867,8 @@ pub fn project_effects(
                 reserve: w.config.reserve,
                 baseline: w.config.baseline,
                 mem_budget_mb: w.config.mem_budget_mb,
+                mem_phys_mb: w.config.mem_phys_mb,
+                mem_budget_explicit: w.config.mem_budget_explicit.then_some(true),
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
                 container_budget_mb,
@@ -828,6 +884,20 @@ pub fn project_effects(
                 band: w.config.band,
                 ema_alpha: w.config.ema_alpha,
             })),
+        });
+    }
+
+    if w.config.mem_budget_explicit
+        && !w.explicit_budget_vm_warned
+        && let Some(vm_mb) = w.machine.container_vm_mem_mb
+        && vm_mb >= w.config.mem_budget_mb
+    {
+        w.explicit_budget_vm_warned = true;
+        effects.push(Effect::Warn {
+            line: format!(
+                "nicely: warning: Docker VM RAM ({vm_mb} MB) >= explicit --mem-budget ({} MB); keeping explicit budget as declared",
+                w.config.mem_budget_mb
+            ),
         });
     }
 
@@ -848,6 +918,12 @@ pub fn project_effects(
     // 2. Immediate teardown/cancellation effects from Layer 2.
     if let Some(op) = delta.probe_container_vm {
         effects.push(Effect::ProbeContainerVm { op });
+    }
+    for &(conn, peak_mb, shared) in &delta.daemon_stats {
+        effects.push(Effect::Send {
+            conn,
+            frame: ServerFrame::DaemonStats { peak_mb, shared },
+        });
     }
     for &lease in &delta.immediate_cancel_takers {
         effects.push(Effect::CancelTaker { lease });
@@ -958,6 +1034,7 @@ pub fn project_effects(
                 cpus: gt.grant.cpus,
                 mem_mb: gt.grant.mem,
                 cmem_host_mb: gt.cmem_host_mb,
+                cmem_vm_mb: gt.cmem_vm_mb,
                 alone: gt.alone,
                 asked_client_mb: gt.asked_client_mb,
                 mem_ceiling_mb: w.machine.mem_ceiling_mb.filter(|&c| c > 0),
@@ -980,6 +1057,9 @@ pub fn project_effects(
         });
         if gt.cmem_host_mb > 0 {
             ev["cmem_host"] = gt.cmem_host_mb.into();
+        }
+        if gt.cmem_vm_mb > 0 {
+            ev["cmem_vm"] = gt.cmem_vm_mb.into();
         }
         if gt.alone.is_some() {
             ev["alone"] = true.into();
@@ -1124,6 +1204,7 @@ pub fn project_effects(
             let roots = w.sample_roots();
             let root_ids: Vec<OwnerId> = roots.iter().map(|r| r.id).collect();
             let run_pids: Vec<RunId> = w.runs.values().map(|r| r.id.clone()).collect();
+            let sample_daemon_mem = w.has_running_unmeasured_task();
             let op = w.alloc_op();
             w.last_sample_op = Some(op);
             w.pending_ops
@@ -1132,6 +1213,7 @@ pub fn project_effects(
                 op,
                 snapshot_roots: roots,
                 run_pids,
+                sample_daemon_mem,
             });
         }
 
@@ -1329,6 +1411,7 @@ mod tests {
                 thread: thread.map(str::to_string),
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
+                unmeasured: false,
             },
             arrival_mono_ms,
             arrival_wall_ms: 1_700_000_000_000,
@@ -1353,6 +1436,10 @@ mod tests {
             peak_mc_observed: None,
             reported_peak_mc: None,
             reported_throttled_usec: None,
+            reported_container_peak_mb: None,
+            daemon_base_mb: None,
+            daemon_peak_mb: None,
+            daemon_shared_max: 0,
             wait: WaitSplitMs::default(),
             last_blocked: None,
             past_head: None,
@@ -1536,6 +1623,7 @@ mod tests {
                         mem_avail_mb: 6_000,
                         mem_ceiling_mb: Some(16_384),
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1595,6 +1683,7 @@ mod tests {
                         mem_avail_mb: 25_000,
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1740,6 +1829,7 @@ mod tests {
                         mem_avail_mb: 16_000,
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
+                        daemon_mem_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
