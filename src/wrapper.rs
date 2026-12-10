@@ -350,7 +350,7 @@ const REPEATED_SIZING_FLAGS: &[&str] = &[
 
 pub fn main(args: &[String], nproc: usize) -> i32 {
     if let Err((flag, first, second)) =
-        crate::cli::check_duplicate_flags(args, REPEATED_SIZING_FLAGS, &[])
+        crate::cli::check_duplicate_flags::<TaskOptions>(args, REPEATED_SIZING_FLAGS)
     {
         eprintln!("nicely: {flag} given more than once ({first:?} and {second:?})");
         return 64;

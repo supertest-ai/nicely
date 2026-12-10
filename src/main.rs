@@ -881,7 +881,7 @@ fn main() {
         Some("run") => {
             let machine_cpus = machine::from_env().ok().flatten().map_or(nproc, |m| m.cpus);
             if let Err((flag, first, second)) =
-                cli::check_duplicate_flags(&args[1..], &["--class"], &["-n"])
+                cli::check_duplicate_flags::<cli::RunOptions>(&args[1..], &["--class"])
             {
                 eprintln!("nicely run: {flag} given more than once ({first:?} and {second:?})");
                 exit(64);

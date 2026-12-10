@@ -442,7 +442,7 @@ fn bench_class_reaches_task_events_and_rejects_invalid_class() {
 }
 
 #[test]
-fn bench_repeated_sizing_flags_exit_64_and_name_both_values() {
+fn bench_repeated_flags_exit_64_and_name_both_values() {
     let cases: &[(&str, &str, &str, &[&str])] = &[
         ("--key", "alpha", "beta", &[]),
         ("--mem", "500M", "1G", &["--key", "k"]),

@@ -90,15 +90,34 @@ fn charge_rule(value: &str) -> Result<ChargeRule, &'static str> {
     }
 }
 
-/// Checks `args` (up to the first `"--"`) for any repeated option in `checked_flags`.
-/// `other_value_flags` lists any other value-taking options on the command so their values are
-/// skipped rather than mistaken for flags. Returns `Err((flag, first, second))` on the first
-/// duplicate found, preserving the raw values from argv. Boolean flags stay idempotent.
-pub(crate) fn check_duplicate_flags<'a>(
+/// Checks `args` (up to the first `"--"`) for any repeated option in `checked_flags`, skipping
+/// values of all other value-taking options declared on `T`. Returns `Err((flag, first, second))`
+/// on the first duplicate found, preserving the raw values from argv. Boolean flags stay
+/// idempotent.
+pub(crate) fn check_duplicate_flags<'a, T: clap::CommandFactory>(
     args: &'a [String],
     checked_flags: &[&'static str],
-    other_value_flags: &[&str],
 ) -> Result<(), (&'static str, &'a str, &'a str)> {
+    let cmd = T::command();
+    let mut other_value_flags: Vec<String> = Vec::new();
+    for opt in cmd.get_arguments() {
+        if !opt.get_action().takes_values() {
+            continue;
+        }
+        if let Some(long) = opt.get_long() {
+            let full = format!("--{long}");
+            if !checked_flags.contains(&full.as_str()) {
+                other_value_flags.push(full);
+            }
+        }
+        if let Some(short) = opt.get_short() {
+            let full = format!("-{short}");
+            if !checked_flags.contains(&full.as_str()) {
+                other_value_flags.push(full);
+            }
+        }
+    }
+
     let mut seen: std::collections::HashMap<&'static str, &'a str> =
         std::collections::HashMap::new();
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
@@ -125,7 +144,7 @@ pub(crate) fn check_duplicate_flags<'a>(
                 i += 2;
                 continue;
             }
-        } else if other_value_flags.contains(&arg) && i + 1 < end {
+        } else if other_value_flags.iter().any(|f| f == arg) && i + 1 < end {
             i += 2;
             continue;
         }
