@@ -1532,3 +1532,373 @@ fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
         "{rep_in}"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn linux_has_user_slice_memory_stat() -> bool {
+    let uid = unsafe { libc::getuid() };
+    let subtree = format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.subtree_control"
+    );
+    let delegated =
+        fs::read_to_string(&subtree).is_ok_and(|s| s.split_whitespace().any(|c| c == "memory"));
+    if !delegated {
+        return false;
+    }
+    let has_tool = |name: &str| {
+        Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    has_tool("systemd-run") && has_tool("busctl") && has_tool("python3")
+}
+
+#[cfg(target_os = "linux")]
+fn find_non_tmpfs_dir(preferred: &std::path::Path) -> Option<PathBuf> {
+    const TMPFS_MAGIC: i64 = 0x01021994;
+    let is_disk = |dir: &std::path::Path| -> bool {
+        let Ok(cpath) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::statfs(cpath.as_ptr(), &raw mut st) == 0 && (st.f_type as i64) != TMPFS_MAGIC
+        }
+    };
+    for cand in [preferred, std::path::Path::new("/var/tmp")] {
+        if cand.is_dir() && is_disk(cand) {
+            return Some(cand.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excluding_page_cache() {
+    if !linux_has_user_slice_memory_stat() {
+        eprintln!("skipping: systemd user slice memory controller delegation unavailable");
+        return;
+    }
+
+    let e = Env::new("slicenr", &["--pool", "4", "--mem-budget", "8000"]);
+    let wait_running = |e: &Env, key: &str, pred: &dyn Fn(&serde_json::Value) -> bool| {
+        until(20, &format!("running task {key} sample"), || {
+            let st = e.status();
+            st["running"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|t| t["task"] == key))
+                .is_some_and(pred)
+        });
+    };
+
+    // 1. Anon allocation (80 MiB): shows up in live status, 1 s inputs trace, and task peak.
+    let stop_anon = e.dir.join("stop-anon");
+    let mut c_anon = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            "anon-alloc",
+            "--",
+            "python3",
+            "-c",
+            "import os, sys, time\n\
+             b = bytearray(80 * 1024 * 1024)\n\
+             for i in range(0, len(b), 4096): b[i] = 1\n\
+             while not os.path.exists(sys.argv[1]): time.sleep(0.05)\n",
+            stop_anon.to_str().unwrap(),
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    wait_running(&e, "anon-alloc", &|t| {
+        t["slice_nonreclaimable_current_mb"]
+            .as_u64()
+            .is_some_and(|mb| mb >= 60)
+    });
+    let st_anon = e.status();
+    assert!(
+        st_anon["mem_ours_nonreclaimable_mb"]
+            .as_u64()
+            .is_some_and(|mb| mb >= 60),
+        "expected mem_ours_nonreclaimable_mb >= 60 while anon task runs: {st_anon}"
+    );
+    fs::write(&stop_anon, b"go").unwrap();
+    assert!(c_anon.wait().unwrap().success());
+    let rec_anon = e.task("anon-alloc");
+    let anon_nr_peak = rec_anon["slice_nonreclaimable_peak_mb"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            panic!("expected slice_nonreclaimable_peak_mb on anon task: {rec_anon}")
+        });
+    assert!(
+        anon_nr_peak >= 60,
+        "expected slice_nonreclaimable_peak_mb >= 60 for 80 MiB anon task, got {anon_nr_peak}: {rec_anon}"
+    );
+    let anon_total_peak = rec_anon["peak_mb"].as_u64().unwrap();
+    assert!(
+        anon_total_peak + 4 >= anon_nr_peak,
+        "peak_mb ({anon_total_peak}) should be at least slice_nonreclaimable_peak_mb ({anon_nr_peak})"
+    );
+
+    // 2. Shared anonymous / shmem allocation (64 MiB): counted in cgroup `file` rather than `anon`,
+    //    yet still non-reclaimable under MemorySwapMax=0 and therefore included.
+    let stop_shmem = e.dir.join("stop-shmem");
+    let mut c_shmem = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            "shmem-alloc",
+            "--",
+            "python3",
+            "-c",
+            "import mmap, os, sys, time\n\
+             n = 64 * 1024 * 1024\n\
+             m = mmap.mmap(-1, n, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS)\n\
+             chunk = b'\\x01' * (1024 * 1024)\n\
+             for off in range(0, n, len(chunk)): m[off:off+len(chunk)] = chunk\n\
+             while not os.path.exists(sys.argv[1]): time.sleep(0.05)\n",
+            stop_shmem.to_str().unwrap(),
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    wait_running(&e, "shmem-alloc", &|t| {
+        t["slice_nonreclaimable_current_mb"]
+            .as_u64()
+            .is_some_and(|mb| mb >= 48)
+    });
+    fs::write(&stop_shmem, b"go").unwrap();
+    assert!(c_shmem.wait().unwrap().success());
+    let rec_shmem = e.task("shmem-alloc");
+    let shmem_nr_peak = rec_shmem["slice_nonreclaimable_peak_mb"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            panic!("expected slice_nonreclaimable_peak_mb on shmem task: {rec_shmem}")
+        });
+    assert!(
+        shmem_nr_peak >= 48,
+        "expected slice_nonreclaimable_peak_mb >= 48 for 64 MiB shmem task, got {shmem_nr_peak}: {rec_shmem}"
+    );
+
+    // 3. In-slice sibling unit launched via $NICELY_CGROUP_PARENT (simulating an in-slice container
+    //    outside CMD's /proc process tree): slice memory.stat catches it while /proc RSS misses it.
+    let stop_sib = e.dir.join("stop-sib");
+    let sib_script = e.dir.join("sib_alloc.py");
+    fs::write(
+        &sib_script,
+        "import os, sys, time\n\
+         b = bytearray(64 * 1024 * 1024)\n\
+         for i in range(0, len(b), 4096): b[i] = 2\n\
+         while not os.path.exists(sys.argv[1]): time.sleep(0.05)\n",
+    )
+    .unwrap();
+    let mut c_sib = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            "sibling-in-slice",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus \
+                 exec systemd-run --user -q --wait --slice=\"$NICELY_CGROUP_PARENT\" -- \
+                 python3 {} {}",
+                sib_script.display(),
+                stop_sib.display()
+            ),
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    wait_running(&e, "sibling-in-slice", &|t| {
+        t["slice_nonreclaimable_current_mb"]
+            .as_u64()
+            .is_some_and(|mb| mb >= 48)
+    });
+    let st_sib = e.status();
+    let sib_view = st_sib["running"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task"] == "sibling-in-slice")
+        .unwrap();
+    let proc_rss_mb = sib_view["current_mb"].as_u64().unwrap_or(0);
+    let slice_nr_mb = sib_view["slice_nonreclaimable_current_mb"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        slice_nr_mb >= proc_rss_mb + 32,
+        "expected slice_nonreclaimable_current_mb ({slice_nr_mb}) to capture in-slice sibling \
+         beyond /proc RSS ({proc_rss_mb}): {sib_view}"
+    );
+    fs::write(&stop_sib, b"go").unwrap();
+    assert!(c_sib.wait().unwrap().success());
+    let rec_sib = e.task("sibling-in-slice");
+    assert!(
+        rec_sib["slice_nonreclaimable_peak_mb"]
+            .as_u64()
+            .is_some_and(|mb| mb >= 48),
+        "expected slice_nonreclaimable_peak_mb >= 48 for sibling-in-slice: {rec_sib}"
+    );
+
+    // 4. Page cache read/write on a non-tmpfs filesystem (96 MiB): inflates memory.peak (peak_mb)
+    //    but must NOT inflate slice_nonreclaimable_peak_mb.
+    if let Some(disk_dir) = find_non_tmpfs_dir(&e.dir) {
+        let cache_file = disk_dir.join(format!("nicely-pagecache-{}.bin", std::process::id()));
+        let stop_cache = e.dir.join("stop-cache");
+        let ready_cache = e.dir.join("ready-cache");
+        let mut c_cache = e
+            .nicely(&[
+                "--cpus",
+                "1",
+                "--key",
+                "pagecache-io",
+                "--",
+                "python3",
+                "-c",
+                concat!(
+                    "import os, sys, time\n",
+                    "path, ready, stop = sys.argv[1], sys.argv[2], sys.argv[3]\n",
+                    "buf = bytes(range(256)) * 4096\n",
+                    "with open(path, 'wb') as f:\n",
+                    "    for _ in range(96): f.write(buf)\n",
+                    "    f.flush()\n",
+                    "with open(path, 'rb') as f:\n",
+                    "    while f.read(1024 * 1024): pass\n",
+                    "open(ready, 'w').write('ok')\n",
+                    "while not os.path.exists(stop): time.sleep(0.05)\n",
+                ),
+                cache_file.to_str().unwrap(),
+                ready_cache.to_str().unwrap(),
+                stop_cache.to_str().unwrap(),
+            ])
+            .env("NICELY_CGROUP", "1")
+            .spawn()
+            .unwrap();
+        until(20, "pagecache task populated file cache", || {
+            ready_cache.exists()
+        });
+        wait_running(&e, "pagecache-io", &|t| {
+            t["slice_nonreclaimable_current_mb"].is_u64()
+        });
+        fs::write(&stop_cache, b"go").unwrap();
+        let cache_ok = c_cache.wait().unwrap().success();
+        let _ = fs::remove_file(&cache_file);
+        assert!(cache_ok);
+        let rec_cache = e.task("pagecache-io");
+        let cache_total_peak = rec_cache["peak_mb"].as_u64().unwrap();
+        let cache_nr_peak = rec_cache["slice_nonreclaimable_peak_mb"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                panic!("expected slice_nonreclaimable_peak_mb on pagecache task: {rec_cache}")
+            });
+        assert!(
+            cache_total_peak >= 70,
+            "expected 96 MiB file I/O to charge page cache to memory.peak (got {cache_total_peak}): {rec_cache}"
+        );
+        assert!(
+            cache_nr_peak + 40 <= cache_total_peak,
+            "page cache must not count as non-reclaimable: slice_nonreclaimable_peak_mb={cache_nr_peak} vs peak_mb={cache_total_peak}: {rec_cache}"
+        );
+    }
+
+    // 5. Unsliced task (NICELY_CGROUP=0): slice_nonreclaimable fields must be omitted, never 0.
+    let stop_nocg = e.dir.join("stop-nocg");
+    let mut c_nocg = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            "unsliced-task",
+            "--",
+            "python3",
+            "-c",
+            "import os, sys, time\n\
+             b = bytearray(32 * 1024 * 1024)\n\
+             for i in range(0, len(b), 4096): b[i] = 3\n\
+             while not os.path.exists(sys.argv[1]): time.sleep(0.05)\n",
+            stop_nocg.to_str().unwrap(),
+        ])
+        .env("NICELY_CGROUP", "0")
+        .spawn()
+        .unwrap();
+    wait_running(&e, "unsliced-task", &|t| t["current_mb"].is_u64());
+    let st_nocg = e.status();
+    let nocg_view = st_nocg["running"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task"] == "unsliced-task")
+        .unwrap();
+    assert!(
+        nocg_view.get("slice_nonreclaimable_current_mb").is_none(),
+        "unsliced task must omit slice_nonreclaimable_current_mb: {nocg_view}"
+    );
+    assert!(
+        nocg_view.get("slice_nonreclaimable_peak_mb").is_none(),
+        "unsliced task must omit slice_nonreclaimable_peak_mb: {nocg_view}"
+    );
+    fs::write(&stop_nocg, b"go").unwrap();
+    assert!(c_nocg.wait().unwrap().success());
+    let rec_nocg = e.task("unsliced-task");
+    assert!(
+        rec_nocg.get("slice_nonreclaimable_peak_mb").is_none(),
+        "unsliced task record must omit slice_nonreclaimable_peak_mb: {rec_nocg}"
+    );
+
+    // 6. Verify 1 s inputs-*.jsonl contains slice_nonreclaimable_kb for the sliced tasks
+    //    and replays deterministically with zero invariant violations.
+    let inputs_file = fs::read_dir(e.dir.join("nicely"))
+        .unwrap()
+        .flatten()
+        .map(|ent| ent.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("inputs-") && n.ends_with(".jsonl"))
+        })
+        .expect("inputs trace file");
+    let mut saw_high_kb = false;
+    for line in fs::read_to_string(&inputs_file).unwrap().lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["kind"]["type"] == "sampled"
+            && let Some(roots) = v["kind"]["sample"]["per_root"].as_array()
+        {
+            for r in roots {
+                if r["slice_nonreclaimable_kb"]
+                    .as_u64()
+                    .is_some_and(|kb| kb >= 60 * 1024)
+                {
+                    saw_high_kb = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_high_kb,
+        "expected 1 s inputs trace to record slice_nonreclaimable_kb >= 60 MiB"
+    );
+
+    let replay_in = Command::new(NICELY)
+        .args(["replay"])
+        .arg(&inputs_file)
+        .output()
+        .unwrap();
+    assert!(
+        replay_in.status.success(),
+        "inputs replay failed: {}",
+        String::from_utf8_lossy(&replay_in.stderr)
+    );
+    let rep_in: serde_json::Value = serde_json::from_slice(&replay_in.stdout).unwrap();
+    assert_eq!(rep_in["deterministic"], true, "{rep_in}");
+    assert_eq!(
+        rep_in["invariant_violations"].as_array().map(Vec::len),
+        Some(0),
+        "{rep_in}"
+    );
+}
