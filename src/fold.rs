@@ -1075,4 +1075,35 @@ mod tests {
         assert!((rows[0].cause["mem"] - 0.75).abs() < 1e-9);
         assert!((rows[0].cause["cpu"] - 0.25).abs() < 1e-9);
     }
+
+    #[test]
+    fn prefers_daemon_anon_mb_over_daemon_mem_mb() {
+        let t0 = 5_000 * MINUTE_MS;
+        let mut fold = FoldState::unbounded();
+
+        // Minute 5000: only daemon_anon_mb set (live Linux server output).
+        let mut s0 = base_sample(t0, 1);
+        s0.daemon_anon_mb = Some(2_304);
+        fold.fold_record(&EventRecord::Sample(s0));
+
+        // Minute 5001: both daemon_anon_mb and daemon_mem_mb set; prefers non-reclaimable anon.
+        let mut s1 = base_sample(t0 + MINUTE_MS, 1);
+        s1.daemon_anon_mb = Some(1_152);
+        s1.daemon_mem_mb = Some(9_216);
+        fold.fold_record(&EventRecord::Sample(s1));
+
+        // Minute 5002: only legacy/synthetic daemon_mem_mb set; falls back to it.
+        let mut s2 = base_sample(t0 + 2 * MINUTE_MS, 1);
+        s2.daemon_mem_mb = Some(4_608);
+        fold.fold_record(&EventRecord::Sample(s2));
+
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].daemon_mem_mb, Some(2_304.0));
+        assert!((rows[0].mem_real - 2_304.0 / 18_432.0).abs() < 1e-9);
+        assert_eq!(rows[1].daemon_mem_mb, Some(1_152.0));
+        assert!((rows[1].mem_real - 1_152.0 / 18_432.0).abs() < 1e-9);
+        assert_eq!(rows[2].daemon_mem_mb, Some(4_608.0));
+        assert!((rows[2].mem_real - 4_608.0 / 18_432.0).abs() < 1e-9);
+    }
 }

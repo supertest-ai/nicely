@@ -657,9 +657,10 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
   minute had `queued > 0`; `any running` if mean `running > 0` or any non-nested `task` overlapped
   the minute). Nested tasks (`"parent"` set) are excluded so they are not double-counted against
   their parent's grant.
-- **In-slice and real memory:** when `sample` records carry measured `mem_ours_mb` or
-  `daemon_mem_mb` (optional fields not yet emitted by `nicely serve`), `nicely report` uses them;
-  when absent (all current and historical logs), it falls back to the sum of overlapping tasks'
+- **In-slice and real memory:** when `sample` records carry measured `mem_ours_mb` (optional, not
+  yet emitted by `nicely serve`) or `daemon_anon_mb` (emitted on Linux when a daemon cgroup is
+  readable; falling back to optional `daemon_mem_mb` when present), `nicely report` uses them;
+  when `mem_ours_mb` is absent, in-slice memory falls back to the sum of overlapping tasks'
   `peak_mb` (an upper bound, marked `"memory_source": "peak_sum_fallback"` in `--json`).
 - **Unreadable lines:** malformed or truncated JSON lines (for example after a crash) are skipped
   rather than aborting the report; a nonzero count is reported on stderr and in `--json`

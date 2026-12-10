@@ -676,6 +676,10 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // On macOS/BSD, accepted sockets inherit O_NONBLOCK from the non-blocking
+                    // listener; restore blocking mode so read_line waits for DONE instead of
+                    // returning WouldBlock immediately after GRANT.
+                    stream.set_nonblocking(false).unwrap();
                     let snap_line = snap_srv.clone();
                     std::thread::spawn(move || {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
