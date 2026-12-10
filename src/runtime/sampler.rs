@@ -1172,7 +1172,7 @@ fn linux_mem_scarce(
         || ceiling.is_some_and(|c| linux_host_mem_scarce(c.limit_mb, c.avail_mb))
 }
 
-/// Evaluates the Linux two-signal memory-pressure backstop and formats the `"psi N%"` label.
+/// Evaluates the Linux scarcity-gated memory-pressure backstop and formats the `"psi N%"` label.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn linux_mem_pressure_decision(
     host_psi_some10: Option<f64>,
@@ -1181,10 +1181,10 @@ pub(crate) fn linux_mem_pressure_decision(
     host_avail_mb: usize,
     ceiling: Option<CeilingSample>,
 ) -> (bool, String) {
-    let host_pressured = host_psi_some10.is_some_and(|v| v >= LINUX_PSI_MEM_THRESHOLD_PCT)
-        && linux_mem_scarce(host_total_mb, host_avail_mb, ceiling);
+    let scarce = linux_mem_scarce(host_total_mb, host_avail_mb, ceiling);
+    let host_pressured = host_psi_some10.is_some_and(|v| v >= LINUX_PSI_MEM_THRESHOLD_PCT);
     let scope_pressured = max_scope_psi_some10.is_some_and(|v| v >= LINUX_PSI_MEM_THRESHOLD_PCT);
-    let backstop = host_pressured || scope_pressured;
+    let backstop = scarce && (host_pressured || scope_pressured);
 
     let label = match (host_psi_some10, max_scope_psi_some10) {
         (Some(h), Some(s)) => format!("psi {:.2}%", h.max(s)),
