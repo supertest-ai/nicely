@@ -202,12 +202,10 @@ to pass unquoted:
 docker run $NICELY_CONTAINER_ARGS ...   # or docker create
 ```
 
-Every form ends with `--label=nicely.task=<id>`, a unique per-task 16-character lowercase hex
-identifier drawn from OS-seeded entropy (not a PID, so it never repeats across PID reuse or server
-restarts). The same `<id>` is exported as `NICELY_TASK_ID` and sent to the server on `WANT` so live
-tasks (`nicely status --json` `running[]`/`queue[]` `task_id` and `nicely top`'s detail modal) and
-completed records ([`events-YYYY-MM.jsonl`](analysis.md#task-one-per-task-when-it-ends) `task_id`)
-correlate directly with container labels.
+Every form ends with `--label=nicely.task=<id>`, the task's 16-character lowercase hex ID. The same
+`<id>` is `NICELY_TASK_ID`, `task_id` in `nicely status --json` (`running[]`/`queue[]`) and `nicely
+top`'s detail, and `task_id` in [`events-YYYY-MM.jsonl`](analysis.md#task-one-per-task-when-it-ends),
+so a container in `docker ps` maps to its task.
 
 - **Linux with a task slice:** `--cgroup-parent=nicely_<pid>.slice`. The slice holds the task's
   CPU limit (`CPUQuota`), its memory limit if it declared memory (`--mem`, `--mem-per-worker`,
@@ -633,7 +631,7 @@ copy into its prompt, without writing any files.
 | `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
-| `NICELY_TASK_ID` | Wrapper (nested), exported to `CMD` | Unique per-task ID matching `--label=nicely.task=<id>`, `nicely status --json` `task_id`, `nicely top` detail, and `events-*.jsonl` `task_id`; inherited by nested tasks and unset when ungoverned. |
+| `NICELY_TASK_ID` | Wrapper (nested), exported to `CMD` | The task's ID, as in `--label=nicely.task=<id>` (see `NICELY_CONTAINER_ARGS` above); inherited by nested tasks, unset when ungoverned. |
 | `NICELY_CGROUP_PARENT` | Exported to `CMD` (Linux) | The task's systemd slice (`nicely_<pid>.slice`), kept for compatibility and API callers (`HostConfig.CgroupParent`). Prefer `NICELY_CONTAINER_ARGS` in shell scripts. See "Docker and other daemons". |
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |

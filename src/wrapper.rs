@@ -511,10 +511,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             },
         }
     };
-    // Top-level governed tasks mint a unique per-task ID; nested tasks inherit a valid
-    // `NICELY_TASK_ID` from their parent (ignoring an invalid value and minting a fresh ID) so
-    // WANT, nested events (via NESTED), and container labels agree (nested tasks appear in events,
-    // not in status).
     let task_id = resolve_task_id(nested, std::env::var("NICELY_TASK_ID").ok().as_deref());
     let (stream, grant_reply) = match conn {
         Ok(mut s) => {
@@ -778,25 +774,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else if !nested {
         c.env_remove("NICELY_CGROUP_PARENT");
     }
-    if !nested {
-        if governed {
-            let cmem_for_cap = if container_mem_declared {
-                declared_cmem_at_grant.max(cap_cmem_host_mb).max(cmem_vm_mb)
-            } else {
-                0
-            };
-            let container_cap = container_cap_mb(cmem_for_cap, cap, grant_reply.mem_ceiling_mb);
-            c.env("NICELY_TASK_ID", &task_id);
-            c.env(
-                "NICELY_CONTAINER_ARGS",
-                container_args(sliced.then_some(slice.as_str()), container_cap, &task_id),
-            );
+    if !governed {
+        c.env_remove("NICELY_CONTAINER_ARGS");
+        c.env_remove("NICELY_TASK_ID");
+    } else if !nested {
+        let cmem_for_cap = if container_mem_declared {
+            declared_cmem_at_grant.max(cap_cmem_host_mb).max(cmem_vm_mb)
         } else {
-            c.env_remove("NICELY_CONTAINER_ARGS");
-            c.env_remove("NICELY_TASK_ID");
-        }
-    } else if governed {
-        // Keep a valid inherited NICELY_TASK_ID or replace an invalid one with the freshly minted ID.
+            0
+        };
+        let container_cap = container_cap_mb(cmem_for_cap, cap, grant_reply.mem_ceiling_mb);
+        c.env("NICELY_TASK_ID", &task_id);
+        c.env(
+            "NICELY_CONTAINER_ARGS",
+            container_args(sliced.then_some(slice.as_str()), container_cap, &task_id),
+        );
+    } else {
         c.env("NICELY_TASK_ID", &task_id);
     }
 
@@ -2342,8 +2335,7 @@ fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
 }
 
-/// A unique 16-character lowercase hex identifier for one governed task (`nicely.task=<id>`).
-/// Drawn from OS-seeded per-call entropy so it never repeats across PID reuse or server restarts.
+/// A fresh 16-character lowercase hex task ID (`nicely.task=<id>`), from OS-seeded entropy.
 fn new_task_id() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -2367,7 +2359,7 @@ fn resolve_task_id(nested: bool, inherited: Option<&str>) -> String {
 /// - With a task slice: `--cgroup-parent=<slice>`; the slice's limits and accounting then cover them.
 /// - Otherwise: `--memory`/`--memory-swap` at the declared cap, if any. No `--cpus`: dockerd rejects
 ///   one above its VM's CPU count, which the wrapper can't see.
-/// - Always carries `--label=nicely.task=<task_id>` (a unique per-task ID, not a PID).
+/// - Always carries `--label=nicely.task=<task_id>`.
 fn container_args(slice: Option<&str>, cap: usize, task_id: &str) -> String {
     let limits = match slice {
         Some(s) => format!("--cgroup-parent={s} "),
