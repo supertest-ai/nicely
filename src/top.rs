@@ -728,7 +728,8 @@ fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
         ));
     }
     if let Some(host) = app.host.as_deref() {
-        parts.push((2, vec![Span::styled(host.to_string(), dim())]));
+        // CI runners have 60+ column hostnames; clip so pid and args source still fit.
+        parts.push((2, vec![Span::styled(clip(host, 24), dim())]));
     }
     if let Some(pid) = app.server_pid {
         parts.push((3, vec![Span::styled(format!("pid {pid}"), dim())]));
@@ -2424,6 +2425,19 @@ mod tests {
             assert!(first.contains("orchestra"), "{raw}: {first}");
             assert!(first.contains("pid 27773"), "{raw}: {first}");
         }
+
+        // A CI-runner-length hostname is clipped, not allowed to push pid and args off the bar.
+        let mut long = fixture();
+        long.version = "0.10.0".into();
+        let host = "sat12-bq161-dae0b738-a0ca-4fd2-8220-8eea627a90b9-8E364FBBF442";
+        long.host = Some(host.into());
+        long.server_pid = Some(27773);
+        snap(&mut long).args_source = Some("config".into());
+        let wide = text_at(&long, 160, 24);
+        let first = wide.lines().next().unwrap();
+        assert!(first.contains("args config"), "{first}");
+        assert!(first.contains("pid 27773"), "{first}");
+        assert!(first.contains(&host[..12]), "{first}");
 
         // Absent from older servers: renders cleanly with no args tag.
         let mut old = fixture();
