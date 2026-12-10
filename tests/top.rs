@@ -222,3 +222,165 @@ fn top_without_a_server_says_so() {
         "{s}"
     );
 }
+
+#[test]
+fn top_without_tty_exits_2_without_panicking() {
+    let dir = PathBuf::from("/tmp").join(format!("lt-notty-{}", std::process::id()));
+    let out = Command::new(NICELY)
+        .arg("top")
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env_remove("NICELY_TEST_TOP")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {err}\nstdout: {stdout}"
+    );
+    assert!(
+        err.contains("--once") && err.contains("terminal"),
+        "expected helpful terminal message on stderr, got: {err}"
+    );
+    assert!(
+        !err.contains("panicked"),
+        "must not panic without a tty: {err}"
+    );
+    assert_eq!(err.lines().count(), 1, "expected one-line error: {err}");
+    assert!(stdout.is_empty(), "expected empty stdout, got: {stdout}");
+}
+
+#[test]
+fn top_once_renders_live_server_and_respects_size() {
+    let mut e = Env::new(
+        "once",
+        &[
+            "--pool",
+            "4",
+            "--mem-budget",
+            "4000",
+            "--reserve",
+            "0",
+            "--sched",
+            "group",
+        ],
+    );
+    e.task("feat/once", "web:e2e", "2");
+    until("web:e2e running", || len(&e.status()["running"]) == 1);
+
+    // Default size (no tty -> 160x40).
+    let out = e
+        .nicely(&["top", "--once"])
+        .env_remove("NICELY_TEST_TOP")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}\n{stdout}");
+    assert!(stdout.contains("web:e2e"), "task missing:\n{stdout}");
+    assert!(stdout.contains("CPU"), "header missing:\n{stdout}");
+    assert!(
+        stdout.lines().count() <= 40,
+        "default --once should fit within 40 rows:\n{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|l| l.chars().count() > 80),
+        "default --once without a tty should use wide 160-col layout:\n{stdout}"
+    );
+
+    // Explicit `--once 80x24` and `--once=80x24` respect the requested size.
+    for args in [
+        &["top", "--once", "80x24"][..],
+        &["top", "--once=80x24"][..],
+    ] {
+        let out = e
+            .nicely(args)
+            .env_remove("NICELY_TEST_TOP")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} stderr: {stderr}\n{stdout}"
+        );
+        assert!(
+            stdout.contains("web:e2e"),
+            "{args:?} task missing:\n{stdout}"
+        );
+        assert!(
+            stdout.lines().count() <= 24,
+            "{args:?} exceeded 24 rows ({}):\n{stdout}",
+            stdout.lines().count()
+        );
+        assert!(
+            stdout.lines().all(|l| l.chars().count() <= 80),
+            "{args:?} exceeded 80 columns:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn top_once_without_server_exits_1() {
+    let dir = PathBuf::from("/tmp").join(format!("lt-once-none-{}", std::process::id()));
+    let out = Command::new(NICELY)
+        .args(["top", "--once"])
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env_remove("NICELY_TEST_TOP")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}\n{stdout}");
+    assert!(
+        stdout.contains(&format!("no nicely server at {}", dir.join("s").display())),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn top_bad_size_and_unknown_args_exit_2() {
+    let dir = PathBuf::from("/tmp").join(format!("lt-bad-{}", std::process::id()));
+    for args in [
+        &["top", "--once", "bogus"][..],
+        &["top", "--once", "0x24"][..],
+        &["top", "--once", "80x0"][..],
+        &["top", "--once="][..],
+        &["top", "--once=80x24x1"][..],
+        &["top", "--unknown"][..],
+        &["top", "extra"][..],
+        &["top", "--"][..],
+    ] {
+        let out = Command::new(NICELY)
+            .args(args)
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env_remove("NICELY_TEST_TOP")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} should exit 2, got {:?}; stderr: {err}",
+            out.status.code()
+        );
+        assert!(!err.trim().is_empty(), "{args:?} printed no stderr");
+        assert!(!err.contains("panicked"), "{args:?} panicked: {err}");
+    }
+}

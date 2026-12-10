@@ -71,6 +71,17 @@ pub(crate) struct RunOptions {
     pub command: Vec<String>,
 }
 
+#[derive(Parser)]
+#[command(
+    no_binary_name = true,
+    args_override_self = true,
+    disable_help_flag = true
+)]
+pub(crate) struct TopOptions {
+    #[arg(long, value_name = "WxH", num_args = 0..=1)]
+    pub once: Option<Option<String>>,
+}
+
 pub(crate) use crate::bench_cli::BenchOptions;
 
 fn scheduler(value: &str) -> Result<SchedMode, &'static str> {

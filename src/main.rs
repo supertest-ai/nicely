@@ -684,9 +684,14 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
+}
+
+fn top_usage() -> ! {
+    eprintln!("usage: nicely top [--once [WxH]]");
+    exit(2)
 }
 
 pub(crate) fn short_hostname() -> Option<String> {
@@ -703,6 +708,28 @@ pub(crate) fn short_hostname() -> Option<String> {
 
 fn should_handoff_top(my_ver: &str, server: &identity::Identity) -> bool {
     server.protocol != identity::PROTOCOL || identity::newer(&server.version, my_ver)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TopHandoff {
+    Stay,
+    Handoff,
+    ProtocolMismatch,
+}
+
+fn top_handoff(my_ver: &str, server: &identity::Identity, once: bool) -> TopHandoff {
+    if !should_handoff_top(my_ver, server) {
+        return TopHandoff::Stay;
+    }
+    if once {
+        if server.protocol == identity::PROTOCOL {
+            TopHandoff::Stay
+        } else {
+            TopHandoff::ProtocolMismatch
+        }
+    } else {
+        TopHandoff::Handoff
+    }
 }
 
 fn main() {
@@ -895,19 +922,51 @@ fn main() {
         }
         // The server's own binary reads its state: it speaks that server's protocol.
         // For `top`, stay in the newer binary when the server speaks the same protocol so UI
-        // improvements work even while an older server is still busy.
+        // improvements work even while an older server is still busy. With `--once`, never hand
+        // off to another binary (older binaries don't know `--once`): stay when the protocol
+        // matches and fail clearly on a protocol mismatch.
         Some("status")
             if std::env::var_os("NICELY_HANDOFF").is_none()
                 && let Some(id) = wrapper::other_server(&sock_path()) =>
         {
             exit(wrapper::exec_server_binary(&id))
         }
-        Some("top")
+        Some("top") => {
+            if args[1..].iter().any(|arg| arg == "--") {
+                top_usage();
+            }
+            let options =
+                cli::TopOptions::try_parse_from(&args[1..]).unwrap_or_else(|_| top_usage());
+            let once = match options.once {
+                None => None,
+                Some(None) => Some(None),
+                Some(Some(raw)) => match top::parse_size(&raw) {
+                    Some(dims) => Some(Some(dims)),
+                    None => {
+                        eprintln!("nicely top: invalid size {raw:?}; expected WxH (e.g. 80x24)");
+                        exit(2);
+                    }
+                },
+            };
             if std::env::var_os("NICELY_HANDOFF").is_none()
                 && let Some(id) = wrapper::other_server(&sock_path())
-                && should_handoff_top(&identity::current_version(), &id) =>
-        {
-            exit(wrapper::exec_server_binary(&id))
+            {
+                match top_handoff(&identity::current_version(), &id, once.is_some()) {
+                    TopHandoff::Stay => {}
+                    TopHandoff::Handoff => exit(wrapper::exec_server_binary(&id)),
+                    TopHandoff::ProtocolMismatch => {
+                        eprintln!(
+                            "nicely top: server (pid {}, nicely {}) speaks protocol {} (this binary speaks {}); cannot run --once against it",
+                            id.pid,
+                            id.version,
+                            id.protocol,
+                            identity::PROTOCOL
+                        );
+                        exit(76);
+                    }
+                }
+            }
+            exit(top::main(once));
         }
         Some("status") if args.get(1).map(String::as_str) == Some("--json") => {
             let mut s = connect();
@@ -939,7 +998,6 @@ fn main() {
                 }
             }
         }
-        Some("top") => exit(top::main()),
         // For a supervisor: never hands off, whatever serves the socket, and whether or not
         // this user governs; a server must be there for the status endpoint either way.
         Some("ensure") if args.len() == 1 => exit(wrapper::ensure(&sock_path())),

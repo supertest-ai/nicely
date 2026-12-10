@@ -84,6 +84,21 @@ impl Env {
         fs::write(self.dir.join("nicely/server.json"), id.to_string()).unwrap();
     }
 
+    /// Rewrites a JSON field in both per-socket and legacy identity files.
+    fn pretend_both(&self, field: &str, value: serde_json::Value) {
+        for p in [
+            self.dir.join("s.identity.json"),
+            self.dir.join("nicely/server.json"),
+        ] {
+            if let Ok(raw) = fs::read_to_string(&p)
+                && let Ok(mut id) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                id[field] = value.clone();
+                fs::write(&p, id.to_string()).unwrap();
+            }
+        }
+    }
+
     fn server_pid(&self) -> i32 {
         self.server.as_ref().unwrap().id() as i32
     }
@@ -392,10 +407,51 @@ fn status_and_top_handoff_respect_version_and_protocol() {
         "title bar should surface older server version:\n{out}"
     );
 
-    // When the running server is newer than `top`, `top` still hands off to the server's binary.
+    // When the running server is newer than `top`, interactive `top` still hands off to the
+    // server's binary, whereas `top --once` stays in this binary on the same protocol.
     e.pretend("version", "99.0.0");
     let out = ok(&e.nicely(Path::new(NICELY), &["top"]).output().unwrap());
     assert_eq!(out, "server binary: top 1");
+
+    let once_newer = ok(&e
+        .nicely(Path::new(NICELY), &["top", "--once", "120x24"])
+        .output()
+        .unwrap());
+    assert!(
+        !once_newer.contains("server binary:"),
+        "top --once must stay in this binary on the same protocol:\n{once_newer}"
+    );
+    assert!(
+        once_newer.contains("server v99.0.0"),
+        "title bar should show server version:\n{once_newer}"
+    );
+
+    // When the server speaks another protocol, `top --once` does not hand off and prints a
+    // clear one-line error.
+    e.pretend_both("protocol", serde_json::json!(99));
+    let mismatch = e
+        .nicely(Path::new(NICELY), &["top", "--once"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&mismatch.stdout);
+    let stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        !mismatch.status.success(),
+        "protocol mismatch must fail; stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("server binary:"),
+        "top --once must not hand off on protocol mismatch:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("protocol 99") && stderr.contains("--once"),
+        "expected clear protocol mismatch error on stderr, got: {stderr}"
+    );
+    assert_eq!(
+        stderr.lines().count(),
+        1,
+        "expected one-line error on stderr: {stderr}"
+    );
 }
 
 #[test]

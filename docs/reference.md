@@ -314,11 +314,18 @@ socket, and never owns it.
 
 ## Watching and status
 
-### `nicely top`
+### `nicely top [--once [WxH]]`
 
 Live terminal UI connected to the server's `WATCH` stream (reconnects every second if the server is
 restarting or not yet up). Sections adapt to terminal width and height, and colours use the
 terminal's named palette so light and dark themes both read cleanly.
+
+- **Interactive mode (`nicely top`):** requires a terminal on both stdin and stdout. If either is
+  not a terminal, `nicely top` prints a one-line error to stderr and exits `2`.
+- **One-shot mode (`nicely top --once [WxH]`):** renders one plain-text frame to stdout (using the
+  second snapshot so recent events are included) and exits `0`, or `1` if the server is down. `WxH`
+  defaults to the stdout terminal size when stdout is a terminal, otherwise `160x40`. Unknown
+  arguments or invalid sizes print a message to stderr and exit `2`.
 
 | Key | Action |
 |---|---|
@@ -338,6 +345,8 @@ terminal's named palette so light and dark themes both read cleanly.
 if it differs, so it always speaks the running server's exact format. `nicely top` hands off only on
 a protocol mismatch or when the running server is newer than `nicely top`, so a newer `nicely top`
 keeps its UI features against a busy older server and flags the server version in the title bar.
+With `--once`, `nicely top` stays in this binary whenever the protocol matches, and prints a
+one-line error (exiting `76`) if the server speaks another protocol.
 
 - **`nicely status`** prints one line from the server plus this shell's governing state:
 
@@ -628,12 +637,13 @@ copy into its prompt, without writing any files.
 | Code | Meaning |
 |---|---|
 | `0` | Success (or wrapped command exited `0`). |
-| `1` | `nicely ensure` could not start a server (or, supervised, found none), or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
+| `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
+| `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `69` | Host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
-| `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call). |
+| `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call), or `nicely top --once` saw a protocol mismatch. |
 | `127` | Wrapped command could not be executed or spawned. |
 | `128 + sig` | Command terminated by signal `sig` (memory cap kills exit `137` if the command returned `0`, otherwise preserve its nonzero exit code). |
 
