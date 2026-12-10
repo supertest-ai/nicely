@@ -96,7 +96,7 @@ pub enum Effect {
 
 /// Strongly typed records written to monthly `events-YYYY-MM.jsonl`.
 /// Every `#45` field is always present (explicitly `null` when unknown), enforced by the compiler.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventRecord {
     ServerStart(ServerStartRecord),
@@ -107,6 +107,60 @@ pub enum EventRecord {
     /// Normalized nested task record: always serializes with `"kind": "task"` and `"parent"`!
     #[serde(untagged)]
     NestedTask(NestedTaskLine),
+}
+
+impl<'de> Deserialize<'de> for EventRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        let kind = val
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+        match kind {
+            "server_start" => serde_json::from_value(val)
+                .map(Self::ServerStart)
+                .map_err(serde::de::Error::custom),
+            "run_start" => serde_json::from_value(val)
+                .map(Self::RunStart)
+                .map_err(serde::de::Error::custom),
+            "run_finish" => serde_json::from_value(val)
+                .map(Self::RunFinish)
+                .map_err(serde::de::Error::custom),
+            "sample" => serde_json::from_value(val)
+                .map(Self::Sample)
+                .map_err(serde::de::Error::custom),
+            "task" => {
+                let is_nested = match val.get("parent") {
+                    Some(serde_json::Value::String(s)) => !s.is_empty(),
+                    Some(serde_json::Value::Null) | None => false,
+                    Some(_) => true,
+                };
+                if is_nested {
+                    serde_json::from_value(val)
+                        .map(Self::NestedTask)
+                        .map_err(serde::de::Error::custom)
+                } else {
+                    let ran_absent = val.get("ran").is_none();
+                    let mut task: TaskRecord =
+                        serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                    if ran_absent
+                        && task.start_ms.is_some_and(|s| s > 0)
+                        && task.duration_ms.is_some_and(|d| d > 0)
+                    {
+                        task.ran = true;
+                    }
+                    Ok(Self::Task(Box::new(task)))
+                }
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["server_start", "run_start", "run_finish", "sample", "task"],
+            )),
+        }
+    }
 }
 
 impl EventRecord {
@@ -122,26 +176,7 @@ impl EventRecord {
     }
 
     /// Parse one JSONL line from `events-YYYY-MM.jsonl`.
-    ///
-    /// Nested task records serialize with `"kind": "task"` plus a non-empty `"parent"` field;
-    /// derived `Deserialize` on internally tagged `EventRecord` would route them to
-    /// `EventRecord::Task` and drop `"parent"`. Routing `"parent"` lines to `NestedTask`
-    /// preserves the distinction without changing the log format.
     pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
-        if line.contains("\"parent\"") {
-            let val: serde_json::Value = serde_json::from_str(line)?;
-            let is_nested = val.get("kind").and_then(|v| v.as_str()) == Some("task")
-                && match val.get("parent") {
-                    Some(serde_json::Value::String(s)) => !s.is_empty(),
-                    Some(serde_json::Value::Null) | None => false,
-                    Some(_) => true,
-                };
-            if is_nested {
-                let nested: NestedTaskLine = serde_json::from_value(val)?;
-                return Ok(Self::NestedTask(nested));
-            }
-            return serde_json::from_value(val);
-        }
         serde_json::from_str(line)
     }
 }
@@ -149,19 +184,28 @@ impl EventRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServerStartRecord {
     pub t: u64,
+    #[serde(default)]
     pub version: String,
+    #[serde(default)]
     pub protocol: u32,
+    #[serde(default)]
     pub pid: u32,
+    #[serde(default)]
     pub sched: String,
+    #[serde(default)]
     pub charge_rule: ChargeRule,
+    #[serde(default)]
     pub feedback: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_aware_growth: Option<bool>,
     /// `Some(true)` for `nicely serve --supervised`, which never idle-exits whatever `idle_exit_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervised: Option<bool>,
+    #[serde(default)]
     pub reserve: usize,
+    #[serde(default)]
     pub baseline: f64,
+    #[serde(default)]
     pub mem_budget_mb: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_phys_mb: Option<usize>,
@@ -180,53 +224,86 @@ pub struct ServerStartRecord {
     pub container_reserved_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
+    #[serde(default)]
     pub cpus_nominal: usize,
+    #[serde(default)]
     pub cpus_pool: usize,
+    #[serde(default)]
     pub pool_reason: String,
+    #[serde(default)]
     pub governed_share_floor: usize,
+    #[serde(default)]
     pub idle_exit_s: u64,
+    #[serde(default)]
     pub shrink_dwell: u32,
+    #[serde(default)]
     pub grow_dwell: u32,
+    #[serde(default)]
     pub band: usize,
+    #[serde(default)]
     pub ema_alpha: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunStartRecord {
     pub t: u64,
+    #[serde(default)]
     pub group: String,
+    #[serde(default)]
     pub run: String,
+    #[serde(default)]
     pub class: String,
+    #[serde(default)]
     pub thread: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunFinishRecord {
     pub t: u64,
+    #[serde(default)]
     pub group: String,
+    #[serde(default)]
     pub run: String,
+    #[serde(default)]
     pub class: String,
+    #[serde(default)]
     pub thread: Option<String>,
+    #[serde(default)]
     pub tasks: usize,
+    #[serde(default)]
     pub start_ms: u64,
+    #[serde(default)]
     pub finish_ms: u64,
+    #[serde(default)]
     pub duration_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SampleRecord {
     pub t: u64,
+    #[serde(default)]
     pub cpus_nominal: usize,
+    #[serde(default)]
     pub cpus_pool: usize,
+    #[serde(default)]
     pub cpus_granted: usize,
+    #[serde(default)]
     pub pool_target: usize,
+    #[serde(default)]
     pub pool_reason: String,
+    #[serde(default)]
     pub pool_dwell: u32,
+    #[serde(default)]
     pub cores_busy: f64,
+    #[serde(default)]
     pub cores_ours: f64,
+    #[serde(default)]
     pub cores_outside: f64,
+    #[serde(default)]
     pub cores_yielding: f64,
+    #[serde(default)]
     pub cores_competing_ema: f64,
+    #[serde(default)]
     pub mem_budget_mb: usize,
     /// Unadjusted base host memory budget (`config.mem_budget_mb`), emitted only when a container
     /// VM is present so logs that begin with a `sample` record can reconstruct the base budget.
@@ -236,14 +313,13 @@ pub struct SampleRecord {
     pub mem_budget_explicit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_phys_mb: Option<usize>,
+    #[serde(default)]
     pub mem_reserved_mb: usize,
+    #[serde(default)]
     pub mem_avail_mb: usize,
     /// Measured governed in-slice memory in use (MB), populated when available (omitted on older logs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ours_mb: Option<u64>,
-    /// Measured enclosing ceiling slice non-reclaimable memory in use (MB), when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mem_ceiling_used_mb: Option<u64>,
     /// Measured container daemon (e.g. `docker.service`) memory in use (MB), when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
@@ -253,11 +329,17 @@ pub struct SampleRecord {
     pub container_reserved_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
+    #[serde(default)]
     pub load1: f64,
+    #[serde(default)]
     pub psi_cpu_pct: Option<f64>,
+    #[serde(default)]
     pub pressure: String,
+    #[serde(default)]
     pub mem_backstop: bool,
+    #[serde(default)]
     pub running: usize,
+    #[serde(default)]
     pub queued: usize,
 }
 
@@ -266,18 +348,27 @@ pub struct SampleRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub t: u64,
+    #[serde(default)]
     pub run: String,
+    #[serde(default)]
     pub task: String,
     /// Unique per-task identifier matching `NICELY_TASK_ID` and `--label=nicely.task=<id>`
     /// (omitted for older wrappers; stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    #[serde(default)]
     pub thread: Option<String>,
+    #[serde(default)]
     pub group: String,
+    #[serde(default)]
     pub class: String,
+    #[serde(default)]
     pub cpus_min: usize,
+    #[serde(default)]
     pub cpus_max: usize,
+    #[serde(default)]
     pub mem_per_worker_mb: usize,
+    #[serde(default)]
     pub mem_fixed_mb: usize,
     /// Optional booking ceiling (MB) from the additive `mem_cap_mb=` WANT key for undeclared
     /// ranged auto-fits; omitted when uncapped. Stays local (not shipped by OTel).
@@ -291,26 +382,43 @@ pub struct TaskRecord {
     pub container_mem_host_mb: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub container_mem_vm_mb: usize,
+    #[serde(default)]
     pub est_ms: u64,
+    #[serde(default)]
     pub est_mem_mb: Option<usize>,
+    #[serde(default)]
     pub enforce: Option<String>,
+    #[serde(default)]
     pub ran: bool,
+    #[serde(default)]
     pub width: Option<usize>,
+    #[serde(default)]
     pub mem_mb: Option<usize>,
     /// True when `mem_cap_mb` strictly lowered `mem_mb` at the granted width (omitted when false
     /// or ungranted). Stays local (not shipped by OTel).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mem_cap_bound: bool,
+    #[serde(default)]
     pub backfill: bool,
+    #[serde(default)]
     pub backfill_kind: Option<String>,
+    #[serde(default)]
     pub head_reserved_ms: Option<i64>,
+    #[serde(default)]
     pub arrival_ms: u64,
+    #[serde(default)]
     pub wait_ms: u64,
+    #[serde(default)]
     pub wait_by: BTreeMap<String, u64>,
+    #[serde(default)]
     pub start_ms: Option<u64>,
+    #[serde(default)]
     pub duration_ms: Option<u64>,
+    #[serde(default)]
     pub peak_mb: u64,
+    #[serde(default)]
     pub cpu_ms: Option<u64>,
+    #[serde(default)]
     pub peak_mc: Option<u64>,
     /// Linux cgroup `cpu.stat` `throttled_usec` when the task ran in a slice/scope (stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -339,29 +447,52 @@ pub struct TaskRecord {
     /// Baseline Linux Docker daemon cgroup memory (MB) at the start of this `--unmeasured` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_base_mb: Option<u64>,
+    #[serde(default)]
     pub exit: Option<i32>,
+    #[serde(default)]
     pub oom: bool,
+    #[serde(default)]
     pub clean: bool,
+    #[serde(default)]
     pub reclaimed: bool,
     // #45 decision context fields (all explicitly null when unknown / ungranted).
+    #[serde(default)]
     pub pool_at_grant: Option<usize>,
+    #[serde(default)]
     pub free_at_grant: Option<i64>,
+    #[serde(default)]
     pub free_mc_at_grant: Option<i64>,
+    #[serde(default)]
     pub behind: Option<usize>,
+    #[serde(default)]
     pub room_cpus: Option<usize>,
+    #[serde(default)]
     pub room_mc: Option<u64>,
+    #[serde(default)]
     pub mem_room_mb: Option<usize>,
+    #[serde(default)]
     pub mem_budget_mb: Option<usize>,
+    #[serde(default)]
     pub mem_floor_cpus: Option<usize>,
+    #[serde(default)]
     pub share: Option<usize>,
+    #[serde(default)]
     pub cap: Option<usize>,
+    #[serde(default)]
     pub cap_reason: Option<String>,
+    #[serde(default)]
     pub hist_peak_mc: Option<u64>,
+    #[serde(default)]
     pub charge_mc: Option<u64>,
+    #[serde(default)]
     pub charge_rule: Option<ChargeRule>,
+    #[serde(default)]
     pub decision: Option<DecideInput>,
+    #[serde(default)]
     pub pred_ms: Option<u64>,
+    #[serde(default)]
     pub pred_knee: Option<usize>,
+    #[serde(default)]
     pub model: Option<Vec<(u64, u64, f64)>>,
 }
 
@@ -555,7 +686,6 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
         mem_ours_mb: None,
-        mem_ceiling_used_mb: None,
         daemon_mem_mb: None,
         container_budget_mb,
         container_reserved_mb,
@@ -2356,5 +2486,57 @@ mod tests {
         assert_eq!(unm3.daemon_peak_mb, Some(350));
         assert_eq!(unm3.daemon_current_mb, Some(180));
         assert_eq!(unm3.daemon_shared, Some(2));
+    }
+
+    #[test]
+    fn event_record_deserialization_tolerates_legacy_shapes_and_never_swallows_known_kinds() {
+        // Legacy sample missing mem_backstop, pool_target, pool_reason, pool_dwell,
+        // cores_yielding, cores_competing_ema, cpus_granted, running, queued.
+        let legacy_sample = r#"{"t":1700000001000,"kind":"sample","cpus_nominal":8,"cpus_pool":8,"mem_budget_mb":7808,"cores_busy":1.5,"cores_ours":1.0,"mem_avail_mb":16000,"load1":0.5,"pressure":"normal"}"#;
+        match EventRecord::from_json_line(legacy_sample).unwrap() {
+            EventRecord::Sample(s) => {
+                assert_eq!(s.t, 1_700_000_001_000);
+                assert_eq!(s.cpus_nominal, 8);
+                assert_eq!(s.mem_budget_mb, 7_808);
+                assert!(!s.mem_backstop);
+            }
+            other => panic!("expected Sample, got {other:?}"),
+        }
+
+        // Legacy task shape (as in replay.rs) missing ran, backfill, arrival_ms, wait_by, oom, clean, reclaimed.
+        let legacy_task = r#"{"t":1700000005000,"kind":"task","run":"r","task":"a","group":"g1","class":"gate","cpus_min":1,"cpus_max":1,"mem_per_worker_mb":0,"mem_fixed_mb":7000,"width":1,"wait_ms":0,"duration_ms":3000,"start_ms":1700000002000,"est_ms":3000,"cpu_ms":1000,"exit":0,"peak_mb":500}"#;
+        match EventRecord::from_json_line(legacy_task).unwrap() {
+            EventRecord::Task(t) => {
+                assert_eq!(t.t, 1_700_000_005_000);
+                assert!(t.ran);
+                assert_eq!(t.peak_mb, 500);
+                assert!(!t.backfill);
+                assert!(t.wait_by.is_empty());
+            }
+            other => panic!("expected Task, got {other:?}"),
+        }
+
+        // Malformed known kinds and unknown kinds must error, never fall back to NestedTask.
+        for bad in [
+            r#"{"t":1700000001000,"kind":"sample","mem_backstop":"not-a-bool"}"#,
+            r#"{"kind":"sample","cpus_nominal":8}"#,
+            r#"{"t":1700000005000,"kind":"task","wait_by":"not-a-map"}"#,
+            r#"{"t":1700000005000,"kind":"future_kind","x":1}"#,
+            r#"{"t":1700000005000}"#,
+        ] {
+            assert!(
+                EventRecord::from_json_line(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // Nested task (kind:"task" + non-empty parent) still routes to NestedTask and roundtrips kind:"task".
+        let nested =
+            r#"{"t":1700000005000,"kind":"task","parent":"outer","task":"inner","peak_mb":null}"#;
+        let parsed = EventRecord::from_json_line(nested).unwrap();
+        assert!(matches!(parsed, EventRecord::NestedTask(_)));
+        let ser: serde_json::Value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(ser["kind"], "task");
+        assert_eq!(ser["parent"], "outer");
     }
 }

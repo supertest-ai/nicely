@@ -3,16 +3,15 @@
 //! Kept strictly outside [`crate::engine::EngineState`] and [`crate::engine::world::WorldState`]
 //! so analytics never bloat engine checkpoints or couple to `CHECKPOINT_SCHEMA_VERSION`.
 //!
-//! The fold accumulates:
-//! - per-minute utilisation buckets (preferring measured `SampleRecord.mem_ours_mb` and
-//!   `SampleRecord.daemon_mem_mb` when present, falling back to `util.py`'s `sum(peak_mb)` upper
-//!   bound on historical logs), and
-//! - per-`(task, width)` summary statistics for future `suggest`/drift views.
+//! The fold accumulates per-minute utilisation buckets (preferring measured
+//! `SampleRecord.mem_ours_mb` and `SampleRecord.daemon_mem_mb` when present, falling back to
+//! `util.py`'s `sum(peak_mb)` upper bound on historical logs).
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::engine::effect::{Effect, EventRecord, SampleRecord, TaskRecord};
+use crate::engine::effect::{EventRecord, SampleRecord, TaskRecord};
+use crate::events::civil_from_days;
 
 pub const MINUTE_MS: u64 = 60_000;
 const FALLBACK_MEM_BUDGET_MB: f64 = 18_432.0;
@@ -27,13 +26,8 @@ pub struct FoldConfig {
     pub until_ms: u64,
 }
 
-impl Default for FoldConfig {
-    fn default() -> Self {
-        Self::unbounded()
-    }
-}
-
 impl FoldConfig {
+    #[cfg(test)]
     pub const fn unbounded() -> Self {
         Self {
             since_ms: 0,
@@ -68,8 +62,6 @@ struct SampleMinuteAccum {
     cpus_nominal_sum: f64,
     mem_ours_mb_sum: f64,
     mem_ours_mb_count: u64,
-    mem_ceiling_used_mb_sum: f64,
-    mem_ceiling_used_mb_count: u64,
     daemon_mem_mb_sum: f64,
     daemon_mem_mb_count: u64,
 }
@@ -82,33 +74,13 @@ struct TaskMinuteAccum {
     cause: BTreeMap<String, f64>,
 }
 
-/// Per-`(task, width)` summary accumulated alongside minute series for reuse by Phase 3
-/// (`suggest` / drift) without a second store.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct KeyWidthStats {
-    pub total: u64,
-    pub ran: u64,
-    pub clean: u64,
-    pub oom: u64,
-    pub reclaimed: u64,
-    pub max_peak_mb: u64,
-    pub max_container_peak_mb: Option<u64>,
-    pub max_daemon_peak_mb: Option<u64>,
-    pub max_peak_mc: Option<u64>,
-    pub sum_duration_ms: u64,
-    pub sum_cpu_ms: u64,
-    pub sum_wait_ms: u64,
-    pub sum_throttled_usec: u64,
-    pub wait_by_ms: BTreeMap<String, u64>,
-}
-
-/// Pure observer folding [`EventRecord`]s into per-minute utilisation buckets and per-key stats.
+/// Pure observer folding [`EventRecord`]s into per-minute utilisation buckets.
 #[derive(Clone, Debug)]
 pub struct FoldState {
     config: FoldConfig,
     samples: BTreeMap<u64, SampleMinuteAccum>,
     tasks: BTreeMap<u64, TaskMinuteAccum>,
-    key_width: BTreeMap<(String, usize), KeyWidthStats>,
+    skipped_lines: u64,
 }
 
 impl FoldState {
@@ -117,13 +89,23 @@ impl FoldState {
             config,
             samples: BTreeMap::new(),
             tasks: BTreeMap::new(),
-            key_width: BTreeMap::new(),
+            skipped_lines: 0,
         }
     }
 
     #[cfg(test)]
     pub fn unbounded() -> Self {
         Self::new(FoldConfig::unbounded())
+    }
+
+    /// Record one malformed or unreadable JSONL line skipped during input reading.
+    pub fn record_skipped_line(&mut self) {
+        self.skipped_lines = self.skipped_lines.saturating_add(1);
+    }
+
+    /// Number of malformed or unreadable JSONL lines skipped during input reading.
+    pub fn skipped_lines(&self) -> u64 {
+        self.skipped_lines
     }
 
     /// Fold one [`EventRecord`] into the observer state.
@@ -137,16 +119,6 @@ impl FoldState {
             | EventRecord::ServerStart(_)
             | EventRecord::RunStart(_)
             | EventRecord::RunFinish(_) => {}
-        }
-    }
-
-    /// Fold all `Effect::Record` items emitted by an engine step (for Phase 2/3 replay & live).
-    #[allow(dead_code)]
-    pub fn fold_step(&mut self, effects: &[Effect]) {
-        for effect in effects {
-            if let Effect::Record { record } = effect {
-                self.fold_record(record);
-            }
         }
     }
 
@@ -173,10 +145,6 @@ impl FoldState {
             acc.mem_ours_mb_sum += mb as f64;
             acc.mem_ours_mb_count += 1;
         }
-        if let Some(mb) = s.mem_ceiling_used_mb {
-            acc.mem_ceiling_used_mb_sum += mb as f64;
-            acc.mem_ceiling_used_mb_count += 1;
-        }
         if let Some(mb) = s.daemon_mem_mb {
             acc.daemon_mem_mb_sum += mb as f64;
             acc.daemon_mem_mb_count += 1;
@@ -187,49 +155,6 @@ impl FoldState {
         let Some((win_lo, win_hi)) = self.config.minute_bounds() else {
             return;
         };
-
-        if t.t >= self.config.since_ms && t.t < self.config.until_ms {
-            let width = t.width.unwrap_or(0);
-            let ks = self.key_width.entry((t.task.clone(), width)).or_default();
-            ks.total += 1;
-            if t.ran {
-                ks.ran += 1;
-            }
-            if t.clean {
-                ks.clean += 1;
-            }
-            if t.oom {
-                ks.oom += 1;
-            }
-            if t.reclaimed {
-                ks.reclaimed += 1;
-            }
-            ks.max_peak_mb = ks.max_peak_mb.max(t.peak_mb);
-            if let Some(cm) = t.container_peak_mb {
-                ks.max_container_peak_mb = Some(ks.max_container_peak_mb.map_or(cm, |p| p.max(cm)));
-            }
-            if let Some(dm) = t.daemon_peak_mb {
-                ks.max_daemon_peak_mb = Some(ks.max_daemon_peak_mb.map_or(dm, |p| p.max(dm)));
-            }
-            if let Some(pmc) = t.peak_mc {
-                ks.max_peak_mc = Some(ks.max_peak_mc.map_or(pmc, |p| p.max(pmc)));
-            }
-            if let Some(dur) = t.duration_ms {
-                ks.sum_duration_ms = ks.sum_duration_ms.saturating_add(dur);
-            }
-            if let Some(cpu) = t.cpu_ms {
-                ks.sum_cpu_ms = ks.sum_cpu_ms.saturating_add(cpu);
-            }
-            ks.sum_wait_ms = ks.sum_wait_ms.saturating_add(t.wait_ms);
-            if let Some(th) = t.throttled_usec {
-                ks.sum_throttled_usec = ks.sum_throttled_usec.saturating_add(th);
-            }
-            for (cause, &ms) in &t.wait_by {
-                if ms > 0 {
-                    *ks.wait_by_ms.entry(cause.clone()).or_insert(0) += ms;
-                }
-            }
-        }
 
         if t.ran
             && let Some(start) = t.start_ms.filter(|&s| s > 0)
@@ -252,11 +177,17 @@ impl FoldState {
             }
         }
 
-        let arr = t.arrival_ms;
         let q_end = if t.ran {
             t.start_ms.filter(|&s| s > 0).unwrap_or(t.t)
         } else {
             t.t
+        };
+        let arr = if t.arrival_ms > 0 {
+            t.arrival_ms
+        } else if t.wait_ms > 0 {
+            q_end.saturating_sub(t.wait_ms)
+        } else {
+            0
         };
         let wait_tot: u64 = t.wait_by.values().copied().filter(|&v| v > 0).sum();
         if arr > 0 && q_end > arr && wait_tot > 0 {
@@ -272,11 +203,6 @@ impl FoldState {
                 }
             }
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn key_width_stats(&self) -> &BTreeMap<(String, usize), KeyWidthStats> {
-        &self.key_width
     }
 
     /// Materialize the per-minute series for every minute that received at least one `sample`.
@@ -306,8 +232,6 @@ impl FoldState {
 
             let mem_ours_mb =
                 (s.mem_ours_mb_count > 0).then(|| s.mem_ours_mb_sum / s.mem_ours_mb_count as f64);
-            let mem_ceiling_used_mb = (s.mem_ceiling_used_mb_count > 0)
-                .then(|| s.mem_ceiling_used_mb_sum / s.mem_ceiling_used_mb_count as f64);
             let daemon_mem_mb = (s.daemon_mem_mb_count > 0)
                 .then(|| s.daemon_mem_mb_sum / s.daemon_mem_mb_count as f64);
 
@@ -335,7 +259,6 @@ impl FoldState {
                 mem_real: real_mb / budget,
                 mem_avail_mb,
                 mem_ours_mb,
-                mem_ceiling_used_mb,
                 daemon_mem_mb,
                 mem_inslice_measured: mem_ours_mb.is_some(),
                 cause,
@@ -448,6 +371,7 @@ impl FoldState {
             host,
             window,
             memory_source,
+            skipped_lines: self.skipped_lines,
             queued,
             any_running,
             wait_cause_share,
@@ -483,7 +407,6 @@ pub struct MinuteRow {
     pub mem_real: f64,
     pub mem_avail_mb: f64,
     pub mem_ours_mb: Option<f64>,
-    pub mem_ceiling_used_mb: Option<f64>,
     pub daemon_mem_mb: Option<f64>,
     pub mem_inslice_measured: bool,
     pub cause: BTreeMap<String, f64>,
@@ -566,6 +489,7 @@ pub struct FoldReport {
     pub host: String,
     pub window: ReportWindow,
     pub memory_source: MemorySource,
+    pub skipped_lines: u64,
     pub queued: BucketSummary,
     pub any_running: BucketSummary,
     pub wait_cause_share: Vec<WaitCauseShare>,
@@ -642,21 +566,6 @@ fn quantiles(vals: &mut [f64]) -> Quantiles {
     }
 }
 
-/// Convert Unix epoch days (UTC) to civil `(year, month, day)` via Hinnant's algorithm.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + i64::from(m <= 2);
-    (y, m as u32, d as u32)
-}
-
 /// Convert civil `(year, month, day)` to Unix epoch days (UTC) via Hinnant's algorithm.
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
@@ -727,6 +636,13 @@ pub fn format_hour_human(hour_epoch: u64) -> String {
     format!("{wday} {m:02}-{d:02} {hour:02}:00Z")
 }
 
+fn parse_ascii_digits<T: std::str::FromStr>(s: &str, expected_len: usize) -> Option<T> {
+    if s.len() != expected_len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
 /// Parse an ISO-8601 / RFC 3339 timestamp into Unix epoch milliseconds (UTC).
 ///
 /// Accepts `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[Z|±HH:MM]`, `YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`
@@ -738,16 +654,16 @@ pub fn parse_iso_utc_ms(raw: &str) -> Result<u64, String> {
             "invalid ISO-8601 timestamp {raw:?} (expected e.g. 2026-12-08T16:37:00Z or 2026-12-08)"
         )
     };
-    if s.len() < 10 {
+    if !s.is_ascii() || s.len() < 10 {
         return Err(err());
     }
     let bytes = s.as_bytes();
     if bytes[4] != b'-' || bytes[7] != b'-' {
         return Err(err());
     }
-    let year: i64 = s[0..4].parse().map_err(|_| err())?;
-    let month: u32 = s[5..7].parse().map_err(|_| err())?;
-    let day: u32 = s[8..10].parse().map_err(|_| err())?;
+    let year: i64 = parse_ascii_digits(&s[0..4], 4).ok_or_else(err)?;
+    let month: u32 = parse_ascii_digits(&s[5..7], 2).ok_or_else(err)?;
+    let day: u32 = parse_ascii_digits(&s[8..10], 2).ok_or_else(err)?;
     if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
         return Err(err());
     }
@@ -770,11 +686,8 @@ pub fn parse_iso_utc_ms(raw: &str) -> Result<u64, String> {
         if parts.len() != 2 && parts.len() != 3 {
             return Err(err());
         }
-        if parts[0].len() != 2 || parts[1].len() != 2 {
-            return Err(err());
-        }
-        hour = parts[0].parse().map_err(|_| err())?;
-        min = parts[1].parse().map_err(|_| err())?;
+        hour = parse_ascii_digits(parts[0], 2).ok_or_else(err)?;
+        min = parse_ascii_digits(parts[1], 2).ok_or_else(err)?;
         if hour > 23 || min > 59 {
             return Err(err());
         }
@@ -783,10 +696,7 @@ pub fn parse_iso_utc_ms(raw: &str) -> Result<u64, String> {
                 Some((a, b)) => (a, Some(b)),
                 None => (parts[2], None),
             };
-            if sec_str.len() != 2 {
-                return Err(err());
-            }
-            sec = sec_str.parse().map_err(|_| err())?;
+            sec = parse_ascii_digits(sec_str, 2).ok_or_else(err)?;
             if sec > 59 {
                 return Err(err());
             }
@@ -833,6 +743,9 @@ fn split_timezone(s: &str) -> (&str, &str) {
 }
 
 fn parse_tz_offset(tz: &str) -> Option<i64> {
+    if !tz.is_ascii() {
+        return None;
+    }
     if tz.is_empty() || tz == "Z" || tz == "z" {
         return Some(0);
     }
@@ -849,11 +762,8 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     } else {
         return None;
     };
-    if h_str.len() != 2 || m_str.len() != 2 {
-        return None;
-    }
-    let h: i64 = h_str.parse().ok()?;
-    let m: i64 = m_str.parse().ok()?;
+    let h: i64 = parse_ascii_digits(h_str, 2)?;
+    let m: i64 = parse_ascii_digits(m_str, 2)?;
     if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
         return None;
     }
@@ -886,7 +796,6 @@ mod tests {
             mem_reserved_mb: 9_216,
             mem_avail_mb: 20_000,
             mem_ours_mb: None,
-            mem_ceiling_used_mb: None,
             daemon_mem_mb: None,
             container_budget_mb: None,
             container_reserved_mb: None,
@@ -1010,14 +919,8 @@ mod tests {
             0,
             &[("mem", 60_000), ("cpu", 30_000)],
         );
-        fold.fold_step(&[
-            Effect::Record {
-                record: Box::new(EventRecord::Task(Box::new(t1))),
-            },
-            Effect::Record {
-                record: Box::new(EventRecord::Task(Box::new(t2))),
-            },
-        ]);
+        fold.fold_record(&EventRecord::Task(Box::new(t1)));
+        fold.fold_record(&EventRecord::Task(Box::new(t2)));
 
         let rows = fold.minute_rows();
         assert_eq!(rows.len(), 2);
@@ -1130,5 +1033,43 @@ mod tests {
         assert!(parse_iso_utc_ms("2025-02-29T00:00:00Z").is_err());
         assert!(parse_iso_utc_ms("2024-02-29T00:00:00Z").is_ok());
         assert!(parse_iso_utc_ms("not-a-date").is_err());
+        // Non-ASCII bytes at slice boundaries and signed digit fields must return Err, never panic.
+        for bad in [
+            "2026-12-0é",
+            "2026-12-08T12:00+0é0",
+            "2026-12-08T12:00:00+00é",
+            "éééé-12-08",
+            "+026-12-08",
+            "2026-+2-08",
+            "2026-12-+8",
+            "2026-12-08T+1:00Z",
+        ] {
+            assert!(
+                parse_iso_utc_ms(bad).is_err(),
+                "expected Err for invalid timestamp {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_task_without_arrival_ms_attributes_wait_cause_from_wait_ms() {
+        let t0 = 4_000 * MINUTE_MS;
+        let mut fold = FoldState::unbounded();
+        fold.fold_record(&EventRecord::Sample(base_sample(t0, 1)));
+        let mut legacy = base_task(
+            t0 + 50_000,
+            0, // arrival_ms absent on v0.4/v0.5 logs
+            t0 + 40_000,
+            10_000,
+            2_048,
+            5_000,
+            &[("mem", 30_000), ("cpu", 10_000)],
+        );
+        legacy.wait_ms = 40_000;
+        fold.fold_record(&EventRecord::Task(Box::new(legacy)));
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].cause["mem"] - 0.75).abs() < 1e-9);
+        assert!((rows[0].cause["cpu"] - 0.25).abs() < 1e-9);
     }
 }

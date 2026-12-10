@@ -75,6 +75,8 @@ fn reproduces_util_py_on_real_b01_fixture() {
     assert_eq!(doc["schema"], 1);
     assert_eq!(doc["host"], "b01-slice");
     assert_eq!(doc["memory_source"], "peak_sum_fallback");
+    assert_eq!(doc["skipped_lines"], 0);
+    assert!(json_out.stderr.is_empty());
     assert_eq!(doc["window"]["total_minutes"], 120);
     assert_eq!(doc["window"]["first_minute_utc"], "2026-12-10T04:30Z");
     assert_eq!(doc["window"]["last_minute_utc"], "2026-12-10T06:29Z");
@@ -267,11 +269,180 @@ fn discovers_default_state_dir_and_validates_cli_flags() {
     );
     assert_eq!(dup.status.code(), Some(64));
 
-    // Invalid timestamp exits 64.
-    let bad_ts = run_report(&["--since", "yesterday"], tmp.path());
-    assert_eq!(bad_ts.status.code(), Some(64));
+    // Invalid and non-ASCII timestamps exit 64 (never panic with exit 101).
+    for bad in ["yesterday", "2026-12-0é", "2026-12-08T12:00+0é0"] {
+        let bad_ts = run_report(&["--since", bad], tmp.path());
+        assert_eq!(
+            bad_ts.status.code(),
+            Some(64),
+            "expected 64 for --since {bad:?}"
+        );
+        let bad_until = run_report(&["--until", bad], tmp.path());
+        assert_eq!(
+            bad_until.status.code(),
+            Some(64),
+            "expected 64 for --until {bad:?}"
+        );
+    }
 
     // Non-existent file exits 1.
     let missing = run_report(&["/nonexistent/events.jsonl"], tmp.path());
     assert_eq!(missing.status.code(), Some(1));
+}
+
+#[test]
+fn tolerates_older_event_record_shapes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("events-legacy.jsonl");
+    let t0: u64 = 1_700_000_040_000; // aligned to a minute boundary (1700000040000 % 60000 == 0)
+    assert_eq!(t0 % 60_000, 0);
+
+    // 1. Legacy v0.4/v0.5 sample missing mem_backstop, pool_target, pool_reason, pool_dwell,
+    //    cores_yielding, cores_competing_ema.
+    let legacy_sample_v04 = serde_json::json!({
+        "t": t0 + 10_000,
+        "kind": "sample",
+        "cpus_nominal": 8,
+        "cpus_pool": 8,
+        "cpus_granted": 4,
+        "cores_busy": 2.0,
+        "cores_ours": 2.0,
+        "cores_outside": 0.0,
+        "mem_budget_mb": 8000,
+        "mem_reserved_mb": 4000,
+        "mem_avail_mb": 6000,
+        "load1": 1.0,
+        "pressure": "normal",
+        "running": 1,
+        "queued": 1
+    });
+    // 2. Minimal replay.rs-style legacy task missing ran, backfill, wait_by, arrival_ms, oom,
+    //    clean, reclaimed.
+    let legacy_task_minimal = serde_json::json!({
+        "t": t0 + 30_000,
+        "kind": "task",
+        "run": "r",
+        "task": "a",
+        "group": "g1",
+        "class": "gate",
+        "cpus_min": 1,
+        "cpus_max": 4,
+        "mem_per_worker_mb": 0,
+        "mem_fixed_mb": 4000,
+        "width": 4,
+        "wait_ms": 0,
+        "duration_ms": 20_000,
+        "start_ms": t0 + 10_000,
+        "est_ms": 20_000,
+        "cpu_ms": 40_000,
+        "exit": 0,
+        "peak_mb": 2000
+    });
+    // 3. v0.4/v0.5 task with wait_by and wait_ms, but missing arrival_ms and #45 decision fields.
+    let legacy_task_wait = serde_json::json!({
+        "t": t0 + 50_000,
+        "kind": "task",
+        "run": "r",
+        "task": "b",
+        "group": "g1",
+        "class": "background",
+        "cpus_min": 1,
+        "cpus_max": 2,
+        "mem_per_worker_mb": 0,
+        "mem_fixed_mb": 2000,
+        "ran": true,
+        "width": 2,
+        "wait_ms": 15_000,
+        "wait_by": {"mem": 15_000},
+        "start_ms": t0 + 35_000,
+        "duration_ms": 15_000,
+        "est_ms": 15_000,
+        "cpu_ms": 15_000,
+        "exit": 0,
+        "peak_mb": 1000
+    });
+
+    fs::write(
+        &log_path,
+        format!("{legacy_sample_v04}\n{legacy_task_minimal}\n{legacy_task_wait}\n"),
+    )
+    .unwrap();
+
+    let out = run_report(
+        &[log_path.to_str().unwrap(), "--host", "legacy", "--json"],
+        tmp.path(),
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["skipped_lines"], 0);
+    assert_eq!(doc["queued"]["minutes"], 1);
+    assert_eq!(doc["any_running"]["minutes"], 1);
+    let m0 = &doc["minutes"][0];
+    assert_eq!(m0["ntasks"], 2);
+    // peak_mb sum = 2000 + 1000 = 3000 over 8000 MB budget = 0.375.
+    assert!((m0["mem_inslice"].as_f64().unwrap() - 3000.0 / 8000.0).abs() < 1e-9);
+    // Wait cause from legacy_task_wait (missing arrival_ms) must be attributed to "mem".
+    assert_eq!(doc["wait_cause_share"][0]["cause"], "mem");
+    assert!((doc["wait_cause_share"][0]["share"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn skips_malformed_and_torn_lines_with_warning_and_json_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("events-torn.jsonl");
+
+    let valid_fixture = fs::read(fixture_path()).unwrap();
+    let mut bytes = Vec::new();
+    // 1. Torn JSON line (e.g. after SIGKILL/ENOSPC).
+    bytes.extend_from_slice(b"{\"kind\":\"sample\",\"t\":17968770\n");
+    // 2. Non-UTF-8 torn bytes.
+    bytes.extend_from_slice(b"{\"kind\":\"sample\",\xff\xfe}\n");
+    // 3. Known typed kind with wrong field type (must NOT be silently swallowed as NestedTask).
+    bytes.extend_from_slice(
+        b"{\"kind\":\"sample\",\"t\":1796877000000,\"mem_backstop\":\"not-a-bool\"}\n",
+    );
+    // 4. Unknown kind (must NOT be silently swallowed as NestedTask).
+    bytes.extend_from_slice(b"{\"kind\":\"unknown_future_kind\",\"t\":1796877000000}\n");
+    // Followed by the full valid fixture.
+    bytes.extend_from_slice(&valid_fixture);
+    fs::write(&log_path, bytes).unwrap();
+
+    let json_out = run_report(
+        &[log_path.to_str().unwrap(), "--host", "torn", "--json"],
+        tmp.path(),
+    );
+    assert!(
+        json_out.status.success(),
+        "expected exit 0 despite torn lines, stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&json_out.stderr);
+    assert!(
+        stderr.contains("4") && stderr.contains("skipped"),
+        "expected skipped-line count on stderr, got: {stderr:?}"
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(doc["skipped_lines"], 4);
+    assert_eq!(doc["window"]["total_minutes"], 120);
+    assert_eq!(doc["queued"]["minutes"], 9);
+    assert_eq!(doc["any_running"]["minutes"], 29);
+
+    // Human mode also succeeds and warns on stderr.
+    let human_out = run_report(&[log_path.to_str().unwrap(), "--host", "torn"], tmp.path());
+    assert!(human_out.status.success());
+    let human_stderr = String::from_utf8_lossy(&human_out.stderr);
+    assert!(human_stderr.contains("4") && human_stderr.contains("skipped"));
+    assert!(
+        String::from_utf8_lossy(&human_out.stdout)
+            .contains("[torn] minutes with queue>0: 9 (0.1 h)")
+    );
 }

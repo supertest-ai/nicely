@@ -48,16 +48,30 @@ pub fn fold_files(paths: &[PathBuf], config: FoldConfig) -> Result<FoldState, St
 
 fn fold_file(state: &mut FoldState, path: &Path) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let reader = BufReader::new(file);
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res.map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut line_no = 0usize;
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("{}:{}: {e}", path.display(), line_no + 1))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            state.record_skipped_line();
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let record = EventRecord::from_json_line(trimmed)
-            .map_err(|e| format!("{}:{}: invalid event record: {e}", path.display(), idx + 1))?;
-        state.fold_record(&record);
+        match EventRecord::from_json_line(trimmed) {
+            Ok(record) => state.fold_record(&record),
+            Err(_) => state.record_skipped_line(),
+        }
     }
     Ok(())
 }
@@ -295,6 +309,11 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let skipped = state.skipped_lines();
+    if skipped > 0 {
+        let noun = if skipped == 1 { "line" } else { "lines" };
+        eprintln!("nicely report: warning: skipped {skipped} unreadable {noun}");
+    }
     let report = state.build_report(host);
 
     let output = if options.json {
