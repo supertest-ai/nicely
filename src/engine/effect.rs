@@ -592,6 +592,21 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             (None, Some(h)) if h.id == QueueId::Task(tid) => h.need_cpus,
             _ => need.cpus,
         };
+        let cores_now = t.grant.and(t.last_cpu_mc).map(|mc| mc as f64 / 1000.0);
+        let cores_peak = t
+            .grant
+            .and(t.last_cpu_mc)
+            .and(t.peak_mc_observed)
+            .map(|mc| mc as f64 / 1000.0);
+        let current_mb = t.grant.and(t.current_rss_mb);
+        let unmeasured = t.want.unmeasured.then_some(true);
+        let daemon_peak_mb = (t.grant.is_some() && t.want.unmeasured)
+            .then_some(t.daemon_peak_mb)
+            .flatten();
+        let daemon_current_mb = (t.grant.is_some() && t.want.unmeasured)
+            .then(|| Some(w.machine.daemon_mem_mb?.saturating_sub(t.daemon_base_mb?)))
+            .flatten();
+        let daemon_shared = daemon_peak_mb.map(|_| t.daemon_shared_max.max(1));
         TaskView {
             id: tid.0,
             group: t.want.group.clone(),
@@ -609,10 +624,17 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             container_mem_per_worker_mb: (t.want.container_mem_per_worker_mb > 0)
                 .then_some(t.want.container_mem_per_worker_mb),
             peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
+            current_mb,
             cpu_ms,
             cores: cpu_ms
                 .zip(t.start_mono_ms)
                 .map(|(ms, st)| ms as f64 / now.saturating_sub(st).max(1) as f64),
+            cores_now,
+            cores_peak,
+            unmeasured,
+            daemon_current_mb,
+            daemon_peak_mb,
+            daemon_shared,
             elapsed_s: elapsed_ms as f64 / 1000.0,
             est_s: expected_ms(t, shown_w).map(|ms| ms as f64 / 1000.0),
             blocked: t.last_blocked.as_ref().map(|b| b.0.as_str().to_string()),
@@ -728,6 +750,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         container_reserved_mb,
         container_vm_mem_mb,
         load1: w.machine.load1,
+        cores_busy_peak: w.machine.peak_busy_cores,
         psi_cpu: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
@@ -1446,7 +1469,9 @@ mod tests {
             final_cpu_ms: None,
             final_cpu_credited: false,
             last_sampled_cpu_ms: 0,
+            last_cpu_mc: None,
             sampled_rss_mb: 0,
+            current_rss_mb: None,
             peak_mc_observed: None,
             reported_peak_mc: None,
             reported_throttled_usec: None,
@@ -1910,5 +1935,419 @@ mod tests {
                 norm.fields
             );
         }
+    }
+
+    #[test]
+    fn snapshot_tracks_bursty_cpu_shape_current_mem_and_host_busy_peak() {
+        use crate::engine::wire::{ClientFrame, MachineSample, RootUsage, WireKind, WirePacket};
+        use crate::engine::{self, EngineState};
+
+        let mut cfg = EngineConfig::new(16, 16_000);
+        cfg.reserve = 0;
+        let mut state = EngineState::new(cfg, 1_700_000_000_000);
+
+        let mut seq = 0u64;
+        let mut step = |s: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+            seq += 1;
+            engine::step(
+                s,
+                &WirePacket {
+                    seq,
+                    batch_id: seq,
+                    mono_ms,
+                    wall_ms: 1_700_000_000_000 + mono_ms,
+                    kind,
+                },
+            )
+        };
+
+        // Admit an 8-CPU task at t=0.
+        step(
+            &mut state,
+            0,
+            WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: None,
+            },
+        );
+        step(
+            &mut state,
+            0,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Want(Box::new(WantFrame {
+                    want: Want {
+                        cpu_min: 8,
+                        cpu_max: 8,
+                        mem_fixed: 3_000,
+                        mem_per_worker: 0,
+                    },
+                    class: PriorityClass::Gate,
+                    est_ms: 60_000,
+                    run: "demo".into(),
+                    group: "g1".into(),
+                    task: "burst:test".into(),
+                    pid: Some(1234),
+                    enforce: Some("cgroup".into()),
+                    hist_mb: None,
+                    hist_cores: None,
+                    hist_cap: None,
+                    hist_peak_mc: None,
+                    model: vec![],
+                    wait_updates: false,
+                    thread: None,
+                    task_id: None,
+                    container_mem_mb: 0,
+                    container_mem_per_worker_mb: 0,
+                    unmeasured: false,
+                })),
+            },
+        );
+
+        // Before any sample, all new optional fields are absent and omitted from JSON.
+        let before = build_snapshot(&state.world, &SchedulePlan::default());
+        assert_eq!(before.cores_busy_peak, None);
+        assert_eq!(before.running.len(), 1);
+        assert_eq!(before.running[0].cores_now, None);
+        assert_eq!(before.running[0].cores_peak, None);
+        assert_eq!(before.running[0].current_mb, None);
+        let before_json = serde_json::to_value(&before).unwrap();
+        assert!(before_json.get("cores_busy_peak").is_none());
+        let r0 = &before_json["running"][0];
+        for k in ["cores_now", "cores_peak", "current_mb", "unmeasured"] {
+            assert!(
+                r0.get(k).is_none(),
+                "expected {k} omitted before sample: {r0}"
+            );
+        }
+
+        // Sample 1 at t=1s: burst of 8.4 cores, 1500 MB RSS, host busy 9.2 cores.
+        let tick1 = step(&mut state, 1_000, WireKind::Tick);
+        let op1 = tick1
+            .iter()
+            .find_map(|e| match e {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("tick1 requests sample");
+        step(
+            &mut state,
+            1_000,
+            WireKind::Sampled {
+                op: op1,
+                sample: MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 9_200,
+                    ours_mc: 8_400,
+                    yielding_mc: 0,
+                    per_root: vec![RootUsage {
+                        id: OwnerId::Task(TaskId(1)),
+                        cpu_ms: 8_400,
+                        rss_kb: 1_500 * 1024,
+                        overlaps_surviving_root: false,
+                    }],
+                    mem_avail_mb: 12_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 4.5,
+                    psi_cpu_pct: None,
+                    run_liveness: vec![],
+                },
+            },
+        );
+        let s1 = build_snapshot(&state.world, &SchedulePlan::default());
+        assert_eq!(s1.cores_busy_peak, Some(9.2));
+        assert_eq!(s1.running[0].cores_now, Some(8.4));
+        assert_eq!(s1.running[0].cores_peak, Some(8.4));
+        assert_eq!(s1.running[0].current_mb, Some(1_500));
+        assert_eq!(s1.running[0].peak_mb, 1_500);
+
+        // Sample 2 at t=2s: idle waiting on network (0.3 cores), RSS dropped to 420 MB, host busy 1.1.
+        let tick2 = step(&mut state, 2_000, WireKind::Tick);
+        let op2 = tick2
+            .iter()
+            .find_map(|e| match e {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("tick2 requests sample");
+        step(
+            &mut state,
+            2_000,
+            WireKind::Sampled {
+                op: op2,
+                sample: MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 1_100,
+                    ours_mc: 300,
+                    yielding_mc: 0,
+                    per_root: vec![RootUsage {
+                        id: OwnerId::Task(TaskId(1)),
+                        cpu_ms: 300,
+                        rss_kb: 420 * 1024,
+                        overlaps_surviving_root: false,
+                    }],
+                    mem_avail_mb: 14_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 2.0,
+                    psi_cpu_pct: None,
+                    run_liveness: vec![],
+                },
+            },
+        );
+        let s2 = build_snapshot(&state.world, &SchedulePlan::default());
+        assert_eq!(s2.cores_busy_peak, Some(9.2));
+        let tv = &s2.running[0];
+        assert_eq!(tv.cores_now, Some(0.3));
+        assert_eq!(tv.cores_peak, Some(8.4));
+        assert_eq!(tv.current_mb, Some(420));
+        assert_eq!(tv.peak_mb, 1_500);
+        // Mean is (8400 + 300) / 2000 = 4.35, strictly between now and peak.
+        let mean = tv.cores.expect("mean cores present");
+        assert!(
+            mean > tv.cores_now.unwrap() && mean < tv.cores_peak.unwrap(),
+            "mean={mean}, now={:?}, peak={:?}",
+            tv.cores_now,
+            tv.cores_peak
+        );
+    }
+
+    #[test]
+    fn snapshot_exposes_unmeasured_marker_and_live_daemon_memory_figures() {
+        use crate::engine::wire::{ClientFrame, MachineSample, RootUsage, WireKind, WirePacket};
+        use crate::engine::{self, EngineState};
+
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.reserve = 0;
+        let mut state = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+        let mut step = |s: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+            seq += 1;
+            engine::step(
+                s,
+                &WirePacket {
+                    seq,
+                    batch_id: seq,
+                    mono_ms,
+                    wall_ms: 1_700_000_000_000 + mono_ms,
+                    kind,
+                },
+            )
+        };
+
+        let open_task = |s: &mut EngineState,
+                         step: &mut dyn FnMut(&mut EngineState, u64, WireKind) -> Vec<Effect>,
+                         conn_id: u64,
+                         mono_ms: u64,
+                         name: &str,
+                         unmeasured: bool| {
+            step(
+                s,
+                mono_ms,
+                WireKind::ConnOpened {
+                    conn: ConnId(conn_id),
+                    peer: None,
+                },
+            );
+            step(
+                s,
+                mono_ms,
+                WireKind::Frame {
+                    conn: ConnId(conn_id),
+                    frame: ClientFrame::Want(Box::new(WantFrame {
+                        want: Want {
+                            cpu_min: 2,
+                            cpu_max: 2,
+                            mem_fixed: 1_000,
+                            mem_per_worker: 0,
+                        },
+                        class: PriorityClass::Gate,
+                        est_ms: 30_000,
+                        run: "deploy".into(),
+                        group: "g1".into(),
+                        task: name.into(),
+                        pid: Some(1000 + conn_id as i32),
+                        enforce: None,
+                        hist_mb: None,
+                        hist_cores: None,
+                        hist_cap: None,
+                        hist_peak_mc: None,
+                        model: vec![],
+                        wait_updates: false,
+                        thread: None,
+                        task_id: None,
+                        container_mem_mb: 0,
+                        container_mem_per_worker_mb: 0,
+                        unmeasured,
+                    })),
+                },
+            );
+        };
+
+        open_task(&mut state, &mut step, 1, 0, "docker:build", true);
+        open_task(&mut state, &mut step, 2, 0, "api:test", false);
+
+        // Before daemon memory is observed, unmeasured task still carries unmeasured=true
+        // and omits daemon fields; measured task omits unmeasured too.
+        let s0 = build_snapshot(&state.world, &SchedulePlan::default());
+        let unm0 = s0
+            .running
+            .iter()
+            .find(|t| t.task == "docker:build")
+            .unwrap();
+        let reg0 = s0.running.iter().find(|t| t.task == "api:test").unwrap();
+        assert_eq!(unm0.unmeasured, Some(true));
+        assert_eq!(unm0.daemon_peak_mb, None);
+        assert_eq!(unm0.daemon_current_mb, None);
+        assert_eq!(unm0.daemon_shared, None);
+        assert_eq!(reg0.unmeasured, None);
+
+        // Sample 1: daemon baseline 200 MB.
+        let do_sample = |s: &mut EngineState,
+                         step: &mut dyn FnMut(&mut EngineState, u64, WireKind) -> Vec<Effect>,
+                         mono_ms: u64,
+                         daemon_mb: Option<u64>| {
+            let tick = step(s, mono_ms, WireKind::Tick);
+            let op = tick
+                .iter()
+                .find_map(|e| match e {
+                    Effect::SampleMachine { op, .. } => Some(*op),
+                    _ => None,
+                })
+                .expect("sample op");
+            step(
+                s,
+                mono_ms,
+                WireKind::Sampled {
+                    op,
+                    sample: MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: 1_000,
+                        ours_mc: 500,
+                        yielding_mc: 0,
+                        per_root: vec![
+                            RootUsage {
+                                id: OwnerId::Task(TaskId(1)),
+                                cpu_ms: 50,
+                                rss_kb: 12 * 1024,
+                                overlaps_surviving_root: false,
+                            },
+                            RootUsage {
+                                id: OwnerId::Task(TaskId(2)),
+                                cpu_ms: 450,
+                                rss_kb: 200 * 1024,
+                                overlaps_surviving_root: false,
+                            },
+                        ],
+                        mem_avail_mb: 14_000,
+                        mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
+                        daemon_mem_mb: daemon_mb,
+                        mem_pressure: false,
+                        pressure_label: "normal".into(),
+                        load1: 1.0,
+                        psi_cpu_pct: None,
+                        run_liveness: vec![],
+                    },
+                },
+            );
+        };
+
+        do_sample(&mut state, &mut step, 1_000, Some(200));
+        do_sample(&mut state, &mut step, 2_000, Some(550)); // +350 MB delta, lone unmeasured task
+        let s2 = build_snapshot(&state.world, &SchedulePlan::default());
+        let unm2 = s2
+            .running
+            .iter()
+            .find(|t| t.task == "docker:build")
+            .unwrap();
+        let reg2 = s2.running.iter().find(|t| t.task == "api:test").unwrap();
+        assert_eq!(unm2.daemon_peak_mb, Some(350));
+        assert_eq!(unm2.daemon_current_mb, Some(350));
+        assert_eq!(unm2.daemon_shared, Some(1));
+        assert_eq!(reg2.daemon_peak_mb, None);
+        assert_eq!(reg2.daemon_current_mb, None);
+        assert_eq!(reg2.daemon_shared, None);
+
+        // Second --unmeasured task joins; daemon drops to 380 MB (+180 MB for task 1), shared=2.
+        open_task(&mut state, &mut step, 3, 2_500, "docker:push", true);
+        do_sample(&mut state, &mut step, 3_000, Some(380));
+        let s3 = build_snapshot(&state.world, &SchedulePlan::default());
+        let unm3 = s3
+            .running
+            .iter()
+            .find(|t| t.task == "docker:build")
+            .unwrap();
+        assert_eq!(unm3.daemon_peak_mb, Some(350));
+        assert_eq!(unm3.daemon_current_mb, Some(180));
+        assert_eq!(unm3.daemon_shared, Some(2));
+    }
+
+    #[test]
+    fn snapshot_new_fields_are_optional_and_additive() {
+        // Older server JSON (missing all new fields) deserializes cleanly.
+        let mut snap = Snapshot {
+            schema: 1,
+            cores_busy_peak: Some(7.5),
+            running: vec![TaskView {
+                id: 1,
+                cpus: 4,
+                cores: Some(1.2),
+                cores_now: Some(0.3),
+                cores_peak: Some(3.9),
+                current_mb: Some(120),
+                peak_mb: 450,
+                unmeasured: Some(true),
+                daemon_current_mb: Some(180),
+                daemon_peak_mb: Some(350),
+                daemon_shared: Some(2),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut val = serde_json::to_value(&snap).unwrap();
+        val.as_object_mut().unwrap().remove("cores_busy_peak");
+        let r0 = val["running"][0].as_object_mut().unwrap();
+        for k in [
+            "cores_now",
+            "cores_peak",
+            "current_mb",
+            "unmeasured",
+            "daemon_current_mb",
+            "daemon_peak_mb",
+            "daemon_shared",
+        ] {
+            assert!(r0.remove(k).is_some(), "expected {k} serialized when Some");
+        }
+        let from_old: Snapshot =
+            serde_json::from_value(val).expect("old server snapshot must deserialize");
+        assert_eq!(from_old.cores_busy_peak, None);
+        assert_eq!(from_old.running[0].cores_now, None);
+        assert_eq!(from_old.running[0].cores_peak, None);
+        assert_eq!(from_old.running[0].current_mb, None);
+        assert_eq!(from_old.running[0].unmeasured, None);
+        assert_eq!(from_old.running[0].daemon_peak_mb, None);
+
+        // Unknown future fields are ignored (older top reading newer server).
+        snap.running[0].unmeasured = None;
+        let mut future = serde_json::to_value(&snap).unwrap();
+        future
+            .as_object_mut()
+            .unwrap()
+            .insert("future_server_field".into(), serde_json::json!(42));
+        future["running"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("future_task_field".into(), serde_json::json!("x"));
+        let decoded: Snapshot =
+            serde_json::from_value(future).expect("unknown additive fields must be ignored");
+        assert_eq!(decoded.running[0].id, 1);
     }
 }

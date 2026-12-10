@@ -56,6 +56,10 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
     pub load1: f64,
+    /// Highest host busy-cores rate observed by the sampler since the server started.
+    /// Absent until the first machine sample arrives (or from an older server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores_busy_peak: Option<f64>,
     /// Linux PSI cpu some avg10 (%), when available.
     #[serde(rename = "psi_cpu_pct")]
     pub psi_cpu: Option<f64>,
@@ -136,12 +140,41 @@ pub struct TaskView {
     pub container_mem_per_worker_mb: Option<usize>,
     /// Highest memory seen for its process tree, MB.
     pub peak_mb: u64,
+    /// Running: most recent sampled memory (RSS / physical footprint) of its process tree, MB.
+    /// None until sampled (or from an older server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_mb: Option<u64>,
     /// Running: its process tree's user + system CPU time so far (ms), and that over its elapsed
     /// time: the cores it has used on average. None until measured.
     #[serde(default)]
     pub cpu_ms: Option<u64>,
     #[serde(default)]
     pub cores: Option<f64>,
+    /// Running: cores used between the server's last two samples of this task's CPU time.
+    /// None until sampled (or from an older server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores_now: Option<f64>,
+    /// Running: highest sample-to-sample core rate seen so far in this run.
+    /// Derived at the server's sampling interval, so it may read below the wrapper's 1 s
+    /// `peak_mc` recorded in events. None until sampled (or from an older server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores_peak: Option<f64>,
+    /// True for `--unmeasured` stand-in tasks whose real work runs outside the wrapper (for
+    /// example in the Docker daemon), so wrapper CPU/memory figures are not the task's real use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured: Option<bool>,
+    /// Running `--unmeasured` task (Linux, when the Docker daemon cgroup is observed): current
+    /// positive delta (MB) of the daemon cgroup above the baseline taken when this task started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_current_mb: Option<u64>,
+    /// Running `--unmeasured` task (Linux, when the Docker daemon cgroup is observed): maximum
+    /// positive delta (MB) of the daemon cgroup over this task's window so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_peak_mb: Option<u64>,
+    /// Running `--unmeasured` task: maximum concurrent `--unmeasured` tasks sharing the daemon
+    /// window so far (present whenever `daemon_peak_mb` is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_shared: Option<usize>,
     /// Running: seconds since it started. Waiting: seconds it has waited.
     pub elapsed_s: f64,
     /// Expected run time from its history, at the width it runs at (or would start at).

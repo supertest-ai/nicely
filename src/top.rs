@@ -465,6 +465,9 @@ fn cpu_parts(s: &Snapshot) -> Vec<(u8, Vec<Span<'static>>)> {
         ));
     }
     parts.push((2, vec![Span::raw(format!("load {:.1}", s.load1))]));
+    if let Some(peak) = s.cores_busy_peak {
+        parts.push((3, vec![Span::raw(format!("peak {peak:.1} busy"))]));
+    }
     if let Some(p) = s.psi_cpu {
         parts.push((3, vec![Span::styled(format!("psi cpu {p:.0}%"), dim())]));
     }
@@ -643,6 +646,9 @@ fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
                     Style::new().fg(OUTSIDE),
                 )],
             ));
+        }
+        if let Some(peak) = s.cores_busy_peak {
+            parts.push((4, vec![Span::raw(format!("peak {peak:.1} busy"))]));
         }
         return vec![Line::from(fit_parts(parts, w as usize))];
     }
@@ -1118,68 +1124,234 @@ fn runs_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum RunCol {
+    Task,
+    Run,
+    Cpu,
+    Mean,
+    MemNow,
+    MemPeak,
+    MemBar,
+    RanExpected,
+    TimeBar,
+    Left,
+    Class,
+}
+
+fn is_unmeasured(t: &TaskView) -> bool {
+    t.unmeasured == Some(true)
+}
+
+fn daemon_peak_suffix(t: &TaskView) -> Option<String> {
+    t.daemon_peak_mb.map(|dmb| match t.daemon_shared {
+        Some(sh) if sh > 1 => format!(" +d{} ({sh}sh)", size(dmb)),
+        _ => format!(" +d{}", size(dmb)),
+    })
+}
+
 fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
     let ts = &s.running;
     let runs: Vec<String> = ts.iter().map(|t| run_name(s, &t.run, &t.group)).collect();
-    let cpu = |t: &TaskView| match t.cores {
-        Some(c) => format!("{c:.1}/{}", t.cpus),
-        None => t.cpus.to_string(),
+    let has_cpu_shape = ts
+        .iter()
+        .any(|t| t.cores_now.is_some() && t.cores_peak.is_some());
+    let has_cur_mem = ts.iter().any(|t| t.current_mb.is_some());
+    let task_label = |t: &TaskView| {
+        if is_unmeasured(t) {
+            format!("{} [unm]", t.task)
+        } else {
+            t.task.clone()
+        }
     };
-    let mem = |t: &TaskView| {
+    let cpu = |t: &TaskView| match (t.cores_now, t.cores_peak) {
+        (Some(now), Some(peak)) => format!("{now:.1} · {peak:.1} / {}", t.cpus),
+        _ => match t.cores {
+            Some(c) => format!("{c:.1}/{}", t.cpus),
+            None => t.cpus.to_string(),
+        },
+    };
+    let mean = |t: &TaskView| t.cores.map_or_else(|| "—".into(), |c| format!("{c:.1}"));
+    let mem_now = |t: &TaskView| match t.current_mb {
+        Some(mb) => match t.daemon_current_mb {
+            Some(dmb) => format!("{} +d{}", size(mb), size(dmb)),
+            None => size(mb),
+        },
+        None => "—".into(),
+    };
+    let mem_base = |t: &TaskView| {
         if t.mem > 0 {
             sizes(t.peak_mb, t.mem as u64)
         } else {
             size(t.peak_mb)
         }
     };
-    let cols = [
-        Col::new("task", widest(ts.iter().map(|t| t.task.as_str()))).shrink(10),
-        Col::new("run", widest(runs.iter().map(String::as_str)))
-            .shrink(8)
-            .drop(2),
-        Col::new(
-            if ts.iter().any(|t| t.cores.is_some()) {
-                "used/cpu"
-            } else {
-                "cpu"
-            },
-            ts.iter().map(|t| width(&cpu(t)) as u16).max().unwrap_or(0),
+    let mem_peak = |t: &TaskView| match daemon_peak_suffix(t) {
+        Some(suf) => format!("{}{suf}", mem_base(t)),
+        None => mem_base(t),
+    };
+    let cpu_head = if has_cpu_shape {
+        "now·peak/cpu"
+    } else if ts.iter().any(|t| t.cores.is_some()) {
+        "used/cpu"
+    } else {
+        "cpu"
+    };
+    let mut specs: Vec<(RunCol, Col)> = vec![
+        (
+            RunCol::Task,
+            Col::new(
+                "task",
+                ts.iter()
+                    .map(|t| width(&task_label(t)) as u16)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .shrink(10),
         ),
-        Col::new(
-            "peak/grant",
-            ts.iter().map(|t| width(&mem(t)) as u16).max().unwrap_or(0),
+        (
+            RunCol::Run,
+            Col::new("run", widest(runs.iter().map(String::as_str)))
+                .shrink(8)
+                .drop(2),
         ),
-        Col::new("", 6).drop(5).grow(12),
-        Col::new("ran/expected", 11).drop(1),
-        Col::new("", 6).drop(4).grow(16),
-        Col::new("left", 6),
-        Col::new("class", widest(ts.iter().map(|t| t.class.as_str()))).drop(6),
+        (
+            RunCol::Cpu,
+            Col::new(
+                cpu_head,
+                ts.iter().map(|t| width(&cpu(t)) as u16).max().unwrap_or(0),
+            ),
+        ),
     ];
+    if has_cpu_shape {
+        specs.push((
+            RunCol::Mean,
+            Col::new(
+                "mean",
+                ts.iter().map(|t| width(&mean(t)) as u16).max().unwrap_or(0),
+            )
+            .drop(8),
+        ));
+    }
+    if has_cur_mem {
+        specs.push((
+            RunCol::MemNow,
+            Col::new(
+                "mem",
+                ts.iter()
+                    .map(|t| width(&mem_now(t)) as u16)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .drop(7),
+        ));
+    }
+    specs.extend([
+        (
+            RunCol::MemPeak,
+            Col::new(
+                "peak/grant",
+                ts.iter()
+                    .map(|t| width(&mem_peak(t)) as u16)
+                    .max()
+                    .unwrap_or(0),
+            ),
+        ),
+        (RunCol::MemBar, Col::new("", 6).drop(5).grow(12)),
+        (RunCol::RanExpected, Col::new("ran/expected", 11).drop(1)),
+        (RunCol::TimeBar, Col::new("", 6).drop(4).grow(16)),
+        (RunCol::Left, Col::new("left", 6)),
+        (
+            RunCol::Class,
+            Col::new("class", widest(ts.iter().map(|t| t.class.as_str()))).drop(6),
+        ),
+    ]);
+    let cols: Vec<Col> = specs.iter().map(|&(_, c)| c).collect();
+    let kinds: Vec<RunCol> = specs.iter().map(|&(k, _)| k).collect();
     let items: Vec<usize> = (0..ts.len()).collect();
     table(&cols, w, header, &items, move |&i, col, cw| {
         let t = &ts[i];
+        let unm = is_unmeasured(t);
         let left = t.est_s.map(|e| e - t.elapsed_s);
-        let mem_style = peak_style(t.peak_mb, t.mem);
-        match col {
-            0 => Line::styled(clip(&t.task, cw as usize), Style::new().bold()),
-            1 => Line::styled(clip(&runs[i], cw as usize), dim()),
-            2 => match t.cores {
-                Some(c) => Line::styled(cpu(t), cores_style(c, t.cpus)),
-                None => Line::raw(cpu(t)),
+        let mem_style = if unm || t.mem == 0 {
+            dim()
+        } else {
+            peak_style(t.peak_mb, t.mem)
+        };
+        match kinds[col] {
+            RunCol::Task => {
+                if unm && cw >= 8 {
+                    let name = clip(&t.task, (cw as usize).saturating_sub(6));
+                    Line::from(vec![
+                        Span::styled(name, Style::new().bold()),
+                        Span::styled(" [unm]", dim()),
+                    ])
+                } else {
+                    Line::styled(clip(&task_label(t), cw as usize), Style::new().bold())
+                }
+            }
+            RunCol::Run => Line::styled(clip(&runs[i], cw as usize), dim()),
+            RunCol::Cpu => {
+                if unm {
+                    Line::styled(cpu(t), dim())
+                } else if let (Some(now), Some(peak)) = (t.cores_now, t.cores_peak) {
+                    Line::from(vec![
+                        Span::raw(format!("{now:.1}")),
+                        Span::styled(" · ", dim()),
+                        Span::styled(format!("{peak:.1}"), cores_style(peak, t.cpus)),
+                        Span::styled(" / ", dim()),
+                        Span::raw(t.cpus.to_string()),
+                    ])
+                } else {
+                    match t.cores {
+                        Some(c) => Line::styled(cpu(t), cores_style(c, t.cpus)),
+                        None => Line::raw(cpu(t)),
+                    }
+                }
+            }
+            RunCol::Mean => match t.cores {
+                Some(c) if !unm => Line::raw(format!("{c:.1}")),
+                _ => Line::styled(mean(t), dim()),
             },
-            3 if t.mem == 0 => Line::styled(mem(t), dim()),
-            3 => Line::styled(mem(t), mem_style),
-            4 if t.mem == 0 => Line::raw(""),
-            4 => meter(
+            RunCol::MemNow => match t.current_mb {
+                Some(mb) => {
+                    let st = if unm || t.mem == 0 {
+                        dim()
+                    } else {
+                        peak_style(mb, t.mem)
+                    };
+                    match t.daemon_current_mb {
+                        Some(dmb) => Line::from(vec![
+                            Span::styled(size(mb), st),
+                            Span::raw(format!(" +d{}", size(dmb))),
+                        ]),
+                        None => Line::styled(size(mb), st),
+                    }
+                }
+                None => Line::styled("—", dim()),
+            },
+            RunCol::MemPeak => {
+                let base = mem_base(t);
+                match daemon_peak_suffix(t) {
+                    Some(suf) => Line::from(vec![Span::styled(base, mem_style), Span::raw(suf)]),
+                    None => Line::styled(base, mem_style),
+                }
+            }
+            RunCol::MemBar if t.mem == 0 => Line::raw(""),
+            RunCol::MemBar => meter(
                 cw,
                 t.peak_mb as f64 / t.mem as f64,
-                Style::new().fg(OURS).patch(mem_style),
+                if unm {
+                    dim()
+                } else {
+                    Style::new().fg(OURS).patch(mem_style)
+                },
             ),
-            5 => match t.est_s {
+            RunCol::RanExpected => match t.est_s {
                 Some(e) => Line::raw(format!("{}/{}", dur(t.elapsed_s), dur(e))),
                 None => Line::from(vec![Span::raw(dur(t.elapsed_s)), Span::styled("/—", dim())]),
             },
-            6 => match t.est_s {
+            RunCol::TimeBar => match t.est_s {
                 Some(e) if t.elapsed_s > e => meter(cw, 1.0, Style::new().fg(WARN)),
                 Some(e) => meter(
                     cw,
@@ -1188,7 +1360,7 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                 ),
                 None => meter(cw, 0.0, dim()),
             },
-            7 => match (left, t.est_s) {
+            RunCol::Left => match (left, t.est_s) {
                 // Past its usual time: by how much.
                 (Some(l), _) if l < 0.0 => {
                     Line::styled(format!("+{}", dur(-l)), Style::new().fg(WARN))
@@ -1199,7 +1371,7 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                 (Some(l), _) => Line::raw(dur(l)),
                 _ => Line::styled("—", dim()),
             },
-            _ => Line::styled(t.class.clone(), dim()),
+            RunCol::Class => Line::styled(t.class.clone(), dim()),
         }
     })
 }
@@ -1288,11 +1460,41 @@ fn detail(f: &mut Frame, t: &TaskView) {
     let per = if t.mem_per_worker > 0 { "/worker" } else { "" };
     let unknown = || "—".to_string();
     let key = |k: &str| Span::styled(format!("{k} "), dim());
+    let unm = is_unmeasured(t);
+    let mut head_spans = vec![
+        Span::styled(t.task.clone(), Style::new().bold()),
+        Span::styled(format!("  {} · {}", t.run, t.class), dim()),
+    ];
+    if unm {
+        head_spans.push(Span::styled(" · unmeasured (wrapper only)", dim()));
+    }
+    let mut mem_spans = vec![
+        key("asked"),
+        Span::raw(format!(
+            "{}, {} MB · ",
+            cpus_asked(&t.want_cpus),
+            t.want_mem
+        )),
+        key("granted"),
+        Span::raw(format!("{} CPUs, {} MB · ", t.cpus, t.mem)),
+    ];
+    if let Some(cur) = t.current_mb {
+        let cur_style = if unm { dim() } else { peak_style(cur, t.mem) };
+        mem_spans.push(key("now"));
+        mem_spans.push(Span::styled(format!("{cur} MB"), cur_style));
+        mem_spans.push(Span::raw(" · "));
+    }
+    mem_spans.push(key("peak"));
+    mem_spans.push(Span::styled(
+        format!("{} MB", t.peak_mb),
+        if unm {
+            dim()
+        } else {
+            peak_style(t.peak_mb, t.mem)
+        },
+    ));
     let mut lines = vec![
-        Line::from(vec![
-            Span::styled(t.task.clone(), Style::new().bold()),
-            Span::styled(format!("  {} · {}", t.run, t.class), dim()),
-        ]),
+        Line::from(head_spans),
         Line::from(vec![
             key("pid"),
             Span::raw(format!(
@@ -1312,19 +1514,21 @@ fn detail(f: &mut Frame, t: &TaskView) {
                     .map_or("none yet".into(), |m| format!("{m} MB{per}")),
             ),
         ]),
-        Line::from(vec![
-            key("asked"),
-            Span::raw(format!(
-                "{}, {} MB · ",
-                cpus_asked(&t.want_cpus),
-                t.want_mem
-            )),
-            key("granted"),
-            Span::raw(format!("{} CPUs, {} MB · ", t.cpus, t.mem)),
-            key("peak"),
-            Span::styled(format!("{} MB", t.peak_mb), peak_style(t.peak_mb, t.mem)),
-        ]),
+        Line::from(mem_spans),
     ];
+    if let Some(dpeak) = t.daemon_peak_mb {
+        let mut dspans = vec![key("daemon mem")];
+        if let Some(dcur) = t.daemon_current_mb {
+            dspans.push(Span::raw(format!("{dcur} MB now · ")));
+        }
+        dspans.push(Span::raw(format!("{dpeak} MB peak")));
+        if let Some(sh) = t.daemon_shared
+            && sh > 1
+        {
+            dspans.push(Span::styled(format!(" (shared by {sh})"), dim()));
+        }
+        lines.push(Line::from(dspans));
+    }
     let hist = t
         .hist_cores
         .map_or("no history".into(), |c| format!("history {c:.1} cores"));
@@ -1337,13 +1541,42 @@ fn detail(f: &mut Frame, t: &TaskView) {
                 t.est_s.map_or("unknown".into(), dur)
             )),
         ]));
-        lines.push(Line::from(match t.cores {
-            Some(c) => vec![
+        lines.push(Line::from(match (t.cores_now, t.cores_peak, t.cores) {
+            (Some(now), Some(peak), Some(mean)) => vec![
+                key("cpu"),
+                Span::raw(format!("{now:.1} now · ")),
+                Span::styled(
+                    format!("{peak:.1} peak"),
+                    if unm {
+                        dim()
+                    } else {
+                        cores_style(peak, t.cpus)
+                    },
+                ),
+                Span::raw(format!(" · {mean:.1} mean of {} · {hist}", t.cpus)),
+            ],
+            (Some(now), Some(peak), None) => vec![
+                key("cpu"),
+                Span::raw(format!("{now:.1} now · ")),
+                Span::styled(
+                    format!("{peak:.1} peak"),
+                    if unm {
+                        dim()
+                    } else {
+                        cores_style(peak, t.cpus)
+                    },
+                ),
+                Span::raw(format!(" of {} · {hist}", t.cpus)),
+            ],
+            (_, _, Some(c)) => vec![
                 key("using"),
-                Span::styled(format!("{c:.1} cores"), cores_style(c, t.cpus)),
+                Span::styled(
+                    format!("{c:.1} cores"),
+                    if unm { dim() } else { cores_style(c, t.cpus) },
+                ),
                 Span::raw(format!(" on average of {} · {hist}", t.cpus)),
             ],
-            None => vec![Span::raw(format!("CPU use not measured yet · {hist}"))],
+            (_, _, None) => vec![Span::raw(format!("CPU use not measured yet · {hist}"))],
         }));
     } else {
         let why = t.blocked.as_deref().unwrap_or("—");
@@ -1619,6 +1852,7 @@ mod tests {
                 container_reserved_mb: None,
                 container_vm_mem_mb: None,
                 load1: 12.3,
+                cores_busy_peak: None,
                 psi_cpu: Some(4.0),
                 pressure: "psi 0%".into(),
                 mem_backstop: false,
@@ -2230,5 +2464,345 @@ mod tests {
         assert!(s.contains("cpu_feedback"), "{s}");
         assert_ne!(blocked_style("cpu_feedback"), blocked_style("backstop"));
         assert_ne!(blocked_style("cpu_feedback"), blocked_style("cpu"));
+    }
+
+    #[test]
+    fn bursty_task_shows_now_peak_grant_mean_and_current_memory() {
+        let mut app = fixture();
+        let s = snap(&mut app);
+        s.running.clear();
+        let mut bursty = task(21, "demo", "web:e2e");
+        bursty.cpus = 8;
+        bursty.mem = 3000;
+        bursty.current_mb = Some(420);
+        bursty.peak_mb = 2140;
+        bursty.cpu_ms = Some(140_000);
+        bursty.cores = Some(1.4);
+        bursty.cores_now = Some(0.3);
+        bursty.cores_peak = Some(8.4);
+        bursty.elapsed_s = 100.0;
+        bursty.est_s = Some(240.0);
+
+        let mut idle = task(22, "demo", "api:idle");
+        idle.cpus = 8;
+        idle.mem = 1000;
+        idle.current_mb = Some(100);
+        idle.peak_mb = 120;
+        idle.cpu_ms = Some(20_000);
+        idle.cores = Some(0.2);
+        idle.cores_now = Some(0.2);
+        idle.cores_peak = Some(1.0);
+        idle.elapsed_s = 100.0;
+        idle.est_s = Some(240.0);
+
+        s.running = vec![bursty, idle];
+
+        for (w, h) in [(160, 40), (120, 40)] {
+            let buf = screen(&app, w, h);
+            let out = dump(&buf);
+            let row = out.lines().find(|l| l.contains("web:e2e")).unwrap();
+            assert!(
+                row.contains("0.3 · 8.4 / 8"),
+                "{w}x{h}: bursty CPU shape missing from row:\n{out}"
+            );
+            assert!(
+                row.contains("1.4"),
+                "{w}x{h}: mean missing from row:\n{out}"
+            );
+            assert!(
+                row.contains("420M"),
+                "{w}x{h}: current memory missing from row:\n{out}"
+            );
+            assert!(
+                row.contains("2.1/3.0G"),
+                "{w}x{h}: peak/grant missing from row:\n{out}"
+            );
+            // Peak 8.4 >= 8 * 0.5: must not warn yellow despite low now (0.3) and mean (1.4).
+            assert_ne!(
+                style_of(&buf, "8.4").fg,
+                Some(Color::Yellow),
+                "{w}x{h}: bursty task reaching its grant should not warn yellow"
+            );
+            // Truly over-granted task (peak 1.0 < 8 * 0.5) warns yellow.
+            assert_eq!(
+                style_of(&buf, "1.0").fg,
+                Some(Color::Yellow),
+                "{w}x{h}: over-granted task peak should warn yellow"
+            );
+        }
+
+        // Detail modal always shows now, peak, mean, and current + peak memory even when narrow.
+        (app.selected, app.detail) = (Some(21), true);
+        for (w, h) in [(80, 24), (120, 40)] {
+            let out = text_at(&app, w, h);
+            for want in ["0.3", "8.4", "1.4", "420 MB", "2140 MB"] {
+                assert!(
+                    out.contains(want),
+                    "{w}x{h}: {want:?} missing from detail:\n{out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_new_fields_fall_back_to_legacy_display() {
+        // Older-server JSON omits every new optional field.
+        let legacy_json = r#"{
+            "schema": 1,
+            "t_ms": 1000000,
+            "sched": "group",
+            "cpus_nominal": 8,
+            "cpus_pool": 8,
+            "cpus_outside": 0.0,
+            "cpus_used": 6,
+            "mem_budget_mb": 8000,
+            "mem_reserved_mb": 3000,
+            "mem_avail_mb": 5000,
+            "load1": 2.4,
+            "psi_cpu_pct": null,
+            "mem_pressure": "normal",
+            "mem_backstop": false,
+            "head": null,
+            "runs": [{"group": "g1", "label": "ci", "class": "gate", "thread": null, "done": 0, "running": 1, "queued": 0, "finish_in_s": 120.0}],
+            "running": [{
+                "id": 1,
+                "group": "g1",
+                "run": "ci",
+                "task": "web:e2e",
+                "class": "gate",
+                "want_cpus": "6..6",
+                "want_mem_mb": 3000,
+                "want_mem_per_worker_mb": 0,
+                "need_cpus": 6,
+                "need_mem_mb": 3000,
+                "cpus": 6,
+                "mem_mb": 3000,
+                "peak_mb": 2140,
+                "cpu_ms": 199500,
+                "cores": 2.1,
+                "elapsed_s": 95.0,
+                "expected_s": 240.0,
+                "blocked": null,
+                "why": null,
+                "start_in_s": null,
+                "start_at_least": false,
+                "pid": 100,
+                "pgid": 101,
+                "enforce": "watchdog",
+                "history_mb": 500,
+                "history_cores": 2.5,
+                "thread": null
+            }],
+            "queue": []
+        }"#;
+        let s: Snapshot = serde_json::from_str(legacy_json).unwrap();
+        let mut app = App {
+            snap: Some(s),
+            ..Default::default()
+        };
+        let out = text_at(&app, 120, 40);
+        let row = out.lines().find(|l| l.contains("web:e2e")).unwrap();
+        assert!(row.contains("2.1/6"), "legacy CPU fallback missing:\n{out}");
+        assert!(row.contains("2.1/3.0G"), "legacy mem missing:\n{out}");
+        assert!(
+            !out.contains("now·peak/cpu"),
+            "new CPU header should not appear for legacy server:\n{out}"
+        );
+        let cpu_line = out.lines().find(|l| l.starts_with("CPU")).unwrap();
+        assert!(
+            !cpu_line.contains("busy"),
+            "host busy peak should not appear for legacy server:\n{cpu_line}"
+        );
+
+        (app.selected, app.detail) = (Some(1), true);
+        let det = text_at(&app, 80, 24);
+        assert!(det.contains("using 2.1 cores on average"), "{det}");
+    }
+
+    #[test]
+    fn narrow_widths_drop_mean_then_current_mem_before_existing_columns() {
+        let mut app = fixture();
+        let s = snap(&mut app);
+        s.running.truncate(1);
+        let t = &mut s.running[0];
+        t.task = "web:e2e".into();
+        t.run = "fix-login".into();
+        t.class = "gate".into();
+        t.cpus = 8;
+        t.mem = 3000;
+        t.current_mb = Some(420);
+        t.peak_mb = 2140;
+        t.cores = Some(1.4);
+        t.cores_now = Some(0.3);
+        t.cores_peak = Some(8.4);
+
+        let running_row = |w: u16| -> String {
+            let out = text_at(&app, w, 40);
+            for line in out.lines() {
+                assert!(
+                    width(line) <= w as usize,
+                    "width {w}: line overflowed ({} > {w}): {line:?}",
+                    width(line)
+                );
+            }
+            assert!(!out.contains('?'), "width {w}: unexpected '?':\n{out}");
+            out.lines()
+                .find(|l| l.contains("web:e2e"))
+                .unwrap_or("")
+                .to_string()
+        };
+
+        // Wide (120 cols, single-column body): all columns fit.
+        let wide = running_row(120);
+        assert!(wide.contains("0.3 · 8.4 / 8"), "wide:\n{wide}");
+        assert!(wide.contains("1.4"), "wide mean:\n{wide}");
+        assert!(wide.contains("420M"), "wide cur mem:\n{wide}");
+        assert!(wide.contains("2.1/3.0G"), "wide peak/grant:\n{wide}");
+        assert!(wide.contains("gate"), "wide class:\n{wide}");
+
+        // Sweep widths from 120 down to 50 and find the widest width where each column disappears.
+        let mut mean_gone_at = None;
+        let mut mem_gone_at = None;
+        let mut class_gone_at = None;
+        for w in (50..=120).rev() {
+            let row = running_row(w);
+            let has_mean = row.contains("1.4");
+            let has_mem = row.contains("420M");
+            let has_class = row.contains("gate");
+            if !has_mean && mean_gone_at.is_none() {
+                mean_gone_at = Some(w);
+                assert!(
+                    has_mem,
+                    "at w={w}, current mem must survive after mean drops: {row}"
+                );
+                assert!(
+                    has_class,
+                    "at w={w}, class must survive after mean drops: {row}"
+                );
+            }
+            if !has_mem && mem_gone_at.is_none() {
+                mem_gone_at = Some(w);
+                assert!(
+                    !has_mean,
+                    "at w={w}, mean must already be gone before current mem drops: {row}"
+                );
+                assert!(
+                    has_class,
+                    "at w={w}, class must survive after current mem drops: {row}"
+                );
+            }
+            if !has_class && class_gone_at.is_none() {
+                class_gone_at = Some(w);
+                assert!(
+                    !has_mean && !has_mem,
+                    "at w={w}, both new columns must drop before class: {row}"
+                );
+            }
+        }
+        assert!(
+            mean_gone_at > mem_gone_at && mem_gone_at > class_gone_at,
+            "expected drop order mean ({mean_gone_at:?}) > cur mem ({mem_gone_at:?}) > class ({class_gone_at:?})"
+        );
+
+        // At 80x24 and 60x15, core CPU shape and peak/grant remain intact.
+        for (w, h) in [(80, 24), (60, 15)] {
+            let out = text_at(&app, w, h);
+            let row = out.lines().find(|l| l.contains("web:e2e")).unwrap();
+            assert!(row.contains("0.3 · 8.4 / 8"), "{w}x{h}:\n{out}");
+            assert!(row.contains("2.1/3.0G"), "{w}x{h}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn header_shows_host_busy_cores_high_water_mark_when_present() {
+        let mut app = fixture();
+        snap(&mut app).cores_busy_peak = Some(18.4);
+        let out = text_at(&app, 120, 40);
+        let cpu_line = out.lines().find(|l| l.starts_with("CPU")).unwrap();
+        assert!(
+            cpu_line.contains("18.4") && cpu_line.contains("busy"),
+            "host busy peak missing from CPU header:\n{cpu_line}"
+        );
+        // Fits on narrow 80-col header without overflow.
+        let narrow = text_at(&app, 80, 24);
+        for line in narrow.lines() {
+            assert!(width(line) <= 80, "overflowed 80 cols: {line:?}");
+        }
+    }
+
+    #[test]
+    fn unmeasured_task_shows_marker_and_daemon_figures_when_present() {
+        let mut app = fixture();
+        let s = snap(&mut app);
+        let mut plain_unm = task(31, "deploy", "docker:deploy");
+        plain_unm.cpus = 4;
+        plain_unm.mem = 2000;
+        plain_unm.current_mb = Some(8);
+        plain_unm.peak_mb = 12;
+        plain_unm.cores = Some(0.0);
+        plain_unm.cores_now = Some(0.0);
+        plain_unm.cores_peak = Some(0.1);
+        plain_unm.unmeasured = Some(true);
+
+        let mut daemon_unm = task(32, "deploy", "docker:build");
+        daemon_unm.cpus = 4;
+        daemon_unm.mem = 4000;
+        daemon_unm.current_mb = Some(10);
+        daemon_unm.peak_mb = 16;
+        daemon_unm.cores = Some(0.0);
+        daemon_unm.cores_now = Some(0.0);
+        daemon_unm.cores_peak = Some(0.1);
+        daemon_unm.unmeasured = Some(true);
+        daemon_unm.daemon_current_mb = Some(180);
+        daemon_unm.daemon_peak_mb = Some(350);
+        daemon_unm.daemon_shared = Some(2);
+
+        let mut regular = task(33, "deploy", "api:test");
+        regular.cpus = 4;
+        regular.mem = 1000;
+        regular.current_mb = Some(200);
+        regular.peak_mb = 400;
+        regular.cores = Some(3.0);
+        regular.cores_now = Some(3.2);
+        regular.cores_peak = Some(3.8);
+
+        s.running = vec![plain_unm, daemon_unm, regular];
+
+        let buf = screen(&app, 140, 40);
+        let out = dump(&buf);
+        let r_plain = out.lines().find(|l| l.contains("docker:deploy")).unwrap();
+        let r_daemon = out.lines().find(|l| l.contains("docker:build")).unwrap();
+        let r_reg = out.lines().find(|l| l.contains("api:test")).unwrap();
+
+        assert!(r_plain.contains("[unm]"), "marker missing:\n{r_plain}");
+        assert!(r_daemon.contains("[unm]"), "marker missing:\n{r_daemon}");
+        assert!(
+            !r_reg.contains("[unm]"),
+            "regular task must not be marked:\n{r_reg}"
+        );
+
+        // Daemon figures appear beside wrapper memory when available.
+        assert!(
+            r_daemon.contains("180M") && r_daemon.contains("350M") && r_daemon.contains("2sh"),
+            "daemon figures missing from row:\n{r_daemon}"
+        );
+        // Unmeasured row must not warn yellow on low wrapper CPU.
+        assert_ne!(
+            style_of(&buf, "0.0 · 0.1 / 4").fg,
+            Some(Color::Yellow),
+            "unmeasured task wrapper CPU should not warn yellow"
+        );
+
+        // Detail modal explains unmeasured and shows daemon memory.
+        (app.selected, app.detail) = (Some(32), true);
+        let det = text_at(&app, 100, 30);
+        assert!(
+            det.contains("unmeasured"),
+            "detail missing unmeasured:\n{det}"
+        );
+        assert!(
+            det.contains("180 MB") && det.contains("350 MB"),
+            "detail missing daemon memory:\n{det}"
+        );
     }
 }
