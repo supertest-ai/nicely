@@ -337,7 +337,7 @@ flowchart LR
 
 - **Task syntax compatibility.** The task-side syntax (`--cpus`, `--off-cpus`,
   `--mem-per-worker`, `--mem`, `--container-mem`, `--container-mem-per-worker`, `--class`, `--key`,
-  `--unmeasured`, `--provisional`, `--probe-json`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
+  `--unmeasured`, `--provisional`, `--probe-json`, `--session-bus`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
   not yet frozen: until a declared stabilisation point, a release may break a line when needed to
   get the API right (listed under **Breaking** in the release notes with the first enforcing
   version). After stabilisation, the syntax is additive-only. See

@@ -4280,3 +4280,31 @@ fn wait_for_event_line(
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_bus_gives_cmd_the_user_bus_that_nicely_otherwise_hides() {
+    let e = Env::new("bus", &["--pool", "2", "--mem-budget", "4000"]);
+    let uid = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+    let user_bus = format!("unix:path=/run/user/{}/bus", uid.trim());
+    let hidden = "unix:path=/nonexistent";
+    // (cgroup, flags, the caller's bus, what CMD sees). Scoped is CMD in its own systemd scope;
+    // unscoped is nested or without cgroups, under a caller that hid the bus as an outer task does.
+    for (cgroup, flags, caller, want) in [
+        ("1", &["--session-bus"][..], hidden, user_bus.as_str()),
+        ("0", &["--session-bus"][..], hidden, user_bus.as_str()),
+        ("1", &[][..], user_bus.as_str(), hidden),
+    ] {
+        let mut args = vec!["--key", "bus"];
+        args.extend(flags);
+        args.extend(["--", "sh", "-c", "echo \"$DBUS_SESSION_BUS_ADDRESS\" > bus"]);
+        let c = e
+            .nicely(&args)
+            .env("NICELY_CGROUP", cgroup)
+            .env("DBUS_SESSION_BUS_ADDRESS", caller)
+            .spawn()
+            .unwrap();
+        assert!(finish(c).success());
+        assert_eq!(e.read("bus"), want, "cgroup={cgroup} flags={flags:?}");
+    }
+}
