@@ -17,10 +17,15 @@ const MACHINE: &str = "cpus=8,mem_avail=16000";
 struct Env {
     dir: PathBuf,
     server: Child,
+    machine: &'static str,
 }
 
 impl Env {
     fn new(tag: &str) -> Env {
+        Self::with_machine(tag, MACHINE)
+    }
+
+    fn with_machine(tag: &str, machine: &'static str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nb-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -29,11 +34,15 @@ impl Env {
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", machine)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let e = Env { dir, server };
+        let e = Env {
+            dir,
+            server,
+            machine,
+        };
         let t = Instant::now();
         while !e.dir.join("s").exists() {
             assert!(
@@ -55,7 +64,7 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
             .env("NICELY_CGROUP", "0")
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", self.machine)
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
@@ -496,31 +505,9 @@ fn bench_exits_nonzero_with_rerun_advice_when_ranged_task_has_one_memory_valid_w
     // Use a 2-core test machine and request widths 1,4: width 1 succeeds and is granted 1 CPU,
     // while width 4 exits 0 but gets a short grant (2 < 4 CPUs), leaving only one memory-valid
     // width. Every child exits 0, so the non-zero exit comes strictly from the unfittable memory.
-    let dir = PathBuf::from("/tmp").join(format!("nb-ranged-unfit-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let machine = "cpus=2,mem_avail=16000";
-    let mut server = Command::new(NICELY)
-        .arg("serve")
-        .env("NICELY_SOCK", dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("XDG_STATE_HOME", &dir)
-        .env("NICELY_TEST_MACHINE", machine)
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let t = Instant::now();
-    while !dir.join("s").exists() {
-        assert!(
-            t.elapsed() < Duration::from_secs(15),
-            "server never started"
-        );
-        sleep(Duration::from_millis(20));
-    }
-
-    let out = Command::new(NICELY)
-        .arg("bench")
-        .args([
+    let e = Env::with_machine("ranged-unfit", "cpus=2,mem_avail=16000");
+    let out = e
+        .bench(&[
             "--widths",
             "1,4",
             "--repeat",
@@ -532,24 +519,8 @@ fn bench_exits_nonzero_with_rerun_advice_when_ranged_task_has_one_memory_valid_w
             "-c",
             "sleep 0.5 # {cpus}",
         ])
-        .env("NICELY", "1")
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("NICELY_SOCK", dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("XDG_STATE_HOME", &dir)
-        .env("NICELY_CGROUP", "0")
-        .env("NICELY_TEST_MACHINE", machine)
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_CLASS")
-        .env_remove("NICELY_GROUP")
-        .env_remove("MOON_TARGET")
-        .current_dir(&dir)
         .output()
         .unwrap();
-
-    let _ = server.kill();
-    let _ = server.wait();
-    let _ = fs::remove_dir_all(&dir);
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
