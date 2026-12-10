@@ -4009,3 +4009,29 @@ fn sliced_run_with_container_mem_per_worker_caps_slice_at_client_plus_cw() {
     e.go("goslice");
     assert!(finish(c).success());
 }
+
+#[test]
+fn an_ungoverned_nested_task_drops_inherited_task_id_and_container_args() {
+    let dir = std::env::temp_dir().join(format!("nw-nested-off-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let out = Command::new(NICELY)
+        .args([
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            r#"printf "%s|%s\n" "${NICELY_TASK_ID-unset}" "${NICELY_CONTAINER_ARGS-unset}""#,
+        ])
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("NICELY_PARENT", dir.join("n999999.sock"))
+        .env("NICELY_TASK_ID", "bad id --all")
+        .env("NICELY_CONTAINER_ARGS", "--label=nicely.task=bad")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset|unset");
+}
