@@ -4042,3 +4042,127 @@ fn an_ungoverned_nested_task_drops_inherited_task_id_and_container_args() {
     assert!(stderr.contains("running ungoverned"), "stderr: {stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset|unset");
 }
+
+#[test]
+fn undeclared_ranged_task_fits_slope_without_enabling_hard_memory_cap() {
+    // Seed a ranged undeclared task with multi-width history spanning >= 2x so the wrapper
+    // auto-fits `mem_per_worker > 0`. Verify narrow grants book less than wide grants, AND
+    // that the auto-fitted per-worker term never turns on MemoryMax or the watchdog kill cap.
+    let e = Env::with_machine(
+        "undecl-fit",
+        &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
+        "cpus=4,mem_avail=8000",
+    );
+    let cgroups: &[&str] = if cfg!(target_os = "linux") {
+        &["0", "1"] // watchdog, then systemd scope/slice MemoryMax
+    } else {
+        &["0"]
+    };
+
+    for cgroup in cgroups {
+        let key = format!("undecl-fit-{cgroup}");
+        // Record two clean runs spanning 4x (w=1 -> 40 MB, w=4 -> 160 MB) directly in this
+        // test's isolated state dir (never touching host state).
+        let seed_path = {
+            let out = e
+                .nicely(&["--cpus", "1", "--key", &key, "--", "true"])
+                .env("NICELY_CGROUP", cgroup)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let mem_dir = e.dir.join("nicely/mem");
+            fs::read_dir(&mem_dir)
+                .unwrap()
+                .map(|r| r.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&format!("{key}-")))
+                })
+                .expect("seeded history file")
+        };
+        fs::write(&seed_path, "1 40 2000 1000 1000\n4 160 2000 4000 4000\n").unwrap();
+
+        // 1. Wide grant (idle 4-core pool -> w=4): booked around 200 MB (ceil(160 * 1.25)).
+        let wide_out = e
+            .nicely(&[
+                "--cpus",
+                "1..4",
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                &format!("echo {{cpus}} {{mem}} > wide-{cgroup}"),
+            ])
+            .env("NICELY_CGROUP", cgroup)
+            .output()
+            .unwrap();
+        assert!(wide_out.status.success(), "{wide_out:?}");
+        let wide: Vec<u64> = e
+            .read(&format!("wide-{cgroup}"))
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+
+        // Re-seed clean ring so the short `echo` run above doesn't perturb the shape.
+        fs::write(&seed_path, "1 40 2000 1000 1000\n4 160 2000 4000 4000\n").unwrap();
+
+        // 2. Narrow grant (occupy 3 cores so only w=1 is free): books ~50 MB (< wide booking),
+        //    AND allocates 600 MB (> cap_mb(200) = 456 MB) to prove NO hard memory limit is active.
+        let holder = e
+            .nicely(&[
+                "--cpus",
+                "3",
+                "--key",
+                "hold3",
+                "--",
+                "sh",
+                "-c",
+                &format!("touch held-{cgroup}; exec ./hold go-fit-{cgroup}"),
+            ])
+            .env("NICELY_CGROUP", cgroup)
+            .spawn()
+            .unwrap();
+        wait_for(&e.dir.join(format!("held-{cgroup}")));
+        let hog_out = e
+            .nicely(&[
+                "--cpus",
+                "1..4",
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "echo {{cpus}} {{mem}} > narrow-{cgroup}; exec python3 -c \"{}\"",
+                    hog(600, 0.5)
+                ),
+            ])
+            .env("NICELY_CGROUP", cgroup)
+            .output()
+            .unwrap();
+        e.go(&format!("go-fit-{cgroup}"));
+        assert!(finish(holder).success());
+
+        let err = String::from_utf8_lossy(&hog_out.stderr);
+        assert!(hog_out.status.success(), "NICELY_CGROUP={cgroup}: {err}");
+        assert!(!err.contains("killed"), "NICELY_CGROUP={cgroup}: {err}");
+        let narrow: Vec<u64> = e
+            .read(&format!("narrow-{cgroup}"))
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(wide[0], 4, "wide grant width: {wide:?}");
+        assert_eq!(narrow[0], 1, "narrow grant width: {narrow:?}");
+        assert!(
+            narrow[1] > 0 && narrow[1] < wide[1],
+            "auto-fitted undeclared task must book less at w=1 than w=4: narrow={narrow:?} wide={wide:?}"
+        );
+        let h = history(&e, &key);
+        assert!(
+            !h.last().unwrap().ends_with(" killed"),
+            "undeclared auto-fit must not be killed: {h:?}"
+        );
+    }
+}
