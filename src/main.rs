@@ -684,7 +684,7 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--status-page] [--status-http-peer URL] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }
@@ -832,6 +832,30 @@ fn main() {
             };
             cfg.supervised = options.supervised;
 
+            if options.status_page && options.status_http.is_none() {
+                eprintln!("nicely serve: --status-page requires --status-http");
+                exit(64);
+            }
+            if !options.status_http_peer.is_empty() && !options.status_page {
+                eprintln!(
+                    "nicely serve: --status-http-peer requires --status-page (and --status-http)"
+                );
+                exit(64);
+            }
+            let mut status_http_peers = Vec::with_capacity(options.status_http_peer.len());
+            for raw in &options.status_http_peer {
+                match runtime::http_status::parse_peer_origin(raw) {
+                    Ok(origin) => {
+                        if !status_http_peers.contains(&origin) {
+                            status_http_peers.push(origin);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("nicely serve: invalid --status-http-peer {raw:?}: {err}");
+                        exit(64);
+                    }
+                }
+            }
             if let Some(addr) = options.status_http
                 && !addr.ip().is_loopback()
             {
@@ -840,6 +864,11 @@ fn main() {
                 );
                 exit(64);
             }
+            let status_http = options.status_http.map(|addr| runtime::StatusHttpListen {
+                addr,
+                status_page: options.status_page,
+                peers: status_http_peers.clone(),
+            });
 
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
             let serve = |cfg| {
@@ -849,7 +878,7 @@ fn main() {
                     runtime_dir(),
                     state_dir(),
                     log_path.clone(),
-                    options.status_http,
+                    status_http.clone(),
                     ceiling.clone(),
                     container_vm.clone(),
                 )

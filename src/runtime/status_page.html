@@ -1,0 +1,1606 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f2f3f6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="nicely">
+  <title>nicely</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230e141b'/%3E%3Crect x='11' y='15' width='42' height='9' rx='4.5' fill='%23243140'/%3E%3Crect x='11' y='15' width='29' height='9' rx='4.5' fill='%2338bdf8'/%3E%3Crect x='45' y='15' width='8' height='9' rx='4.5' fill='%23f59e0b'/%3E%3Crect x='11' y='28' width='42' height='9' rx='4.5' fill='%23243140'/%3E%3Crect x='11' y='28' width='36' height='9' rx='4.5' fill='%232dd4bf'/%3E%3Crect x='11' y='41' width='42' height='9' rx='4.5' fill='%23243140'/%3E%3Crect x='11' y='41' width='21' height='9' rx='4.5' fill='%2338bdf8'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #f2f3f6;
+      --card: #ffffff;
+      --card-border: rgba(15, 23, 42, 0.08);
+      --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.035);
+      --inset: #f6f7fa;
+      --inset-border: rgba(15, 23, 42, 0.06);
+      --track: #e6e9ef;
+      --divider: rgba(15, 23, 42, 0.07);
+      --text: #0f172a;
+      --text-2: #475569;
+      --text-3: #64748b;
+      --ours: #0891b2;
+      --ours-soft: rgba(8, 145, 178, 0.34);
+      --ours-bg: rgba(8, 145, 178, 0.11);
+      --outside: #d97706;
+      --outside-stripe: rgba(255, 255, 255, 0.34);
+      --good: #15803d;
+      --good-dot: #16a34a;
+      --good-bg: rgba(22, 163, 74, 0.11);
+      --warn: #b45309;
+      --warn-dot: #d97706;
+      --warn-bg: rgba(217, 119, 6, 0.13);
+      --bad: #dc2626;
+      --bad-dot: #ef4444;
+      --bad-bg: rgba(220, 38, 38, 0.12);
+      --mem-blk: #7e22ce;
+      --mem-blk-bg: rgba(126, 34, 206, 0.11);
+      --marker: #0f172a;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0d10;
+        --card: #14181f;
+        --card-border: rgba(255, 255, 255, 0.08);
+        --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.25);
+        --inset: #1a1f28;
+        --inset-border: rgba(255, 255, 255, 0.055);
+        --track: #232a35;
+        --divider: rgba(255, 255, 255, 0.07);
+        --text: #f1f5f9;
+        --text-2: #94a3b8;
+        --text-3: #64748b;
+        --ours: #38bdf8;
+        --ours-soft: rgba(56, 189, 248, 0.34);
+        --ours-bg: rgba(56, 189, 248, 0.14);
+        --outside: #f59e0b;
+        --outside-stripe: rgba(11, 13, 16, 0.34);
+        --good: #4ade80;
+        --good-dot: #22c55e;
+        --good-bg: rgba(74, 222, 128, 0.12);
+        --warn: #fbbf24;
+        --warn-dot: #f59e0b;
+        --warn-bg: rgba(251, 191, 36, 0.15);
+        --bad: #f87171;
+        --bad-dot: #ef4444;
+        --bad-bg: rgba(248, 113, 113, 0.16);
+        --mem-blk: #c084fc;
+        --mem-blk-bg: rgba(192, 132, 252, 0.15);
+        --marker: #f8fafc;
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      -webkit-text-size-adjust: 100%;
+      overflow-x: hidden;
+    }
+
+    .app {
+      max-width: 580px;
+      margin: 0 auto;
+      padding:
+        calc(12px + env(safe-area-inset-top))
+        calc(14px + env(safe-area-inset-right))
+        calc(28px + env(safe-area-inset-bottom))
+        calc(14px + env(safe-area-inset-left));
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 2px 2px 12px;
+      min-height: 36px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-name {
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: var(--text);
+    }
+
+    .brand-summary {
+      font-size: 13px;
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .refresh-btn {
+      appearance: none;
+      border: 1px solid var(--card-border);
+      background: var(--card);
+      color: var(--text-2);
+      font: inherit;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      padding: 4px 9px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: opacity 0.15s ease;
+    }
+
+    .refresh-btn:active {
+      opacity: 0.7;
+    }
+
+    .cards {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 18px;
+      box-shadow: var(--card-shadow);
+      padding: 15px;
+      min-width: 0;
+    }
+
+    .card.is-stale .card-body {
+      opacity: 0.68;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .host-id {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--text-3);
+    }
+
+    .dot.live {
+      background: var(--good-dot);
+      animation: breathe 3s ease-in-out infinite;
+    }
+
+    .dot.stale {
+      background: var(--warn-dot);
+    }
+
+    .dot.down {
+      background: var(--bad-dot);
+    }
+
+    @keyframes breathe {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.48; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .dot.live { animation: none; }
+      .bar-seg, .progress-fill { transition: none; }
+    }
+
+    .host-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .host-name {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
+    }
+
+    .host-meta {
+      font-size: 12px;
+      color: var(--text-3);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      padding: 3px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      letter-spacing: 0.01em;
+    }
+
+    .badge-ok {
+      color: var(--good);
+      background: var(--good-bg);
+    }
+
+    .badge-warn {
+      color: var(--warn);
+      background: var(--warn-bg);
+    }
+
+    .badge-bad {
+      color: var(--bad);
+      background: var(--bad-bg);
+    }
+
+    .badge-backstop {
+      color: #ffffff;
+      background: var(--bad);
+      letter-spacing: 0.03em;
+      font-size: 10.5px;
+    }
+
+    .badge-muted {
+      color: var(--text-2);
+      background: var(--inset);
+    }
+
+    .alert-banner {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      line-height: 1.35;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .alert-banner.stale {
+      background: var(--warn-bg);
+      color: var(--warn);
+    }
+
+    .alert-banner.down {
+      background: var(--bad-bg);
+      color: var(--bad);
+    }
+
+    .down-empty {
+      margin-top: 12px;
+      padding: 14px 12px;
+      border-radius: 12px;
+      background: var(--inset);
+      border: 1px solid var(--inset-border);
+      color: var(--text-2);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .down-empty strong {
+      display: block;
+      color: var(--bad);
+      font-weight: 600;
+      margin-bottom: 2px;
+    }
+
+    .gauges {
+      margin-top: 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .gauge {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .gauge-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .gauge-left {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .gauge-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: var(--text-3);
+      width: 30px;
+      flex-shrink: 0;
+    }
+
+    .gauge-primary {
+      font-size: 14px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+    }
+
+    .gauge-primary .num {
+      color: var(--ours);
+    }
+
+    .gauge-primary .num.warn {
+      color: var(--warn);
+    }
+
+    .gauge-primary .num.bad {
+      color: var(--bad);
+    }
+
+    .gauge-unit {
+      font-weight: 450;
+      color: var(--text-2);
+      font-size: 12.5px;
+    }
+
+    .gauge-sub {
+      font-size: 12px;
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .gauge-sub .outside-text {
+      color: var(--outside);
+      font-weight: 550;
+    }
+
+    .gauge-sub .sep {
+      color: var(--text-3);
+    }
+
+    .bar-track {
+      position: relative;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--track);
+      overflow: hidden;
+      display: flex;
+      width: 100%;
+    }
+
+    .bar-seg {
+      height: 100%;
+      transition: width 0.35s ease;
+    }
+
+    .bar-ours {
+      background: var(--ours);
+    }
+
+    .bar-ours.warn {
+      background: var(--warn-dot);
+    }
+
+    .bar-ours.bad {
+      background: var(--bad-dot);
+    }
+
+    .bar-reserved {
+      background: var(--ours-soft);
+    }
+
+    .bar-reserved.warn {
+      background: var(--warn-bg);
+    }
+
+    .bar-reserved.bad {
+      background: var(--bad-bg);
+    }
+
+    .bar-spacer {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .bar-outside {
+      background: repeating-linear-gradient(
+        -45deg,
+        var(--outside),
+        var(--outside) 3px,
+        var(--outside-stripe) 3px,
+        var(--outside-stripe) 6px
+      );
+      margin-left: auto;
+    }
+
+    .pool-marker {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--marker);
+      opacity: 0.65;
+      transform: translateX(-1px);
+      pointer-events: none;
+    }
+
+    .extra-mem {
+      font-size: 11.5px;
+      color: var(--text-3);
+      font-variant-numeric: tabular-nums;
+      padding-left: 37px;
+    }
+
+    .section {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid var(--divider);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      min-width: 0;
+    }
+
+    .section-title {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--text-2);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .section-count {
+      font-size: 11.5px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      color: var(--text);
+      background: var(--inset);
+      border: 1px solid var(--inset-border);
+      padding: 0 6px;
+      border-radius: 999px;
+      line-height: 18px;
+    }
+
+    .section-note {
+      font-size: 12px;
+      color: var(--text-3);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .section-note.warn {
+      color: var(--warn);
+      font-weight: 550;
+    }
+
+    .runs-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--divider);
+    }
+
+    .run-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      background: var(--inset);
+      border: 1px solid var(--inset-border);
+      border-radius: 8px;
+      padding: 3px 8px;
+      max-width: 100%;
+      min-width: 0;
+    }
+
+    .run-pill-name {
+      font-weight: 600;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .run-pill-counts {
+      color: var(--text-2);
+      white-space: nowrap;
+    }
+
+    .run-pill-counts .c-done { color: var(--good); }
+    .run-pill-counts .c-run { color: var(--ours); }
+
+    .run-pill-eta {
+      color: var(--text-3);
+      white-space: nowrap;
+    }
+
+    .task-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .task {
+      background: var(--inset);
+      border: 1px solid var(--inset-border);
+      border-radius: 12px;
+      padding: 9px 11px;
+      min-width: 0;
+    }
+
+    .task-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .task-title-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .q-pos {
+      font-size: 12px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-3);
+      flex-shrink: 0;
+    }
+
+    .q-pos.is-head {
+      color: var(--ours);
+    }
+
+    .task-name {
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .task-unm {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-3);
+      flex-shrink: 0;
+    }
+
+    .task-run {
+      font-size: 11.5px;
+      color: var(--text-3);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+      flex-shrink: 2;
+    }
+
+    .task-time {
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-2);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .task-time .left-good {
+      color: var(--good);
+      font-weight: 600;
+    }
+
+    .task-time .left-warn {
+      color: var(--warn);
+      font-weight: 600;
+    }
+
+    .task-metrics {
+      margin-top: 5px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px 10px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-2);
+    }
+
+    .metric {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    .metric-k {
+      color: var(--text-3);
+      font-size: 11px;
+    }
+
+    .metric-v {
+      color: var(--text);
+      font-weight: 550;
+    }
+
+    .metric-v.dim {
+      color: var(--text-3);
+      font-weight: 450;
+    }
+
+    .metric-v.warn {
+      color: var(--warn);
+    }
+
+    .metric-v.bad {
+      color: var(--bad);
+      font-weight: 650;
+    }
+
+    .progress-track {
+      margin-top: 7px;
+      height: 3px;
+      border-radius: 999px;
+      background: var(--track);
+      overflow: hidden;
+      width: 100%;
+    }
+
+    .progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--ours);
+      transition: width 0.35s ease;
+    }
+
+    .progress-fill.overrun {
+      background: var(--warn-dot);
+    }
+
+    .blk-tag {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+
+    .blk-cpu, .blk-cpu_feedback {
+      color: var(--warn);
+      background: var(--warn-bg);
+    }
+
+    .blk-mem, .blk-container_mem {
+      color: var(--mem-blk);
+      background: var(--mem-blk-bg);
+    }
+
+    .blk-reservation {
+      color: var(--ours);
+      background: var(--ours-bg);
+    }
+
+    .blk-backstop {
+      color: var(--bad);
+      background: var(--bad-bg);
+    }
+
+    .blk-other {
+      color: var(--text-2);
+      background: var(--track);
+    }
+
+    .task-why {
+      margin-top: 4px;
+      font-size: 11.5px;
+      line-height: 1.35;
+      color: var(--text-3);
+      word-break: break-word;
+    }
+
+    .class-tag {
+      font-size: 10.5px;
+      color: var(--text-3);
+      border: 1px solid var(--divider);
+      padding: 0 5px;
+      border-radius: 5px;
+      line-height: 16px;
+    }
+
+    .idle-row {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--divider);
+      font-size: 12.5px;
+      color: var(--text-3);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .loading-row {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 12px;
+      background: var(--inset);
+      font-size: 13px;
+      color: var(--text-3);
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-name">nicely</span>
+        <span id="summary" class="brand-summary">connecting…</span>
+      </div>
+      <button id="refresh" class="refresh-btn" type="button" aria-label="Refresh now">
+        <span id="refresh-label">Live</span>
+      </button>
+    </header>
+    <div id="cards" class="cards" aria-live="polite"></div>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const POLL_MS = 2000;
+      const FETCH_TIMEOUT_MS = 4000;
+      const STALE_AFTER_MS = 10000;
+
+      // Ported from src/snapshot.rs and src/top.rs so wording stays identical to `nicely top`.
+      function dur(secs) {
+        const s = Math.round(Math.max(0, Number(secs) || 0));
+        if (s < 60) return `${s}s`;
+        if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+        return `${Math.floor(s / 3600)}h${String(Math.floor(s / 60) % 60).padStart(2, "0")}m`;
+      }
+
+      function size(mb) {
+        const v = Math.max(0, Number(mb) || 0);
+        return v < 1000 ? `${Math.round(v)}M` : `${(v / 1000).toFixed(1)}G`;
+      }
+
+      function sizes(a, b) {
+        const va = Math.max(0, Number(a) || 0);
+        const vb = Math.max(0, Number(b) || 0);
+        if (Math.max(va, vb) < 1000) return `${Math.round(va)}/${Math.round(vb)}M`;
+        return `${(va / 1000).toFixed(1)}/${(vb / 1000).toFixed(1)}G`;
+      }
+
+      function startText(startInS, atLeast) {
+        if (startInS == null) return "unknown";
+        if (startInS < 0.5 && atLeast) return "after the head";
+        if (startInS < 0.5) return "now (running work overran)";
+        if (atLeast) return `≥${dur(startInS)}`;
+        return `~${dur(startInS)}`;
+      }
+
+      function competing(snap) {
+        return snap.cpus_competing != null ? snap.cpus_competing : (snap.cpus_outside || 0);
+      }
+
+      function fullnessClass(used, total) {
+        const r = used / Math.max(total, 1e-9);
+        if (r >= 0.9) return "bad";
+        if (r >= 0.75) return "warn";
+        return "";
+      }
+
+      function peakClass(peak, grant) {
+        if (!grant) return "dim";
+        const r = peak / Math.max(grant, 1e-9);
+        if (r > 1.0) return "bad";
+        if (r >= 0.9) return "warn";
+        return "";
+      }
+
+      function coresClass(cores, cpus) {
+        if (cores < cpus * 0.5) return "warn";
+        return "";
+      }
+
+      function pressureInfo(snap) {
+        if (snap.mem_backstop) {
+          return { text: "MEMORY BACKSTOP", cls: "badge-backstop" };
+        }
+        const p = snap.mem_pressure || "";
+        if (!p) return null;
+        if (p === "critical") return { text: p, cls: "badge-bad" };
+        if (p === "warn") return { text: p, cls: "badge-warn" };
+        if (p.startsWith("psi ")) {
+          const pct = parseFloat(p.slice(4).replace("%", ""));
+          if (!Number.isNaN(pct) && pct >= 10) return { text: p, cls: "badge-warn" };
+          return { text: p, cls: "badge-ok" };
+        }
+        return { text: p, cls: p === "normal" ? "badge-ok" : "badge-muted" };
+      }
+
+      function runName(snap, label, group) {
+        const runs = snap.runs || [];
+        let count = 0;
+        for (const r of runs) {
+          if (r.label === label) count++;
+        }
+        return count > 1 ? `${label} #${group}` : label;
+      }
+
+      function wantText(t) {
+        const range = String(t.want_cpus || "");
+        const parts = range.split("..");
+        const cpus = parts.length === 2 && parts[0] === parts[1]
+          ? `${parts[0]}c`
+          : (range ? `${range}c` : `${t.need_cpus || 0}c`);
+        const mem = Number(t.want_mem_mb) || 0;
+        return mem > 0 ? `${cpus} ${size(mem)}` : cpus;
+      }
+
+      function hostFromOrigin(origin) {
+        if (!origin) {
+          return (window.location.hostname || "localhost").split(".")[0] || "localhost";
+        }
+        try {
+          return new URL(origin).hostname.split(".")[0] || origin;
+        } catch {
+          return origin;
+        }
+      }
+
+      function el(tag, props, ...children) {
+        const node = document.createElement(tag);
+        if (props) {
+          for (const [k, v] of Object.entries(props)) {
+            if (v == null || v === false) continue;
+            if (k === "class") node.className = v;
+            else if (k === "style") node.setAttribute("style", v);
+            else node.setAttribute(k, String(v));
+          }
+        }
+        for (const c of children) {
+          if (c == null || c === false) continue;
+          if (Array.isArray(c)) {
+            for (const sub of c) {
+              if (sub != null && sub !== false) {
+                node.append(typeof sub === "string" ? document.createTextNode(sub) : sub);
+              }
+            }
+          } else {
+            node.append(typeof c === "string" ? document.createTextNode(c) : c);
+          }
+        }
+        return node;
+      }
+
+      function formatClock(ms) {
+        const d = new Date(ms);
+        return [d.getHours(), d.getMinutes(), d.getSeconds()]
+          .map(n => String(n).padStart(2, "0"))
+          .join(":");
+      }
+
+      function daemonPeakSuffix(t) {
+        if (t.daemon_peak_mb == null) return "";
+        const d = size(t.daemon_peak_mb);
+        return t.daemon_shared && t.daemon_shared > 1
+          ? ` +d${d} (${t.daemon_shared}sh)`
+          : ` +d${d}`;
+      }
+
+      function renderCpuGauge(snap) {
+        const nominal = Math.max(1, Number(snap.cpus_nominal) || 1);
+        const pool = Math.max(0, Number(snap.cpus_pool) || 0);
+        const used = Math.max(0, Number(snap.cpus_used) || 0);
+        const comp = Math.max(0, Number(competing(snap)) || 0);
+        const shrunk = pool < nominal;
+
+        const usedPct = Math.min(100, (used / nominal) * 100);
+        // Outside load: shrunk share of nominal, or live outside load when feedback is off.
+        const shrunkOutside = Math.max(0, nominal - Math.max(pool, used));
+        const visualOutside = shrunk
+          ? shrunkOutside
+          : Math.min(Math.max(0, Number(snap.cpus_outside) || 0), Math.max(0, nominal - used));
+        const outsidePct = Math.min(Math.max(0, 100 - usedPct), (visualOutside / nominal) * 100);
+        const poolMarkerPct = shrunk ? Math.min(100, (pool / nominal) * 100) : null;
+
+        const subItems = [];
+        if (shrunk) {
+          subItems.push(el("span", null, `${nominal} cores`));
+          subItems.push(el("span", { class: "sep" }, "·"));
+          subItems.push(el("span", { class: "outside-text" }, `competing ${comp.toFixed(1)}`));
+          subItems.push(el("span", { class: "sep" }, "·"));
+        } else if (comp >= 0.5) {
+          subItems.push(el("span", { class: "outside-text" }, `outside ${comp.toFixed(1)}`));
+          subItems.push(el("span", { class: "sep" }, "·"));
+        }
+        subItems.push(el("span", null, `load ${(Number(snap.load1) || 0).toFixed(1)}`));
+        if (snap.psi_cpu_pct != null) {
+          subItems.push(el("span", { class: "sep" }, "·"));
+          subItems.push(el("span", null, `psi cpu ${Math.round(snap.psi_cpu_pct)}%`));
+        }
+
+        const track = el(
+          "div",
+          { class: "bar-track", role: "img", "aria-label": `CPU ${used} of ${pool} granted, ${nominal} nominal` },
+          usedPct > 0 && el("div", { class: "bar-seg bar-ours", style: `width:${usedPct.toFixed(2)}%` }),
+          el("div", { class: "bar-spacer" }),
+          outsidePct > 0 && el("div", { class: "bar-seg bar-outside", style: `width:${outsidePct.toFixed(2)}%` }),
+          poolMarkerPct != null && el("div", { class: "pool-marker", style: `left:${poolMarkerPct.toFixed(2)}%` })
+        );
+
+        return el(
+          "div",
+          { class: "gauge" },
+          el(
+            "div",
+            { class: "gauge-row" },
+            el(
+              "div",
+              { class: "gauge-left" },
+              el("span", { class: "gauge-label" }, "CPU"),
+              el(
+                "span",
+                { class: "gauge-primary" },
+                el("span", { class: "num" }, `${used}/${pool}`),
+                " ",
+                el("span", { class: "gauge-unit" }, "granted")
+              )
+            ),
+            el("div", { class: "gauge-sub" }, subItems)
+          ),
+          track
+        );
+      }
+
+      function renderMemGauge(snap) {
+        const budget = Math.max(1, Number(snap.mem_budget_mb) || 1);
+        const reserved = Math.max(0, Number(snap.mem_reserved_mb) || 0);
+        const avail = Math.max(0, Number(snap.mem_avail_mb) || 0);
+        const running = snap.running || [];
+        const peakSum = running.reduce((acc, t) => acc + (Number(t.peak_mb) || 0), 0);
+        const fullCls = fullnessClass(reserved, budget);
+
+        const peakInReserved = Math.min(peakSum, reserved);
+        const headroom = Math.max(0, reserved - peakInReserved);
+        const peakPct = Math.min(100, (peakInReserved / budget) * 100);
+        const headroomPct = Math.min(Math.max(0, 100 - peakPct), (headroom / budget) * 100);
+
+        const subItems = [];
+        if (running.length > 0) {
+          subItems.push(el("span", null, `${size(peakSum)} peak`));
+          subItems.push(el("span", { class: "sep" }, "·"));
+        }
+        subItems.push(el("span", null, `${(avail / 1000).toFixed(1)}G free`));
+
+        const extras = [];
+        if (snap.container_budget_mb != null) {
+          const cRes = ((snap.container_reserved_mb || 0) / 1000).toFixed(1);
+          const cBud = (snap.container_budget_mb / 1000).toFixed(1);
+          extras.push(`container ${cRes}/${cBud}G reserved`);
+        }
+        if (snap.mem_ceiling_mb != null) {
+          extras.push(`ceiling ${size(snap.mem_ceiling_mb)}`);
+        }
+
+        const track = el(
+          "div",
+          {
+            class: "bar-track",
+            role: "img",
+            "aria-label": `Memory ${(reserved / 1000).toFixed(1)} of ${(budget / 1000).toFixed(1)} GB reserved`
+          },
+          peakPct > 0 && el("div", {
+            class: `bar-seg bar-ours${fullCls ? " " + fullCls : ""}`,
+            style: `width:${peakPct.toFixed(2)}%`
+          }),
+          headroomPct > 0 && el("div", {
+            class: `bar-seg bar-reserved${fullCls ? " " + fullCls : ""}`,
+            style: `width:${headroomPct.toFixed(2)}%`
+          })
+        );
+
+        return el(
+          "div",
+          { class: "gauge" },
+          el(
+            "div",
+            { class: "gauge-row" },
+            el(
+              "div",
+              { class: "gauge-left" },
+              el("span", { class: "gauge-label" }, "MEM"),
+              el(
+                "span",
+                { class: "gauge-primary" },
+                el(
+                  "span",
+                  { class: `num${fullCls ? " " + fullCls : ""}` },
+                  `${(reserved / 1000).toFixed(1)}/${(budget / 1000).toFixed(1)}G`
+                ),
+                " ",
+                el("span", { class: "gauge-unit" }, "reserved")
+              )
+            ),
+            el("div", { class: "gauge-sub" }, subItems)
+          ),
+          track,
+          extras.length > 0 && el("div", { class: "extra-mem" }, extras.join(" · "))
+        );
+      }
+
+      function renderRunsStrip(snap) {
+        const runs = snap.runs || [];
+        if (runs.length === 0) return null;
+        // Show strip when there are multiple runs or any run has done tasks / active ETA.
+        const interesting = runs.length > 1 || runs.some(r => r.done > 0);
+        if (!interesting) return null;
+        return el(
+          "div",
+          { class: "runs-strip" },
+          runs.map(r => {
+            const label = runName(snap, r.label, r.group);
+            return el(
+              "span",
+              { class: "run-pill" },
+              el("span", { class: "run-pill-name" }, label),
+              el(
+                "span",
+                { class: "run-pill-counts" },
+                el("span", { class: "c-done" }, String(r.done)),
+                "/",
+                el("span", { class: "c-run" }, String(r.running)),
+                "/",
+                String(r.queued)
+              ),
+              r.finish_in_s != null && el("span", { class: "run-pill-eta" }, `≥${dur(r.finish_in_s)}`)
+            );
+          })
+        );
+      }
+
+      function renderRunningTask(snap, t) {
+        const unm = t.unmeasured === true;
+        const rName = runName(snap, t.run, t.group);
+        const est = t.expected_s;
+        const elapsed = Number(t.elapsed_s) || 0;
+
+        // Elapsed / expected + remaining, matching `nicely top` RunCol::RanExpected & Left.
+        const timeParts = [el("span", null, est != null ? `${dur(elapsed)}/${dur(est)}` : `${dur(elapsed)}/—`)];
+        if (est != null) {
+          const left = est - elapsed;
+          if (left < 0) {
+            timeParts.push(" ", el("span", { class: "left-warn" }, `+${dur(-left)}`));
+          } else if (left <= 15 || left <= est * 0.1) {
+            timeParts.push(" ", el("span", { class: "left-good" }, dur(left)));
+          } else {
+            timeParts.push(" ", el("span", null, `${dur(left)} left`));
+          }
+        }
+
+        // CPU metric: `cores_now · cores_peak / cpus` or `cores / cpus` or `cpus`.
+        let cpuVal;
+        let cpuCls = unm ? "dim" : "";
+        if (t.cores_now != null && t.cores_peak != null) {
+          cpuVal = `${t.cores_now.toFixed(1)} · ${t.cores_peak.toFixed(1)} / ${t.cpus}`;
+          if (!unm) cpuCls = coresClass(t.cores_peak, t.cpus);
+        } else if (t.cores != null) {
+          cpuVal = `${t.cores.toFixed(1)} / ${t.cpus}`;
+          if (!unm) cpuCls = coresClass(t.cores, t.cpus);
+        } else {
+          cpuVal = String(t.cpus);
+        }
+
+        // Memory metric: current (if sampled) and peak/booked.
+        const memBooked = Number(t.mem_mb) || 0;
+        const memPeak = Number(t.peak_mb) || 0;
+        const memPeakBase = memBooked > 0 ? sizes(memPeak, memBooked) : size(memPeak);
+        const memPeakStr = memPeakBase + daemonPeakSuffix(t);
+        const memCls = unm || memBooked === 0 ? "dim" : peakClass(memPeak, memBooked);
+
+        let curStr = null;
+        let curCls = unm || memBooked === 0 ? "dim" : "";
+        if (t.current_mb != null) {
+          curStr = size(t.current_mb) + (t.daemon_current_mb != null ? ` +d${size(t.daemon_current_mb)}` : "");
+          if (!unm && memBooked > 0) curCls = peakClass(t.current_mb, memBooked);
+        }
+
+        const metrics = [
+          el(
+            "span",
+            { class: "metric" },
+            el("span", { class: "metric-k" }, "cpu"),
+            el("span", { class: `metric-v${cpuCls ? " " + cpuCls : ""}` }, cpuVal)
+          )
+        ];
+        if (curStr != null) {
+          metrics.push(
+            el(
+              "span",
+              { class: "metric" },
+              el("span", { class: "metric-k" }, "now"),
+              el("span", { class: `metric-v${curCls ? " " + curCls : ""}` }, curStr)
+            )
+          );
+        }
+        metrics.push(
+          el(
+            "span",
+            { class: "metric" },
+            el("span", { class: "metric-k" }, memBooked > 0 ? "peak/grant" : "peak"),
+            el("span", { class: `metric-v${memCls ? " " + memCls : ""}` }, memPeakStr)
+          )
+        );
+        if (t.class && t.class !== "gate") {
+          metrics.push(el("span", { class: "class-tag" }, t.class));
+        }
+
+        const hasEst = est != null && est > 0;
+        const overrun = hasEst && elapsed > est;
+        const pct = hasEst ? Math.min(100, (elapsed / est) * 100) : 0;
+
+        return el(
+          "div",
+          { class: "task" },
+          el(
+            "div",
+            { class: "task-top" },
+            el(
+              "div",
+              { class: "task-title-wrap" },
+              el("span", { class: "task-name", title: t.task }, t.task),
+              unm && el("span", { class: "task-unm" }, "[unm]"),
+              rName && rName !== t.task && el("span", { class: "task-run", title: rName }, rName)
+            ),
+            el("span", { class: "task-time" }, timeParts)
+          ),
+          el("div", { class: "task-metrics" }, metrics),
+          el(
+            "div",
+            { class: "progress-track" },
+            pct > 0 && el("div", {
+              class: `progress-fill${overrun ? " overrun" : ""}`,
+              style: `width:${pct.toFixed(1)}%`
+            })
+          )
+        );
+      }
+
+      function renderQueuedTask(snap, t, idx) {
+        const isHead = snap.head != null && snap.head.index === idx;
+        const rName = runName(snap, t.run, t.group);
+        const blocked = t.blocked || "—";
+        const blkClass = ["cpu", "cpu_feedback", "mem", "container_mem", "reservation", "backstop"].includes(blocked)
+          ? `blk-${blocked}`
+          : "blk-other";
+        const starts = t.start_in_s == null ? "—" : startText(t.start_in_s, !!t.start_at_least);
+
+        return el(
+          "div",
+          { class: "task" },
+          el(
+            "div",
+            { class: "task-top" },
+            el(
+              "div",
+              { class: "task-title-wrap" },
+              el("span", { class: `q-pos${isHead ? " is-head" : ""}` }, isHead ? "▶" : `#${idx + 1}`),
+              el("span", { class: "task-name", title: t.task }, t.task),
+              rName && rName !== t.task && el("span", { class: "task-run", title: rName }, rName)
+            ),
+            el("span", { class: "task-time" }, starts === "—" ? "—" : `starts ${starts}`)
+          ),
+          el(
+            "div",
+            { class: "task-metrics" },
+            el(
+              "span",
+              { class: "metric" },
+              el("span", { class: "metric-k" }, "want"),
+              el("span", { class: "metric-v" }, wantText(t))
+            ),
+            el(
+              "span",
+              { class: "metric" },
+              el("span", { class: "metric-k" }, "waited"),
+              el("span", { class: "metric-v" }, dur(t.elapsed_s))
+            ),
+            el("span", { class: `blk-tag ${blkClass}` }, blocked),
+            t.class && t.class !== "gate" && el("span", { class: "class-tag" }, t.class)
+          ),
+          t.why && el("div", { class: "task-why" }, t.why)
+        );
+      }
+
+      function renderHostCard(entry, nowMs) {
+        const snap = entry.snap;
+        const snapAgeMs = snap && snap.t_ms ? Math.max(0, nowMs - snap.t_ms) : 0;
+        const isDown = entry.error != null;
+        const isStaleSnap = !isDown && snap != null && snapAgeMs > STALE_AFTER_MS;
+
+        let dotClass = "dot";
+        if (isDown) dotClass = "dot down";
+        else if (isStaleSnap) dotClass = "dot stale";
+        else if (snap != null) dotClass = "dot live";
+
+        const metaParts = [];
+        if (entry.version) metaParts.push(`v${entry.version}`);
+        if (snap && snap.sched) metaParts.push(snap.sched);
+
+        let badge = null;
+        if (isDown && !snap) {
+          badge = el("span", { class: "badge badge-bad" }, "unreachable");
+        } else if (snap) {
+          const p = pressureInfo(snap);
+          if (p) badge = el("span", { class: `badge ${p.cls}` }, p.text);
+        }
+
+        const header = el(
+          "div",
+          { class: "card-head" },
+          el(
+            "div",
+            { class: "host-id" },
+            el("span", { class: dotClass, "aria-hidden": "true" }),
+            el(
+              "div",
+              { class: "host-title-wrap" },
+              el("span", { class: "host-name" }, entry.host),
+              metaParts.length > 0 && el("span", { class: "host-meta" }, metaParts.join(" · "))
+            )
+          ),
+          badge
+        );
+
+        let alert = null;
+        if (isDown && snap) {
+          const ageTxt = entry.lastOkMs
+            ? `last seen ${dur((nowMs - entry.lastOkMs) / 1000)} ago`
+            : `snapshot ${dur(snapAgeMs / 1000)} old`;
+          alert = el(
+            "div",
+            { class: "alert-banner down" },
+            `Unreachable (${entry.error}) — ${ageTxt}. Check Tailscale.`
+          );
+        } else if (isStaleSnap) {
+          alert = el(
+            "div",
+            { class: "alert-banner stale" },
+            `Stale — snapshot is ${dur(snapAgeMs / 1000)} old.`
+          );
+        }
+
+        if (!snap) {
+          const body = isDown
+            ? el(
+                "div",
+                { class: "down-empty" },
+                el("strong", null, "Host unreachable"),
+                `${entry.error}. Make sure Tailscale is on and nicely is serving.`
+              )
+            : el("div", { class: "loading-row" }, "Connecting…");
+          return el("section", { class: "card" }, header, body);
+        }
+
+        const running = snap.running || [];
+        const queue = snap.queue || [];
+        const isIdle = running.length === 0 && queue.length === 0;
+
+        let queueNote = null;
+        let queueNoteWarn = false;
+        if (snap.head) {
+          const r = snap.head.reservation_in_s;
+          if (r != null && r < 0.5) {
+            queueNote = "head due now";
+            queueNoteWarn = true;
+          } else if (r != null) {
+            queueNote = `head reserved in ${dur(r)}`;
+          } else {
+            queueNote = "head: no estimate yet";
+          }
+        }
+
+        const body = el(
+          "div",
+          { class: "card-body" },
+          el("div", { class: "gauges" }, renderCpuGauge(snap), renderMemGauge(snap)),
+          renderRunsStrip(snap),
+          isIdle
+            ? el(
+                "div",
+                { class: "idle-row" },
+                el("span", null, "Idle — nothing running or queued"),
+                snap.cores_busy_peak != null && el("span", null, `peak ${snap.cores_busy_peak.toFixed(1)} busy`)
+              )
+            : [
+                el(
+                  "div",
+                  { class: "section" },
+                  el(
+                    "div",
+                    { class: "section-head" },
+                    el(
+                      "span",
+                      { class: "section-title" },
+                      "Running",
+                      el("span", { class: "section-count" }, String(running.length))
+                    ),
+                    running.length === 0 && el("span", { class: "section-note" }, "nothing running")
+                  ),
+                  running.length > 0 && el(
+                    "div",
+                    { class: "task-list" },
+                    running.map(t => renderRunningTask(snap, t))
+                  )
+                ),
+                queue.length > 0 && el(
+                  "div",
+                  { class: "section" },
+                  el(
+                    "div",
+                    { class: "section-head" },
+                    el(
+                      "span",
+                      { class: "section-title" },
+                      "Queue",
+                      el("span", { class: "section-count" }, String(queue.length))
+                    ),
+                    queueNote && el("span", { class: `section-note${queueNoteWarn ? " warn" : ""}` }, queueNote)
+                  ),
+                  el(
+                    "div",
+                    { class: "task-list" },
+                    queue.map((t, i) => renderQueuedTask(snap, t, i))
+                  )
+                )
+              ]
+        );
+
+        return el(
+          "section",
+          { class: `card${isDown || isStaleSnap ? " is-stale" : ""}` },
+          header,
+          alert,
+          body
+        );
+      }
+
+      const cardsEl = document.getElementById("cards");
+      const summaryEl = document.getElementById("summary");
+      const refreshBtn = document.getElementById("refresh");
+      const refreshLabel = document.getElementById("refresh-label");
+
+      let hosts = [];
+      let timer = null;
+      let activeAbort = null;
+      let previewNowMs = null;
+
+      function renderAll() {
+        const nowMs = previewNowMs != null ? previewNowMs : Date.now();
+        let totalRun = 0;
+        let totalQueue = 0;
+        let downCount = 0;
+        for (const h of hosts) {
+          if (h.error != null) downCount++;
+          if (h.snap) {
+            totalRun += (h.snap.running || []).length;
+            totalQueue += (h.snap.queue || []).length;
+          }
+        }
+        const bits = [];
+        if (hosts.length > 1) bits.push(`${hosts.length} hosts`);
+        if (totalRun > 0) bits.push(`${totalRun} running`);
+        if (totalQueue > 0) bits.push(`${totalQueue} queued`);
+        if (downCount > 0) bits.push(`${downCount} offline`);
+        if (bits.length === 0) bits.push(hosts.length > 0 ? "all idle" : "connecting…");
+        summaryEl.textContent = bits.join(" · ");
+
+        const frag = document.createDocumentFragment();
+        for (const h of hosts) {
+          frag.append(renderHostCard(h, nowMs));
+        }
+        cardsEl.replaceChildren(frag);
+      }
+
+      async function fetchJson(url, signal) {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+        const onOuterAbort = () => ctrl.abort();
+        if (signal) {
+          if (signal.aborted) ctrl.abort();
+          else signal.addEventListener("abort", onOuterAbort, { once: true });
+        }
+        try {
+          const resp = await fetch(url, { signal: ctrl.signal });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          return await resp.json();
+        } finally {
+          clearTimeout(tid);
+          if (signal) signal.removeEventListener("abort", onOuterAbort);
+        }
+      }
+
+      async function pollHost(entry, signal) {
+        const prefix = entry.origin || "";
+        try {
+          const snap = await fetchJson(`${prefix}/v1/top`, signal);
+          entry.snap = snap;
+          entry.error = null;
+          entry.lastOkMs = Date.now();
+          if (snap && snap.host) entry.host = snap.host;
+          if (snap && snap.version) entry.version = snap.version;
+        } catch (err) {
+          if (signal && signal.aborted) return;
+          entry.error = err && err.name === "AbortError" ? "timed out" : (err && err.message ? err.message : "fetch failed");
+        }
+      }
+
+      async function pollRound() {
+        if (document.hidden || previewNowMs != null) return;
+        if (activeAbort) activeAbort.abort();
+        activeAbort = new AbortController();
+        const signal = activeAbort.signal;
+        await Promise.all(hosts.map(h => pollHost(h, signal)));
+        if (signal.aborted) return;
+        refreshLabel.textContent = formatClock(Date.now());
+        renderAll();
+        scheduleNext();
+      }
+
+      function scheduleNext() {
+        clearTimeout(timer);
+        if (!document.hidden && previewNowMs == null) {
+          timer = setTimeout(pollRound, POLL_MS);
+        }
+      }
+
+      function pausePolling() {
+        clearTimeout(timer);
+        timer = null;
+        if (activeAbort) {
+          activeAbort.abort();
+          activeAbort = null;
+        }
+        refreshLabel.textContent = "Paused";
+      }
+
+      async function init() {
+        const previewTag = document.getElementById("nicely-preview");
+        if (previewTag) {
+          const data = JSON.parse(previewTag.textContent);
+          previewNowMs = data.now_ms || Date.now();
+          hosts = (data.hosts || []).map(h => ({
+            origin: h.origin || "",
+            host: h.host,
+            version: h.version || "",
+            snap: h.snap || null,
+            error: h.error || null,
+            lastOkMs: h.last_ok_ms || null,
+            metaLoaded: true
+          }));
+          refreshLabel.textContent = "Preview";
+          renderAll();
+          return;
+        }
+
+        let selfHost = hostFromOrigin("");
+        let selfVersion = "";
+        let peers = [];
+        try {
+          const cfg = await fetchJson("/v1/peers", null);
+          if (cfg && cfg.host) selfHost = cfg.host;
+          if (cfg && cfg.version) selfVersion = cfg.version;
+          if (cfg && Array.isArray(cfg.peers)) peers = cfg.peers;
+        } catch {
+          // Fall back to single-host polling if /v1/peers is unavailable.
+        }
+
+        hosts = [
+          {
+            origin: "",
+            host: selfHost,
+            version: selfVersion,
+            snap: null,
+            error: null,
+            lastOkMs: null,
+            metaLoaded: Boolean(selfHost && selfVersion)
+          },
+          ...peers.map(origin => ({
+            origin,
+            host: hostFromOrigin(origin),
+            version: "",
+            snap: null,
+            error: null,
+            lastOkMs: null,
+            metaLoaded: false
+          }))
+        ];
+        renderAll();
+
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) pausePolling();
+          else pollRound();
+        });
+        refreshBtn.addEventListener("click", () => pollRound());
+        pollRound();
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

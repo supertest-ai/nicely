@@ -231,7 +231,8 @@ or you can run it directly (for example in a terminal):
 ```sh
 nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] \
   [--mem-budget MB] [--alone-grace SECS] [--sched fifo|easy|group] [--charge-rule whole|peak] \
-  [--idle-exit SECS] [--status-http ADDR] [--supervised]
+  [--idle-exit SECS] [--status-http ADDR] [--status-page] [--status-http-peer URL]... \
+  [--supervised]
 ```
 
 | Flag | Default | Meaning |
@@ -247,7 +248,9 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
 | `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. |
-| `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. |
+| `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). By default serves only `GET /v1/status` (`HEAD` also supported; other methods return `405`, other paths return `404`, no CORS headers) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Non-loopback addresses are rejected; front with a tailnet-only `tailscale serve` mapping (never Funnel) restricted by a tailnet ACL. See [Live Status Page & iOS Widget](status-page.md). |
+| `--status-page` | Off | Opt-in read-only live status page and allowlisted JSON projection on the `--status-http` listener (requires `--status-http`, exits `64` if given alone). Enables `GET /` (self-contained mobile HTML with tight CSP), `GET /v1/top` (`PublicTop`: machine figures plus task/run labels, CPU/memory metrics, elapsed/expected durations, and queue blocking reasons; omits argv, env, full cwd, PIDs/PGIDs, thread IDs, `task_id`, cgroup paths, and usernames), `GET /v1/peers`, `/manifest.webmanifest`, and `/apple-touch-icon.png`. Exposes task and run labels to anyone who can reach the listener; `/v1/status` is unchanged. See [Live Status Page & iOS Widget](status-page.md#what-a-reader-can-see-and-what-is-omitted) for the full field list. |
+| `--status-http-peer URL` | None | Repeatable peer origin (`https://` only, no path beyond `/`, requires `--status-page` and `--status-http`, exits `64` otherwise) to include on the multi-host status page. Lists the peer in `/v1/peers` and the `/` CSP `connect-src`, and sends `Access-Control-Allow-Origin: <origin>` + `Vary: Origin` on `/v1/top` strictly when the request `Origin` matches a configured peer (never `*`, never on `/v1/status`, and no CORS headers when no peers are configured). |
 
 > [!TIP]
 > The deprecated `--floor` flag is accepted for compatibility and ignored with a warning; the

@@ -394,3 +394,394 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     let _ = server.wait();
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn http_raw_bytes(addr: SocketAddr, req: &str) -> (String, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).expect("connect to status http");
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("http header/body split");
+    let head = String::from_utf8(raw[..split].to_vec()).expect("utf-8 headers");
+    let body = raw[split + 4..].to_vec();
+    (head, body)
+}
+
+fn spawn_ephemeral_server(dir: &std::path::Path, extra_args: &[&str]) -> (Child, SocketAddr) {
+    let mut args = vec![
+        "serve",
+        "--pool",
+        "8",
+        "--sched",
+        "group",
+        "--status-http",
+        "127.0.0.1:0",
+    ];
+    args.extend_from_slice(extra_args);
+    let mut server = Command::new(NICELY)
+        .args(&args)
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_STATE_HOME", dir)
+        .env("NICELY_LOG", dir.join("server.jsonl"))
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = server.stderr.take().expect("piped stderr");
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let mut bound: Option<SocketAddr> = None;
+    let deadline = Instant::now() + GUARD;
+    while Instant::now() < deadline {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        if let Some(after) = line.split("status http http://").nth(1)
+            && let Some(host_port) = after.split('/').next()
+            && let Ok(addr) = host_port.parse::<SocketAddr>()
+        {
+            bound = Some(addr);
+            break;
+        }
+    }
+    let addr = bound.expect("server must log bound ephemeral status-http address");
+    // Drain stderr in background so the server never blocks on a full pipe.
+    std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = reader.read_to_end(&mut sink);
+    });
+    until("server unix socket", || dir.join("s").exists());
+    until("status http ready", || TcpStream::connect(addr).is_ok());
+    (server, addr)
+}
+
+#[test]
+fn rejects_invalid_status_page_and_peer_cli_flags() {
+    let dir = PathBuf::from("/tmp").join(format!("nh-badflags-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(NICELY)
+            .args(args)
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .output()
+            .unwrap()
+    };
+
+    // --status-page without --status-http exits 64 with a clear message.
+    let page_alone = run(&["serve", "--status-page"]);
+    assert_eq!(page_alone.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&page_alone.stderr);
+    assert!(
+        stderr.contains("--status-http"),
+        "expected message naming --status-http, got: {stderr}"
+    );
+
+    // --status-http-peer without --status-page exits 64.
+    for args in [
+        &[
+            "serve",
+            "--status-http-peer",
+            "https://peer.example.test:9448",
+        ][..],
+        &[
+            "serve",
+            "--status-http",
+            "127.0.0.1:0",
+            "--status-http-peer",
+            "https://peer.example.test:9448",
+        ][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(64), "args={args:?}");
+        let s = String::from_utf8_lossy(&out.stderr);
+        assert!(s.contains("--status-page"), "args={args:?}, stderr={s}");
+    }
+
+    // Invalid peer URLs (non-https, path beyond `/`) exit 64.
+    for bad_peer in [
+        "http://peer.example.test:9448",
+        "https://peer.example.test:9448/v1/top",
+        "https://peer.example.test:9448/?q=1",
+    ] {
+        let out = run(&[
+            "serve",
+            "--status-http",
+            "127.0.0.1:0",
+            "--status-page",
+            "--status-http-peer",
+            bad_peer,
+        ]);
+        assert_eq!(out.status.code(), Some(64), "bad_peer={bad_peer}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn default_status_http_returns_404_for_page_and_top_with_no_cors() {
+    let dir = PathBuf::from("/tmp").join(format!("nh-default-off-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let (mut server, addr) = spawn_ephemeral_server(&dir, &[]);
+
+    // /v1/status works and sends no CORS header.
+    let status = http_raw(
+        addr,
+        "GET /v1/status HTTP/1.1\r\nHost: localhost\r\nOrigin: https://peer.example.test:9448\r\n\r\n",
+    );
+    let (head, _) = status.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        !head
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
+        "default serve must not send CORS: {head}"
+    );
+
+    // Status page endpoints all return 404 by default.
+    for path in [
+        "/",
+        "/v1/top",
+        "/v1/peers",
+        "/manifest.webmanifest",
+        "/apple-touch-icon.png",
+    ] {
+        let r = http_raw(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        );
+        assert!(
+            r.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "expected 404 for {path} without --status-page, got: {r}"
+        );
+    }
+
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_page_e2e_serves_page_public_top_cors_and_redacts_secrets() {
+    let dir = PathBuf::from("/tmp").join(format!("nh-page-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let task_cwd = dir.join("SECRET_CWD_PARENT_44112").join("workspace");
+    fs::create_dir_all(&task_cwd).unwrap();
+
+    let peer = "https://peer.example.test:9448";
+    let (mut server, addr) = spawn_ephemeral_server(
+        &dir,
+        &[
+            "--charge-rule",
+            "whole",
+            "--status-page",
+            "--status-http-peer",
+            peer,
+        ],
+    );
+
+    // Hold script that accepts arbitrary argv so we can pass a secret marker in argv.
+    let hold_script = dir.join("hold");
+    fs::write(
+        &hold_script,
+        "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ -e \"$d/hold\" ]; do sleep 0.02; done\n",
+    )
+    .unwrap();
+    Command::new("chmod")
+        .args(["755", "hold"])
+        .current_dir(&dir)
+        .status()
+        .unwrap();
+
+    // GET / returns HTML with CSP listing the configured peer.
+    let root = http_raw(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (root_head, root_body) = root.split_once("\r\n\r\n").unwrap();
+    assert!(root_head.starts_with("HTTP/1.1 200 OK\r\n"), "{root_head}");
+    assert!(
+        root_head.contains("Content-Type: text/html; charset=utf-8\r\n"),
+        "{root_head}"
+    );
+    assert!(
+        root_head.contains("Cache-Control: no-store\r\n"),
+        "{root_head}"
+    );
+    let csp = root_head
+        .lines()
+        .find(|l| l.starts_with("Content-Security-Policy: "))
+        .expect("CSP header");
+    assert!(
+        csp.contains(&format!("connect-src 'self' {peer}")),
+        "CSP must include peer origin: {csp}"
+    );
+
+    // Manifest and 180x180 PNG icon.
+    let manifest = http_raw(
+        addr,
+        "GET /manifest.webmanifest HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(manifest.starts_with("HTTP/1.1 200 OK\r\n"), "{manifest}");
+    let (icon_head, icon_bytes) = http_raw_bytes(
+        addr,
+        "GET /apple-touch-icon.png HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(icon_head.starts_with("HTTP/1.1 200 OK\r\n"), "{icon_head}");
+    assert!(icon_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // /v1/peers exposes the configured peer.
+    let peers_resp = http_raw(addr, "GET /v1/peers HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, peers_body) = peers_resp.split_once("\r\n\r\n").unwrap();
+    let peers_json: serde_json::Value = serde_json::from_str(peers_body).unwrap();
+    assert_eq!(peers_json["peers"], serde_json::json!([peer]));
+
+    // Spawn tasks carrying unique secret markers in argv, env, thread id, group, and parent cwd.
+    let argv_marker = "SECRET_ARGV_MARKER_98765";
+    let env_marker = "SECRET_ENV_MARKER_54321";
+    let thread_marker = "SECRET_THREAD_MARKER_11111";
+    let group_marker = "SECRET_GROUP_MARKER_22222";
+    let cwd_marker = "SECRET_CWD_PARENT_44112";
+
+    let spawn_task = |cpus: &str, key: Option<&str>, extra_arg: &str| {
+        let mut args = vec!["--cpus", cpus, "--mem", "300M"];
+        if let Some(k) = key {
+            args.extend_from_slice(&["--key", k]);
+        }
+        let hold_s = hold_script.display().to_string();
+        args.extend_from_slice(&["--", &hold_s, extra_arg]);
+        Command::new(NICELY)
+            .args(&args)
+            .env("NICELY", "1")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("NICELY_CGROUP", "0")
+            .env("XDG_STATE_HOME", &dir)
+            .env("NICELY_GROUP", group_marker)
+            .env("T3CODE_THREAD_ID", thread_marker)
+            .env("SECRET_TOKEN_VAR", env_marker)
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_CLASS")
+            .current_dir(&task_cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+
+    let mut t1 = spawn_task("4", None, argv_marker);
+    let mut t2 = spawn_task("4", Some("cargo:test"), argv_marker);
+    until("2 running tasks on /v1/top", || {
+        let r = http_raw(addr, "GET /v1/top HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let Some((_, b)) = r.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(b) else {
+            return false;
+        };
+        v["running"].as_array().is_some_and(|a| a.len() == 2) && v["cpus_used"] == 8
+    });
+
+    let mut t3 = spawn_task("4", Some("web:e2e"), argv_marker);
+    let mut top_body = String::new();
+    until("1 queued task on /v1/top", || {
+        let r = http_raw(addr, "GET /v1/top HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let Some((_, b)) = r.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(b) else {
+            return false;
+        };
+        if v["running"].as_array().is_some_and(|a| a.len() == 2)
+            && v["queue"].as_array().is_some_and(|a| a.len() == 1)
+        {
+            top_body = b.to_string();
+            true
+        } else {
+            false
+        }
+    });
+
+    let top: serde_json::Value = serde_json::from_str(&top_body).expect("valid /v1/top json");
+    assert_eq!(top["cpus_nominal"], 8);
+    assert_eq!(top["cpus_pool"], 8);
+    assert_eq!(top["cpus_used"], 8);
+    assert_eq!(top["sched"], "group");
+    assert_eq!(top["version"], env!("CARGO_PKG_VERSION"));
+    assert!(!top["host"].as_str().unwrap().is_empty());
+    assert_eq!(top["head"]["index"], 0);
+    assert_eq!(top["queue"][0]["task"], "web:e2e");
+    assert!(top["queue"][0]["blocked"].is_string());
+    assert!(top["queue"][0]["why"].is_string());
+
+    // None of the argv, env, thread, group, or parent-cwd markers may appear in /v1/top or /.
+    for marker in [
+        argv_marker,
+        env_marker,
+        thread_marker,
+        group_marker,
+        cwd_marker,
+    ] {
+        assert!(
+            !top_body.contains(marker),
+            "/v1/top leaked marker {marker:?}: {top_body}"
+        );
+        assert!(!root_body.contains(marker), "/ leaked marker {marker:?}");
+    }
+
+    // CORS on /v1/top: allowed for configured peer only, absent for others and for /v1/status.
+    let cors_peer = http_raw(
+        addr,
+        &format!("GET /v1/top HTTP/1.1\r\nHost: localhost\r\nOrigin: {peer}\r\n\r\n"),
+    );
+    let (ch, _) = cors_peer.split_once("\r\n\r\n").unwrap();
+    assert!(
+        ch.lines()
+            .any(|l| l == format!("Access-Control-Allow-Origin: {peer}")),
+        "{ch}"
+    );
+    assert!(ch.lines().any(|l| l == "Vary: Origin"), "{ch}");
+
+    let cors_other = http_raw(
+        addr,
+        "GET /v1/top HTTP/1.1\r\nHost: localhost\r\nOrigin: https://untrusted.example:9448\r\n\r\n",
+    );
+    let (oh, _) = cors_other.split_once("\r\n\r\n").unwrap();
+    assert!(
+        !oh.to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
+        "{oh}"
+    );
+
+    let status_with_origin = http_raw(
+        addr,
+        &format!("GET /v1/status HTTP/1.1\r\nHost: localhost\r\nOrigin: {peer}\r\n\r\n"),
+    );
+    let (sh, _) = status_with_origin.split_once("\r\n\r\n").unwrap();
+    assert!(
+        !sh.to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
+        "/v1/status must stay unchanged without CORS: {sh}"
+    );
+
+    // Clean up tasks and server.
+    let _ = fs::remove_file(&hold_script);
+    let _ = t1.wait();
+    let _ = t2.wait();
+    let _ = t3.wait();
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
