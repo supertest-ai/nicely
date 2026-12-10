@@ -751,7 +751,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             }
         }
         // Chromium moves itself into a scope of its own over the session bus, escaping the limits;
-        // without a bus it stays. (systemd-run itself needs the bus, so this goes on CMD only.)
+        // without a bus it stays, so CMD gets one only with --session-bus. (systemd-run itself
+        // needs the bus, so this goes on CMD only.)
         pre.push("--".into());
         if !session_bus {
             pre.extend(
