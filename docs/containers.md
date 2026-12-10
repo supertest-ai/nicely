@@ -400,7 +400,11 @@ task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
   `docker.service` cgroup while `--unmeasured` tasks run and records telemetry-only deltas (see
   [Memory learning](how-it-works.md#memory-learning) and
   [`task` event fields](analysis.md#task-one-per-task-when-it-ends)); they are not used for sizing
-  or admission.
+  or admission, and are not suitable for sizing by hand either. The reading is total
+  `memory.current` of `docker.service` (anon plus page cache), so a daemon whose cgroup is full of
+  cache shows a delta near 0. BuildKit `RUN` steps run in their own cgroups next to
+  `docker.service` (for example `system.slice:docker:<id>`, or a 25-character id under the rootless
+  user manager's `app.slice`), so their memory is not in the reading at all.
 - **Nested container-memory child under an older parent wrapper:** A nested wrapper (`NICELY_PARENT`
   set) skips the top-level server version check (`hand_off`). If a nested child passes
   `--container-mem-per-worker` (or `--container-mem`) under a parent wrapper older than `0.8.21`,

@@ -396,7 +396,8 @@ one-line error (exiting `76`) if the server speaks another protocol.
     `current_mb` (memory now, beside `peak_mb`), `unmeasured` (an `--unmeasured` stand-in whose
     real work is in the Docker daemon), and, on Linux when the daemon's cgroup is observed,
     `daemon_current_mb` and `daemon_peak_mb` (the daemon cgroup's growth since the task started)
-    with `daemon_shared` (the most `--unmeasured` tasks sharing that window).
+    with `daemon_shared` (the most `--unmeasured` tasks sharing that window); these are
+    [not a sizing signal](containers.md#what-is-not-covered-and-known-gaps).
   - Older servers omit `cores_busy_peak`, `cores_now`, `cores_peak`, `current_mb`, `unmeasured` and
     the `daemon_*` fields; `nicely top` then shows mean cores and peak memory against the grant.
 
