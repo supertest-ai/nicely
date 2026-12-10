@@ -1505,6 +1505,7 @@ fn analyze_key(
     week_scale: f64,
 ) -> TaskSummary {
     let latest = *runs.last().expect("key has at least one run");
+    let latest_mem_decl = latest.mem_declaration_signature();
     let key_unmeasured = latest.is_unmeasured();
     let key_history_sized = latest.is_history_sized();
 
@@ -1581,8 +1582,10 @@ fn analyze_key(
                     if ss_covers_buildkit && !ov.has_mem_backstop {
                         solo_windows += 1;
                         mem_obs.push(anon_mb);
-                        max_per_run_deficit =
-                            max_per_run_deficit.max((anon_mb as usize).saturating_sub(r.booked_mb));
+                        if r.mem_declaration_signature() == latest_mem_decl {
+                            max_per_run_deficit = max_per_run_deficit
+                                .max((anon_mb as usize).saturating_sub(r.booked_mb));
+                        }
                     } else if !ss_covers_buildkit {
                         solo_windows_uncovered += 1;
                     }
@@ -1590,8 +1593,10 @@ fn analyze_key(
             } else if !r.is_unmeasured() {
                 if !ov.has_mem_backstop && !r.has_unmeasured_container_mem() {
                     mem_obs.push(r.peak_mb);
-                    max_per_run_deficit =
-                        max_per_run_deficit.max((r.peak_mb as usize).saturating_sub(r.booked_mb));
+                    if r.mem_declaration_signature() == latest_mem_decl {
+                        max_per_run_deficit = max_per_run_deficit
+                            .max((r.peak_mb as usize).saturating_sub(r.booked_mb));
+                    }
                 }
                 if r.duration_ms >= CPU_EVIDENCE_MIN_MS
                     && !ov.has_outside_load
@@ -1625,10 +1630,9 @@ fn analyze_key(
     let booked_mb = if latest.mem_per_worker_mb == 0 && latest.container_mem_per_worker_mb == 0 {
         latest.booked_mb
     } else {
-        let latest_decl = latest.mem_declaration_signature();
         let mut latest_booked: Vec<f64> = runs
             .iter()
-            .filter(|r| r.mem_declaration_signature() == latest_decl)
+            .filter(|r| r.mem_declaration_signature() == latest_mem_decl)
             .map(|r| r.booked_mb as f64)
             .collect();
         if latest_booked.is_empty() {
@@ -1696,7 +1700,7 @@ fn analyze_key(
     let under_mem_obs = mem_evidence_runs >= min_runs && exceeds_booked && !page_cache_caveat;
     let under_mem = under_mem_oom || under_mem_obs;
 
-    let over_mem = !under_mem_oom
+    let over_mem = !under_mem
         && mem_evidence_runs >= min_runs
         && need_mem_mb.is_some_and(|need| {
             booked_mb as f64 >= OVER_MEM_RATIO * need as f64
@@ -1777,7 +1781,7 @@ fn analyze_key(
         if under_mem_oom && r.oom && last_clean_t.is_none_or(|ct| r.t > ct) {
             kill_mh += (r.booked_mb as f64 / ov.budget_mb) * run_hours * 2.0;
         }
-        if under_mem_obs {
+        if under_mem_obs && r.mem_declaration_signature() == latest_mem_decl {
             let obs_r = if key_unmeasured {
                 r.daemon_anon_peak_mb.unwrap_or(0)
             } else {
@@ -2912,6 +2916,36 @@ mod tests {
         let ranged = report.tasks.iter().find(|t| t.task == "ranged:pw").unwrap();
         assert!(!ranged.gates.under_mem);
         assert!(!ranged.gates.over_mem);
+
+        // 4. Per-worker key that was under-booked (512M/w, peak 1800) and then raised (2048M/w,
+        //    peak 1800) must clear under_mem_obs rather than retaining the superseded booking.
+        let mut fold_up = TaskFoldState::new(TaskFoldConfig::default());
+        for i in 1..=10u64 {
+            fold_up.fold_record(&EventRecord::Sample(base_sample(t0 + i * 10_000, 1)));
+        }
+        let mut old_run = base_task(t0 + 10_000, t0, t0, 10_000, 1800, 5_000, &[]);
+        old_run.task = "ranged:upgraded".into();
+        old_run.cpus_min = 1;
+        old_run.cpus_max = 4;
+        old_run.width = Some(2);
+        old_run.mem_per_worker_mb = 512;
+        old_run.mem_mb = Some(1024);
+        fold_up.fold_record(&EventRecord::Task(Box::new(old_run)));
+        for i in 1..=3u64 {
+            let start = t0 + i * 20_000;
+            let mut cur_run = base_task(start + 10_000, start, start, 10_000, 1800, 5_000, &[]);
+            cur_run.task = "ranged:upgraded".into();
+            cur_run.cpus_min = 1;
+            cur_run.cpus_max = 4;
+            cur_run.width = Some(2);
+            cur_run.mem_per_worker_mb = 2048;
+            cur_run.mem_mb = Some(4096);
+            fold_up.fold_record(&EventRecord::Task(Box::new(cur_run)));
+        }
+        let rep_up = fold_up.build_report("h".into(), DEFAULT_TOP, false);
+        let up = &rep_up.tasks[0];
+        assert!(!up.gates.under_mem);
+        assert!(up.booking_changed_date.is_some());
 
         // Empty log emits None for window bounds (never until_ms: Some(0)).
         let empty = TaskFoldState::new(TaskFoldConfig::default()).build_report(
