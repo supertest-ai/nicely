@@ -11,7 +11,9 @@ nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem 
 and the placeholders `{cpus}`, `{workers}` and `{mem}` in CMD are **not yet frozen**. Until a
 declared stabilisation point, a release may break a task line when needed to get the API right;
 each such break is listed in the release notes under a **Breaking** heading with the first version
-that enforces it. After stabilisation, the task-side syntax is **additive-only** in both
+that enforces it. While the version is `0.x`, a release with a Breaking entry bumps the minor
+(`0.8.26` → `0.9.0`) and every other release bumps the patch, so a `~0.N` pin never picks up a
+break. After stabilisation, the task-side syntax is **additive-only** in both
 directions:
 
 - **Old task definitions, new binaries.** A repository's old branches keep their task
