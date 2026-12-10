@@ -582,6 +582,129 @@ for task, reported in (("missing", b""), ("zero", b"EXIT 0 0\n"), ("measured", b
 }
 
 #[test]
+fn provisional_books_declaration_or_conservative_default_when_history_is_empty() {
+    let e = Env::new("prov-book", &["--pool", "4"]);
+
+    // 1. --provisional with no declaration and no history: conservative default (1..2 CPUs, 512M).
+    let out1 = e
+        .nicely(&[
+            "--provisional",
+            "--key",
+            "prov-default",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{out1:?}");
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "2 512");
+    let rec1 = e.task("prov-default");
+    assert_eq!(rec1["cpus_min"], 1, "{rec1}");
+    assert_eq!(rec1["cpus_max"], 2, "{rec1}");
+    assert_eq!(rec1["mem_fixed_mb"], 512, "{rec1}");
+    assert_eq!(rec1["mem_per_worker_mb"], 0, "{rec1}");
+    assert_eq!(rec1["width"], 2, "{rec1}");
+    assert_eq!(rec1["mem_mb"], 512, "{rec1}");
+
+    // 2. --provisional with a full declaration: uses the declaration.
+    let out2 = e
+        .nicely(&[
+            "--provisional",
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1G",
+            "--key",
+            "prov-decl",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{out2:?}");
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "4 1024");
+    let rec2 = e.task("prov-decl");
+    assert_eq!(rec2["cpus_min"], 1, "{rec2}");
+    assert_eq!(rec2["cpus_max"], 4, "{rec2}");
+    assert_eq!(rec2["mem_fixed_mb"], 1024, "{rec2}");
+    assert_eq!(rec2["width"], 4, "{rec2}");
+    assert_eq!(rec2["mem_mb"], 1024, "{rec2}");
+
+    // 3. --provisional with only --cpus declared: declared CPUs + conservative default memory.
+    let out3 = e
+        .nicely(&[
+            "--provisional",
+            "--cpus",
+            "1..3",
+            "--key",
+            "prov-cpu-only",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out3.status.success(), "{out3:?}");
+    assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "3 512");
+    let rec3 = e.task("prov-cpu-only");
+    assert_eq!(rec3["cpus_min"], 1, "{rec3}");
+    assert_eq!(rec3["cpus_max"], 3, "{rec3}");
+    assert_eq!(rec3["mem_fixed_mb"], 512, "{rec3}");
+
+    // 4. --provisional with only --mem declared: conservative default CPUs + declared memory.
+    let out4 = e
+        .nicely(&[
+            "--provisional",
+            "--mem",
+            "2G",
+            "--key",
+            "prov-mem-only",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out4.status.success(), "{out4:?}");
+    assert_eq!(String::from_utf8_lossy(&out4.stdout).trim(), "2 2048");
+    let rec4 = e.task("prov-mem-only");
+    assert_eq!(rec4["cpus_min"], 1, "{rec4}");
+    assert_eq!(rec4["cpus_max"], 2, "{rec4}");
+    assert_eq!(rec4["mem_fixed_mb"], 2048, "{rec4}");
+
+    // 5. Once measured history exists, an undeclared --provisional run books history instead of
+    //    the 512M conservative default.
+    let mem_dir = e.dir.join("nicely/mem");
+    let hist_file = fs::read_dir(&mem_dir)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("prov-default-"))
+        .expect("prov-default history file");
+    fs::write(&hist_file, "2 100 1000 500 500\n").unwrap();
+
+    let out5 = e
+        .nicely(&[
+            "--provisional",
+            "--key",
+            "prov-default",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out5.status.success(), "{out5:?}");
+    assert_eq!(String::from_utf8_lossy(&out5.stdout).trim(), "2 125");
+}
+
+#[test]
 fn a_task_killed_over_its_memory_cap_is_recorded_as_an_oom() {
     let e = Env::new("oom", &["--pool", "2", "--mem-budget", "4000"]);
     let hog =
