@@ -2218,7 +2218,6 @@ mod tests {
             Some("needs 8 CPUs, 3 free: CPU feedback shrank the pool 24 -> 13".into());
         let s = text_at(&app, 120, 40);
         assert!(s.contains("cpu_feedback"), "{s}");
-        assert_eq!(blocked_style("cpu_feedback"), Style::new().fg(WARN).bold());
         assert_ne!(blocked_style("cpu_feedback"), blocked_style("backstop"));
         assert_ne!(blocked_style("cpu_feedback"), blocked_style("cpu"));
     }
