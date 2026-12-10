@@ -1572,14 +1572,17 @@ impl WorldState {
                 usage_by_task.insert(tid, (u.cpu_ms, u.rss_kb, u.overlaps_surviving_root));
             }
         }
+        let mut unmeasured_credit_mc: u64 = 0;
         for (&tid, t) in self.tasks.iter_mut() {
             let sampled = usage_by_task.get(&tid).copied();
             let (interval_ms, rss_kb, overlaps) = sampled.unwrap_or((0, 0, false));
+            let mut task_ours_mc = 0u64;
             if t.grant.is_some() {
                 if rss_kb > 0 {
                     t.sampled_rss_mb = t.sampled_rss_mb.max(rss_kb / 1024);
                 }
                 let cpu_mc = interval_ms.saturating_mul(1000) / dt_ms;
+                task_ours_mc = cpu_mc;
                 t.peak_mc_observed = Some(t.peak_mc_observed.unwrap_or(0).max(cpu_mc));
                 if sampled.is_some() {
                     t.last_cpu_mc = Some(cpu_mc);
@@ -1606,7 +1609,17 @@ impl WorldState {
                     let uncounted_ms = final_ms.saturating_sub(accounted);
                     let tail_mc = uncounted_ms.saturating_mul(1000) / dt_ms;
                     ours_mc = ours_mc.saturating_add(tail_mc).min(sample.busy_mc);
+                    task_ours_mc = task_ours_mc.saturating_add(tail_mc);
                 }
+            }
+            // Active `--unmeasured` tasks already book their daemon's CPU share in `charge_mc`,
+            // while their real work runs outside our cgroup/tree and shows up in `outside`.
+            // Credit the unmeasured remainder (`charge_mc - task_ours_mc`) against `competing`
+            // so daemon work within booked cores is not double-counted; bursts above booked
+            // cores still flow into `competing` and shrink `pool_cpus`.
+            if t.grant.is_some() && !t.done && t.want.unmeasured {
+                unmeasured_credit_mc =
+                    unmeasured_credit_mc.saturating_add(t.charge_mc.saturating_sub(task_ours_mc));
             }
             t.last_sampled_cpu_ms = t.last_sampled_cpu_ms.saturating_add(interval_ms);
         }
@@ -1615,8 +1628,9 @@ impl WorldState {
         let busy = sample.busy_mc as f64 / 1000.0;
         let ours = ours_mc as f64 / 1000.0;
         let yielding = sample.yielding_mc as f64 / 1000.0;
+        let unmeasured_credit = unmeasured_credit_mc as f64 / 1000.0;
         let outside = (busy - ours).max(0.0);
-        let competing = (busy - ours - yielding).max(0.0);
+        let competing = (busy - ours - yielding - unmeasured_credit).max(0.0);
 
         self.machine.busy_cores = busy;
         self.machine.peak_busy_cores = Some(
