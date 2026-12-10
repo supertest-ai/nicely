@@ -440,3 +440,53 @@ fn bench_class_reaches_task_events_and_rejects_invalid_class() {
     assert_eq!(bad.status.code(), Some(64));
     assert!(bad.stdout.is_empty());
 }
+
+#[test]
+fn bench_repeated_flags_exit_64_and_name_both_values() {
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        ("--key", "alpha", "beta", &[]),
+        ("--mem", "500M", "1G", &["--key", "k"]),
+        ("--mem-per-worker", "200M", "400M", &["--key", "k"]),
+        ("--class", "gate", "interactive", &["--key", "k"]),
+    ];
+    for &(flag, first, second, extra) in cases {
+        let out = Command::new(NICELY)
+            .arg("bench")
+            .args(extra)
+            .args([flag, first, flag, second, "--", "echo", "{cpus}"])
+            .env("NICELY", "0")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("XDG_STATE_HOME", "/nonexistent")
+            .env("NICELY_SOCK", "/nonexistent/nicely.sock")
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64), "bench {flag}: {out:?}");
+        assert!(out.stdout.is_empty(), "bench {flag}: command must not run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag) && stderr.contains(first) && stderr.contains(second),
+            "bench {flag}: stderr must name flag and both values, got: {stderr:?}"
+        );
+
+        let eq = format!("{flag}={first}");
+        let out_eq = Command::new(NICELY)
+            .arg("bench")
+            .args(extra)
+            .args([&eq, flag, second, "--", "echo", "{cpus}"])
+            .env("NICELY", "0")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("XDG_STATE_HOME", "/nonexistent")
+            .env("NICELY_SOCK", "/nonexistent/nicely.sock")
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .output()
+            .unwrap();
+        assert_eq!(out_eq.status.code(), Some(64), "bench {eq}: {out_eq:?}");
+        assert!(out_eq.stdout.is_empty());
+        let stderr_eq = String::from_utf8_lossy(&out_eq.stderr);
+        assert!(
+            stderr_eq.contains(flag) && stderr_eq.contains(first) && stderr_eq.contains(second),
+            "bench {eq}: stderr must name flag and both values, got: {stderr_eq:?}"
+        );
+    }
+}

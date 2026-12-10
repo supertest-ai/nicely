@@ -572,8 +572,28 @@ mod tests {
             None
         );
 
-        // Multiple flags pick the highest semver numerically (0.8.21 > 0.8.14 > 0.8.9 > 0.8.6).
+        // Multiple flags pick the highest semver numerically (0.8.24 > 0.8.21 > 0.8.14 > 0.8.9 > 0.8.6).
         let cmem_pw_ver = super::super::CONTAINER_MEM_PER_WORKER_MIN_VERSION;
+        let prov_ver = super::super::PROVISIONAL_MIN_VERSION;
+        assert_eq!(
+            required(&[
+                "--off-cpus",
+                "2",
+                "--unmeasured",
+                "--container-mem",
+                "1G",
+                "--container-mem-per-worker",
+                "500M",
+                "--provisional",
+                "--",
+                "echo"
+            ]),
+            min("--provisional", prov_ver)
+        );
+        assert_eq!(
+            required(&["--probe-json", "--", "echo"]),
+            min("--probe-json", prov_ver)
+        );
         assert_eq!(
             required(&[
                 "--off-cpus",

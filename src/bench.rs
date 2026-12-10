@@ -1104,6 +1104,13 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
         print!("{BENCH_HELP}");
         return 0;
     }
+    const BENCH_CHECKED_FLAGS: &[&str] = &["--key", "--mem", "--mem-per-worker", "--class"];
+    if let Err((flag, first, second)) =
+        crate::cli::check_duplicate_flags::<BenchOptions>(args, BENCH_CHECKED_FLAGS)
+    {
+        eprintln!("nicely bench: {flag} given more than once ({first:?} and {second:?})");
+        return 64;
+    }
     let Ok(options) = BenchOptions::try_parse_from(args) else {
         return bench_usage();
     };

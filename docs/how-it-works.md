@@ -208,6 +208,27 @@ grants whole worker counts (`{cpus}`):
 - Under **`--charge-rule whole`** (`v0_whole`), every granted worker always charges `1000 mc`,
   matching v0.5.0 accounting.
 
+### Provisional declarations and one-run advisory probe
+
+`--provisional` marks a task's declaration as an initial estimate while keeping it distinct from
+`--unmeasured` (whose work runs where `nicely` cannot observe it, such as BuildKit; if both are
+passed, `--unmeasured` takes precedence):
+
+- **Booking with no history:** When a governed `--provisional` key has no prior measured history
+  (and `--unmeasured` is not set), the server books any explicit declaration (`--cpus`, `--mem`,
+  `--mem-per-worker`, `--container-mem`, `--container-mem-per-worker`). For omitted dimensions, the
+  wrapper applies conservative defaults: `1..2` CPUs (work-conserving, capped at the machine's
+  CPUs) when `--cpus` is omitted, and `512 MB` fixed memory when neither `--mem` nor
+  `--mem-per-worker` is declared. That default memory is booked against the server's budget without
+  enabling a hard OOM kill cap, so an initial discovery run is not killed prematurely. Once
+  measured history exists, undeclared memory is sized from history as usual. When governing is off
+  or no server is reachable, provisional defaults do not apply.
+- **One-run advisory probe:** At exit, governed `--provisional` runs and undeclared, history-less
+  named keys (`--key` or `MOON_TARGET`) print one paste-ready sizing line (or JSON with
+  `--probe-json` / `NICELY_PROBE_JSON=1`) to stderr unless `--unmeasured` or `NICELY_PROBE=0` is
+  set. See [One-run advisory probe](reference.md#one-run-advisory-probe) for the trigger rules,
+  formulas, reason codes, container refusal conditions, and JSON schema.
+
 ## 3. Scheduling policies
 
 Leaf tasks (`nicely [flags] -- CMD`) and top-level jobserver leases (`nicely run -n N -- CMD`) share

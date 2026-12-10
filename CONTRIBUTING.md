@@ -2,18 +2,22 @@
 
 ## The compatibility rule
 
-The task-side syntax is **additive-only, forever**:
+The task-side syntax:
 
 ```
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD...
 ```
 
-and the placeholders `{cpus}`, `{workers}` and `{mem}` in CMD. It must keep working in two
+and the placeholders `{cpus}`, `{workers}` and `{mem}` in CMD are **not yet frozen**. Until a
+declared stabilisation point, a release may break a task line when needed to get the API right;
+each such break is listed in the release notes under a **Breaking** heading with the first version
+that enforces it. After stabilisation, the task-side syntax is **additive-only** in both
 directions:
 
 - **Old task definitions, new binaries.** A repository's old branches keep their task
-  definitions (moon.yml and the like). A new `nicely` must accept and run every line they contain. Flags, sizes (`450M`, `1.5G`, `1024K`, plain MB), ranges, classes and placeholders may be
-  added, never changed or removed.
+  definitions (moon.yml and the like). Once stabilised, a new `nicely` must accept and run every
+  line they contain: flags, sizes (`450M`, `1.5G`, `1024K`, plain MB), ranges, classes and
+  placeholders may be added, never changed or removed.
 - **Old binaries, new machines.** A repository pins a version, and that old binary may meet a
   machine where governing is off. With `NICELY` unset or not `1`, every version must replace itself
   with the command. From v0.5.1, `govern = true` in the per-user config file turns governing on
@@ -22,9 +26,10 @@ directions:
   It uses the same pid (`execv`), so signals and the exit code are the command's own.
   It must use no server, socket, output or history.
 
-`tests/compat.rs` holds a corpus of profile lines and what each one must run. Add lines for every
-new piece of syntax. Never edit or delete a line: a failing corpus test means a change broke the
-rule.
+`tests/compat.rs` holds a corpus of profile lines and their expected outcome. Add lines for every
+new piece of syntax. Never edit or delete a line's flags or command: a failing corpus test means a
+change broke compatibility (before stabilisation, an intentional breaking change updates only the
+line's expected outcome and is listed under **Breaking** in the release notes).
 
 Everything else may change between versions: the server's flags, the wire protocol (which is
 versioned, and a mismatch is a loud error), `nicely status --json` (which carries a `schema`), and

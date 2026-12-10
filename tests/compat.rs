@@ -1,34 +1,47 @@
-//! The forever-stable contract (see CONTRIBUTING.md): the task-side syntax only ever grows, and with
-//! NICELY unset the wrapper becomes the command. Old branches' task definitions must keep working
-//! with new binaries, so every line in this corpus must keep parsing to the same result. Add lines;
-//! never change or remove one.
+//! Task-side syntax compatibility corpus (see CONTRIBUTING.md): with NICELY unset, valid lines
+//! become the command with placeholders expanded. Add lines for new syntax; never edit or delete a
+//! line's flags or command (before stabilisation, an intentional breaking change updates only the
+//! line's expected outcome).
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
-/// (flags before `--`, the command after it, what the command prints when off).
-const CORPUS: &[(&[&str], &[&str], &str)] = &[
-    (&[], &["echo", "{cpus}", "{workers}", "{mem}"], "1 1 0"),
+enum Expected {
+    /// Succeeds with this trimmed stdout and empty stderr.
+    Stdout(&'static str),
+    /// Exits with this code, empty stdout, and a diagnostic on stderr.
+    Exit(i32),
+}
+
+use Expected::{Exit, Stdout};
+
+/// (flags before `--`, the command after it, expected outcome when off).
+const CORPUS: &[(&[&str], &[&str], Expected)] = &[
+    (
+        &[],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        Stdout("1 1 0"),
+    ),
     (
         &["--cpus", "4"],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "4 4 0",
+        Stdout("4 4 0"),
     ),
     (
         &["--cpus", "2..8"],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "8 8 0",
+        Stdout("8 8 0"),
     ),
     (
         &["--cpus", "2..6", "--mem-per-worker", "450M"],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "6 6 2700",
+        Stdout("6 6 2700"),
     ),
     (
         &["--cpus", "1", "--mem", "800M"],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "1 1 800",
+        Stdout("1 1 800"),
     ),
     (
         &[
@@ -40,7 +53,7 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
             "gate",
         ],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "8 8 2400",
+        Stdout("8 8 2400"),
     ),
     (
         &[
@@ -54,19 +67,19 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
             "app:build",
         ],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "4 4 1536",
+        Stdout("4 4 1536"),
     ),
     (
         &["--class", "background", "--cpus", "2"],
         &["echo", "{cpus}"],
-        "2",
+        Stdout("2"),
     ),
-    (&["--mem", "2g"], &["echo", "{mem}"], "2048"),
-    (&["--mem", "700"], &["echo", "{mem}"], "700"),
+    (&["--mem", "2g"], &["echo", "{mem}"], Stdout("2048")),
+    (&["--mem", "700"], &["echo", "{mem}"], Stdout("700")),
     (
         &["--mem-per-worker", "1024K", "--cpus", "3"],
         &["echo", "{mem}"],
-        "3",
+        Stdout("3"),
     ),
     (
         &[
@@ -78,7 +91,7 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
             "450M",
         ],
         &["echo", "playwright", "test", "--workers={cpus}"],
-        "playwright test --workers=6",
+        Stdout("playwright test --workers=6"),
     ),
     (
         &["--cpus", "2..8"],
@@ -89,13 +102,13 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
             "--maxWorkers={workers}",
             "--pool-mem={mem}",
         ],
-        "vitest run --maxWorkers=8 --pool-mem=0",
+        Stdout("vitest run --maxWorkers=8 --pool-mem=0"),
     ),
     // Everything after the first `--` is the command, including another `--`.
     (
         &["--cpus", "2"],
         &["sh", "-c", "echo \"$@\"", "x", "--", "{cpus}"],
-        "-- 2",
+        Stdout("-- 2"),
     ),
     (
         &[
@@ -111,37 +124,38 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
             "{workers}",
             "two words",
         ],
-        "<>\n<--mem>\n<2>\n<two words>",
+        // Breaking in 0.8.24: repeated value flags exit 64 instead of taking the last value.
+        Exit(64),
     ),
     (
         &["--cpus", "1.."],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "8 8 0",
+        Stdout("8 8 0"),
     ),
     (
         &["--cpus", "2..all", "--mem-per-worker", "300M"],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "8 8 2400",
+        Stdout("8 8 2400"),
     ),
     (
         &["--cpus", "2..6", "--mem", "2G", "--unmeasured"],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "6 6 2048",
+        Stdout("6 6 2048"),
     ),
     (
         &["--cpus", "2", "--container-mem", "2G"],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "2 2 0",
+        Stdout("2 2 0"),
     ),
     (
         &["--container-mem", "512M", "--mem", "1G"],
         &["echo", "{mem}"],
-        "1024",
+        Stdout("1024"),
     ),
     (
         &["--cpus", "2..6", "--container-mem-per-worker", "600M"],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "6 6 0",
+        Stdout("6 6 0"),
     ),
     (
         &[
@@ -155,7 +169,7 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
             "600M",
         ],
         &["echo", "{cpus}", "{workers}", "{mem}"],
-        "6 6 500",
+        Stdout("6 6 500"),
     ),
     (
         &[
@@ -167,7 +181,29 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
             "512M",
         ],
         &["echo", "{cpus}", "{mem}"],
-        "3 600",
+        Stdout("3 600"),
+    ),
+    (
+        &["--provisional"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        Stdout("1 1 0"),
+    ),
+    (
+        &[
+            "--provisional",
+            "--provisional",
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1G",
+        ],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        Stdout("4 4 1024"),
+    ),
+    (
+        &["--provisional", "--probe-json", "--probe-json"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        Stdout("1 1 0"),
     ),
 ];
 
@@ -184,17 +220,33 @@ fn every_profile_in_the_corpus_parses_to_the_same_command() {
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{flags:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            *want,
-            "{flags:?} -- {cmd:?}"
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{flags:?}");
+        match want {
+            Stdout(expected) => {
+                assert!(
+                    out.status.success(),
+                    "{flags:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    *expected,
+                    "{flags:?} -- {cmd:?}"
+                );
+                assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{flags:?}");
+            }
+            Exit(code) => {
+                assert_eq!(
+                    out.status.code(),
+                    Some(*code),
+                    "{flags:?} -- {cmd:?}: {out:?}"
+                );
+                assert!(out.stdout.is_empty(), "{flags:?}: command must not run");
+                assert!(
+                    !out.stderr.is_empty(),
+                    "{flags:?}: expected diagnostic on stderr"
+                );
+            }
+        }
     }
 }
 
@@ -418,4 +470,116 @@ fn serve_rejects_a_nonfinite_feedback_baseline() {
         assert_eq!(output.status.code(), Some(64), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("--baseline must be finite"));
     }
+}
+
+#[test]
+fn repeated_sizing_flags_exit_64_and_name_both_values() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("--cpus", "2", "4"),
+        ("--cpus", "1..4", "2..8"),
+        ("--mem", "500M", "1G"),
+        ("--mem-per-worker", "250M", "500M"),
+        ("--container-mem", "1G", "2G"),
+        ("--container-mem-per-worker", "300M", "600M"),
+        ("--off-cpus", "2", "4"),
+        ("--key", "alpha:test", "beta:test"),
+        ("--class", "gate", "interactive"),
+    ];
+    for &(flag, first, second) in cases {
+        // Space-separated form: `--flag first --flag second`
+        let out = Command::new(NICELY)
+            .args([flag, first, flag, second, "--", "echo", "should-not-run"])
+            .env("NICELY", "0")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(64),
+            "{flag} {first} {second}: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{flag}: command must not run");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag) && stderr.contains(first) && stderr.contains(second),
+            "{flag}: stderr must name flag and both values, got: {stderr:?}"
+        );
+
+        // `=` form mixed with space-separated: `--flag=first --flag second`
+        let eq = format!("{flag}={first}");
+        let out_eq = Command::new(NICELY)
+            .args([&eq, flag, second, "--", "echo", "should-not-run"])
+            .env("NICELY", "0")
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_eq.status.code(),
+            Some(64),
+            "{eq} {flag} {second}: {out_eq:?}"
+        );
+        assert!(out_eq.stdout.is_empty(), "{eq}: command must not run");
+        let stderr_eq = String::from_utf8_lossy(&out_eq.stderr);
+        assert!(
+            stderr_eq.contains(flag) && stderr_eq.contains(first) && stderr_eq.contains(second),
+            "{eq}: stderr must name flag and both values, got: {stderr_eq:?}"
+        );
+    }
+
+    // `nicely run` also rejects repeated `--class` naming both values.
+    let run_out = Command::new(NICELY)
+        .args([
+            "run",
+            "--class",
+            "gate",
+            "--class",
+            "background",
+            "--",
+            "echo",
+            "should-not-run",
+        ])
+        .env("NICELY", "0")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(run_out.status.code(), Some(64), "{run_out:?}");
+    assert!(run_out.stdout.is_empty());
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_stderr.contains("--class")
+            && run_stderr.contains("gate")
+            && run_stderr.contains("background"),
+        "nicely run repeated --class stderr: {run_stderr:?}"
+    );
+
+    // Boolean flags stay idempotent, and repeated flags after `--` belong to CMD.
+    let ok = Command::new(NICELY)
+        .args([
+            "--cpus",
+            "2",
+            "--unmeasured",
+            "--unmeasured",
+            "--key",
+            "--mem",
+            "--mem",
+            "512M",
+            "--",
+            "echo",
+            "--cpus",
+            "4",
+            "--cpus",
+            "8",
+        ])
+        .env("NICELY", "0")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout).trim(),
+        "--cpus 4 --cpus 8"
+    );
 }

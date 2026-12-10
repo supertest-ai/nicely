@@ -582,6 +582,419 @@ for task, reported in (("missing", b""), ("zero", b"EXIT 0 0\n"), ("measured", b
 }
 
 #[test]
+fn provisional_books_declaration_or_conservative_default_when_history_is_empty() {
+    let e = Env::new("prov-book", &["--pool", "4"]);
+
+    // 1. --provisional with no declaration and no history: conservative default (1..2 CPUs, 512M).
+    let out1 = e
+        .nicely(&[
+            "--provisional",
+            "--key",
+            "prov-default",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "{out1:?}");
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "2 512");
+    let rec1 = e.task("prov-default");
+    assert_eq!(rec1["cpus_min"], 1, "{rec1}");
+    assert_eq!(rec1["cpus_max"], 2, "{rec1}");
+    assert_eq!(rec1["mem_fixed_mb"], 512, "{rec1}");
+    assert_eq!(rec1["mem_per_worker_mb"], 0, "{rec1}");
+    assert_eq!(rec1["width"], 2, "{rec1}");
+    assert_eq!(rec1["mem_mb"], 512, "{rec1}");
+
+    // 2. --provisional with a full declaration: uses the declaration.
+    let out2 = e
+        .nicely(&[
+            "--provisional",
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1G",
+            "--key",
+            "prov-decl",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "{out2:?}");
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "4 1024");
+    let rec2 = e.task("prov-decl");
+    assert_eq!(rec2["cpus_min"], 1, "{rec2}");
+    assert_eq!(rec2["cpus_max"], 4, "{rec2}");
+    assert_eq!(rec2["mem_fixed_mb"], 1024, "{rec2}");
+    assert_eq!(rec2["width"], 4, "{rec2}");
+    assert_eq!(rec2["mem_mb"], 1024, "{rec2}");
+
+    // 3. --provisional with only --cpus declared: declared CPUs + conservative default memory.
+    let out3 = e
+        .nicely(&[
+            "--provisional",
+            "--cpus",
+            "1..3",
+            "--key",
+            "prov-cpu-only",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out3.status.success(), "{out3:?}");
+    assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "3 512");
+    let rec3 = e.task("prov-cpu-only");
+    assert_eq!(rec3["cpus_min"], 1, "{rec3}");
+    assert_eq!(rec3["cpus_max"], 3, "{rec3}");
+    assert_eq!(rec3["mem_fixed_mb"], 512, "{rec3}");
+
+    // 4. --provisional with only --mem declared: conservative default CPUs + declared memory.
+    let out4 = e
+        .nicely(&[
+            "--provisional",
+            "--mem",
+            "2G",
+            "--key",
+            "prov-mem-only",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out4.status.success(), "{out4:?}");
+    assert_eq!(String::from_utf8_lossy(&out4.stdout).trim(), "2 2048");
+    let rec4 = e.task("prov-mem-only");
+    assert_eq!(rec4["cpus_min"], 1, "{rec4}");
+    assert_eq!(rec4["cpus_max"], 2, "{rec4}");
+    assert_eq!(rec4["mem_fixed_mb"], 2048, "{rec4}");
+
+    // 5. Once measured history exists, an undeclared --provisional run books history instead of
+    //    the 512M conservative default.
+    let mem_dir = e.dir.join("nicely/mem");
+    let hist_file = fs::read_dir(&mem_dir)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("prov-default-")
+        })
+        .expect("prov-default history file");
+    fs::write(&hist_file, "2 100 1000 500 500\n").unwrap();
+
+    let out5 = e
+        .nicely(&[
+            "--provisional",
+            "--key",
+            "prov-default",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out5.status.success(), "{out5:?}");
+    assert_eq!(String::from_utf8_lossy(&out5.stdout).trim(), "2 125");
+
+    // 6. --provisional --unmeasured: --unmeasured wins for both CPU and memory defaults (neither
+    //    the 1..2 CPU default nor the 512M memory default applies, and no probe prints).
+    let out6 = e
+        .nicely(&[
+            "--provisional",
+            "--unmeasured",
+            "--key",
+            "prov-unm",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out6.status.success(), "{out6:?}");
+    assert_eq!(String::from_utf8_lossy(&out6.stdout).trim(), "1 0");
+    assert!(
+        out6.stderr.is_empty(),
+        "--provisional --unmeasured must not probe: {:?}",
+        String::from_utf8_lossy(&out6.stderr)
+    );
+    let rec6 = e.task("prov-unm");
+    assert_eq!(rec6["cpus_min"], 1, "{rec6}");
+    assert_eq!(rec6["cpus_max"], 1, "{rec6}");
+    assert_eq!(rec6["mem_fixed_mb"], 0, "{rec6}");
+    assert_eq!(rec6["width"], 1, "{rec6}");
+    assert_eq!(rec6["mem_mb"], 0, "{rec6}");
+}
+
+#[test]
+fn sizing_probe_prints_text_and_json_on_stderr_and_respects_gates() {
+    let e = Env::new("probe-e2e", &["--pool", "4"]);
+
+    // 1. --provisional prints paste-ready text line on stderr without disturbing CMD stdout.
+    let text = e
+        .nicely(&[
+            "--provisional",
+            "--key",
+            "probe-text",
+            "--",
+            "echo",
+            "cmd-output",
+        ])
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(String::from_utf8_lossy(&text.stdout).trim(), "cmd-output");
+    let text_err = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        text_err.starts_with("nicely: provisional sizing (confidence ")
+            && text_err.contains("): --cpus 1.."),
+        "expected provisional sizing line on stderr, got: {text_err:?}"
+    );
+
+    // 2. --probe-json emits a single parseable JSON line on stderr.
+    let json_flag = e
+        .nicely(&[
+            "--provisional",
+            "--probe-json",
+            "--key",
+            "probe-json",
+            "--",
+            "echo",
+            "json-stdout",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_flag.status.success(), "{json_flag:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&json_flag.stdout).trim(),
+        "json-stdout"
+    );
+    let json_err = String::from_utf8_lossy(&json_flag.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(json_err.trim())
+        .unwrap_or_else(|err| panic!("expected JSON on stderr ({err}): {json_err:?}"));
+    assert_eq!(parsed["schema"], 1, "{parsed}");
+    assert_eq!(parsed["kind"], "sizing_proposal", "{parsed}");
+    assert_eq!(parsed["source"], "probe", "{parsed}");
+    assert_eq!(parsed["key"], "probe-json", "{parsed}");
+    assert_eq!(parsed["runs"], 1, "{parsed}");
+    assert!(
+        parsed["proposed"]["flags"]
+            .as_str()
+            .is_some_and(|f| f.starts_with("--cpus 1..")),
+        "{parsed}"
+    );
+
+    // 3. NICELY_PROBE_JSON=1 also selects JSON output without changing task flags.
+    let json_env = e
+        .nicely(&[
+            "--provisional",
+            "--key",
+            "probe-env",
+            "--",
+            "echo",
+            "env-out",
+        ])
+        .env("NICELY_PROBE_JSON", "1")
+        .output()
+        .unwrap();
+    assert!(json_env.status.success(), "{json_env:?}");
+    assert_eq!(String::from_utf8_lossy(&json_env.stdout).trim(), "env-out");
+    let env_parsed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&json_env.stderr).trim()).unwrap();
+    assert_eq!(env_parsed["kind"], "sizing_proposal", "{env_parsed}");
+    assert_eq!(env_parsed["key"], "probe-env", "{env_parsed}");
+
+    // 4. Undeclared, history-less key probes on run 1 and stays silent on run 2 once history exists.
+    let first = e
+        .nicely(&["--key", "probe-undecl", "--", "echo", "run1"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(String::from_utf8_lossy(&first.stdout).trim(), "run1");
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        first_err.contains("nicely: provisional sizing ("),
+        "undeclared history-less key should probe on run 1: {first_err:?}"
+    );
+
+    let second = e
+        .nicely(&["--key", "probe-undecl", "--", "echo", "run2"])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(String::from_utf8_lossy(&second.stdout).trim(), "run2");
+    assert!(
+        second.stderr.is_empty(),
+        "second run with history must not probe: {:?}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // 5. --unmeasured never probes (alone, with --provisional, or with --probe-json).
+    for args in [
+        &["--unmeasured", "--key", "unm-1", "--", "echo", "u1"][..],
+        &[
+            "--provisional",
+            "--unmeasured",
+            "--key",
+            "unm-2",
+            "--",
+            "echo",
+            "u2",
+        ][..],
+        &[
+            "--unmeasured",
+            "--probe-json",
+            "--key",
+            "unm-3",
+            "--",
+            "echo",
+            "u3",
+        ][..],
+    ] {
+        let out = e.nicely(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "--unmeasured must never probe ({args:?}): {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 6. NICELY_PROBE=0 silences the probe completely (both --provisional and undeclared keys,
+    //    and overrides --probe-json / NICELY_PROBE_JSON=1).
+    for (args, json_env) in [
+        (
+            &["--provisional", "--key", "sil-1", "--", "echo", "s1"][..],
+            false,
+        ),
+        (
+            &[
+                "--provisional",
+                "--probe-json",
+                "--key",
+                "sil-2",
+                "--",
+                "echo",
+                "s2",
+            ][..],
+            false,
+        ),
+        (
+            &["--provisional", "--key", "sil-3", "--", "echo", "s3"][..],
+            true,
+        ),
+        (&["--key", "sil-4", "--", "echo", "s4"][..], false),
+    ] {
+        let mut cmd = e.nicely(args);
+        cmd.env("NICELY_PROBE", "0");
+        if json_env {
+            cmd.env("NICELY_PROBE_JSON", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "NICELY_PROBE=0 must silence probe ({args:?}): {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 7. Keyless undeclared runs (no --key and no MOON_TARGET) stay silent even when arguments
+    //    vary; MOON_TARGET counts as a named key (probes on run 1, silent on run 2); explicit
+    //    --provisional still probes even without a key.
+    for arg in ["varying-a", "varying-b"] {
+        let keyless = e.nicely(&["--", "echo", arg]).output().unwrap();
+        assert!(keyless.status.success(), "{keyless:?}");
+        assert_eq!(String::from_utf8_lossy(&keyless.stdout).trim(), arg);
+        assert!(
+            keyless.stderr.is_empty(),
+            "keyless undeclared run must stay silent ({arg}): {:?}",
+            String::from_utf8_lossy(&keyless.stderr)
+        );
+    }
+    let moon1 = e
+        .nicely(&["--", "echo", "moon1"])
+        .env("MOON_TARGET", "app:moon-probe")
+        .output()
+        .unwrap();
+    assert!(moon1.status.success(), "{moon1:?}");
+    assert!(
+        String::from_utf8_lossy(&moon1.stderr).contains("nicely: provisional sizing ("),
+        "undeclared MOON_TARGET should probe on run 1: {:?}",
+        String::from_utf8_lossy(&moon1.stderr)
+    );
+    let moon2 = e
+        .nicely(&["--", "echo", "moon2"])
+        .env("MOON_TARGET", "app:moon-probe")
+        .output()
+        .unwrap();
+    assert!(moon2.status.success(), "{moon2:?}");
+    assert!(
+        moon2.stderr.is_empty(),
+        "second MOON_TARGET run must stay silent: {:?}",
+        String::from_utf8_lossy(&moon2.stderr)
+    );
+    let prov_keyless = e
+        .nicely(&["--provisional", "--", "echo", "pk"])
+        .output()
+        .unwrap();
+    assert!(prov_keyless.status.success(), "{prov_keyless:?}");
+    assert!(
+        String::from_utf8_lossy(&prov_keyless.stderr).contains("nicely: provisional sizing ("),
+        "explicit --provisional must still probe without --key: {:?}",
+        String::from_utf8_lossy(&prov_keyless.stderr)
+    );
+
+    // 8. No-server fallback (stream.is_none()): neither probes nor mutates --provisional defaults.
+    //    Point NICELY_PARENT at a missing socket so connect fails immediately without waiting on
+    //    autostart or supervisor grace.
+    let no_srv = Command::new(NICELY)
+        .args([
+            "--provisional",
+            "--key",
+            "no-server-prov",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("XDG_STATE_HOME", &e.dir)
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("NICELY_PARENT", e.dir.join("missing.sock"))
+        .env("NICELY_CGROUP", "0")
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_GROUP")
+        .env_remove("MOON_TARGET")
+        .output()
+        .unwrap();
+    assert!(no_srv.status.success(), "{no_srv:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&no_srv.stdout).trim(),
+        "1 0",
+        "no-server fallback must not apply --provisional defaults"
+    );
+    let no_srv_err = String::from_utf8_lossy(&no_srv.stderr);
+    assert!(
+        no_srv_err.contains("no server") && !no_srv_err.contains("provisional sizing"),
+        "no-server fallback must not probe: {no_srv_err:?}"
+    );
+}
+
+#[test]
 fn a_task_killed_over_its_memory_cap_is_recorded_as_an_oom() {
     let e = Env::new("oom", &["--pool", "2", "--mem-budget", "4000"]);
     let hog =
