@@ -93,6 +93,8 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   and the release notes. Two people releasing at once produce overlapping versions that hosts
   then have to choose between. If you need a release, ask the owner rather than tagging.
 - Before it merges, every pull request, release bumps included, passes
-  `mise run gate-evidence -- <PR>`: an approving local review of its exact tree, `verify` on its
-  head, and green CI. The approving review comes from an evaluator who is not the PR's author;
-  the author's own review does not count.
+  `mise run gate-evidence -- <PR>`. It requires an approving local review of the head's exact
+  tree, a `mise run verify` pass on that head and a filled risk profile, and it reports CI without
+  enforcing it (see [Reviewing a change](README.md#reviewing-a-change)). The author converges with
+  `mise run review` as usual, but the approval that merges must come from an evaluator who is not
+  the author. gate-evidence does not check who reviewed, so whoever merges confirms it.
