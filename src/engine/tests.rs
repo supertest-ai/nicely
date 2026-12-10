@@ -5934,3 +5934,259 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
     assert_eq!(granted_conns(&e3), vec![ConnId(3)]);
     s.world.check_invariants().unwrap();
 }
+
+fn send_at(state: &mut EngineState, seq: &mut u64, mono_ms: u64, kind: WireKind) -> Vec<Effect> {
+    *seq += 1;
+    step(state, &make_pkt(*seq, mono_ms, kind))
+}
+
+fn request_at(
+    state: &mut EngineState,
+    seq: &mut u64,
+    mono_ms: u64,
+    conn: ConnId,
+    frame: ClientFrame,
+) -> Vec<Effect> {
+    send_at(
+        state,
+        seq,
+        mono_ms,
+        WireKind::ConnOpened { conn, peer: None },
+    );
+    send_at(state, seq, mono_ms, WireKind::Frame { conn, frame })
+}
+
+#[test]
+fn host_head_is_not_starved_by_container_backfill_stream_with_and_without_running_cmem() {
+    let phys_mb = 36_864;
+    let base_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
+
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        for initial_cmem_running in [true, false] {
+            let mut cfg = EngineConfig::new(8, base_budget);
+            cfg.sched = sched;
+            cfg.reserve = 0;
+            cfg.mem_phys_mb = Some(phys_mb);
+            cfg.initial_mem_avail_mb = phys_mb;
+            cfg.container_vm_probe_enabled = true;
+            cfg.container_vm_mem_mb = Some(28_672);
+            let mut s = EngineState::new(cfg, 1_700_000_000_000);
+            let mut seq = 0u64;
+
+            // Track (conn, finish_mono_ms) for currently running tasks.
+            let mut running: Vec<(ConnId, u64)> = Vec::new();
+            let mut next_conn = 10u64;
+
+            // Initial blocker running from t=0 to t=10_000 ms.
+            let init_conn = ConnId(1);
+            let mut init_want = if initial_cmem_running {
+                want_frame_mem_and_cmem(1, 1, 0, 512, 2_048, PriorityClass::Gate)
+            } else {
+                want_frame_mem(6, 6, PriorityClass::Gate, 2_000)
+            };
+            if let ClientFrame::Want(w) = &mut init_want {
+                w.est_ms = 10_000;
+                w.group = "g-init".into();
+                w.task = "init".into();
+            }
+            let e_init = request_at(&mut s, &mut seq, 0, init_conn, init_want);
+            assert_eq!(granted_conns(&e_init), vec![init_conn]);
+            running.push((init_conn, 10_000));
+            assert_eq!(
+                s.world.reserved_container_mem_mb() > 0,
+                initial_cmem_running,
+                "{sched:?} initial_cmem_running={initial_cmem_running}"
+            );
+
+            // Waiting host head arrives at t=1_000 ms: needs 8192 MB (fits idle budget 27648 MB,
+            // exceeds active-VM budget 6144 MB). When initial_cmem_running is false it waits on
+            // CPUs (needs 4, only 2 free); when true it waits on host memory (5632 < 8192).
+            let head_conn = ConnId(2);
+            let mut head_want = want_frame_mem(4, 4, PriorityClass::Gate, 8_192);
+            if let ClientFrame::Want(w) = &mut head_want {
+                w.est_ms = 5_000;
+                w.group = "g-head".into();
+                w.task = "host:build".into();
+            }
+            let e_head = request_at(&mut s, &mut seq, 1_000, head_conn, head_want);
+            assert!(
+                granted_conns(&e_head).is_empty(),
+                "{sched:?} initial_cmem_running={initial_cmem_running}: head must wait initially"
+            );
+
+            // Simulate a stream of short container tasks (10 s each, alternating 512 MB and 0 MB
+            // client memory) arriving every 5 s while running tasks finish at their scheduled end.
+            let mut head_admitted_at: Option<u64> = None;
+            for step_s in 1..=12u64 {
+                let now_ms = step_s * 5_000;
+
+                // Finish any tasks ending at or before `now_ms`.
+                let mut ended = Vec::new();
+                running.retain(|&(c, end_ms)| {
+                    if end_ms <= now_ms {
+                        ended.push(c);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for c in ended {
+                    let e_done = send_at(
+                        &mut s,
+                        &mut seq,
+                        now_ms,
+                        WireKind::Frame {
+                            conn: c,
+                            frame: ClientFrame::Done,
+                        },
+                    );
+                    let e_close =
+                        send_at(&mut s, &mut seq, now_ms, WireKind::ConnClosed { conn: c });
+                    for g in granted_conns(&e_done)
+                        .into_iter()
+                        .chain(granted_conns(&e_close))
+                    {
+                        if g == head_conn {
+                            head_admitted_at.get_or_insert(now_ms);
+                        } else {
+                            running.push((g, now_ms + 10_000));
+                        }
+                    }
+                }
+
+                // Submit a new short container task at `now_ms`.
+                let c_conn = ConnId(next_conn);
+                next_conn += 1;
+                let client_mb = if step_s % 2 == 1 { 512 } else { 0 };
+                let mut c_want =
+                    want_frame_mem_and_cmem(1, 1, 0, client_mb, 2_048, PriorityClass::Gate);
+                if let ClientFrame::Want(w) = &mut c_want {
+                    w.est_ms = 10_000;
+                    w.group = format!("g-cmem-{step_s}");
+                    w.task = format!("cmem:{step_s}");
+                }
+                let e_c = request_at(&mut s, &mut seq, now_ms, c_conn, c_want);
+                for g in granted_conns(&e_c) {
+                    if g == head_conn {
+                        head_admitted_at.get_or_insert(now_ms);
+                    } else {
+                        running.push((g, now_ms + 10_000));
+                    }
+                }
+                s.world.check_invariants().unwrap();
+            }
+
+            assert!(
+                head_admitted_at.is_some_and(|t| t <= 10_000),
+                "{sched:?} initial_cmem_running={initial_cmem_running}: host head must be admitted by t=10s (got {head_admitted_at:?}), not starved by short container tasks"
+            );
+        }
+    }
+}
+
+#[test]
+fn easy_timeline_repays_host_mem_debt_before_predicting_free_memory() {
+    // Base 27648 MB (36 GiB Mac), V = 28672 MB (active host budget = 6144 MB).
+    // H1 holds 15000 MB for 100 s; C1 holds 500 MB + 2048 MB cmem for 10 s.
+    // Debt = 15500 - 6144 = 9356 MB. At t=10 s, C1 ends and only H1 (15000 MB) remains under
+    // base 27648 MB, so predicted free memory at t=10 s must be 12648 MB (not 22004 MB).
+    let phys_mb = 36_864;
+    let base_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
+
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        for (head_mem_mb, expected_res_ms) in [(12_648, 10_000), (12_649, 100_000)] {
+            let mut cfg = EngineConfig::new(8, base_budget);
+            cfg.sched = sched;
+            cfg.reserve = 0;
+            cfg.mem_phys_mb = Some(phys_mb);
+            cfg.initial_mem_avail_mb = phys_mb;
+            cfg.container_vm_probe_enabled = true;
+            cfg.container_vm_mem_mb = Some(28_672);
+            let mut s = EngineState::new(cfg, 1_700_000_000_000);
+            let mut seq = 0u64;
+
+            let mut h1 = want_frame_mem(1, 1, PriorityClass::Gate, 15_000);
+            if let ClientFrame::Want(w) = &mut h1 {
+                w.est_ms = 100_000;
+                w.group = "g-h1".into();
+            }
+            let e1 = request_at(&mut s, &mut seq, 0, ConnId(1), h1);
+            assert_eq!(granted_conns(&e1), vec![ConnId(1)]);
+
+            let mut c1 = want_frame_mem_and_cmem(1, 1, 0, 500, 2_048, PriorityClass::Gate);
+            if let ClientFrame::Want(w) = &mut c1 {
+                w.est_ms = 10_000;
+                w.group = "g-c1".into();
+            }
+            let e2 = request_at(&mut s, &mut seq, 0, ConnId(2), c1);
+            assert_eq!(granted_conns(&e2), vec![ConnId(2)]);
+            assert_eq!(s.world.host_mem_debt_mb, 9_356);
+
+            let mut head = want_frame_mem(1, 1, PriorityClass::Gate, head_mem_mb);
+            if let ClientFrame::Want(w) = &mut head {
+                w.est_ms = 10_000;
+                w.group = "g-head".into();
+            }
+            let e_head = request_at(&mut s, &mut seq, 0, ConnId(3), head);
+            assert!(granted_conns(&e_head).is_empty());
+
+            let plan = crate::engine::schedule::project_schedule(
+                &s.world,
+                &crate::engine::world::WorldDelta::default(),
+            );
+            let res = plan.head.as_ref().and_then(|h| h.reservation_mono_ms);
+            assert_eq!(
+                res,
+                Some(expected_res_ms),
+                "{sched:?} head_mem_mb={head_mem_mb}: reservation must reflect 12648 MB free at t=10s, not 22004 MB"
+            );
+        }
+    }
+}
+
+#[test]
+fn deserialize_checkpoint_from_0_8_22_shape_defaults_new_fields() {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.sched = SchedMode::Easy;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_frame_mem(2, 2, PriorityClass::Gate, 2_000),
+    );
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        None,
+        want_frame_mem(4, 4, PriorityClass::Gate, 2_000),
+    );
+
+    // Strip every field introduced after 0.8.22 to produce an exact 0.8.22 checkpoint shape.
+    let mut val = serde_json::to_value(&s).unwrap();
+    let world = val["world"].as_object_mut().unwrap();
+    world.remove("explicit_budget_vm_warned");
+    world.remove("host_mem_debt_mb");
+    let config = world["config"].as_object_mut().unwrap();
+    config.remove("mem_phys_mb");
+    config.remove("mem_budget_explicit");
+    let machine = world["machine"].as_object_mut().unwrap();
+    machine.remove("daemon_mem_mb");
+    for task in world["tasks"].as_object_mut().unwrap().values_mut() {
+        let obj = task.as_object_mut().unwrap();
+        obj.remove("reported_container_peak_mb");
+        obj.remove("daemon_base_mb");
+        obj.remove("daemon_peak_mb");
+        obj.remove("daemon_shared_max");
+    }
+
+    let restored: EngineState =
+        serde_json::from_value(val).expect("0.8.22-shaped checkpoint must deserialize");
+    assert!(!restored.world.explicit_budget_vm_warned);
+    assert_eq!(restored.world.host_mem_debt_mb, 0);
+    restored.world.check_invariants().unwrap();
+}
