@@ -136,11 +136,12 @@ without its containers, a **marked** entry is a history line carrying the `clien
     `--off-cpus` fallback widths above `hi` at the declaration). A mostly-fixed task's slope clamps
     to `0`, so wide runs drop toward the fixed peak instead of scaling linearly with width; a linear
     task tracks its observed slope. `nicely bench` uses the same upper-envelope helper.
-  - **Undeclared memory (neither `--mem` nor `--mem-per-worker`):** runs the same per-width
-    upper-envelope fit (`F + p·w`, `F ≥ 0`, `p ≥ 0`, times `1.25`) once clean evidence runs span at
-    least **2×** in width (`widest ≥ 2 × narrowest`, which also requires at least two distinct
-    widths). With fewer than two distinct clean widths or a span under `2×`, it falls back to flat
-    `max(peak) × 1.25`. Because the wire protocol and server evaluate a single integer line
+  - **Undeclared memory (neither `--mem` nor `--mem-per-worker`, `≥ 0.9.2`):** for **ranged** tasks
+    (`lo < hi`), runs the same per-width upper-envelope fit (`F + p·w`, `F ≥ 0`, `p ≥ 0`, times
+    `1.25`) once clean evidence runs span at least **2×** in width (`widest ≥ 2 × narrowest`, which
+    also requires at least two distinct widths). Fixed-width undeclared tasks (`--cpus N`,
+    `lo == hi`), rings with fewer than two distinct clean widths, and spans under `2×` all fall back
+    to flat `max(peak) × 1.25`. Because the wire protocol and server evaluate a single integer line
     `F + p·w`, the undeclared fit anchors at `(W, max(flat, ceil(fit(W))))` (where `W` is the widest
     clean evidence width) with the steepest integer slope `p ≤ floor(p_fit)` that clears every
     active floor run at `w_r < W` (`w_r ≤ hi`). That honours per-run floors, keeps bookings at
