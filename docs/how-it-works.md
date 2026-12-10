@@ -274,10 +274,12 @@ grants whole worker counts (`{cpus}`):
 - **Burst ratchet and windowed decay:** While a task runs, if a 1-second machine sample sees its
   tree using more CPU than its current charge, the server ratchets `charge_mc` upward immediately
   (up to `width * 1000`) and books any overshoot over `pool_mc` as debt that is repaid before
-  admitting new work. Once a task has run for at least 30 seconds, the server allows `charge_mc` to
-  decay down toward `clamp(max(ceil_50(rolling_30s_peak × 1.25), 250 mc), 0, width * 1000)` and
-  repays any cleared debt, reclaiming stranded CPU slots from long I/O-bound jobs while keeping
-  upward burst ratchets immediate.
+  admitting new work. Once a measured task has run for at least 30 seconds, the server allows
+  `charge_mc` to decay down toward
+  `clamp(max(ceil_50(rolling_30s_peak × 1.25), 250 mc, lent_legacy_slots × 1000), 0, width * 1000)`
+  and repays any cleared debt, reclaiming stranded CPU slots from long I/O-bound jobs while keeping
+  upward burst ratchets immediate. `--unmeasured` tasks keep their stand-in CPU booking for the
+  entire run.
 - Under **`--charge-rule whole`** (`v0_whole`), every granted worker always charges `1000 mc`,
   matching v0.5.0 accounting.
 
