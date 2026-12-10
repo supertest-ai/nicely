@@ -741,15 +741,19 @@ fn a_slice_is_stale_once_its_wrapper_is_gone() {
 
 #[test]
 fn container_args_use_the_slice_when_there_is_one_and_a_declared_memory_cap_otherwise() {
+    let id = "0123456789abcdef";
     assert_eq!(
-        container_args(Some("nicely_42.slice"), 356, 42),
-        "--cgroup-parent=nicely_42.slice --label=nicely.task=42"
+        container_args(Some("nicely_42.slice"), 356, id),
+        format!("--cgroup-parent=nicely_42.slice --label=nicely.task={id}")
     );
     assert_eq!(
-        container_args(None, 356, 42),
-        "--memory=356m --memory-swap=356m --label=nicely.task=42"
+        container_args(None, 356, id),
+        format!("--memory=356m --memory-swap=356m --label=nicely.task={id}")
     );
-    assert_eq!(container_args(None, 0, 42), "--label=nicely.task=42");
+    assert_eq!(
+        container_args(None, 0, id),
+        format!("--label=nicely.task={id}")
+    );
 }
 
 #[test]

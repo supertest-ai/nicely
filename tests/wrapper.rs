@@ -85,6 +85,7 @@ impl Env {
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
+            .env_remove("NICELY_TASK_ID")
             .env("NICELY_TEST_MACHINE", self.machine) // a server it starts, if any
             .current_dir(&self.dir);
         c
@@ -2098,13 +2099,49 @@ fn without_a_task_slice_a_task_never_sees_a_cgroup_parent() {
     assert_eq!(e.read("cgp"), "none");
 }
 
+fn extract_task_id<'a>(container_args: &'a str, expected_prefix: &str) -> &'a str {
+    let id = container_args
+        .strip_prefix(expected_prefix)
+        .unwrap_or_else(|| {
+            panic!("expected prefix {expected_prefix:?} in container args {container_args:?}")
+        });
+    assert!(
+        !id.is_empty() && !id.chars().any(char::is_whitespace),
+        "expected non-empty single-token task id, got {id:?}"
+    );
+    id
+}
+
+fn task_events(dir: &Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for f in fs::read_dir(dir.join("nicely"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("events-") && name.ends_with(".jsonl")) {
+            continue;
+        }
+        for line in fs::read_to_string(f.path()).unwrap_or_default().lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                && v["kind"] == "task"
+            {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
     let e = Env::new("cargs", &["--pool", "4", "--mem-budget", "4000"]);
 
     // Without a task slice (`Env::nicely` sets NICELY_CGROUP=0), declared memory caps each
-    // container at the task's hard cap (100M -> max(150, 100 + 256) = 356m).
-    let child = e
+    // container at the task's hard cap (100M -> max(150, 100 + 256) = 356m), and NICELY_TASK_ID
+    // matches the label value.
+    let out = e
         .nicely(&[
             "--cpus",
             "2",
@@ -2113,96 +2150,270 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
             "--",
             "sh",
             "-c",
-            "echo \"$NICELY_CONTAINER_ARGS\"",
+            "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"",
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    let pid = child.id();
-    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert_eq!(
-        args,
-        format!("--memory=356m --memory-swap=356m --label=nicely.task={pid}")
+    let line1 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (env_id1, args1) = line1.split_once('|').expect("env|args");
+    let id1 = extract_task_id(
+        args1,
+        "--memory=356m --memory-swap=356m --label=nicely.task=",
     );
+    assert_eq!(env_id1, id1);
 
-    // Without declared memory there is no cap to pass.
-    let child = e
+    // Without declared memory there is no cap to pass, and each task gets a distinct task id.
+    let out = e
         .nicely(&[
             "--cpus",
             "2",
             "--",
             "sh",
             "-c",
-            "echo \"$NICELY_CONTAINER_ARGS\"",
+            "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"",
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    let pid = child.id();
-    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert_eq!(args, format!("--label=nicely.task={pid}"));
+    let line2 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (env_id2, args2) = line2.split_once('|').expect("env|args");
+    let id2 = extract_task_id(args2, "--label=nicely.task=");
+    assert_eq!(env_id2, id2);
+    assert_ne!(id1, id2, "separate tasks must receive distinct task ids");
 
-    // Nested governed task keeps its parent's NICELY_CONTAINER_ARGS.
-    let child = e
+    // Nested governed task keeps its parent's NICELY_TASK_ID and NICELY_CONTAINER_ARGS.
+    let out = e
         .nicely(&[
             "--cpus",
             "2",
             "--mem",
             "100M",
             "--",
-            NICELY,
+            "sh",
+            "-c",
+            &format!(
+                "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"; {NICELY} --cpus 1 -- sh -c 'printf \"%s|%s\\n\" \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"'"
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let outer = lines.next().expect("outer output");
+    let inner = lines.next().expect("inner output");
+    let (outer_env_id, outer_args) = outer.split_once('|').expect("outer env|args");
+    let outer_id = extract_task_id(
+        outer_args,
+        "--memory=356m --memory-swap=356m --label=nicely.task=",
+    );
+    assert_eq!(outer_env_id, outer_id);
+    assert_eq!(inner, outer);
+    assert_ne!(outer_id, id1);
+    assert_ne!(outer_id, id2);
+
+    // Governing off (NICELY=0): unset, even if stale values were in the caller's environment.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s\\n' \"${NICELY_TASK_ID-unset}\" \"${NICELY_CONTAINER_ARGS-unset}\"",
+        ])
+        .env("NICELY", "0")
+        .env("NICELY_TASK_ID", "stale-id")
+        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset|unset");
+
+    // Ungoverned fallback (no server reachable): unset, clearing any stale values.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s\\n' \"${NICELY_TASK_ID-unset}\" \"${NICELY_CONTAINER_ARGS-unset}\"",
+        ])
+        .env("NICELY_SOCK", e.dir.join("missing.sock"))
+        .env("NICELY_SUPERVISED", "1")
+        .env("NICELY_TEST_START_MS", "50")
+        .env("NICELY_TASK_ID", "stale-id")
+        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset|unset");
+}
+
+#[test]
+fn task_id_correlates_label_env_status_and_events_across_nested_tasks_and_restarts() {
+    let run_correlated = |tag: &str, key: &str, nested_key: Option<&str>| -> String {
+        let e = Env::new(tag, &["--pool", "4", "--mem-budget", "4000"]);
+        let script = match nested_key {
+            Some(nk) => format!(
+                "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\" > out.tmp && mv out.tmp out; {NICELY} --cpus 1 --key {nk} -- sh -c 'printf \"%s|%s\\n\" \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\" > nested_out.tmp && mv nested_out.tmp nested_out'; exec ./hold"
+            ),
+            None => {
+                "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\" > out.tmp && mv out.tmp out; exec ./hold"
+                    .to_string()
+            }
+        };
+        let child = e
+            .nicely(&["--cpus", "2", "--key", key, "--", "sh", "-c", &script])
+            .spawn()
+            .unwrap();
+        wait_for(&e.dir.join("out"));
+        if nested_key.is_some() {
+            wait_for(&e.dir.join("nested_out"));
+        }
+
+        let out = e.read("out");
+        let (env_id, cargs) = out.split_once('|').expect("env|cargs");
+        let label_id = extract_task_id(cargs, "--label=nicely.task=");
+        assert_eq!(env_id, label_id);
+
+        // Live server status exposes the exact same task_id.
+        let running = until_listed(&e, "running", key);
+        assert_eq!(
+            running["task_id"].as_str(),
+            Some(label_id),
+            "status TaskView.task_id must match label and NICELY_TASK_ID: {running}"
+        );
+
+        e.go("go");
+        assert!(finish(child).success());
+
+        // Event record for the top-level task carries the same task_id.
+        let ev = until(&format!("task event for {key}"), || {
+            task_events(&e.dir).into_iter().find(|v| v["task"] == key)
+        });
+        assert_eq!(
+            ev["task_id"].as_str(),
+            Some(label_id),
+            "event task_id must match label and status: {ev}"
+        );
+
+        // Nested task inherits the parent's env, label, and event task_id.
+        if let Some(nk) = nested_key {
+            assert_eq!(e.read("nested_out"), out);
+            let nested_ev = until(&format!("nested task event for {nk}"), || {
+                task_events(&e.dir).into_iter().find(|v| v["task"] == nk)
+            });
+            assert_eq!(
+                nested_ev["task_id"].as_str(),
+                Some(label_id),
+                "nested event task_id must agree with parent label: {nested_ev}"
+            );
+        }
+
+        label_id.to_string()
+    };
+
+    let before_restart = run_correlated("tid-corr-1", "outer-1", Some("inner-1"));
+    let after_restart = run_correlated("tid-corr-2", "outer-2", None);
+    assert_ne!(
+        before_restart, after_restart,
+        "correlated task_id must not repeat across a server restart"
+    );
+}
+
+#[test]
+fn task_id_wire_compat_with_older_wrapper_and_older_server() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    // 1. Newer server + older wrapper (WANT omits task_id=): granted cleanly; status & event omit task_id.
+    let e = Env::new("tid-compat", &["--pool", "4", "--mem-budget", "4000"]);
+    let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
+    writeln!(
+        s,
+        "WANT 1 1 0 0 background 0 g-old task=old-wrapper run=ci pid=99999 enforce=watchdog wait=1 proto=1"
+    )
+    .unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut reply = String::new();
+    r.read_line(&mut reply).unwrap();
+    assert!(
+        reply.starts_with("GRANT 1 0"),
+        "expected GRANT for older wrapper, got {reply:?}"
+    );
+    let listed = until_listed(&e, "running", "old-wrapper");
+    assert!(
+        listed.get("task_id").is_none(),
+        "older wrapper TaskView should omit task_id: {listed}"
+    );
+    writeln!(s, "EXIT 0 0\nDONE").unwrap();
+    drop(r);
+    drop(s);
+    let ev = until("task event for old-wrapper", || {
+        task_events(&e.dir)
+            .into_iter()
+            .find(|v| v["task"] == "old-wrapper")
+    });
+    assert!(
+        ev.get("task_id").is_none(),
+        "older wrapper TaskRecord should omit task_id: {ev}"
+    );
+
+    // 2. Older server + newer wrapper: an older server that ignores unknown WANT k=v fields
+    //    (including task_id=) grants the newer wrapper cleanly, and WANT carries the same id.
+    let fake_sock = e.dir.join("old-srv.sock");
+    let listener = UnixListener::bind(&fake_sock).unwrap();
+    let srv = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(conn.try_clone().unwrap());
+        let mut want = String::new();
+        reader.read_line(&mut want).unwrap();
+        assert!(want.starts_with("WANT "), "unexpected request: {want:?}");
+        writeln!(conn, "GRANT 1 0").unwrap();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            line.clear();
+        }
+        want
+    });
+
+    let out = e
+        .nicely(&[
             "--cpus",
             "1",
             "--",
             "sh",
             "-c",
-            "echo \"$NICELY_CONTAINER_ARGS\"",
+            "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"",
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let outer_pid = child.id();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let args = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    assert_eq!(
-        args,
-        format!("--memory=356m --memory-swap=356m --label=nicely.task={outer_pid}")
-    );
-
-    // Governing off (NICELY=0): unset, even if a stale value was in the caller's environment.
-    let out = e
-        .nicely(&[
-            "--cpus",
-            "2",
-            "--mem",
-            "100M",
-            "--",
-            "sh",
-            "-c",
-            "echo \"${NICELY_CONTAINER_ARGS-unset}\"",
-        ])
-        .env("NICELY", "0")
-        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .env("NICELY_SOCK", &fake_sock)
         .output()
         .unwrap();
     assert!(
@@ -2210,32 +2421,17 @@ fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset");
-
-    // Ungoverned fallback (no server reachable): unset, clearing any stale value.
-    let out = e
-        .nicely(&[
-            "--cpus",
-            "2",
-            "--mem",
-            "100M",
-            "--",
-            "sh",
-            "-c",
-            "echo \"${NICELY_CONTAINER_ARGS-unset}\"",
-        ])
-        .env("NICELY_SOCK", e.dir.join("missing.sock"))
-        .env("NICELY_SUPERVISED", "1")
-        .env("NICELY_TEST_START_MS", "50")
-        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
-        .output()
-        .unwrap();
+    let received_want = srv.join().unwrap();
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (env_id, cargs) = line.split_once('|').expect("env|cargs");
+    let label_id = extract_task_id(cargs, "--label=nicely.task=");
+    assert_eq!(env_id, label_id);
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        received_want
+            .split_whitespace()
+            .any(|tok| tok == format!("task_id={label_id}")),
+        "WANT sent to server must carry matching task_id={label_id}: {received_want:?}"
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset");
 }
 
 /// User + system seconds of a shell and its children, from `times` ("XmY.ZZs" each), in ms.
@@ -2288,7 +2484,7 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
             "sh",
             "-c",
             &format!(
-                "case \"$NICELY_CONTAINER_ARGS\" in \"--cgroup-parent=$NICELY_CGROUP_PARENT --label=nicely.task=\"[0-9]*) echo ok;; *) echo \"$NICELY_CONTAINER_ARGS\";; esac > cargs; {}",
+                "printf '%s|%s\\n' \"$NICELY_CGROUP_PARENT\" \"$NICELY_CONTAINER_ARGS\" > cargs; {}",
                 in_cgroup_parent(&burn.display().to_string(), true)
             ),
         ])
@@ -2305,7 +2501,15 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
     e.go("stop");
     assert!(finish(c).success());
     // Containers get the same slice through $NICELY_CONTAINER_ARGS.
-    assert_eq!(e.read("cargs"), "ok");
+    let cargs_line = e.read("cargs");
+    let (cgp, cargs) = cargs_line
+        .split_once('|')
+        .unwrap_or_else(|| panic!("unexpected cargs line: {cargs_line:?}"));
+    assert!(!cgp.is_empty(), "expected non-empty NICELY_CGROUP_PARENT");
+    extract_task_id(
+        cargs,
+        &format!("--cgroup-parent={cgp} --label=nicely.task="),
+    );
     let svc = times_ms(&e.read("svc"));
     let wall: u64 = e.read("wall").parse().unwrap();
     // Capped at the grant's 1 CPU: two loops got no more than one core's time.
@@ -2593,7 +2797,6 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
         ])
         .spawn()
         .unwrap();
-    let pid = first.id();
     wait_for(&e.dir.join("out"));
 
     // Client sees only its own memory share (100 MB), while non-slice NICELY_CONTAINER_ARGS
@@ -2603,10 +2806,9 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
     assert_eq!(parts.len(), 3, "unexpected output: {line:?}");
     assert_eq!(parts[0], "100", "{line}");
     assert_eq!(parts[1], "100", "{line}");
-    assert_eq!(
+    extract_task_id(
         parts[2],
-        format!("--memory=556m --memory-swap=556m --label=nicely.task={pid}"),
-        "{line}"
+        "--memory=556m --memory-swap=556m --label=nicely.task=",
     );
 
     // Server shows the combined host reservation (100 + 300 = 400 MB) and no VM container budget.
@@ -3362,16 +3564,14 @@ fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_conta
         ])
         .spawn()
         .unwrap();
-    let wide_pid = wide.id();
     wait_for(&e.dir.join("out8"));
     let out8 = e.read("out8");
     let parts8: Vec<&str> = out8.split('|').collect();
     assert_eq!(parts8[0], "8", "{out8}");
     assert_eq!(parts8[1], "200", "{out8}");
-    assert_eq!(
+    let wide_id = extract_task_id(
         parts8[2],
-        format!("--memory=6600m --memory-swap=6600m --label=nicely.task={wide_pid}"),
-        "{out8}"
+        "--memory=6600m --memory-swap=6600m --label=nicely.task=",
     );
     let snap8 = status_json(&e);
     assert_eq!(snap8["mem_reserved_mb"], 4600, "{snap8}");
@@ -3413,17 +3613,16 @@ fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_conta
         ])
         .spawn()
         .unwrap();
-    let narrow_pid = narrow.id();
     wait_for(&e.dir.join("out4"));
     let out4 = e.read("out4");
     let parts4: Vec<&str> = out4.split('|').collect();
     assert_eq!(parts4[0], "4", "{out4}");
     assert_eq!(parts4[1], "200", "{out4}");
-    assert_eq!(
+    let narrow_id = extract_task_id(
         parts4[2],
-        format!("--memory=3600m --memory-swap=3600m --label=nicely.task={narrow_pid}"),
-        "{out4}"
+        "--memory=3600m --memory-swap=3600m --label=nicely.task=",
     );
+    assert_ne!(narrow_id, wide_id);
     let snap4 = status_json(&e);
     assert_eq!(snap4["mem_reserved_mb"], 2600, "{snap4}");
     e.go("go4");
@@ -3459,16 +3658,14 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
         ])
         .spawn()
         .unwrap();
-    let clamped_pid = clamped.id();
     wait_for(&e.dir.join("nom"));
     let nom = e.read("nom");
     let parts: Vec<&str> = nom.split('|').collect();
     assert_eq!(parts[0], "3", "{nom}");
     assert_eq!(parts[1], "100", "{nom}");
-    assert_eq!(
+    extract_task_id(
         parts[2],
-        format!("--memory=2700m --memory-swap=2700m --label=nicely.task={clamped_pid}"),
-        "{nom}"
+        "--memory=2700m --memory-swap=2700m --label=nicely.task=",
     );
     let snap = status_json(&e);
     assert_eq!(snap["mem_reserved_mb"], 1900, "{snap}");

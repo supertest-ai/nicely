@@ -511,11 +511,20 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             },
         }
     };
+    // Top-level governed tasks mint a unique per-task ID; nested tasks inherit their parent's
+    // `NICELY_TASK_ID` so WANT, status, events, and container labels all agree.
+    let task_id = if nested {
+        std::env::var("NICELY_TASK_ID")
+            .ok()
+            .filter(|v| !v.is_empty())
+    } else {
+        Some(new_task_id())
+    };
     let (stream, grant_reply) = match conn {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -542,6 +551,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     String::new()
                 },
                 if unmeasured { " unmeasured=1" } else { "" },
+                task_id
+                    .as_deref()
+                    .map_or_else(String::new, |id| format!(" task_id={}", enc(id))),
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -781,16 +793,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 0
             };
             let container_cap = container_cap_mb(cmem_for_cap, cap, grant_reply.mem_ceiling_mb);
+            let tid = task_id
+                .as_deref()
+                .expect("top-level task always mints a task_id");
+            c.env("NICELY_TASK_ID", tid);
             c.env(
                 "NICELY_CONTAINER_ARGS",
-                container_args(
-                    sliced.then_some(slice.as_str()),
-                    container_cap,
-                    std::process::id(),
-                ),
+                container_args(sliced.then_some(slice.as_str()), container_cap, tid),
             );
         } else {
             c.env_remove("NICELY_CONTAINER_ARGS");
+            c.env_remove("NICELY_TASK_ID");
         }
     }
 
@@ -1781,6 +1794,7 @@ fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
         .env("NICELY_WORKERS", &n)
         .env("NICELY_MEM_MB", &mem)
         .env_remove("NICELY_CONTAINER_ARGS")
+        .env_remove("NICELY_TASK_ID")
         .exec();
     eprintln!("nicely: {}: {e}", argv[0]);
     127
@@ -2335,18 +2349,27 @@ fn cap_mb(mem: usize) -> usize {
     (mem * 3 / 2).max(mem + 256)
 }
 
+/// A unique 16-character lowercase hex identifier for one governed task (`nicely.task=<id>`).
+/// Drawn from OS-seeded per-call entropy so it never repeats across PID reuse or server restarts.
+fn new_task_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    format!("{:016x}", RandomState::new().build_hasher().finish())
+}
+
 /// Docker flags for this task's containers, space-separated `--flag=value` so an unquoted
 /// `$NICELY_CONTAINER_ARGS` splits into one word per flag.
 /// - With a task slice: `--cgroup-parent=<slice>`; the slice's limits and accounting then cover them.
 /// - Otherwise: `--memory`/`--memory-swap` at the declared cap, if any. No `--cpus`: dockerd rejects
 ///   one above its VM's CPU count, which the wrapper can't see.
-fn container_args(slice: Option<&str>, cap: usize, pid: u32) -> String {
+/// - Always carries `--label=nicely.task=<task_id>` (a unique per-task ID, not a PID).
+fn container_args(slice: Option<&str>, cap: usize, task_id: &str) -> String {
     let limits = match slice {
         Some(s) => format!("--cgroup-parent={s} "),
         None if cap > 0 => format!("--memory={cap}m --memory-swap={cap}m "),
         None => String::new(),
     };
-    format!("{limits}--label=nicely.task={pid}")
+    format!("{limits}--label=nicely.task={task_id}")
 }
 
 /// After the task: did the kernel OOM-kill in its scope? (systemd keeps a failed scope with
@@ -2819,6 +2842,9 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
         "behind": d.behind, "room_cpus": d.free_at_grant, "mem_room_mb": d.mem_room_mb,
         "share": d.share, "cap": d.cap, "cap_reason": d.cap_reason,
     });
+    if let Some(tid) = kv("task_id").filter(|s| !s.is_empty()) {
+        obj["task_id"] = tid.into();
+    }
     if let Some(cmb) = d.container_peak_mb {
         obj["container_peak_mb"] = cmb.into();
     }
