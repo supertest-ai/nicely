@@ -1565,7 +1565,7 @@ fn detail(f: &mut Frame, t: &TaskView) {
             )),
         ]));
         lines.push(Line::from(match (t.cores_now, t.cores_peak, t.cores) {
-            (Some(now), Some(peak), Some(mean)) => vec![
+            (Some(now), Some(peak), mean) => vec![
                 key("cpu"),
                 Span::raw(format!("{now:.1} now · ")),
                 Span::styled(
@@ -1576,20 +1576,11 @@ fn detail(f: &mut Frame, t: &TaskView) {
                         cores_style(peak, t.cpus)
                     },
                 ),
-                Span::raw(format!(" · {mean:.1} mean of {} · {hist}", t.cpus)),
-            ],
-            (Some(now), Some(peak), None) => vec![
-                key("cpu"),
-                Span::raw(format!("{now:.1} now · ")),
-                Span::styled(
-                    format!("{peak:.1} peak"),
-                    if unm {
-                        dim()
-                    } else {
-                        cores_style(peak, t.cpus)
-                    },
-                ),
-                Span::raw(format!(" of {} · {hist}", t.cpus)),
+                Span::raw(format!(
+                    "{} of {} · {hist}",
+                    mean.map_or(String::new(), |m| format!(" · {m:.1} mean")),
+                    t.cpus
+                )),
             ],
             (_, _, Some(c)) => vec![
                 key("using"),

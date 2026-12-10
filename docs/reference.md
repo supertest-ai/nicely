@@ -323,7 +323,7 @@ terminal's named palette so light and dark themes both read cleanly.
 | Key | Action |
 |---|---|
 | `↑` / `k`, `↓` / `j` | Move selection across visible running and queued tasks |
-| `Enter` | Toggle the detail modal for the selected task (PID, PGID, enforcement mode, history, CPU average, task ID, thread ID, blocking reason) |
+| `Enter` | Toggle the detail modal for the selected task (PID, PGID, enforcement mode, history, CPU now · peak · mean against the grant, current and peak memory, daemon memory for `--unmeasured` tasks, task ID, thread ID, blocking reason) |
 | `Esc` | Close the detail modal |
 | `1` / `2` / `3` / `4` | Toggle the `Runs`, `Running`, `Queue`, and `Events` panes |
 | `0` | Show all panes |
@@ -361,6 +361,7 @@ keeps its UI features against a busy older server and flags the server version i
   - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset (on
     macOS, excluding background/maintenance QoS), both minus `--baseline`. Older servers omit
     `cpus_competing`; read `cpus_outside` as a fallback.
+  - `cores_busy_peak`: the host's highest busy-core reading since the server started.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
     `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`,
     `mem_pressure`, `mem_backstop`: host memory budget (on macOS, stays at the full default while no
@@ -377,6 +378,15 @@ keeps its UI features against a busy older server and flags the server version i
     tasks (carrying `task_id` when sent by the wrapper), and queued tasks with `task_id`, `blocked`
     (`cpu`, `cpu_feedback`, `mem`, `container_mem`, `reservation`, `backstop`, `priority`), `why`,
     `start_in_s`, and `start_at_least`.
+  - Per running task, from the server's existing samples: `cores` (mean cores so far),
+    `cores_now` (cores between the last two samples), `cores_peak` (highest sample-to-sample rate
+    this run, at the sampling interval, so it can read below the 1 s `peak_mc` in events),
+    `current_mb` (memory now, beside `peak_mb`), `unmeasured` (an `--unmeasured` stand-in whose
+    real work is in the Docker daemon), and, on Linux when the daemon's cgroup is observed,
+    `daemon_current_mb` and `daemon_peak_mb` (the daemon cgroup's growth since the task started)
+    with `daemon_shared` (the most `--unmeasured` tasks sharing that window).
+  - Older servers omit `cores_busy_peak`, `cores_now`, `cores_peak`, `current_mb`, `unmeasured` and
+    the `daemon_*` fields; `nicely top` then shows mean cores and peak memory against the grant.
 
 ## Jobserver leases: `nicely run`
 
