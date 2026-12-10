@@ -3,8 +3,10 @@
 //! Shared between command supervision (`supervise`) and macOS verified binary handoff
 //! (`wrapper::handoff`). Classifies the caller's terminal state into four disjoint cases:
 //!
-//! 1. No controlling terminal (`open("/dev/tty")` fails and no stdio fd is a controlling tty):
-//!    give `CMD` its own process group (`own_pgrp = true`), no foreground transfer.
+//! 1. No controlling terminal on stdio (no controlling terminal, or none of fds 0, 1, 2 refers
+//!    to the controlling terminal in the foreground—e.g. CI, `moon`, cron, systemd, or
+//!    `</dev/null >log 2>&1`): give `CMD` its own process group (`own_pgrp = true`), no foreground
+//!    transfer.
 //! 2. Caller is already in a background process group on the controlling terminal
 //!    (`tcgetpgrp != caller_pgrp`, e.g. `nicely … &`): keep `own_pgrp = true`, no foreground
 //!    transfer.
@@ -12,11 +14,11 @@
 //!    and `tcgetpgrp(/dev/tty) == getpgrp()`) and all three standard descriptors (0, 1, and 2)
 //!    refer to that controlling terminal: keep `own_pgrp = true` and transfer foreground ownership
 //!    to `CMD`'s process group before `exec`, restoring it on exit or job-control stop.
-//! 4. Caller is in the controlling terminal's foreground process group, but cannot transfer
-//!    foreground ownership (non-leader wrapper such as `bash -c`, `timeout`, nested `nicely`, or
-//!    any redirected/piped stdio descriptor): keep `CMD` in the caller's foreground process group
-//!    (`own_pgrp = false`) so `CMD` is never demoted into a background process group on its own
-//!    controlling terminal.
+//! 4. Caller is in the controlling terminal's foreground process group with at least one standard
+//!    descriptor on that controlling terminal, but cannot transfer foreground ownership (non-leader
+//!    wrapper such as `bash -c`, `timeout`, nested `nicely`, or partially redirected/piped stdio):
+//!    keep `CMD` in the caller's foreground process group (`own_pgrp = false`) so `CMD` is never
+//!    demoted into a background process group on its own controlling terminal.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
@@ -76,30 +78,38 @@ struct TtyDisposition {
 fn classify_tty() -> TtyDisposition {
     let pid = unsafe { libc::getpid() };
     let caller_pgrp = unsafe { libc::getpgrp() };
-    let tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .ok();
-    let caller_is_fg = match tty.as_ref() {
-        Some(f) => unsafe { libc::tcgetpgrp(f.as_raw_fd()) == caller_pgrp },
-        None => any_std_fd_is_ctty_foreground(caller_pgrp),
-    };
-    if !caller_is_fg {
-        // Case 1 (no controlling terminal) or Case 2 (already in a background process group).
+    // Only enter foreground-TTY modes (Cases 3 and 4) when at least one standard descriptor
+    // (0, 1, or 2) refers to this process's controlling terminal in `caller_pgrp`. Headless
+    // runners launched from an interactive shell (such as `moon`, `Command::output()`, or
+    // `</dev/null >log 2>&1`) redirect all three standard descriptors away from the TTY even
+    // though `/dev/tty` still exists in the session; keeping them in Case 1 preserves full
+    // process-group isolation (`PGID`, crash-reclaim `killpg`, and reparented-orphan watchdog
+    // tracking).
+    if !any_std_fd_is_ctty_foreground(caller_pgrp) {
+        // Case 1 (no foreground ctty on stdio) or Case 2 (already in a background process group).
         return TtyDisposition {
             tty: None,
             caller_pgrp,
             own_pgrp: true,
         };
     }
+    let tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok();
     // Only transfer foreground when this process is its own process-group leader (the job the
     // shell or session handed the terminal to) and all three standard descriptors refer to the
     // controlling terminal. Wrappers sharing a parent's process group (for example `bash -c`,
-    // `timeout`, nested `nicely`, or parallel `make -j` recipes) or with redirected/piped stdio
-    // stay in `caller_pgrp` (`own_pgrp = false`, Case 4) so `CMD` keeps foreground access without
-    // stealing the terminal from siblings or breaking `Ctrl-Z`.
-    if caller_pgrp == pid && std_fds_are_controlling_tty(caller_pgrp) && tty.is_some() {
+    // `timeout`, nested `nicely`, or parallel `make -j` recipes) or with partially redirected/piped
+    // stdio stay in `caller_pgrp` (`own_pgrp = false`, Case 4) so `CMD` keeps foreground access
+    // without stealing the terminal from siblings or breaking `Ctrl-Z`.
+    if caller_pgrp == pid
+        && std_fds_are_controlling_tty(caller_pgrp)
+        && tty
+            .as_ref()
+            .is_some_and(|f| unsafe { libc::tcgetpgrp(f.as_raw_fd()) == caller_pgrp })
+    {
         // Case 3: caller owns foreground exclusively and can transfer it to `CMD`'s new pgrp.
         TtyDisposition {
             tty,
@@ -107,7 +117,8 @@ fn classify_tty() -> TtyDisposition {
             own_pgrp: true,
         }
     } else {
-        // Case 4: caller is in foreground, cannot transfer foreground -> do not demote `CMD`.
+        // Case 4: caller is in foreground with at least one TTY stdio fd, cannot transfer
+        // foreground -> do not demote `CMD`.
         TtyDisposition {
             tty: None,
             caller_pgrp,
@@ -230,6 +241,17 @@ impl TtyForeground {
             caller_pgrp: disp.caller_pgrp,
             child_pgrp,
             transferred,
+        }
+    }
+
+    /// No-op handle used when no foreground transfer is attempted (macOS Case 4 handoff).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn none() -> Self {
+        Self {
+            tty: None,
+            caller_pgrp: 0,
+            child_pgrp: 0,
+            transferred: false,
         }
     }
 

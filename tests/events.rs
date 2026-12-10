@@ -2,6 +2,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread::sleep;
@@ -58,6 +59,14 @@ impl Env {
             .env_remove("MOON_TARGET")
             .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
+        unsafe {
+            // Detach from any controlling terminal the test runner inherits so non-TTY wire and
+            // process-group tests behave the same interactively as in CI.
+            c.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
         c
     }
 

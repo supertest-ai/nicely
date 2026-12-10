@@ -508,7 +508,11 @@ fn verified_handoff(
         }
     };
 
-    let tty = crate::tty::TtyForeground::acquire(child_pid);
+    let tty = if own_pgrp {
+        crate::tty::TtyForeground::acquire(child_pid)
+    } else {
+        crate::tty::TtyForeground::none()
+    };
 
     // Forward termination signals to the child's process group (or descendant tree in Case 4,
     // skipping kernel-generated SIGINT/SIGQUIT and sending SIGCONT after SIGTERM/SIGHUP).

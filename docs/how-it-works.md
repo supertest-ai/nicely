@@ -75,8 +75,9 @@ until it exits:
   into a background process group of its controlling terminal. It classifies the caller's terminal
   state into four cases:
 
-  1. **No controlling terminal** (CI, `moon`, cron, systemd): `CMD` runs in its own process group
-     (`setpgid(0, 0)`).
+  1. **No controlling terminal on stdio** (no controlling terminal, or none of fds 0, 1, 2 refers
+     to the controlling terminal in the foreground—for example CI, `moon`, cron, systemd, or
+     headless `</dev/null >log 2>&1`): `CMD` runs in its own process group (`setpgid(0, 0)`).
   2. **Caller already in a background process group** (`nicely … &`): `CMD` runs in its own process
      group without touching the terminal foreground.
   3. **Caller leads the controlling terminal's foreground** (`getpgrp() == getpid()`,
@@ -84,9 +85,10 @@ until it exits:
      that controlling terminal): `CMD` runs in its own process group and `nicely` transfers
      foreground ownership to `CMD`'s process group (masking `SIGTTOU`) before `exec`, restoring it
      on every exit path (including when the wrapper is signalled).
-  4. **Caller is in the controlling terminal's foreground, but cannot transfer foreground**
-     (non-leader wrappers such as `bash -c`, `timeout N nicely …`, nested `nicely`, or `make -j`,
-     or any redirected/piped standard descriptor such as `2>/dev/null`, `> out.log`, or `| tee`):
+  4. **Caller is in the controlling terminal's foreground with at least one TTY standard descriptor,
+     but cannot transfer foreground** (non-leader wrappers such as `bash -c`, `timeout N nicely …`,
+     nested `nicely`, or `make -j`, or partially redirected/piped stdio such as `2>/dev/null`,
+     `> out.log`, or `| tee`):
      `CMD` stays in the caller's foreground process group (no `setpgid(0, 0)`, and macOS verified
      handoff omits `POSIX_SPAWN_SETPGROUP`). `CMD` keeps foreground access for `tcsetattr`,
      `/dev/tty`, and stdin reads without stealing the terminal from siblings, `Ctrl-C` is delivered
