@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(p_phased.proposed.as_ref().unwrap().cpus, "1..8");
         assert!(!p_phased.bounds.cpu_capped);
 
-        // Runaway burst is capped at the provisional bound (8).
+        // Runaway burst is capped at the provisional bound (8) and flagged in both JSON and text.
         let mut burst = clean_linux_sliced();
         burst.requested_cpus_max = 16;
         burst.granted_cpus = 16;
@@ -592,6 +592,15 @@ mod tests {
         let p_burst = evaluate(&burst);
         assert_eq!(p_burst.proposed.as_ref().unwrap().cpus, "1..8");
         assert!(p_burst.bounds.cpu_capped);
+        assert_eq!(
+            p_burst.format_text(),
+            "nicely: provisional sizing (confidence medium; cpu capped at 8): --cpus 1..8 --mem 500M --container-mem 1000M"
+        );
+        assert!(
+            !p_phased.format_text().contains("cpu capped"),
+            "exact cap boundary (8) without clamping must not say capped: {}",
+            p_phased.format_text()
+        );
     }
 
     #[test]
@@ -752,16 +761,34 @@ mod tests {
     }
 
     #[test]
-    fn docker_or_compose_outside_slice_refuses_and_advises_nicely_container_args() {
+    fn docker_or_compose_outside_slice_refuses_only_on_sliced_linux_at_command_position() {
         for cmd in [
             vec!["docker".into(), "run".into(), "alpine".into()],
             vec!["/usr/bin/docker".into(), "compose".into(), "up".into()],
             vec!["docker-compose".into(), "up".into()],
+            vec!["podman".into(), "run".into(), "alpine".into()],
+            vec!["/usr/local/bin/nerdctl".into(), "run".into(), "alpine".into()],
+            vec![
+                "env".into(),
+                "COMPOSE_PROJECT_NAME=x".into(),
+                "docker".into(),
+                "compose".into(),
+                "up".into(),
+            ],
             vec![
                 "sh".into(),
                 "-c".into(),
                 "docker compose up --exit-code-from app".into(),
             ],
+            vec!["bash".into(), "-c".into(), "sleep 0.5; docker run alpine".into()],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "true && /usr/bin/docker-compose up".into(),
+            ],
+            vec!["bash".into(), "-c".into(), "false || podman run alpine".into()],
+            vec!["sh".into(), "-c".into(), "cat img.tar | nerdctl load".into()],
+            vec!["sh".into(), "-c".into(), "FOO=1 compose up".into()],
         ] {
             let mut input = clean_linux_sliced();
             input.cmd = cmd.clone();
@@ -794,6 +821,31 @@ mod tests {
                 line.contains("refused") && line.contains("$NICELY_CONTAINER_ARGS"),
                 "{line}"
             );
+
+            // On macOS and unsliced Linux there is no task slice: never refuse, and report
+            // container memory as not observable here.
+            for platform in [ProbePlatform::MacOs, ProbePlatform::LinuxUnsliced] {
+                let mut off_slice = input.clone();
+                off_slice.platform = platform;
+                off_slice.throttled_usec = None;
+                let p_off = evaluate(&off_slice);
+                assert!(
+                    !p_off.refused,
+                    "{platform:?} must never refuse for {cmd:?}: {p_off:?}"
+                );
+                assert!(!p_off.container_mem_observable, "{platform:?}");
+                assert_eq!(
+                    p_off.container_mem_note.as_deref(),
+                    Some("not observable here"),
+                    "{platform:?}"
+                );
+                assert!(p_off.proposed.is_some(), "{platform:?}");
+                assert!(
+                    p_off.format_text().contains("container-mem not observable here"),
+                    "{platform:?}: {}",
+                    p_off.format_text()
+                );
+            }
         }
 
         // When slice_peak > scope_peak (containers ran inside the slice), do NOT refuse.
@@ -810,14 +862,27 @@ mod tests {
             Some("1250M")
         );
 
-        // Non-docker command with low CPU is NOT refused.
-        let mut non_docker = clean_linux_sliced();
-        non_docker.cmd = vec!["cargo".into(), "test".into(), "docker_client_test".into()];
-        non_docker.slice_peak_mb = 45;
-        non_docker.scope_peak_mb = 45;
-        non_docker.cpu_ms = 200;
-        let p_non = evaluate(&non_docker);
-        assert!(!p_non.refused);
+        // Non-command mentions of docker/compose/podman/nerdctl must NOT trigger refusal.
+        for cmd in [
+            vec!["cargo".into(), "test".into(), "docker_client_test".into()],
+            vec!["echo".into(), "docker".into()],
+            vec!["sh".into(), "-c".into(), "echo docker".into()],
+            vec!["bash".into(), "-c".into(), "sleep 0.5; echo docker".into()],
+            vec!["sh".into(), "-c".into(), "echo 'a; docker run x'".into()],
+            vec!["sh".into(), "-c".into(), "echo \"a && podman run x\"".into()],
+            vec!["sh".into(), "-c".into(), "echo ok 2>&1 nerdctl".into()],
+        ] {
+            let mut non_docker = clean_linux_sliced();
+            non_docker.cmd = cmd.clone();
+            non_docker.slice_peak_mb = 45;
+            non_docker.scope_peak_mb = 45;
+            non_docker.cpu_ms = 200;
+            let p_non = evaluate(&non_docker);
+            assert!(
+                !p_non.refused,
+                "non-command mention must not refuse for {cmd:?}: {p_non:?}"
+            );
+        }
     }
 
     #[test]
