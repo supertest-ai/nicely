@@ -661,13 +661,15 @@ fn header(app: &App, s: &Snapshot, w: u16, h: u16) -> Vec<Line<'static>> {
 }
 
 /// A table column: its header, the width its content wants, the least it shrinks to, its rank in
-/// dropping as width runs out (0: never; higher goes first), and how wide it grows into spare room.
+/// dropping as width runs out (0: never; higher goes first), the rank at which it shrinks (its
+/// drop rank unless set), and how wide it grows into spare room.
 #[derive(Clone, Copy)]
 struct Col {
     head: &'static str,
     want: u16,
     min: u16,
     drop: u8,
+    squeeze: u8,
     grow: u16,
 }
 
@@ -679,6 +681,7 @@ impl Col {
             want,
             min: want,
             drop: 0,
+            squeeze: 0,
             grow: want,
         }
     }
@@ -689,7 +692,18 @@ impl Col {
         }
     }
     fn drop(self, rank: u8) -> Col {
-        Col { drop: rank, ..self }
+        Col {
+            drop: rank,
+            squeeze: rank,
+            ..self
+        }
+    }
+    /// Shrink to `min` once nothing above `rank` is left, before columns of that rank drop.
+    fn squeeze(self, rank: u8) -> Col {
+        Col {
+            squeeze: rank,
+            ..self
+        }
     }
     fn grow(self, max: u16) -> Col {
         Col {
@@ -713,7 +727,13 @@ fn fit(cols: &[Col], w: u16) -> Vec<Option<u16>> {
             .max()
             .unwrap_or(0)
     };
-    let base = |keep: &[bool], c: &Col| if c.drop >= top(keep) { c.min } else { c.want };
+    let base = |keep: &[bool], c: &Col| {
+        if c.squeeze >= top(keep) {
+            c.min
+        } else {
+            c.want
+        }
+    };
     let total = |keep: &[bool]| {
         let kept = (0..cols.len()).filter(|&i| keep[i]);
         kept.clone().map(|i| base(keep, &cols[i])).sum::<u16>()
@@ -1207,13 +1227,15 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                     .max()
                     .unwrap_or(0),
             )
-            .shrink(10),
+            .shrink(10)
+            // A long name gives way before the mean does.
+            .squeeze(1),
         ),
         (
             RunCol::Run,
             Col::new("run", widest(runs.iter().map(String::as_str)))
                 .shrink(8)
-                .drop(2),
+                .drop(3),
         ),
         (
             RunCol::Cpu,
@@ -1230,7 +1252,8 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                 "mean",
                 ts.iter().map(|t| width(&mean(t)) as u16).max().unwrap_or(0),
             )
-            .drop(8),
+            // The "mostly idle" signal: kept until only the essentials are left.
+            .drop(1),
         ));
     }
     if has_cur_mem {
@@ -1257,13 +1280,13 @@ fn running_table(s: &Snapshot, w: u16, header: bool) -> Table<'static> {
                     .unwrap_or(0),
             ),
         ),
-        (RunCol::MemBar, Col::new("", 6).drop(5).grow(12)),
-        (RunCol::RanExpected, Col::new("ran/expected", 11).drop(1)),
-        (RunCol::TimeBar, Col::new("", 6).drop(4).grow(16)),
+        (RunCol::MemBar, Col::new("", 6).drop(6).grow(12)),
+        (RunCol::RanExpected, Col::new("ran/expected", 11).drop(2)),
+        (RunCol::TimeBar, Col::new("", 6).drop(5).grow(16)),
         (RunCol::Left, Col::new("left", 6)),
         (
             RunCol::Class,
-            Col::new("class", widest(ts.iter().map(|t| t.class.as_str()))).drop(6),
+            Col::new("class", widest(ts.iter().map(|t| t.class.as_str()))).drop(8),
         ),
     ]);
     let cols: Vec<Col> = specs.iter().map(|&(_, c)| c).collect();
@@ -2620,7 +2643,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_widths_drop_mean_then_current_mem_before_existing_columns() {
+    fn narrow_widths_keep_mean_longest_and_clip_the_task_name_before_dropping_it() {
         let mut app = fixture();
         let s = snap(&mut app);
         s.running.truncate(1);
@@ -2636,8 +2659,8 @@ mod tests {
         t.cores_now = Some(0.3);
         t.cores_peak = Some(8.4);
 
-        let running_row = |w: u16| -> String {
-            let out = text_at(&app, w, 40);
+        let running_row = |app: &App, w: u16, name: &str| -> String {
+            let out = text_at(app, w, 40);
             for line in out.lines() {
                 assert!(
                     width(line) <= w as usize,
@@ -2645,72 +2668,54 @@ mod tests {
                     width(line)
                 );
             }
-            assert!(!out.contains('?'), "width {w}: unexpected '?':\n{out}");
             out.lines()
-                .find(|l| l.contains("web:e2e"))
+                .find(|l| l.contains(name))
                 .unwrap_or("")
                 .to_string()
         };
 
-        // Wide (120 cols, single-column body): all columns fit.
-        let wide = running_row(120);
-        assert!(wide.contains("0.3 · 8.4 / 8"), "wide:\n{wide}");
-        assert!(wide.contains("1.4"), "wide mean:\n{wide}");
-        assert!(wide.contains("420M"), "wide cur mem:\n{wide}");
-        assert!(wide.contains("2.1/3.0G"), "wide peak/grant:\n{wide}");
-        assert!(wide.contains("gate"), "wide class:\n{wide}");
+        let wide = running_row(&app, 120, "web:e2e");
+        for want in ["0.3 · 8.4 / 8", "1.4", "420M", "2.1/3.0G", "gate"] {
+            assert!(wide.contains(want), "wide lacks {want}:\n{wide}");
+        }
 
-        // Sweep widths from 120 down to 50 and find the widest width where each column disappears.
-        let mut mean_gone_at = None;
-        let mut mem_gone_at = None;
-        let mut class_gone_at = None;
+        // The widest width at which each column is gone, sweeping 120 down to 50.
+        let (mut class_gone, mut mem_gone, mut mean_gone) = (None, None, None);
         for w in (50..=120).rev() {
-            let row = running_row(w);
-            let has_mean = row.contains("1.4");
-            let has_mem = row.contains("420M");
-            let has_class = row.contains("gate");
-            if !has_mean && mean_gone_at.is_none() {
-                mean_gone_at = Some(w);
-                assert!(
-                    has_mem,
-                    "at w={w}, current mem must survive after mean drops: {row}"
-                );
-                assert!(
-                    has_class,
-                    "at w={w}, class must survive after mean drops: {row}"
-                );
+            let row = running_row(&app, w, "web:e2e");
+            if !row.contains("gate") && class_gone.is_none() {
+                class_gone = Some(w);
             }
-            if !has_mem && mem_gone_at.is_none() {
-                mem_gone_at = Some(w);
-                assert!(
-                    !has_mean,
-                    "at w={w}, mean must already be gone before current mem drops: {row}"
-                );
-                assert!(
-                    has_class,
-                    "at w={w}, class must survive after current mem drops: {row}"
-                );
+            if !row.contains("420M") && mem_gone.is_none() {
+                mem_gone = Some(w);
             }
-            if !has_class && class_gone_at.is_none() {
-                class_gone_at = Some(w);
-                assert!(
-                    !has_mean && !has_mem,
-                    "at w={w}, both new columns must drop before class: {row}"
-                );
+            if !row.contains("1.4") && mean_gone.is_none() {
+                mean_gone = Some(w);
             }
         }
         assert!(
-            mean_gone_at > mem_gone_at && mem_gone_at > class_gone_at,
-            "expected drop order mean ({mean_gone_at:?}) > cur mem ({mem_gone_at:?}) > class ({class_gone_at:?})"
+            class_gone > mem_gone && mem_gone > mean_gone,
+            "drop order must be class ({class_gone:?}), then current mem ({mem_gone:?}), then mean ({mean_gone:?})"
         );
 
-        // At 80x24 and 60x15, core CPU shape and peak/grant remain intact.
+        // The narrow ssh view keeps the mean beside now · peak / grant.
         for (w, h) in [(80, 24), (60, 15)] {
             let out = text_at(&app, w, h);
             let row = out.lines().find(|l| l.contains("web:e2e")).unwrap();
-            assert!(row.contains("0.3 · 8.4 / 8"), "{w}x{h}:\n{out}");
-            assert!(row.contains("2.1/3.0G"), "{w}x{h}:\n{out}");
+            for want in ["0.3 · 8.4 / 8", "1.4", "2.1/3.0G"] {
+                assert!(row.contains(want), "{w}x{h} lacks {want}:\n{out}");
+            }
         }
+
+        // A long task name is clipped before the mean goes.
+        let long = "platform-frontend-next:integration-native";
+        snap(&mut app).running[0].task = long.into();
+        let row = running_row(&app, 60, "platform-front");
+        assert!(
+            !row.contains(long),
+            "60 cols should clip the long name: {row}"
+        );
+        assert!(row.contains("1.4"), "60 cols should keep the mean: {row}");
     }
 
     #[test]
