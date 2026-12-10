@@ -126,6 +126,20 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
 /// Must match the release version this flag ships in.
 pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = "0.8.21";
 
+/// Minimum server version required for `--provisional` (and `--probe-json`).
+/// Must match the release version these flags ship in.
+pub(crate) const PROVISIONAL_MIN_VERSION: &str = "0.8.24";
+
+/// Conservative default CPU range booked for a `--provisional` task with no `--cpus` declaration.
+const PROVISIONAL_DEFAULT_CPUS: CpuRange = CpuRange {
+    min: 1,
+    max: Some(2),
+};
+
+/// Conservative default fixed memory (MB) booked for a `--provisional` task with no memory
+/// declaration and no prior measured history (booked without enabling a hard kill cap).
+pub(crate) const PROVISIONAL_DEFAULT_MEM_MB: usize = 512;
+
 /// Declared container memory (MB) at `width`: `C(w) = fixed + per_worker * w`.
 pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) -> usize {
     fixed.saturating_add(width.saturating_mul(per_worker))
@@ -133,7 +147,7 @@ pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) ->
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] [--provisional] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -267,6 +281,10 @@ struct TaskOptions {
     /// granted its declaration at its whole width, and its history sizes nothing.
     #[arg(long)]
     unmeasured: bool,
+    /// Marks a declaration as unmeasured guesswork: uses conservative defaults when omitted with
+    /// no history and prints a one-run advisory sizing proposal on stderr at exit.
+    #[arg(long)]
+    provisional: bool,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -289,6 +307,7 @@ impl TaskOptions {
             class: _,
             key: _,
             unmeasured,
+            provisional,
             command: _,
         } = self;
         let flags = [
@@ -300,6 +319,7 @@ impl TaskOptions {
                 "--container-mem-per-worker",
                 CONTAINER_MEM_PER_WORKER_MIN_VERSION,
             ),
+            (*provisional, "--provisional", PROVISIONAL_MIN_VERSION),
         ];
         flags
             .into_iter()
@@ -366,13 +386,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // `--container-mem` also counts as declared memory when the server folds it into the host booking.
     let client_mem_declared = want.mem_fixed + want.mem_per_worker > 0;
     // Ungoverned width: --off-cpus when given (capped at the machine), else the ceiling.
-    let off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
+    let mut off_cpus = options.off_cpus.map_or(cpu_max, |n| n.min(machine_cpus));
     let key = options.key;
     let cmd = &options.command;
     if !crate::config::current().0 {
         return run_off(&want, off_cpus, machine_cpus, cmd);
     }
     let unmeasured = options.unmeasured;
+    let provisional = options.provisional;
+    if provisional && options.cpus.is_none() {
+        let (pmin, pmax) = PROVISIONAL_DEFAULT_CPUS.resolve(machine_cpus);
+        want.cpu_min = pmin;
+        want.cpu_max = pmax.min(machine_cpus.max(1));
+        if options.off_cpus.is_none() {
+            off_cpus = want.cpu_max.min(machine_cpus);
+        }
+    }
     if unmeasured {
         want.cpu_min = want.cpu_max;
     }
@@ -399,6 +428,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let declared = want;
     let hist_mb;
     (want, hist_mb) = sized(want, &measured, container_mem_declared);
+    if provisional && !unmeasured && !client_mem_declared && hist_mb.is_none() {
+        want.mem_fixed = PROVISIONAL_DEFAULT_MEM_MB;
+    }
 
     let group = std::env::var("NICELY_GROUP")
         .ok()
