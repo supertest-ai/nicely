@@ -94,4 +94,5 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   then have to choose between. If you need a release, ask the owner rather than tagging.
 - Before it merges, every pull request, release bumps included, passes
   `mise run gate-evidence -- <PR>`: an approving local review of its exact tree, `verify` on its
-  head, and green CI.
+  head, and green CI. The approving review comes from an evaluator who is not the PR's author;
+  the author's own review does not count.
