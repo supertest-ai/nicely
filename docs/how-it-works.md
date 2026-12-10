@@ -434,17 +434,20 @@ must neither starve forever nor silently block the whole queue from the moment i
   memory grants whenever at least one other task already holds memory (a lone task can still make
   progress):
   - **macOS:** `kern.memorystatus_vm_pressure_level` is `critical` (`>= 4`).
-  - **Linux:** Uses a two-signal check so whole-host memory exhaustion is still caught while
-    synthetic PSI rolled up from a sibling cgroup hitting its own `MemoryHigh` limit is ignored:
-    1. **Whole-host pressure with real scarcity:** `/proc/pressure/memory` `some avg10 >= 20%`
-       **and** available memory is below 20% of the limit — either host `MemAvailable < 20%` of
-       `MemTotal` or, when a cgroup memory ceiling exists, ceiling available `< 20%` of ceiling
-       `memory.max` (aligning with the default 75% `--mem-budget`; if a total is unavailable, host
-       PSI fails safe and still trips).
-    2. **Direct pressure on `nicely`'s own scopes:** Any active `nicely` task cgroup scope's
-       `memory.pressure` has `some avg10 >= 20%` (since `nicely` scopes omit `MemoryHigh`, pressure
-       there reflects memory stalls hitting governed tasks — including a task pressing its own
-       `MemoryMax` — rather than sibling cgroups).
+  - **Linux:** Trips only when **both** conditions hold:
+    1. **Real scarcity:** Available memory is below 20% of the limit — either host
+       `MemAvailable < 20%` of `MemTotal` (failing safe when `MemTotal` is `0` / unreadable) or,
+       when an enclosing cgroup v2 `memory.max` ceiling exists, ceiling available `< 20%` of
+       ceiling `memory.max` (aligning with the default 75% `--mem-budget`). An ancestor capped only
+       by `memory.high` (`memory.max = max`) is not detected as a ceiling.
+    2. **Stall pressure (`some avg10 >= 20%`):** Either whole-host `/proc/pressure/memory` or any
+       active `nicely` task cgroup slice/scope `memory.pressure` has `some avg10 >= 20%`.
+
+    Gating both PSI signals on scarcity keeps whole-host and ceiling-level exhaustion protected
+    while ignoring both synthetic host PSI rolled up from a sibling cgroup hitting its own
+    `MemoryHigh` limit and localized reclaim inside a single task pressing its own `MemoryMax` while
+    host and ceiling RAM are ample (that task is bounded by its own `MemoryMax` and cannot starve
+    siblings). The reported `pressure` label still shows `max(host PSI, scope PSI)` as `"psi N%"`.
 
 ## 5. Nesting without deadlock
 

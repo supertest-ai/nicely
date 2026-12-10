@@ -6188,3 +6188,221 @@ fn deserialize_checkpoint_from_0_8_22_shape_defaults_new_fields() {
     assert_eq!(restored.world.host_mem_debt_mb, 0);
     restored.world.check_invariants().unwrap();
 }
+
+#[test]
+fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_scarce() {
+    use crate::engine::types::BlockReason;
+    use crate::runtime::sampler::linux_mem_pressure_decision;
+
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 24_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = 16_000;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Task 1 is running and holds memory.
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(2, 2, PriorityClass::Gate, 2_000),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)], "{sched:?}");
+
+        // Sample 1: running task's scope is under PSI pressure, but host RAM is ample (16G / 32.6G).
+        let (ample_backstop, ample_label) =
+            linux_mem_pressure_decision(Some(4.5), Some(32.5), 32_600, 16_000, None);
+        let tick = send(&mut s, &mut seq, WireKind::Tick);
+        let op = tick
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("tick requests sample");
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Sampled {
+                op,
+                sample: crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 0,
+                    ours_mc: 0,
+                    yielding_mc: 0,
+                    per_root: vec![],
+                    mem_avail_mb: 16_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
+                    mem_pressure: ample_backstop,
+                    pressure_label: ample_label,
+                    load1: 0.0,
+                    psi_cpu_pct: None,
+                    run_liveness: vec![],
+                },
+            },
+        );
+
+        // Task 2 wants memory and must be granted immediately despite task 1's scope pressure.
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem(2, 2, PriorityClass::Gate, 2_000),
+        );
+        assert_eq!(
+            granted_conns(&e2),
+            vec![ConnId(2)],
+            "{sched:?}: queued memory task must be granted when scope is pressured but host RAM is ample"
+        );
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e2_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+        let rec2 = e2_close
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::Task(t) => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("task 2 record emitted");
+        assert_eq!(
+            rec2.wait_by.get("backstop").copied().unwrap_or(0),
+            0,
+            "{sched:?}: task 2 must not accrue backstop wait on ample host"
+        );
+
+        // Sample 2: same scope pressure, now with scarce host RAM (5G / 32.6G < 20%, still > 2G
+        // requested so raw mem_avail_mb would admit without the backstop).
+        let (scarce_backstop, scarce_label) =
+            linux_mem_pressure_decision(Some(4.5), Some(32.5), 32_600, 5_000, None);
+        let tick = send(&mut s, &mut seq, WireKind::Tick);
+        let op = tick
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("tick requests sample");
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Sampled {
+                op,
+                sample: crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 0,
+                    ours_mc: 0,
+                    yielding_mc: 0,
+                    per_root: vec![],
+                    mem_avail_mb: 5_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
+                    mem_pressure: scarce_backstop,
+                    pressure_label: scarce_label,
+                    load1: 0.0,
+                    psi_cpu_pct: None,
+                    run_liveness: vec![],
+                },
+            },
+        );
+
+        // Task 3 must be held by the backstop while task 1 holds memory under scarcity.
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem(2, 2, PriorityClass::Gate, 2_000),
+        );
+        assert!(
+            granted_conns(&e3).is_empty(),
+            "{sched:?}: queued memory task must be held when host is scarce and scope is pressured"
+        );
+        assert_eq!(
+            s.world.tasks[&TaskId(3)].last_blocked.as_ref().map(|b| b.0),
+            Some(BlockReason::Backstop),
+            "{sched:?}: task 3 must be blocked by backstop"
+        );
+
+        // Advance time and finish task 1 -> lone task 3 is admitted and records wait_by.backstop.
+        seq += 1;
+        let _ = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                seq * 10 + 500,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        seq += 1;
+        let e1_close = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                seq * 10 + 500,
+                WireKind::ConnClosed { conn: ConnId(1) },
+            ),
+        );
+        assert_eq!(
+            granted_conns(&e1_close),
+            vec![ConnId(3)],
+            "{sched:?}: task 3 must start once task 1 releases memory"
+        );
+
+        seq += 1;
+        let _ = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                seq * 10 + 600,
+                WireKind::Frame {
+                    conn: ConnId(3),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        seq += 1;
+        let e3_close = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                seq * 10 + 600,
+                WireKind::ConnClosed { conn: ConnId(3) },
+            ),
+        );
+        let rec3 = e3_close
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::Record { record } => match record.as_ref() {
+                    EventRecord::Task(t) => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("task 3 record emitted");
+        assert!(
+            rec3.wait_by.get("backstop").copied().unwrap_or(0) > 0,
+            "{sched:?}: expected wait_by.backstop > 0, got {:?}",
+            rec3.wait_by
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
