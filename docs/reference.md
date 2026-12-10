@@ -78,7 +78,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] [--session-bus] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are not yet frozen; after a
@@ -98,7 +98,6 @@ and refining these flags, see [Sizing Tasks](sizing.md).
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | Marks daemon-only work whose real work runs outside `nicely`'s measurement (such as `docker build` / BuildKit, or containers without `--container-mem*` outside a Linux slice; do not pair with ranged `--container-mem*` tasks, which already book `C(w)` elastically). Granted the top of `--cpus` (rigid, waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Hard limits still apply to `CMD` when memory is declared (see [Floors, hard caps, and `--unmeasured`](sizing.md#floors-hard-caps-and---unmeasured)). Runs are recorded as `unmeasured` and never size measured runs. On Linux, when a `docker.service` cgroup is readable, the server records telemetry-only daemon deltas (not a sizing signal; see [`task` event fields](analysis.md#task-one-per-task-when-it-ends)). Takes precedence over `--provisional` if both are set. |
 | `--provisional` | off | Marks a declaration as an initial estimate (requires server ≥ `0.8.24`; on an older server the wrapper waits to replace it or exits `76` when waiting is unsafe). On a governed host (unless `--unmeasured` is set), the wrapper keeps any declared sizing flags and applies conservative defaults for omitted ones: `--cpus 1..2` whenever `--cpus` is omitted (regardless of whether history exists), and `512M` fixed memory without a hard kill cap when neither `--mem` nor `--mem-per-worker` is declared and no history estimate applies. Prints a one-run sizing proposal on stderr at exit unless `--unmeasured` or `NICELY_PROBE=0` is set. Combined with `--unmeasured`, `--unmeasured` wins. No effect when governing is off or no server is reachable. |
-| `--session-bus` | off | Linux: gives `CMD` the user's session bus (`unix:path=/run/user/<uid>/bus`) instead of hiding it (requires server ≥ `0.9.4`). Use it only for a tool that needs a bus service, such as Secret Service, and does not move itself into a scope of its own, as Chromium does. No effect on macOS. |
 | `--probe-json` | off | Emits the one-run advisory sizing proposal on stderr as a single compact JSON line instead of text (requires server ≥ `0.8.24`). Equivalent to setting `NICELY_PROBE_JSON=1` in the environment. Silenced when `NICELY_PROBE=0` is set. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
 
@@ -106,7 +105,7 @@ and refining these flags, see [Sizing Tasks](sizing.md).
 `--container-mem-per-worker`, `--off-cpus`, `--key`, or `--class` more than once (in the task
 wrapper, `nicely bench`, or `nicely run`, including `=` forms) is a usage error: `nicely` exits
 `64` and names both values without running `CMD`. Boolean flags (`--unmeasured`, `--provisional`,
-`--probe-json`, `--session-bus`) are idempotent.
+`--probe-json`) are idempotent.
 
 ### One-run advisory probe
 

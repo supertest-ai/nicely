@@ -39,8 +39,8 @@ Wrap the **leaf** command that does the real work, never an orchestrator (`mise 
 
 Passing any value flag (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
 `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`) more than once exits `64` without
-running `CMD` (`≥ 0.8.24`; boolean flags `--unmeasured`, `--provisional`, `--probe-json`,
-`--session-bus` are idempotent).
+running `CMD` (`≥ 0.8.24`; boolean flags `--unmeasured`, `--provisional`, `--probe-json` are
+idempotent).
 
 ### Using `--provisional` and reading the probe
 

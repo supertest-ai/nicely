@@ -16,7 +16,7 @@ enforcing version); after stabilisation, it becomes additive-only (see
 [CONTRIBUTING.md](https://github.com/supertest-ai/nicely/blob/main/CONTRIBUTING.md#the-compatibility-rule)):
 
 ```
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] [--session-bus] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD...
 ```
 
 - In CMD, `{cpus}` and `{workers}` become the granted CPUs and `{mem}` the granted MB, anywhere in
@@ -34,8 +34,8 @@ nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem 
 - **Breaking changes to watch:**
   - **≥ `0.8.24`:** Repeating any value flag (`--cpus`, `--mem`, `--mem-per-worker`,
     `--container-mem`, `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`, including
-    `=` forms) exits `64`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`,
-    `--session-bus`) remain idempotent.
+    `=` forms) exits `64`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`) remain
+    idempotent.
   - **≥ `0.8.25`:** `nicely bench` exits `1` when a ranged sweep cannot verify a memory fit
     (`mem.fit: "failed"`, `mem.advice` on stderr and in JSON).
 
