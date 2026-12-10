@@ -24,11 +24,19 @@ until it exits:
   memory limit, since a measurement can miss its real work (a `docker build` measures only the
   client). Declaring memory with `--unmeasured` still enforces hard limits (see
   [Floors, hard caps, and `--unmeasured`](sizing.md#floors-hard-caps-and---unmeasured)).
-  Under rootless Docker with the systemd cgroup driver, containers started with
-  `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`) share the slice's limits,
-  measurement, and teardown; under rootful Docker (`≥ 0.9.3`), containers in the root-level twin
-  slice are measured for memory and CPU without limits or automatic teardown (see
-  [Enforcement by platform](containers.md#enforcement-by-platform)). For an oversize job
+  Under rootless Docker with the systemd cgroup driver, `docker run` / `docker create` containers
+  started with `$NICELY_CONTAINER_ARGS` (or `--cgroup-parent "$NICELY_CGROUP_PARENT"`) share the
+  slice's limits, measurement, and teardown; under rootful Docker (`≥ 0.9.3`), those containers in
+  the root-level twin slice are measured for memory and CPU without limits or automatic teardown
+  (see [Enforcement by platform](containers.md#enforcement-by-platform)). By contrast,
+  `--cgroup-parent` does **not** govern `docker build` / BuildKit: on rootless Docker with systemd
+  cgroup v2, the embedded BuildKit (`docker`) builder ignores
+  `docker build --cgroup-parent=$NICELY_CGROUP_PARENT` and runs `RUN` steps under
+  `user@<uid>.service/app.slice/<25-char-id>` (`memory.max=max`) outside `nicely_<pid>.slice`
+  (host-verified in 6/6 builds on rootless Docker 29.9.1 with containerd store: 27 MB CLI peak vs.
+  286 MB step usage); govern image builds with `--unmeasured` stand-in bookings plus host-wide
+  visibility via `0.9.6+` [`daemon_cgroups`](reference.md#opt-in-and-configuration-precedence) (for example
+  `user.slice/user-<uid>.slice/user@<uid>.service/app.slice/+([a-z0-9])`). For an oversize job
   running alone (see [Oversize jobs](#oversize-jobs-running-alone-grace-draining-and-ceiling-refusal)),
   the cap uses what the job **asked** for at its lowest width rather than the clamped host booking,
   and on a Linux slice is additionally bounded by the host's hard cgroup memory ceiling if one is

@@ -164,6 +164,11 @@ Notes on `NICELY_CONTAINER_ARGS`:
   [CLI, Config & Environment Reference](reference.md#task-wrapper-nicely-flags----cmd) for the
   `nicely.task` ID) are exported alongside `NICELY_CONTAINER_ARGS` so Docker API callers (such as
   testcontainers) do not have to parse CLI flags.
+- `--cgroup-parent` and `NICELY_CGROUP_PARENT` apply to `docker run` / `docker create` containers
+  only — they do **not** place `docker build` / BuildKit steps inside `nicely_<pid>.slice` (the
+  embedded BuildKit builder on rootless Docker + systemd cgroup v2 ignores
+  `docker build --cgroup-parent=$NICELY_CGROUP_PARENT`; see
+  [What is not covered and known gaps](#what-is-not-covered-and-known-gaps)).
 
 ### Lazy Docker VM probe and VM budget (macOS)
 
@@ -373,16 +378,23 @@ task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
 
 ## What is not covered and known gaps
 
-- **Image builds (`docker build`, `docker buildx`, BuildKit):** Builds execute inside `dockerd` /
-  BuildKit outside any task slice and cannot be placed inside the task's cgroup by
-  `NICELY_CONTAINER_ARGS`. Govern them with `--unmeasured` stand-in declarations (`--cpus`, `--mem`)
-  so admission accounts for the machine's share even though usage is not measured.
+- **Image builds (`docker build`, `docker buildx`, BuildKit):** `--cgroup-parent` /
+  `NICELY_CGROUP_PARENT` holds for `docker run` / `docker create` containers, **not** image builds.
+  On rootless Docker with the systemd cgroup v2 driver and the embedded BuildKit (`docker`) driver,
+  `docker build --cgroup-parent=$NICELY_CGROUP_PARENT` is ignored: `RUN` steps land in
+  `user@<uid>.service/app.slice/<25-char-id>` (`memory.max=max`) and never in `nicely_<pid>.slice`
+  (host-verified in 6/6 builds on rootless Docker 29.9.1 with containerd store: the task event
+  recorded a 27 MB CLI peak while the `RUN` step used 286 MB). Govern image builds with
+  `--unmeasured` stand-in declarations (`--cpus`, `--mem`) so admission accounts for their share,
+  and get host-wide memory visibility via `0.9.6+`
+  [`daemon_cgroups`](reference.md#opt-in-and-configuration-precedence) (for example
+  `user.slice/user-<uid>.slice/user@<uid>.service/app.slice/+([a-z0-9])`).
 - **Docker daemon memory:** `dockerd`, `containerd`, and BuildKit cache overhead outside task
   containers are not booked by `nicely` (on macOS, the `25%` headroom outside the VM's `75%`
   container budget absorbs daemon and kernel overhead). On Linux, the server continuously reads
   non-reclaimable `memory.stat` `anon` (`daemon_anon_mb` on `sample` events, `status --json`,
   `/v1/status`, and `top`) every second across the cgroups listed in
-  [`daemon_cgroups`](reference.md#configuration-file) (or default `docker.service` discovery), and
+  [`daemon_cgroups`](reference.md#opt-in-and-configuration-precedence) (or default `docker.service` discovery), and
   while `--unmeasured` tasks run it also records per-task `daemon_anon_*` / `danon=` and
   `memory.current` (`daemon_peak_mb` / `dmb=`) telemetry deltas (see
   [Memory learning](how-it-works.md#memory-learning) and
