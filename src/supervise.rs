@@ -148,16 +148,7 @@ fn set_errno(val: i32) {
     }
 }
 
-/// Installs signal interception BEFORE `spawn()` and starts forwarding once `child_pid` is known.
-///
-/// - When `own_pgrp == true`: uses `signal_hook::iterator::Signals` (multiplexed, safe across
-///   concurrent unit tests) and forwards every signal via `killpg` (+ `SIGCONT` after
-///   `SIGTERM`/`SIGHUP`).
-/// - When `own_pgrp == false` (Case 4): installs a `SA_SIGINFO` self-pipe handler so kernel-
-///   generated `SIGINT`/`SIGQUIT` (which the TTY driver already delivered to `caller_pgrp`,
-///   including `CMD`) are NOT re-forwarded, while targeted signals (`SIGTERM`, `SIGHUP`, or
-///   `kill -INT <nicely_pid>`) are forwarded per-PID to `child_pid` and its descendants (+
-///   `SIGCONT` after `SIGTERM`/`SIGHUP`).
+/// Installs signal interception before `spawn()` and starts forwarding once `child_pid` is known.
 pub(crate) struct PendingSignals {
     inner: Option<PendingSignalsInner>,
 }
@@ -206,6 +197,7 @@ impl Drop for ActiveSignals {
 impl PendingSignals {
     pub(crate) fn install(own_pgrp: bool) -> io::Result<Self> {
         if own_pgrp {
+            // Multiplexed, safe across concurrent unit tests.
             let signals = signal_hook::iterator::Signals::new(FORWARDED_SIGNALS)?;
             return Ok(Self {
                 inner: Some(PendingSignalsInner::OwnPgrp(signals)),
@@ -359,6 +351,64 @@ fn wait_exited_nowait_with(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawWaitEvent {
+    None,
+    Event(libc::c_int),
+    Err(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GracePoll {
+    StillStopped,
+    ResumedOrExited,
+}
+
+/// macOS `waitid(WEXITED | WNOWAIT)` can still report `CLD_STOPPED` even without `WSTOPPED`,
+/// so every call site checks `si_code` explicitly and consumes non-exit events without `WEXITED`.
+fn is_exit_si_code(code: libc::c_int) -> bool {
+    matches!(code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
+}
+
+fn raw_waitid(pid: i32, flags: libc::c_int) -> RawWaitEvent {
+    let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut si, flags) };
+    if rc != 0 {
+        return RawWaitEvent::Err(
+            io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EINVAL),
+        );
+    }
+    if siginfo_pid(&si) == 0 {
+        RawWaitEvent::None
+    } else {
+        RawWaitEvent::Event(si.si_code)
+    }
+}
+
+/// Consumes a non-exit `waitid` state change without `WEXITED`, so an exited/killed leader is
+/// never reaped here. Returns `true` if an event was consumed.
+fn consume_waitid_event(pid: i32, flags: libc::c_int) -> bool {
+    let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let crc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut consume,
+                flags | libc::WNOHANG,
+            )
+        };
+        if crc == 0 {
+            return siginfo_pid(&consume) != 0;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+    }
+}
+
 fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
     loop {
         let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -372,26 +422,7 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
         let code = si.si_code;
         if code == libc::CLD_STOPPED {
             let stop_sig = siginfo_status(&si);
-            // Consume the stop status without WEXITED so an exited/killed leader is never reaped
-            // here, and so the next waitid blocks until a new event.
-            let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let consumed = loop {
-                let crc = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        &mut consume,
-                        libc::WSTOPPED | libc::WNOHANG,
-                    )
-                };
-                if crc == 0 {
-                    break siginfo_pid(&consume) != 0;
-                }
-                if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break false;
-                }
-            };
-            if !consumed {
+            if !consume_waitid_event(pid, libc::WSTOPPED) {
                 // Stop was already cleared by SIGCONT or exit before we consumed it.
                 continue;
             }
@@ -400,24 +431,101 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
         if code == libc::CLD_KILLED || code == libc::CLD_DUMPED {
             return Ok(WaitNoWait::Signaled(siginfo_status(&si)));
         }
-        return Ok(WaitNoWait::Exited);
+        if code == libc::CLD_EXITED {
+            return Ok(WaitNoWait::Exited);
+        }
+        if code == libc::CLD_CONTINUED {
+            consume_waitid_event(pid, libc::WCONTINUED);
+        }
+    }
+}
+
+fn child_exited_nowait_with(
+    mut poll: impl FnMut() -> RawWaitEvent,
+    mut consume: impl FnMut(libc::c_int) -> bool,
+) -> bool {
+    loop {
+        match poll() {
+            RawWaitEvent::Err(libc::EINTR) => continue,
+            RawWaitEvent::Err(err) => return err == libc::ECHILD,
+            RawWaitEvent::None => return false,
+            RawWaitEvent::Event(code) if is_exit_si_code(code) => return true,
+            RawWaitEvent::Event(libc::CLD_STOPPED) => {
+                consume(libc::WSTOPPED);
+                return false;
+            }
+            RawWaitEvent::Event(libc::CLD_CONTINUED) => {
+                consume(libc::WCONTINUED);
+                return false;
+            }
+            RawWaitEvent::Event(_) => return false,
+        }
     }
 }
 
 fn child_exited_nowait(pid: i32) -> bool {
-    let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut si,
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-        )
-    };
-    if rc != 0 {
-        return io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+    child_exited_nowait_with(
+        || raw_waitid(pid, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG),
+        |flags| consume_waitid_event(pid, flags),
+    )
+}
+
+fn wait_until_exited_nowait_with(
+    mut wait: impl FnMut() -> RawWaitEvent,
+    mut consume: impl FnMut(libc::c_int) -> bool,
+) {
+    loop {
+        match wait() {
+            RawWaitEvent::Err(libc::EINTR) => continue,
+            RawWaitEvent::Err(_) => break,
+            RawWaitEvent::Event(code) if is_exit_si_code(code) => break,
+            RawWaitEvent::Event(libc::CLD_STOPPED) => {
+                if !consume(libc::WSTOPPED) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            RawWaitEvent::Event(libc::CLD_CONTINUED) => {
+                if !consume(libc::WCONTINUED) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            RawWaitEvent::None | RawWaitEvent::Event(_) => {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
-    siginfo_pid(&si) != 0
+}
+
+fn wait_until_exited_nowait(pid: i32) {
+    wait_until_exited_nowait_with(
+        || raw_waitid(pid, libc::WEXITED | libc::WNOWAIT),
+        |flags| consume_waitid_event(pid, flags),
+    );
+}
+
+fn poll_resumed_or_exited_with(
+    mut poll: impl FnMut() -> RawWaitEvent,
+    mut consume: impl FnMut(libc::c_int) -> bool,
+) -> GracePoll {
+    loop {
+        match poll() {
+            RawWaitEvent::Err(libc::EINTR) => continue,
+            RawWaitEvent::Err(_) => return GracePoll::ResumedOrExited,
+            RawWaitEvent::None => return GracePoll::StillStopped,
+            RawWaitEvent::Event(libc::CLD_CONTINUED) => {
+                consume(libc::WCONTINUED);
+                return GracePoll::ResumedOrExited;
+            }
+            RawWaitEvent::Event(code) if is_exit_si_code(code) => {
+                return GracePoll::ResumedOrExited;
+            }
+            RawWaitEvent::Event(libc::CLD_STOPPED) => {
+                consume(libc::WSTOPPED);
+                return GracePoll::StillStopped;
+            }
+            RawWaitEvent::Event(_) => return GracePoll::StillStopped,
+        }
+    }
 }
 
 fn teardown_stopped_child(child_pid: i32, own_pgrp: bool) {
@@ -454,20 +562,7 @@ fn teardown_stopped_child(child_pid: i32, own_pgrp: bool) {
             if leader_exited {
                 break;
             }
-            let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            loop {
-                let rc = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        child_pid as libc::id_t,
-                        &mut si,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
-                if rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
+            wait_until_exited_nowait(child_pid);
             break;
         }
         thread::sleep(Duration::from_millis(10));
@@ -496,38 +591,16 @@ fn wait_for_resume_or_grace(child_pid: i32, stop_sig: i32) -> bool {
     let poll_step = Duration::from_millis(25);
 
     loop {
-        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child_pid as libc::id_t,
-                &mut si,
-                libc::WEXITED | libc::WCONTINUED | libc::WNOWAIT | libc::WNOHANG,
-            )
-        };
-        if rc != 0 {
-            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return true;
-        }
-        if siginfo_pid(&si) != 0 {
-            if si.si_code == libc::CLD_CONTINUED {
-                let mut consume: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                loop {
-                    let crc = unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            child_pid as libc::id_t,
-                            &mut consume,
-                            libc::WCONTINUED | libc::WNOHANG,
-                        )
-                    };
-                    if crc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                        break;
-                    }
-                }
-            }
+        if poll_resumed_or_exited_with(
+            || {
+                raw_waitid(
+                    child_pid,
+                    libc::WEXITED | libc::WCONTINUED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            },
+            |flags| consume_waitid_event(child_pid, flags),
+        ) == GracePoll::ResumedOrExited
+        {
             return true;
         }
 
@@ -559,21 +632,8 @@ fn wait_for_resume_or_grace(child_pid: i32, stop_sig: i32) -> bool {
     }
 }
 
-/// Supervises `c` and reports `PGID` (when `own_pgrp == true`), `DONE`, and optional `STOPPED`.
-///
-/// Foreground ownership and process-group placement follow [`crate::tty::PendingTtyForeground`]:
-/// - Cases 1–3 (`own_pgrp == true`): spawns `c` in its own process group (`setpgid(0, 0)`),
-///   transfers foreground in Case 3, and reports `PGID <child_pid>`.
-/// - Case 4 (`own_pgrp == false`): leaves `c` in the caller's foreground process group so it is
-///   never demoted into a background group on its controlling terminal; omits `PGID`.
-///
-/// Always waits with `WSTOPPED`:
-/// - Interactive job control (`tty.is_transferred() && has_job_control_parent()`): mirrors stops
-///   via `raise(SIGSTOP)` and resumes on `SIGCONT`.
-/// - `SIGTTIN`/`SIGTTOU` without job control: fails fast with a stderr line, `SIGTERM + SIGCONT`
-///   then `SIGKILL` after 500 ms, emits `DONE` and `STOPPED <SIG>`, and exits `128 + stop_sig`.
-/// - External `SIGSTOP`/`SIGTSTP` without job control: waits up to 30 s for `SIGCONT`, resuming
-///   normally if continued and tearing down with `128 + stop_sig` if still stopped.
+/// Supervises `c` using [`PendingTtyForeground`] placement and reports `PGID` (when `c` owns its
+/// process group), `DONE`, and optional `STOPPED`.
 pub(crate) fn supervise(
     c: Command,
     on_spawn: impl FnOnce(i32, bool),
@@ -759,5 +819,111 @@ mod tests {
         .into_iter();
         let res = wait_exited_nowait_with(123, |_| events.next().unwrap(), StopDecision::Terminate);
         assert_eq!(res, Ok(WaitNoWait::Stopped(libc::SIGTTOU)));
+    }
+
+    #[test]
+    fn child_exited_nowait_ignores_and_consumes_cld_stopped() {
+        let mut consumed = Vec::new();
+        assert!(!child_exited_nowait_with(
+            || RawWaitEvent::Event(libc::CLD_STOPPED),
+            |f| {
+                consumed.push(f);
+                true
+            },
+        ));
+        assert_eq!(consumed, vec![libc::WSTOPPED]);
+
+        consumed.clear();
+        assert!(!child_exited_nowait_with(
+            || RawWaitEvent::Event(libc::CLD_CONTINUED),
+            |f| {
+                consumed.push(f);
+                true
+            },
+        ));
+        assert_eq!(consumed, vec![libc::WCONTINUED]);
+
+        consumed.clear();
+        for code in [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED] {
+            let mut events =
+                [RawWaitEvent::Err(libc::EINTR), RawWaitEvent::Event(code)].into_iter();
+            assert!(child_exited_nowait_with(
+                || events.next().unwrap(),
+                |f| {
+                    consumed.push(f);
+                    true
+                },
+            ));
+        }
+        assert!(consumed.is_empty());
+        assert!(child_exited_nowait_with(
+            || RawWaitEvent::Err(libc::ECHILD),
+            |_| unreachable!(),
+        ));
+    }
+
+    #[test]
+    fn wait_until_exited_nowait_consumes_cld_stopped_until_killed() {
+        let mut events = [
+            RawWaitEvent::Err(libc::EINTR),
+            RawWaitEvent::Event(libc::CLD_STOPPED),
+            RawWaitEvent::Event(libc::CLD_CONTINUED),
+            RawWaitEvent::Event(libc::CLD_KILLED),
+        ]
+        .into_iter();
+        let mut consumed = Vec::new();
+        wait_until_exited_nowait_with(
+            || events.next().unwrap(),
+            |f| {
+                consumed.push(f);
+                true
+            },
+        );
+        assert_eq!(consumed, vec![libc::WSTOPPED, libc::WCONTINUED]);
+        assert!(events.next().is_none());
+    }
+
+    #[test]
+    fn poll_resumed_or_exited_ignores_cld_stopped_and_handles_resume_or_exit() {
+        let mut consumed = Vec::new();
+        assert_eq!(
+            poll_resumed_or_exited_with(
+                || RawWaitEvent::Event(libc::CLD_STOPPED),
+                |f| {
+                    consumed.push(f);
+                    true
+                },
+            ),
+            GracePoll::StillStopped
+        );
+        assert_eq!(consumed, vec![libc::WSTOPPED]);
+
+        consumed.clear();
+        assert_eq!(
+            poll_resumed_or_exited_with(
+                || RawWaitEvent::Event(libc::CLD_CONTINUED),
+                |f| {
+                    consumed.push(f);
+                    true
+                },
+            ),
+            GracePoll::ResumedOrExited
+        );
+        assert_eq!(consumed, vec![libc::WCONTINUED]);
+
+        consumed.clear();
+        for code in [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED] {
+            assert_eq!(
+                poll_resumed_or_exited_with(
+                    || RawWaitEvent::Event(code),
+                    |f| {
+                        consumed.push(f);
+                        true
+                    },
+                ),
+                GracePoll::ResumedOrExited
+            );
+        }
+        assert!(consumed.is_empty());
     }
 }
