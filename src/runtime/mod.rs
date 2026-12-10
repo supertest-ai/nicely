@@ -104,6 +104,7 @@ pub fn serve(
     status_http: Option<SocketAddr>,
     ceiling: Option<MemCeiling>,
     container_vm: ContainerVmProbe,
+    daemon_cgroups: crate::config::DaemonCgroups,
 ) -> Result<(), ServeError> {
     let _trace_file = trace_file::install();
 
@@ -183,7 +184,7 @@ pub fn serve(
     {
         let wire_tx = wire_tx.clone();
         thread::spawn(move || {
-            let mut sampler = Sampler::new(ceiling, container_vm);
+            let mut sampler = Sampler::new(ceiling, container_vm, daemon_cgroups);
             for msg in sample_rx {
                 let wk = match msg {
                     SamplerMsg::Sample(SampleJob {

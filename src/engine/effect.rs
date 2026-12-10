@@ -324,6 +324,10 @@ pub struct SampleRecord {
     pub container_reserved_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
+    /// Non-reclaimable anonymous memory (MB, from `memory.stat` `anon`) summed across the
+    /// configured or default Linux daemon cgroups (absent on macOS or when unreadable). Local only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_mb: Option<u64>,
     #[serde(default)]
     pub load1: f64,
     #[serde(default)]
@@ -435,6 +439,10 @@ pub struct TaskRecord {
     /// window (`None` for measured tasks, on macOS, or when no daemon cgroup is readable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_peak_mb: Option<u64>,
+    /// Max positive delta (MB) of Linux daemon cgroup `memory.stat` `anon` over this `--unmeasured`
+    /// task's window (`None` for measured tasks, on macOS, or when no daemon cgroup is readable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_peak_mb: Option<u64>,
     /// Max concurrent `--unmeasured` tasks sharing the Docker daemon during this task's window
     /// (`1` = usable figure; `>1` = upper bound).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,6 +450,9 @@ pub struct TaskRecord {
     /// Baseline Linux Docker daemon cgroup memory (MB) at the start of this `--unmeasured` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_base_mb: Option<u64>,
+    /// Baseline Linux daemon cgroup `memory.stat` `anon` (MB) at the start of this `--unmeasured` task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_base_mb: Option<u64>,
     #[serde(default)]
     pub exit: Option<i32>,
     #[serde(default)]
@@ -615,10 +626,15 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         container_cgroup: t.rootful_twin.then(|| "rootful-twin".to_string()),
         container_left_running: t.container_left_running,
         daemon_peak_mb: t.want.unmeasured.then_some(t.daemon_peak_mb).flatten(),
-        daemon_shared: (t.want.unmeasured && t.daemon_peak_mb.is_some())
-            .then_some(t.daemon_shared_max.max(1)),
+        daemon_anon_peak_mb: t.want.unmeasured.then_some(t.daemon_anon_peak_mb).flatten(),
+        daemon_shared: (t.want.unmeasured
+            && (t.daemon_peak_mb.is_some() || t.daemon_anon_peak_mb.is_some()))
+        .then_some(t.daemon_shared_max.max(1)),
         daemon_base_mb: (t.want.unmeasured && t.daemon_peak_mb.is_some())
             .then_some(t.daemon_base_mb)
+            .flatten(),
+        daemon_anon_base_mb: (t.want.unmeasured && t.daemon_anon_peak_mb.is_some())
+            .then_some(t.daemon_anon_base_mb)
             .flatten(),
         exit: t.exit_rc,
         oom: t.oom,
@@ -685,6 +701,7 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         container_budget_mb,
         container_reserved_mb,
         container_vm_mem_mb,
+        daemon_anon_mb: w.machine.daemon_anon_mb,
         load1: w.machine.load1,
         psi_cpu_pct: w.machine.psi_cpu_pct,
         pressure: w.machine.pressure_label.clone(),
@@ -791,7 +808,21 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         let daemon_current_mb = (t.grant.is_some() && t.want.unmeasured)
             .then(|| Some(w.machine.daemon_mem_mb?.saturating_sub(t.daemon_base_mb?)))
             .flatten();
-        let daemon_shared = daemon_peak_mb.map(|_| t.daemon_shared_max.max(1));
+        let daemon_anon_peak_mb = (t.grant.is_some() && t.want.unmeasured)
+            .then_some(t.daemon_anon_peak_mb)
+            .flatten();
+        let daemon_anon_current_mb = (t.grant.is_some() && t.want.unmeasured)
+            .then(|| {
+                Some(
+                    w.machine
+                        .daemon_anon_mb?
+                        .saturating_sub(t.daemon_anon_base_mb?),
+                )
+            })
+            .flatten();
+        let daemon_shared = daemon_peak_mb
+            .or(daemon_anon_peak_mb)
+            .map(|_| t.daemon_shared_max.max(1));
         TaskView {
             id: tid.0,
             group: t.want.group.clone(),
@@ -819,6 +850,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             unmeasured,
             daemon_current_mb,
             daemon_peak_mb,
+            daemon_anon_current_mb,
+            daemon_anon_peak_mb,
             daemon_shared,
             elapsed_s: elapsed_ms as f64 / 1000.0,
             est_s: expected_ms(t, shown_w).map(|ms| ms as f64 / 1000.0),
@@ -934,6 +967,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         container_budget_mb,
         container_reserved_mb,
         container_vm_mem_mb,
+        daemon_anon_mb: w.machine.daemon_anon_mb,
         load1: w.machine.load1,
         cores_busy_peak: w.machine.peak_busy_cores,
         psi_cpu: w.machine.psi_cpu_pct,
@@ -1011,6 +1045,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         container_budget_mb,
         container_reserved_mb,
         container_vm_mem_mb,
+        daemon_anon_mb: w.machine.daemon_anon_mb,
         mem_pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         running,
@@ -1140,10 +1175,14 @@ pub fn project_effects(
     if let Some(op) = delta.probe_container_vm {
         effects.push(Effect::ProbeContainerVm { op });
     }
-    for &(conn, peak_mb, shared) in &delta.daemon_stats {
+    for &(conn, peak_mb, shared, anon_peak_mb) in &delta.daemon_stats {
         effects.push(Effect::Send {
             conn,
-            frame: ServerFrame::DaemonStats { peak_mb, shared },
+            frame: ServerFrame::DaemonStats {
+                peak_mb,
+                shared,
+                anon_peak_mb,
+            },
         });
     }
     for &lease in &delta.immediate_cancel_takers {
@@ -1669,6 +1708,8 @@ mod tests {
             container_left_running: false,
             daemon_base_mb: None,
             daemon_peak_mb: None,
+            daemon_anon_base_mb: None,
+            daemon_anon_peak_mb: None,
             daemon_shared_max: 0,
             wait: WaitSplitMs::default(),
             last_blocked: None,
@@ -1854,6 +1895,7 @@ mod tests {
                         mem_ceiling_mb: Some(16_384),
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
+                        daemon_anon_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -1914,6 +1956,7 @@ mod tests {
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
+                        daemon_anon_mb: None,
                         mem_pressure: false,
                         pressure_label: "psi 0.00%".into(),
                         load1: 0.0,
@@ -2060,6 +2103,7 @@ mod tests {
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
                         daemon_mem_mb: None,
+                        daemon_anon_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 0.0,
@@ -2242,6 +2286,7 @@ mod tests {
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
+                    daemon_anon_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 4.5,
@@ -2286,6 +2331,7 @@ mod tests {
                     mem_ceiling_mb: None,
                     container_vm_mem_mb: None,
                     daemon_mem_mb: None,
+                    daemon_anon_mb: None,
                     mem_pressure: false,
                     pressure_label: "normal".into(),
                     load1: 2.0,
@@ -2443,6 +2489,7 @@ mod tests {
                         mem_ceiling_mb: None,
                         container_vm_mem_mb: None,
                         daemon_mem_mb: daemon_mb,
+                        daemon_anon_mb: None,
                         mem_pressure: false,
                         pressure_label: "normal".into(),
                         load1: 1.0,

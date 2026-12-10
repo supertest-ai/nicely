@@ -1002,10 +1002,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         up.send("CONTAINER_LEFT_RUNNING 1");
     }
     up.send(&format!("EXIT {rc} {reported_peak}"));
-    let (daemon_peak_mb, daemon_shared) = if unmeasured && !nested {
+    let (daemon_peak_mb, daemon_shared, daemon_anon_peak_mb) = if unmeasured && !nested {
         up.finish_and_read_daemon_stats()
     } else {
-        (None, None)
+        (None, None, None)
     };
     let (mb, client_only) = history_for_run(
         sliced,
@@ -1031,6 +1031,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             peak_mc: Some(peak_mc),
             container_peak_mb,
             daemon_peak_mb,
+            daemon_anon_peak_mb,
             daemon_shared,
             rootful_twin: twin_detected,
         },
@@ -2622,11 +2623,11 @@ impl Up {
     }
 
     /// Half-closes the upward socket after `EXIT` so the server can flush any final `DAEMON`
-    /// telemetry line before closing the connection. Returns `(dmb, dsh)` when received.
-    fn finish_and_read_daemon_stats(&self) -> (Option<u64>, Option<usize>) {
+    /// telemetry line before closing the connection. Returns `(dmb, dsh, danon)` when received.
+    fn finish_and_read_daemon_stats(&self) -> (Option<u64>, Option<usize>, Option<u64>) {
         let stream = self.stream.lock().unwrap().take();
         let Some(s) = stream else {
-            return (None, None);
+            return (None, None, None);
         };
         let _ = s.shutdown(std::net::Shutdown::Write);
         let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
@@ -2638,25 +2639,27 @@ impl Up {
             }
             line.clear();
         }
-        (None, None)
+        (None, None, None)
     }
 }
 
-fn parse_daemon_stats_line(line: &str) -> Option<(Option<u64>, Option<usize>)> {
+fn parse_daemon_stats_line(line: &str) -> Option<(Option<u64>, Option<usize>, Option<u64>)> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     let ["DAEMON", rest @ ..] = parts.as_slice() else {
         return None;
     };
     let mut dmb = None;
     let mut dsh = None;
+    let mut danon = None;
     for (k, v) in rest.iter().filter_map(|f| f.split_once('=')) {
         match k {
             "dmb" => dmb = v.parse().ok(),
             "dsh" => dsh = v.parse().ok(),
+            "danon" => danon = v.parse().ok(),
             _ => {}
         }
     }
-    dmb.map(|m| (Some(m), dsh))
+    (dmb.is_some() || danon.is_some()).then_some((dmb, dsh, danon))
 }
 
 /// Grants nested wrappers parts of `total` (client CPUs and client memory) and `total_cmem`
@@ -3019,6 +3022,9 @@ pub(crate) mod history {
         /// Max positive delta (MB) of the Linux Docker daemon cgroup over an `--unmeasured`
         /// task's window (`dmb=<MB>`). Telemetry only.
         pub daemon_peak_mb: Option<u64>,
+        /// Max positive delta (MB) of Linux daemon cgroup `memory.stat` `anon` over an
+        /// `--unmeasured` task's window (`danon=<MB>`). Telemetry only.
+        pub daemon_anon_peak_mb: Option<u64>,
         /// Concurrent `--unmeasured` tasks sharing the Docker daemon (`dsh=<N>`; `1` is usable,
         /// `>1` is an upper bound). Telemetry only.
         pub daemon_shared: Option<usize>,
@@ -3027,7 +3033,7 @@ pub(crate) mod history {
         pub rootful_twin: bool,
     }
 
-    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only] [cmb=<MB>] [dmb=<MB>] [dsh=<N>] [cg=rootful-twin]"
+    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only] [cmb=<MB>] [dmb=<MB>] [dsh=<N>] [danon=<MB>] [cg=rootful-twin]"
     /// (optional fields may be omitted). A reader that does not know a trailing token ignores it,
     /// and skips a `failed` line (its first field is not a number) rather than reading it as
     /// finished.
@@ -3053,6 +3059,9 @@ pub(crate) mod history {
             daemon_peak_mb: f
                 .iter()
                 .find_map(|tok| tok.strip_prefix("dmb=")?.parse().ok()),
+            daemon_anon_peak_mb: f
+                .iter()
+                .find_map(|tok| tok.strip_prefix("danon=")?.parse().ok()),
             daemon_shared: f
                 .iter()
                 .find_map(|tok| tok.strip_prefix("dsh=")?.parse().ok()),
@@ -3531,7 +3540,7 @@ pub(crate) mod history {
 
     fn format_line(r: &Run) -> String {
         format!(
-            "{}{} {} {}{}{}{}{}{}{}{}{}{}\n",
+            "{}{} {} {}{}{}{}{}{}{}{}{}{}{}\n",
             if r.failed && !r.killed { "failed " } else { "" },
             r.workers,
             r.mb,
@@ -3549,6 +3558,8 @@ pub(crate) mod history {
                 .map_or_else(String::new, |d| format!(" dmb={d}")),
             r.daemon_shared
                 .map_or_else(String::new, |s| format!(" dsh={s}")),
+            r.daemon_anon_peak_mb
+                .map_or_else(String::new, |a| format!(" danon={a}")),
             if r.rootful_twin {
                 " cg=rootful-twin"
             } else {

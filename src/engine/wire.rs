@@ -265,6 +265,10 @@ pub struct MachineSample {
     /// rootless `docker.service`), when readable (`None` on macOS or when absent). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
+    /// Current non-reclaimable anonymous memory (MB, from `memory.stat` `anon`) summed across the
+    /// configured or default Linux daemon cgroups (`None` on macOS or when absent). Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_anon_mb: Option<u64>,
     /// True if OS memory pressure backstop is active.
     pub mem_pressure: bool,
     /// Human-readable pressure string (`normal` | `warn` | `critical` | `psi N%`).
@@ -305,10 +309,13 @@ pub enum ServerFrame {
         line: String,
     },
     /// Telemetry-only Docker daemon memory delta observed over an `--unmeasured` task's window
-    /// on Linux. Sent back to the wrapper on `DONE` so it can record `dmb=` and `dsh=` in history.
+    /// on Linux. Sent back to the wrapper on `DONE` so it can record `dmb=`, `dsh=`, and optional
+    /// `danon=` in history.
     DaemonStats {
         peak_mb: u64,
         shared: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anon_peak_mb: Option<u64>,
     },
     StatusText {
         body: String,
@@ -392,7 +399,14 @@ impl ServerFrame {
             }
             Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
             Self::Wait { line } => format!("WAIT {line}\n"),
-            Self::DaemonStats { peak_mb, shared } => format!("DAEMON dmb={peak_mb} dsh={shared}\n"),
+            Self::DaemonStats {
+                peak_mb,
+                shared,
+                anon_peak_mb,
+            } => match anon_peak_mb {
+                Some(anon) => format!("DAEMON dmb={peak_mb} dsh={shared} danon={anon}\n"),
+                None => format!("DAEMON dmb={peak_mb} dsh={shared}\n"),
+            },
             Self::StatusText { body } => body.clone(),
             Self::Bye => "BYE\n".into(),
             Self::Busy => "BUSY\n".into(),
@@ -853,9 +867,19 @@ mod tests {
             ServerFrame::DaemonStats {
                 peak_mb: 980,
                 shared: 2,
+                anon_peak_mb: None,
             }
             .to_wire(),
             "DAEMON dmb=980 dsh=2\n"
+        );
+        assert_eq!(
+            ServerFrame::DaemonStats {
+                peak_mb: 980,
+                shared: 2,
+                anon_peak_mb: Some(410),
+            }
+            .to_wire(),
+            "DAEMON dmb=980 dsh=2 danon=410\n"
         );
     }
 

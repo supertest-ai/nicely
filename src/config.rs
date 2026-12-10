@@ -8,6 +8,7 @@
 //! serve = "--sched group --feedback --idle-exit 0"  # NICELY_SERVE_ARGS, when set, wins
 //! supervised = true                                 # NICELY_SUPERVISED, when set, wins
 //! alone_grace_s = 600                               # NICELY_ALONE_GRACE_S, when set, wins
+//! daemon_cgroups = ["system.slice/docker.service"]  # Linux daemon cgroups summed for telemetry
 //! ```
 //!
 //! `supervised` says this host has a supervisor running `nicely serve --supervised`: no wrapper
@@ -17,10 +18,23 @@
 //! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
 //! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Which Linux cgroup v2 directories `nicely serve` sums for daemon memory telemetry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DaemonCgroups {
+    /// Default Docker daemon discovery: rootless user `app.slice/docker.service`, then rootless
+    /// user `docker.service`, then `system.slice/docker.service` (first readable wins).
+    #[default]
+    Default,
+    /// Explicit list of normalized cgroup paths relative to `/sys/fs/cgroup` whose readings are
+    /// summed. An empty list disables daemon telemetry.
+    Configured(Vec<PathBuf>),
+}
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Config {
@@ -30,6 +44,8 @@ pub struct Config {
     pub supervised: Option<bool>,
     /// Seconds an oversize task lets other work run before draining the machine to run alone.
     pub alone_grace_s: Option<u64>,
+    /// Linux cgroup v2 paths (relative to `/sys/fs/cgroup`) summed as the daemon for telemetry.
+    pub daemon_cgroups: Option<Vec<String>>,
 }
 
 /// What decided whether the wrapper governs.
@@ -144,6 +160,103 @@ pub fn alone_grace_s() -> Result<u64, String> {
     )
 }
 
+/// Validates and normalizes a single `daemon_cgroups` entry into a path relative to
+/// `/sys/fs/cgroup`. Accepts `system.slice/docker.service`, `/system.slice/docker.service`, and
+/// `/sys/fs/cgroup/system.slice/docker.service`.
+fn validate_daemon_cgroup_entry(raw: &str) -> Result<PathBuf, &'static str> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err("must not be empty");
+    }
+    if raw != raw.trim() {
+        return Err("must not have leading or trailing whitespace");
+    }
+    if raw.chars().any(|c| c.is_control() || c == '\\') {
+        return Err("contains invalid characters");
+    }
+    if raw.contains("//") {
+        return Err("must not contain empty path segments ('//')");
+    }
+    let rel = if raw == "/sys/fs/cgroup" || raw == "/sys/fs/cgroup/" {
+        return Err("must name a cgroup below the root cgroup");
+    } else if let Some(rest) = raw.strip_prefix("/sys/fs/cgroup/") {
+        rest
+    } else {
+        raw.strip_prefix('/').unwrap_or(raw)
+    };
+    let rel = rel.strip_suffix('/').unwrap_or(rel);
+    if rel.is_empty() {
+        return Err("must name a cgroup below the root cgroup");
+    }
+    let mut last = "";
+    for seg in rel.split('/') {
+        if seg.is_empty() {
+            return Err("must not contain empty path segments");
+        }
+        if seg == "." || seg == ".." {
+            return Err("must not contain '.' or '..' path segments");
+        }
+        last = seg;
+    }
+    if matches!(last, "memory.current" | "memory.stat") {
+        return Err("must name a cgroup directory, not memory.current or memory.stat");
+    }
+    Ok(PathBuf::from(rel))
+}
+
+/// Validates a `daemon_cgroups` list from `config.toml`, returning the resolved cgroup list and
+/// one warning message per invalid or duplicate entry. An omitted key keeps [`DaemonCgroups::Default`],
+/// an explicitly empty list disables daemon sampling, and a non-empty list whose entries are all
+/// invalid falls back to [`DaemonCgroups::Default`].
+pub(crate) fn validate_daemon_cgroups(raw: Option<&[String]>) -> (DaemonCgroups, Vec<String>) {
+    let Some(entries) = raw else {
+        return (DaemonCgroups::Default, Vec::new());
+    };
+    if entries.is_empty() {
+        return (DaemonCgroups::Configured(Vec::new()), Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let mut valid = Vec::new();
+    let mut warnings = Vec::new();
+    for entry in entries {
+        match validate_daemon_cgroup_entry(entry) {
+            Ok(norm) => {
+                if seen.insert(norm.clone()) {
+                    valid.push(norm);
+                } else {
+                    warnings.push(format!("ignoring duplicate daemon_cgroups entry {entry:?}"));
+                }
+            }
+            Err(reason) => {
+                warnings.push(format!(
+                    "ignoring invalid daemon_cgroups entry {entry:?}: {reason}"
+                ));
+            }
+        }
+    }
+    if valid.is_empty() {
+        warnings
+            .push("no valid entries in daemon_cgroups; using default Docker daemon cgroup".into());
+        return (DaemonCgroups::Default, warnings);
+    }
+    (DaemonCgroups::Configured(valid), warnings)
+}
+
+/// Validated `daemon_cgroups` from `config.toml`, loaded once per process; invalid or duplicate
+/// entries are reported once to stderr and ignored.
+pub fn daemon_cgroups() -> DaemonCgroups {
+    static CGROUPS: OnceLock<DaemonCgroups> = OnceLock::new();
+    CGROUPS
+        .get_or_init(|| {
+            let p = path();
+            let (cgroups, warnings) = validate_daemon_cgroups(load().daemon_cgroups.as_deref());
+            for w in warnings {
+                eprintln!("nicely: {}: {w}", p.display());
+            }
+            cgroups
+        })
+        .clone()
+}
+
 /// For `nicely status`: `{"on", "from"}` for `--json`, and a line of text.
 pub fn report() -> (serde_json::Value, String) {
     let (on, from) = current();
@@ -184,13 +297,17 @@ mod tests {
         assert_eq!(parse(""), Ok(Config::default()));
         assert_eq!(
             parse(
-                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\nlater = 3\n[table]\nk = 1\n"
+                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\ndaemon_cgroups = [\"system.slice/docker.service\", \"/system.slice/containerd.service\"]\nlater = 3\n[table]\nk = 1\n"
             ),
             Ok(Config {
                 govern: Some(true),
                 serve: Some("--sched group --idle-exit 0".into()),
                 supervised: Some(true),
                 alone_grace_s: Some(120),
+                daemon_cgroups: Some(vec![
+                    "system.slice/docker.service".into(),
+                    "/system.slice/containerd.service".into(),
+                ]),
             })
         );
         assert_eq!(
@@ -213,6 +330,8 @@ mod tests {
         assert!(parse("supervised = 1").is_err());
         assert!(parse("alone_grace_s = -1").is_err());
         assert!(parse("alone_grace_s = \"soon\"").is_err());
+        assert!(parse("daemon_cgroups = \"system.slice/docker.service\"").is_err());
+        assert!(parse("daemon_cgroups = [123]").is_err());
     }
 
     #[test]
@@ -243,5 +362,70 @@ mod tests {
         assert_eq!(alone_grace_s_from(None, None), Ok(600));
         assert!(alone_grace_s_from(Some("-5".into()), None).is_err());
         assert!(alone_grace_s_from(Some("abc".into()), None).is_err());
+    }
+
+    #[test]
+    fn daemon_cgroups_validation_normalizes_valid_paths_and_reports_bad_entries() {
+        // Omitted -> default; explicitly empty -> configured empty (disables sampling).
+        assert_eq!(
+            validate_daemon_cgroups(None),
+            (DaemonCgroups::Default, Vec::new())
+        );
+        assert_eq!(
+            validate_daemon_cgroups(Some(&[])),
+            (DaemonCgroups::Configured(Vec::new()), Vec::new())
+        );
+
+        // Relative, leading `/`, trailing `/`, and `/sys/fs/cgroup/` forms normalize cleanly.
+        let entries = vec![
+            "system.slice/docker.service".to_string(),
+            "/system.slice/containerd.service".to_string(),
+            "/sys/fs/cgroup/system.slice/buildkitd.service/".to_string(),
+        ];
+        let (cg, warnings) = validate_daemon_cgroups(Some(&entries));
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(
+            cg,
+            DaemonCgroups::Configured(vec![
+                PathBuf::from("system.slice/docker.service"),
+                PathBuf::from("system.slice/containerd.service"),
+                PathBuf::from("system.slice/buildkitd.service"),
+            ])
+        );
+
+        // Bad entries and duplicates produce warnings while keeping valid unique entries.
+        let mixed = vec![
+            "".to_string(),
+            "   ".to_string(),
+            " system.slice/docker.service".to_string(),
+            "/".to_string(),
+            "/sys/fs/cgroup".to_string(),
+            "/sys/fs/cgroup/".to_string(),
+            "../etc/passwd".to_string(),
+            "system.slice/./docker.service".to_string(),
+            "system.slice//docker.service".to_string(),
+            "system.slice/docker.service\n".to_string(),
+            "system.slice\\docker.service".to_string(),
+            "system.slice/docker.service/memory.current".to_string(),
+            "system.slice/docker.service/memory.stat".to_string(),
+            "system.slice/docker.service".to_string(),
+            "/system.slice/docker.service".to_string(),
+        ];
+        let (cg, warnings) = validate_daemon_cgroups(Some(&mixed));
+        assert_eq!(
+            cg,
+            DaemonCgroups::Configured(vec![PathBuf::from("system.slice/docker.service")])
+        );
+        assert_eq!(warnings.len(), 14, "{warnings:?}");
+        assert!(
+            warnings.last().unwrap().contains("duplicate"),
+            "{warnings:?}"
+        );
+
+        // A non-empty list with zero valid entries falls back to Default and warns.
+        let all_bad = vec!["../escape".to_string(), "/".to_string()];
+        let (cg, warnings) = validate_daemon_cgroups(Some(&all_bad));
+        assert_eq!(cg, DaemonCgroups::Default);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
     }
 }

@@ -843,6 +843,7 @@ fn main() {
                 exit(64);
             }
 
+            let daemon_cgroups = config::daemon_cgroups();
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
             let serve = |cfg| {
                 runtime::serve(
@@ -854,6 +855,7 @@ fn main() {
                     options.status_http,
                     ceiling.clone(),
                     container_vm.clone(),
+                    daemon_cgroups.clone(),
                 )
             };
             let mut served = serve(cfg.clone());

@@ -8,6 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::config::DaemonCgroups;
 use crate::engine::types::{ProcKey, RunId};
 use crate::engine::wire::{MachineSample, RootUsage, SampleRoot};
 use crate::machine;
@@ -373,6 +374,7 @@ pub struct Sampler {
     prev: Option<PrevSnapshot>,
     ceiling: Option<MemCeiling>,
     container_vm: ContainerVmProbe,
+    daemon_cgroups: DaemonCgroups,
     #[cfg(target_os = "linux")]
     twin_trackers: HashMap<ProcKey, RootfulTwinTracker>,
 }
@@ -386,11 +388,16 @@ struct PrevSnapshot {
 }
 
 impl Sampler {
-    pub fn new(ceiling: Option<MemCeiling>, container_vm: ContainerVmProbe) -> Self {
+    pub fn new(
+        ceiling: Option<MemCeiling>,
+        container_vm: ContainerVmProbe,
+        daemon_cgroups: DaemonCgroups,
+    ) -> Self {
         Self {
             prev: None,
             ceiling,
             container_vm,
+            daemon_cgroups,
             #[cfg(target_os = "linux")]
             twin_trackers: HashMap::new(),
         }
@@ -522,11 +529,9 @@ impl Sampler {
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
         let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) = self.sample_mem(host_avail_mb);
         let container_vm_mem_mb = self.container_vm.refresh_if_due(now);
-        let daemon_mem_mb = if sample_daemon_mem {
-            discover_docker_daemon_mem_mb()
-        } else {
-            None
-        };
+        let daemon = discover_daemon_mem(&self.daemon_cgroups, sample_daemon_mem);
+        let daemon_mem_mb = daemon.mem_mb;
+        let daemon_anon_mb = daemon.anon_mb;
         let (mem_pressure, pressure_label) =
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
         let load1 = os_load1();
@@ -542,6 +547,7 @@ impl Sampler {
             mem_ceiling_mb,
             container_vm_mem_mb,
             daemon_mem_mb,
+            daemon_anon_mb,
             mem_pressure,
             pressure_label,
             load1,
@@ -1144,49 +1150,131 @@ fn parse_cgroup_reclaimable_bytes(stat_text: &str) -> u64 {
     reclaimable
 }
 
-/// Reads the Linux Docker daemon cgroup's `memory.current` (in MB), checking the user's rootless
-/// `docker.service` first and falling back to system `docker.service`. Telemetry only.
+/// One live reading of the Linux daemon cgroup(s): total `memory.current` (only when requested
+/// for `--unmeasured` tasks) and non-reclaimable `memory.stat` `anon` (always when readable).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DaemonMemSample {
+    pub mem_mb: Option<u64>,
+    pub anon_mb: Option<u64>,
+}
+
+/// Parses the `anon <bytes>` entry from a Linux cgroup v2 `memory.stat` file.
+/// Uses `anon` only (matching `util.py`, and avoiding Linux 5.18+'s `kernel` counter which
+/// includes `slab_reclaimable`). Returns `None` when no valid `anon` line exists.
 #[cfg(any(target_os = "linux", test))]
-pub fn sample_docker_daemon_mem_mb(cgroup_root: &Path, uid: u32) -> Option<u64> {
-    let user_service = cgroup_root
-        .join("user.slice")
-        .join(format!("user-{uid}.slice"))
-        .join(format!("user@{uid}.service"));
-    let candidates = [
-        user_service
-            .join("app.slice")
-            .join("docker.service")
-            .join("memory.current"),
-        user_service.join("docker.service").join("memory.current"),
-        cgroup_root
-            .join("system.slice")
-            .join("docker.service")
-            .join("memory.current"),
-    ];
-    for path in &candidates {
-        if let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(bytes) = text.trim().parse::<u64>()
-        {
-            return Some(bytes >> 20);
+pub(crate) fn parse_cgroup_anon_bytes(stat_text: &str) -> Option<u64> {
+    for line in stat_text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if key == "anon" {
+            return val.parse::<u64>().ok();
         }
     }
     None
 }
 
-/// Samples the Linux Docker daemon cgroup's `memory.current` (MB) when on Linux outside
-/// `NICELY_TEST_MACHINE`. Returns `None` on macOS or when no daemon cgroup is readable.
-pub fn discover_docker_daemon_mem_mb() -> Option<u64> {
+#[cfg(any(target_os = "linux", test))]
+fn read_cgroup_anon_bytes(dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(dir.join("memory.stat")).ok()?;
+    parse_cgroup_anon_bytes(&text)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn default_docker_daemon_dirs(cgroup_root: &Path, uid: u32) -> [PathBuf; 3] {
+    let user_service = cgroup_root
+        .join("user.slice")
+        .join(format!("user-{uid}.slice"))
+        .join(format!("user@{uid}.service"));
+    [
+        user_service.join("app.slice").join("docker.service"),
+        user_service.join("docker.service"),
+        cgroup_root.join("system.slice").join("docker.service"),
+    ]
+}
+
+/// Reads Linux daemon cgroup memory from `cgroup_root`:
+/// - `DaemonCgroups::Default` checks rootless user `app.slice/docker.service`, then rootless user
+///   `docker.service`, then `system.slice/docker.service` (first readable wins).
+/// - `DaemonCgroups::Configured(paths)` sums bytes across all readable listed cgroups, then shifts
+///   to MB (`>> 20`). Returns `None` (never `0`) when no listed cgroup is readable or the list is
+///   empty.
+///
+/// `anon_mb` (`memory.stat` `anon`) is always read; `mem_mb` (`memory.current`) is read only when
+/// `include_current` is true.
+#[cfg(any(target_os = "linux", test))]
+pub fn sample_daemon_mem(
+    cgroup_root: &Path,
+    uid: u32,
+    cgroups: &DaemonCgroups,
+    include_current: bool,
+) -> DaemonMemSample {
+    match cgroups {
+        DaemonCgroups::Default => {
+            let candidates = default_docker_daemon_dirs(cgroup_root, uid);
+            let mem_mb = if include_current {
+                candidates
+                    .iter()
+                    .find_map(|dir| read_cgroup_u64(dir, "memory.current").map(|b| b >> 20))
+            } else {
+                None
+            };
+            let anon_mb = candidates
+                .iter()
+                .find_map(|dir| read_cgroup_anon_bytes(dir).map(|b| b >> 20));
+            DaemonMemSample { mem_mb, anon_mb }
+        }
+        DaemonCgroups::Configured(paths) => {
+            if paths.is_empty() {
+                return DaemonMemSample::default();
+            }
+            let mut mem_bytes = 0u64;
+            let mut mem_found = false;
+            let mut anon_bytes = 0u64;
+            let mut anon_found = false;
+            for rel in paths {
+                let dir = cgroup_root.join(rel);
+                if include_current && let Some(bytes) = read_cgroup_u64(&dir, "memory.current") {
+                    mem_bytes = mem_bytes.saturating_add(bytes);
+                    mem_found = true;
+                }
+                if let Some(bytes) = read_cgroup_anon_bytes(&dir) {
+                    anon_bytes = anon_bytes.saturating_add(bytes);
+                    anon_found = true;
+                }
+            }
+            DaemonMemSample {
+                mem_mb: mem_found.then_some(mem_bytes >> 20),
+                anon_mb: anon_found.then_some(anon_bytes >> 20),
+            }
+        }
+    }
+}
+
+/// Reads the Linux Docker daemon cgroup's `memory.current` (in MB), checking the user's rootless
+/// `docker.service` first and falling back to system `docker.service`. Telemetry only.
+#[cfg(test)]
+pub fn sample_docker_daemon_mem_mb(cgroup_root: &Path, uid: u32) -> Option<u64> {
+    sample_daemon_mem(cgroup_root, uid, &DaemonCgroups::Default, true).mem_mb
+}
+
+/// Samples Linux daemon cgroup memory (`memory.stat` `anon` always, plus `memory.current` when
+/// `include_current` is true) outside `NICELY_TEST_MACHINE`. Returns absent (`None`) fields on
+/// macOS or when no daemon cgroup is readable.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn discover_daemon_mem(cgroups: &DaemonCgroups, include_current: bool) -> DaemonMemSample {
     if machine::fixed().is_some() {
-        return None;
+        return DaemonMemSample::default();
     }
     #[cfg(target_os = "linux")]
     {
         let uid = unsafe { libc::getuid() };
-        sample_docker_daemon_mem_mb(Path::new("/sys/fs/cgroup"), uid)
+        sample_daemon_mem(Path::new("/sys/fs/cgroup"), uid, cgroups, include_current)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        None
+        DaemonMemSample::default()
     }
 }
 
@@ -2642,7 +2730,11 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         );
 
         let (ceiling, _) = discover_mem_ceiling_from_str(proc_cgroup, cg).expect("ceiling found");
-        let sampler = Sampler::new(Some(ceiling), ContainerVmProbe::disabled());
+        let sampler = Sampler::new(
+            Some(ceiling),
+            ContainerVmProbe::disabled(),
+            DaemonCgroups::Default,
+        );
 
         // First sample: 24 GiB limit, 4 GiB non-reclaimable -> 20 GiB ceiling avail < 25 GiB host.
         let (avail, limit, _) = sampler.sample_mem(25 * 1024);
@@ -2832,5 +2924,260 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         );
         assert_eq!(per_root[2].cpu_ms, 200);
         assert_eq!(added2, 900 + 1_400);
+    }
+
+    #[test]
+    fn parse_cgroup_anon_bytes_reads_exact_anon_key_and_ignores_reclaimable_or_missing() {
+        let stat = "\
+anon 120315904
+file 38854656
+kernel 441401344
+slab_reclaimable 437639560
+slab_unreclaimable 1080520
+inactive_anon 58310656
+active_anon 62009344
+anon_thp 2097152
+";
+        assert_eq!(parse_cgroup_anon_bytes(stat), Some(120_315_904));
+        // Missing `anon` key (even when `active_anon`/`inactive_anon`/`kernel` exist) -> None, never 0.
+        let no_anon =
+            "file 38854656\nkernel 23183360\nactive_anon 62009344\ninactive_anon 58310656\n";
+        assert_eq!(parse_cgroup_anon_bytes(no_anon), None);
+        assert_eq!(parse_cgroup_anon_bytes(""), None);
+        assert_eq!(parse_cgroup_anon_bytes("anon notanumber\n"), None);
+        assert_eq!(parse_cgroup_anon_bytes("anon 100 extra\n"), None);
+        // Genuine `anon 0` returns Some(0).
+        assert_eq!(parse_cgroup_anon_bytes("anon 0\nfile 4096\n"), Some(0));
+    }
+
+    #[test]
+    fn daemon_cgroup_sampling_handles_absent_files_multiple_cgroups_and_default_behaviour() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+        let mib = 1024u64 * 1024;
+
+        // Absent cgroup tree -> both fields None (never 0).
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: None,
+            }
+        );
+
+        // System docker.service with memory.current only (missing memory.stat): anon stays None.
+        write_cg(
+            cg,
+            "system.slice/docker.service",
+            "memory.current",
+            &format!("{}\n", 512 * mib),
+        );
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true),
+            DaemonMemSample {
+                mem_mb: Some(512),
+                anon_mb: None,
+            }
+        );
+
+        // Add memory.stat with reclaimable file/kernel cache; anon_mb reflects anon only,
+        // and include_current=false skips memory.current while still reading anon_mb.
+        write_cg(
+            cg,
+            "system.slice/docker.service",
+            "memory.stat",
+            &format!(
+                "anon {}\nfile {}\nkernel {}\nslab_reclaimable {}\n",
+                120 * mib,
+                300 * mib,
+                92 * mib,
+                80 * mib
+            ),
+        );
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, false),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: Some(120),
+            }
+        );
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true),
+            DaemonMemSample {
+                mem_mb: Some(512),
+                anon_mb: Some(120),
+            }
+        );
+
+        // Default list matches sample_docker_daemon_mem_mb precedence across rootless + system.
+        write_cg(
+            cg,
+            "user.slice/user-1000.slice/user@1000.service/docker.service",
+            "memory.current",
+            &format!("{}\n", 320 * mib),
+        );
+        write_cg(
+            cg,
+            "user.slice/user-1000.slice/user@1000.service/docker.service",
+            "memory.stat",
+            &format!("anon {}\nfile {}\n", 90 * mib, 230 * mib),
+        );
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true),
+            DaemonMemSample {
+                mem_mb: sample_docker_daemon_mem_mb(cg, 1000),
+                anon_mb: Some(90),
+            }
+        );
+        write_cg(
+            cg,
+            "user.slice/user-1000.slice/user@1000.service/app.slice/docker.service",
+            "memory.current",
+            &format!("{}\n", 768 * mib),
+        );
+        write_cg(
+            cg,
+            "user.slice/user-1000.slice/user@1000.service/app.slice/docker.service",
+            "memory.stat",
+            &format!("anon {}\n", 210 * mib),
+        );
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true),
+            DaemonMemSample {
+                mem_mb: sample_docker_daemon_mem_mb(cg, 1000),
+                anon_mb: Some(210),
+            }
+        );
+        // Different uid falls back to system docker.service.
+        assert_eq!(
+            sample_daemon_mem(cg, 2000, &DaemonCgroups::Default, true),
+            DaemonMemSample {
+                mem_mb: sample_docker_daemon_mem_mb(cg, 2000),
+                anon_mb: Some(120),
+            }
+        );
+
+        // Multiple configured cgroups: summed in bytes before >> 20, missing units skipped.
+        write_cg(
+            cg,
+            "system.slice/containerd.service",
+            "memory.current",
+            &format!("{}\n", 547 * mib + 512 * 1024),
+        );
+        write_cg(
+            cg,
+            "system.slice/containerd.service",
+            "memory.stat",
+            &format!(
+                "anon {}\nkernel {}\nslab_reclaimable {}\n",
+                40 * mib + 600 * 1024,
+                420 * mib,
+                417 * mib
+            ),
+        );
+        write_cg(
+            cg,
+            "system.slice/buildkitd.service",
+            "memory.current",
+            &format!("{}\n", 100 * mib + 512 * 1024),
+        );
+        write_cg(
+            cg,
+            "system.slice/buildkitd.service",
+            "memory.stat",
+            &format!("anon {}\n", 30 * mib + 600 * 1024),
+        );
+        let configured = DaemonCgroups::Configured(vec![
+            PathBuf::from("system.slice/docker.service"),
+            PathBuf::from("system.slice/containerd.service"),
+            PathBuf::from("system.slice/buildkitd.service"),
+            PathBuf::from("system.slice/missing.service"),
+        ]);
+        // mem: 512 MiB + 547.5 MiB + 100.5 MiB = 1160 MiB (summed in bytes before >> 20).
+        // anon: 120 MiB + (40 MiB + 600 KiB) + (30 MiB + 600 KiB) = 191 MiB + 176 KiB -> 191 MiB.
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &configured, true),
+            DaemonMemSample {
+                mem_mb: Some(1160),
+                anon_mb: Some(191),
+            }
+        );
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &configured, false),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: Some(191),
+            }
+        );
+
+        // Configured list where no cgroups exist -> None (never 0).
+        let all_missing = DaemonCgroups::Configured(vec![
+            PathBuf::from("system.slice/absent-a.service"),
+            PathBuf::from("system.slice/absent-b.service"),
+        ]);
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &all_missing, true),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: None,
+            }
+        );
+
+        // Explicitly empty list disables sampling even when docker.service exists.
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Configured(Vec::new()), true),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: None,
+            }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_real_docker_service_cgroup_read_only_integration_check() {
+        let docker_dir = Path::new("/sys/fs/cgroup/system.slice/docker.service");
+        let Ok(stat_raw) = std::fs::read_to_string(docker_dir.join("memory.stat")) else {
+            return; // Host does not expose system docker.service cgroup v2.
+        };
+        let Ok(cur_raw) = std::fs::read_to_string(docker_dir.join("memory.current")) else {
+            return;
+        };
+        let direct_anon_mb =
+            parse_cgroup_anon_bytes(&stat_raw).expect("docker memory.stat anon") >> 20;
+        let direct_cur_mb = cur_raw
+            .trim()
+            .parse::<u64>()
+            .expect("docker memory.current")
+            >> 20;
+
+        let configured =
+            DaemonCgroups::Configured(vec![PathBuf::from("system.slice/docker.service")]);
+        let sampled = sample_daemon_mem(Path::new("/sys/fs/cgroup"), 0, &configured, true);
+        let anon_mb = sampled
+            .anon_mb
+            .expect("anon_mb must be Some for live docker.service");
+        let mem_mb = sampled
+            .mem_mb
+            .expect("mem_mb must be Some for live docker.service");
+        // Live daemon memory can shift slightly between two sequential reads; bound drift tightly.
+        assert!(
+            anon_mb.abs_diff(direct_anon_mb) <= 32,
+            "sampled anon_mb={anon_mb} diverged from direct read {direct_anon_mb}"
+        );
+        assert!(
+            mem_mb.abs_diff(direct_cur_mb) <= 64,
+            "sampled mem_mb={mem_mb} diverged from direct read {direct_cur_mb}"
+        );
+        // Non-reclaimable anon must not exceed total memory.current (allowing minor live drift).
+        assert!(
+            anon_mb <= mem_mb + 16,
+            "anon_mb={anon_mb} unexpectedly exceeded mem_mb={mem_mb}"
+        );
+
+        // include_current=false must still read anon_mb while leaving mem_mb absent.
+        let anon_only = sample_daemon_mem(Path::new("/sys/fs/cgroup"), 0, &configured, false);
+        assert_eq!(anon_only.mem_mb, None);
+        assert!(anon_only.anon_mb.is_some());
     }
 }

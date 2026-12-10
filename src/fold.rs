@@ -4,8 +4,8 @@
 //! so analytics never bloat engine checkpoints or couple to `CHECKPOINT_SCHEMA_VERSION`.
 //!
 //! The fold accumulates per-minute utilisation buckets (preferring measured
-//! `SampleRecord.mem_ours_mb` and `SampleRecord.daemon_mem_mb` when present, falling back to
-//! `util.py`'s `sum(peak_mb)` upper bound on historical logs).
+//! `SampleRecord.mem_ours_mb` and `SampleRecord.daemon_anon_mb` / `SampleRecord.daemon_mem_mb`
+//! when present, falling back to `util.py`'s `sum(peak_mb)` upper bound on historical logs).
 use std::collections::BTreeMap;
 
 use serde::Serialize;
@@ -145,7 +145,9 @@ impl FoldState {
             acc.mem_ours_mb_sum += mb as f64;
             acc.mem_ours_mb_count += 1;
         }
-        if let Some(mb) = s.daemon_mem_mb {
+        // Prefer non-reclaimable `daemon_anon_mb` (emitted by live Linux servers, matching util.py)
+        // and fall back to legacy/synthetic `daemon_mem_mb` when absent.
+        if let Some(mb) = s.daemon_anon_mb.or(s.daemon_mem_mb) {
             acc.daemon_mem_mb_sum += mb as f64;
             acc.daemon_mem_mb_count += 1;
         }
@@ -798,6 +800,7 @@ mod tests {
             container_budget_mb: None,
             container_reserved_mb: None,
             container_vm_mem_mb: None,
+            daemon_anon_mb: None,
             load1: 1.0,
             psi_cpu_pct: Some(0.0),
             pressure: "psi 0.00%".into(),
@@ -859,8 +862,10 @@ mod tests {
             container_cgroup: None,
             container_left_running: false,
             daemon_peak_mb: None,
+            daemon_anon_peak_mb: None,
             daemon_shared: None,
             daemon_base_mb: None,
+            daemon_anon_base_mb: None,
             exit: Some(0),
             oom: false,
             clean: true,
