@@ -133,7 +133,7 @@ and refining these flags, see [Sizing Tasks](sizing.md).
 | `--probe-json` | off | Emits the one-run advisory sizing proposal on stderr as a single compact JSON line instead of text (requires server ≥ `0.8.24`). Equivalent to setting `NICELY_PROBE_JSON=1` in the environment. Silenced when `NICELY_PROBE=0` is set. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
 
-**Repeated flags:** Passing `--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
+**Repeated flags (`≥ 0.8.24`):** Passing `--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
 `--container-mem-per-worker`, `--off-cpus`, `--key`, or `--class` more than once (in the task
 wrapper, `nicely bench`, or `nicely run`, including `=` forms) is a usage error: `nicely` exits
 `64` and names both values without running `CMD`. Boolean flags (`--unmeasured`, `--provisional`,
@@ -434,7 +434,7 @@ Key behavioral details:
 
 ## Sizing tasks: `nicely bench`
 
-*(Flag and JSON schema reference below; see [Sizing Tasks — When to run `nicely bench`](sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees)
+*(Flag and JSON schema reference below; see [Sizing Tasks — Benchmarking with `nicely bench`](sizing.md#benchmarking-with-nicely-bench)
 for when to bench vs. letting history size a task.)*
 
 ```sh

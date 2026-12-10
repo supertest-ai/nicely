@@ -75,7 +75,7 @@ more distinct widths — and for undeclared ranged tasks (`hi > lo`, `≥ 0.9.2`
 memory when `--container-mem*` is declared without `--mem*`) once clean runs span `≥ 2×` in width
 (capped at `2·W` when `p > 0` and `2·W < hi`) — `nicely` fits a non-decreasing upper-envelope line
 `F + p·w` with 25% headroom (`1.25×`) and never lowers bookings below any declared floor (see
-[Sizing Tasks](sizing.md#2-how-history-and-auto-fit-learn) and
+[Sizing Tasks](sizing.md#how-history-and-auto-fit-learn) and
 [Memory learning](how-it-works.md#memory-learning)).
 
 When a task declares container memory (`Cfix > 0` or `Cpw > 0`), `nicely` keeps container memory

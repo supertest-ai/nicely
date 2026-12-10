@@ -225,7 +225,7 @@ with `mem.fit: "failed"` and `mem.advice` only when memory-invalid widths leave 
 `≥ 400 ms` widths or a per-width check fails (all-valid short sweeps yield `"unmeasured"`, exit `0`).
 `nicely bench` does not accept `--container-mem*`; see
 [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#container-caveat)
-and [When to run `nicely bench`](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees).
+and [Benchmarking with `nicely bench`](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#benchmarking-with-nicely-bench).
 
 ## Refining over time
 
@@ -233,5 +233,5 @@ Watch `events-YYYY-MM.jsonl`, `nicely status --brief`, and `nicely top` (or `nic
 scripts and agent shells, `≥ 0.9.3`) for `mem` waits, `oom: true` / `killed` history entries,
 bookings far above `peak_mb`, `mem_cap_bound`, `container_left_running`, and (on Linux)
 `throttled_usec` — see
-[docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#5-checking-and-refining-sizing-from-events-and-live-views)
+[docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#finding-mis-sized-tasks)
 and [docs/analysis.md](https://github.com/supertest-ai/nicely/blob/main/docs/analysis.md).

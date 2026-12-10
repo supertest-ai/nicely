@@ -525,7 +525,7 @@ For the historical design record behind the 0.6.0 rewrite and token-ownership mo
 - **Scaling knees are declared on `--cpus`, not auto-capped by contention.** History caps a task at
   its observed 1-second peak + 25% (missing sub-second bursts, and on macOS unscoped processes that
   exit unreaped leave the sum). To measure a task's scaling knee, run `nicely bench` (see
-  [Sizing Tasks — When to run `nicely bench`](sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees))
+  [Sizing Tasks — Benchmarking with `nicely bench`](sizing.md#benchmarking-with-nicely-bench))
   or Query 1 in [docs/analysis.md](analysis.md#1-the-knee-per-task-width-against-duration) from
   natural width variation.
 - **Backfilling on time requires duration history.** A first run with no duration history can only
