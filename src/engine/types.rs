@@ -276,6 +276,7 @@ impl OversizeKind {
 #[serde(rename_all = "snake_case")]
 pub enum BlockReason {
     Cpu,
+    CpuFeedback,
     Mem,
     ContainerMem,
     Reservation,
@@ -288,6 +289,7 @@ impl BlockReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cpu => "cpu",
+            Self::CpuFeedback => "cpu_feedback",
             Self::Mem => "mem",
             Self::ContainerMem => "container_mem",
             Self::Reservation => "reservation",
