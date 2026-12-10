@@ -26,7 +26,7 @@ impl Env {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut cmd = Command::new(NICELY);
-        cmd.arg("serve")
+        cmd.args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
@@ -583,7 +583,7 @@ for task, reported in (("missing", b""), ("zero", b"EXIT 0 0\n"), ("measured", b
 
 #[test]
 fn provisional_books_declaration_or_conservative_default_when_history_is_empty() {
-    let e = Env::new("prov-book", &["--pool", "4"]);
+    let e = Env::new("prov-book", &["--pool", "4", "--sched", "fifo"]);
 
     // 1. --provisional with no declaration and no history: conservative default (1..2 CPUs, 512M).
     let out1 = e

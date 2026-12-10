@@ -40,7 +40,7 @@ impl Env {
             command.env_remove("NICELY_OTEL_TRACES_FILE");
         }
         let server = command
-            .arg("serve")
+            .args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)

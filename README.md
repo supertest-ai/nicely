@@ -71,15 +71,18 @@ Create `~/.config/nicely/config.toml` (or `$XDG_CONFIG_HOME/nicely/config.toml`,
 
 ```toml
 govern = true
-serve = "--sched group --feedback"
+serve = "--idle-exit 0"
 ```
 
 - `govern = true` opts every wrapper on this machine into governing, even in agent shells that do
   not load project `.env` or `mise` files.
-- `serve` sets the flags passed when a wrapper auto-starts the server (`--sched group --feedback`
-  is the recommended setup).
-- Environment variables always win when set: `NICELY=1` forces governing on, any other value such as
-  `NICELY=0` forces it off, and `NICELY_SERVE_ARGS` overrides `serve`.
+- `serve` sets host-owned flags passed when a wrapper or `nicely ensure` auto-starts the server
+  (built-in defaults are `--sched group --feedback --idle-exit 600`, so `serve` is only needed
+  when you want different flags such as `--idle-exit 0` or `--status-http`).
+- `NICELY=1` forces governing on and any other value such as `NICELY=0` forces it off, overriding
+  `govern`. By contrast, server flags belong to the host: `config.toml`'s `serve` beats
+  `NICELY_SERVE_ARGS` (which is only a fallback when `serve` is absent, printing one stderr
+  warning per server start when both are set and differ).
 
 ### 3. Run a governed command
 
@@ -207,7 +210,7 @@ login session):
 Description=nicely CPU and memory governor
 
 [Service]
-ExecStart=%h/.local/share/mise/shims/nicely serve --supervised --sched group --feedback
+ExecStart=%h/.local/share/mise/shims/nicely serve --supervised
 Restart=always
 RestartSec=2
 

@@ -92,6 +92,37 @@ impl SchedMode {
     }
 }
 
+/// Where `nicely serve` got its command-line arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServeArgsSource {
+    Config,
+    EnvFallback,
+    BuiltIn,
+    ExplicitArgv,
+}
+
+impl ServeArgsSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::EnvFallback => "env_fallback",
+            Self::BuiltIn => "built_in",
+            Self::ExplicitArgv => "explicit_argv",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "config" => Some(Self::Config),
+            "env_fallback" => Some(Self::EnvFallback),
+            "built_in" => Some(Self::BuiltIn),
+            "explicit_argv" => Some(Self::ExplicitArgv),
+            _ => None,
+        }
+    }
+}
+
 /// Priority class name and weight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -345,6 +376,9 @@ pub struct EngineConfig {
     /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
     pub supervised: bool,
+    /// Where `nicely serve` got its command-line arguments (absent in older traces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_source: Option<ServeArgsSource>,
     pub governed_share_floor: usize,
     pub shrink_dwell: u32,
     pub grow_dwell: u32,
@@ -376,6 +410,7 @@ impl EngineConfig {
             idle_exit_s: 300,
             alone_grace_s: DEFAULT_ALONE_GRACE_S,
             supervised: false,
+            args_source: None,
             governed_share_floor: (cpus_nominal / 2).max(1),
             shrink_dwell: 5,
             grow_dwell: 15,
