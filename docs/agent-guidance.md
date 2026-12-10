@@ -34,8 +34,15 @@ nicely bench --key myproject:rust-tests -- cargo test -j '{cpus}' -- --test-thre
 
 Read the JSON report on stdout (`runs[].duration_ms` and `widths[].median_ms` exclude grant
 wait):
-- `proposed` gives ready-to-use `cpus`, `mem`, and `mem_per_worker` values.
+- `proposed` gives ready-to-use `cpus`, `mem`, and `mem_per_worker` values when fitted. Timing
+  validity (`widths[].valid`) and memory validity (`widths[].mem_valid`) are tracked separately:
+  outside load and missing samples disqualify timings only, so memory can still fit even when
+  `knee.verdict` is `INSUFFICIENT`.
 - `knee.verdict`: `FOUND` or `SERIAL` is settled; `CENSORED` means scaling was still strong
   at the widest width; `INSUFFICIENT` means outside load, memory pressure, failures, or noise
-  prevented a clean fit.
-- Check `notes` for caveats (overthreading, nested nicely clamps, or short runs).
+  prevented a clean timing fit.
+- `mem.fit`: `per_worker` or `fixed_only` means memory fitted and passed `mem.checks`; `unmeasured`
+  means runs were too short (`< 400 ms`); `failed` means a ranged sweep could not fit memory —
+  `proposed.mem` and `proposed.mem_per_worker` are `null`, `mem.advice` (also printed to stderr)
+  explains which widths to rerun or unwrap, and `nicely bench` exits `1`.
+- Check `notes` for caveats (overthreading, nested nicely clamps, flat memory peaks, or short runs).

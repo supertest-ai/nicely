@@ -407,7 +407,7 @@ Sweeps rigid widths of one command as normal governed tasks (`NICELY_LABEL=bench
 waits for the server to flush their `task` events to `events-YYYY-MM.jsonl`, joins `sample` events
 within each run's `[start, end]` window, fits the CPU scaling knee and upper memory envelope, and
 prints one JSON object on stdout (with per-run progress and a per-width timing summary on stderr).
-If any run fails, `nicely bench` still prints the JSON report and exits non-zero.
+If any run fails, events are missing, or a ranged task's memory cannot be fitted, `nicely bench` still prints the JSON report and exits `1`.
 
 `runs[].duration_ms` and `widths[].median_ms` are measured from grant start to command exit and
 **exclude grant wait**. Time spent waiting in the server queue for a grant is recorded separately in
@@ -439,21 +439,34 @@ Key behavioral details:
 - **Bisect step:** After the ladder completes, if the knee sits between a passing width `lo` and a
   failing width `hi` with `hi - lo > 1`, `nicely bench` measures one midpoint width `(lo + hi) / 2`
   so ladder gaps do not set the knee.
-- **Validity & noise:** A width is valid when every run exited `0`, at least one server sample
-  covers every run (samples in the run's window plus the first sample after it, which covers its
-  tail; `bench` waits up to 30 s for that sample), `cpus_outside_max <= max(1, machine_cpus / 8)`,
-  and no covering sample reported memory pressure (`mem_backstop` true, macOS pressure other
-  than `normal`/`unknown`, or Linux PSI `>= 10%`). A step whose duration spread (`max - min`)
-  exceeds half its gain (`T(prev) - T(w)`, floored at the gain needed to cross `--knee-eff`) is
-  marked `"noisy": true` and neither sets nor ends the knee; if the knee decision depends only on
-  noisy steps, the verdict is `INSUFFICIENT`.
+- **Validity & noise:** Each run is matched to every server `sample` event during its `[start, end]`
+  window plus the first sample after `end` (which covers the run's tail; `bench` waits up to 30 s
+  for that sample). Timing validity (`valid`, `invalid_reason`) checks six conditions on every run
+  at a width: exit `0`, full requested grant (`granted >= width`), no narrower nested `nicely` cap,
+  at least one matched sample, `cpus_outside_max <= max(1, machine_cpus / 8)`, and no memory
+  pressure (`mem_backstop` true, macOS pressure other than `normal`/`unknown`, or Linux PSI
+  `>= 10%`). Memory validity (`mem_valid`, `mem_invalid_reason`) is separate: only `failed`,
+  `short_grant`, `nested_clamp`, and `mem_pressure` disqualify a width for memory; `outside_load`
+  and `unsampled` disqualify timings only. Runs shorter than `400 ms` still give no memory
+  evidence. A step whose duration spread (`max - min`) exceeds half its gain (`T(prev) - T(w)`,
+  floored at the gain needed to cross `--knee-eff`) is marked `"noisy": true` and neither sets nor
+  ends the knee; if the knee decision depends only on noisy steps, the verdict is `INSUFFICIENT`.
 - **Overthreading (Linux):** Each run records cgroup `cpu.stat` `throttled_usec` (`null` elsewhere)
   and `throttled_ratio = throttled_usec / (duration_ms * 1000)`. Widths with
   `throttled_ratio > 0.2` get `"warning": "overthreaded"` and an entry in `notes` without being
   invalidated.
 - **Memory fit:** Uses the same upper-envelope fit `peak_mb <= fixed + per_worker * w` with
   25% headroom (`1.25×`, rounded up) as [Memory learning](how-it-works.md#memory-learning),
-  falling back to `"fixed_only"` when fewer than 2 valid widths exist or `per_worker == 0`. Memory
+  evaluated over memory-valid widths (`mem_valid: true`) with at least one run `>= 400 ms`.
+  A ranged task (2 or more distinct measured widths) produces a `"per_worker"` fit whenever 2 or
+  more memory-valid widths have memory evidence, verified at every memory-valid width with a run
+  `>= 400 ms` against `fixed_mb + per_worker_mb * w >= peak_mb * 1.25` (reported per width in
+  `mem.checks`). `"fixed_only"` is used only for fixed-width tasks or when `per_worker_mb == 0`
+  with flat peaks across widths (which adds a note in `notes`). If a ranged task has at least one
+  run `>= 400 ms` but fewer than 2 memory-valid widths with evidence, or fails a per-width check,
+  `mem.fit` is `"failed"`, `proposed.mem` and `proposed.mem_per_worker` are `null`, remediation
+  advice is written to `mem.advice` and stderr (rerun widths and `--repeat` for retryable failures,
+  or bench the unwrapped inner command for `nested_clamp`), and `nicely bench` exits `1`. Memory
   never lowers `proposed.cpus`.
 
 **Output schema (`schema: 1`):**
@@ -470,6 +483,8 @@ Key behavioral details:
       "width": 1,
       "valid": true,
       "invalid_reason": null,
+      "mem_valid": true,
+      "mem_invalid_reason": null,
       "noisy": false,
       "warning": null,
       "median_ms": 1000.0,
@@ -509,7 +524,11 @@ Key behavioral details:
     "fit": "per_worker",
     "fixed_mb": 250,
     "per_worker_mb": 125,
-    "max_peak_mb": 1000
+    "max_peak_mb": 1000,
+    "checks": [
+      { "width": 1, "peak_mb": 300, "required_mb": 375, "fitted_mb": 375, "ok": true }
+    ],
+    "advice": null
   },
   "proposed": {
     "cpus": "1..4",
@@ -520,20 +539,36 @@ Key behavioral details:
 }
 ```
 
-- `invalid_reason`: `"outside_load"`, `"mem_pressure"`, `"failed"`, `"unsampled"` (a run had no
-  covering server sample, so its outside load is unknown), `"short_grant"` (the server granted a
-  run fewer CPUs than the width, as when the pool was short), `"nested_clamp"` (the command runs
-  nicely tasks of its own, and none of them declares a `--cpus` top as wide as the width, so the
-  run couldn't use it; bench the unwrapped inner command), or `null`.
+- `invalid_reason`: timing disqualification reason — `"outside_load"`, `"mem_pressure"`, `"failed"`,
+  `"unsampled"` (a run had no covering server sample, so its outside load is unknown),
+  `"short_grant"` (the server granted a run fewer CPUs than the width, as when the pool was short),
+  `"nested_clamp"` (the command runs nicely tasks of its own, and none of them declares a `--cpus`
+  top as wide as the width, so the run couldn't use it; bench the unwrapped inner command), or
+  `null`.
+- `mem_valid` / `mem_invalid_reason`: memory validity for the width; `mem_invalid_reason` is
+  `"failed"`, `"short_grant"`, `"nested_clamp"`, `"mem_pressure"`, or `null` (`"outside_load"` and
+  `"unsampled"` do not disqualify memory).
 - `knee.width`: integer `n`, `"all"` (for `CENSORED`), or `null` (for `INSUFFICIENT`).
 - `knee.verdict`: `"FOUND"`, `"CENSORED"`, `"SERIAL"`, or `"INSUFFICIENT"`.
 - `knee.reason`: `"PARALLELISM"` (`util < 0.6` at the first width past the knee), `"CONTENTION"`
   (`util >= 0.6`), or `null` (for `CENSORED`/`INSUFFICIENT` or when CPU time was unmeasured).
 - `knee.censored_at` / `knee.remeasure`: widest passing width and `true` for `CENSORED`; `null` and
   `false` otherwise.
-- `mem.fit`: `"per_worker"`, `"fixed_only"`, or `"unmeasured"`. Runs shorter than 400 ms don't count
-  as memory evidence, because the wrapper samples memory every 200 ms. When no run is long enough,
-  `fit` is `"unmeasured"` and there is no memory proposal.
+- `mem.fit`: `"per_worker"`, `"fixed_only"`, `"unmeasured"`, or `"failed"`. Runs shorter than
+  400 ms don't count as memory evidence, because the wrapper samples memory every 200 ms. `fit` is
+  `"unmeasured"` (with no memory proposal) when no run at any width lasted 400 ms, or when a ranged
+  task has all widths memory-valid and fewer than 2 widths lasted 400 ms. `fit` is `"failed"` (and
+  `nicely bench` exits `1`, leaving `proposed.mem` and `proposed.mem_per_worker` `null`) when a
+  ranged task has at least one run `>= 400 ms` but fewer than 2 memory-valid widths with evidence,
+  or when a per-width check fails. On a failed check, `mem.fixed_mb` and `mem.per_worker_mb` retain
+  the rejected candidate fit matching `checks[].fitted_mb`; when fewer than 2 memory-valid widths
+  exist, both are `0` and `checks` is empty.
+- `mem.checks`: per-width verification entries (`width`, `peak_mb`, `required_mb`, `fitted_mb`,
+  `ok`) checking `fixed_mb + per_worker_mb * width >= peak_mb * 1.25` at each memory-valid width
+  with a run `>= 400 ms`.
+- `mem.advice`: remediation instructions when `mem.fit` is `"failed"` (naming the rerun widths and
+  suggested `--repeat` for retryable failures, directing you to bench the unwrapped inner command
+  for `nested_clamp`, and listing per-width reasons), or `null` otherwise.
 
 ## Agent guidance
 
@@ -565,7 +600,7 @@ copy into its prompt, without writing any files.
 | Code | Meaning |
 |---|---|
 | `0` | Success (or wrapped command exited `0`). |
-| `1` | `nicely ensure` could not start a server, or (supervised) found none. |
+| `1` | `nicely ensure` could not start a server (or, supervised, found none), or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `69` | Host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |

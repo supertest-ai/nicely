@@ -238,10 +238,11 @@ Relevant exit codes for container tasks:
   history; `daemon_peak_mb`, `daemon_shared`, `daemon_base_mb` in the `task` event).
 - **`nicely bench`:** Sweeps rigid widths (`1, 2, 4, …` up to host cores plus host cores, or
   `--widths`), repeats `--repeat 3` times by default, bisects one midpoint where marginal
-  efficiency drops below `--knee-eff` (`0.5`), excludes widths affected by outside load, memory
-  pressure, failures, short grants, nested clamps, or missing samples, fits the upper memory
-  envelope with `1.25×` headroom, and prints a JSON report (`schema: 1`) with `knee`, `mem`, and
-  `proposed` flags.
+  efficiency drops below `--knee-eff` (`0.5`), tracks timing and memory validity separately
+  (excluding outside load and missing samples from timing fits only, while failures, short grants,
+  nested clamps, and memory pressure disqualify both), fits and verifies the upper memory envelope
+  with `1.25×` headroom (exiting `1` with `mem.fit: "failed"` and `mem.advice` if a ranged fit
+  fails), and prints a JSON report (`schema: 1`) with `knee`, `mem`, and `proposed` flags.
   - **Container caveat:** `nicely bench` accepts `--mem` and `--mem-per-worker`, not
     `--container-mem` or `--container-mem-per-worker`. On sliced Linux with rootless Docker, it
     measures whole-slice `peak_mb` (client plus containers combined) into a single combined memory

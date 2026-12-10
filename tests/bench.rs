@@ -17,10 +17,15 @@ const MACHINE: &str = "cpus=8,mem_avail=16000";
 struct Env {
     dir: PathBuf,
     server: Child,
+    machine: &'static str,
 }
 
 impl Env {
     fn new(tag: &str) -> Env {
+        Self::with_machine(tag, MACHINE)
+    }
+
+    fn with_machine(tag: &str, machine: &'static str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nb-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -29,11 +34,15 @@ impl Env {
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", machine)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let e = Env { dir, server };
+        let e = Env {
+            dir,
+            server,
+            machine,
+        };
         let t = Instant::now();
         while !e.dir.join("s").exists() {
             assert!(
@@ -55,7 +64,7 @@ impl Env {
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
             .env("NICELY_CGROUP", "0")
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", self.machine)
             .env_remove("NICELY_PARENT")
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
@@ -489,4 +498,88 @@ fn bench_repeated_flags_exit_64_and_name_both_values() {
             "bench {eq}: stderr must name flag and both values, got: {stderr_eq:?}"
         );
     }
+}
+
+#[test]
+fn bench_exits_nonzero_with_rerun_advice_when_ranged_task_has_one_memory_valid_width() {
+    // Use a 2-core test machine and request widths 1,4: width 1 succeeds and is granted 1 CPU,
+    // while width 4 exits 0 but gets a short grant (2 < 4 CPUs), leaving only one memory-valid
+    // width. Every child exits 0, so the non-zero exit comes strictly from the unfittable memory.
+    let e = Env::with_machine("ranged-unfit", "cpus=2,mem_avail=16000");
+    let out = e
+        .bench(&[
+            "--widths",
+            "1,4",
+            "--repeat",
+            "1",
+            "--key",
+            "ranged-short",
+            "--",
+            "sh",
+            "-c",
+            "sleep 0.5 # {cpus}",
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1 for unfittable ranged task:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("bad json ({err}): {stdout}"));
+    assert_eq!(v["widths"][0]["mem_valid"], true, "{v}");
+    assert_eq!(v["widths"][1]["mem_valid"], false, "{v}");
+    assert_eq!(v["widths"][1]["mem_invalid_reason"], "short_grant", "{v}");
+    assert_eq!(v["mem"]["fit"], "failed", "{v}");
+    assert!(v["proposed"]["mem"].is_null(), "{v}");
+    assert!(v["proposed"]["mem_per_worker"].is_null(), "{v}");
+    let advice = v["mem"]["advice"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected mem.advice in JSON: {v}"));
+    let (header, details) = advice
+        .split_once(": ")
+        .unwrap_or_else(|| panic!("expected '<action>: <reasons>' advice: {advice}"));
+    let rerun_widths: Vec<usize> = header
+        .strip_prefix("rerun widths ")
+        .or_else(|| header.strip_prefix("rerun width "))
+        .unwrap_or_else(|| panic!("expected rerun width list in header: {header:?}"))
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .split(',')
+        .map(|w| w.parse::<usize>().unwrap())
+        .collect();
+    let repeat: usize = header
+        .split_once("--repeat ")
+        .unwrap_or_else(|| panic!("expected --repeat in header: {header:?}"))
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let reason_widths: Vec<usize> = details
+        .split("; ")
+        .map(|clause| {
+            clause
+                .strip_prefix("width ")
+                .unwrap_or_else(|| panic!("expected per-width reason clause: {clause:?}"))
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(rerun_widths, vec![4], "unexpected rerun widths: {advice}");
+    assert_eq!(repeat, 2, "unexpected repeat count: {advice}");
+    assert_eq!(reason_widths, vec![4], "unexpected reason widths: {advice}");
+    assert!(
+        stderr.contains(advice),
+        "stderr must include the same advice as JSON:\nadvice={advice}\nstderr={stderr}"
+    );
 }

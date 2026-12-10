@@ -4,7 +4,7 @@
 //! one bisect midpoint between the last width that passed the knee threshold and the first that
 //! failed), waits for the server's `events-YYYY-MM.jsonl` records, joins `sample` events in each
 //! run's `[start, end]` window, and outputs one JSON report on stdout.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -79,8 +79,9 @@ Width knob:
 
 JSON output (schema: 1):
   schema, key, label, cmd, host { name, cpus, mem_mb, version }
-  widths[]  width, valid, invalid_reason, noisy, warning, median_ms (excludes
-            grant wait), speedup, marginal_eff, util, throttled_ratio, runs[]
+  widths[]  width, valid, invalid_reason, mem_valid, mem_invalid_reason, noisy,
+            warning, median_ms (excludes grant wait), speedup, marginal_eff,
+            util, throttled_ratio, runs[]
   runs[]    duration_ms (excludes grant wait), wait_ms (grant queue wait),
             cpu_ms, peak_mb, peak_mc, exit, cpus_outside_max,
             cpus_outside_mean, mem_pressure, samples, granted,
@@ -88,10 +89,15 @@ JSON output (schema: 1):
   knee      width (N | \"all\" | null), verdict (FOUND | CENSORED | SERIAL |
             INSUFFICIENT), reason (PARALLELISM | CONTENTION | null),
             eff_threshold, censored_at, remeasure
-  mem       fit (per_worker | fixed_only | unmeasured), fixed_mb,
-            per_worker_mb, max_peak_mb
+  mem       fit (per_worker | fixed_only | unmeasured | failed), fixed_mb,
+            per_worker_mb, max_peak_mb, checks[], advice
   proposed  cpus, mem, mem_per_worker (memory never lowers proposed.cpus)
-  notes     Caveats (overthreading, nested nicely clamps, short memory runs)
+  notes     Caveats (overthreading, nested nicely clamps, flat/short memory)
+
+Exit codes:
+  0   All runs succeeded and memory fit succeeded (or was unmeasured)
+  1   A run failed, events were missing, or a ranged task's memory could not be fitted
+  64  Invalid CLI usage or flag values
 
 Example:
   nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
@@ -159,6 +165,8 @@ pub(crate) struct WidthReport {
     pub width: usize,
     pub valid: bool,
     pub invalid_reason: Option<InvalidReason>,
+    pub mem_valid: bool,
+    pub mem_invalid_reason: Option<InvalidReason>,
     pub noisy: bool,
     pub warning: Option<&'static str>,
     pub median_ms: Option<f64>,
@@ -215,8 +223,20 @@ pub(crate) struct KneeReport {
 pub(crate) enum MemFitKind {
     PerWorker,
     FixedOnly,
-    /// No run lasted long enough for the wrapper's memory sampler to see its peak.
+    /// No run (or fewer than 2 widths for a ranged task) lasted long enough for the wrapper's
+    /// memory sampler to see its peak.
     Unmeasured,
+    /// A ranged task had fewer than 2 memory-valid widths or failed its per-width envelope check.
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct MemWidthCheck {
+    pub width: usize,
+    pub peak_mb: u64,
+    pub required_mb: u64,
+    pub fitted_mb: u64,
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -225,6 +245,8 @@ pub(crate) struct MemReport {
     pub fixed_mb: u64,
     pub per_worker_mb: u64,
     pub max_peak_mb: u64,
+    pub checks: Vec<MemWidthCheck>,
+    pub advice: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -275,6 +297,23 @@ pub(crate) fn analyze(
             } else {
                 None
             };
+            // Outside load and unsampled runs qualify timings only; memory peaks barely move with
+            // host CPU load, so only run failures, short grants, nested clamps, and memory pressure
+            // disqualify a width for memory fitting.
+            let mem_invalid_reason = if runs.is_empty() || runs.iter().any(|r| r.exit != Some(0)) {
+                Some(InvalidReason::Failed)
+            } else if runs.iter().any(|r| r.granted.is_some_and(|g| g < width)) {
+                Some(InvalidReason::ShortGrant)
+            } else if runs
+                .iter()
+                .any(|r| r.nested_cpus_max.is_some_and(|n| n < width))
+            {
+                Some(InvalidReason::NestedClamp)
+            } else if runs.iter().any(|r| r.mem_pressure) {
+                Some(InvalidReason::MemPressure)
+            } else {
+                None
+            };
             let median_ms = median_duration_ms(&runs);
             let util = mean_util(&runs, width);
             let throttled_ratio = mean_throttled_ratio(&runs);
@@ -285,6 +324,8 @@ pub(crate) fn analyze(
                 width,
                 valid: invalid_reason.is_none(),
                 invalid_reason,
+                mem_valid: mem_invalid_reason.is_none(),
+                mem_invalid_reason,
                 noisy: false,
                 warning,
                 median_ms,
@@ -413,7 +454,7 @@ pub(crate) fn analyze(
         }
     };
 
-    let mem = fit_memory(&widths);
+    let (mem, mem_note) = fit_memory(&widths);
 
     // Memory never lowers the CPU top; the governor clamps by host memory at runtime.
     let proposed_cpus = match (knee.verdict, knee.width, knee.censored_at) {
@@ -435,12 +476,16 @@ pub(crate) fn analyze(
 
     let proposed = Proposed {
         cpus: proposed_cpus,
-        mem: (mem.fixed_mb > 0).then(|| format_size_mb(mem.fixed_mb)),
-        mem_per_worker: (mem.per_worker_mb > 0).then(|| format_size_mb(mem.per_worker_mb)),
+        mem: (mem.fit != MemFitKind::Failed && mem.fixed_mb > 0)
+            .then(|| format_size_mb(mem.fixed_mb)),
+        mem_per_worker: (mem.fit != MemFitKind::Failed && mem.per_worker_mb > 0)
+            .then(|| format_size_mb(mem.per_worker_mb)),
     };
 
     let mut notes = Vec::new();
-    if mem.fit == MemFitKind::Unmeasured {
+    if let Some(note) = mem_note {
+        notes.push(note);
+    } else if mem.fit == MemFitKind::Unmeasured {
         notes.push(format!(
             "no run lasted {MIN_MEM_EVIDENCE_MS} ms, too short for nicely to see its memory peak: no memory proposal; keep the current memory declaration"
         ));
@@ -474,54 +519,320 @@ pub(crate) fn analyze(
     }
 }
 
-/// Upper-envelope memory fit `peak_mb <= fixed + per_worker * w` with history's 25% headroom.
-fn fit_memory(widths: &[WidthReport]) -> MemReport {
-    let peak = |w: &WidthReport| {
-        w.runs
-            .iter()
-            .filter(|r| r.duration_ms >= MIN_MEM_EVIDENCE_MS)
-            .map(|r| r.peak_mb)
-            .max()
-    };
-    let valid_peaks: Vec<(usize, u64)> = widths
+fn width_mem_peak(w: &WidthReport) -> Option<u64> {
+    w.runs
         .iter()
-        .filter(|w| w.valid)
-        .filter_map(|w| Some((w.width, peak(w)?)))
-        .collect();
+        .filter(|r| r.duration_ms >= MIN_MEM_EVIDENCE_MS)
+        .map(|r| r.peak_mb)
+        .max()
+}
 
-    let max_peak_mb = if !valid_peaks.is_empty() {
-        valid_peaks.iter().map(|&(_, p)| p).max().unwrap_or(0)
-    } else {
-        match widths.iter().filter_map(peak).max() {
-            Some(p) => p,
-            None => {
-                return MemReport {
+fn verify_mem_fit(peaks: &[(usize, u64)], fixed_mb: u64, per_worker_mb: u64) -> Vec<MemWidthCheck> {
+    peaks
+        .iter()
+        .map(|&(width, peak_mb)| {
+            let required_mb = (peak_mb as f64 * HEADROOM).ceil() as u64;
+            let fitted_mb = fixed_mb.saturating_add(per_worker_mb.saturating_mul(width as u64));
+            let ok = (fitted_mb as f64) >= (peak_mb as f64) * HEADROOM;
+            MemWidthCheck {
+                width,
+                peak_mb,
+                required_mb,
+                fitted_mb,
+                ok,
+            }
+        })
+        .collect()
+}
+
+fn recommended_repeat(widths: &[WidthReport]) -> usize {
+    widths
+        .iter()
+        .map(|w| w.runs.len())
+        .max()
+        .unwrap_or(0)
+        .max(2)
+}
+
+fn describe_mem_invalid_width(w: &WidthReport) -> String {
+    match w.mem_invalid_reason {
+        Some(InvalidReason::Failed) => {
+            if w.runs.is_empty() {
+                format!("width {} produced no events", w.width)
+            } else {
+                let mut codes: Vec<i32> = w
+                    .runs
+                    .iter()
+                    .filter_map(|r| r.exit.filter(|&c| c != 0))
+                    .collect();
+                codes.sort_unstable();
+                codes.dedup();
+                match codes.as_slice() {
+                    [] => format!("width {} failed (no exit status)", w.width),
+                    [code] => format!("width {} failed (exit {code})", w.width),
+                    many => {
+                        let joined = many
+                            .iter()
+                            .map(|c| c.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("width {} failed (exits {joined})", w.width)
+                    }
+                }
+            }
+        }
+        Some(InvalidReason::ShortGrant) => {
+            if let Some(granted) = w.runs.iter().filter_map(|r| r.granted).min() {
+                format!(
+                    "width {} got short grant ({granted} < {} CPUs)",
+                    w.width, w.width
+                )
+            } else {
+                format!("width {} got short grant", w.width)
+            }
+        }
+        Some(InvalidReason::NestedClamp) => {
+            if let Some(nested) = w.runs.iter().filter_map(|r| r.nested_cpus_max).min() {
+                format!(
+                    "width {} was clamped by nested nicely ({nested} < {} CPUs)",
+                    w.width, w.width
+                )
+            } else {
+                format!("width {} was clamped by nested nicely", w.width)
+            }
+        }
+        Some(InvalidReason::MemPressure) => format!("width {} hit memory pressure", w.width),
+        _ => format!("width {} was unusable for memory", w.width),
+    }
+}
+
+fn format_width_list(widths: &[usize]) -> (&'static str, String) {
+    let mut uniq: Vec<usize> = widths.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let list = uniq
+        .iter()
+        .map(|w| w.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let noun = if uniq.len() == 1 { "width" } else { "widths" };
+    (noun, list)
+}
+
+fn format_rerun_advice(rerun_widths: &[usize], repeat: usize, reasons: &[String]) -> String {
+    let (noun, width_list) = format_width_list(rerun_widths);
+    format!(
+        "rerun {noun} {width_list} with --repeat {repeat}: {}",
+        reasons.join("; ")
+    )
+}
+
+fn format_unusable_advice(
+    rerun_widths: &[usize],
+    clamped_widths: &[usize],
+    repeat: usize,
+    reasons: &[String],
+) -> String {
+    match (rerun_widths.is_empty(), clamped_widths.is_empty()) {
+        (false, true) => format_rerun_advice(rerun_widths, repeat, reasons),
+        (true, false) => format!(
+            "bench the unwrapped inner command instead: {}",
+            reasons.join("; ")
+        ),
+        (false, false) => {
+            let (rerun_noun, rerun_list) = format_width_list(rerun_widths);
+            let (clamp_noun, clamp_list) = format_width_list(clamped_widths);
+            format!(
+                "rerun {rerun_noun} {rerun_list} with --repeat {repeat}, and bench the unwrapped inner command for clamped {clamp_noun} {clamp_list}: {}",
+                reasons.join("; ")
+            )
+        }
+        (true, true) => reasons.join("; "),
+    }
+}
+
+/// Upper-envelope memory fit `peak_mb <= fixed + per_worker * w` with history's 25% headroom.
+fn fit_memory(widths: &[WidthReport]) -> (MemReport, Option<String>) {
+    let distinct_widths: BTreeSet<usize> = widths.iter().map(|w| w.width).collect();
+    let is_ranged = distinct_widths.len() >= 2;
+
+    let mut valid_peaks_map: BTreeMap<usize, u64> = BTreeMap::new();
+    for w in widths.iter().filter(|w| w.mem_valid) {
+        if let Some(p) = width_mem_peak(w) {
+            valid_peaks_map
+                .entry(w.width)
+                .and_modify(|m| *m = (*m).max(p))
+                .or_insert(p);
+        }
+    }
+    let valid_peaks: Vec<(usize, u64)> = valid_peaks_map.into_iter().collect();
+
+    let any_evidence_max = widths.iter().filter_map(width_mem_peak).max();
+    let max_peak_mb = valid_peaks
+        .iter()
+        .map(|&(_, p)| p)
+        .max()
+        .or(any_evidence_max)
+        .unwrap_or(0);
+
+    if !is_ranged {
+        if any_evidence_max.is_none() {
+            return (
+                MemReport {
                     fit: MemFitKind::Unmeasured,
                     fixed_mb: 0,
                     per_worker_mb: 0,
                     max_peak_mb: 0,
-                };
-            }
+                    checks: Vec::new(),
+                    advice: None,
+                },
+                None,
+            );
         }
+        let fixed_mb = (max_peak_mb as f64 * HEADROOM).ceil() as u64;
+        let checks = verify_mem_fit(&valid_peaks, fixed_mb, 0);
+        return (
+            MemReport {
+                fit: MemFitKind::FixedOnly,
+                fixed_mb,
+                per_worker_mb: 0,
+                max_peak_mb,
+                checks,
+                advice: None,
+            },
+            None,
+        );
+    }
+
+    if valid_peaks.len() < 2 {
+        let unusable: Vec<&WidthReport> = widths.iter().filter(|w| !w.mem_valid).collect();
+        if any_evidence_max.is_none() || unusable.is_empty() {
+            let note = if valid_peaks.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "fewer than 2 widths lasted {MIN_MEM_EVIDENCE_MS} ms, too short for nicely to fit per-worker memory across widths: no memory proposal; keep the current memory declaration"
+                ))
+            };
+            return (
+                MemReport {
+                    fit: MemFitKind::Unmeasured,
+                    fixed_mb: 0,
+                    per_worker_mb: 0,
+                    max_peak_mb: if valid_peaks.is_empty() {
+                        0
+                    } else {
+                        max_peak_mb
+                    },
+                    checks: Vec::new(),
+                    advice: None,
+                },
+                note,
+            );
+        }
+
+        let rerun_widths: Vec<usize> = unusable
+            .iter()
+            .filter(|w| w.mem_invalid_reason != Some(InvalidReason::NestedClamp))
+            .map(|w| w.width)
+            .collect();
+        let clamped_widths: Vec<usize> = unusable
+            .iter()
+            .filter(|w| w.mem_invalid_reason == Some(InvalidReason::NestedClamp))
+            .map(|w| w.width)
+            .collect();
+        let mut reasons: Vec<String> = unusable
+            .iter()
+            .map(|w| describe_mem_invalid_width(w))
+            .collect();
+        for w in widths
+            .iter()
+            .filter(|w| w.mem_valid && width_mem_peak(w).is_none())
+        {
+            reasons.push(format!(
+                "width {} ran under {MIN_MEM_EVIDENCE_MS} ms (no memory evidence)",
+                w.width
+            ));
+        }
+        let advice = format_unusable_advice(
+            &rerun_widths,
+            &clamped_widths,
+            recommended_repeat(widths),
+            &reasons,
+        );
+        return (
+            MemReport {
+                fit: MemFitKind::Failed,
+                fixed_mb: 0,
+                per_worker_mb: 0,
+                max_peak_mb,
+                checks: Vec::new(),
+                advice: Some(advice),
+            },
+            None,
+        );
+    }
+
+    let (fixed_raw, per_worker_raw) =
+        fit_upper_envelope(&valid_peaks).expect("valid_peaks has at least two distinct widths");
+
+    let (fit, fixed_mb, per_worker_mb, flat_note) = if per_worker_raw > 0.0 {
+        (
+            MemFitKind::PerWorker,
+            (fixed_raw * HEADROOM).ceil() as u64,
+            (per_worker_raw * HEADROOM).ceil() as u64,
+            None,
+        )
+    } else {
+        (
+            MemFitKind::FixedOnly,
+            (max_peak_mb as f64 * HEADROOM).ceil() as u64,
+            0,
+            Some(
+                "memory peaks were flat across widths (per-worker slope is 0); using fixed_only fit"
+                    .to_string(),
+            ),
+        )
     };
 
-    if let Some((fixed_raw, per_worker_raw)) = fit_upper_envelope(&valid_peaks)
-        && per_worker_raw > 0.0
-    {
-        return MemReport {
-            fit: MemFitKind::PerWorker,
-            fixed_mb: (fixed_raw * HEADROOM).ceil() as u64,
-            per_worker_mb: (per_worker_raw * HEADROOM).ceil() as u64,
-            max_peak_mb,
-        };
+    let checks = verify_mem_fit(&valid_peaks, fixed_mb, per_worker_mb);
+    let failed_checks: Vec<&MemWidthCheck> = checks.iter().filter(|c| !c.ok).collect();
+    if !failed_checks.is_empty() {
+        let rerun_widths: Vec<usize> = failed_checks.iter().map(|c| c.width).collect();
+        let reasons: Vec<String> = failed_checks
+            .iter()
+            .map(|c| {
+                format!(
+                    "width {} exceeded fit ({}M < {}M required for {}M peak)",
+                    c.width, c.fitted_mb, c.required_mb, c.peak_mb
+                )
+            })
+            .collect();
+        let advice = format_rerun_advice(&rerun_widths, recommended_repeat(widths), &reasons);
+        return (
+            MemReport {
+                fit: MemFitKind::Failed,
+                fixed_mb,
+                per_worker_mb,
+                max_peak_mb,
+                checks,
+                advice: Some(advice),
+            },
+            None,
+        );
     }
 
-    MemReport {
-        fit: MemFitKind::FixedOnly,
-        fixed_mb: (max_peak_mb as f64 * HEADROOM).ceil() as u64,
-        per_worker_mb: 0,
-        max_peak_mb,
-    }
+    (
+        MemReport {
+            fit,
+            fixed_mb,
+            per_worker_mb,
+            max_peak_mb,
+            checks,
+            advice: None,
+        },
+        flat_note,
+    )
 }
 
 fn median_u64(values: &[u64]) -> Option<f64> {
@@ -1238,6 +1549,9 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
     for summary in summarize_widths(&analysis.widths) {
         eprintln!("{}", format_width_summary(&summary));
     }
+    if let Some(ref advice) = analysis.mem.advice {
+        eprintln!("nicely bench: cannot fit memory: {advice}");
+    }
 
     let report = BenchReport {
         schema: 1,
@@ -1263,7 +1577,8 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
         .widths
         .iter()
         .any(|w| w.runs.iter().any(|r| r.exit != Some(0)));
-    if any_failed || missing || event_failed {
+    let mem_fit_failed = report.mem.fit == MemFitKind::Failed;
+    if any_failed || missing || event_failed || mem_fit_failed {
         1
     } else {
         0
@@ -1989,5 +2304,523 @@ mod tests {
         assert_eq!(joined[1].0, 4);
         assert_eq!(joined[1].1[0].wait_ms, 215_000);
         assert_eq!(joined[1].1[0].duration_ms, 3_700);
+    }
+
+    fn report_json(analysis: Analysis, machine_cpus: usize) -> serde_json::Value {
+        let report = BenchReport {
+            schema: 1,
+            key: "suite:e2e".into(),
+            label: "bench-suite_e2e-1700000000".into(),
+            cmd: vec!["e2e-runner".into(), "--workers={cpus}".into()],
+            host: HostInfo {
+                name: "bench-host".into(),
+                cpus: machine_cpus,
+                mem_mb: 36864,
+                version: "0.8.21".into(),
+            },
+            widths: analysis.widths,
+            knee: analysis.knee,
+            mem: analysis.mem,
+            proposed: analysis.proposed,
+            notes: analysis.notes,
+        };
+        serde_json::to_value(&report).unwrap()
+    }
+
+    fn parse_fixture_inputs(v: &serde_json::Value) -> (usize, f64, Vec<(usize, Vec<RunRecord>)>) {
+        let machine_cpus = v["host"]["cpus"].as_u64().unwrap() as usize;
+        let eff_threshold = v["knee"]["eff_threshold"].as_f64().unwrap();
+        let inputs = v["widths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                let width = w["width"].as_u64().unwrap() as usize;
+                let runs = w["runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| RunRecord {
+                        duration_ms: r["duration_ms"].as_u64().unwrap(),
+                        wait_ms: r["wait_ms"].as_u64().unwrap(),
+                        cpu_ms: r["cpu_ms"].as_u64(),
+                        peak_mb: r["peak_mb"].as_u64().unwrap(),
+                        peak_mc: r["peak_mc"].as_u64(),
+                        exit: r["exit"].as_i64().map(|x| x as i32),
+                        cpus_outside_max: r["cpus_outside_max"].as_f64().unwrap(),
+                        cpus_outside_mean: r["cpus_outside_mean"].as_f64().unwrap(),
+                        mem_pressure: r["mem_pressure"].as_bool().unwrap(),
+                        samples: r["samples"].as_u64().unwrap() as usize,
+                        granted: r["granted"].as_u64().map(|x| x as usize),
+                        nested_cpus_max: r["nested_cpus_max"].as_u64().map(|x| x as usize),
+                        throttled_usec: r["throttled_usec"].as_u64(),
+                        throttled_ratio: r["throttled_ratio"].as_f64(),
+                    })
+                    .collect();
+                (width, runs)
+            })
+            .collect();
+        (machine_cpus, eff_threshold, inputs)
+    }
+
+    #[test]
+    fn real_outside_load_fixtures_fit_per_worker_memory_while_keeping_timing_invalid() {
+        let fixtures = [
+            ("e2e_1", include_str!("../tests/fixtures/bench/e2e_1.json")),
+            ("e2e_2", include_str!("../tests/fixtures/bench/e2e_2.json")),
+            ("e2e_3", include_str!("../tests/fixtures/bench/e2e_3.json")),
+            ("e2e_4", include_str!("../tests/fixtures/bench/e2e_4.json")),
+            ("e2e_5", include_str!("../tests/fixtures/bench/e2e_5.json")),
+        ];
+
+        for (name, raw) in fixtures {
+            let orig: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let (machine_cpus, eff_threshold, inputs) = parse_fixture_inputs(&orig);
+            let old_fixed_mb = orig["mem"]["fixed_mb"].as_u64().unwrap();
+
+            let analysis = analyze(&inputs, machine_cpus, eff_threshold, None);
+            let v = report_json(analysis, machine_cpus);
+
+            // Timing validity stays disqualified by outside_load.
+            let widths = v["widths"].as_array().unwrap();
+            assert_eq!(widths.len(), 3, "{name}: expected 3 widths");
+            for w in widths {
+                assert_eq!(w["valid"], false, "{name}: timing valid should stay false");
+                assert_eq!(
+                    w["invalid_reason"], "outside_load",
+                    "{name}: timing invalid_reason should stay outside_load"
+                );
+                assert_eq!(
+                    w["mem_valid"], true,
+                    "{name}: outside_load must not disqualify memory: {w}"
+                );
+                assert!(
+                    w["mem_invalid_reason"].is_null(),
+                    "{name}: mem_invalid_reason should be null: {w}"
+                );
+            }
+            assert_eq!(v["knee"]["verdict"], "INSUFFICIENT", "{name}");
+            assert!(v["proposed"]["cpus"].is_null(), "{name}");
+
+            // Memory now gets a base + per-worker fit.
+            assert_eq!(v["mem"]["fit"], "per_worker", "{name}: {v}");
+            let fixed_mb = v["mem"]["fixed_mb"].as_u64().unwrap();
+            let per_worker_mb = v["mem"]["per_worker_mb"].as_u64().unwrap();
+            assert!(
+                per_worker_mb > 0,
+                "{name}: expected positive per_worker_mb: {}",
+                v["mem"]
+            );
+            assert!(
+                v["proposed"]["mem_per_worker"].is_string(),
+                "{name}: expected proposed.mem_per_worker: {}",
+                v["proposed"]
+            );
+            assert!(
+                fixed_mb + per_worker_mb < old_fixed_mb,
+                "{name}: width-1 booking ({}) should be tighter than old fixed_only ({old_fixed_mb})",
+                fixed_mb + per_worker_mb
+            );
+            assert!(v["mem"]["advice"].is_null(), "{name}: unexpected advice");
+
+            // Per-width envelope checks hold at widths 1, 3, and 6.
+            let checks = v["mem"]["checks"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name}: missing mem.checks: {}", v["mem"]));
+            let checked_widths: Vec<u64> = checks
+                .iter()
+                .map(|c| c["width"].as_u64().unwrap())
+                .collect();
+            assert_eq!(checked_widths, vec![1, 3, 6], "{name}: {checks:?}");
+            for (c, (w, runs)) in checks.iter().zip(&inputs) {
+                let peak = runs.iter().map(|r| r.peak_mb).max().unwrap();
+                let fitted = fixed_mb + per_worker_mb * (*w as u64);
+                assert_eq!(c["ok"], true, "{name}: check failed at width {w}: {c}");
+                assert_eq!(c["peak_mb"], peak, "{name}: {c}");
+                assert_eq!(c["fitted_mb"], fitted, "{name}: {c}");
+                assert!(
+                    (fitted as f64) >= (peak as f64) * HEADROOM,
+                    "{name}: fit {fitted} < peak {peak} * {HEADROOM} at width {w}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memory_validity_ignores_outside_load_and_unsampled_but_rejects_memory_disqualifiers() {
+        let mut outside = ok_run(1000, Some(900), 300);
+        outside.cpus_outside_max = 4.0;
+        let mut unsampled = ok_run(1000, Some(900), 500);
+        unsampled.samples = 0;
+
+        // Outside load + unsampled still yield a per_worker memory fit while timing is invalid.
+        let a = analyze(&[(1, vec![outside]), (3, vec![unsampled])], 8, 0.5, None);
+        let v = report_json(a, 8);
+        assert_eq!(v["widths"][0]["valid"], false);
+        assert_eq!(v["widths"][0]["invalid_reason"], "outside_load");
+        assert_eq!(v["widths"][0]["mem_valid"], true);
+        assert!(v["widths"][0]["mem_invalid_reason"].is_null());
+        assert_eq!(v["widths"][1]["valid"], false);
+        assert_eq!(v["widths"][1]["invalid_reason"], "unsampled");
+        assert_eq!(v["widths"][1]["mem_valid"], true);
+        assert!(v["widths"][1]["mem_invalid_reason"].is_null());
+        assert_eq!(v["mem"]["fit"], "per_worker");
+        assert!(v["mem"]["per_worker_mb"].as_u64().unwrap() > 0);
+
+        // Failed, short_grant, nested_clamp, and mem_pressure all disqualify memory too.
+        let mut failed = ok_run(1000, Some(900), 300);
+        failed.exit = Some(2);
+        let mut short = ok_run(1000, Some(900), 400);
+        short.granted = Some(1);
+        let mut nested = ok_run(1000, Some(900), 500);
+        nested.nested_cpus_max = Some(2);
+        let mut pressure = ok_run(1000, Some(900), 600);
+        pressure.mem_pressure = true;
+
+        let b = analyze(
+            &[
+                (1, vec![failed]),
+                (2, vec![short]),
+                (4, vec![nested]),
+                (6, vec![pressure]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        let bv = report_json(b, 8);
+        let expected = [
+            (0, "failed"),
+            (1, "short_grant"),
+            (2, "nested_clamp"),
+            (3, "mem_pressure"),
+        ];
+        for (idx, reason) in expected {
+            assert_eq!(bv["widths"][idx]["mem_valid"], false);
+            assert_eq!(bv["widths"][idx]["mem_invalid_reason"], reason);
+        }
+    }
+
+    #[derive(Debug)]
+    struct ParsedAdvice<'a> {
+        header: &'a str,
+        rerun_widths: Option<Vec<usize>>,
+        repeat: Option<usize>,
+        reason_widths: Vec<usize>,
+    }
+
+    fn parse_advice(advice: &str) -> ParsedAdvice<'_> {
+        let (header, details) = advice
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("expected '<action>: <reasons>' advice: {advice}"));
+        let rerun_widths = header
+            .strip_prefix("rerun widths ")
+            .or_else(|| header.strip_prefix("rerun width "))
+            .map(|rest| {
+                let token = rest.split_whitespace().next().unwrap();
+                token
+                    .split(',')
+                    .map(|w| w.parse::<usize>().unwrap())
+                    .collect::<Vec<_>>()
+            });
+        let repeat = header.split_once("--repeat ").map(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_digit())
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        });
+        let reason_widths = details
+            .split("; ")
+            .map(|clause| {
+                let rest = clause
+                    .strip_prefix("width ")
+                    .unwrap_or_else(|| panic!("reason clause must name its width: {clause:?}"));
+                let w = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                assert!(
+                    rest.split_whitespace().count() >= 2,
+                    "reason clause must explain why width {w} was unusable: {clause:?}"
+                );
+                w
+            })
+            .collect();
+        ParsedAdvice {
+            header,
+            rerun_widths,
+            repeat,
+            reason_widths,
+        }
+    }
+
+    #[test]
+    fn ranged_task_with_only_one_memory_valid_width_fails_with_rerun_advice() {
+        let mut failed = ok_run(1000, Some(900), 500);
+        failed.exit = Some(1);
+        let mut pressure = ok_run(1000, Some(900), 900);
+        pressure.mem_pressure = true;
+
+        let a = analyze(
+            &[
+                (1, vec![ok_run(1000, Some(900), 300)]),
+                (3, vec![failed]),
+                (6, vec![pressure]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        let v = report_json(a, 8);
+        assert_eq!(v["widths"][0]["mem_valid"], true);
+        assert_eq!(v["widths"][1]["mem_valid"], false);
+        assert_eq!(v["widths"][1]["mem_invalid_reason"], "failed");
+        assert_eq!(v["widths"][2]["mem_valid"], false);
+        assert_eq!(v["widths"][2]["mem_invalid_reason"], "mem_pressure");
+
+        assert_eq!(v["mem"]["fit"], "failed");
+        assert!(v["proposed"]["mem"].is_null());
+        assert!(v["proposed"]["mem_per_worker"].is_null());
+
+        let advice = v["mem"]["advice"]
+            .as_str()
+            .expect("expected rerun advice string in mem.advice");
+        let parsed = parse_advice(advice);
+        let unusable_widths: Vec<usize> = v["widths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["mem_valid"] == false)
+            .map(|w| w["width"].as_u64().unwrap() as usize)
+            .collect();
+        assert_eq!(parsed.rerun_widths, Some(unusable_widths.clone()));
+        assert_eq!(parsed.repeat, Some(2));
+        assert_eq!(parsed.reason_widths, unusable_widths);
+    }
+
+    #[test]
+    fn flat_peaks_ranged_task_keeps_fixed_only_with_note_and_passing_checks() {
+        let a = analyze(
+            &[
+                (1, vec![ok_run(1000, Some(900), 400)]),
+                (3, vec![ok_run(500, Some(950), 400)]),
+                (6, vec![ok_run(450, Some(1000), 400)]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        let v = report_json(a, 8);
+        assert_eq!(v["mem"]["fit"], "fixed_only");
+        assert_eq!(v["mem"]["per_worker_mb"], 0);
+        assert!(v["mem"]["fixed_mb"].as_u64().unwrap() >= 500);
+        assert!(v["mem"]["advice"].is_null());
+
+        let checks = v["mem"]["checks"].as_array().expect("mem.checks array");
+        assert_eq!(checks.len(), 3);
+        assert!(checks.iter().all(|c| c["ok"] == true));
+
+        let notes = v["notes"].as_array().unwrap();
+        assert!(
+            notes
+                .iter()
+                .filter_map(|n| n.as_str())
+                .any(|n| n.to_lowercase().contains("flat")),
+            "expected a note explaining flat peaks: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn fixed_width_task_keeps_fixed_only_without_flat_peaks_note() {
+        let a = analyze(&[(1, vec![ok_run(1000, Some(900), 400)])], 8, 0.5, None);
+        let v = report_json(a, 8);
+        assert_eq!(v["mem"]["fit"], "fixed_only");
+        assert_eq!(v["mem"]["per_worker_mb"], 0);
+        assert!(v["mem"]["fixed_mb"].as_u64().unwrap() >= 500);
+        assert!(v["mem"]["advice"].is_null());
+
+        let checks = v["mem"]["checks"].as_array().expect("mem.checks array");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0]["width"], 1);
+        assert_eq!(checks[0]["ok"], true);
+
+        let notes = v["notes"].as_array().unwrap();
+        assert!(
+            !notes
+                .iter()
+                .filter_map(|n| n.as_str())
+                .any(|n| n.to_lowercase().contains("flat")),
+            "fixed-width task should not get a flat-peaks note: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn bench_report_json_does_not_remove_existing_fields() {
+        fn assert_keys_preserved(old: &serde_json::Value, new: &serde_json::Value, path: &str) {
+            if let (Some(old_obj), Some(new_obj)) = (old.as_object(), new.as_object()) {
+                for (k, old_val) in old_obj {
+                    let child_path = format!("{path}.{k}");
+                    let new_val = new_obj.get(k).unwrap_or_else(|| {
+                        panic!("existing JSON field removed: {child_path}");
+                    });
+                    assert_keys_preserved(old_val, new_val, &child_path);
+                }
+            } else if let (Some(old_arr), Some(new_arr)) = (old.as_array(), new.as_array()) {
+                assert_eq!(
+                    new_arr.len(),
+                    old_arr.len(),
+                    "array length mismatch at {path}"
+                );
+                for (idx, (old_el, new_el)) in old_arr.iter().zip(new_arr).enumerate() {
+                    assert_keys_preserved(old_el, new_el, &format!("{path}[{idx}]"));
+                }
+            }
+        }
+
+        for raw in [
+            include_str!("../tests/fixtures/bench/e2e_1.json"),
+            include_str!("../tests/fixtures/bench/e2e_2.json"),
+            include_str!("../tests/fixtures/bench/e2e_3.json"),
+            include_str!("../tests/fixtures/bench/e2e_4.json"),
+            include_str!("../tests/fixtures/bench/e2e_5.json"),
+        ] {
+            let orig: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let (machine_cpus, eff_threshold, inputs) = parse_fixture_inputs(&orig);
+            let analysis = analyze(&inputs, machine_cpus, eff_threshold, None);
+            let new_v = report_json(analysis, machine_cpus);
+            assert_keys_preserved(&orig, &new_v, "$");
+        }
+    }
+
+    #[test]
+    fn verify_mem_fit_flags_underfitting_widths_against_headroom() {
+        let peaks = [(1, 1000), (3, 2000), (6, 4000)];
+        // Deliberately under-sized fit: covers w=1 (1300 >= 1250) and w=3 (2500 >= 2500),
+        // but violates w=6 (4300 < 5000 required for 4000M * 1.25).
+        let checks = verify_mem_fit(&peaks, 700, 600);
+        assert_eq!(checks.len(), 3);
+        assert!(checks[0].ok);
+        assert_eq!(checks[0].fitted_mb, 1300);
+        assert_eq!(checks[0].required_mb, 1250);
+        assert!(checks[1].ok);
+        assert_eq!(checks[1].fitted_mb, 2500);
+        assert_eq!(checks[1].required_mb, 2500);
+        assert!(!checks[2].ok);
+        assert_eq!(checks[2].fitted_mb, 4300);
+        assert_eq!(checks[2].required_mb, 5000);
+    }
+
+    #[test]
+    fn nested_clamp_advice_directs_unwrapping_instead_of_rerunning() {
+        // Pure nested_clamp: should not suggest rerunning the clamped widths.
+        let mut clamped = ok_run(1000, Some(900), 600);
+        clamped.nested_cpus_max = Some(2);
+        let pure = analyze(
+            &[
+                (1, vec![ok_run(1000, Some(900), 300)]),
+                (4, vec![clamped.clone()]),
+                (6, vec![clamped.clone()]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        assert_eq!(pure.mem.fit, MemFitKind::Failed);
+        let pure_advice = pure.mem.advice.as_deref().expect("expected advice");
+        let pure_parsed = parse_advice(pure_advice);
+        assert_eq!(
+            pure_parsed.rerun_widths, None,
+            "nested_clamp widths must not be listed to rerun: {pure_advice}"
+        );
+        assert_eq!(pure_parsed.repeat, None);
+        assert!(
+            pure_parsed.header.contains("unwrapped"),
+            "advice must tell caller to bench the unwrapped inner command: {pure_advice}"
+        );
+        assert_eq!(pure_parsed.reason_widths, vec![4, 6]);
+
+        // Mixed short_grant + nested_clamp with 3 runs per width: only width 4 is listed to rerun
+        // with --repeat 3, while width 6 directs unwrapping and both appear in per-width reasons.
+        let mut short = ok_run(1000, Some(900), 500);
+        short.granted = Some(2);
+        let mut nested = ok_run(1000, Some(900), 600);
+        nested.nested_cpus_max = Some(3);
+        let mixed = analyze(
+            &[
+                (1, vec![ok_run(1000, Some(900), 300); 3]),
+                (4, vec![short; 3]),
+                (6, vec![nested; 3]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        assert_eq!(mixed.mem.fit, MemFitKind::Failed);
+        let mixed_advice = mixed.mem.advice.as_deref().expect("expected advice");
+        let mixed_parsed = parse_advice(mixed_advice);
+        assert_eq!(
+            mixed_parsed.rerun_widths,
+            Some(vec![4]),
+            "only rerunnable width 4 should be in rerun list: {mixed_advice}"
+        );
+        assert_eq!(mixed_parsed.repeat, Some(3));
+        assert!(
+            mixed_parsed.header.contains("unwrapped"),
+            "mixed advice must still direct unwrapping for nested_clamp: {mixed_advice}"
+        );
+        assert_eq!(mixed_parsed.reason_widths, vec![4, 6]);
+    }
+
+    #[test]
+    fn ranged_task_with_only_one_long_enough_width_is_unmeasured_not_fixed_only() {
+        let a = analyze(
+            &[
+                (1, vec![ok_run(500, Some(450), 300)]),
+                (2, vec![ok_run(150, Some(250), 1)]),
+                (4, vec![ok_run(120, Some(250), 1)]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        assert_eq!(a.mem.fit, MemFitKind::Unmeasured);
+        assert!(a.mem.advice.is_none());
+        assert!(a.proposed.mem.is_none());
+        assert!(a.proposed.mem_per_worker.is_none());
+        assert!(a.notes.iter().any(|n| n.contains("fewer than 2 widths")));
+    }
+
+    #[test]
+    fn sub_400ms_ranged_task_stays_unmeasured_even_with_short_grant_or_pressure() {
+        let mut pressure = ok_run(150, Some(140), 1);
+        pressure.mem_pressure = true;
+        let mut short = ok_run(150, Some(140), 1);
+        short.granted = Some(2);
+
+        let a = analyze(
+            &[
+                (1, vec![ok_run(150, Some(140), 1)]),
+                (2, vec![pressure]),
+                (4, vec![short]),
+            ],
+            8,
+            0.5,
+            None,
+        );
+        assert_eq!(
+            a.widths[1].mem_invalid_reason,
+            Some(InvalidReason::MemPressure)
+        );
+        assert_eq!(
+            a.widths[2].mem_invalid_reason,
+            Some(InvalidReason::ShortGrant)
+        );
+        assert_eq!(a.mem.fit, MemFitKind::Unmeasured);
+        assert!(a.mem.advice.is_none());
+        assert!(a.proposed.mem.is_none());
+        assert!(a.proposed.mem_per_worker.is_none());
     }
 }
