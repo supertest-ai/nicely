@@ -591,6 +591,10 @@ mod tests {
             min("--provisional", prov_ver)
         );
         assert_eq!(
+            required(&["--probe-json", "--", "echo"]),
+            min("--probe-json", prov_ver)
+        );
+        assert_eq!(
             required(&[
                 "--off-cpus",
                 "2",

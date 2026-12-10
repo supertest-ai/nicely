@@ -147,7 +147,7 @@ pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) ->
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] [--provisional] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -285,6 +285,9 @@ struct TaskOptions {
     /// no history and prints a one-run advisory sizing proposal on stderr at exit.
     #[arg(long)]
     provisional: bool,
+    /// Emits the one-run advisory sizing proposal as a single compact JSON line on stderr.
+    #[arg(long)]
+    probe_json: bool,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -308,6 +311,7 @@ impl TaskOptions {
             key: _,
             unmeasured,
             provisional,
+            probe_json,
             command: _,
         } = self;
         let flags = [
@@ -319,6 +323,7 @@ impl TaskOptions {
                 "--container-mem-per-worker",
                 CONTAINER_MEM_PER_WORKER_MIN_VERSION,
             ),
+            (*probe_json, "--probe-json", PROVISIONAL_MIN_VERSION),
             (*provisional, "--provisional", PROVISIONAL_MIN_VERSION),
         ];
         flags
@@ -394,6 +399,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     let unmeasured = options.unmeasured;
     let provisional = options.provisional;
+    let probe_json =
+        options.probe_json || std::env::var("NICELY_PROBE_JSON").as_deref() == Ok("1");
+    let any_sizing_declared = options.cpus.is_some()
+        || options.mem_fixed.is_some()
+        || options.mem_per_worker.is_some()
+        || options.container_mem.is_some()
+        || options.container_mem_per_worker.is_some();
     if provisional && options.cpus.is_none() {
         let (pmin, pmax) = PROVISIONAL_DEFAULT_CPUS.resolve(machine_cpus);
         want.cpu_min = pmin;
@@ -425,6 +437,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         hist.iter().filter(|r| !r.unmeasured).copied().collect()
     };
+    let had_measured_history = !measured.is_empty();
+    let hist_cap = history::cap(&measured);
     let declared = want;
     let hist_mb;
     (want, hist_mb) = sized(want, &measured, container_mem_declared);
@@ -844,10 +858,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     };
     let reaped_before = reaped_peak_mb();
     let reaped_cpu_before = reaped_cpu_ms();
+    let run_start_wall_ms = now_ms() as u64;
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
     let (mut rc, stopped) = supervise(c, watch, |line| up.send(line));
     let dur_ms = started.elapsed().as_millis() as u64;
+    let run_end_wall_ms = now_ms() as u64;
     // Before this wrapper reaps any child of its own (systemctl, below).
     let reaped_cpu = reaped_cpu_ms().saturating_sub(reaped_cpu_before);
     // Nested wrappers have exited with the task: let their records go up before this one closes.
@@ -970,6 +986,48 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             daemon_shared,
         },
     );
+    if crate::probe::should_probe(
+        provisional,
+        unmeasured,
+        any_sizing_declared,
+        had_measured_history,
+    ) {
+        let platform = if cfg!(target_os = "macos") {
+            crate::probe::ProbePlatform::MacOs
+        } else if sliced {
+            crate::probe::ProbePlatform::LinuxSliced
+        } else {
+            crate::probe::ProbePlatform::LinuxUnsliced
+        };
+        let requested_cpus_max = hist_cap.map_or(want.cpu_max, |c| {
+            want.cpu_max.min((c.ceil() as usize).max(want.cpu_min))
+        });
+        let (outside_cores, mem_pressure) =
+            crate::probe::recent_sample_load(&crate::state_dir(), run_start_wall_ms, run_end_wall_ms);
+        let proposal = crate::probe::evaluate(&crate::probe::ProbeInput {
+            key,
+            cmd: cmd.clone(),
+            platform,
+            machine_cpus,
+            requested_cpus_max,
+            granted_cpus: grant.cpus,
+            dur_ms,
+            cpu_ms,
+            peak_mc,
+            slice_peak_mb: peak,
+            scope_peak_mb: if sliced { scope_peak_mb } else { peak },
+            throttled_usec: throttled_seen
+                .load(Relaxed)
+                .then(|| throttled_usec.load(Relaxed)),
+            outside_cores,
+            mem_pressure,
+        });
+        if probe_json {
+            eprintln!("{}", proposal.format_json());
+        } else {
+            eprintln!("{}", proposal.format_text());
+        }
+    }
     rc
 }
 
