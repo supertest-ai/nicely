@@ -117,10 +117,14 @@ To adopt an existing repository's tasks (mise, Make, moon, `package.json`, or sh
 pick flags consistently, see the bundled agent skill
 [skills/configuring-tasks](skills/configuring-tasks/SKILL.md).
 
-## Sizing a task with `nicely bench`
+## Sizing a task
 
-To pick portable `--cpus`, `--mem`, and `--mem-per-worker` declarations without guessing, sweep a
-task across widths with `nicely bench`:
+For the full day-one-to-refinement sizing workflow — starting without declared memory, reading the
+one-run `--provisional` probe, letting history size tasks, deciding when to declare memory, and
+tuning from telemetry — see [Sizing Tasks](docs/sizing.md).
+
+When you need a measured scaling curve and base + per-worker memory split for a ranged task, sweep
+widths with `nicely bench`:
 
 ```sh
 nicely bench --key api:test -- cargo test -j {cpus} -- --test-threads={cpus}
@@ -319,6 +323,7 @@ flowchart LR
 
 | Guide | What you will find |
 |---|---|
+| [Sizing Tasks](docs/sizing.md) | Ordered workflow for task authors: day-one leaf wrapping and `--provisional`, letting history size tasks, when to declare memory, when to run `nicely bench`, picking CPU knees, refining from telemetry, and container/build caveats. |
 | [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely bench`/`top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
 | [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, 0.6.0 fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
 | [Governing Containers](docs/containers.md) | Client integration guide for container workloads: Linux task slices, `NICELY_CONTAINER_ARGS` and `NICELY_CGROUP_PARENT`, `--container-mem` / `--container-mem-per-worker`, macOS Docker VM budgets, platform enforcement, known gaps, and sizing. |

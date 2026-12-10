@@ -5,10 +5,14 @@ description: Put nicely in front of heavy build, test, lint, type-check and inst
 
 # Configuring tasks for nicely
 
-nicely governs a command through the line in front of it. The task syntax is not yet frozen:
-until a declared stabilisation point, a release may break a line when needed to get the API right
-(listed under **Breaking** in the release notes with the first enforcing version); after
-stabilisation, it becomes additive-only (see
+nicely governs a command through the line in front of it. For the full day-one-to-refinement sizing
+workflow (history sizing, when to declare memory, when to bench, picking CPU knees, and refining
+from telemetry), see
+[docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md).
+
+The task syntax is not yet frozen: until a declared stabilisation point, a release may break a line
+when needed to get the API right (listed under **Breaking** in the release notes with the first
+enforcing version); after stabilisation, it becomes additive-only (see
 [CONTRIBUTING.md](https://github.com/supertest-ai/nicely/blob/main/CONTRIBUTING.md#the-compatibility-rule)):
 
 ```
@@ -22,23 +26,29 @@ nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem 
   compound command, give it one: `-- sh -c 'a -j{cpus} && b'`.
 - With governing off (`NICELY` set and not `1`, or unset with no `govern = true` in
   `~/.config/nicely/config.toml`), nicely becomes CMD (same pid, signals and exit code) with `{cpus}`
-  = the top of `--cpus`, capped at the CPUs available, and `{mem}` = `--mem` + that width ×
-  `--mem-per-worker`. The line is safe to commit for machines that don't govern, and its top is the
-  task's width there.
-- Sizes: `450M`, `1.5G`, `1024K`, or plain MB. `--cpus` takes whole CPUs only (`1`, `4`, `2..8`,
-  `1..`, `1..all`). Open-ended `A..` and `A..all` resolve their ceiling to the machine's available
-  CPUs (at least `A`, matching `A..A`). A bad line prints nicely's usage and exits 64 without
-  running anything.
+  = the top of `--cpus` (or `--off-cpus`), capped at available CPUs, and `{mem}` = `--mem` + that
+  width × `--mem-per-worker`. The line is safe to commit for machines that don't govern.
+- Sizes: `450M`, `1.5G`, `1024K`, or plain MB. `--cpus` takes whole CPUs only (`1`, `4`, `1..8`,
+  `1..`, `1..all`). Open-ended `A..` and `A..all` resolve their ceiling to available CPUs (at least
+  `A`). A bad line prints nicely's usage and exits `64` without running anything.
+- **Breaking changes to watch:**
+  - **≥ `0.8.24`:** Repeating any value flag (`--cpus`, `--mem`, `--mem-per-worker`,
+    `--container-mem`, `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`, including
+    `=` forms) exits `64`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`) remain
+    idempotent.
+  - **≥ `0.8.25`:** `nicely bench` exits `1` when a ranged sweep cannot verify a memory fit
+    (`mem.fit: "failed"`, `mem.advice` on stderr and in JSON).
 
 ## One-off commands
 
-The short shared-machine policy is available with `nicely agent print`. Use the examples and
-worker flags below when deciding how to wrap a heavy command once.
+The short shared-machine policy is available with `nicely agent print`. Wrap the heavy leaf once
+with floor `1` and leave memory undeclared by default so history sizes it (declare memory only when
+needed; see [Choosing memory](#choosing-memory)):
 
 ```sh
-nicely --cpus 1..8 --mem-per-worker 500M --key nicely:test -- cargo test -j {cpus} -- --test-threads={cpus}
-nicely --cpus 1..8 --mem-per-worker 250M --key api:test -- pytest -n {cpus}
-nicely --cpus 1 --mem 1G --key web:typecheck -- tsc --noEmit
+nicely --cpus 1..8 --key app:test -- cargo test -j {cpus} -- --test-threads={cpus}
+nicely --cpus 1..8 --key api:test -- pytest -n {cpus}
+nicely --cpus 1 --key web:typecheck -- tsc --noEmit
 nicely --cpus 1..4 --mem 1G --container-mem 2G --key api:integration -- pytest -n {cpus} tests/integration
 nicely --cpus 1..12 --mem 500M --container-mem 1G --container-mem-per-worker 750M --key web:e2e -- playwright test --workers={cpus}
 ```
@@ -55,41 +65,38 @@ nicely --cpus 1..12 --mem 500M --container-mem 1G --container-mem-per-worker 750
 | `tsc`, `webpack`, `vite build`, `npm ci`, `pip install`, `uv sync` | none: `--cpus 1` |
 
 Replace a worker count the command already passes (`-n auto`, `-j8`) with the knob. Light commands
-such as `git`, `rg`, and small formatter runs stay unwrapped. Check for a compile or
-worker fan-out even when running a single test. Running an
-unwrapped entrypoint (`mise run test`) is the same case, but it can only use `{cpus}` if it takes
-a worker count you can pass; otherwise declare the width it spawns on its own, and point out the
-missing wrap rather than editing the entrypoint unasked.
+such as `git`, `rg`, and small formatter runs stay unwrapped. Check for a compile or worker fan-out
+even when running a single test. Running an unwrapped entrypoint (`mise run test`) is the same case,
+but it can only use `{cpus}` if it takes a worker count you can pass; otherwise declare the width it
+spawns on its own, and point out the missing wrap rather than editing the entrypoint unasked.
 
 ## Adopt a build script
 
 To make a repository's tasks play nicely, when asked to:
 
 1. **Find.** Run `scripts/find-tasks` from this skill's folder, at the repository root (or with
-   the files and directories to read). It reads mise tasks, Makefiles, moon tasks, package.json
+   the files and directories to read). It reads mise tasks, Makefiles, moon tasks, `package.json`
    scripts and any shell script you name, and prints one line per command:
    `path:line  task  command  STATUS  knob`. STATUS is `wrapped`, `HEAVY`, `light`,
    `orchestrator` (runs another task) or `?` (not recognised). `--json` gives the same rows with
    a `suggest` line for each HEAVY one. Read every `?` row yourself; when a task runs a script
-   (`bash scripts/ci/test.sh`), run find-tasks on that script too.
-2. **Look for central wrapping.** A repository may govern its tasks some other way: a wrapper
-   script every task calls, or inherited task config (moon's `.moon/tasks`, a shared mise include)
-   that puts `nicely` in front. find-tasks reads each line alone, so those commands show as
-   unwrapped. Search (`rg -n --hidden 'nicely' -g '!target' -g '!node_modules'`) and leave
-   commands already governed that way alone.
-3. **Decide ownership.** Wrap each HEAVY command once, in the leaf that does the work, so every
+   (`bash scripts/ci/test.sh`), run `find-tasks` on that script too.
+2. **Look for central wrapping.** A repository may govern its tasks through a shared wrapper script
+   or inherited task config (`.moon/tasks`, a shared mise include). Search
+   (`rg -n --hidden 'nicely' -g '!target' -g '!node_modules'`) and leave commands already governed
+   that way alone.
+3. **Wrap leaves only.** Wrap each HEAVY command once, in the leaf that does the work, so every
    caller (people, agents, CI, hooks) gets the same declaration. Never wrap an `orchestrator` row
    (`mise run`, `moon run`, `npm run` of another script, a Make target that only calls make): wrap
-   the leaf it runs. A wrapper inside another wrapper's command subdivides the outer grant, so a
-   doubled wrap lets the outer declaration decide the inner task's resources.
-4. **Choose `--cpus`** from the knob: a knob takes `--cpus 1..N` with `{cpus}` passed to it (`N` is
-   the knee, below; `1..` or `1..all` when no lower knee is known); `none` takes `--cpus 1`.
-5. **Measure memory once.** Run the command unwrapped under `/usr/bin/time -l` (macOS; maximum
-   resident set size in bytes) or `/usr/bin/time -v` (Linux, GNU time; in KB). That is the largest single
-   process's peak. Declare a little above it: as `--mem` for a single-process tool, and as
-   `--mem-per-worker` when each worker is its own process (jest, vitest, pytest-xdist, the
-   compilers under cargo, make or ninja). For workers that are threads of one process, divide it
-   by the worker count it ran with.
+   the leaf it runs.
+4. **Choose `--cpus`** from the knob: a knob takes `--cpus 1..N` (floor `1`, or the lowest width
+   that passes reliably) with `{cpus}` passed to it (`1..` or `1..all` when no lower ceiling is
+   known); `none` takes `--cpus 1`.
+5. **Leave memory undeclared by default.** Let history size most tasks (add `--provisional` for a
+   first-run sizing line if you want to inspect peaks right away). Declare memory only when first
+   runs must not overshoot, a hard cap is required, containers need `--container-mem*`, or a ranged
+   task needs base `--mem` + `--mem-per-worker` (see [Choosing memory](#choosing-memory) and
+   [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md)).
 6. **Class and key.** Pick the class (below). Give every non-moon task a stable `--key
    <project>:<task>`, unique per command; inside a moon task leave it out.
 7. **Edit** the file at the row's line, starting from `suggest`. Keep the file's own form: quotes
@@ -97,56 +104,51 @@ To make a repository's tasks play nicely, when asked to:
 8. **Check** the new line with governing off: insert `echo` before CMD and run
    `NICELY=0 nicely … -- echo CMD …` (`NICELY=0`, not unset, so a `govern = true` config can't
    turn it on). Inspect the substituted arguments at the top width.
-9. **Run it once governed**, through its entrypoint with `NICELY=1`, and confirm `nicely status
-   --brief` lists it under its key while it runs.
+9. **Run it once governed**, through its entrypoint with `NICELY=1`, and confirm
+   `nicely status --brief` lists it under its key while it runs.
 10. **Report** a table of every row: what changed (before and after), and what was left alone and
     why (light, orchestrator, already wrapped, wrapped centrally, `?` and what it turned out to be).
 
 ## Choosing `--cpus`
 
-- **The tool spreads work over a worker count it accepts** (a flag or environment variable, and
-  more workers really do more at once): declare a range `--cpus 1..N` and pass `{cpus}` to that
-  knob. Set `N` near the width past which it stops getting faster, or use open-ended `--cpus 1..` /
-  `--cpus 1..all` when no lower knee is known so the ceiling resolves to the machine's available
-  CPUs without hardcoding a core count. The bottom is the narrowest width worth starting at, usually
-  1. Keep it low: a minimum above what the task can use makes it wait for CPUs it then leaves idle.
-- **It doesn't**, or more workers don't help: `--cpus 1`. A range on a tool that ignores `{cpus}`
-  only holds CPUs it leaves idle. Installs, code generation and migrations mostly wait on disk or
-  network: `--cpus 1`.
-- **A single width** (`--cpus 4`) asks for a fixed width up to what the machine can grant. Use it
-  when the command has no useful range, and pass its grant to the worker knob when one exists.
-- **The task also runs where nothing governs** (CI hosts without a nicely server) and its width
-  there should differ from the governed ceiling: add `--off-cpus <CI value>`, for example
-  `--cpus 1..all --off-cpus 2`. Ungoverned, nicely runs at that width instead of the ceiling;
-  governed, it's ignored. Without it an open-ended range runs at every CPU of a shared CI host.
+- **The tool accepts a worker count:** declare a range `--cpus 1..N` and pass `{cpus}` to that
+  knob. Keep the floor at `1` (or the lowest width that passes reliably) so tasks can narrow under
+  load or tight memory. Use `--cpus 1..` / `--cpus 1..all` (`≥ 0.8.0`) when no lower ceiling is
+  known.
+- **No worker knob** (or more workers don't help, e.g. installs, codegen, migrations): `--cpus 1`.
+- **Fixed width** (`--cpus 4`): only when the command has no useful range; pass `{cpus}` if a knob
+  exists.
+- **Different ungoverned CI width:** add `--off-cpus <CI value>` (`≥ 0.8.6`), e.g.
+  `--cpus 1..all --off-cpus 2`. Ignored when governed; prevents an open-ended range from grabbing
+  every core on an ungoverned CI host.
 
 ## Choosing memory
 
-- `--mem SIZE` is memory for the whole task: a single-threaded tool, or the fixed part of one.
-- `--mem-per-worker SIZE` is memory per worker. The grant's workers are min(CPUs, memory ÷
-  per-worker), so when memory is short the task can get fewer CPUs than are free. With both flags,
-  `--mem` is the fixed part.
-- Scripts that run `docker run` or `docker create` pass `$NICELY_CONTAINER_ARGS` unquoted
-  (`docker run $NICELY_CONTAINER_ARGS …`). It is empty when governing is off.
-- `--unmeasured` tells nicely it can't measure the task's real work, so it grants exactly what was
-  declared and keeps no history. Use it, with a declaration of what the daemon's work needs, for
-  any task whose work runs in a Docker daemon: `docker build`, and `docker run` everywhere except
-  rootless Docker on Linux. There `$NICELY_CONTAINER_ARGS` puts the container in the task's own
-  systemd slice, where it is measured, so no `--unmeasured` is needed.
-- `--container-mem SIZE` (fixed) and `--container-mem-per-worker SIZE` (per worker) declare the
-  memory of Docker containers the task starts (testcontainers, compose stacks, integration suites)
-  as `C(w) = Cfix + Cpw·w` at the granted width `w`. Either flag may be given alone; use
-  `--container-mem-per-worker` when each worker spawns its own containers or browsers so narrower
-  grants are not over-booked. Declare `--mem` (or `--mem-per-worker`) for the client and container
-  flags for the containers, on every OS, in the same line. On Linux both client and container memory
-  reserve against the host memory budget. On macOS, client memory reserves against the host budget
-  and container memory reserves against the Docker VM budget (`¾·V`, where `V` is the VM's total RAM,
-  discovered on the first container-memory task). The default macOS host budget stays at `¾·RAM`
-  when no container task is running and switches to `⌊¾·(RAM − V)⌋` while one is running.
-- Declare roughly the task's peak, a little high for a new task. The declaration is a floor: after
-  a run, nicely raises memory to the task's measured peaks, never below what it declared. A task far past its
-  grant is killed (`nicely: killed, exceeded memory grant …`), so an under-declared new task can
-  fail its first run.
+- **Default: declare no memory.** Without `--mem` or `--mem-per-worker`, history sizes the booking
+  charge from the last 10 runs (`max × 1.25`) without turning on a hard OOM kill cap (`≥ 0.8.9`).
+  For a first-run sizing line on a new task, add `--provisional` (`≥ 0.8.24`):
+
+  ```sh
+  nicely --provisional --cpus 1..8 --key api:new-check -- pytest -n {cpus}
+  ```
+
+  Once the first run looks reasonable, remove `--provisional` and let history handle sizing. (See
+  [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#1-day-one-wrap-the-leaf-and-get-a-first-line)
+  for confidence words and reason codes.)
+- **When to declare memory:** declare `--mem` and/or `--mem-per-worker` only when first runs must
+  not overshoot, the lane needs a hard OOM cap (`max(1.5× grant, grant + 256 MB)`), `{mem}` is read
+  ungoverned, or a ranged task's memory grows with workers.
+- **Ranged tasks use base + per-worker:** declare `--mem <base>` + `--mem-per-worker <slope>` so
+  the server picks the widest width that fits free memory and history activates multi-width
+  upper-envelope fitting (`≥ 0.8.17`). Check `mem + mem_per_worker × w ≥ ceil(peak × 1.25)` at every
+  measured width. Remember declarations are floors: history raises bookings above them and never
+  lowers them.
+- **Containers and image builds:** pass `$NICELY_CONTAINER_ARGS` unquoted on `docker run` /
+  `docker create` (`≥ 0.8.12`), declare `--container-mem` (`≥ 0.8.14`) and/or
+  `--container-mem-per-worker` (`≥ 0.8.21`) alongside client memory, and use `--unmeasured`
+  (`≥ 0.8.9`) with stand-in `--cpus` / `--mem` for daemon-only work like `docker build` (and
+  containers outside a Linux slice). See
+  [docs/containers.md](https://github.com/supertest-ai/nicely/blob/main/docs/containers.md).
 
 ## Class and key
 
@@ -163,102 +165,64 @@ A mise task (single braces pass through mise's templates unchanged), and a compo
 
 ```toml
 [tasks.test]
-run = "nicely --cpus 1..8 --mem-per-worker 300M --key web:test -- vitest run --maxWorkers={cpus}"
+run = "nicely --cpus 1..8 --key web:test -- vitest run --maxWorkers={cpus}"
 
 [tasks.build]
-run = "nicely --cpus 1..8 --mem 2G --key api:build -- sh -c 'make -j{cpus} && make check'"
+run = "nicely --cpus 1..8 --mem 500M --mem-per-worker 500M --key api:build -- sh -c 'make -j{cpus} && make check'"
 ```
 
 Make recipes wrap the heavy commands where they run:
 
 ```make
 build:
-	nicely --cpus 1.. --mem-per-worker 600M --key app:build -- ninja -C out -j {cpus}
+	nicely --cpus 1.. --mem 500M --mem-per-worker 600M --key app:build -- ninja -C out -j {cpus}
 
 e2e:
-	nicely --cpus 1..6 --mem-per-worker 450M --key app:e2e -- playwright test --workers={cpus}
+	nicely --cpus 1..6 --mem 500M --mem-per-worker 450M --key app:e2e -- playwright test --workers={cpus}
 ```
 
 A package script and a moon task:
 
 ```json
-"scripts": { "test": "nicely --cpus 1..8 --mem-per-worker 300M --key web:test -- jest --maxWorkers={cpus}" }
+"scripts": { "test": "nicely --cpus 1..8 --key web:test -- jest --maxWorkers={cpus}" }
 ```
 
 ```yaml
 tasks:
   lint:
-    command: nicely --cpus 1..8 --mem 1G -- env RAYON_NUM_THREADS={cpus} my-rust-linter
+    command: nicely --cpus 1..8 -- env RAYON_NUM_THREADS={cpus} my-rust-linter
   install:
-    command: nicely --cpus 1 --mem 1G -- npm ci
+    command: nicely --cpus 1 -- npm ci
 ```
 
 A script wraps the heavy command and `exec`s it, so signals and the exit code pass through:
 
 ```sh
 #!/bin/sh
-exec nicely --cpus 1..8 --mem-per-worker 600M --key app:build -- cargo build --release -j {cpus} "$@"
+exec nicely --cpus 1..8 --mem 500M --mem-per-worker 600M --key app:build -- cargo build --release -j {cpus} "$@"
 ```
 
-## New tasks (`--provisional`)
+## Benchmarking tasks (`nicely bench`) — the exception
 
-For a new task whose CPU and memory needs are not yet measured, start with `--provisional` (with
-a rough guess, or with no sizing flags at all) rather than `--unmeasured`:
-
-```sh
-nicely --provisional --key api:new-check -- pytest -n {cpus}
-nicely --provisional --cpus 1..4 --mem 1G --key api:new-suite -- pytest -n {cpus}
-```
-
-- When governed with no prior measured history, `--provisional` reserves any declared flags against
-  the server's pool and otherwise uses conservative defaults (`1..2` CPUs and `512M` fixed memory
-  reserved in the budget without a memory kill limit, so an initial discovery run is not OOM-killed
-  prematurely). Combined with `--unmeasured`, `--unmeasured` wins.
-- At exit, a governed `--provisional` run — or an undeclared, history-less run with a named key
-  (`--key` or `MOON_TARGET`) — prints a paste-ready suggestion to stderr
-  (`nicely: provisional sizing (confidence …): --cpus 1..N --mem X`), or a single JSON line with
-  `--probe-json` / `NICELY_PROBE_JSON=1`. Keyless undeclared runs stay quiet; set `NICELY_PROBE=0`
-  to silence the probe completely.
-- `--container-mem` is proposed only on sliced Linux (elsewhere the line notes `container-mem not
-  observable here`). On sliced Linux, if a `docker`/`podman`/`nerdctl`/`compose` task is refused
-  with `containers_outside_slice`, pass `$NICELY_CONTAINER_ARGS` to its container invocations (or
-  use `--unmeasured` for daemon-only work like `docker build`).
-- Check the confidence and any reason codes (`short_run`, `throttled`, `over_grant_peak`,
-  `noisy_host`, `suspected_cache_hit`; see
-  [docs/reference.md#one-run-advisory-probe](https://github.com/supertest-ai/nicely/blob/main/docs/reference.md#one-run-advisory-probe))
-  before replacing `--provisional` with the suggested flags. Do not repeat value flags (`--cpus`,
-  `--mem`, `--mem-per-worker`, `--container-mem`, `--container-mem-per-worker`, `--off-cpus`,
-  `--key`, `--class`): duplicates exit `64`.
-
-## Benchmarking tasks (`nicely bench`)
-
-To measure a task's scaling knee and `fixed + per_worker` memory envelope across widths, run
-`nicely bench` with `{cpus}` in the command:
+Use `nicely bench` only for new ranged tasks needing a verified `--mem` + `--mem-per-worker` split,
+for widths history has never observed, or for core-hour-heavy / fixed-width tasks that need a
+measured CPU knee:
 
 ```sh
 nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
 ```
 
-- Timing validity (`widths[].valid`) and memory validity (`widths[].mem_valid`) are separate.
-  `outside_load` (other host CPU load exceeded the quiet threshold) and `unsampled` (no server
-  sample covered the run) disqualify timings only. `failed` (non-zero exit or missing events),
-  `short_grant` (server granted fewer CPUs than requested), `nested_clamp` (an inner `nicely` call
-  declared a narrower CPU top than the bench width), and `mem_pressure` (host memory pressure
-  during the run) disqualify both timings and memory. Runs under 400 ms give no memory evidence.
-- Sweeping 2 or more widths fits `--mem` (`fixed_mb`) and `--mem-per-worker` (`per_worker_mb`) and
-  verifies `fixed_mb + per_worker_mb * w >= peak_mb * 1.25` at every memory-valid width with a run
-  >= 400 ms (`mem.checks`). `fixed_only` is emitted only for single-width tasks or flat memory
-  peaks (noted in `notes`).
-- If a ranged sweep has memory evidence at some width but fewer than 2 memory-valid widths (or
-  fails a per-width check), `nicely bench` prints the JSON report with `mem.fit = "failed"`,
-  writes remediation advice (`mem.advice`) to stderr (rerun widths/`--repeat` for retryable issues,
-  or bench the unwrapped inner command for `nested_clamp`), and exits `1`.
+- Timing validity (`widths[].valid`) and memory validity (`widths[].mem_valid`) are separate
+  (`≥ 0.8.25`): `outside_load` and `unsampled` disqualify timings only, not memory. Runs `< 400 ms`
+  give no memory evidence.
+- If a ranged sweep cannot verify `fixed_mb + per_worker_mb × w ≥ peak_mb × 1.25` across at least 2
+  memory-valid widths, `nicely bench` prints JSON with `mem.fit: "failed"`, writes `mem.advice` to
+  stderr (widths/`--repeat` to rerun, or to bench the unwrapped inner command for `nested_clamp`),
+  and **exits `1`** (`≥ 0.8.25`).
 
-## Re-declare from history
+## Refining over time
 
-`nicely status --brief` and `nicely top` show running tasks' use against their grant. To re-declare
-from history, use the queries in nicely's
-[docs/analysis.md](https://github.com/supertest-ai/nicely/blob/main/docs/analysis.md): the
-width-against-duration query for the knee, and the CPU query (`cpu_ms / duration_ms`, cores used
-on average). Low average CPU use is a reason to try fewer workers. Compare several runs at
-different widths under similar load before lowering the ceiling.
+Watch `events-YYYY-MM.jsonl`, `nicely status --brief`, and `nicely top` for `mem` waits, `oom: true`
+/ `killed` history entries, bookings far above `peak_mb`, and (on Linux) `throttled_usec` — see
+[docs/sizing.md#6-refining-over-time](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#6-refining-over-time)
+and [docs/analysis.md](https://github.com/supertest-ai/nicely/blob/main/docs/analysis.md).
