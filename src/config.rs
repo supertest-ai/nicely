@@ -26,11 +26,13 @@ use std::sync::OnceLock;
 
 /// A validated single-character class (`[abc]`, `[a-z0-9]`, `[!a-z]`, `[^a-z]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) struct CharClass {
     negated: bool,
     ranges: Vec<(char, char)>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl CharClass {
     fn matches(&self, ch: char) -> bool {
         let hit = self.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
@@ -39,6 +41,7 @@ impl CharClass {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) enum GlobToken {
     Literal(char),
     AnyChar,
@@ -50,11 +53,13 @@ pub(crate) enum GlobToken {
 
 /// A validated single-segment glob pattern (never crosses `/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) enum SegmentGlob {
     Positive(Vec<GlobToken>),
     Negated(Vec<Vec<GlobToken>>),
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl SegmentGlob {
     pub(crate) fn matches(&self, text: &str) -> bool {
         match self {
@@ -66,6 +71,7 @@ impl SegmentGlob {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn close_eps(tokens: &[GlobToken], state: &mut [bool]) {
     for j in 0..tokens.len() {
         if state[j] && matches!(tokens[j], GlobToken::AnySeq | GlobToken::StarClass(_)) {
@@ -74,6 +80,7 @@ fn close_eps(tokens: &[GlobToken], state: &mut [bool]) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn tokens_match(tokens: &[GlobToken], text: &str) -> bool {
     let m = tokens.len();
     let mut cur = vec![false; m + 1];
@@ -189,6 +196,7 @@ fn parse_glob_tokens(seg: &str) -> Result<Vec<GlobToken>, &'static str> {
 
 /// One segment of a validated `daemon_cgroups` glob pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) enum CgroupSegment {
     Literal(String),
     Glob(SegmentGlob),
@@ -229,6 +237,7 @@ fn parse_cgroup_segment(seg: &str) -> Result<CgroupSegment, &'static str> {
 
 /// A validated `daemon_cgroups` entry normalized relative to `/sys/fs/cgroup`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) enum DaemonCgroupEntry {
     /// Exact cgroup directory relative to `/sys/fs/cgroup` (no wildcards).
     Exact(PathBuf),
