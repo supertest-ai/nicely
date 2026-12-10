@@ -65,7 +65,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `decision` | Exact `DecideInput` struct passed to `pool::decide_mc` so the granted width and memory can be reproduced from the record alone. `null` for nested or unrun tasks. Stays local (not shipped by OTel). |
 | `model` | Per-run Amdahl duration triples `[[serial_ms, parallel_cpu_ms, spread_cores], ...]` (up to 10 finished runs) sent by the wrapper on `WANT`. `null` when absent or nested (may still be present on an unrun top-level task if sent on `WANT`). Stays local (not shipped by OTel). |
 | `backfill` | `true` if started ahead of the queue head via EASY backfilling. |
-| `arrival_ms`, `wait_ms`, `wait_by` | Arrival timestamp (epoch ms) and queued wait time (ms), total and split by blocking reason: `cpu`, `mem`, `container_mem` (waiting on the macOS container VM memory budget), `reservation` (waiting for the head), `backstop` (CPU feedback or memory pressure), `priority` (higher class ahead), `unknown` (before the first scheduling pass), and `parent` (nested task waiting on its parent's grant). |
+| `arrival_ms`, `wait_ms`, `wait_by` | Arrival timestamp (epoch ms) and queued wait time (ms), total and split by blocking reason: `cpu`, `cpu_feedback` (waiting because CPU `--feedback` shrank the pool below nominal), `mem`, `container_mem` (waiting on the macOS container VM memory budget), `reservation` (fits in the current room, but held for the head's reservation or no-backfill rule), `backstop` (OS memory-pressure backstop), `priority` (fits in the current room, but held for a higher-class head), `unknown` (before the first scheduling pass), and `parent` (nested task waiting on its parent's grant). |
 | `start_ms`, `duration_ms` | Grant start timestamp (epoch ms) and wall duration holding the grant (ms). `null` when `ran` is `false`. |
 | `peak_mb` | Measured peak memory in MB (`memory.peak` of a Linux task's slice, or its scope, else process-tree `phys_footprint`/RSS). Always an integer on top-level tasks (`0` if unmeasured); `null` on a nested task if no positive whole-MB peak was reported. |
 | `container_peak_mb` | Optional (Linux task slices with declared container memory only): mirrors the approximate telemetry-only [`cmb=`](how-it-works.md#memory-learning) value (MB). Omitted on macOS and unsliced Linux. Stays local. |
@@ -277,11 +277,12 @@ ORDER BY waited_s DESC;
 
 How to read it:
 
-- Mostly `cpu` or `reservation`: the CPU pool is the bottleneck.
+- Mostly `cpu` or `reservation`: the CPU pool is the bottleneck (`reservation` is specifically wait time where the task fit the current room but was held for the queue head).
+- `cpu_feedback`: competing outside CPU load shrank the governed pool (`--feedback`), and the task would have fit at nominal.
 - `mem`: the memory budget or overestimated memory grants (check Query 2).
 - `container_mem`: the macOS Docker VM memory budget (75% of the VM's `MemTotal`).
-- `backstop`: competing outside CPU load or OS memory pressure.
-- `priority`: higher classes kept lower classes waiting.
+- `backstop`: OS memory pressure paused new memory grants (`mem_backstop`).
+- `priority`: higher classes held the head while a lower-class task fit the current room.
 
 ### 5. The machine by hour: our cores against everyone else's
 

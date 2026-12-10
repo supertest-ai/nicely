@@ -151,11 +151,12 @@ What the `blocked by` reason means:
 | Reason | What is holding the task |
 |---|---|
 | `cpu` | Waiting for free CPU capacity in the governed pool. |
+| `cpu_feedback` | Competing outside CPU load shrank the pool (`--feedback`) below nominal; the task would fit at nominal. |
 | `mem` | Waiting for host memory budget (or OS available memory), including declared `--container-mem`. |
 | `container_mem` | Waiting on the macOS Docker VM container memory budget (75% of the VM's RAM), or on the initial lazy `docker info` probe. |
-| `reservation` | Waiting behind the queue head's EASY reservation so it does not delay the head. |
-| `backstop` | Competing outside CPU load shrank the pool (`--feedback`), or OS memory pressure paused new memory grants (`mem_backstop`). |
-| `priority` | A higher priority class (`interactive` or `gate`) is ahead in the queue. |
+| `reservation` | Fits in the current room, but held behind the queue head's EASY reservation or no-backfill rule so it does not delay the head. |
+| `backstop` | OS memory pressure paused new memory grants (`mem_backstop`). |
+| `priority` | Fits in the current room, but a higher priority class (`interactive` or `gate`) holds the head. |
 | `parent` | Nested task waiting for room inside its parent wrapper's grant. |
 
 If you want earlier stderr progress messages from waiting wrappers, lower `NICELY_WAIT_EVERY`

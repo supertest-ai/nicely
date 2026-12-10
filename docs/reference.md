@@ -364,7 +364,8 @@ keeps its UI features against a busy older server and flags the server version i
     `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants (see
     [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
-    tasks, and queued tasks with `blocked`, `why`, `start_in_s`, and `start_at_least`.
+    tasks, and queued tasks with `blocked` (`cpu`, `cpu_feedback`, `mem`, `container_mem`,
+    `reservation`, `backstop`, `priority`), `why`, `start_in_s`, and `start_at_least`.
 
 ## Jobserver leases: `nicely run`
 
