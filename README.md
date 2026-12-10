@@ -360,7 +360,7 @@ mise run gate-evidence -- <n>         # check review approval, verify pass, CI s
 
 Routing and review rules live in [.review-workflow.toml](.review-workflow.toml) (read from the base
 branch `origin/main`). Coding agents running the standalone loop can follow
-[review-workflow's `skills/local-review-loop/SKILL.md`](https://github.com/supertest-ai/review-workflow/blob/12714e5d1e72a331a3c02b0dc8a5f72520ad9c92/skills/local-review-loop/SKILL.md).
+[review-workflow's `skills/local-review-loop/SKILL.md`](https://github.com/supertest-ai/review-workflow/blob/3d52b0359dba0dcb25173a6432decaece43f9771/skills/local-review-loop/SKILL.md).
 `mise run verify` does not run CI's OpenTelemetry Collector job, which uses the pinned
 `otelcol-contrib` binary tested by `tests/otel/check.py`.
 
