@@ -203,7 +203,13 @@ pub struct TaskState {
     pub final_cpu_ms: Option<u64>,
     pub final_cpu_credited: bool,
     pub last_sampled_cpu_ms: u64,
+    /// Most recent sample-to-sample CPU rate (millicores) observed for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cpu_mc: Option<u64>,
     pub sampled_rss_mb: u64,
+    /// Most recent sampled RSS / physical footprint (MB) observed for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_rss_mb: Option<u64>,
     pub peak_mc_observed: Option<u64>,
     pub reported_peak_mc: Option<u64>,
     #[serde(default)]
@@ -479,6 +485,9 @@ pub struct RunState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineFacts {
     pub busy_cores: f64,
+    /// Highest `busy_cores` observed by the sampler since the server started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_busy_cores: Option<f64>,
     pub ours_cores: f64,
     pub yielding_cores: f64,
     pub outside_ema: f64,
@@ -501,6 +510,7 @@ impl MachineFacts {
     pub fn initial(mem_budget_mb: usize) -> Self {
         Self {
             busy_cores: 0.0,
+            peak_busy_cores: None,
             ours_cores: 0.0,
             yielding_cores: 0.0,
             outside_ema: 0.0,
@@ -1183,7 +1193,9 @@ impl WorldState {
                         final_cpu_ms: None,
                         final_cpu_credited: false,
                         last_sampled_cpu_ms: 0,
+                        last_cpu_mc: None,
                         sampled_rss_mb: 0,
+                        current_rss_mb: None,
                         peak_mc_observed: None,
                         reported_peak_mc: None,
                         reported_throttled_usec: None,
@@ -1512,14 +1524,18 @@ impl WorldState {
             }
         }
         for (&tid, t) in self.tasks.iter_mut() {
-            let (interval_ms, rss_kb, overlaps) =
-                usage_by_task.get(&tid).copied().unwrap_or((0, 0, false));
+            let sampled = usage_by_task.get(&tid).copied();
+            let (interval_ms, rss_kb, overlaps) = sampled.unwrap_or((0, 0, false));
             if t.grant.is_some() {
                 if rss_kb > 0 {
                     t.sampled_rss_mb = t.sampled_rss_mb.max(rss_kb / 1024);
                 }
                 let cpu_mc = interval_ms.saturating_mul(1000) / dt_ms;
                 t.peak_mc_observed = Some(t.peak_mc_observed.unwrap_or(0).max(cpu_mc));
+                if sampled.is_some() {
+                    t.last_cpu_mc = Some(cpu_mc);
+                    t.current_rss_mb = Some(rss_kb / 1024);
+                }
                 // Live burst ratchet under V1Peak: raise charge_mc up to width * 1000.
                 if self.config.charge_rule == ChargeRule::V1Peak
                     && let Some(g) = t.grant
@@ -1554,6 +1570,11 @@ impl WorldState {
         let competing = (busy - ours - yielding).max(0.0);
 
         self.machine.busy_cores = busy;
+        self.machine.peak_busy_cores = Some(
+            self.machine
+                .peak_busy_cores
+                .map_or(busy, |peak| peak.max(busy)),
+        );
         self.machine.ours_cores = ours;
         self.machine.yielding_cores = yielding;
         self.machine.outside_ema += self.ctl.ema_alpha
