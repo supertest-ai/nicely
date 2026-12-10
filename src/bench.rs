@@ -1127,8 +1127,6 @@ struct RawTaskEvent {
     peak_mc: Option<u64>,
     exit: Option<i32>,
     throttled_usec: Option<u64>,
-    /// Measurement path reported on the `task` event (`"rootful-twin"` or `"unmeasured"`).
-    container_cgroup: Option<String>,
     /// Observed container peak memory (MB), present on sliced Linux runs with declared container memory.
     container_peak_mb: Option<u64>,
     /// True when the task declared `--container-mem` or `--container-mem-per-worker`.
@@ -1235,7 +1233,6 @@ fn read_matching_events(
                         peak_mc: v["peak_mc"].as_u64(),
                         exit,
                         throttled_usec: v["throttled_usec"].as_u64(),
-                        container_cgroup: v["container_cgroup"].as_str().map(String::from),
                         container_peak_mb: v["container_peak_mb"].as_u64(),
                         container_mem_declared: v["container_mem_mb"].as_u64().unwrap_or(0) > 0
                             || v["container_mem_per_worker_mb"].as_u64().unwrap_or(0) > 0,
@@ -1310,9 +1307,8 @@ fn join_runs(
         let declared_container_mem_unmeasured = task.container_mem_declared
             && task.container_peak_mb.is_none()
             && task.duration_ms >= MIN_MEM_EVIDENCE_MS;
-        let container_unmeasured = task.container_cgroup.as_deref() == Some("unmeasured")
-            || declared_container_mem_unmeasured
-            || task.docker_daemon_peak_mb.is_some();
+        let container_unmeasured =
+            declared_container_mem_unmeasured || task.docker_daemon_peak_mb.is_some();
         let rec = RunRecord {
             duration_ms: task.duration_ms,
             wait_ms: task.wait_ms,
@@ -2887,8 +2883,8 @@ mod tests {
     #[test]
     fn unmeasured_container_runs_report_container_not_measured_with_no_rerun_advice() {
         let make_task = |width: usize,
-                         container_cgroup: Option<&str>,
                          container_peak_mb: Option<u64>,
+                         docker_daemon_peak_mb: Option<u64>,
                          container_mem_declared: bool,
                          peak_mb: u64| RawTaskEvent {
             requested_width: width,
@@ -2898,7 +2894,7 @@ mod tests {
             end_ms: 11_000,
             duration_ms: 10_000,
             wait_ms: 0,
-            cpu_ms: Some(if container_cgroup.is_some() {
+            cpu_ms: Some(if container_peak_mb.is_some() {
                 width as u64 * 8_000
             } else {
                 200
@@ -2907,10 +2903,9 @@ mod tests {
             peak_mc: Some(1_000),
             exit: Some(0),
             throttled_usec: Some(0),
-            container_cgroup: container_cgroup.map(String::from),
             container_peak_mb,
             container_mem_declared,
-            docker_daemon_peak_mb: None,
+            docker_daemon_peak_mb,
         };
         let noisy_samples = vec![RawSampleEvent {
             t: 6_000,
@@ -2953,10 +2948,10 @@ mod tests {
             a.notes
         );
 
-        // Case 2: event explicitly reports container_cgroup == "unmeasured".
+        // Case 2: undeclared `--unmeasured` container work, seen only as docker daemon growth.
         let explicit_unmeasured = vec![
-            make_task(1, Some("unmeasured"), None, false, 32),
-            make_task(2, Some("unmeasured"), None, false, 34),
+            make_task(1, None, Some(900), false, 32),
+            make_task(2, None, Some(1_400), false, 34),
         ];
         let explicit_inputs = join_runs(&explicit_unmeasured, &noisy_samples, &[1, 2]);
         assert!(explicit_inputs[0].1[0].container_unmeasured);
@@ -2964,7 +2959,7 @@ mod tests {
         assert_eq!(explicit.mem.fit, MemFitKind::Unmeasured);
         assert!(explicit.mem.advice.is_none());
 
-        // Case 3: measured rootful-twin container runs (container_cgroup == "rootful-twin", low
+        // Case 3: measured rootful-twin container runs (container_peak_mb present, low
         // outside load, GB-range peaks) stay valid and produce a per-worker memory fit.
         let quiet_samples = vec![RawSampleEvent {
             t: 6_000,
@@ -2973,8 +2968,8 @@ mod tests {
             mem_backstop: false,
         }];
         let measured_tasks = vec![
-            make_task(1, Some("rootful-twin"), Some(2470), true, 2500),
-            make_task(2, Some("rootful-twin"), Some(3465), true, 3500),
+            make_task(1, Some(2470), None, true, 2500),
+            make_task(2, Some(3465), None, true, 3500),
         ];
         let measured_inputs = join_runs(&measured_tasks, &quiet_samples, &[1, 2]);
         assert!(!measured_inputs[0].1[0].container_unmeasured);

@@ -930,11 +930,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let mut t = twin.lock().unwrap_or_else(|e| e.into_inner());
             let (ms, mb, thr) = sample_sliced(Path::new(&cg), &mut t);
             let detected = t.detected();
-            let leftovers = if detected {
-                t.leftover_containers()
-            } else {
-                (false, Vec::new())
-            };
+            let leftovers = t.leftover_containers();
             (ms, mb, thr, detected, leftovers)
         };
         cpu_ms.fetch_max(ms, Relaxed);
@@ -1985,7 +1981,9 @@ pub(crate) fn sample_sliced(
     if let Some(twin) = tracker.sample() {
         let own_mem_bytes =
             crate::runtime::sampler::read_cgroup_u64(own_cg, "memory.current").unwrap_or(0);
-        let sum_mb = own_mem_bytes.saturating_add(twin.mem_bytes) >> 20;
+        // The kernel's own-slice peak catches client spikes between samples.
+        let sum_mb = (own_mem_bytes.saturating_add(twin.mem_bytes) >> 20)
+            .max(cgroup_mem_peak_mb(&own_cg.display().to_string()));
         let total_ms = own_usec.saturating_add(twin.cpu_usec) / 1000;
         (total_ms, sum_mb, throttled)
     } else {

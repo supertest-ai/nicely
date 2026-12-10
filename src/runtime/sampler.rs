@@ -737,15 +737,6 @@ enum TwinMode {
 
 /// Tracks a task's root-level slice (`/sys/fs/cgroup/nicely_<wrapper_pid>.slice`) shared by both
 /// the wrapper sampler and the server sampler.
-///
-/// Snapshot at task start (wrapper before launch; server before sending `GRANT`):
-/// - If the root-level slice does not exist yet, read the parent slice's `memory.current` and
-///   `cpu.stat` totals, banking CPU across slice recreations (new inode or counter reset).
-/// - If the root-level slice already exists (recycled PID), record the `(name, (dev, ino))` of
-///   every `docker-*.scope` child present at start and measure only newly created scopes (summing
-///   their live `memory.current` and retaining each scope's last `usage_usec` after exit). If the
-///   pre-existing slice is later removed and recreated with a new inode, switch to whole-slice
-///   tracking while carrying forward CPU accumulated from earlier new scopes.
 #[derive(Clone, Debug)]
 pub(crate) struct RootfulTwinTracker {
     twin_dir: PathBuf,

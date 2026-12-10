@@ -2983,7 +2983,9 @@ fn rootful_twin_detection_sum_then_max_memory_cpu_recreation_and_exit_warning() 
     write_twin(250, 250, 1_500_000);
     std::fs::remove_dir_all(&old_pin).unwrap();
     let (ms3, mb3, _) = sample_sliced(&own_dir, &mut tracker);
-    assert_eq!(mb3, 370);
+    // own cur=120M + twin cur=250M = 370M, but the own slice's kernel peak (400M) is higher:
+    // a client spike between samples is never under-reported.
+    assert_eq!(mb3, 400);
     // 900 ms own + 5200 ms banked from gen 1 + 1500 ms from gen 2 = 7600 ms.
     assert_eq!(ms3, 7_600);
 
