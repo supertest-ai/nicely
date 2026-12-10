@@ -1010,8 +1010,7 @@ struct CompactTask {
     start_ms: u64,
     duration_ms: u64,
     peak_mb: u64,
-    /// Placeholder for future `#149` non-reclaimable slice memory when emitted on `TaskRecord`.
-    non_reclaimable_mb: Option<u64>,
+    container_peak_mb: Option<u64>,
     cpu_ms: Option<u64>,
     peak_mc: Option<u64>,
     throttled_usec: Option<u64>,
@@ -1060,7 +1059,7 @@ impl CompactTask {
             start_ms,
             duration_ms,
             peak_mb: t.peak_mb,
-            non_reclaimable_mb: None,
+            container_peak_mb: t.container_peak_mb,
             cpu_ms: t.cpu_ms,
             peak_mc: t.peak_mc,
             throttled_usec: t.throttled_usec,
@@ -1076,6 +1075,14 @@ impl CompactTask {
 
     fn is_clean(&self) -> bool {
         self.exit == Some(0) && !self.oom && !self.reclaimed && self.duration_ms >= CLEAN_RUN_MIN_MS
+    }
+
+    /// True when `--container-mem*` was declared but containers were not measured inside a Linux
+    /// task slice (`container_peak_mb` absent, e.g. unsliced Linux or macOS), so `peak_mb` only
+    /// reflects the client process tree and must not be compared against container bookings.
+    fn has_unmeasured_container_mem(&self) -> bool {
+        (self.container_mem_mb > 0 || self.container_mem_per_worker_mb > 0)
+            && self.container_peak_mb.is_none()
     }
 
     fn is_unmeasured(&self) -> bool {
@@ -1193,13 +1200,18 @@ impl TaskFoldState {
     /// Build the structured per-key tuning report (pure data; no human prose).
     pub fn build_report(&self, host: String, top: usize, all: bool) -> TasksReport {
         let min_runs = self.config.min_runs.max(1);
-        let (win_since, win_until) = match (self.config.since_ms, self.config.until_ms) {
+        let (win_since_opt, win_until_opt) = match (self.config.since_ms, self.config.until_ms) {
             (None, None) => match self.max_event_t {
-                Some(max_t) => (max_t.saturating_sub(SEVEN_DAYS_MS), max_t.saturating_add(1)),
-                None => (0, 0),
+                Some(max_t) => (
+                    Some(max_t.saturating_sub(SEVEN_DAYS_MS)),
+                    Some(max_t.saturating_add(1)),
+                ),
+                None => (None, None),
             },
-            (since, until) => (since.unwrap_or(0), until.unwrap_or(u64::MAX)),
+            (since, until) => (since, until),
         };
+        let win_since = win_since_opt.unwrap_or(0);
+        let win_until = win_until_opt.unwrap_or(u64::MAX);
 
         let mut server_starts = self.server_starts.clone();
         server_starts.sort_by_key(|s| s.t);
@@ -1350,21 +1362,23 @@ impl TaskFoldState {
             .map(|t| t.booked_queued_gbh_per_week)
             .sum();
 
+        let any_under_mem = summaries.iter().any(|t| t.gates.under_mem);
         let top_worth_tuning = summaries.iter().find(|t| t.is_worth_tuning());
         let small_savings = top_worth_tuning
             .is_some_and(|t| t.frees_gbh_per_week < 1.0 && t.frees_coreh_per_week < 1.0)
+            && !any_under_mem
             && unresolved_oom_count == 0;
 
         TasksReport {
             schema: 1,
             host,
             window: TasksWindow {
-                since_ms: (win_since > 0).then_some(win_since),
-                until_ms: (win_until < u64::MAX).then_some(win_until),
+                since_ms: win_since_opt,
+                until_ms: win_until_opt,
                 first_event_ms: obs_start,
                 last_event_ms: obs_end,
-                first_event_utc: obs_start.map(format_utc_datetime),
-                last_event_utc: obs_end.map(format_utc_datetime),
+                first_event_utc: obs_start.map(|t| format_minute_utc(t / MINUTE_MS)),
+                last_event_utc: obs_end.map(|t| format_minute_utc(t / MINUTE_MS)),
                 hours: window_hours,
             },
             config: TasksReportConfig {
@@ -1520,7 +1534,7 @@ fn analyze_key(
 
     let mut clean_runs = 0usize;
     let mut mem_obs: Vec<u64> = Vec::new();
-    let mut any_non_reclaimable = false;
+    let mut max_per_run_deficit: usize = 0;
     let mut solo_windows = 0usize;
     let mut solo_windows_uncovered = 0usize;
     let mut shared_windows = 0usize;
@@ -1567,19 +1581,17 @@ fn analyze_key(
                     if ss_covers_buildkit && !ov.has_mem_backstop {
                         solo_windows += 1;
                         mem_obs.push(anon_mb);
-                        any_non_reclaimable = true;
+                        max_per_run_deficit =
+                            max_per_run_deficit.max((anon_mb as usize).saturating_sub(r.booked_mb));
                     } else if !ss_covers_buildkit {
                         solo_windows_uncovered += 1;
                     }
                 }
             } else if !r.is_unmeasured() {
-                if !ov.has_mem_backstop {
-                    if let Some(nr) = r.non_reclaimable_mb {
-                        any_non_reclaimable = true;
-                        mem_obs.push(nr);
-                    } else {
-                        mem_obs.push(r.peak_mb);
-                    }
+                if !ov.has_mem_backstop && !r.has_unmeasured_container_mem() {
+                    mem_obs.push(r.peak_mb);
+                    max_per_run_deficit =
+                        max_per_run_deficit.max((r.peak_mb as usize).saturating_sub(r.booked_mb));
                 }
                 if r.duration_ms >= CPU_EVIDENCE_MIN_MS
                     && !ov.has_outside_load
@@ -1672,17 +1684,16 @@ fn analyze_key(
     };
 
     // Materiality gates.
+    let is_per_worker_mem = latest.mem_per_worker_mb > 0 || latest.container_mem_per_worker_mb > 0;
+    let exceeds_booked = if is_per_worker_mem {
+        max_per_run_deficit >= MEM_DELTA_FLOOR_MB
+    } else {
+        max_obs_mb.is_some_and(|obs| obs as usize >= booked_mb.saturating_add(MEM_DELTA_FLOOR_MB))
+    };
     let under_mem_oom = runs.len() >= min_runs && unresolved_oom_count > 0;
-    let page_cache_caveat = !key_unmeasured
-        && key_history_sized
-        && !any_non_reclaimable
-        && mem_evidence_runs >= min_runs
-        && max_obs_mb
-            .is_some_and(|obs| obs as usize >= booked_mb.saturating_add(MEM_DELTA_FLOOR_MB));
-    let under_mem_obs = mem_evidence_runs >= min_runs
-        && max_obs_mb
-            .is_some_and(|obs| obs as usize >= booked_mb.saturating_add(MEM_DELTA_FLOOR_MB))
-        && !page_cache_caveat;
+    let page_cache_caveat =
+        !key_unmeasured && key_history_sized && mem_evidence_runs >= min_runs && exceeds_booked;
+    let under_mem_obs = mem_evidence_runs >= min_runs && exceeds_booked && !page_cache_caveat;
     let under_mem = under_mem_oom || under_mem_obs;
 
     let over_mem = !under_mem_oom
@@ -1770,7 +1781,7 @@ fn analyze_key(
             let obs_r = if key_unmeasured {
                 r.daemon_anon_peak_mb.unwrap_or(0)
             } else {
-                r.non_reclaimable_mb.unwrap_or(r.peak_mb)
+                r.peak_mb
             };
             let deficit = (obs_r as f64 - r.booked_mb as f64).max(0.0);
             under_mh += (deficit / ov.budget_mb) * run_hours;
@@ -1794,6 +1805,7 @@ fn analyze_key(
     {
         MemFlagKind::Mem
     } else if latest.container_mem_mb > 0
+        && latest.container_peak_mb.is_some()
         && latest.mem_fixed_mb == 0
         && latest.mem_per_worker_mb == 0
         && latest.container_mem_per_worker_mb == 0
@@ -2823,5 +2835,131 @@ mod tests {
         assert!(k_bk.gates.over_mem);
         assert_eq!(k_bk.need_mem_mb, Some(2048));
         assert!(!k_bk.gates.over_cpu); // stand-ins never use CLI peak_mc for over_cpu
+    }
+
+    #[test]
+    fn task_fold_skips_unmeasured_container_mem_and_checks_per_worker_by_run_width() {
+        let t0 = 1_796_900_000_000_u64;
+        let mut fold = TaskFoldState::new(TaskFoldConfig::default());
+        for i in 0..10u64 {
+            fold.fold_record(&EventRecord::Sample(base_sample(t0 + (i + 1) * 10_000, 1)));
+        }
+
+        // 1. Unsliced Linux --container-mem (container_peak_mb=None, container_mem_host_mb=4096):
+        //    client peak_mb=40 must NOT compare against 4096 MB container booking.
+        for i in 0..3u64 {
+            let start = t0 + i * 20_000;
+            let mut t = base_task(start + 10_000, start, start, 10_000, 40, 200, &[]);
+            t.task = "unsliced:cmem".into();
+            t.mem_fixed_mb = 0;
+            t.mem_mb = Some(0);
+            t.container_mem_mb = 4096;
+            t.container_mem_host_mb = 4096;
+            t.container_peak_mb = None;
+            fold.fold_record(&EventRecord::Task(Box::new(t)));
+        }
+
+        // 2. Sliced Linux --container-mem (container_peak_mb=Some(1200)): whole-group measured,
+        //    so over_mem fires with MemFlagKind::ContainerMem.
+        for i in 0..3u64 {
+            let start = t0 + i * 20_000;
+            let mut t = base_task(start + 10_000, start, start, 10_000, 1250, 5_000, &[]);
+            t.task = "sliced:cmem".into();
+            t.mem_fixed_mb = 0;
+            t.mem_mb = Some(0);
+            t.container_mem_mb = 4096;
+            t.container_mem_host_mb = 4096;
+            t.container_peak_mb = Some(1200);
+            fold.fold_record(&EventRecord::Task(Box::new(t)));
+        }
+
+        // 3. Healthy variable-width --mem-per-worker 1024M: 2 runs at width 1 (peak 750 vs 1024)
+        //    and 1 run at width 4 (peak 3000 vs 4096) must NOT fire false under_mem.
+        for (i, (w, peak)) in [(0u64, (1usize, 750u64)), (1, (1, 760)), (2, (4, 3000))] {
+            let start = t0 + i * 20_000;
+            let mut t = base_task(start + 10_000, start, start, 10_000, peak, 5_000, &[]);
+            t.task = "ranged:pw".into();
+            t.cpus_min = 1;
+            t.cpus_max = 8;
+            t.width = Some(w);
+            t.mem_fixed_mb = 0;
+            t.mem_per_worker_mb = 1024;
+            t.mem_mb = Some(w * 1024);
+            fold.fold_record(&EventRecord::Task(Box::new(t)));
+        }
+
+        let report = fold.build_report("h".into(), DEFAULT_TOP, false);
+
+        let unsliced = report
+            .tasks
+            .iter()
+            .find(|t| t.task == "unsliced:cmem")
+            .unwrap();
+        assert_eq!(unsliced.mem_evidence_runs, 0);
+        assert!(!unsliced.gates.over_mem);
+        assert!(!unsliced.gates.under_mem);
+
+        let sliced = report
+            .tasks
+            .iter()
+            .find(|t| t.task == "sliced:cmem")
+            .unwrap();
+        assert_eq!(sliced.mem_evidence_runs, 3);
+        assert!(sliced.gates.over_mem);
+        assert_eq!(sliced.mem_flag_kind, MemFlagKind::ContainerMem);
+        assert_eq!(sliced.need_mem_mb, Some(1792));
+
+        let ranged = report.tasks.iter().find(|t| t.task == "ranged:pw").unwrap();
+        assert!(!ranged.gates.under_mem);
+        assert!(!ranged.gates.over_mem);
+
+        // Empty log emits None for window bounds (never until_ms: Some(0)).
+        let empty = TaskFoldState::new(TaskFoldConfig::default()).build_report(
+            "empty".into(),
+            DEFAULT_TOP,
+            false,
+        );
+        assert_eq!(empty.window.since_ms, None);
+        assert_eq!(empty.window.until_ms, None);
+        assert_eq!(empty.window.first_event_utc, None);
+        assert_eq!(empty.window.last_event_utc, None);
+    }
+
+    #[test]
+    fn task_fold_mid_window_server_start_transition_splits_stand_in_coverage() {
+        let t0 = 1_796_900_000_000_u64;
+        let mut fold = TaskFoldState::new(TaskFoldConfig::default());
+        fold.fold_record(&EventRecord::ServerStart(base_server_start(t0, None)));
+        fold.fold_record(&EventRecord::ServerStart(base_server_start(
+            t0 + 100_000,
+            Some(vec![
+                "user.slice/user-900.slice/user@900.service/app.slice/+([a-z0-9])".into(),
+            ]),
+        )));
+        for i in 1..=20u64 {
+            fold.fold_record(&EventRecord::Sample(base_sample(t0 + i * 10_000, 1)));
+        }
+
+        // 2 solo runs BEFORE the BuildKit server_start, 2 solo runs AFTER -> only 2 valid (<3).
+        for start in [t0 + 10_000, t0 + 40_000, t0 + 110_000, t0 + 140_000] {
+            let mut t = base_task(start + 10_000, start, start, 10_000, 40, 200, &[]);
+            t.task = "docker:transition".into();
+            t.cpus_min = 4;
+            t.cpus_max = 4;
+            t.width = Some(4);
+            t.mem_fixed_mb = 8192;
+            t.mem_mb = Some(8192);
+            t.unmeasured = Some(true);
+            t.daemon_shared = Some(1);
+            t.daemon_anon_peak_mb = Some(1200);
+            fold.fold_record(&EventRecord::Task(Box::new(t)));
+        }
+
+        let report = fold.build_report("h".into(), DEFAULT_TOP, false);
+        let k = &report.tasks[0];
+        assert_eq!(k.solo_windows, 2);
+        assert_eq!(k.solo_windows_uncovered, 2);
+        assert!(k.gates.hold);
+        assert!(!k.gates.over_mem);
     }
 }

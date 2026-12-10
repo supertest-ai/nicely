@@ -1152,6 +1152,20 @@ fn report_tasks_full_synthetic_regression() {
     assert!(fout.contains("docker:solo-build"), "{fout}");
     assert!(fout.contains("docker:shared-build"), "{fout}");
     assert!(!fout.contains("web:unit"), "{fout}");
+
+    // --top 1 caps Worth tuning to the single highest-priority row (unresolved OOM).
+    let top1 = run_report(
+        &["--tasks", log_str, "--host", "b01", "--top", "1"],
+        tmp.path(),
+    );
+    assert!(top1.status.success());
+    let t1out = String::from_utf8(top1.stdout).unwrap();
+    assert!(t1out.contains("db:migrate"), "{t1out}");
+    assert!(!t1out.contains("web:unit"), "{t1out}");
+
+    // JSON window timestamps are ISO-8601 UTC.
+    assert_eq!(doc["window"]["first_event_utc"], "2026-12-08T00:00Z");
+    assert_eq!(doc["window"]["last_event_utc"], "2026-12-09T00:12Z");
 }
 
 #[test]

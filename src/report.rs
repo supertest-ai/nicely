@@ -11,7 +11,7 @@ use crate::engine::effect::EventRecord;
 use crate::fold::{
     BucketSummary, DEFAULT_MIN_RUNS, DEFAULT_TOP, FoldConfig, FoldReport, FoldState, HoldReason,
     MemFlagKind, MemorySource, Quantiles, TaskFoldConfig, TaskFoldState, TaskSummary, TasksReport,
-    format_hour_human, parse_iso_utc_ms,
+    format_hour_human, format_utc_datetime, parse_iso_utc_ms,
 };
 
 const HELP: &str = "\
@@ -490,19 +490,21 @@ fn write_table(out: &mut String, headers: &[&str], rows: &[Vec<String>], right_a
 }
 
 /// Render the per-key task sizing report (`nicely report --tasks`).
-pub fn format_tasks_human(report: &TasksReport, top: usize, all: bool, verbose: bool) -> String {
+pub fn format_tasks_human(report: &TasksReport, verbose: bool) -> String {
     let mut out = String::new();
     let host = &report.host;
+    let top = report.config.top;
+    let all = report.config.all;
 
-    match (
-        &report.window.first_event_utc,
-        &report.window.last_event_utc,
-    ) {
+    match (report.window.first_event_ms, report.window.last_event_ms) {
         (Some(start), Some(end)) => {
             let _ = writeln!(
                 out,
-                "{host} · {start} to {end} UTC ({:.1} h, {} tasks)",
-                report.window.hours, report.summary.task_count
+                "{host} · {} to {} UTC ({:.1} h, {} tasks)",
+                format_utc_datetime(start),
+                format_utc_datetime(end),
+                report.window.hours,
+                report.summary.task_count
             );
         }
         _ => {
@@ -925,7 +927,7 @@ pub fn main(args: &[String]) -> i32 {
         if options.json {
             format!("{}\n", serde_json::to_string_pretty(&report).unwrap())
         } else {
-            format_tasks_human(&report, top, options.all, options.verbose)
+            format_tasks_human(&report, options.verbose)
         }
     } else {
         let state = match fold_files(
