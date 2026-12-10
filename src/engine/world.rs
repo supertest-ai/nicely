@@ -217,6 +217,14 @@ pub struct TaskState {
     /// Observed container peak memory (MB) reported by the wrapper (Linux sliced only). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_container_peak_mb: Option<u64>,
+    /// True when the task's containers were measured through rootful Docker's root-level cgroup
+    /// slice (`/sys/fs/cgroup/nicely_<pid>.slice`).
+    #[serde(default)]
+    pub rootful_twin: bool,
+    /// True when containers placed in rootful Docker's root-level cgroup slice were still running
+    /// after the wrapped command exited (the unprivileged client cannot stop a system slice).
+    #[serde(default)]
+    pub container_left_running: bool,
     /// Baseline Linux Docker daemon cgroup memory (MB) when this `--unmeasured` task started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_base_mb: Option<u64>,
@@ -1200,6 +1208,8 @@ impl WorldState {
                         reported_peak_mc: None,
                         reported_throttled_usec: None,
                         reported_container_peak_mb: None,
+                        rootful_twin: false,
+                        container_left_running: false,
                         daemon_base_mb: None,
                         daemon_peak_mb: None,
                         daemon_shared_max: 0,
@@ -1270,6 +1280,20 @@ impl WorldState {
             DomainFact::TaskContainerPeakMb { task, mb } => {
                 if let Some(t) = self.tasks.get_mut(&task) {
                     t.reported_container_peak_mb = Some(mb);
+                } else {
+                    self.dropped_results += 1;
+                }
+            }
+            DomainFact::TaskRootfulTwin { task } => {
+                if let Some(t) = self.tasks.get_mut(&task) {
+                    t.rootful_twin = true;
+                } else {
+                    self.dropped_results += 1;
+                }
+            }
+            DomainFact::TaskContainerLeftRunning { task } => {
+                if let Some(t) = self.tasks.get_mut(&task) {
+                    t.container_left_running = true;
                 } else {
                     self.dropped_results += 1;
                 }

@@ -808,8 +808,25 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let throttled_usec = Arc::new(AtomicU64::new(0));
     let throttled_seen = Arc::new(AtomicBool::new(false));
     let over = Arc::new(AtomicBool::new(false));
+    let sampler_done = Arc::new(AtomicBool::new(false));
+    let twin = Arc::new(Mutex::new(
+        crate::runtime::sampler::RootfulTwinTracker::new(
+            Path::new("/sys/fs/cgroup"),
+            std::process::id() as i32,
+        ),
+    ));
     let watch = {
-        let (peak, scope_peak, cpu_ms, peak_mc, throttled_usec, throttled_seen, over) = (
+        let (
+            peak,
+            scope_peak,
+            cpu_ms,
+            peak_mc,
+            throttled_usec,
+            throttled_seen,
+            over,
+            sampler_done,
+            twin,
+        ) = (
             peak.clone(),
             scope_peak.clone(),
             cpu_ms.clone(),
@@ -817,6 +834,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             throttled_usec.clone(),
             throttled_seen.clone(),
             over.clone(),
+            sampler_done.clone(),
+            twin.clone(),
         );
         let cg = cgroup(sliced);
         let scope_cg = sliced.then(scope_cgroup);
@@ -825,8 +844,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let mut window = PeakWindow::new(std::time::Instant::now());
             thread::spawn(move || {
                 loop {
+                    if sampler_done.load(Relaxed) {
+                        break;
+                    }
                     let mb = if scoped {
-                        let (ms, mb, thr) = cgroup_usage(&cg);
+                        let (ms, mb, thr) = if sliced {
+                            let mut t = twin.lock().unwrap_or_else(|e| e.into_inner());
+                            sample_sliced(Path::new(&cg), &mut t)
+                        } else {
+                            cgroup_usage(&cg)
+                        };
                         cpu_ms.fetch_max(ms, Relaxed);
                         if let Some(us) = thr {
                             throttled_usec.fetch_max(us, Relaxed);
@@ -892,18 +919,28 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             .filter(|&r| r > reaped_before)
             .unwrap_or(0)
     };
+    sampler_done.store(true, Relaxed);
     // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
     // container still running would go on using a grant that's been given back). On an unclean
     // close (e.g. SIGKILL), the server stops the slice immediately (reap_task_slice), and a
     // starting server also sweeps any leftovers (sweep_stale_slices).
-    let slice_oom = sliced && {
+    let (slice_oom, twin_detected, container_left_running) = if sliced {
         let cg = cgroup(true);
-        let (ms, mb, thr) = cgroup_usage(&cg);
+        let (ms, mb, thr, detected, leftovers) = {
+            let mut t = twin.lock().unwrap_or_else(|e| e.into_inner());
+            let (ms, mb, thr) = sample_sliced(Path::new(&cg), &mut t);
+            let detected = t.detected();
+            let leftovers = t.leftover_containers();
+            (ms, mb, thr, detected, leftovers)
+        };
         cpu_ms.fetch_max(ms, Relaxed);
         peak.fetch_max(mb, Relaxed);
         if let Some(us) = thr {
             throttled_usec.fetch_max(us, Relaxed);
             throttled_seen.store(true, Relaxed);
+        }
+        if leftovers.0 {
+            eprintln!("{}", format_leftover_warning(&slice, &leftovers.1));
         }
         let oom = std::fs::read_to_string(format!("{cg}/memory.events")).is_ok_and(|v| {
             v.lines()
@@ -913,7 +950,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         // whose PID 1 ignores the SIGTERM. (cgroup.kill: Linux 5.14+; older, just the wait.)
         let _ = std::fs::write(format!("{cg}/cgroup.kill"), "1");
         stop_slice(&slice);
-        oom
+        (oom, detected, leftovers.0)
+    } else {
+        (false, false, false)
     };
     let peak = peak.load(Relaxed).max(reaped);
     let kernel_oom = (scoped && oom_killed(&unit)) || slice_oom;
@@ -956,6 +995,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     if let Some(cmb) = container_peak_mb {
         up.send(&format!("CONTAINER_PEAK_MB {cmb}"));
     }
+    if twin_detected {
+        up.send("CONTAINER_CGROUP rootful-twin");
+    }
+    if container_left_running {
+        up.send("CONTAINER_LEFT_RUNNING 1");
+    }
     up.send(&format!("EXIT {rc} {reported_peak}"));
     let (daemon_peak_mb, daemon_shared) = if unmeasured && !nested {
         up.finish_and_read_daemon_stats()
@@ -987,6 +1032,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             container_peak_mb,
             daemon_peak_mb,
             daemon_shared,
+            rootful_twin: twin_detected,
         },
     );
     if crate::probe::should_probe(crate::probe::ProbeGate {
@@ -1827,9 +1873,7 @@ fn reaped_peak_mb() -> u64 {
 /// A cgroup's CPU time (ms) from its `cpu.stat` (`usage_usec`: user + system, every process ever in
 /// it, so a descendant that left the process tree still counts).
 fn cpu_stat_ms(stat: &str) -> Option<u64> {
-    stat.lines()
-        .find_map(|l| l.strip_prefix("usage_usec ")?.parse::<u64>().ok())
-        .map(|us| us / 1000)
+    crate::runtime::sampler::parse_cpu_stat_usec(stat).map(|us| us / 1000)
 }
 
 /// A cgroup's CPU throttled time (microseconds) from its `cpu.stat` (`throttled_usec`).
@@ -1900,6 +1944,52 @@ fn cgroup_usage(cg: &str) -> (u64, u64, Option<u64>) {
     let throttled = stat.as_deref().and_then(cpu_stat_throttled_usec);
     let mb = cgroup_mem_peak_mb(cg);
     (ms.unwrap_or(0), mb, throttled)
+}
+
+/// Formats the single-line stderr warning emitted when containers in rootful Docker's root-level
+/// slice (`/sys/fs/cgroup/nicely_<pid>.slice`) are still running after the wrapped command exits.
+pub(crate) fn format_leftover_warning(slice: &str, ids: &[String]) -> String {
+    if ids.is_empty() {
+        format!(
+            "nicely: warning: processes still running in {slice} after exit (cannot stop rootful system slice)"
+        )
+    } else {
+        format!(
+            "nicely: warning: container(s) still running in {slice} after exit (cannot stop rootful system slice): {}",
+            ids.join(", ")
+        )
+    }
+}
+
+/// Samples a sliced Linux task's `(cpu_ms, mem_mb, throttled_usec)`:
+/// - Without containers in a rootful Docker root-level slice: reads the user slice's `cpu.stat`
+///   and `memory.peak`.
+/// - With containers detected by `tracker`: sums the user slice's `memory.current` and the
+///   root-level slice's `memory.current` (caller takes the max of the sum, never summing two
+///   `memory.peak`s) and sums both slices' `cpu.stat` `usage_usec`.
+pub(crate) fn sample_sliced(
+    own_cg: &Path,
+    tracker: &mut crate::runtime::sampler::RootfulTwinTracker,
+) -> (u64, u64, Option<u64>) {
+    let own_stat = std::fs::read_to_string(own_cg.join("cpu.stat")).ok();
+    let own_usec = own_stat
+        .as_deref()
+        .and_then(crate::runtime::sampler::parse_cpu_stat_usec)
+        .unwrap_or(0);
+    let throttled = own_stat.as_deref().and_then(cpu_stat_throttled_usec);
+
+    if let Some(twin) = tracker.sample() {
+        let own_mem_bytes =
+            crate::runtime::sampler::read_cgroup_u64(own_cg, "memory.current").unwrap_or(0);
+        // The kernel's own-slice peak catches client spikes between samples.
+        let sum_mb = (own_mem_bytes.saturating_add(twin.mem_bytes) >> 20)
+            .max(cgroup_mem_peak_mb(&own_cg.display().to_string()));
+        let total_ms = own_usec.saturating_add(twin.cpu_usec) / 1000;
+        (total_ms, sum_mb, throttled)
+    } else {
+        let mb = cgroup_mem_peak_mb(&own_cg.display().to_string());
+        (own_usec / 1000, mb, throttled)
+    }
 }
 
 fn effective_grant_mem(reply: &GrantReply, declared_cmem_at_grant: usize) -> (usize, usize) {
@@ -2932,9 +3022,12 @@ pub(crate) mod history {
         /// Concurrent `--unmeasured` tasks sharing the Docker daemon (`dsh=<N>`; `1` is usable,
         /// `>1` is an upper bound). Telemetry only.
         pub daemon_shared: Option<usize>,
+        /// True when containers were measured through rootful Docker's root-level slice
+        /// (`cg=rootful-twin` token on disk).
+        pub rootful_twin: bool,
     }
 
-    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only] [cmb=<MB>] [dmb=<MB>] [dsh=<N>]"
+    /// A line: "[failed] workers peak_mb [dur_ms [cpu_ms [peak_mc]]] [killed] [unmeasured] [client_only] [cmb=<MB>] [dmb=<MB>] [dsh=<N>] [cg=rootful-twin]"
     /// (optional fields may be omitted). A reader that does not know a trailing token ignores it,
     /// and skips a `failed` line (its first field is not a number) rather than reading it as
     /// finished.
@@ -2963,6 +3056,7 @@ pub(crate) mod history {
             daemon_shared: f
                 .iter()
                 .find_map(|tok| tok.strip_prefix("dsh=")?.parse().ok()),
+            rootful_twin: f.contains(&"cg=rootful-twin"),
         })
     }
 
@@ -3081,6 +3175,14 @@ pub(crate) mod history {
         Some(best)
     }
 
+    /// Drops runs without `rootful_twin` that precede the first `rootful_twin` run.
+    fn drop_pre_twin_runs(runs: Vec<&Run>) -> Vec<&Run> {
+        match runs.iter().position(|r| r.rootful_twin) {
+            Some(first_twin) => runs[first_twin..].to_vec(),
+            None => runs,
+        }
+    }
+
     /// Sizes `want`'s fixed and per-worker memory from history `h`, never lowering the declared
     /// booking across `1..=want.cpu_max`.
     ///
@@ -3116,10 +3218,11 @@ pub(crate) mod history {
         let undeclared_ranged = want.mem_fixed == 0 && want.mem_per_worker == 0 && hi > lo;
 
         if want.mem_per_worker > 0 || undeclared_ranged {
-            let eligible: Vec<&Run> = h
-                .iter()
-                .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
-                .collect();
+            let eligible: Vec<&Run> = drop_pre_twin_runs(
+                h.iter()
+                    .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
+                    .collect(),
+            );
 
             // shortcut: `history::Run` does not record host `mem_pressure` (only the server
             // sampler and monthly event log observe it), so runs under non-OOM memory pressure are
@@ -3299,10 +3402,11 @@ pub(crate) mod history {
         client_only: bool,
     ) -> Option<usize> {
         let (per_worker, declared) = if per > 0 { (true, per) } else { (false, fixed) };
-        let h: Vec<&Run> = h
-            .iter()
-            .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
-            .collect(); // measured runs with the same client_only flag only
+        let h: Vec<&Run> = drop_pre_twin_runs(
+            h.iter()
+                .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
+                .collect(),
+        ); // measured runs with the same client_only flag, dropping entries before any rootful-twin sighting
         // Without a finished run or a kill, what failed runs used (they may have stopped early)
         // only ever raises its declaration.
         let floor_only = h.iter().all(|r| r.failed);
@@ -3427,7 +3531,7 @@ pub(crate) mod history {
 
     fn format_line(r: &Run) -> String {
         format!(
-            "{}{} {} {}{}{}{}{}{}{}{}{}\n",
+            "{}{} {} {}{}{}{}{}{}{}{}{}{}\n",
             if r.failed && !r.killed { "failed " } else { "" },
             r.workers,
             r.mb,
@@ -3445,6 +3549,11 @@ pub(crate) mod history {
                 .map_or_else(String::new, |d| format!(" dmb={d}")),
             r.daemon_shared
                 .map_or_else(String::new, |s| format!(" dsh={s}")),
+            if r.rootful_twin {
+                " cg=rootful-twin"
+            } else {
+                ""
+            },
         )
     }
 
