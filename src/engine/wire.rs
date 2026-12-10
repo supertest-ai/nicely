@@ -126,6 +126,10 @@ pub enum ClientFrame {
     RootfulTwin,
     /// Task's containers in rootful Docker's root-level slice were still running at command exit.
     ContainerLeftRunning,
+    /// Wrapper terminated a stopped child to avoid holding a grant (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
+    Stopped {
+        sig: String,
+    },
     Exit {
         rc: i32,
         peak_mb: u64,
@@ -612,6 +616,11 @@ pub fn parse_client_line(
         }
         ["CONTAINER_CGROUP", "rootful-twin"] => ClientFrame::RootfulTwin,
         ["CONTAINER_LEFT_RUNNING", "1"] => ClientFrame::ContainerLeftRunning,
+        ["STOPPED", sig] if matches!(*sig, "SIGTTIN" | "SIGTTOU" | "SIGSTOP" | "SIGTSTP") => {
+            ClientFrame::Stopped {
+                sig: (*sig).to_string(),
+            }
+        }
         ["EXIT", rc, peak] => match (rc.parse(), peak.parse()) {
             (Ok(rc), Ok(peak_mb)) => ClientFrame::Exit { rc, peak_mb },
             _ => ClientFrame::Unknown,
@@ -1032,5 +1041,25 @@ mod tests {
             parse_client_line("CONTAINER_LEFT_RUNNING 0", 1, dummy_obs),
             ClientFrame::Unknown
         );
+    }
+
+    #[test]
+    fn stopped_parses_known_stop_signals_and_ignores_unknown() {
+        for sig in ["SIGTTIN", "SIGTTOU", "SIGSTOP", "SIGTSTP"] {
+            assert_eq!(
+                parse_client_line(&format!("STOPPED {sig}"), 1, dummy_obs),
+                ClientFrame::Stopped {
+                    sig: sig.to_string()
+                }
+            );
+        }
+        for bad in [
+            "STOPPED",
+            "STOPPED SIGTERM",
+            "STOPPED BOGUS",
+            "STOPPED SIGTTOU extra",
+        ] {
+            assert_eq!(parse_client_line(bad, 1, dummy_obs), ClientFrame::Unknown);
+        }
     }
 }

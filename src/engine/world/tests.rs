@@ -84,6 +84,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             leader_start_time: None,
             done: true,
             cancelled: false,
+            stopped_sig: None,
             exit_rc: None,
             peak_mb: None,
             oom: false,

@@ -839,7 +839,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         );
         let cg = cgroup(sliced);
         let scope_cg = sliced.then(scope_cgroup);
-        move |pgid: i32| {
+        move |child_pid: i32, own_pgrp: bool| {
             // From launch, not from when the sampler first gets a CPU: a startup burst counts.
             let mut window = PeakWindow::new(std::time::Instant::now());
             thread::spawn(move || {
@@ -864,11 +864,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                         }
                         mb
                     } else {
-                        let (kb, cpu, pids) = task_usage(pgid);
+                        let (kb, cpu, pids) = task_usage(child_pid, own_pgrp);
                         cpu_ms.fetch_max((cpu * 1000.0) as u64, Relaxed);
                         let own_peak = largest_peak_kb(&pids);
                         if cap > 0 && (kb >> 10) as usize > cap && !over.swap(true, Relaxed) {
-                            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                            if own_pgrp {
+                                unsafe { libc::killpg(child_pid, libc::SIGKILL) };
+                            }
                             for p in pids {
                                 unsafe { libc::kill(p, libc::SIGKILL) };
                             }
@@ -891,7 +893,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let run_start_wall_ms = now_ms() as u64;
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
-    let (mut rc, stopped) = supervise(c, watch, |line| up.send(line));
+    let outcome = supervise(c, watch, |line| up.send(line));
+    let mut rc = outcome.rc;
+    let stopped = outcome.cancelled;
+    let stopped_sig = outcome.stopped_sig;
     let dur_ms = started.elapsed().as_millis() as u64;
     let run_end_wall_ms = now_ms() as u64;
     // Before this wrapper reaps any child of its own (systemctl, below).
@@ -1017,71 +1022,75 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         cap,
     );
     let workers = grant.cpus;
-    history::record(
-        &key,
-        history::Run {
-            failed: !killed && (rc != 0 || stopped),
-            unmeasured,
-            client_only,
-            workers,
-            mb,
-            killed,
-            dur_ms,
-            cpu_ms: Some(cpu_ms),
-            peak_mc: Some(peak_mc),
-            container_peak_mb,
-            daemon_peak_mb,
-            daemon_anon_peak_mb,
-            daemon_shared,
-            rootful_twin: twin_detected,
-        },
-    );
-    if crate::probe::should_probe(crate::probe::ProbeGate {
-        governed,
-        probe_disabled,
-        provisional,
-        unmeasured,
-        any_sizing_declared,
-        has_named_key,
-        had_measured_history,
-    }) {
-        let platform = if cfg!(target_os = "macos") {
-            crate::probe::ProbePlatform::MacOs
-        } else if sliced {
-            crate::probe::ProbePlatform::LinuxSliced
-        } else {
-            crate::probe::ProbePlatform::LinuxUnsliced
-        };
-        let requested_cpus_max = hist_cap.map_or(want.cpu_max, |c| {
-            want.cpu_max.min((c.ceil() as usize).max(want.cpu_min))
-        });
-        let (outside_cores, mem_pressure) = crate::probe::recent_sample_load(
-            &crate::state_dir(),
-            run_start_wall_ms,
-            run_end_wall_ms,
+    // A run torn down because CMD stopped (SIGTTIN/SIGTTOU/SIGSTOP/SIGTSTP) must never feed
+    // sizing: omit it from the memory history ring, width fit, duration estimate, and probe.
+    if stopped_sig.is_none() {
+        history::record(
+            &key,
+            history::Run {
+                failed: !killed && (rc != 0 || stopped),
+                unmeasured,
+                client_only,
+                workers,
+                mb,
+                killed,
+                dur_ms,
+                cpu_ms: Some(cpu_ms),
+                peak_mc: Some(peak_mc),
+                container_peak_mb,
+                daemon_peak_mb,
+                daemon_anon_peak_mb,
+                daemon_shared,
+                rootful_twin: twin_detected,
+            },
         );
-        let proposal = crate::probe::evaluate(&crate::probe::ProbeInput {
-            key,
-            cmd: cmd.clone(),
-            platform,
-            machine_cpus,
-            requested_cpus_max,
-            granted_cpus: grant.cpus,
-            dur_ms,
-            cpu_ms,
-            peak_mc,
-            slice_peak_mb: peak,
-            scope_peak_mb: if sliced { scope_peak_mb } else { peak },
-            throttled_usec: throttled_seen
-                .load(Relaxed)
-                .then(|| throttled_usec.load(Relaxed)),
-            outside_cores,
-            mem_pressure,
-        });
-        if probe_json {
-            eprintln!("{}", proposal.format_json());
-        } else {
-            eprintln!("{}", proposal.format_text());
+        if crate::probe::should_probe(crate::probe::ProbeGate {
+            governed,
+            probe_disabled,
+            provisional,
+            unmeasured,
+            any_sizing_declared,
+            has_named_key,
+            had_measured_history,
+        }) {
+            let platform = if cfg!(target_os = "macos") {
+                crate::probe::ProbePlatform::MacOs
+            } else if sliced {
+                crate::probe::ProbePlatform::LinuxSliced
+            } else {
+                crate::probe::ProbePlatform::LinuxUnsliced
+            };
+            let requested_cpus_max = hist_cap.map_or(want.cpu_max, |c| {
+                want.cpu_max.min((c.ceil() as usize).max(want.cpu_min))
+            });
+            let (outside_cores, mem_pressure) = crate::probe::recent_sample_load(
+                &crate::state_dir(),
+                run_start_wall_ms,
+                run_end_wall_ms,
+            );
+            let proposal = crate::probe::evaluate(&crate::probe::ProbeInput {
+                key,
+                cmd: cmd.clone(),
+                platform,
+                machine_cpus,
+                requested_cpus_max,
+                granted_cpus: grant.cpus,
+                dur_ms,
+                cpu_ms,
+                peak_mc,
+                slice_peak_mb: peak,
+                scope_peak_mb: if sliced { scope_peak_mb } else { peak },
+                throttled_usec: throttled_seen
+                    .load(Relaxed)
+                    .then(|| throttled_usec.load(Relaxed)),
+                outside_cores,
+                mem_pressure,
+            });
+            if probe_json {
+                eprintln!("{}", proposal.format_json());
+            } else {
+                eprintln!("{}", proposal.format_text());
+            }
         }
     }
     rc
@@ -2826,8 +2835,16 @@ fn nested(
         let _ = writeln!(conn, "GRANT {} {}", grant.cpus, grant.mem);
     }
     let want_line = std::mem::take(&mut line);
-    let (mut exit, mut oom, mut peak, mut clean, mut cpu, mut peak_mc, mut container_peak_mb) =
-        (None, false, None, false, None, None, None);
+    let (
+        mut exit,
+        mut oom,
+        mut peak,
+        mut clean,
+        mut cpu,
+        mut peak_mc,
+        mut container_peak_mb,
+        mut stopped_sig,
+    ) = (None, false, None, false, None, None, None, None);
     while r.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
         // PGID / DONE: the nested task is in our process tree anyway.
         if line.starts_with("NESTED ") {
@@ -2837,6 +2854,9 @@ fn nested(
             ["EXIT", rc, p] => (exit, peak) = (rc.parse::<i32>().ok(), p.parse::<u64>().ok()),
             ["OOM", _, _, p] => (oom, peak) = (true, p.parse::<u64>().ok()),
             ["DONE"] => clean = true,
+            ["STOPPED", sig] if matches!(*sig, "SIGTTIN" | "SIGTTOU" | "SIGSTOP" | "SIGTSTP") => {
+                stopped_sig = Some((*sig).to_string());
+            }
             ["CPU", ms] => cpu = ms.parse::<u64>().ok(),
             ["PEAK_MC", mc] => peak_mc = mc.parse::<u64>().ok(),
             ["CONTAINER_PEAK_MB", mb] => container_peak_mb = mb.parse::<u64>().ok(),
@@ -2860,6 +2880,7 @@ fn nested(
         peak,
         container_peak_mb,
         clean,
+        stopped_sig,
         cpu,
         peak_mc,
         pool_at_grant: total.cpus,
@@ -2899,6 +2920,7 @@ struct Done {
     peak: Option<u64>,
     container_peak_mb: Option<u64>,
     clean: bool,
+    stopped_sig: Option<String>,
     cpu: Option<u64>,
     peak_mc: Option<u64>,
     pool_at_grant: usize,
@@ -2963,6 +2985,9 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
     }
     if let Some(cmb) = d.container_peak_mb {
         obj["container_peak_mb"] = cmb.into();
+    }
+    if let Some(ref sig) = d.stopped_sig {
+        obj["stopped_sig"] = sig.clone().into();
     }
     obj
 }

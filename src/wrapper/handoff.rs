@@ -402,9 +402,14 @@ fn verified_handoff(
 ) -> Result<i32, String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicI32};
 
     const POSIX_SPAWN_SETPGROUP: libc::c_short = 0x0002;
     const POSIX_SPAWN_START_SUSPENDED: libc::c_short = 0x0080;
+
+    let own_pgrp = crate::tty::should_create_own_pgrp();
+    let job_control_parent = crate::supervise::has_job_control_parent();
 
     let c_exe = CString::new(id.exe.as_bytes()).map_err(|e| e.to_string())?;
     let mut argv_c: Vec<CString> = Vec::new();
@@ -444,13 +449,19 @@ fn verified_handoff(
             io::Error::last_os_error()
         ));
     }
-    let rc_flags = unsafe {
-        libc::posix_spawnattr_setflags(
-            &mut attr,
-            POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETPGROUP,
-        )
+    // Omit POSIX_SPAWN_SETPGROUP in Case 4 so the handed-off binary stays in the caller's
+    // foreground process group instead of being demoted to a background pgrp on the ctty.
+    let flags = if own_pgrp {
+        POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETPGROUP
+    } else {
+        POSIX_SPAWN_START_SUSPENDED
     };
-    let rc_pgrp = unsafe { libc::posix_spawnattr_setpgroup(&mut attr, 0) };
+    let rc_flags = unsafe { libc::posix_spawnattr_setflags(&mut attr, flags) };
+    let rc_pgrp = if own_pgrp {
+        unsafe { libc::posix_spawnattr_setpgroup(&mut attr, 0) }
+    } else {
+        0
+    };
     if rc_flags != 0 || rc_pgrp != 0 {
         unsafe { libc::posix_spawnattr_destroy(&mut attr) };
         return Err("failed to configure posix_spawnattr".into());
@@ -499,26 +510,30 @@ fn verified_handoff(
 
     let tty = crate::tty::TtyForeground::acquire(child_pid);
 
-    // Forward termination signals to the child's process group.
-    if let Ok(mut sigs) = signal_hook::iterator::Signals::new([
-        libc::SIGINT,
-        libc::SIGTERM,
-        libc::SIGHUP,
-        libc::SIGQUIT,
-    ]) {
-        thread::spawn(move || {
-            for sig in sigs.forever() {
-                unsafe { libc::kill(-child_pid, sig) };
-            }
+    // Forward termination signals to the child's process group (or descendant tree in Case 4,
+    // skipping kernel-generated SIGINT/SIGQUIT and sending SIGCONT after SIGTERM/SIGHUP).
+    let _active_signals = crate::supervise::PendingSignals::install(own_pgrp)
+        .ok()
+        .map(|pending| {
+            pending.spawn_forwarder(
+                child_pid,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicI32::new(0)),
+            )
         });
-    }
 
     // Resume the verified child.
-    unsafe { libc::kill(-child_pid, libc::SIGCONT) };
+    if own_pgrp {
+        unsafe { libc::kill(-child_pid, libc::SIGCONT) };
+    } else {
+        unsafe { libc::kill(child_pid, libc::SIGCONT) };
+    }
 
+    let watch_stops = tty.is_transferred() && job_control_parent;
+    let wait_flags = if watch_stops { libc::WUNTRACED } else { 0 };
     loop {
         let mut st: libc::c_int = 0;
-        let w = unsafe { libc::waitpid(child_pid, &mut st, libc::WUNTRACED) };
+        let w = unsafe { libc::waitpid(child_pid, &mut st, wait_flags) };
         if w < 0 {
             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -527,12 +542,14 @@ fn verified_handoff(
             return Ok(1);
         }
         if libc::WIFSTOPPED(st) {
-            tty.restore();
-            // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
-            unsafe { libc::raise(libc::SIGSTOP) };
-            // On resume: recheck foreground ownership before transferring back to child.
-            tty.reacquire();
-            unsafe { libc::kill(-child_pid, libc::SIGCONT) };
+            if watch_stops {
+                tty.restore();
+                // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
+                unsafe { libc::raise(libc::SIGSTOP) };
+                // On resume: recheck foreground ownership before transferring back to child.
+                tty.reacquire();
+                unsafe { libc::kill(-child_pid, libc::SIGCONT) };
+            }
             continue;
         }
         tty.restore();

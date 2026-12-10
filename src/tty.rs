@@ -1,9 +1,22 @@
 //! Controlling-terminal foreground ownership transfer and restoration.
 //!
 //! Shared between command supervision (`supervise`) and macOS verified binary handoff
-//! (`wrapper::handoff`). Only touches `/dev/tty` when this process leads the terminal's
-//! foreground process group (`getpgrp() == getpid()` and `tcgetpgrp(/dev/tty) == getpgrp()`)
-//! and all three standard descriptors (0, 1, and 2) refer to that controlling terminal.
+//! (`wrapper::handoff`). Classifies the caller's terminal state into four disjoint cases:
+//!
+//! 1. No controlling terminal (`open("/dev/tty")` fails and no stdio fd is a controlling tty):
+//!    give `CMD` its own process group (`own_pgrp = true`), no foreground transfer.
+//! 2. Caller is already in a background process group on the controlling terminal
+//!    (`tcgetpgrp != caller_pgrp`, e.g. `nicely … &`): keep `own_pgrp = true`, no foreground
+//!    transfer.
+//! 3. Caller leads the controlling terminal's foreground process group (`getpgrp() == getpid()`
+//!    and `tcgetpgrp(/dev/tty) == getpgrp()`) and all three standard descriptors (0, 1, and 2)
+//!    refer to that controlling terminal: keep `own_pgrp = true` and transfer foreground ownership
+//!    to `CMD`'s process group before `exec`, restoring it on exit or job-control stop.
+//! 4. Caller is in the controlling terminal's foreground process group, but cannot transfer
+//!    foreground ownership (non-leader wrapper such as `bash -c`, `timeout`, nested `nicely`, or
+//!    any redirected/piped stdio descriptor): keep `CMD` in the caller's foreground process group
+//!    (`own_pgrp = false`) so `CMD` is never demoted into a background process group on its own
+//!    controlling terminal.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
@@ -42,29 +55,72 @@ fn std_fds_are_controlling_tty(caller_pgrp: libc::pid_t) -> bool {
         .all(|fd| unsafe { libc::isatty(fd) == 1 && libc::tcgetpgrp(fd) == caller_pgrp })
 }
 
-fn open_owned_tty() -> (Option<File>, libc::pid_t) {
+/// Returns `true` iff at least one standard descriptor refers to this process's controlling
+/// terminal with `caller_pgrp` in the foreground (fallback when `/dev/tty` cannot be opened).
+fn any_std_fd_is_ctty_foreground(caller_pgrp: libc::pid_t) -> bool {
+    [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
+        .into_iter()
+        .any(|fd| unsafe { libc::isatty(fd) == 1 && libc::tcgetpgrp(fd) == caller_pgrp })
+}
+
+struct TtyDisposition {
+    /// Open `/dev/tty` iff Case 3 holds (we should transfer foreground to the child's new pgrp).
+    tty: Option<File>,
+    caller_pgrp: libc::pid_t,
+    /// `true` for Cases 1, 2, and 3 (spawn child in its own pgrp); `false` for Case 4 (caller is
+    /// in the controlling terminal's foreground but cannot transfer foreground, so keep child in
+    /// `caller_pgrp`).
+    own_pgrp: bool,
+}
+
+fn classify_tty() -> TtyDisposition {
     let pid = unsafe { libc::getpid() };
     let caller_pgrp = unsafe { libc::getpgrp() };
-    // Only transfer foreground when this process is its own process-group leader (the job the
-    // shell or session handed the terminal to). Wrappers sharing a parent's process group (for
-    // example nested `nicely` under a non-`exec` parent or parallel `make -j` recipes) leave the
-    // terminal untouched so siblings keep foreground and `Ctrl-Z` stops the enclosing job.
-    if caller_pgrp != pid || !std_fds_are_controlling_tty(caller_pgrp) {
-        return (None, caller_pgrp);
-    }
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .ok();
-    let owns_fg = tty
-        .as_ref()
-        .is_some_and(|f| unsafe { libc::tcgetpgrp(f.as_raw_fd()) } == caller_pgrp);
-    if owns_fg {
-        (tty, caller_pgrp)
-    } else {
-        (None, caller_pgrp)
+    let caller_is_fg = match tty.as_ref() {
+        Some(f) => unsafe { libc::tcgetpgrp(f.as_raw_fd()) == caller_pgrp },
+        None => any_std_fd_is_ctty_foreground(caller_pgrp),
+    };
+    if !caller_is_fg {
+        // Case 1 (no controlling terminal) or Case 2 (already in a background process group).
+        return TtyDisposition {
+            tty: None,
+            caller_pgrp,
+            own_pgrp: true,
+        };
     }
+    // Only transfer foreground when this process is its own process-group leader (the job the
+    // shell or session handed the terminal to) and all three standard descriptors refer to the
+    // controlling terminal. Wrappers sharing a parent's process group (for example `bash -c`,
+    // `timeout`, nested `nicely`, or parallel `make -j` recipes) or with redirected/piped stdio
+    // stay in `caller_pgrp` (`own_pgrp = false`, Case 4) so `CMD` keeps foreground access without
+    // stealing the terminal from siblings or breaking `Ctrl-Z`.
+    if caller_pgrp == pid && std_fds_are_controlling_tty(caller_pgrp) && tty.is_some() {
+        // Case 3: caller owns foreground exclusively and can transfer it to `CMD`'s new pgrp.
+        TtyDisposition {
+            tty,
+            caller_pgrp,
+            own_pgrp: true,
+        }
+    } else {
+        // Case 4: caller is in foreground, cannot transfer foreground -> do not demote `CMD`.
+        TtyDisposition {
+            tty: None,
+            caller_pgrp,
+            own_pgrp: false,
+        }
+    }
+}
+
+/// Returns whether a supervised child (or macOS verified-handoff child) should be placed in its
+/// own process group (`true` in Cases 1–3, `false` in Case 4).
+#[cfg(target_os = "macos")]
+pub(crate) fn should_create_own_pgrp() -> bool {
+    classify_tty().own_pgrp
 }
 
 /// Prepared foreground transfer registered on a `Command` before `spawn()`.
@@ -75,17 +131,19 @@ fn open_owned_tty() -> (Option<File>, libc::pid_t) {
 pub(crate) struct PendingTtyForeground {
     tty: Option<File>,
     caller_pgrp: libc::pid_t,
+    own_pgrp: bool,
 }
 
 impl PendingTtyForeground {
     /// Registers a `pre_exec` hook on `c` to move the child into the controlling terminal's
     /// foreground before `exec`, eliminating the startup window where `CMD` could stop on
-    /// `SIGTTIN`/`SIGTTOU`. Leaves `c` untouched unless this process leads the foreground
-    /// process group (`getpgrp() == getpid()`) with fds 0, 1, and 2 all referring to `/dev/tty`.
+    /// `SIGTTIN`/`SIGTTOU`. Leaves `c` untouched unless Case 3 holds (`getpgrp() == getpid()` in
+    /// the foreground with fds 0, 1, and 2 all referring to `/dev/tty`).
     pub(crate) fn prepare(c: &mut Command) -> Self {
-        let (tty, caller_pgrp) = open_owned_tty();
-        if let Some(ref f) = tty {
+        let disp = classify_tty();
+        if let Some(ref f) = disp.tty {
             let tty_fd = f.as_raw_fd();
+            let caller_pgrp = disp.caller_pgrp;
             unsafe {
                 c.pre_exec(move || {
                     let pid = libc::getpid();
@@ -96,7 +154,17 @@ impl PendingTtyForeground {
                 });
             }
         }
-        Self { tty, caller_pgrp }
+        Self {
+            tty: disp.tty,
+            caller_pgrp: disp.caller_pgrp,
+            own_pgrp: disp.own_pgrp,
+        }
+    }
+
+    /// Returns `true` when the child should be spawned in its own process group (`setpgid(0, 0)`),
+    /// or `false` in Case 4 where it must remain in `caller_pgrp` to keep foreground access.
+    pub(crate) fn own_pgrp(&self) -> bool {
+        self.own_pgrp
     }
 
     /// Completes ownership tracking once `c.spawn()` has succeeded with `child_pgrp`.
@@ -152,13 +220,14 @@ impl TtyForeground {
     /// (used by macOS verified handoff).
     #[cfg(target_os = "macos")]
     pub(crate) fn acquire(child_pgrp: libc::pid_t) -> Self {
-        let (tty, caller_pgrp) = open_owned_tty();
-        let transferred = tty
+        let disp = classify_tty();
+        let transferred = disp
+            .tty
             .as_ref()
             .is_some_and(|f| unsafe { tcsetpgrp_masked(f.as_raw_fd(), child_pgrp) });
         Self {
-            tty,
-            caller_pgrp,
+            tty: disp.tty,
+            caller_pgrp: disp.caller_pgrp,
             child_pgrp,
             transferred,
         }

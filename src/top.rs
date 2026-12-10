@@ -302,6 +302,10 @@ fn event_text(e: &serde_json::Value) -> Option<(&'static str, String)> {
         "grant_end" if e["reclaimed"] == true => {
             ("reclaim", format!("{who}: wrapper gone, grant taken back"))
         }
+        "grant_end" if e["stopped_sig"].is_string() => (
+            "stopped",
+            format!("{who}: stopped ({}), grant released", s("stopped_sig")),
+        ),
         "grant_end" => ("release", format!("{who} (peak {} MB)", n("peak_mb"))),
         "oom" => (
             "OOM",
@@ -328,7 +332,7 @@ fn event_style(kind: &str) -> Style {
         "grant" => Style::new().fg(GOOD),
         "backfill" => Style::new().fg(OURS),
         "OOM" => Style::new().fg(BAD).bold(),
-        "backstop" | "reclaim" => Style::new().fg(WARN),
+        "backstop" | "reclaim" | "stopped" => Style::new().fg(WARN),
         "queued" => dim(),
         _ => Style::new(),
     }
@@ -2531,6 +2535,26 @@ mod tests {
         assert_eq!(queued("1..1"), "r › t (1 CPU)");
         assert_eq!(queued("4..4"), "r › t (4 CPUs)");
         assert_eq!(queued("1..4"), "r › t (1..4 CPUs)");
+    }
+
+    #[test]
+    fn stopped_grant_end_renders_signal_in_events_pane() {
+        let mut app = fixture();
+        app.push_event(&serde_json::json!({
+            "t": 1_700_000_000_000u64,
+            "ev": "grant_end",
+            "run": "fix-login",
+            "task": "api:pytest",
+            "peak_mb": 42,
+            "clean": true,
+            "reclaimed": false,
+            "stopped_sig": "SIGTTOU"
+        }));
+        let out = text_at(&app, 120, 40);
+        assert!(
+            out.contains("stopped") && out.contains("SIGTTOU") && out.contains("api:pytest"),
+            "expected stopped_sig in Events pane:\n{out}"
+        );
     }
 
     #[test]
