@@ -1,10 +1,10 @@
 [env]
 # supertest-ai/review-workflow revision run by the review and gate-evidence tasks (via uvx).
-REVIEW_WORKFLOW_REF = "12714e5d1e72a331a3c02b0dc8a5f72520ad9c92"
+REVIEW_WORKFLOW_REF = "3d52b0359dba0dcb25173a6432decaece43f9771"
 
 [tasks.review]
 description = "Branch-mode local code review of staged or committed changes vs origin/main (omit --pr while iterating)"
-run = 'uvx --from "git+https://github.com/supertest-ai/review-workflow.git@${REVIEW_WORKFLOW_REF}" review-workflow local run'
+run = 'uvx --from "git+https://github.com/supertest-ai/review-workflow.git@${REVIEW_WORKFLOW_REF}" review-workflow local run --driver antigravity'
 
 [tasks.review-post]
 description = "Publish the converged .review/run summary and batched inline review to a PR: mise run review-post -- --pr <pr>"
