@@ -36,9 +36,10 @@ Wrap the **leaf** command that does the real work, never an orchestrator (`mise 
    nicely --provisional --cpus 1..8 --key api:test -- pytest -n {cpus}
    ```
 
-   With no prior measured history on a governed host, `--provisional` keeps any flags you declared
-   and books conservative defaults for omitted ones: `--cpus 1..2` when `--cpus` is omitted, and
-   `512M` fixed memory (with no kill cap) when no memory flag is declared. When `CMD` exits,
+   On a governed host, `--provisional` keeps any flags you declared and books conservative
+   defaults for omitted ones: `--cpus 1..2` whenever `--cpus` is omitted, and, while the key has no
+   measured history, `512M` fixed memory (with no kill cap) when neither `--mem` nor
+   `--mem-per-worker` is declared. When `CMD` exits,
    `nicely` prints one paste-ready sizing line on stderr:
 
    ```text
@@ -101,7 +102,10 @@ next run:
 - **Headroom:** **25%** (`HEADROOM = 1.25`, rounded up) above the **maximum** observed peak in the
   window (not a percentile, so a 1-in-10 spike still fits).
 - **Undeclared memory:** `nicely` books `ceil(max(peak_mb) × 1.25)` as a flat charge without
-  enabling a hard OOM kill limit (`≥ 0.8.9`).
+  enabling a hard OOM kill limit (`≥ 0.8.9`). That charge is the same at every width the server
+  could grant: a task that once ran at 8 workers is booked its 8-worker peak at 1 worker, and its
+  first run wider than any in its history is booked no more than its widest peak so far. Declare
+  `--mem-per-worker` if memory grows with width.
 - **Declared memory is a floor:** history raises bookings above your declared `--mem` /
   `--mem-per-worker` when measured peaks are higher, and never drops below your declaration.
 - **CPU width cap and peak charging:** if runs with extra workers stay below their width over
@@ -128,7 +132,7 @@ next run:
 ## 3. When to declare memory
 
 *Requires `≥ 0.8.17` for multi-width upper-envelope shape fitting and the `1..=hi` floor invariant,
-and `≥ 0.8.10` for Linux ancestor cgroup ceiling bounds.*
+and `≥ 0.8.20` for Linux ancestor cgroup ceiling bounds.*
 
 Declare `--mem` and/or `--mem-per-worker` only when one of these applies:
 
@@ -137,7 +141,7 @@ Declare `--mem` and/or `--mem-per-worker` only when one of these applies:
 2. **The lane needs a hard memory limit.** Undeclared tasks have no `MemoryMax` (Linux) and no
    watchdog kill limit (macOS). Only declaring memory enables the hard cap
    `cap_mb(m) = max(1.5 × m, m + 256 MB)` (bounded by any Linux ancestor cgroup `memory.max`
-   ceiling, `≥ 0.8.10`).
+   ceiling, `≥ 0.8.20`).
 3. **A ranged task's memory grows with worker count.** Without `--mem-per-worker`, history books one
    flat worst-case peak at every width. Declaring base `--mem` + `--mem-per-worker` lets the server
    pick the widest width that fits free memory (`mem_fixed + w × mem_per_worker`), and activates
@@ -257,14 +261,15 @@ Watch four signals across `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` (`kind: 
 |---|---|---|
 | **Waits labelled `mem` (or `container_mem`)** | `wait_by.mem` / `wait_by.container_mem` in `events-*.jsonl` ([Query 4](analysis.md#4-where-the-waiting-went)); `blocked by mem` / `container_mem` in `nicely status --brief` (`--json` `blocked`/`why`) and `nicely top` Queue pane. | Find tasks over-booking memory (row 3 below); split fixed `--mem` or `--container-mem` into base + per-worker on ranged tasks; lower a high `--cpus` floor (`A`) so tasks can start narrower. |
 | **OOM at its own cap** | Wrapper stderr (`nicely: killed, exceeded memory grant …`); `oom: true` in `events-*.jsonl`; trailing `killed` token in `$XDG_STATE_HOME/nicely/mem/<key>-<hash>`; `oom` entries in `nicely top` Events pane. *(An undeclared task hit by host OOM logs `no memory declared, so no cap` and sets `oom: false`.)* | Remember `cap_mb(m) = max(1.5 × m, m + 256 MB)`. Locally, history already doubles the killed run (`2 × max(peak, cap)`) until settled. If kills recur on fresh hosts/keys (or under `--unmeasured`), raise `--mem` / `--mem-per-worker`, bench a ranged task for base + per-worker, or drop declared memory if a hard cap is unnecessary. |
-| **Booking far above peak** | `mem_mb` vs `peak_mb` in `events-*.jsonl` ([Query 2](analysis.md#2-memory-estimate-and-grant-against-what-was-used)), plus `container_mem_*` vs `container_peak_mb` (sliced Linux) or `daemon_peak_mb` (Linux `--unmeasured`); live `peak / grant` in `nicely status --brief` (`--json`) and `nicely top` Running pane. | History raises declarations and never lowers them. If `peak_mb` stays far below `mem_mb` (after ruling out a single spike in the last 10 runs), lower the declared `--mem` / `--mem-per-worker`, remove it so history sizes it, or re-bench a ranged task to move fixed memory into `--mem-per-worker`. |
+| **Booking far above peak** | `mem_mb` vs `peak_mb` in `events-*.jsonl` ([Query 2](analysis.md#2-memory-estimate-and-grant-against-what-was-used)), plus `container_mem_*` vs `container_peak_mb` (sliced Linux) or `daemon_peak_mb` (Linux `--unmeasured`); live `peak_mb` vs `mem_mb` under `running` in `nicely status --json`, and `peak/grant` in the `nicely top` Running pane. | History raises declarations and never lowers them. If `peak_mb` stays far below `mem_mb` (after ruling out a single spike in the last 10 runs), lower the declared `--mem` / `--mem-per-worker`, remove it so history sizes it, or re-bench a ranged task to move fixed memory into `--mem-per-worker`. |
 | **High throttled time** | Linux cgroup slice/scope runs only (`≥ 0.8.12`, absent on macOS and non-cgroup runs): `throttled_usec` in `events-*.jsonl` (`throttled_usec / (duration_ms * 1000) > 0.2` indicates overthreading), `throttled_ratio` / `"warning": "overthreaded"` in `nicely bench`, and `observed.throttled_ratio` / `throttled` in `--probe-json`. *(Not shown in `nicely status` or `nicely top`.)* | The command is spawning more threads than `{cpus}`. Wire `{cpus}` or `NICELY_CPUS` into the tool's thread/worker flag (e.g. `RAYON_NUM_THREADS={cpus}`, `-j {cpus}`), or raise `--cpus` if the tool has no knob. |
 
 Released `wait_by` labels (through `0.8.26`) are `cpu`, `mem`, `container_mem`, `reservation`,
 `backstop` (CPU feedback or OS memory pressure), `priority`, `unknown`, and `parent` (nested
 tasks). From `0.9.0`: `cpu_feedback` splits out of `backstop` (leaving `backstop` for OS
 memory-pressure pauses only), and queued tail tasks that cannot fit the current room charge their
-own shortfall (`mem`, `cpu`, `cpu_feedback`, `container_mem`, `backstop`) instead of `reservation`.
+own shortfall (`mem`, `cpu`, `cpu_feedback`, `container_mem`, `backstop`) instead of `reservation`
+or `priority`.
 
 ## 7. Containers and image builds
 
