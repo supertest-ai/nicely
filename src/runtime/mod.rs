@@ -22,18 +22,18 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::engine::effect::{Effect, EventRecord, build_http_status};
+use crate::engine::effect::{Effect, EventRecord, build_http_status, build_snapshot};
 use crate::engine::types::{ConnId, EngineConfig, OpId, ProcKey, RunId, WatcherId};
 use crate::engine::wire::{
     ClientFrame, LeaveOutcome, SampleRoot, ServerFrame, TermSignal, WireKind, WirePacket,
     parse_client_line,
 };
-use crate::engine::world::ServerLifecycle;
+use crate::engine::world::{ServerLifecycle, WorldDelta};
 use crate::engine::{self, EngineState};
 use crate::{events, identity, snapshot};
 
 use self::fifo::FifoManager;
-use self::http_status::StatusHttpServer;
+use self::http_status::{StatusHttpConfig, StatusHttpServer};
 use self::replay::InputLogWriter;
 use self::sampler::{ContainerVmProbe, MemCeiling, Sampler};
 
@@ -93,6 +93,21 @@ fn now_wall_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Listener options for `nicely serve --status-http` (plus optional `--status-page` and peers).
+#[derive(Clone, Debug)]
+pub struct StatusHttpListen {
+    pub addr: SocketAddr,
+    pub status_page: bool,
+    pub peers: Vec<String>,
+}
+
+fn serialize_public_top(state: &EngineState, host: &str) -> Option<Vec<u8>> {
+    let plan = engine::schedule::project_schedule(&state.world, &WorldDelta::default());
+    let snap = build_snapshot(&state.world, &plan);
+    let top = snapshot::PublicTop::from_snapshot(&snap, host, env!("CARGO_PKG_VERSION"));
+    serde_json::to_vec(&top).ok()
+}
+
 /// Runs the nicely server event loop on `sock`.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
@@ -101,7 +116,7 @@ pub fn serve(
     runtime_dir: PathBuf,
     state_dir: PathBuf,
     log_path: Option<PathBuf>,
-    status_http: Option<SocketAddr>,
+    status_http: Option<StatusHttpListen>,
     ceiling: Option<MemCeiling>,
     container_vm: ContainerVmProbe,
 ) -> Result<(), ServeError> {
@@ -233,10 +248,19 @@ pub fn serve(
     let host = crate::short_hostname().unwrap_or_else(|| "unknown".into());
     let mut state = EngineState::new(config, start_wall);
     let mut status_http_server = status_http
-        .map(|addr| {
-            let initial = serde_json::to_vec(&build_http_status(&state.world, &host))
+        .map(|listen| {
+            let initial_status = serde_json::to_vec(&build_http_status(&state.world, &host))
                 .unwrap_or_else(|_| b"{}".to_vec());
-            StatusHttpServer::start(addr, initial)
+            let initial_top = listen
+                .status_page
+                .then(|| serialize_public_top(&state, &host).unwrap_or_else(|| b"{}".to_vec()));
+            let http_cfg = StatusHttpConfig {
+                host: host.clone(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                status_page: listen.status_page,
+                peers: listen.peers,
+            };
+            StatusHttpServer::start(listen.addr, http_cfg, initial_status, initial_top)
         })
         .transpose()?;
 
@@ -367,7 +391,11 @@ pub fn serve(
         if let Some(http) = status_http_server.as_ref()
             && let Ok(bytes) = serde_json::to_vec(&build_http_status(&state.world, &host))
         {
-            http.update(bytes);
+            let top_bytes = http
+                .status_page_enabled()
+                .then(|| serialize_public_top(&state, &host))
+                .flatten();
+            http.update(bytes, top_bytes);
         }
 
         for eff in effects {

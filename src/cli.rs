@@ -35,6 +35,10 @@ pub(crate) struct ServeOptions {
     pub feedback: bool,
     #[arg(long)]
     pub status_http: Option<SocketAddr>,
+    #[arg(long)]
+    pub status_page: bool,
+    #[arg(long)]
+    pub status_http_peer: Vec<String>,
     #[arg(long, requires = "feedback")]
     pub queue_aware_growth: bool,
     /// A supervisor owns this server: it never idle-exits, refuses `SHUTDOWN_IF_IDLE`, and takes

@@ -257,6 +257,262 @@ pub struct HttpStatus {
     pub supervised: bool,
 }
 
+/// Allowlisted read-only JSON projection served by `GET /v1/top` when `nicely serve --status-http`
+/// and `--status-page` are both enabled.
+///
+/// Built strictly by allowlist from in-memory daemon state: omits PIDs/PGIDs, thread IDs,
+/// `task_id`, cgroup paths, command lines/argv, environment variables, working directory paths,
+/// and usernames.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PublicTop {
+    pub schema: u32,
+    pub version: String,
+    pub host: String,
+    /// Unix ms when taken.
+    #[serde(rename = "t_ms")]
+    pub t: u64,
+    /// fifo | easy | group
+    pub sched: String,
+    #[serde(rename = "cpus_nominal")]
+    pub nominal: usize,
+    #[serde(rename = "cpus_pool")]
+    pub pool: usize,
+    #[serde(rename = "cpus_outside", default)]
+    pub outside: f64,
+    #[serde(
+        rename = "cpus_competing",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub competing: Option<f64>,
+    #[serde(rename = "cpus_used")]
+    pub used: usize,
+    #[serde(rename = "mem_budget_mb")]
+    pub mem_budget: usize,
+    #[serde(rename = "mem_reserved_mb")]
+    pub mem_reserved: usize,
+    #[serde(rename = "mem_avail_mb")]
+    pub mem_avail: usize,
+    /// Numeric ceiling (MB) when capped; cgroup path is intentionally omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ceiling_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_budget_mb: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_reserved_mb: Option<usize>,
+    pub load1: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores_busy_peak: Option<f64>,
+    #[serde(
+        rename = "psi_cpu_pct",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub psi_cpu: Option<f64>,
+    #[serde(rename = "mem_pressure")]
+    pub pressure: String,
+    pub mem_backstop: bool,
+    pub head: Option<PublicHead>,
+    pub runs: Vec<PublicRun>,
+    pub running: Vec<PublicRunningTask>,
+    pub queue: Vec<PublicQueuedTask>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PublicHead {
+    /// 0-based index into `queue` for the head task.
+    pub index: usize,
+    pub reservation_in_s: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PublicRun {
+    /// Opaque sequential run group number (`"1"`, `"2"`, …); never a PID or raw `NICELY_GROUP`.
+    pub group: String,
+    /// Run label (`NICELY_LABEL`, else git branch name, else directory basename).
+    pub label: String,
+    pub class: String,
+    pub done: usize,
+    pub running: usize,
+    pub queued: usize,
+    #[serde(rename = "finish_in_s")]
+    pub eta_s: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PublicRunningTask {
+    /// Opaque sequential run group matching `runs[].group`.
+    pub group: String,
+    /// Run label (`NICELY_LABEL`, else git branch name, else directory basename).
+    pub run: String,
+    /// Task label (`MOON_TARGET`, else `--key`, else executable basename only; never argv).
+    pub task: String,
+    pub class: String,
+    pub cpus: usize,
+    #[serde(rename = "mem_mb")]
+    pub mem: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_mb: Option<u64>,
+    pub peak_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores_now: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cores_peak: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_current_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_peak_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_shared: Option<usize>,
+    pub elapsed_s: f64,
+    #[serde(rename = "expected_s")]
+    pub est_s: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PublicQueuedTask {
+    /// Opaque sequential run group matching `runs[].group`.
+    pub group: String,
+    /// Run label (`NICELY_LABEL`, else git branch name, else directory basename).
+    pub run: String,
+    /// Task label (`MOON_TARGET`, else `--key`, else executable basename only; never argv).
+    pub task: String,
+    pub class: String,
+    pub want_cpus: String,
+    #[serde(rename = "want_mem_mb")]
+    pub want_mem: usize,
+    pub need_cpus: usize,
+    #[serde(rename = "need_mem_mb")]
+    pub need_mem: usize,
+    pub elapsed_s: f64,
+    #[serde(rename = "expected_s")]
+    pub est_s: Option<f64>,
+    pub blocked: Option<String>,
+    pub why: Option<String>,
+    pub start_in_s: Option<f64>,
+    pub start_at_least: bool,
+}
+
+impl PublicTop {
+    /// Projects a full daemon `Snapshot` into the allowlisted public `/v1/top` payload.
+    pub fn from_snapshot(s: &Snapshot, host: &str, version: &str) -> Self {
+        let mut group_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut next_group = 1usize;
+        let mut anon_group = |raw: &str| -> String {
+            if let Some(existing) = group_map.get(raw) {
+                return existing.clone();
+            }
+            let assigned = next_group.to_string();
+            next_group += 1;
+            group_map.insert(raw.to_string(), assigned.clone());
+            assigned
+        };
+
+        let runs: Vec<PublicRun> = s
+            .runs
+            .iter()
+            .map(|r| PublicRun {
+                group: anon_group(&r.group),
+                label: r.label.clone(),
+                class: r.class.clone(),
+                done: r.done,
+                running: r.running,
+                queued: r.queued,
+                eta_s: r.eta_s,
+            })
+            .collect();
+
+        let running: Vec<PublicRunningTask> = s
+            .running
+            .iter()
+            .map(|t| PublicRunningTask {
+                group: anon_group(&t.group),
+                run: t.run.clone(),
+                task: t.task.clone(),
+                class: t.class.clone(),
+                cpus: t.cpus,
+                mem: t.mem,
+                current_mb: t.current_mb,
+                peak_mb: t.peak_mb,
+                cores: t.cores,
+                cores_now: t.cores_now,
+                cores_peak: t.cores_peak,
+                unmeasured: t.unmeasured,
+                daemon_current_mb: t.daemon_current_mb,
+                daemon_peak_mb: t.daemon_peak_mb,
+                daemon_shared: t.daemon_shared,
+                elapsed_s: t.elapsed_s,
+                est_s: t.est_s,
+            })
+            .collect();
+
+        let head = s.head.as_ref().and_then(|h| {
+            s.queue
+                .iter()
+                .position(|t| t.id == h.id)
+                .map(|index| PublicHead {
+                    index,
+                    reservation_in_s: h.reservation_in_s,
+                })
+        });
+
+        let queue: Vec<PublicQueuedTask> = s
+            .queue
+            .iter()
+            .map(|t| PublicQueuedTask {
+                group: anon_group(&t.group),
+                run: t.run.clone(),
+                task: t.task.clone(),
+                class: t.class.clone(),
+                want_cpus: t.want_cpus.clone(),
+                want_mem: t.want_mem,
+                need_cpus: t.need_cpus,
+                need_mem: t.need_mem,
+                elapsed_s: t.elapsed_s,
+                est_s: t.est_s,
+                blocked: t.blocked.clone(),
+                why: t.why.clone(),
+                start_in_s: t.start_in_s,
+                start_at_least: t.start_at_least,
+            })
+            .collect();
+
+        let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+        Self {
+            schema: s.schema,
+            version: version.to_string(),
+            host: host.to_string(),
+            t: s.t,
+            sched: s.sched.clone(),
+            nominal: s.nominal,
+            pool: s.pool,
+            outside: finite(s.outside),
+            competing: s.competing.filter(|v| v.is_finite()),
+            used: s.used,
+            mem_budget: s.mem_budget,
+            mem_reserved: s.mem_reserved,
+            mem_avail: s.mem_avail,
+            mem_ceiling_mb: s.mem_ceiling_mb,
+            container_budget_mb: s.container_budget_mb,
+            container_reserved_mb: s.container_reserved_mb,
+            load1: finite(s.load1),
+            cores_busy_peak: s.cores_busy_peak.filter(|v| v.is_finite()),
+            psi_cpu: s.psi_cpu.filter(|v| v.is_finite()),
+            pressure: s.pressure.clone(),
+            mem_backstop: s.mem_backstop,
+            head,
+            runs,
+            running,
+            queue,
+        }
+    }
+}
+
 /// 42s, 3m05s, 1h02m.
 pub fn dur(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
