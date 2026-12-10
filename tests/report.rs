@@ -1,8 +1,7 @@
-//! Integration tests for `nicely report` (Phase 1 offline EventRecord fold).
+//! Integration tests for `nicely report`.
 //!
-//! Includes a real trimmed production fixture (`tests/fixtures/report/events-b01-slice.jsonl`,
-//! 2026-12-10T04:30:00Z..06:30:00Z from a 32-CPU Linux build host with task/run names anonymized)
-//! whose reference figures were computed directly by `python3 -I util.py`.
+//! Includes a trimmed production fixture (`tests/fixtures/report/events-b01-slice.jsonl`,
+//! 2026-12-10T04:30:00Z..06:30:00Z from a 32-CPU Linux build host with task/run names anonymized).
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -29,7 +28,7 @@ fn reproduces_util_py_on_real_b01_fixture() {
     let fixture = fixture_path();
     let fixture_str = fixture.to_str().unwrap();
 
-    // Human output must reproduce every figure computed by `python3 -I util.py b01-slice <fixture>`.
+    // Human output must match the expected reference figures for the b01-slice fixture.
     let human = run_report(&[fixture_str, "--host", "b01-slice"], tmp.path());
     assert!(
         human.status.success(),
@@ -108,7 +107,7 @@ fn window_filter_matches_util_py_and_multi_file_is_order_independent() {
     let fixture = fixture_path();
     let fixture_str = fixture.to_str().unwrap();
 
-    // Window 05:00Z..06:00Z verified against `python3 -I util.py --since ... --until ...`.
+    // Window 05:00Z..06:00Z matches the expected filtered figures.
     let win = run_report(
         &[
             fixture_str,
@@ -338,7 +337,7 @@ fn tolerates_older_event_record_shapes() {
         "exit": 0,
         "peak_mb": 2000
     });
-    // 3. v0.4/v0.5 task with wait_by and wait_ms, but missing arrival_ms and #45 decision fields.
+    // 3. Legacy task with wait_by, wait_ms, and start_ms, but missing arrival_ms and decision fields.
     let legacy_task_wait = serde_json::json!({
         "t": t0 + 50_000,
         "kind": "task",
@@ -447,5 +446,140 @@ fn skips_malformed_and_torn_lines_with_warning_and_json_count() {
     assert!(
         String::from_utf8_lossy(&human_out.stdout)
             .contains("[torn] minutes with queue>0: 9 (0.1 h)")
+    );
+}
+
+#[test]
+fn handles_pre45_task_without_start_ms_or_ran_and_escapes_crafted_csv_causes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("events-hardening.jsonl");
+    let t0: u64 = 1_700_000_040_000;
+    assert_eq!(t0 % 60_000, 0);
+
+    let sample0 = serde_json::json!({
+        "t": t0 + 10_000,
+        "kind": "sample",
+        "cpus_nominal": 8,
+        "cpus_pool": 8,
+        "cpus_granted": 4,
+        "cores_busy": 2.0,
+        "cores_ours": 2.0,
+        "cores_outside": 0.0,
+        "mem_budget_mb": 8000,
+        "mem_reserved_mb": 4000,
+        "mem_avail_mb": 6000,
+        "load1": 1.0,
+        "pressure": "normal",
+        "running": 1,
+        "queued": 1
+    });
+    let sample1 = serde_json::json!({
+        "t": t0 + 70_000,
+        "kind": "sample",
+        "cpus_nominal": 8,
+        "cpus_pool": 8,
+        "cpus_granted": 4,
+        "cores_busy": 2.0,
+        "cores_ours": 2.0,
+        "cores_outside": 0.0,
+        "mem_budget_mb": 8000,
+        "mem_reserved_mb": 4000,
+        "mem_avail_mb": 6000,
+        "load1": 1.0,
+        "pressure": "normal",
+        "running": 1,
+        "queued": 1
+    });
+
+    // Pre-#45 legacy task: no `ran`, no `start_ms`, no `arrival_ms`, with `t` and `duration_ms > 0`
+    // and normal `wait_by` keys (`cpu`, `mem`, `reservation`).
+    let pre45_task = serde_json::json!({
+        "t": t0 + 50_000,
+        "kind": "task",
+        "run": "r",
+        "task": "pre45",
+        "group": "g1",
+        "class": "background",
+        "cpus_min": 1,
+        "cpus_max": 2,
+        "mem_per_worker_mb": 0,
+        "mem_fixed_mb": 2000,
+        "width": 2,
+        "wait_ms": 10_000,
+        "wait_by": {"cpu": 2_000, "mem": 3_000, "reservation": 5_000},
+        "duration_ms": 20_000,
+        "est_ms": 20_000,
+        "cpu_ms": 20_000,
+        "exit": 0,
+        "peak_mb": 1600
+    });
+
+    // Minute 1 task with crafted `wait_by` key containing `,`, `"`, `\n`, and leading `=`.
+    let crafted_task = serde_json::json!({
+        "t": t0 + 110_000,
+        "kind": "task",
+        "run": "r",
+        "task": "crafted",
+        "group": "g1",
+        "class": "background",
+        "cpus_min": 1,
+        "cpus_max": 2,
+        "mem_per_worker_mb": 0,
+        "mem_fixed_mb": 1000,
+        "ran": true,
+        "width": 1,
+        "arrival_ms": t0 + 65_000,
+        "wait_ms": 5_000,
+        "wait_by": {"=CMD,a\"b\nc": 5_000},
+        "start_ms": t0 + 70_000,
+        "duration_ms": 40_000,
+        "est_ms": 40_000,
+        "cpu_ms": 10_000,
+        "exit": 0,
+        "peak_mb": 800
+    });
+
+    fs::write(
+        &log_path,
+        format!("{sample0}\n{sample1}\n{pre45_task}\n{crafted_task}\n"),
+    )
+    .unwrap();
+
+    // JSON verifies pre-#45 legacy task is counted in running utilisation and wait attribution.
+    let json_out = run_report(
+        &[log_path.to_str().unwrap(), "--host", "h", "--json"],
+        tmp.path(),
+    );
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(doc["skipped_lines"], 0);
+    assert_eq!(doc["minutes"][0]["ntasks"], 1);
+    assert!((doc["minutes"][0]["mem_inslice"].as_f64().unwrap() - 1600.0 / 8000.0).abs() < 1e-9);
+    assert!((doc["minutes"][0]["cause"]["reservation"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+
+    // CSV verifies normal causes stay unquoted/parity-identical and crafted key is RFC 4180 escaped
+    // on a single physical line with formula prefix neutralized.
+    let csv_out = run_report(&[log_path.to_str().unwrap(), "--csv"], tmp.path());
+    assert!(csv_out.status.success());
+    let csv = String::from_utf8(csv_out.stdout).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "crafted newline must not split CSV row: {csv:?}"
+    );
+    assert!(
+        lines[1].ends_with(",cpu=0.20;mem=0.30;reservation=0.50"),
+        "normal causes must stay unquoted: {}",
+        lines[1]
+    );
+    assert!(
+        lines[2].ends_with(r#","'=CMD,a""bc=1.00""#),
+        "crafted cause must be RFC 4180 escaped and formula-neutralized: {}",
+        lines[2]
     );
 }

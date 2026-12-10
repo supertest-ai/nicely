@@ -212,6 +212,30 @@ pub fn format_human(report: &FoldReport) -> String {
     out
 }
 
+/// Escape a CSV field per RFC 4180 while stripping control characters (`\r`, `\n`, etc.) so
+/// each minute stays a single physical line, and neutralizing spreadsheet formula prefixes
+/// (`=`, `+`, `-`, `@`). Plain cause strings such as `cpu=0.50;mem=0.50` remain unquoted.
+fn csv_escape_field(raw: &str) -> String {
+    let mut sanitized: String = raw.chars().filter(|&c| !c.is_control()).collect();
+    if sanitized.trim_start().starts_with(['=', '+', '-', '@']) {
+        sanitized.insert(0, '\'');
+    }
+    if sanitized.contains([',', '"']) || sanitized.starts_with(' ') || sanitized.ends_with(' ') {
+        let mut quoted = String::with_capacity(sanitized.len() + 2);
+        quoted.push('"');
+        for ch in sanitized.chars() {
+            if ch == '"' {
+                quoted.push('"');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('"');
+        quoted
+    } else {
+        sanitized
+    }
+}
+
 /// Render the per-minute series as CSV.
 pub fn format_csv(report: &FoldReport) -> String {
     let mut out = String::from(
@@ -222,12 +246,13 @@ pub fn format_csv(report: &FoldReport) -> String {
             .daemon_mem_mb
             .map(|mb| format!("{mb:.3}"))
             .unwrap_or_default();
-        let cause = r
+        let raw_cause = r
             .cause
             .iter()
             .map(|(k, v)| format!("{k}={v:.2}"))
             .collect::<Vec<_>>()
             .join(";");
+        let cause = csv_escape_field(&raw_cause);
         let _ = writeln!(
             out,
             "{},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{daemon},{cause}",
@@ -331,4 +356,27 @@ pub fn main(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_escape_preserves_standard_causes_and_neutralizes_special_inputs() {
+        assert_eq!(csv_escape_field(""), "");
+        assert_eq!(
+            csv_escape_field("backstop=0.30;cpu=0.03;cpu_feedback=0.01;mem=0.06;reservation=0.60"),
+            "backstop=0.30;cpu=0.03;cpu_feedback=0.01;mem=0.06;reservation=0.60"
+        );
+        assert_eq!(csv_escape_field("a,b=1.00"), r#""a,b=1.00""#);
+        assert_eq!(csv_escape_field(r#"a"b=1.00"#), r#""a""b=1.00""#);
+        assert_eq!(csv_escape_field("a\r\nb=1.00"), "ab=1.00");
+        assert_eq!(csv_escape_field("=CMD=1.00"), "'=CMD=1.00");
+        assert_eq!(csv_escape_field("+1+1=1.00"), "'+1+1=1.00");
+        assert_eq!(csv_escape_field("-1+1=1.00"), "'-1+1=1.00");
+        assert_eq!(csv_escape_field("@SUM(A1)=1.00"), "'@SUM(A1)=1.00");
+        assert_eq!(csv_escape_field("\n=1+1,a\"b=1.00"), r#""'=1+1,a""b=1.00""#);
+        assert_eq!(csv_escape_field("=1.00"), "'=1.00");
+    }
 }
