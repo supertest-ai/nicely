@@ -261,8 +261,8 @@ pub struct MachineSample {
     /// Container VM total RAM (MB) on macOS when Docker is reachable (`None` when off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_vm_mem_mb: Option<usize>,
-    /// Current memory usage (MB) of the Linux Docker daemon cgroup (`docker.service` or user
-    /// rootless `docker.service`), when readable (`None` on macOS or when absent). Telemetry only.
+    /// Current total memory usage (MB, from `memory.current`) summed across the configured or
+    /// default Linux daemon cgroups, when readable (`None` on macOS or when absent). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
     /// Current non-reclaimable anonymous memory (MB, from `memory.stat` `anon`) summed across the

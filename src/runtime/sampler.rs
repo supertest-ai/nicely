@@ -1350,8 +1350,6 @@ pub struct DaemonCgroupSampler {
     #[cfg(any(target_os = "linux", test))]
     has_globs: bool,
     #[cfg(any(target_os = "linux", test))]
-    refresh_interval: Duration,
-    #[cfg(any(target_os = "linux", test))]
     last_refresh: Option<Instant>,
     #[cfg(any(target_os = "linux", test))]
     cached_dirs: Vec<PathBuf>,
@@ -1362,7 +1360,32 @@ impl DaemonCgroupSampler {
     pub(crate) fn new(cgroups: DaemonCgroups) -> Self {
         #[cfg(any(target_os = "linux", test))]
         {
-            Self::with_refresh_interval(cgroups, DAEMON_CGROUP_GLOB_REFRESH)
+            let (has_globs, cached_dirs) = match &cgroups {
+                DaemonCgroups::Default => (false, Vec::new()),
+                DaemonCgroups::Configured(entries) => {
+                    let has_globs = entries
+                        .iter()
+                        .any(|e| matches!(e, DaemonCgroupEntry::Glob { .. }));
+                    if has_globs {
+                        (true, Vec::new())
+                    } else {
+                        let exact: Vec<PathBuf> = entries
+                            .iter()
+                            .filter_map(|e| match e {
+                                DaemonCgroupEntry::Exact(p) => Some(p.clone()),
+                                DaemonCgroupEntry::Glob { .. } => None,
+                            })
+                            .collect();
+                        (false, dedupe_topmost_cgroups(exact))
+                    }
+                }
+            };
+            Self {
+                cgroups,
+                has_globs,
+                last_refresh: None,
+                cached_dirs,
+            }
         }
         #[cfg(not(any(target_os = "linux", test)))]
         {
@@ -1370,47 +1393,13 @@ impl DaemonCgroupSampler {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn with_refresh_interval(
-        cgroups: DaemonCgroups,
-        refresh_interval: Duration,
-    ) -> Self {
-        let (has_globs, cached_dirs) = match &cgroups {
-            DaemonCgroups::Default => (false, Vec::new()),
-            DaemonCgroups::Configured(entries) => {
-                let has_globs = entries
-                    .iter()
-                    .any(|e| matches!(e, DaemonCgroupEntry::Glob { .. }));
-                if has_globs {
-                    (true, Vec::new())
-                } else {
-                    let exact: Vec<PathBuf> = entries
-                        .iter()
-                        .filter_map(|e| match e {
-                            DaemonCgroupEntry::Exact(p) => Some(p.clone()),
-                            DaemonCgroupEntry::Glob { .. } => None,
-                        })
-                        .collect();
-                    (false, dedupe_topmost_cgroups(exact))
-                }
-            }
-        };
-        Self {
-            cgroups,
-            has_globs,
-            refresh_interval,
-            last_refresh: None,
-            cached_dirs,
-        }
-    }
-
     /// Reads Linux daemon cgroup memory from `cgroup_root` at timestamp `now`:
     /// - `DaemonCgroups::Default` checks rootless user `app.slice/docker.service`, then rootless
     ///   user `docker.service`, then `system.slice/docker.service` (first readable wins).
     /// - `DaemonCgroups::Configured` expands any globs (refreshing at most every
-    ///   `refresh_interval`), keeps only top-most unique cgroup paths, sums bytes across readable
-    ///   cgroups, and shifts to MB (`>> 20`). Vanished cgroups between refreshes are silently
-    ///   skipped; returns `None` (never `0`) when nothing is readable or the list is empty.
+    ///   `DAEMON_CGROUP_GLOB_REFRESH`), keeps only top-most unique cgroup paths, sums bytes across
+    ///   readable cgroups, and shifts to MB (`>> 20`). Vanished cgroups between refreshes are
+    ///   silently skipped; returns `None` (never `0`) when nothing is readable or the list is empty.
     #[cfg(any(target_os = "linux", test))]
     pub fn sample_at(
         &mut self,
@@ -1439,9 +1428,9 @@ impl DaemonCgroupSampler {
                     return DaemonMemSample::default();
                 }
                 if self.has_globs
-                    && self
-                        .last_refresh
-                        .is_none_or(|t| now.saturating_duration_since(t) >= self.refresh_interval)
+                    && self.last_refresh.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= DAEMON_CGROUP_GLOB_REFRESH
+                    })
                 {
                     self.cached_dirs = expand_configured_cgroups(cgroup_root, entries);
                     self.last_refresh = Some(now);
@@ -1484,13 +1473,6 @@ pub(crate) fn sample_daemon_mem(
         include_current,
         Instant::now(),
     )
-}
-
-/// Reads the Linux Docker daemon cgroup's `memory.current` (in MB), checking the user's rootless
-/// `docker.service` first and falling back to system `docker.service`. Telemetry only.
-#[cfg(test)]
-pub fn sample_docker_daemon_mem_mb(cgroup_root: &Path, uid: u32) -> Option<u64> {
-    sample_daemon_mem(cgroup_root, uid, &DaemonCgroups::Default, true).mem_mb
 }
 
 /// Discovers the tightest Linux cgroup v2 ancestor `memory.max` once at server start.
@@ -2980,7 +2962,10 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         let mib = 1024u64 * 1024;
 
         // No daemon cgroup present -> None.
-        assert_eq!(sample_docker_daemon_mem_mb(cg, 1000), None);
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true).mem_mb,
+            None
+        );
 
         // System rootful docker.service only -> reads system memory.current.
         write_cg(
@@ -2989,7 +2974,10 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             "memory.current",
             &format!("{}\n", 512 * mib),
         );
-        assert_eq!(sample_docker_daemon_mem_mb(cg, 1000), Some(512));
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true).mem_mb,
+            Some(512)
+        );
 
         // Direct user rootless docker.service takes precedence over system docker.service.
         write_cg(
@@ -2998,7 +2986,10 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             "memory.current",
             &format!("{}\n", 320 * mib),
         );
-        assert_eq!(sample_docker_daemon_mem_mb(cg, 1000), Some(320));
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true).mem_mb,
+            Some(320)
+        );
 
         // Rootless docker.service under app.slice takes highest precedence.
         write_cg(
@@ -3007,10 +2998,16 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             "memory.current",
             &format!("{}\n", 768 * mib),
         );
-        assert_eq!(sample_docker_daemon_mem_mb(cg, 1000), Some(768));
+        assert_eq!(
+            sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true).mem_mb,
+            Some(768)
+        );
 
         // Another user without rootless docker still falls back to system docker.service.
-        assert_eq!(sample_docker_daemon_mem_mb(cg, 2000), Some(512));
+        assert_eq!(
+            sample_daemon_mem(cg, 2000, &DaemonCgroups::Default, true).mem_mb,
+            Some(512)
+        );
     }
 
     #[test]
@@ -3224,7 +3221,7 @@ anon_thp 2097152
             }
         );
 
-        // Default list matches sample_docker_daemon_mem_mb precedence across rootless + system.
+        // Default discovery checks rootless app.slice, direct rootless, then system docker.service.
         write_cg(
             cg,
             "user.slice/user-1000.slice/user@1000.service/docker.service",
@@ -3240,7 +3237,7 @@ anon_thp 2097152
         assert_eq!(
             sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true),
             DaemonMemSample {
-                mem_mb: sample_docker_daemon_mem_mb(cg, 1000),
+                mem_mb: Some(320),
                 anon_mb: Some(90),
             }
         );
@@ -3259,7 +3256,7 @@ anon_thp 2097152
         assert_eq!(
             sample_daemon_mem(cg, 1000, &DaemonCgroups::Default, true),
             DaemonMemSample {
-                mem_mb: sample_docker_daemon_mem_mb(cg, 1000),
+                mem_mb: Some(768),
                 anon_mb: Some(210),
             }
         );
@@ -3267,7 +3264,7 @@ anon_thp 2097152
         assert_eq!(
             sample_daemon_mem(cg, 2000, &DaemonCgroups::Default, true),
             DaemonMemSample {
-                mem_mb: sample_docker_daemon_mem_mb(cg, 2000),
+                mem_mb: Some(512),
                 anon_mb: Some(120),
             }
         );
@@ -3401,8 +3398,7 @@ anon_thp 2097152
         let (cgroups, warnings) = crate::config::validate_daemon_cgroups(Some(&raw));
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        let mut sampler =
-            DaemonCgroupSampler::with_refresh_interval(cgroups, Duration::from_secs(2));
+        let mut sampler = DaemonCgroupSampler::new(cgroups);
         let t0 = Instant::now();
         assert_eq!(
             sampler.sample_at(cg, 900, true, t0),
@@ -3563,8 +3559,7 @@ anon_thp 2097152
         let (cgroups, warnings) = crate::config::validate_daemon_cgroups(Some(&raw));
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        let mut sampler =
-            DaemonCgroupSampler::with_refresh_interval(cgroups, Duration::from_secs(2));
+        let mut sampler = DaemonCgroupSampler::new(cgroups);
         let t0 = Instant::now();
         // World (a): 840 (docker.service) + 1500 + 620 (app.slice steps) + 909 (builder scope) = 3869 MB.
         // mem_mb: 14500 + 1800 + 900 + 4500 = 21700 MB.

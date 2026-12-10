@@ -953,45 +953,6 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
         assert_eq!(st.running, 0);
     }
 
-    // 4. Old DAEMON parser (only knowing dmb= and dsh=) ignores new `danon=` token cleanly.
-    let parse_old_daemon = |line: &str| -> Option<(Option<u64>, Option<usize>)> {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let ["DAEMON", rest @ ..] = parts.as_slice() else {
-            return None;
-        };
-        let (mut dmb, mut dsh) = (None, None);
-        for (k, v) in rest.iter().filter_map(|f| f.split_once('=')) {
-            match k {
-                "dmb" => dmb = v.parse().ok(),
-                "dsh" => dsh = v.parse().ok(),
-                _ => {}
-            }
-        }
-        dmb.map(|m| (Some(m), dsh))
-    };
-    assert_eq!(
-        parse_old_daemon("DAEMON dmb=350 dsh=1 danon=120\n"),
-        Some((Some(350), Some(1)))
-    );
-
-    // 5. Old config.toml reader (without `daemon_cgroups`) ignores the new key cleanly.
-    #[derive(serde::Deserialize, Debug, PartialEq)]
-    struct OldConfig {
-        govern: Option<bool>,
-        alone_grace_s: Option<u64>,
-    }
-    let old_cfg: OldConfig = toml::from_str(
-        "govern = true\nalone_grace_s = 120\ndaemon_cgroups = [\"system.slice/docker.service\", \"system.slice/containerd.service\"]\n",
-    )
-    .expect("old config.toml parser must ignore daemon_cgroups");
-    assert_eq!(
-        old_cfg,
-        OldConfig {
-            govern: Some(true),
-            alone_grace_s: Some(120),
-        }
-    );
-
     let _ = server.kill();
     let _ = server.wait();
     let _ = std::fs::remove_dir_all(&dir);

@@ -222,7 +222,8 @@ arrives.
   (disabling elastic narrowing) and skips all client memory and CPU history. Hard limits still apply
   to `CMD` when memory is declared (see
   [Floors, hard caps, and `--unmeasured`](sizing.md#floors-hard-caps-and---unmeasured)). On Linux,
-  `docker.service` telemetry deltas (`daemon_peak_mb`, `daemon_shared`, `daemon_base_mb`) are
+  daemon cgroup telemetry deltas (`daemon_anon_peak_mb`, `daemon_anon_base_mb`, `daemon_peak_mb`,
+  `daemon_shared`, `daemon_base_mb`, sampled from `daemon_cgroups` or default `docker.service`) are
   observation-only and not a sizing signal (see
   [What is not covered and known gaps](#what-is-not-covered-and-known-gaps)).
 - **`nicely bench`:** Does not accept `--container-mem*`; see
@@ -367,7 +368,7 @@ task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
 | Container CPU cap | Shares the slice `CPUQuota` with `CMD` (cgroup v2 hierarchical `cpu.max`) | None (measured, not limited): rootful `dockerd` places containers in an unlimited root-level twin `/sys/fs/cgroup/nicely_<pid>.slice` | None (no `--cpus` emitted) | None (no `--cpus` emitted) |
 | Client memory cap | Slice `MemoryMax = cap_mb(asked_client + C(w))`, `MemorySwapMax = 0` when **any** of `--mem`, `--mem-per-worker`, `--container-mem`, or `--container-mem-per-worker` is declared (bounded by the ancestor cgroup ceiling); none if no memory flag is declared | Same as rootless: slice `MemoryMax` on `CMD` | Scope `MemoryMax` (no `busctl`, `systemd-run` present) or the 200 ms watchdog (`NICELY_CGROUP=0`) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared (bounded by the ceiling) | 200 ms watchdog (`phys_footprint`) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared |
 | Container memory cap | Shares the slice `MemoryMax` + `MemorySwapMax = 0` with `CMD` | None (measured, not limited): `$NICELY_CONTAINER_ARGS` carries `--cgroup-parent`, not `--memory`, and the root-level twin has no `MemoryMax`. Set `NICELY_CGROUP=0` to get per-container `--memory` instead | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (`cap_mb(C(w))` if container memory is declared, else `cap_mb(asked_client)`, bounded by the ceiling) | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (same figure). Each container gets that cap individually, not as a shared group cap |
-| Container measurement | Included in slice `memory.peak`, `cpu.stat`, `memory.pressure`, and event `peak_mb`; when container memory is declared, history records `CMD`'s scope peak (`client_only`) plus telemetry-only [`cmb=`](how-it-works.md#memory-learning) | Measured through the root-level slice `/sys/fs/cgroup/nicely_<pid>.slice` (`≥ 0.9.3`): `nicely` takes `max(own memory.current + twin memory.current, own memory.peak)` per sample (keeping the run maximum) and adds the root-level slice's `cpu.stat` to the task's CPU time and governed CPU share, skipping any pre-existing scopes on a recycled PID. Events record `container_cgroup: "rootful-twin"` and history records `cg=rootful-twin`; when container memory is declared, history records `CMD`'s scope peak (`client_only`) plus [`cmb=`](how-it-works.md#memory-learning) | Not measured (book containers with `--container-mem*`; use `--unmeasured` only if container memory is not declared and containers do the real work; telemetry-only [`dmb=`/`dsh=`](how-it-works.md#memory-learning)) | Not measured inside the VM (client tree only; `cmb=`, `dmb=`, `dsh=` omitted) |
+| Container measurement | Included in slice `memory.peak`, `cpu.stat`, `memory.pressure`, and event `peak_mb`; when container memory is declared, history records `CMD`'s scope peak (`client_only`) plus telemetry-only [`cmb=`](how-it-works.md#memory-learning) | Measured through the root-level slice `/sys/fs/cgroup/nicely_<pid>.slice` (`≥ 0.9.3`): `nicely` takes `max(own memory.current + twin memory.current, own memory.peak)` per sample (keeping the run maximum) and adds the root-level slice's `cpu.stat` to the task's CPU time and governed CPU share, skipping any pre-existing scopes on a recycled PID. Events record `container_cgroup: "rootful-twin"` and history records `cg=rootful-twin`; when container memory is declared, history records `CMD`'s scope peak (`client_only`) plus [`cmb=`](how-it-works.md#memory-learning) | Not measured (book containers with `--container-mem*`; use `--unmeasured` only if container memory is not declared and containers do the real work; telemetry-only [`dmb=`/`danon=`/`dsh=`](how-it-works.md#memory-learning)) | Not measured inside the VM (client tree only; `cmb=`, `dmb=`, `danon=`, `dsh=` omitted) |
 | Container cleanup on exit / wrapper `SIGKILL` | Killed via `cgroup.kill` and stopped via `systemctl --user stop` | Not stopped by `nicely` (system slice requires root; containers keep running past the task if `CMD` leaves them). On exit with processes still in the twin, prints a one-line warning naming remaining container ID(s) and sets `container_left_running: true` on the `task` event | Not stopped by `nicely` | Not stopped by `nicely` |
 
 ## What is not covered and known gaps
@@ -378,15 +379,22 @@ task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
   so admission accounts for the machine's share even though usage is not measured.
 - **Docker daemon memory:** `dockerd`, `containerd`, and BuildKit cache overhead outside task
   containers are not booked by `nicely` (on macOS, the `25%` headroom outside the VM's `75%`
-  container budget absorbs daemon and kernel overhead). On Linux, the server samples the
-  `docker.service` cgroup while `--unmeasured` tasks run and records telemetry-only deltas (see
+  container budget absorbs daemon and kernel overhead). On Linux, the server continuously reads
+  non-reclaimable `memory.stat` `anon` (`daemon_anon_mb` on `sample` events, `status --json`,
+  `/v1/status`, and `top`) every second across the cgroups listed in
+  [`daemon_cgroups`](reference.md#configuration-file) (or default `docker.service` discovery), and
+  while `--unmeasured` tasks run it also records per-task `daemon_anon_*` / `danon=` and
+  `memory.current` (`daemon_peak_mb` / `dmb=`) telemetry deltas (see
   [Memory learning](how-it-works.md#memory-learning) and
-  [`task` event fields](analysis.md#task-one-per-task-when-it-ends)); they are not used for sizing
-  or admission, and are not suitable for sizing by hand either. The reading is total
-  `memory.current` of `docker.service` (anon plus page cache), so a daemon whose cgroup is full of
-  cache shows a delta near 0. BuildKit `RUN` steps run in their own cgroups next to
-  `docker.service` (for example `system.slice:docker:<id>`, or a 25-character id under the rootless
-  user manager's `app.slice`), so their memory is not in the reading at all.
+  [`task` event fields](analysis.md#task-one-per-task-when-it-ends)). Remaining gaps:
+  - These readings are observation-only and are not used for admission or automatic sizing.
+  - `dmb=` / `daemon_peak_mb` still reads total `memory.current` (anon plus page cache), so a
+    cgroup full of page cache can show a near-zero `dmb=` delta; prefer `daemon_anon_mb` / `danon=`
+    for non-reclaimable daemon footprint.
+  - Default discovery (when `daemon_cgroups` is unset) reads only `docker.service`; BuildKit `RUN`
+    steps and buildx containers that run in sibling cgroups (for example `system.slice:docker:<id>`,
+    a 25-character id under the rootless user manager's `app.slice`, or `docker-*.scope`) are
+    excluded unless matched via `daemon_cgroups` globs in `config.toml`.
 - **Nested container-memory child under an older parent wrapper:** A nested wrapper (`NICELY_PARENT`
   set) skips the top-level server version check (`hand_off`). If a nested child passes
   `--container-mem-per-worker` (or `--container-mem`) under a parent wrapper older than `0.8.21`,
