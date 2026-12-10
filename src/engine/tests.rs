@@ -5356,44 +5356,52 @@ fn container_peak_mb_is_mirrored_in_task_event_and_omitted_when_absent() {
 
 #[test]
 fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only() {
-    let mut cfg = EngineConfig::new(8, 16_000);
-    cfg.initial_daemon_mem_mb = Some(200);
+    let cfg = EngineConfig::new(8, 16_000);
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
     let mut seq = 0u64;
 
-    let sample_daemon = |s: &mut EngineState, seq: &mut u64, daemon_mem_mb: Option<u64>| {
-        let tick = send(s, seq, WireKind::Tick);
-        let op = tick
-            .iter()
-            .find_map(|ef| match ef {
-                Effect::SampleMachine { op, .. } => Some(*op),
-                _ => None,
-            })
-            .expect("sample op");
-        send(
-            s,
-            seq,
-            WireKind::Sampled {
-                op,
-                sample: crate::engine::wire::MachineSample {
-                    dt_ms: 1_000,
-                    busy_mc: 0,
-                    ours_mc: 0,
-                    yielding_mc: 0,
-                    per_root: Vec::new(),
-                    mem_avail_mb: 16_000,
-                    mem_ceiling_mb: None,
-                    container_vm_mem_mb: None,
-                    daemon_mem_mb,
-                    mem_pressure: false,
-                    pressure_label: "normal".into(),
-                    load1: 0.0,
-                    psi_cpu_pct: None,
-                    run_liveness: Vec::new(),
+    let sample_daemon =
+        |s: &mut EngineState, seq: &mut u64, expect_requested: bool, daemon_mem_mb: Option<u64>| {
+            let tick = send(s, seq, WireKind::Tick);
+            let (op, requested) = tick
+                .iter()
+                .find_map(|ef| match ef {
+                    Effect::SampleMachine {
+                        op,
+                        sample_daemon_mem,
+                        ..
+                    } => Some((*op, *sample_daemon_mem)),
+                    _ => None,
+                })
+                .expect("sample op");
+            assert_eq!(
+                requested, expect_requested,
+                "unexpected sample_daemon_mem flag on tick"
+            );
+            send(
+                s,
+                seq,
+                WireKind::Sampled {
+                    op,
+                    sample: crate::engine::wire::MachineSample {
+                        dt_ms: 1_000,
+                        busy_mc: 0,
+                        ours_mc: 0,
+                        yielding_mc: 0,
+                        per_root: Vec::new(),
+                        mem_avail_mb: 16_000,
+                        mem_ceiling_mb: None,
+                        container_vm_mem_mb: None,
+                        daemon_mem_mb: if requested { daemon_mem_mb } else { None },
+                        mem_pressure: false,
+                        pressure_label: "normal".into(),
+                        load1: 0.0,
+                        psi_cpu_pct: None,
+                        run_liveness: Vec::new(),
+                    },
                 },
-            },
-        );
-    };
+            );
+        };
 
     let want_unmeasured = || {
         let mut f = want_frame_mem(1, 1, PriorityClass::Gate, 512);
@@ -5403,11 +5411,8 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
         f
     };
 
-    // 1. Lone --unmeasured task T1 (base=200) + concurrent measured task M1.
-    //    Daemon rises to 550 (+350), then drops to 400 (+200).
-    //    T1 gets DAEMON dmb=350 dsh=1 on DONE and records daemon_base_mb=200, daemon_peak_mb=350, daemon_shared=1.
-    //    M1 (measured) gets NO daemon telemetry.
-    request(&mut s, &mut seq, ConnId(1), None, want_unmeasured());
+    // 0. Idle server and measured-only workloads never request daemon cgroup sampling.
+    sample_daemon(&mut s, &mut seq, false, Some(200));
     request(
         &mut s,
         &mut seq,
@@ -5415,8 +5420,16 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
         None,
         want_frame_mem(1, 1, PriorityClass::Gate, 512),
     );
-    sample_daemon(&mut s, &mut seq, Some(550));
-    sample_daemon(&mut s, &mut seq, Some(400));
+    sample_daemon(&mut s, &mut seq, false, Some(200));
+
+    // 1. Lone --unmeasured task T1 + concurrent measured task M1.
+    //    First sample while T1 runs establishes base=200; daemon rises to 550 (+350), then drops
+    //    to 400 (+200). T1 gets DAEMON dmb=350 dsh=1 on DONE and records daemon_base_mb=200,
+    //    daemon_peak_mb=350, daemon_shared=1. M1 (measured) gets NO daemon telemetry.
+    request(&mut s, &mut seq, ConnId(1), None, want_unmeasured());
+    sample_daemon(&mut s, &mut seq, true, Some(200));
+    sample_daemon(&mut s, &mut seq, true, Some(550));
+    sample_daemon(&mut s, &mut seq, true, Some(400));
 
     let e_done1 = send(
         &mut s,
@@ -5492,7 +5505,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
     //    Both record daemon_shared=2 (upper bound) and daemon_peak_mb=500.
     request(&mut s, &mut seq, ConnId(3), None, want_unmeasured());
     request(&mut s, &mut seq, ConnId(4), None, want_unmeasured());
-    sample_daemon(&mut s, &mut seq, Some(900));
+    sample_daemon(&mut s, &mut seq, true, Some(900));
 
     for cid in [ConnId(3), ConnId(4)] {
         let e_done = send(
@@ -5532,10 +5545,12 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
         assert_eq!(rec.daemon_shared, Some(2));
     }
 
-    // 3. When daemon cgroup is absent (macOS / no docker.service), tokens/fields are absent.
-    sample_daemon(&mut s, &mut seq, None);
+    // 3. Once no --unmeasured tasks remain, daemon cgroup sampling turns off again.
+    sample_daemon(&mut s, &mut seq, false, Some(900));
+
+    // 4. When daemon cgroup is absent (macOS / no docker.service), tokens/fields are absent.
     request(&mut s, &mut seq, ConnId(5), None, want_unmeasured());
-    sample_daemon(&mut s, &mut seq, None);
+    sample_daemon(&mut s, &mut seq, true, None);
     let e_done5 = send(
         &mut s,
         &mut seq,

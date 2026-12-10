@@ -67,6 +67,8 @@ pub enum Effect {
         op: OpId,
         snapshot_roots: Vec<SampleRoot>,
         run_pids: Vec<RunId>,
+        #[serde(default)]
+        sample_daemon_mem: bool,
     },
     ProbeContainerVm {
         op: OpId,
@@ -1204,6 +1206,7 @@ pub fn project_effects(
             let roots = w.sample_roots();
             let root_ids: Vec<OwnerId> = roots.iter().map(|r| r.id).collect();
             let run_pids: Vec<RunId> = w.runs.values().map(|r| r.id.clone()).collect();
+            let sample_daemon_mem = w.has_running_unmeasured_task();
             let op = w.alloc_op();
             w.last_sample_op = Some(op);
             w.pending_ops
@@ -1212,6 +1215,7 @@ pub fn project_effects(
                 op,
                 snapshot_roots: roots,
                 run_pids,
+                sample_daemon_mem,
             });
         }
 

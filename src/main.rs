@@ -786,7 +786,6 @@ fn main() {
             cfg.mem_ceiling_cgroup = ceiling.as_ref().map(|c| c.cgroup.clone());
             cfg.mem_ceiling_mb = ceiling_limit_mb;
             cfg.container_vm_probe_enabled = container_vm.is_enabled();
-            cfg.initial_daemon_mem_mb = runtime::sampler::discover_docker_daemon_mem_mb();
             let idle_exit = options.idle_exit.unwrap_or(600.0);
             cfg.idle_exit_s = if idle_exit > 0.0 {
                 idle_exit.round().max(1.0) as u64

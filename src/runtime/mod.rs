@@ -82,6 +82,7 @@ struct SampleJob {
     op: OpId,
     roots: Vec<SampleRoot>,
     run_pids: Vec<RunId>,
+    sample_daemon_mem: bool,
 }
 
 fn now_wall_ms() -> u64 {
@@ -187,8 +188,9 @@ pub fn serve(
                         op,
                         roots,
                         run_pids,
+                        sample_daemon_mem,
                     }) => {
-                        let sample = sampler.sample(&roots, &run_pids);
+                        let sample = sampler.sample(&roots, &run_pids, sample_daemon_mem);
                         WireKind::Sampled { op, sample }
                     }
                     SamplerMsg::ProbeContainerVm(op) => {
@@ -418,11 +420,13 @@ pub fn serve(
                     op,
                     snapshot_roots,
                     run_pids,
+                    sample_daemon_mem,
                 } => {
                     let _ = sample_tx.send(SamplerMsg::Sample(SampleJob {
                         op,
                         roots: snapshot_roots,
                         run_pids,
+                        sample_daemon_mem,
                     }));
                 }
                 Effect::ProbeContainerVm { op } => {

@@ -396,7 +396,12 @@ impl Sampler {
         self.container_vm.probe_initial(Instant::now())
     }
 
-    pub fn sample(&mut self, roots: &[SampleRoot], run_pids: &[RunId]) -> MachineSample {
+    pub fn sample(
+        &mut self,
+        roots: &[SampleRoot],
+        run_pids: &[RunId],
+        sample_daemon_mem: bool,
+    ) -> MachineSample {
         let now = Instant::now();
         let run_liveness: Vec<(RunId, bool)> = run_pids
             .iter()
@@ -504,7 +509,11 @@ impl Sampler {
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
         let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) = self.sample_mem(host_avail_mb);
         let container_vm_mem_mb = self.container_vm.refresh_if_due(now);
-        let daemon_mem_mb = discover_docker_daemon_mem_mb();
+        let daemon_mem_mb = if sample_daemon_mem {
+            discover_docker_daemon_mem_mb()
+        } else {
+            None
+        };
         let (mem_pressure, pressure_label) =
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
         let load1 = os_load1();

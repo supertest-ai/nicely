@@ -627,7 +627,6 @@ impl WorldState {
         let mut machine = MachineFacts::initial(init_avail);
         machine.mem_ceiling_mb = config.mem_ceiling_mb;
         machine.container_vm_mem_mb = config.container_vm_mem_mb;
-        machine.daemon_mem_mb = config.initial_daemon_mem_mb;
         Self {
             config,
             lifecycle: ServerLifecycle::Running,
@@ -1056,6 +1055,13 @@ impl WorldState {
             }
         }
         id
+    }
+
+    /// True while at least one granted, unfinished `--unmeasured` task is running.
+    pub fn has_running_unmeasured_task(&self) -> bool {
+        self.tasks
+            .values()
+            .any(|t| t.grant.is_some() && !t.done && t.want.unmeasured)
     }
 
     /// Returns all currently active roots for `Effect::SampleMachine`.
