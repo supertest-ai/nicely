@@ -694,17 +694,16 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
                             let _ = writeln!(stream, "GRANT 1 512");
                             let _ = stream.flush();
                             let mut line = String::new();
-                            let mut saw_done = false;
+                            let mut sent_daemon = false;
                             while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                                if line.trim() == "DONE" {
-                                    saw_done = true;
+                                if line.trim() == "DONE" && !sent_daemon {
+                                    // Match real server timing: send DAEMON immediately on DONE
+                                    // (old server omits `danon=`).
+                                    let _ = writeln!(stream, "DAEMON dmb=350 dsh=1");
+                                    let _ = stream.flush();
+                                    sent_daemon = true;
                                 }
                                 line.clear();
-                            }
-                            if saw_done {
-                                // Old server sends DAEMON without `danon=`.
-                                let _ = writeln!(stream, "DAEMON dmb=350 dsh=1");
-                                let _ = stream.flush();
                             }
                         }
                     });

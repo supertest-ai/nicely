@@ -274,7 +274,7 @@ fn status_reports_where_governing_comes_from() {
 fn serve_validates_daemon_cgroups_and_warns_once_per_bad_entry() {
     let d = Dir::new(
         "daemon-cgroups-bad",
-        "daemon_cgroups = [\"../escape\", \"system.slice/docker.service\", \"/system.slice/docker.service\"]\n",
+        "daemon_cgroups = [\"../escape\", \"user.slice/**/docker.service\", \"system.slice/docker.service\", \"/system.slice/docker.service\", \"user.slice/docker-*.scope\"]\n",
     );
     let mut server = d.serve(&["--pool", "2"]);
     // Server runs normally and grants work despite invalid/duplicate entries.
@@ -294,7 +294,7 @@ fn serve_validates_daemon_cgroups_and_warns_once_per_bad_entry() {
         .collect();
     assert_eq!(
         bad_lines.len(),
-        2,
+        3,
         "expected exactly one warning per invalid/duplicate entry:\n{srv_err}"
     );
     assert!(
@@ -302,7 +302,11 @@ fn serve_validates_daemon_cgroups_and_warns_once_per_bad_entry() {
         "{bad_lines:?}"
     );
     assert!(
-        bad_lines[1].contains("duplicate") && bad_lines[1].contains("/system.slice/docker.service"),
+        bad_lines[1].contains("user.slice/**/docker.service") && bad_lines[1].contains("**"),
+        "{bad_lines:?}"
+    );
+    assert!(
+        bad_lines[2].contains("duplicate") && bad_lines[2].contains("/system.slice/docker.service"),
         "{bad_lines:?}"
     );
 }

@@ -95,7 +95,7 @@ fn now_wall_ms() -> u64 {
 
 /// Runs the nicely server event loop on `sock`.
 #[allow(clippy::too_many_arguments)]
-pub fn serve(
+pub(crate) fn serve(
     config: EngineConfig,
     sock: PathBuf,
     runtime_dir: PathBuf,

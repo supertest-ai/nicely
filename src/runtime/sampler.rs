@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::DaemonCgroups;
+#[cfg(any(target_os = "linux", test))]
+use crate::config::{CgroupSegment, DaemonCgroupEntry};
 use crate::engine::types::{ProcKey, RunId};
 use crate::engine::wire::{MachineSample, RootUsage, SampleRoot};
 use crate::machine;
@@ -374,7 +376,7 @@ pub struct Sampler {
     prev: Option<PrevSnapshot>,
     ceiling: Option<MemCeiling>,
     container_vm: ContainerVmProbe,
-    daemon_cgroups: DaemonCgroups,
+    daemon_sampler: DaemonCgroupSampler,
     #[cfg(target_os = "linux")]
     twin_trackers: HashMap<ProcKey, RootfulTwinTracker>,
 }
@@ -388,7 +390,7 @@ struct PrevSnapshot {
 }
 
 impl Sampler {
-    pub fn new(
+    pub(crate) fn new(
         ceiling: Option<MemCeiling>,
         container_vm: ContainerVmProbe,
         daemon_cgroups: DaemonCgroups,
@@ -397,7 +399,7 @@ impl Sampler {
             prev: None,
             ceiling,
             container_vm,
-            daemon_cgroups,
+            daemon_sampler: DaemonCgroupSampler::new(daemon_cgroups),
             #[cfg(target_os = "linux")]
             twin_trackers: HashMap::new(),
         }
@@ -529,7 +531,7 @@ impl Sampler {
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
         let (mem_avail_mb, mem_ceiling_mb, ceiling_sample) = self.sample_mem(host_avail_mb);
         let container_vm_mem_mb = self.container_vm.refresh_if_due(now);
-        let daemon = discover_daemon_mem(&self.daemon_cgroups, sample_daemon_mem);
+        let daemon = self.daemon_sampler.discover(sample_daemon_mem, now);
         let daemon_mem_mb = daemon.mem_mb;
         let daemon_anon_mb = daemon.anon_mb;
         let (mem_pressure, pressure_label) =
@@ -1194,62 +1196,294 @@ fn default_docker_daemon_dirs(cgroup_root: &Path, uid: u32) -> [PathBuf; 3] {
     ]
 }
 
-/// Reads Linux daemon cgroup memory from `cgroup_root`:
-/// - `DaemonCgroups::Default` checks rootless user `app.slice/docker.service`, then rootless user
-///   `docker.service`, then `system.slice/docker.service` (first readable wins).
-/// - `DaemonCgroups::Configured(paths)` sums bytes across all readable listed cgroups, then shifts
-///   to MB (`>> 20`). Returns `None` (never `0`) when no listed cgroup is readable or the list is
-///   empty.
-///
-/// `anon_mb` (`memory.stat` `anon`) is always read; `mem_mb` (`memory.current`) is read only when
-/// `include_current` is true.
+/// How often [`DaemonCgroupSampler`] refreshes cached glob expansions (`read_dir` listings).
+/// Stays below heavy BuildKit RUN-step lifetimes (p10 2 s, median 4-5 s on rootless build hosts)
+/// while avoiding per-second directory scans on every tick.
 #[cfg(any(target_os = "linux", test))]
-pub fn sample_daemon_mem(
+pub const DAEMON_CGROUP_GLOB_REFRESH: Duration = Duration::from_secs(2);
+
+/// Keeps only top-most unique cgroup paths relative to `cgroup_root`.
+///
+/// Linux cgroup v2 `memory.current` and `memory.stat` are hierarchical (a parent already accounts
+/// for all descendant cgroups), so dropping exact duplicates and any path descending from another
+/// matched path guarantees a cgroup is never double-counted. Uses `Path::starts_with` (component-
+/// wise), so sibling prefixes like `foo` and `foobar` stay distinct.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn dedupe_topmost_cgroups(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !kept.iter().any(|anc| p.starts_with(anc)) {
+            kept.push(p);
+        }
+    }
+    kept
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn expand_glob_entry(
+    cgroup_root: &Path,
+    segments: &[CgroupSegment],
+    dir_cache: &mut HashMap<PathBuf, Vec<String>>,
+    out: &mut Vec<PathBuf>,
+) {
+    let mut frontier: Vec<PathBuf> = vec![PathBuf::new()];
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let mut next = Vec::new();
+        match seg {
+            CgroupSegment::Literal(lit) => {
+                for rel in frontier {
+                    let cand = rel.join(lit);
+                    if is_last {
+                        if cgroup_root.join(&cand).is_dir() {
+                            out.push(cand);
+                        }
+                    } else {
+                        next.push(cand);
+                    }
+                }
+            }
+            CgroupSegment::Glob(pat) => {
+                for rel in frontier {
+                    let abs = if rel.as_os_str().is_empty() {
+                        cgroup_root.to_path_buf()
+                    } else {
+                        cgroup_root.join(&rel)
+                    };
+                    if !dir_cache.contains_key(&abs) {
+                        let mut kids = Vec::new();
+                        if let Ok(rd) = std::fs::read_dir(&abs) {
+                            for entry in rd.flatten() {
+                                let is_dir = entry
+                                    .file_type()
+                                    .map(|ft| ft.is_dir())
+                                    .unwrap_or_else(|_| entry.path().is_dir());
+                                if is_dir && let Ok(name) = entry.file_name().into_string() {
+                                    kids.push(name);
+                                }
+                            }
+                        }
+                        dir_cache.insert(abs.clone(), kids);
+                    }
+                    if let Some(kids) = dir_cache.get(&abs) {
+                        for name in kids {
+                            if pat.matches(name) {
+                                let cand = rel.join(name);
+                                if is_last {
+                                    out.push(cand);
+                                } else {
+                                    next.push(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if is_last {
+            return;
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            return;
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn expand_configured_cgroups(cgroup_root: &Path, entries: &[DaemonCgroupEntry]) -> Vec<PathBuf> {
+    let mut dir_cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    let mut raw = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            DaemonCgroupEntry::Exact(rel) => raw.push(rel.clone()),
+            DaemonCgroupEntry::Glob { segments, .. } => {
+                expand_glob_entry(cgroup_root, segments, &mut dir_cache, &mut raw);
+            }
+        }
+    }
+    dedupe_topmost_cgroups(raw)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sum_daemon_cgroup_dirs(
+    cgroup_root: &Path,
+    dirs: &[PathBuf],
+    include_current: bool,
+) -> DaemonMemSample {
+    if dirs.is_empty() {
+        return DaemonMemSample::default();
+    }
+    let mut mem_bytes = 0u64;
+    let mut mem_found = false;
+    let mut anon_bytes = 0u64;
+    let mut anon_found = false;
+    for rel in dirs {
+        let dir = cgroup_root.join(rel);
+        if include_current && let Some(bytes) = read_cgroup_u64(&dir, "memory.current") {
+            mem_bytes = mem_bytes.saturating_add(bytes);
+            mem_found = true;
+        }
+        if let Some(bytes) = read_cgroup_anon_bytes(&dir) {
+            anon_bytes = anon_bytes.saturating_add(bytes);
+            anon_found = true;
+        }
+    }
+    DaemonMemSample {
+        mem_mb: mem_found.then_some(mem_bytes >> 20),
+        anon_mb: anon_found.then_some(anon_bytes >> 20),
+    }
+}
+
+/// Stateful Linux daemon cgroup sampler that caches glob directory listings across ticks and
+/// deduplicates nested cgroup matches so children are never double-counted.
+#[derive(Clone, Debug)]
+pub struct DaemonCgroupSampler {
+    #[cfg(any(target_os = "linux", test))]
+    cgroups: DaemonCgroups,
+    #[cfg(any(target_os = "linux", test))]
+    has_globs: bool,
+    #[cfg(any(target_os = "linux", test))]
+    refresh_interval: Duration,
+    #[cfg(any(target_os = "linux", test))]
+    last_refresh: Option<Instant>,
+    #[cfg(any(target_os = "linux", test))]
+    cached_dirs: Vec<PathBuf>,
+}
+
+impl DaemonCgroupSampler {
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(unused_variables))]
+    pub(crate) fn new(cgroups: DaemonCgroups) -> Self {
+        #[cfg(any(target_os = "linux", test))]
+        {
+            Self::with_refresh_interval(cgroups, DAEMON_CGROUP_GLOB_REFRESH)
+        }
+        #[cfg(not(any(target_os = "linux", test)))]
+        {
+            Self {}
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn with_refresh_interval(
+        cgroups: DaemonCgroups,
+        refresh_interval: Duration,
+    ) -> Self {
+        let (has_globs, cached_dirs) = match &cgroups {
+            DaemonCgroups::Default => (false, Vec::new()),
+            DaemonCgroups::Configured(entries) => {
+                let has_globs = entries
+                    .iter()
+                    .any(|e| matches!(e, DaemonCgroupEntry::Glob { .. }));
+                if has_globs {
+                    (true, Vec::new())
+                } else {
+                    let exact: Vec<PathBuf> = entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            DaemonCgroupEntry::Exact(p) => Some(p.clone()),
+                            DaemonCgroupEntry::Glob { .. } => None,
+                        })
+                        .collect();
+                    (false, dedupe_topmost_cgroups(exact))
+                }
+            }
+        };
+        Self {
+            cgroups,
+            has_globs,
+            refresh_interval,
+            last_refresh: None,
+            cached_dirs,
+        }
+    }
+
+    /// Reads Linux daemon cgroup memory from `cgroup_root` at timestamp `now`:
+    /// - `DaemonCgroups::Default` checks rootless user `app.slice/docker.service`, then rootless
+    ///   user `docker.service`, then `system.slice/docker.service` (first readable wins).
+    /// - `DaemonCgroups::Configured` expands any globs (refreshing at most every
+    ///   `refresh_interval`), keeps only top-most unique cgroup paths, sums bytes across readable
+    ///   cgroups, and shifts to MB (`>> 20`). Vanished cgroups between refreshes are silently
+    ///   skipped; returns `None` (never `0`) when nothing is readable or the list is empty.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn sample_at(
+        &mut self,
+        cgroup_root: &Path,
+        uid: u32,
+        include_current: bool,
+        now: Instant,
+    ) -> DaemonMemSample {
+        match &self.cgroups {
+            DaemonCgroups::Default => {
+                let candidates = default_docker_daemon_dirs(cgroup_root, uid);
+                let mem_mb = if include_current {
+                    candidates
+                        .iter()
+                        .find_map(|dir| read_cgroup_u64(dir, "memory.current").map(|b| b >> 20))
+                } else {
+                    None
+                };
+                let anon_mb = candidates
+                    .iter()
+                    .find_map(|dir| read_cgroup_anon_bytes(dir).map(|b| b >> 20));
+                DaemonMemSample { mem_mb, anon_mb }
+            }
+            DaemonCgroups::Configured(entries) => {
+                if entries.is_empty() {
+                    return DaemonMemSample::default();
+                }
+                if self.has_globs
+                    && self
+                        .last_refresh
+                        .is_none_or(|t| now.saturating_duration_since(t) >= self.refresh_interval)
+                {
+                    self.cached_dirs = expand_configured_cgroups(cgroup_root, entries);
+                    self.last_refresh = Some(now);
+                }
+                sum_daemon_cgroup_dirs(cgroup_root, &self.cached_dirs, include_current)
+            }
+        }
+    }
+
+    /// Samples Linux daemon cgroup memory outside `NICELY_TEST_MACHINE`. Returns absent (`None`)
+    /// fields on macOS or when no daemon cgroup is readable.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn discover(&mut self, include_current: bool, now: Instant) -> DaemonMemSample {
+        if machine::fixed().is_some() {
+            return DaemonMemSample::default();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let uid = unsafe { libc::getuid() };
+            self.sample_at(Path::new("/sys/fs/cgroup"), uid, include_current, now)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            DaemonMemSample::default()
+        }
+    }
+}
+
+/// Stateless one-shot read of Linux daemon cgroup memory from `cgroup_root`.
+#[cfg(test)]
+pub(crate) fn sample_daemon_mem(
     cgroup_root: &Path,
     uid: u32,
     cgroups: &DaemonCgroups,
     include_current: bool,
 ) -> DaemonMemSample {
-    match cgroups {
-        DaemonCgroups::Default => {
-            let candidates = default_docker_daemon_dirs(cgroup_root, uid);
-            let mem_mb = if include_current {
-                candidates
-                    .iter()
-                    .find_map(|dir| read_cgroup_u64(dir, "memory.current").map(|b| b >> 20))
-            } else {
-                None
-            };
-            let anon_mb = candidates
-                .iter()
-                .find_map(|dir| read_cgroup_anon_bytes(dir).map(|b| b >> 20));
-            DaemonMemSample { mem_mb, anon_mb }
-        }
-        DaemonCgroups::Configured(paths) => {
-            if paths.is_empty() {
-                return DaemonMemSample::default();
-            }
-            let mut mem_bytes = 0u64;
-            let mut mem_found = false;
-            let mut anon_bytes = 0u64;
-            let mut anon_found = false;
-            for rel in paths {
-                let dir = cgroup_root.join(rel);
-                if include_current && let Some(bytes) = read_cgroup_u64(&dir, "memory.current") {
-                    mem_bytes = mem_bytes.saturating_add(bytes);
-                    mem_found = true;
-                }
-                if let Some(bytes) = read_cgroup_anon_bytes(&dir) {
-                    anon_bytes = anon_bytes.saturating_add(bytes);
-                    anon_found = true;
-                }
-            }
-            DaemonMemSample {
-                mem_mb: mem_found.then_some(mem_bytes >> 20),
-                anon_mb: anon_found.then_some(anon_bytes >> 20),
-            }
-        }
-    }
+    DaemonCgroupSampler::new(cgroups.clone()).sample_at(
+        cgroup_root,
+        uid,
+        include_current,
+        Instant::now(),
+    )
 }
 
 /// Reads the Linux Docker daemon cgroup's `memory.current` (in MB), checking the user's rootless
@@ -1257,25 +1491,6 @@ pub fn sample_daemon_mem(
 #[cfg(test)]
 pub fn sample_docker_daemon_mem_mb(cgroup_root: &Path, uid: u32) -> Option<u64> {
     sample_daemon_mem(cgroup_root, uid, &DaemonCgroups::Default, true).mem_mb
-}
-
-/// Samples Linux daemon cgroup memory (`memory.stat` `anon` always, plus `memory.current` when
-/// `include_current` is true) outside `NICELY_TEST_MACHINE`. Returns absent (`None`) fields on
-/// macOS or when no daemon cgroup is readable.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-pub fn discover_daemon_mem(cgroups: &DaemonCgroups, include_current: bool) -> DaemonMemSample {
-    if machine::fixed().is_some() {
-        return DaemonMemSample::default();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let uid = unsafe { libc::getuid() };
-        sample_daemon_mem(Path::new("/sys/fs/cgroup"), uid, cgroups, include_current)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        DaemonMemSample::default()
-    }
 }
 
 /// Discovers the tightest Linux cgroup v2 ancestor `memory.max` once at server start.
@@ -3088,10 +3303,10 @@ anon_thp 2097152
             &format!("anon {}\n", 30 * mib + 600 * 1024),
         );
         let configured = DaemonCgroups::Configured(vec![
-            PathBuf::from("system.slice/docker.service"),
-            PathBuf::from("system.slice/containerd.service"),
-            PathBuf::from("system.slice/buildkitd.service"),
-            PathBuf::from("system.slice/missing.service"),
+            DaemonCgroupEntry::exact("system.slice/docker.service"),
+            DaemonCgroupEntry::exact("system.slice/containerd.service"),
+            DaemonCgroupEntry::exact("system.slice/buildkitd.service"),
+            DaemonCgroupEntry::exact("system.slice/missing.service"),
         ]);
         // mem: 512 MiB + 547.5 MiB + 100.5 MiB = 1160 MiB (summed in bytes before >> 20).
         // anon: 120 MiB + (40 MiB + 600 KiB) + (30 MiB + 600 KiB) = 191 MiB + 176 KiB -> 191 MiB.
@@ -3112,8 +3327,8 @@ anon_thp 2097152
 
         // Configured list where no cgroups exist -> None (never 0).
         let all_missing = DaemonCgroups::Configured(vec![
-            PathBuf::from("system.slice/absent-a.service"),
-            PathBuf::from("system.slice/absent-b.service"),
+            DaemonCgroupEntry::exact("system.slice/absent-a.service"),
+            DaemonCgroupEntry::exact("system.slice/absent-b.service"),
         ]);
         assert_eq!(
             sample_daemon_mem(cg, 1000, &all_missing, true),
@@ -3129,6 +3344,276 @@ anon_thp 2097152
             DaemonMemSample {
                 mem_mb: None,
                 anon_mb: None,
+            }
+        );
+    }
+
+    #[test]
+    fn dedupe_topmost_cgroups_drops_duplicates_and_descendants_but_keeps_sibling_prefixes() {
+        let deduped = dedupe_topmost_cgroups(vec![
+            PathBuf::from("user.slice/docker-abc.scope/step1"),
+            PathBuf::from("user.slice/docker-abc.scope"),
+            PathBuf::from("user.slice/docker-abc.scope"),
+            PathBuf::from("user.slice/docker-abc.scope/step1/sub"),
+            PathBuf::from("app.slice/foo"),
+            PathBuf::from("app.slice/foobar"),
+            PathBuf::from("app.slice/foo/child"),
+        ]);
+        assert_eq!(
+            deduped,
+            vec![
+                PathBuf::from("app.slice/foo"),
+                PathBuf::from("app.slice/foobar"),
+                PathBuf::from("user.slice/docker-abc.scope"),
+            ]
+        );
+    }
+
+    #[test]
+    fn daemon_cgroup_globs_dedupe_nesting_and_track_dynamic_ids_with_cache_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+        let mib = 1024u64 * 1024;
+
+        let write_mem = |rel: &str, cur_mb: u64, anon_mb: u64, file_mb: u64| {
+            write_cg(cg, rel, "memory.current", &format!("{}\n", cur_mb * mib));
+            write_cg(
+                cg,
+                rel,
+                "memory.stat",
+                &format!("anon {}\nfile {}\n", anon_mb * mib, file_mb * mib),
+            );
+        };
+
+        // Parent scope already includes its nested step child (cgroup v2 hierarchical accounting).
+        let scope = "user.slice/docker-38f2acf812ee9dc1ee4aaef7ce2739327e9f6e8115c4d6d21503b11de2ffe86b.scope";
+        let nested_step = format!("{scope}/vbe9jbbdcjgba454irinv5q99");
+        write_mem(scope, 900, 350, 550);
+        write_mem(&nested_step, 400, 250, 150);
+
+        // Overlapping patterns: exact scope + wildcard scope + child wildcard.
+        // Top-most dedupe must keep ONLY `scope` (never double-count scope or its nested step).
+        let raw = vec![
+            scope.to_string(),
+            "user.slice/docker-*.scope".to_string(),
+            "user.slice/docker-*.scope/*".to_string(),
+        ];
+        let (cgroups, warnings) = crate::config::validate_daemon_cgroups(Some(&raw));
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let mut sampler =
+            DaemonCgroupSampler::with_refresh_interval(cgroups, Duration::from_secs(2));
+        let t0 = Instant::now();
+        assert_eq!(
+            sampler.sample_at(cg, 900, true, t0),
+            DaemonMemSample {
+                mem_mb: Some(900),
+                anon_mb: Some(350),
+            }
+        );
+
+        // New dynamic container scope appears before refresh interval elapses:
+        // cached listing stays active (0 readdir), so new scope is not picked up until refresh.
+        let scope2 = "user.slice/docker-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.scope";
+        write_mem(scope2, 300, 120, 180);
+        assert_eq!(
+            sampler.sample_at(cg, 900, true, t0 + Duration::from_secs(1)),
+            DaemonMemSample {
+                mem_mb: Some(900),
+                anon_mb: Some(350),
+            }
+        );
+
+        // Once refresh_interval elapses, the new scope is discovered and summed.
+        assert_eq!(
+            sampler.sample_at(cg, 900, true, t0 + Duration::from_secs(2)),
+            DaemonMemSample {
+                mem_mb: Some(1200),
+                anon_mb: Some(470),
+            }
+        );
+
+        // First scope disappears between refreshes: vanished cgroup is skipped immediately
+        // without erroring or waiting for the next directory scan.
+        std::fs::remove_dir_all(cg.join(scope)).unwrap();
+        assert_eq!(
+            sampler.sample_at(cg, 900, true, t0 + Duration::from_secs(3)),
+            DaemonMemSample {
+                mem_mb: Some(300),
+                anon_mb: Some(120),
+            }
+        );
+
+        // Second scope also disappears: returns None (never 0) both before and after refresh.
+        std::fs::remove_dir_all(cg.join(scope2)).unwrap();
+        assert_eq!(
+            sampler.sample_at(cg, 900, true, t0 + Duration::from_secs(3)),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: None,
+            }
+        );
+        assert_eq!(
+            sampler.sample_at(cg, 900, true, t0 + Duration::from_secs(5)),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: None,
+            }
+        );
+    }
+
+    #[test]
+    fn rootless_build_host_tree_counts_daemon_steps_and_builder_while_excluding_decoys_and_task_slices()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+        let mib = 1024u64 * 1024;
+        let u900 = "user.slice/user-900.slice/user@900.service";
+
+        let write_mem = |rel: &str, cur_mb: u64, anon_mb: u64, file_mb: u64| {
+            write_cg(cg, rel, "memory.current", &format!("{}\n", cur_mb * mib));
+            write_cg(
+                cg,
+                rel,
+                "memory.stat",
+                &format!("anon {}\nfile {}\n", anon_mb * mib, file_mb * mib),
+            );
+        };
+
+        // Control files directly inside app.slice must never be mistaken for child cgroups.
+        write_mem(&format!("{u900}/app.slice"), 20_000, 5_000, 15_000);
+
+        // 1. Rootless docker.service filled mostly with reclaimable page cache (14.5 GiB cap).
+        write_mem(
+            &format!("{u900}/app.slice/docker.service"),
+            14_500,
+            840,
+            13_660,
+        );
+
+        // 2. Embedded BuildKit RUN steps: sibling <25-char base36> directories under app.slice.
+        let step1 = format!("{u900}/app.slice/ktmfuuasp4dec6c2pnywx5eip");
+        let step2 = format!("{u900}/app.slice/48l6bmu18x324vcn9zqxcnso9");
+        write_mem(&step1, 1_800, 1_500, 300);
+        write_mem(&step2, 900, 620, 280);
+
+        // 3. Shared buildx docker-container builder under user@900.service/user.slice/docker-*.scope
+        //    with a nested RUN step (already included in the parent scope's memory.stat).
+        let user_builder = format!(
+            "{u900}/user.slice/docker-38f2acf812ee9dc1ee4aaef7ce2739327e9f6e8115c4d6d21503b11de2ffe86b.scope"
+        );
+        write_mem(&user_builder, 4_500, 909, 3_591);
+        write_mem(
+            &format!("{user_builder}/vbe9jbbdcjgba454irinv5q99"),
+            1_000,
+            800,
+            200,
+        );
+
+        // Decoys that MUST NEVER be counted as daemon memory:
+        // - GitHub Actions runner slice in app.slice
+        write_mem(
+            &format!("{u900}/app.slice/app-github\\x2drunner.slice"),
+            8_000,
+            2_740,
+            5_260,
+        );
+        // - nicely.service itself in app.slice
+        write_mem(&format!("{u900}/app.slice/nicely.service"), 16, 1, 15);
+        // - runner cache cleanup service in app.slice
+        write_mem(
+            &format!("{u900}/app.slice/runner-cache-cleanup.service"),
+            128,
+            32,
+            96,
+        );
+        // - legacy fallback nicely task scope in app.slice
+        write_mem(
+            &format!("{u900}/app.slice/nicely-4242.scope"),
+            2_000,
+            1_200,
+            800,
+        );
+        // - World (b) cooperating task slice (`--cgroup-parent=nicely_4242.slice`) with build steps inside it
+        write_mem(&format!("{u900}/nicely_4242.slice"), 3_000, 2_100, 900);
+        write_mem(
+            &format!("{u900}/nicely_4242.slice/cooperatingstep1234567890"),
+            2_500,
+            1_800,
+            700,
+        );
+
+        // Default discovery picks ONLY rootless app.slice/docker.service (misses steps & builder).
+        assert_eq!(
+            sample_daemon_mem(cg, 900, &DaemonCgroups::Default, true),
+            DaemonMemSample {
+                mem_mb: Some(14_500),
+                anon_mb: Some(840),
+            }
+        );
+
+        // Recommended build-host daemon_cgroups captures docker.service + embedded steps + builder
+        // scope while excluding every decoy and World (b) task slice.
+        let raw = vec![
+            format!("{u900}/app.slice/docker.service"),
+            format!("{u900}/app.slice/+([a-z0-9])"),
+            format!("{u900}/user.slice/docker-*.scope"),
+            "user.slice/docker-*.scope".to_string(),
+        ];
+        let (cgroups, warnings) = crate::config::validate_daemon_cgroups(Some(&raw));
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let mut sampler =
+            DaemonCgroupSampler::with_refresh_interval(cgroups, Duration::from_secs(2));
+        let t0 = Instant::now();
+        // World (a): 840 (docker.service) + 1500 + 620 (app.slice steps) + 909 (builder scope) = 3869 MB.
+        // mem_mb: 14500 + 1800 + 900 + 4500 = 21700 MB.
+        // None of runner (2740), nicely.service (1), cleanup (32), nicely-4242.scope (1200),
+        // or nicely_4242.slice (2100) are included!
+        assert_eq!(
+            sampler.sample_at(cg, 900, true, t0),
+            DaemonMemSample {
+                mem_mb: Some(21_700),
+                anon_mb: Some(3_869),
+            }
+        );
+        assert_eq!(
+            sampler.sample_at(cg, 900, false, t0),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: Some(3_869),
+            }
+        );
+
+        // Also verify a builder placed outside user@900.service at top-level user.slice/docker-*.scope
+        // is captured cleanly without affecting user-900.slice decoys.
+        let top_builder = "user.slice/docker-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.scope";
+        write_mem(top_builder, 600, 250, 350);
+        write_mem(
+            &format!("{top_builder}/zzzzzzzzzzzzzzzzzzzzzzzzz"),
+            200,
+            180,
+            20,
+        );
+        assert_eq!(
+            sampler.sample_at(cg, 900, false, t0 + Duration::from_secs(2)),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: Some(3_869 + 250),
+            }
+        );
+
+        // World (b): cooperating builds finish in app.slice (leaving only non-cooperating builder +
+        // docker.service) while nicely_4242.slice grows; daemon_anon_mb drops cleanly and never
+        // double-counts nicely_4242.slice.
+        std::fs::remove_dir_all(cg.join(&step1)).unwrap();
+        std::fs::remove_dir_all(cg.join(&step2)).unwrap();
+        write_mem(&format!("{u900}/nicely_4242.slice"), 6_000, 4_500, 1_500);
+        assert_eq!(
+            sampler.sample_at(cg, 900, false, t0 + Duration::from_secs(4)),
+            DaemonMemSample {
+                mem_mb: None,
+                anon_mb: Some(840 + 909 + 250),
             }
         );
     }
@@ -3151,8 +3636,9 @@ anon_thp 2097152
             .expect("docker memory.current")
             >> 20;
 
-        let configured =
-            DaemonCgroups::Configured(vec![PathBuf::from("system.slice/docker.service")]);
+        let configured = DaemonCgroups::Configured(vec![DaemonCgroupEntry::exact(
+            "system.slice/docker.service",
+        )]);
         let sampled = sample_daemon_mem(Path::new("/sys/fs/cgroup"), 0, &configured, true);
         let anon_mb = sampled
             .anon_mb

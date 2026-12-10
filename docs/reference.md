@@ -69,25 +69,34 @@ exits [`76`](#exit-codes).
 
 **Daemon telemetry cgroups (`daemon_cgroups`, Linux only):**
 
-Optional array of Linux cgroup v2 directory paths summed by `nicely serve` for daemon memory
-telemetry (`daemon_anon_mb` from `memory.stat` `anon` every second, plus `daemon_mem_mb` from
-`memory.current` while an `--unmeasured` task runs). Paths are relative to `/sys/fs/cgroup` and may
-carry a leading `/` or `/sys/fs/cgroup/` prefix (for example `"system.slice/docker.service"`,
-`"/system.slice/containerd.service"`, or `"system.slice/buildkitd.service"`).
+Optional array of Linux cgroup v2 directory paths or single-segment glob patterns summed by
+`nicely serve` for daemon memory telemetry (`daemon_anon_mb` from `memory.stat` `anon` every
+second, plus `daemon_mem_mb` from `memory.current` while an `--unmeasured` task runs). Paths are
+relative to `/sys/fs/cgroup` and may carry a leading `/` or `/sys/fs/cgroup/` prefix (for example
+`"system.slice/docker.service"`, `"/system.slice/containerd.service"`,
+`"user.slice/user-900.slice/user@900.service/app.slice/+([a-z0-9])"`, or
+`"user.slice/user-900.slice/user@900.service/user.slice/docker-*.scope"`).
 
 - **Omitted (default):** keeps the built-in Docker discovery order — rootless user
   `app.slice/docker.service`, then rootless user `docker.service`, then
   `system.slice/docker.service` (first readable wins).
-- **Non-empty list:** sums bytes across all readable listed cgroups before converting to MB
-  (`>> 20`), skipping any unit not currently running. If none of the listed cgroups are readable,
-  the daemon fields are omitted (never `0`).
+- **Non-empty list:** expands any glob entries against child cgroup directories (caching directory
+  listings for 2 s), keeps only top-most unique matches (never double-counting duplicates or child
+  cgroups sitting beneath another matched cgroup, since cgroup v2 `memory.stat` and
+  `memory.current` are already hierarchical), and sums bytes across all readable cgroups before
+  converting to MB (`>> 20`). Vanished or absent units are skipped; if none are readable, the
+  daemon fields are omitted (never `0`).
+- **Single-segment glob syntax:** within any path segment, `*` matches zero or more characters,
+  `?` matches one character, `[...]` / `[!...]` matches a character class, `+([...])` matches one
+  or more characters from a class, and whole-segment `!(pat1|pat2|...)` matches any directory name
+  not matching any listed pattern. Wildcards never cross `/`, and `**` is rejected.
 - **Empty list (`daemon_cgroups = []`):** disables daemon cgroup sampling completely.
 - **Validation:** entries are validated once when `nicely serve` starts. Empty strings, leading or
   trailing whitespace, control characters or `\`, empty segments (`//`), `.` or `..` traversal
   segments, the root cgroup (`/` or `/sys/fs/cgroup`), file suffixes (`memory.current` /
-  `memory.stat`), and duplicate normalized entries are each reported once to stderr and ignored. If
-  every entry in a non-empty list is invalid, `nicely serve` warns once and falls back to the
-  default discovery. Ignored on macOS.
+  `memory.stat`), recursive `**` or malformed glob syntax, and duplicate normalized entries are
+  each reported once to stderr and ignored. If every entry in a non-empty list is invalid,
+  `nicely serve` warns once and falls back to the default discovery. Ignored on macOS.
 
 **Config file resilience:** Unknown keys in `config.toml` are ignored so older binaries can read
 newer config files. A malformed or unreadable file prints a single warning line to stderr (including
