@@ -331,7 +331,7 @@ impl TaskOptions {
             ),
             (*probe_json, "--probe-json", PROVISIONAL_MIN_VERSION),
             (*provisional, "--provisional", PROVISIONAL_MIN_VERSION),
-            (*session_bus, "--session-bus", "0.9.3"),
+            (*session_bus, "--session-bus", "0.9.4"),
         ];
         flags
             .into_iter()
