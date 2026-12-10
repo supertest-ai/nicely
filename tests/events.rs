@@ -707,10 +707,39 @@ fn provisional_books_declaration_or_conservative_default_when_history_is_empty()
         .unwrap();
     assert!(out5.status.success(), "{out5:?}");
     assert_eq!(String::from_utf8_lossy(&out5.stdout).trim(), "2 125");
+
+    // 6. --provisional --unmeasured: --unmeasured wins for both CPU and memory defaults (neither
+    //    the 1..2 CPU default nor the 512M memory default applies, and no probe prints).
+    let out6 = e
+        .nicely(&[
+            "--provisional",
+            "--unmeasured",
+            "--key",
+            "prov-unm",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out6.status.success(), "{out6:?}");
+    assert_eq!(String::from_utf8_lossy(&out6.stdout).trim(), "1 0");
+    assert!(
+        out6.stderr.is_empty(),
+        "--provisional --unmeasured must not probe: {:?}",
+        String::from_utf8_lossy(&out6.stderr)
+    );
+    let rec6 = e.task("prov-unm");
+    assert_eq!(rec6["cpus_min"], 1, "{rec6}");
+    assert_eq!(rec6["cpus_max"], 1, "{rec6}");
+    assert_eq!(rec6["mem_fixed_mb"], 0, "{rec6}");
+    assert_eq!(rec6["width"], 1, "{rec6}");
+    assert_eq!(rec6["mem_mb"], 0, "{rec6}");
 }
 
 #[test]
-fn advisory_probe_prints_text_and_json_on_stderr_and_skips_unmeasured() {
+fn sizing_probe_prints_text_and_json_on_stderr_and_respects_gates() {
     let e = Env::new("probe-e2e", &["--pool", "4"]);
 
     // 1. --provisional prints paste-ready text line on stderr without disturbing CMD stdout.
@@ -842,6 +871,127 @@ fn advisory_probe_prints_text_and_json_on_stderr_and_skips_unmeasured() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    // 6. NICELY_PROBE=0 silences the probe completely (both --provisional and undeclared keys,
+    //    and overrides --probe-json / NICELY_PROBE_JSON=1).
+    for (args, json_env) in [
+        (
+            &["--provisional", "--key", "sil-1", "--", "echo", "s1"][..],
+            false,
+        ),
+        (
+            &[
+                "--provisional",
+                "--probe-json",
+                "--key",
+                "sil-2",
+                "--",
+                "echo",
+                "s2",
+            ][..],
+            false,
+        ),
+        (
+            &["--provisional", "--key", "sil-3", "--", "echo", "s3"][..],
+            true,
+        ),
+        (&["--key", "sil-4", "--", "echo", "s4"][..], false),
+    ] {
+        let mut cmd = e.nicely(args);
+        cmd.env("NICELY_PROBE", "0");
+        if json_env {
+            cmd.env("NICELY_PROBE_JSON", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "NICELY_PROBE=0 must silence probe ({args:?}): {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 7. Keyless undeclared runs (no --key and no MOON_TARGET) stay silent even when arguments
+    //    vary; MOON_TARGET counts as a named key (probes on run 1, silent on run 2); explicit
+    //    --provisional still probes even without a key.
+    for arg in ["varying-a", "varying-b"] {
+        let keyless = e.nicely(&["--", "echo", arg]).output().unwrap();
+        assert!(keyless.status.success(), "{keyless:?}");
+        assert_eq!(String::from_utf8_lossy(&keyless.stdout).trim(), arg);
+        assert!(
+            keyless.stderr.is_empty(),
+            "keyless undeclared run must stay silent ({arg}): {:?}",
+            String::from_utf8_lossy(&keyless.stderr)
+        );
+    }
+    let moon1 = e
+        .nicely(&["--", "echo", "moon1"])
+        .env("MOON_TARGET", "app:moon-probe")
+        .output()
+        .unwrap();
+    assert!(moon1.status.success(), "{moon1:?}");
+    assert!(
+        String::from_utf8_lossy(&moon1.stderr).contains("nicely: provisional sizing ("),
+        "undeclared MOON_TARGET should probe on run 1: {:?}",
+        String::from_utf8_lossy(&moon1.stderr)
+    );
+    let moon2 = e
+        .nicely(&["--", "echo", "moon2"])
+        .env("MOON_TARGET", "app:moon-probe")
+        .output()
+        .unwrap();
+    assert!(moon2.status.success(), "{moon2:?}");
+    assert!(
+        moon2.stderr.is_empty(),
+        "second MOON_TARGET run must stay silent: {:?}",
+        String::from_utf8_lossy(&moon2.stderr)
+    );
+    let prov_keyless = e
+        .nicely(&["--provisional", "--", "echo", "pk"])
+        .output()
+        .unwrap();
+    assert!(prov_keyless.status.success(), "{prov_keyless:?}");
+    assert!(
+        String::from_utf8_lossy(&prov_keyless.stderr).contains("nicely: provisional sizing ("),
+        "explicit --provisional must still probe without --key: {:?}",
+        String::from_utf8_lossy(&prov_keyless.stderr)
+    );
+
+    // 8. No-server fallback (stream.is_none()): neither probes nor mutates --provisional defaults.
+    let no_srv = Command::new(NICELY)
+        .args([
+            "--provisional",
+            "--key",
+            "no-server-prov",
+            "--",
+            "echo",
+            "{cpus}",
+            "{mem}",
+        ])
+        .env("NICELY", "1")
+        .env("NICELY_SUPERVISED", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("XDG_STATE_HOME", &e.dir)
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("NICELY_SOCK", e.dir.join("missing.sock"))
+        .env("NICELY_CGROUP", "0")
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_GROUP")
+        .env_remove("MOON_TARGET")
+        .output()
+        .unwrap();
+    assert!(no_srv.status.success(), "{no_srv:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&no_srv.stdout).trim(),
+        "1 0",
+        "no-server fallback must not apply --provisional defaults"
+    );
+    let no_srv_err = String::from_utf8_lossy(&no_srv.stderr);
+    assert!(
+        no_srv_err.contains("no server") && !no_srv_err.contains("provisional sizing"),
+        "no-server fallback must not probe: {no_srv_err:?}"
+    );
 }
 
 #[test]
