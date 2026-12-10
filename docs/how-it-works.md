@@ -71,44 +71,59 @@ until it exits:
   in the server's queue. Governed tasks keep their caller's OS scheduling priority (`nice` / QoS) so
   governed work is never demoted below ungoverned processes.
 
-- **Process group, signals, and controlling terminal:** Each supervised command runs in its own
-  process group (`setpgid(0, 0)`) so the wrapper and server can signal the entire tree without
-  affecting the caller. The wrapper forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to that
-  process group. If the command leader dies from an external cancellation signal, the wrapper
-  signals surviving group members with `SIGTERM` before reaping (`waitid(WNOWAIT)`).
+- **Process group, signals, and controlling terminal:** `nicely` never demotes a foreground command
+  into a background process group of its controlling terminal. It classifies the caller's terminal
+  state into four cases:
 
-  The wrapper transfers controlling-terminal foreground ownership to `CMD`'s process group
-  (masking `SIGTTOU`) before `exec` only when it is the foreground job on its own: the wrapper is
-  its own process-group leader (`getpgrp() == getpid()`), that process group owns the controlling
-  terminal's foreground (`tcgetpgrp(/dev/tty) == getpgrp()`), and all three standard descriptors
-  (0, 1, and 2) refer to that controlling terminal. This keeps interactive tools and PTY-backed
-  runners from stopping on `SIGTTIN`/`SIGTTOU` when they read stdin or call `tcsetattr`.
-  Foreground ownership is restored on every exit path, including when the wrapper itself is
-  signalled. When the wrapper is in the background, has no controlling terminal, shares its
-  parent's process group (such as a nested `nicely` under a non-`exec` parent or recipes under
-  `make -j`), or has any standard descriptor piped or redirected (such as `nicely … | less` or
-  `> out.log`), the terminal is never taken; sibling processes in the enclosing group keep the
-  foreground and `Ctrl-Z` stops the enclosing job. Known limit: when any standard descriptor is
-  redirected or piped (for example stdout redirected to a file while stdin remains on the
-  terminal), or when a wrapper shares its parent's process group, a `CMD` that reads from stdin or
-  `/dev/tty` or calls `tcsetattr` on a descriptor attached to the controlling terminal can still
-  stop on `SIGTTIN`/`SIGTTOU`.
+  1. **No controlling terminal** (CI, `moon`, cron, systemd): `CMD` runs in its own process group
+     (`setpgid(0, 0)`).
+  2. **Caller already in a background process group** (`nicely … &`): `CMD` runs in its own process
+     group without touching the terminal foreground.
+  3. **Caller leads the controlling terminal's foreground** (`getpgrp() == getpid()`,
+     `tcgetpgrp(/dev/tty) == getpgrp()`, and all three standard descriptors 0, 1, and 2 refer to
+     that controlling terminal): `CMD` runs in its own process group and `nicely` transfers
+     foreground ownership to `CMD`'s process group (masking `SIGTTOU`) before `exec`, restoring it
+     on every exit path (including when the wrapper is signalled).
+  4. **Caller is in the controlling terminal's foreground, but cannot transfer foreground**
+     (non-leader wrappers such as `bash -c`, `timeout N nicely …`, nested `nicely`, or `make -j`,
+     or any redirected/piped standard descriptor such as `2>/dev/null`, `> out.log`, or `| tee`):
+     `CMD` stays in the caller's foreground process group (no `setpgid(0, 0)`, and macOS verified
+     handoff omits `POSIX_SPAWN_SETPGROUP`). `CMD` keeps foreground access for `tcsetattr`,
+     `/dev/tty`, and stdin reads without stealing the terminal from siblings, `Ctrl-C` is delivered
+     once by the kernel, and `Ctrl-Z` / `fg` stops and resumes the whole job together. In this
+     shared-group mode, `nicely` never reports the caller's PGID to the server, walks only
+     `CMD`'s `ppid` descendant tree for watchdog sampling and per-PID kills (never `killpg` of the
+     caller's group), and skips re-forwarding kernel-generated `SIGINT`/`SIGQUIT`. **Cost:** on
+     macOS and unsliced Linux (`NICELY_CGROUP=0`), a double-forked orphan reparented to PID 1 in
+     this one shared-foreground case escapes `ppid`-tree sampling and kill. On sliced Linux, the
+     cgroup slice still accounts for and kills every process including orphans, and non-TTY CI,
+     `moon`, background jobs, and direct foreground TTY runs all keep their own process group.
 
-  When the wrapper transfers foreground ownership and a job-control parent in the same session can
-  resume it (`getsid(0) != getpid()`, `getsid(getppid()) == getsid(0)`, and
-  `getpgid(getppid()) != getpgrp()`), the wrapper also forwards job-control stops to that parent.
-  It waits with `waitid(WSTOPPED)`; if `CMD` stops, it restores foreground ownership and stops
-  itself with `SIGSTOP` so the parent shell regains control. On `SIGCONT`, it re-transfers
-  foreground ownership if it still owns the terminal and sends `SIGCONT` to `CMD`'s process group.
-  Session-leader wrappers (such as under a `setsid`'d PTY) and wrappers that do not transfer
-  foreground ownership use a `WEXITED`-only wait so an external `SIGSTOP`/`SIGCONT` on `CMD`
-  cannot leave the wrapper stopped forever.
+  In all cases, the wrapper forwards `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT` to `CMD` (its
+  process group, or its `ppid` descendant tree in Case 4, skipping kernel-generated
+  `SIGINT`/`SIGQUIT` there), always following forwarded `SIGTERM`/`SIGHUP` with `SIGCONT` so a
+  stopped child wakes and terminates. If the command leader dies from an external cancellation
+  signal, the wrapper signals surviving members with `SIGTERM` + `SIGCONT` before reaping
+  (`waitid(WNOWAIT)`).
+
+  `nicely` always waits with `waitid(WEXITED | WSTOPPED | WNOWAIT)`:
+  - When foreground ownership was transferred (Case 3) and a job-control parent in the same session
+    can resume the wrapper (`getsid(0) != getpid()`, `getsid(getppid()) == getsid(0)`, and
+    `getpgid(getppid()) != getpgrp()`), job-control stops mirror to the parent (`tty.restore()`,
+    `raise(SIGSTOP)`, and on `SIGCONT` `tty.reacquire()` + `killpg(pgid, SIGCONT)`).
+  - Without interactive job control, a `SIGTTIN` or `SIGTTOU` stop fails fast (prints a stderr
+    diagnostic, sends `SIGTERM` + `SIGCONT` then `SIGKILL` after 500 ms, emits `DONE` and
+    `STOPPED <SIG>`, releases the grant, and exits `149` / `150`).
+  - Without interactive job control, an external `SIGSTOP` or `SIGTSTP` gets a fixed 30 s grace
+    period: resuming with `SIGCONT` within 30 s continues normally; holding the stop longer than
+    30 s terminates the command (`SIGTERM` + `SIGCONT`, then `SIGKILL` after 500 ms), releases the
+    grant, and exits `128 + stop_sig` (`147`/`148` on Linux, `145`/`146` on macOS).
 
 - **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
-  Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` to the task's process group
-  (using race-free `pidfd_send_signal` on Linux 6.9+, or `ProcKey` start-time revalidation before
-  `killpg` elsewhere), and on Linux kills and stops the task's slice (`nicely_<pid>.slice`) after
-  validating the wrapper's `ProcKey` start time.
+  Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` followed by `SIGCONT` to the
+  task's process group (when one was reported, using race-free `pidfd_send_signal` on Linux 6.9+,
+  or `ProcKey` start-time revalidation before `killpg` elsewhere), and on Linux kills and stops the
+  task's slice (`nicely_<pid>.slice`) after validating the wrapper's `ProcKey` start time.
 
 ## 2. History, learned limits, and peak charging
 
@@ -185,6 +200,9 @@ without its containers, a **marked** entry is a history line carrying the `clien
   - **Failed runs (`failed`):** Excluded from the fit points. A run that exits nonzero or on a
     non-OOM signal counts as a memory floor only (and alone never lowers a declaration), and does
     not teach duration or CPU caps.
+  - **Stopped-child teardowns (`stopped_sig`):** Not written to the history ring at all, so a
+    command torn down after `SIGTTIN`, `SIGTTOU`, `SIGSTOP`, or `SIGTSTP` never enters the memory
+    history ring, width fit, or duration estimate.
   - **Unmeasured runs (`unmeasured`):** Excluded from both fitting and floors.
   - **`client_only` marking (separate history for container memory):** A history line is **marked**
     (`client_only`) when the task declared any container memory (`--container-mem` or

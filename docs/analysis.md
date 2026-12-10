@@ -78,6 +78,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `exit` | Command exit code (`128 + signal` if killed by a signal); `null` if the wrapper vanished without reporting. |
 | `oom` | `true` if killed for exceeding its memory cap. |
 | `clean`, `reclaimed` | `clean` is `true` if the wrapper sent `DONE`; `reclaimed` is `true` if the wrapper disconnected after a grant without `DONE` so the server reclaimed the grant and signalled the process group. |
+| `stopped_sig` | Optional string (`"SIGTTIN"`, `"SIGTTOU"`, `"SIGSTOP"`, or `"SIGTSTP"`): present when the wrapper terminated a stopped child to avoid holding a grant indefinitely (`clean: true`, `reclaimed: false`, `exit: 128 + stop_sig`); omitted on normal runs. Mirrored on `grant_end` and shown in `nicely top`'s Events pane. Stays local (not shipped by OTel). |
 
 ### `run_start` and `run_finish`
 
@@ -351,7 +352,7 @@ OTel in the tables above is stripped by [`docs/otel/collector.yaml`](otel/collec
   `mem_cap_bound`), container booking and telemetry (`container_mem_mb`,
   `container_mem_per_worker_mb`, `container_mem_host_mb`, `container_mem_vm_mb`,
   `container_peak_mb`, `container_cgroup`, `container_left_running`), Linux CPU throttling
-  (`throttled_usec`), and Linux daemon telemetry (`daemon_peak_mb`, `daemon_shared`,
+  (`throttled_usec`), stopped-child teardowns (`stopped_sig`), and Linux daemon telemetry (`daemon_peak_mb`, `daemon_shared`,
   `daemon_base_mb`).
 - **`run_start` and `run_finish`:** ship the documented fields **except** `thread`.
 - **`sample`:** ships the documented fields **except** the local-only replay helpers
