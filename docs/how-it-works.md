@@ -196,7 +196,9 @@ without its containers, a **marked** entry is a history line carrying the `clien
       `memory.current` (preferring user rootless `docker.service`, then system `docker.service`)
       only while at least one `--unmeasured` task is running. `dmb=` is the maximum positive delta
       over the task's window; `dsh=` is the maximum number of concurrent `--unmeasured` tasks
-      during that window (`1` = single-task attribution, `> 1` = upper bound).
+      during that window (`1` = single-task attribution, `> 1` = upper bound). Both cover only
+      `docker.service` growth, page cache included and BuildKit step cgroups excluded, so they are
+      not a sizing signal (see [Governing Containers](containers.md#what-is-not-covered-and-known-gaps)).
   - **Short runs (`< 400 ms`):** Runs shorter than 400 ms (`MIN_MEM_EVIDENCE_MS`) are excluded from
     the fit points because the 200 ms memory sampler can miss their peak; if a short run still
     records a high peak, it remains subject to the floor invariant.

@@ -297,10 +297,7 @@ slice and cannot be placed inside the task's cgroup via `NICELY_CONTAINER_ARGS`.
 share without letting near-zero CLI measurements shrink future runs (`--unmeasured` suppresses
 `--provisional` and the one-run probe, and its runs never feed measured memory/CPU history; on
 Linux, `daemon_peak_mb` and `daemon_shared` record telemetry-only `docker.service` deltas for
-observation only). Don't size stand-ins from `daemon_peak_mb`. It is the growth in total
-`docker.service` `memory.current`, so it includes page cache: it reads near 0 when the daemon's
-cgroup is already full of cache and is noisy when the cache is cold. It also misses BuildKit `RUN`
-steps, which run in their own cgroups outside `docker.service`. See
+observation only). Don't size stand-ins from `daemon_peak_mb`; see
 [Governing Containers — What is not covered and known gaps](containers.md#what-is-not-covered-and-known-gaps).
 
 ## Planned, not released
