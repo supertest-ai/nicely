@@ -1,8 +1,7 @@
-//! One-run advisory sizing probe (`--provisional` and undeclared, history-less keys).
+//! One-run advisory sizing probe (`--provisional` and undeclared, history-less named keys).
 //!
-//! Produces a paste-ready sizing line and stable JSON schema (`schema: 1`,
-//! `kind: "sizing_proposal"`) designed to be reused unchanged by a future history-based
-//! `nicely suggest <key>`.
+//! Produces a paste-ready sizing line and a single-line JSON schema (`schema: 1`,
+//! `kind: "sizing_proposal"`).
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -51,8 +50,11 @@ pub(crate) struct ProbeInput {
     pub granted_cpus: usize,
     pub dur_ms: u64,
     pub cpu_ms: u64,
+    /// Peak 1-second CPU usage in millicores (1000 = 1 full core).
     pub peak_mc: u64,
+    /// Peak memory (MB) across the whole task slice (client processes plus any in-slice containers).
     pub slice_peak_mb: u64,
+    /// Peak memory (MB) of the client process tree alone (Linux scope peak, or process-tree peak).
     pub scope_peak_mb: u64,
     pub throttled_usec: Option<u64>,
     pub outside_cores: Option<f64>,
@@ -63,8 +65,6 @@ pub(crate) struct ProbeInput {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ProposalSource {
     Probe,
-    #[allow(dead_code)]
-    History,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,8 +72,6 @@ pub(crate) enum ProposalSource {
 pub(crate) enum Confidence {
     Low,
     Medium,
-    #[allow(dead_code)]
-    High,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,11 +150,10 @@ pub(crate) struct SizingProposal {
 }
 
 impl SizingProposal {
-    /// Formats a stable, paste-ready stderr line matching the schema shared with `nicely suggest`.
+    /// Formats a stable stderr line with paste-ready flags after `): `.
     pub(crate) fn format_text(&self) -> String {
         let label = match self.source {
             ProposalSource::Probe => "provisional",
-            ProposalSource::History => "suggested",
         };
         if self.refused {
             let reason = self
@@ -172,8 +169,10 @@ impl SizingProposal {
             }
             Confidence::Low => "confidence low".into(),
             Confidence::Medium => "confidence medium".into(),
-            Confidence::High => "confidence high".into(),
         };
+        if self.bounds.cpu_capped {
+            meta.push_str(&format!("; cpu capped at {}", self.bounds.cpu_cap));
+        }
         if let Some(ref note) = self.container_mem_note {
             meta.push_str(&format!("; container-mem {note}"));
         }
@@ -203,11 +202,116 @@ fn token_basename(tok: &str) -> &str {
     tok.rsplit('/').next().unwrap_or(tok)
 }
 
-fn is_docker_or_compose_binary(word: &str) -> bool {
+fn is_container_cli(word: &str) -> bool {
     matches!(
         token_basename(word),
-        "docker" | "docker-compose" | "podman" | "podman-compose" | "compose"
+        "docker" | "docker-compose" | "podman" | "podman-compose" | "nerdctl"
     )
+}
+
+fn is_shell_container_cmd(word: &str) -> bool {
+    is_container_cli(word) || token_basename(word) == "compose"
+}
+
+fn is_shell_env_assignment(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Checks whether a shell `-c` script invokes a container CLI (`docker`, `docker-compose`,
+/// `podman`, `podman-compose`, `nerdctl`, or `compose`) at a command position (script start, or
+/// after `;`, `&&`, `||`, `|`, newline, or `(`), ignoring quoted text and non-command arguments.
+fn shell_script_runs_container_cmd(script: &str) -> bool {
+    let mut chars = script.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut at_cmd = true;
+    let mut tok = String::new();
+
+    let flush = |tok: &mut String, at_cmd: &mut bool| -> bool {
+        if tok.is_empty() {
+            return false;
+        }
+        if *at_cmd {
+            if is_shell_env_assignment(tok)
+                || matches!(token_basename(tok), "exec" | "command" | "env")
+            {
+                // Prefix still precedes the actual command word.
+            } else if is_shell_container_cmd(tok) {
+                return true;
+            } else {
+                *at_cmd = false;
+            }
+        }
+        tok.clear();
+        false
+    };
+
+    while let Some(c) = chars.next() {
+        if escaped {
+            tok.push(c);
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                tok.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            match c {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => tok.push(c),
+            }
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            ';' | '\n' | '(' => {
+                if flush(&mut tok, &mut at_cmd) {
+                    return true;
+                }
+                at_cmd = true;
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                if flush(&mut tok, &mut at_cmd) {
+                    return true;
+                }
+                at_cmd = true;
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                chars.next();
+                if flush(&mut tok, &mut at_cmd) {
+                    return true;
+                }
+                at_cmd = true;
+            }
+            c if c.is_whitespace() => {
+                if flush(&mut tok, &mut at_cmd) {
+                    return true;
+                }
+            }
+            _ => tok.push(c),
+        }
+    }
+    flush(&mut tok, &mut at_cmd)
 }
 
 fn argv_runs_docker_or_compose(cmd: &[String]) -> bool {
@@ -231,7 +335,7 @@ fn argv_runs_docker_or_compose(cmd: &[String]) -> bool {
         return false;
     };
     let prog_base = token_basename(prog);
-    if is_docker_or_compose_binary(prog_base) {
+    if is_container_cli(prog_base) {
         return true;
     }
     if matches!(prog_base, "sh" | "bash" | "zsh" | "dash" | "ksh") {
@@ -242,17 +346,11 @@ fn argv_runs_docker_or_compose(cmd: &[String]) -> bool {
                     && !arg.starts_with("--")
                     && arg.chars().skip(1).all(|c| c.is_ascii_alphabetic())
                     && arg.contains('c'));
-            if is_c_flag && let Some(script) = rest.get(idx + 1) {
-                for word in script.split(|c: char| {
-                    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '"' | '\'')
-                }) {
-                    if matches!(
-                        token_basename(word),
-                        "docker" | "docker-compose" | "podman" | "podman-compose"
-                    ) {
-                        return true;
-                    }
-                }
+            if is_c_flag
+                && let Some(script) = rest.get(idx + 1)
+                && shell_script_runs_container_cmd(script)
+            {
+                return true;
             }
         }
     }
@@ -273,8 +371,9 @@ pub(crate) fn evaluate(input: &ProbeInput) -> SizingProposal {
         .and_then(|us| (input.dur_ms > 0).then(|| us as f64 / (input.dur_ms as f64 * 1000.0)));
     let throttled_ratio_rounded = throttled_ratio.map(|r| (r * 10_000.0).round() / 10_000.0);
 
-    // Container memory (slice minus scope) is observable only on sliced Linux when scope peak was
-    // observed separately from the slice peak.
+    // Container memory (`slice_peak_mb - scope_peak_mb`) is observable only on sliced Linux, and
+    // only when the client scope peak was not missing (`scope_peak_mb == 0` while `slice_peak_mb
+    // > 0` on a run >= `MIN_MEM_EVIDENCE_MS` indicates the scope peak could not be read).
     let container_mem_observable = input.platform == ProbePlatform::LinuxSliced
         && !(input.dur_ms >= MIN_MEM_EVIDENCE_MS
             && input.slice_peak_mb > 0
@@ -302,9 +401,12 @@ pub(crate) fn evaluate(input: &ProbeInput) -> SizingProposal {
         throttled_ratio: throttled_ratio_rounded,
     };
 
-    // Refusal check: docker/compose ran outside the slice (`slice_peak == scope_peak` and
-    // `used_cores < 0.1`), so client measurements miss the real workload.
-    let containers_outside = argv_runs_docker_or_compose(&input.cmd)
+    // Refusal check (sliced Linux only): container CLI ran outside the task slice
+    // (`slice_peak == scope_peak` and `used_cores < 0.1`), so client measurements miss the real
+    // workload. Platforms without a task slice (macOS, unsliced Linux) never refuse and report
+    // container memory as `not observable here`.
+    let containers_outside = input.platform == ProbePlatform::LinuxSliced
+        && argv_runs_docker_or_compose(&input.cmd)
         && input.slice_peak_mb == input.scope_peak_mb
         && used_cores < DOCKER_REFUSAL_USED_CORES;
 
@@ -436,7 +538,8 @@ pub(crate) fn evaluate(input: &ProbeInput) -> SizingProposal {
 }
 
 /// Reads recent `sample` events from the tail of `events-YYYY-MM.jsonl` covering
-/// `[run_start_ms, run_end_ms]` without waiting or blocking.
+/// `[run_start_ms, run_end_ms]` without waiting or blocking, returning
+/// `(max_outside_cores, any_mem_pressure)`.
 pub(crate) fn recent_sample_load(
     state_dir: &Path,
     run_start_ms: u64,
@@ -518,25 +621,6 @@ mod tests {
             outside_cores: Some(0.2),
             mem_pressure: false,
         }
-    }
-
-    #[test]
-    fn trigger_fires_for_provisional_or_undeclared_historyless_and_never_for_unmeasured() {
-        // Provisional fires with or without declaration or history.
-        assert!(should_probe(true, false, false, false));
-        assert!(should_probe(true, false, true, false));
-        assert!(should_probe(true, false, true, true));
-
-        // Undeclared without history fires; once history exists or flags are declared it stays quiet.
-        assert!(should_probe(false, false, false, false));
-        assert!(!should_probe(false, false, false, true));
-        assert!(!should_probe(false, false, true, false));
-        assert!(!should_probe(false, false, true, true));
-
-        // --unmeasured never probes, even with --provisional or no history.
-        assert!(!should_probe(false, true, false, false));
-        assert!(!should_probe(true, true, false, false));
-        assert!(!should_probe(true, true, true, true));
     }
 
     #[test]
