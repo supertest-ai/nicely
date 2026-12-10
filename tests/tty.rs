@@ -2384,3 +2384,339 @@ with open(rc_path, "w") as f:
         "model changed: before={stopped_ev} after={next_ev}"
     );
 }
+
+#[test]
+fn case4_crash_reclaim_omits_pgid_and_spares_caller_pgrp() {
+    // Non-leader wrapper on a foreground PTY (Case 4) must omit PGID so crash-reclaim after
+    // SIGKILL never signals the caller's foreground process group (parent or siblings).
+    let e = Env::new("case4-reclaim");
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let ready_path = e.dir.join("ready");
+    let kill_now_path = e.dir.join("kill_now");
+    let reclaimed_ok_path = e.dir.join("reclaimed_ok");
+    let result_path = e.dir.join("result");
+    let script = r#"
+import os, signal, subprocess, sys, time
+
+nicely, work, ready_path, kill_now_path, reclaimed_ok_path, result_path = sys.argv[1:7]
+got_sigterm = []
+signal.signal(signal.SIGTERM, lambda s, f: got_sigterm.append(s))
+
+sib_ready = os.path.join(work, "sib.ready")
+sib_term = os.path.join(work, "sib.term")
+sib_done = os.path.join(work, "sib.done")
+sib = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        (
+            "import os, signal, sys, time\n"
+            "sib_ready, sib_term, sib_done = sys.argv[1:4]\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: open(sib_term, 'w').write('term'))\n"
+            "open(sib_ready, 'w').write(str(os.getpid()))\n"
+            "while not os.path.exists(sib_done): time.sleep(0.02)\n"
+        ),
+        sib_ready,
+        sib_term,
+        sib_done,
+    ]
+)
+
+cmd_ready = os.path.join(work, "cmd.ready")
+hold = os.path.join(work, "hold")
+# Spawn nicely in the SAME foreground process group (no setpgid -> Case 4).
+proc = subprocess.Popen(
+    [
+        nicely,
+        "--cpus",
+        "1",
+        "--key",
+        "case4-reclaim",
+        "--",
+        "sh",
+        "-c",
+        f"echo $$ > '{cmd_ready}'; exec '{hold}' release_cmd",
+    ]
+)
+
+deadline = time.monotonic() + 8.0
+while not (os.path.exists(sib_ready) and os.path.exists(cmd_ready)):
+    assert time.monotonic() < deadline, "timed out waiting for sibling and cmd"
+    time.sleep(0.02)
+
+open(ready_path, "w").write("ok\n")
+while not os.path.exists(kill_now_path):
+    assert time.monotonic() < deadline, "timed out waiting for kill_now"
+    time.sleep(0.02)
+
+proc.kill()
+proc.wait(timeout=5.0)
+
+while not os.path.exists(reclaimed_ok_path):
+    assert time.monotonic() < deadline, "timed out waiting for reclaimed_ok"
+    time.sleep(0.02)
+
+assert not got_sigterm, f"caller foreground parent received SIGTERM: {got_sigterm}"
+assert not os.path.exists(sib_term), "caller foreground sibling received SIGTERM"
+
+open(sib_done, "w").write("done\n")
+sib.wait(timeout=5.0)
+open(result_path, "w").write("OK\n")
+"#;
+    let mut c = e.python_controller(
+        script,
+        &[
+            &ready_path,
+            &kill_now_path,
+            &reclaimed_ok_path,
+            &result_path,
+        ],
+    );
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    wait_for(&ready_path);
+    let st = e.status_json();
+    let running = st["running"].as_array().unwrap();
+    assert_eq!(running.len(), 1, "expected 1 running task: {st}");
+    assert!(
+        running[0]["pgid"].is_null(),
+        "Case 4 task must omit PGID in running snapshot: {st}"
+    );
+
+    fs::write(&kill_now_path, "1\n").unwrap();
+    let tasks = e.wait_for_tasks("case4-reclaim", 1);
+    let ev = &tasks[0];
+    assert_eq!(ev["reclaimed"], true, "{ev}");
+    assert_eq!(ev["clean"], false, "{ev}");
+    e.wait_for_idle_status();
+    // Brief pause so any stray SIGTERM from crash-reclaim would be delivered before checking.
+    sleep(Duration::from_millis(100));
+
+    fs::write(&reclaimed_ok_path, "1\n").unwrap();
+    fs::write(e.dir.join("release_cmd"), "1\n").unwrap();
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        HANG_TIMEOUT,
+        "case4 crash reclaim omits pgid",
+    );
+    drop(master);
+    let output = drain.finish();
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "OK");
+}
+
+fn copy_nicely_other(dir: &Path) -> PathBuf {
+    let other_dir = dir.join("other");
+    fs::create_dir_all(&other_dir).unwrap();
+    let other = other_dir.join("nicely");
+    // Copied by `cp`, not fs::copy, to avoid ETXTBSY when concurrent child processes fork.
+    assert!(
+        Command::new("cp")
+            .arg(NICELY)
+            .arg(&other)
+            .status()
+            .unwrap()
+            .success()
+    );
+    other
+}
+
+#[test]
+fn handoff_case4_redirected_stderr_stty_does_not_sigttou() {
+    // Exercises verified_handoff (including macOS POSIX_SPAWN_START_SUSPENDED without
+    // POSIX_SPAWN_SETPGROUP) when the client binary differs from the server binary under
+    // redirected stderr on a controlling PTY (Case 4).
+    let e = Env::new("handoff-case4");
+    wait_for(&e.dir.join("s.identity.json"));
+    let other = copy_nicely_other(&e.dir);
+
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+    let parent_path = e.dir.join("parent.txt");
+    let cmd_str = format!(
+        "stty -echo && stty echo && ps -ww -o args= -p $PPID > '{}' && printf 'handoff-case4-ok:%s:%s\\n' \"${{NICELY_HANDOFF-unset}}\" \"${{NICELY_NO_JOB_CONTROL-unset}}\"",
+        parent_path.display()
+    );
+    let mut c = Command::new(&other);
+    c.args([
+        "--cpus",
+        "1",
+        "--key",
+        "handoff-case4",
+        "--",
+        "sh",
+        "-c",
+        &cmd_str,
+    ])
+    .env("NICELY", "1")
+    .env("XDG_CONFIG_HOME", "/nonexistent")
+    .env("NICELY_SOCK", e.dir.join("s"))
+    .env("XDG_RUNTIME_DIR", &e.dir)
+    .env("NICELY_CGROUP", "0")
+    .env("XDG_STATE_HOME", &e.dir)
+    .env_remove("NICELY_HANDOFF")
+    .env_remove("NICELY_PARENT")
+    .env_remove("NICELY_CLASS")
+    .env_remove("NICELY_GROUP")
+    .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
+    .current_dir(&e.dir);
+    attach_as_pty_session_leader(&mut c, &slave);
+    c.stderr(Stdio::null());
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        HANG_TIMEOUT,
+        "handoff case4 redirected stderr stty",
+    );
+    drop(master);
+    let output = drain.finish();
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert!(
+        output.contains("handoff-case4-ok:unset:unset"),
+        "expected clean stty + stripped markers, got:\n{output}"
+    );
+    let parent = fs::read_to_string(&parent_path).unwrap();
+    let canonical_server = Path::new(NICELY).canonicalize().unwrap();
+    assert!(
+        parent.contains(&*canonical_server.display().to_string()),
+        "expected handoff to server binary {}, got parent: {parent:?}",
+        canonical_server.display()
+    );
+    e.wait_for_idle_status();
+}
+
+#[test]
+fn handoff_session_leader_pty_stopped_child_tears_down_without_deadlock() {
+    // Part A: verified_handoff from a session-leader PTY (Case 3, no job-control parent) when CMD
+    // stops on SIGSTOP. On macOS, outer verified_handoff omits WUNTRACED and must propagate
+    // NICELY_NO_JOB_CONTROL so the handed-off wrapper tears down after grace instead of calling
+    // raise(SIGSTOP) and deadlocking.
+    let e = Env::new("handoff-stop");
+    wait_for(&e.dir.join("s.identity.json"));
+    let other = copy_nicely_other(&e.dir);
+
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+    let marker_path = e.dir.join("marker-a.txt");
+    let cmd_str = format!(
+        "printf '%s\\n' \"${{NICELY_NO_JOB_CONTROL-unset}}\" > '{}'; kill -STOP $$",
+        marker_path.display()
+    );
+    let mut c = Command::new(&other);
+    c.args([
+        "--cpus",
+        "1",
+        "--key",
+        "handoff-stop-a",
+        "--",
+        "sh",
+        "-c",
+        &cmd_str,
+    ])
+    .env("NICELY", "1")
+    .env("XDG_CONFIG_HOME", "/nonexistent")
+    .env("NICELY_SOCK", e.dir.join("s"))
+    .env("XDG_RUNTIME_DIR", &e.dir)
+    .env("NICELY_CGROUP", "0")
+    .env("XDG_STATE_HOME", &e.dir)
+    .env("NICELY_TEST_STOP_GRACE_MS", "100")
+    .env_remove("NICELY_HANDOFF")
+    .env_remove("NICELY_PARENT")
+    .env_remove("NICELY_CLASS")
+    .env_remove("NICELY_GROUP")
+    .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
+    .current_dir(&e.dir);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        Duration::from_secs(5),
+        "handoff session-leader PTY stopped child",
+    );
+    drop(master);
+    let output = drain.finish();
+    assert_eq!(
+        status.code(),
+        Some(128 + libc::SIGSTOP),
+        "status={status:?}\noutput:\n{output}"
+    );
+    assert_eq!(fs::read_to_string(&marker_path).unwrap().trim(), "unset");
+    let tasks = e.wait_for_tasks("handoff-stop-a", 1);
+    assert_eq!(tasks[0]["stopped_sig"], "SIGSTOP", "{}", tasks[0]);
+    e.wait_for_idle_status();
+
+    // Part B: Simulate the macOS verified_handoff process topology directly on both Linux and
+    // macOS — a non-session-leader Case 3 wrapper with a parent in a different pgrp in the same
+    // session, given NICELY_NO_JOB_CONTROL=1. It must tear down the stopped child rather than
+    // mirroring with raise(SIGSTOP), and must strip NICELY_NO_JOB_CONTROL before spawning CMD.
+    let (master2, slave2) = open_pty();
+    let drain2 = PtyDrain::start(master2.try_clone().unwrap());
+    let marker_b = e.dir.join("marker-b.txt");
+    let rc_b = e.dir.join("rc-b.txt");
+    let script = r#"
+import os, signal, subprocess, sys
+
+nicely, work, marker_b, rc_b = sys.argv[1:5]
+shell_pgrp = os.getpgrp()
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+
+def child_pgrp():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+
+env = os.environ.copy()
+env["NICELY_NO_JOB_CONTROL"] = "1"
+env["NICELY_TEST_STOP_GRACE_MS"] = "100"
+proc = subprocess.Popen(
+    [
+        nicely,
+        "--cpus",
+        "1",
+        "--key",
+        "handoff-stop-b",
+        "--",
+        "sh",
+        "-c",
+        f"printf '%s\\n' \"${{NICELY_NO_JOB_CONTROL-unset}}\" > '{marker_b}'; kill -STOP $$",
+    ],
+    preexec_fn=child_pgrp,
+    env=env,
+)
+# Wait without WUNTRACED, matching outer verified_handoff when !job_control_parent.
+rc = proc.wait(timeout=5.0)
+os.tcsetpgrp(0, shell_pgrp)
+open(rc_b, "w").write(f"{rc}\n")
+"#;
+    let mut c2 = e.python_controller(script, &[&marker_b, &rc_b]);
+    attach_as_pty_session_leader(&mut c2, &slave2);
+    let mut child2 = c2.spawn().unwrap();
+    drop(slave2);
+
+    let status2 = wait_bounded(
+        &mut child2,
+        Some(&master2),
+        Duration::from_secs(5),
+        "NICELY_NO_JOB_CONTROL suppresses stop mirroring",
+    );
+    drop(master2);
+    let output2 = drain2.finish();
+    assert!(status2.success(), "status={status2:?}\noutput:\n{output2}");
+    let rc: i32 = fs::read_to_string(&rc_b).unwrap().trim().parse().unwrap();
+    assert_eq!(rc, 128 + libc::SIGSTOP, "output:\n{output2}");
+    assert_eq!(fs::read_to_string(&marker_b).unwrap().trim(), "unset");
+    let tasks_b = e.wait_for_tasks("handoff-stop-b", 1);
+    assert_eq!(tasks_b[0]["stopped_sig"], "SIGSTOP", "{}", tasks_b[0]);
+    e.wait_for_idle_status();
+}

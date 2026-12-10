@@ -359,9 +359,11 @@ enum RawWaitEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GracePoll {
-    StillStopped,
-    ResumedOrExited,
+enum WaitStep {
+    Exited,
+    Continued(bool),
+    Pending(bool),
+    Err(i32),
 }
 
 /// macOS `waitid(WEXITED | WNOWAIT)` can still report `CLD_STOPPED` even without `WSTOPPED`,
@@ -440,92 +442,32 @@ fn os_waitid_nowait(pid: i32) -> Result<WaitNoWait, i32> {
     }
 }
 
-fn child_exited_nowait_with(
+fn poll_wait_step_with(
     mut poll: impl FnMut() -> RawWaitEvent,
     mut consume: impl FnMut(libc::c_int) -> bool,
-) -> bool {
+) -> WaitStep {
     loop {
         match poll() {
             RawWaitEvent::Err(libc::EINTR) => continue,
-            RawWaitEvent::Err(err) => return err == libc::ECHILD,
-            RawWaitEvent::None => return false,
-            RawWaitEvent::Event(code) if is_exit_si_code(code) => return true,
-            RawWaitEvent::Event(libc::CLD_STOPPED) => {
-                consume(libc::WSTOPPED);
-                return false;
-            }
+            RawWaitEvent::Err(e) => return WaitStep::Err(e),
+            RawWaitEvent::None => return WaitStep::Pending(false),
+            RawWaitEvent::Event(code) if is_exit_si_code(code) => return WaitStep::Exited,
             RawWaitEvent::Event(libc::CLD_CONTINUED) => {
-                consume(libc::WCONTINUED);
-                return false;
+                return WaitStep::Continued(consume(libc::WCONTINUED));
             }
-            RawWaitEvent::Event(_) => return false,
+            RawWaitEvent::Event(libc::CLD_STOPPED) => {
+                return WaitStep::Pending(consume(libc::WSTOPPED));
+            }
+            RawWaitEvent::Event(_) => return WaitStep::Pending(false),
         }
     }
 }
 
-fn child_exited_nowait(pid: i32) -> bool {
-    child_exited_nowait_with(
-        || raw_waitid(pid, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG),
-        |flags| consume_waitid_event(pid, flags),
+fn poll_wait_step(pid: i32, flags: libc::c_int) -> WaitStep {
+    poll_wait_step_with(
+        || raw_waitid(pid, flags),
+        |consume_flags| consume_waitid_event(pid, consume_flags),
     )
-}
-
-fn wait_until_exited_nowait_with(
-    mut wait: impl FnMut() -> RawWaitEvent,
-    mut consume: impl FnMut(libc::c_int) -> bool,
-) {
-    loop {
-        match wait() {
-            RawWaitEvent::Err(libc::EINTR) => continue,
-            RawWaitEvent::Err(_) => break,
-            RawWaitEvent::Event(code) if is_exit_si_code(code) => break,
-            RawWaitEvent::Event(libc::CLD_STOPPED) => {
-                if !consume(libc::WSTOPPED) {
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-            RawWaitEvent::Event(libc::CLD_CONTINUED) => {
-                if !consume(libc::WCONTINUED) {
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-            RawWaitEvent::None | RawWaitEvent::Event(_) => {
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-}
-
-fn wait_until_exited_nowait(pid: i32) {
-    wait_until_exited_nowait_with(
-        || raw_waitid(pid, libc::WEXITED | libc::WNOWAIT),
-        |flags| consume_waitid_event(pid, flags),
-    );
-}
-
-fn poll_resumed_or_exited_with(
-    mut poll: impl FnMut() -> RawWaitEvent,
-    mut consume: impl FnMut(libc::c_int) -> bool,
-) -> GracePoll {
-    loop {
-        match poll() {
-            RawWaitEvent::Err(libc::EINTR) => continue,
-            RawWaitEvent::Err(_) => return GracePoll::ResumedOrExited,
-            RawWaitEvent::None => return GracePoll::StillStopped,
-            RawWaitEvent::Event(libc::CLD_CONTINUED) => {
-                consume(libc::WCONTINUED);
-                return GracePoll::ResumedOrExited;
-            }
-            RawWaitEvent::Event(code) if is_exit_si_code(code) => {
-                return GracePoll::ResumedOrExited;
-            }
-            RawWaitEvent::Event(libc::CLD_STOPPED) => {
-                consume(libc::WSTOPPED);
-                return GracePoll::StillStopped;
-            }
-            RawWaitEvent::Event(_) => return GracePoll::StillStopped,
-        }
-    }
 }
 
 fn teardown_stopped_child(child_pid: i32, own_pgrp: bool) {
@@ -546,7 +488,10 @@ fn teardown_stopped_child(child_pid: i32, own_pgrp: bool) {
     signal(&tree, libc::SIGTERM, true);
     let deadline = Instant::now() + STOP_KILL_ESCALATE;
     loop {
-        let leader_exited = child_exited_nowait(child_pid);
+        let leader_exited = matches!(
+            poll_wait_step(child_pid, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG),
+            WaitStep::Exited | WaitStep::Err(libc::ECHILD)
+        );
         // Case 4 descendants can outlive the leader, so wait for them too before escalating.
         let others_alive = tree
             .iter()
@@ -562,7 +507,15 @@ fn teardown_stopped_child(child_pid: i32, own_pgrp: bool) {
             if leader_exited {
                 break;
             }
-            wait_until_exited_nowait(child_pid);
+            loop {
+                match poll_wait_step(child_pid, libc::WEXITED | libc::WNOWAIT) {
+                    WaitStep::Exited | WaitStep::Err(_) => break,
+                    WaitStep::Continued(true) | WaitStep::Pending(true) => {}
+                    WaitStep::Continued(false) | WaitStep::Pending(false) => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
             break;
         }
         thread::sleep(Duration::from_millis(10));
@@ -591,16 +544,13 @@ fn wait_for_resume_or_grace(child_pid: i32, stop_sig: i32) -> bool {
     let poll_step = Duration::from_millis(25);
 
     loop {
-        if poll_resumed_or_exited_with(
-            || {
-                raw_waitid(
-                    child_pid,
-                    libc::WEXITED | libc::WCONTINUED | libc::WNOWAIT | libc::WNOHANG,
-                )
-            },
-            |flags| consume_waitid_event(child_pid, flags),
-        ) == GracePoll::ResumedOrExited
-        {
+        if matches!(
+            poll_wait_step(
+                child_pid,
+                libc::WEXITED | libc::WCONTINUED | libc::WNOWAIT | libc::WNOHANG,
+            ),
+            WaitStep::Exited | WaitStep::Continued(_) | WaitStep::Err(_)
+        ) {
             return true;
         }
 
@@ -652,10 +602,35 @@ pub(super) fn supervise_with_waiter(
     supervise_inner(c, on_spawn, report, wait_fn)
 }
 
+/// Internal handoff marker set by macOS `verified_handoff` when the outer wrapper has no
+/// job-control parent (e.g. a session-leader PTY), so the handed-off `nicely` does not mistake
+/// the outer handoff wrapper for a job-control shell and deadlock on `raise(SIGSTOP)`.
+pub(crate) const NO_JOB_CONTROL_ENV: &str = "NICELY_NO_JOB_CONTROL";
+
+static HANDOFF_NO_JOB_CONTROL: AtomicBool = AtomicBool::new(false);
+
+/// Consumes `NICELY_NO_JOB_CONTROL` from the process environment before threads start so `CMD`
+/// (whether supervised or ungoverned) never inherits it.
+///
+/// # Safety
+/// Must be called while the process is single-threaded.
+pub(crate) unsafe fn take_handoff_no_job_control() {
+    if std::env::var_os(NO_JOB_CONTROL_ENV).is_some() {
+        HANDOFF_NO_JOB_CONTROL.store(true, Ordering::Relaxed);
+        unsafe { std::env::remove_var(NO_JOB_CONTROL_ENV) };
+    }
+}
+
 /// Returns `true` when this process has a job-control parent in the same session that can
 /// resume it with `SIGCONT` after `raise(SIGSTOP)`: we are not a session leader, our parent
-/// shares our session, and our parent is in a different process group.
+/// shares our session, our parent is in a different process group, and an outer macOS handoff
+/// wrapper did not propagate absence of job control via `NICELY_NO_JOB_CONTROL`.
 pub(crate) fn has_job_control_parent() -> bool {
+    if HANDOFF_NO_JOB_CONTROL.load(Ordering::Relaxed)
+        || std::env::var_os(NO_JOB_CONTROL_ENV).is_some()
+    {
+        return false;
+    }
     unsafe {
         let pid = libc::getpid();
         let ppid = libc::getppid();
@@ -674,6 +649,7 @@ fn supervise_inner(
     wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
 ) -> SuperviseOutcome {
     let job_control_parent = has_job_control_parent();
+    c.env_remove(NO_JOB_CONTROL_ENV);
     let pending_tty = PendingTtyForeground::prepare(&mut c);
     let own_pgrp = pending_tty.own_pgrp();
     // Caught from before spawn, so a signal while it starts is passed on, not lost.
@@ -822,108 +798,76 @@ mod tests {
     }
 
     #[test]
-    fn child_exited_nowait_ignores_and_consumes_cld_stopped() {
-        let mut consumed = Vec::new();
-        assert!(!child_exited_nowait_with(
-            || RawWaitEvent::Event(libc::CLD_STOPPED),
-            |f| {
-                consumed.push(f);
-                true
-            },
-        ));
-        assert_eq!(consumed, vec![libc::WSTOPPED]);
-
-        consumed.clear();
-        assert!(!child_exited_nowait_with(
-            || RawWaitEvent::Event(libc::CLD_CONTINUED),
-            |f| {
-                consumed.push(f);
-                true
-            },
-        ));
-        assert_eq!(consumed, vec![libc::WCONTINUED]);
-
-        consumed.clear();
-        for code in [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED] {
-            let mut events =
-                [RawWaitEvent::Err(libc::EINTR), RawWaitEvent::Event(code)].into_iter();
-            assert!(child_exited_nowait_with(
-                || events.next().unwrap(),
-                |f| {
-                    consumed.push(f);
-                    true
-                },
-            ));
-        }
-        assert!(consumed.is_empty());
-        assert!(child_exited_nowait_with(
-            || RawWaitEvent::Err(libc::ECHILD),
-            |_| unreachable!(),
-        ));
-    }
-
-    #[test]
-    fn wait_until_exited_nowait_consumes_cld_stopped_until_killed() {
-        let mut events = [
-            RawWaitEvent::Err(libc::EINTR),
-            RawWaitEvent::Event(libc::CLD_STOPPED),
-            RawWaitEvent::Event(libc::CLD_CONTINUED),
-            RawWaitEvent::Event(libc::CLD_KILLED),
-        ]
-        .into_iter();
-        let mut consumed = Vec::new();
-        wait_until_exited_nowait_with(
-            || events.next().unwrap(),
-            |f| {
-                consumed.push(f);
-                true
-            },
-        );
-        assert_eq!(consumed, vec![libc::WSTOPPED, libc::WCONTINUED]);
-        assert!(events.next().is_none());
-    }
-
-    #[test]
-    fn poll_resumed_or_exited_ignores_cld_stopped_and_handles_resume_or_exit() {
+    fn poll_wait_step_classifies_and_consumes_events() {
         let mut consumed = Vec::new();
         assert_eq!(
-            poll_resumed_or_exited_with(
+            poll_wait_step_with(
                 || RawWaitEvent::Event(libc::CLD_STOPPED),
                 |f| {
                     consumed.push(f);
                     true
                 },
             ),
-            GracePoll::StillStopped
+            WaitStep::Pending(true)
         );
-        assert_eq!(consumed, vec![libc::WSTOPPED]);
+        assert_eq!(
+            poll_wait_step_with(
+                || RawWaitEvent::Event(libc::CLD_STOPPED),
+                |f| {
+                    consumed.push(f);
+                    false
+                },
+            ),
+            WaitStep::Pending(false)
+        );
+        assert_eq!(consumed, vec![libc::WSTOPPED, libc::WSTOPPED]);
 
         consumed.clear();
         assert_eq!(
-            poll_resumed_or_exited_with(
+            poll_wait_step_with(
                 || RawWaitEvent::Event(libc::CLD_CONTINUED),
                 |f| {
                     consumed.push(f);
                     true
                 },
             ),
-            GracePoll::ResumedOrExited
+            WaitStep::Continued(true)
         );
-        assert_eq!(consumed, vec![libc::WCONTINUED]);
+        assert_eq!(
+            poll_wait_step_with(
+                || RawWaitEvent::Event(libc::CLD_CONTINUED),
+                |f| {
+                    consumed.push(f);
+                    false
+                },
+            ),
+            WaitStep::Continued(false)
+        );
+        assert_eq!(consumed, vec![libc::WCONTINUED, libc::WCONTINUED]);
 
         consumed.clear();
         for code in [libc::CLD_EXITED, libc::CLD_KILLED, libc::CLD_DUMPED] {
+            let mut events =
+                [RawWaitEvent::Err(libc::EINTR), RawWaitEvent::Event(code)].into_iter();
             assert_eq!(
-                poll_resumed_or_exited_with(
-                    || RawWaitEvent::Event(code),
+                poll_wait_step_with(
+                    || events.next().unwrap(),
                     |f| {
                         consumed.push(f);
                         true
                     },
                 ),
-                GracePoll::ResumedOrExited
+                WaitStep::Exited
             );
         }
+        assert_eq!(
+            poll_wait_step_with(|| RawWaitEvent::None, |_| unreachable!()),
+            WaitStep::Pending(false)
+        );
+        assert_eq!(
+            poll_wait_step_with(|| RawWaitEvent::Err(libc::ECHILD), |_| unreachable!()),
+            WaitStep::Err(libc::ECHILD)
+        );
         assert!(consumed.is_empty());
     }
 }

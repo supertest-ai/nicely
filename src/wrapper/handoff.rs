@@ -316,9 +316,12 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
 /// When `id` includes the server's loaded executable `(exe_dev, exe_ino)` from the per-socket
 /// identity file, the binary is verified before any of its code runs. On Linux, the wrapper opens
 /// the file, checks its device and inode, and executes that descriptor with `fexecve`. On macOS, it
-/// spawns the binary suspended in its own process group, verifies its loaded image with
-/// `PROC_PIDREGIONPATHINFO`, hands it the foreground terminal under the rules of
-/// [`crate::tty::TtyForeground::acquire`], and restores the terminal when the child stops or exits.
+/// spawns the binary suspended (in its own process group except when keeping the caller's
+/// foreground group in Case 4), verifies its loaded image with `PROC_PIDREGIONPATHINFO`, hands it
+/// the foreground terminal under the rules of [`crate::tty::TtyForeground::acquire`], propagates
+/// `!has_job_control_parent()` via `NICELY_NO_JOB_CONTROL` so the handed-off wrapper does not
+/// deadlock on `raise(SIGSTOP)` when the outer wrapper omits `WUNTRACED`, and restores the terminal
+/// when the child stops or exits.
 pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
     if let (Some(exp_dev), Some(exp_ino)) = (id.exe_dev, id.exe_ino) {
         match verified_handoff(id, exp_dev, exp_ino) {
@@ -425,7 +428,7 @@ fn verified_handoff(
 
     let mut env_c: Vec<CString> = Vec::new();
     for (k, v) in std::env::vars_os() {
-        if k == "NICELY_HANDOFF" {
+        if k == "NICELY_HANDOFF" || k == crate::supervise::NO_JOB_CONTROL_ENV {
             continue;
         }
         let mut kv = k.as_bytes().to_vec();
@@ -436,6 +439,9 @@ fn verified_handoff(
         }
     }
     env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    if !job_control_parent {
+        env_c.push(CString::new(format!("{}=1", crate::supervise::NO_JOB_CONTROL_ENV)).unwrap());
+    }
     let mut env_ptrs: Vec<*mut libc::c_char> = env_c
         .iter()
         .map(|s| s.as_ptr() as *mut libc::c_char)

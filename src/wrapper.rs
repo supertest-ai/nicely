@@ -474,9 +474,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             return 70;
         }
     }
-    // The hand-off marker is for this wrapper alone, not for the command. (No threads yet.)
+    // The hand-off markers are for this wrapper alone, not for the command. (No threads yet.)
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
+    unsafe { crate::supervise::take_handoff_no_job_control() };
     // A supervisor owns the server: nothing asks it to retire, and nothing starts one.
     let supervised = crate::config::supervised();
     let conn = loop {
