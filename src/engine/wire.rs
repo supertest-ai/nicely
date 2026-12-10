@@ -156,6 +156,10 @@ pub struct WantFrame {
     pub task: String,
     pub run: String,
     pub thread: Option<String>,
+    /// Unique per-task identifier from the additive `task_id=` wire key (matches `NICELY_TASK_ID`
+    /// and `--label=nicely.task=<id>`), `None` when omitted by an older wrapper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub pid: Option<i32>,
     pub enforce: Option<String>,
     pub hist_mb: Option<usize>,
@@ -478,6 +482,7 @@ pub fn parse_client_line(
             let mut task = String::new();
             let mut run = String::new();
             let mut thread = None;
+            let mut task_id = None;
             let mut pid = None;
             let mut enforce = None;
             let mut hist_mb = None;
@@ -495,6 +500,7 @@ pub fn parse_client_line(
                     "task" => task = dec_wire(v),
                     "run" => run = dec_wire(v),
                     "thread" => thread = Some(dec_wire(v)),
+                    "task_id" => task_id = Some(dec_wire(v)).filter(|s| !s.is_empty()),
                     "pid" => pid = v.parse().ok(),
                     "enforce" => enforce = Some(dec_wire(v)),
                     "hist" => hist_mb = v.parse().ok(),
@@ -541,6 +547,7 @@ pub fn parse_client_line(
                         task,
                         run,
                         thread,
+                        task_id,
                         pid,
                         enforce,
                         hist_mb,
@@ -833,5 +840,52 @@ mod tests {
             .to_wire(),
             "DAEMON dmb=980 dsh=2\n"
         );
+    }
+
+    #[test]
+    fn want_task_id_is_additive_and_unknown_kv_fields_are_ignored() {
+        // Newer wrapper -> newer server: task_id is parsed and preserved.
+        match parse_client_line(
+            "WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id=deadbeef01234567 proto=1",
+            1,
+            dummy_obs,
+        ) {
+            ClientFrame::Want(w) => assert_eq!(w.task_id.as_deref(), Some("deadbeef01234567")),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // Older wrapper -> newer server: absent task_id defaults to None.
+        match parse_client_line(
+            "WANT 1 4 0 512 gate 0 g1 task=test run=ci proto=1",
+            1,
+            dummy_obs,
+        ) {
+            ClientFrame::Want(w) => assert_eq!(w.task_id, None),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // Empty task_id is treated as absent.
+        match parse_client_line(
+            "WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id= proto=1",
+            1,
+            dummy_obs,
+        ) {
+            ClientFrame::Want(w) => assert_eq!(w.task_id, None),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // Newer wrapper -> older server behavior: unknown k=v tokens on WANT are ignored.
+        match parse_client_line(
+            "WANT 1 4 0 512 gate 0 g1 task=test run=ci unknown_future_key=abc123 proto=1",
+            1,
+            dummy_obs,
+        ) {
+            ClientFrame::Want(w) => {
+                assert_eq!(w.task, "test");
+                assert_eq!(w.run, "ci");
+                assert_eq!(w.task_id, None);
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
     }
 }

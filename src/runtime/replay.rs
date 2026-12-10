@@ -581,6 +581,11 @@ pub fn convert_events_jsonl_to_trace(
                             .get("thread")
                             .and_then(|x| x.as_str())
                             .map(str::to_string),
+                        task_id: ev
+                            .v
+                            .get("task_id")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string),
                         pid: None,
                         enforce: ev
                             .v
@@ -891,6 +896,7 @@ mod tests {
                         task: "t1".into(),
                         run: "r1".into(),
                         thread: None,
+                        task_id: None,
                         pid: None,
                         enforce: None,
                         hist_mb: None,

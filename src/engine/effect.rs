@@ -235,6 +235,10 @@ pub struct TaskRecord {
     pub t: u64,
     pub run: String,
     pub task: String,
+    /// Unique per-task identifier matching `NICELY_TASK_ID` and `--label=nicely.task=<id>`
+    /// (omitted for older wrappers; stays local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub thread: Option<String>,
     pub group: String,
     pub class: String,
@@ -387,6 +391,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         t: w.now_wall_ms,
         run: t.want.run.clone(),
         task: t.want.task.clone(),
+        task_id: t.want.task_id.clone(),
         thread: t.want.thread.clone(),
         group: t.want.group.clone(),
         class: t.want.class.as_str().to_string(),
@@ -613,6 +618,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             hist_mb: t.want.hist_mb,
             hist_cores: t.want.hist_cores,
             thread: t.want.thread.clone(),
+            task_id: t.want.task_id.clone(),
         }
     };
 
@@ -1409,6 +1415,7 @@ mod tests {
                 model: vec![],
                 wait_updates: false,
                 thread: thread.map(str::to_string),
+                task_id: None,
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,

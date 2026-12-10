@@ -33,6 +33,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         task: "t".into(),
         run: "r".into(),
         thread: None,
+        task_id: None,
         pid: None,
         enforce: None,
         hist_mb: None,

@@ -57,6 +57,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
                 task: "t".into(),
                 run: String::new(),
                 thread: None,
+                task_id: None,
                 pid: None,
                 enforce: None,
                 hist_mb: None,
