@@ -1762,7 +1762,8 @@ proptest! {
         let sched = [SchedMode::Easy, SchedMode::Group][sched_idx];
         let horizon = OVERRUN_SHADOW_HORIZON_MS;
         // When `head_needs_both` is false, give F the same width as O so neither O nor F
-        // leaves spare/unused CPUs: every backfill admitted must come strictly from OnTime.
+        // leaves spare/unused CPUs: every backfill admitted must come strictly from on-time
+        // backfill.
         let future_cpus = opt_future_cpus.map_or(0, |fc| {
             if head_needs_both {
                 fc
@@ -2020,7 +2021,7 @@ proptest! {
         cand_unknown in any::<bool>(),
         cand_extra_ms in 1u64..=60_000,
         short_est_ms in 1u64..=crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS,
-        same_run in any::<bool>(),
+        same_group in any::<bool>(),
     ) {
         use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
 
@@ -2077,8 +2078,8 @@ proptest! {
 
         let now = o1_est.max(o2_est) + 1_000;
         // Keep `head` ahead of `cand` under Group mode's LPT order (unknown duration sorts before
-        // known duration within the same run, tie-broken by arrival seq).
-        let head_est = if sched == SchedMode::Group && same_run && cand_unknown {
+        // known duration within the same group, tie-broken by arrival seq).
+        let head_est = if sched == SchedMode::Group && same_group && cand_unknown {
             0
         } else {
             horizon + 120_000
@@ -2094,7 +2095,7 @@ proptest! {
         );
         prop_assert!(!granted(&e_head, 3), "head must queue");
 
-        let cand_group = if same_run { "g-head" } else { "g-cand" };
+        let cand_group = if same_group { "g-head" } else { "g-cand" };
         let cand_est = if cand_unknown { 0 } else { horizon + cand_extra_ms };
         send(&mut s, now, WireKind::ConnOpened { conn: ConnId(4), peer: None });
         let e_long = send(

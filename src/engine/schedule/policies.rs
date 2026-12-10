@@ -319,11 +319,10 @@ pub(super) fn plan_easy_walk(
                     // running (not after DONE awaiting EOF) and only if it was not itself
                     // backfilled while this head was already queued (preventing chained
                     // backfill overruns from pushing the head out repeatedly).
-                    let is_overrun = r.order == 0
-                        && !r.done
-                        && !r
-                            .backfill_start_mono_ms
-                            .is_some_and(|st| st >= head_arrival_mono_ms);
+                    let backfilled_after_head = r
+                        .backfill_start_mono_ms
+                        .is_some_and(|st| st >= head_arrival_mono_ms);
+                    let is_overrun = r.order == 0 && !r.done && !backfilled_after_head;
                     let (eff_order, projected_at) = if honour && r.past_head == Some(head) {
                         (
                             3u8,
@@ -335,6 +334,12 @@ pub(super) fn plan_easy_walk(
                         )
                     } else if is_overrun {
                         (1u8, Some(overrun_at))
+                    } else if r.order == 0 && !r.done {
+                        // Active overrunning backfill excluded from the bounded horizon: treat its
+                        // completion as unknown (eff_order = 2) so it sorts after active overrun
+                        // tasks and known future completions instead of inventing phantom spare
+                        // capacity ahead of them.
+                        (2u8, None)
                     } else {
                         (r.order, r.end_mono_ms.filter(|&e| e > now))
                     };

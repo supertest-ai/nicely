@@ -8135,3 +8135,212 @@ fn done_or_backfilled_task_overrunning_does_not_chain_new_overrun_backfills() {
         );
     }
 }
+
+#[test]
+fn overrunning_ontime_backfill_does_not_sort_ahead_of_overrunning_task_or_invent_spare() {
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        // Case A: Pool = 4 CPUs. O (2 CPUs, est 10s) starts at t=0.
+        // At t=15s, H (3 CPUs) queues (free = 2); B1 (1 CPU, est 5s) backfills OnTime (free = 1).
+        // At t=21s, both O and B1 are overrunning. B1 must sort after O (eff_order = 2) so O alone
+        // satisfies H (1 + 2 = 3, spare = 0) and a long or unknown-duration task L (1 CPU) cannot
+        // steal the remaining free CPU as phantom spare capacity.
+        let mut cfg = EngineConfig::new(4, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let mut o = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut o {
+            w.task = "o".into();
+            w.group = "g-o".into();
+            w.est_ms = 10_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), o)),
+            vec![ConnId(1)]
+        );
+
+        let mut head = want_frame_mem(3, 3, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            w.est_ms = 60_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 15_000, ConnId(2), head)).is_empty());
+
+        let mut b1 = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b1 {
+            w.task = "b1".into();
+            w.group = "g-b1".into();
+            w.est_ms = 5_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 15_000, ConnId(3), b1)),
+            vec![ConnId(3)],
+            "{sched:?}: B1 should backfill OnTime behind overrunning O"
+        );
+
+        let mut long_cand = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut long_cand {
+            w.task = "long".into();
+            w.group = "g-long".into();
+            w.est_ms = 300_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s, &mut seq, 21_000, ConnId(4), long_cand)).is_empty(),
+            "{sched:?}: overrunning OnTime backfill B1 must not invent phantom spare capacity for long task"
+        );
+
+        let mut unknown_cand = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut unknown_cand {
+            w.task = "unknown".into();
+            w.group = "g-unknown".into();
+            w.est_ms = 0;
+        }
+        assert!(
+            granted_conns(&request_at(
+                &mut s,
+                &mut seq,
+                21_000,
+                ConnId(5),
+                unknown_cand
+            ))
+            .is_empty(),
+            "{sched:?}: overrunning OnTime backfill B1 must not invent phantom spare capacity for unknown-duration task"
+        );
+
+        // When O finishes at 21.1s, free becomes 3 CPUs and H starts immediately.
+        let e_finish = finish_task_at(&mut s, &mut seq, 21_100, ConnId(1));
+        assert_eq!(
+            granted_conns(&e_finish),
+            vec![ConnId(2)],
+            "{sched:?}: H must start immediately when O exits"
+        );
+
+        // Case B: Pool = 4 CPUs. H needs all 4 CPUs (both O and B1). Once both O and B1 overrun,
+        // B1 sorting at eff_order = 2 (at = None) keeps H's reservation at None so a short B2
+        // cannot backfill OnTime while H depends on overrunning backfill B1.
+        let mut cfg2 = EngineConfig::new(4, 8_000);
+        cfg2.sched = sched;
+        cfg2.reserve = 0;
+        let mut s2 = EngineState::new(cfg2, 1_700_000_000_000);
+        let mut seq2 = 0u64;
+
+        let mut o2 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut o2 {
+            w.task = "o2".into();
+            w.group = "g-o2".into();
+            w.est_ms = 10_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s2, &mut seq2, 0, ConnId(1), o2)),
+            vec![ConnId(1)]
+        );
+
+        let mut head2 = want_frame_mem(4, 4, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head2 {
+            w.task = "head2".into();
+            w.group = "g-head2".into();
+            w.est_ms = 60_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s2, &mut seq2, 15_000, ConnId(2), head2)).is_empty()
+        );
+
+        let mut b1_2 = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b1_2 {
+            w.task = "b1_2".into();
+            w.group = "g-b1_2".into();
+            w.est_ms = 5_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s2, &mut seq2, 15_000, ConnId(3), b1_2)),
+            vec![ConnId(3)]
+        );
+
+        let mut b2 = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b2 {
+            w.task = "b2".into();
+            w.group = "g-b2".into();
+            w.est_ms = 2_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s2, &mut seq2, 21_000, ConnId(4), b2)).is_empty(),
+            "{sched:?}: short B2 must not backfill OnTime when H depends on overrunning backfill B1"
+        );
+    }
+}
+
+#[test]
+fn non_backfilled_overrunning_task_sending_done_blocks_on_time_backfill() {
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        // Pool = 4 CPUs: non-backfilled O (2 CPUs, est 10s) overruns while H (4 CPUs) queues.
+        // Once O sends ClientFrame::Done (awaiting ConnClosed EOF), O must no longer project a
+        // 10 s overrun horizon, so a newly arriving short task is blocked until O closes and H
+        // starts immediately.
+        let mut cfg = EngineConfig::new(4, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let mut o = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut o {
+            w.task = "o".into();
+            w.group = "g-o".into();
+            w.est_ms = 10_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), o)),
+            vec![ConnId(1)]
+        );
+
+        let mut head = want_frame_mem(4, 4, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            w.est_ms = 60_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, 15_000, ConnId(2), head)).is_empty());
+
+        // O sends DONE (without ConnClosed yet).
+        seq += 1;
+        let e_done = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                15_500,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        assert!(granted_conns(&e_done).is_empty());
+
+        // A short task arriving while O is DONE-awaiting-EOF must NOT backfill on time.
+        let mut short = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut short {
+            w.task = "short".into();
+            w.group = "g-short".into();
+            w.est_ms = 2_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s, &mut seq, 15_600, ConnId(3), short)).is_empty(),
+            "{sched:?}: non-backfilled overrunning task in DONE-awaiting-EOF must not open overrun horizon"
+        );
+
+        // Once O's connection closes, H starts immediately ahead of `short`.
+        seq += 1;
+        let e_close = step(
+            &mut s,
+            &make_pkt(seq, 15_700, WireKind::ConnClosed { conn: ConnId(1) }),
+        );
+        assert_eq!(
+            granted_conns(&e_close),
+            vec![ConnId(2)],
+            "{sched:?}: head must start immediately once O closes"
+        );
+    }
+}
