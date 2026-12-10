@@ -221,6 +221,14 @@ pub struct TaskState {
     /// Most recent sampled RSS / physical footprint (MB) observed for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_rss_mb: Option<u64>,
+    /// Most recent 1 s sampled non-reclaimable memory (MB) from the task's Linux cgroup slice
+    /// `memory.stat`, when available. Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_nonreclaimable_mb: Option<u64>,
+    /// High-water mark of 1 s sampled non-reclaimable memory (MB) from the task's Linux cgroup
+    /// slice `memory.stat` over this run, when available. Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_nonreclaimable_peak_mb: Option<u64>,
     pub peak_mc_observed: Option<u64>,
     pub reported_peak_mc: Option<u64>,
     #[serde(default)]
@@ -521,6 +529,10 @@ pub struct MachineFacts {
     pub outside_ema: f64,
     pub competing_ema: f64,
     pub mem_avail_mb: usize,
+    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`),
+    /// when at least one running task reported a readable slice. Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ours_nonreclaimable_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -546,6 +558,7 @@ impl MachineFacts {
             outside_ema: 0.0,
             competing_ema: 0.0,
             mem_avail_mb: mem_budget_mb,
+            mem_ours_nonreclaimable_mb: None,
             mem_ceiling_mb: None,
             container_vm_mem_mb: None,
             daemon_mem_mb: None,
@@ -1254,6 +1267,8 @@ impl WorldState {
                         last_cpu_mc: None,
                         sampled_rss_mb: 0,
                         current_rss_mb: None,
+                        slice_nonreclaimable_mb: None,
+                        slice_nonreclaimable_peak_mb: None,
                         peak_mc_observed: None,
                         reported_peak_mc: None,
                         reported_throttled_usec: None,
@@ -1603,16 +1618,35 @@ impl WorldState {
 
         // Fold per-root usage into live tasks and compute burst ratchet + unambiguous final CPU
         // tail credit (ADR §5: never double-count if task overlaps another surviving governed root).
-        let mut usage_by_task: BTreeMap<TaskId, (u64, u64, bool)> = BTreeMap::new();
+        let mut usage_by_task: BTreeMap<TaskId, (u64, u64, Option<u64>, bool)> = BTreeMap::new();
         for u in &sample.per_root {
             if let OwnerId::Task(tid) = u.id {
-                usage_by_task.insert(tid, (u.cpu_ms, u.rss_kb, u.overlaps_surviving_root));
+                usage_by_task.insert(
+                    tid,
+                    (
+                        u.cpu_ms,
+                        u.rss_kb,
+                        u.slice_nonreclaimable_kb,
+                        u.overlaps_surviving_root,
+                    ),
+                );
             }
         }
         let mut unmeasured_credit_mc: u64 = 0;
+        let mut slice_nonreclaimable_kb_sum = 0u64;
+        let mut slice_nonreclaimable_found = false;
+        for &(_, _, nr_kb, _) in usage_by_task.values() {
+            if let Some(kb) = nr_kb {
+                slice_nonreclaimable_kb_sum = slice_nonreclaimable_kb_sum.saturating_add(kb);
+                slice_nonreclaimable_found = true;
+            }
+        }
+        self.machine.mem_ours_nonreclaimable_mb =
+            slice_nonreclaimable_found.then_some(slice_nonreclaimable_kb_sum >> 10);
         for (&tid, t) in self.tasks.iter_mut() {
             let sampled = usage_by_task.get(&tid).copied();
-            let (interval_ms, rss_kb, overlaps) = sampled.unwrap_or((0, 0, false));
+            let (interval_ms, rss_kb, slice_nonreclaimable_kb, overlaps) =
+                sampled.unwrap_or((0, 0, None, false));
             let mut task_ours_mc = 0u64;
             if t.grant.is_some() {
                 if rss_kb > 0 {
@@ -1624,6 +1658,14 @@ impl WorldState {
                 if sampled.is_some() {
                     t.last_cpu_mc = Some(cpu_mc);
                     t.current_rss_mb = Some(rss_kb / 1024);
+                    if let Some(kb) = slice_nonreclaimable_kb {
+                        let mb = kb >> 10;
+                        t.slice_nonreclaimable_mb = Some(mb);
+                        t.slice_nonreclaimable_peak_mb =
+                            Some(t.slice_nonreclaimable_peak_mb.map_or(mb, |p| p.max(mb)));
+                    } else {
+                        t.slice_nonreclaimable_mb = None;
+                    }
                 }
                 // Live burst ratchet under V1Peak: raise charge_mc up to width * 1000.
                 if self.config.charge_rule == ChargeRule::V1Peak

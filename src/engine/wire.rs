@@ -244,6 +244,12 @@ pub struct RootUsage {
     pub cpu_ms: u64,
     /// Current resident memory of the root's tree (KB).
     pub rss_kb: u64,
+    /// Current non-reclaimable memory (KB) from the task's Linux cgroup slice `memory.stat`
+    /// (`anon + shmem + unreclaimable kernel + zswap`), including any rootful-twin container slice
+    /// when present. Absent on macOS, unsliced runs, leases, or when `memory.stat` is unavailable.
+    /// Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_nonreclaimable_kb: Option<u64>,
     /// Whether this root's wrapper/leader is inside another surviving governed root's sampled union.
     pub overlaps_surviving_root: bool,
 }

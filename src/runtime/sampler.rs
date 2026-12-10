@@ -430,14 +430,14 @@ impl Sampler {
         let cur_busy = crate::machine_busy();
         let cur_table = full_proc_table();
         #[cfg(target_os = "linux")]
-        let cur_slices = task_slice_usec(
+        let cur_slices = task_slice_stats(
             roots,
             Path::new("/sys/fs/cgroup"),
             unsafe { libc::getuid() },
             &mut self.twin_trackers,
         );
         #[cfg(not(target_os = "linux"))]
-        let cur_slices: HashMap<ProcKey, SliceCpu> = HashMap::new();
+        let cur_slices: HashMap<ProcKey, SliceStats> = HashMap::new();
         let mut union_cur: HashSet<ProcKey> = HashSet::new();
         let mut per_root_cur: Vec<(SampleRoot, HashSet<ProcKey>)> = Vec::new();
         for r in roots {
@@ -451,6 +451,15 @@ impl Sampler {
         let legacy_table = process_usage(&cur_table);
         let cur_yielding = crate::yield_counters(&legacy_table, &skip_pids);
 
+        let slice_nonreclaimable_kb_for = |r: &SampleRoot| -> Option<u64> {
+            matches!(r.id, crate::engine::types::OwnerId::Task(_))
+                .then_some(r.root_proc)
+                .flatten()
+                .and_then(|k| cur_slices.get(&k))
+                .and_then(|s| s.nonreclaimable_bytes)
+                .map(|b| b >> 10)
+        };
+
         let (dt_ms, busy_mc, ours_mc, yielding_mc, per_root) = match &self.prev {
             None => {
                 let per_root = per_root_cur
@@ -462,6 +471,7 @@ impl Sampler {
                             .iter()
                             .filter_map(|k| cur_table.get(k).map(|e| e.rss_kb))
                             .sum(),
+                        slice_nonreclaimable_kb: slice_nonreclaimable_kb_for(r),
                         overlaps_surviving_root: false,
                     })
                     .collect();
@@ -504,10 +514,13 @@ impl Sampler {
                         id: r.id,
                         cpu_ms: (cpu_s * 1000.0).round() as u64,
                         rss_kb,
+                        slice_nonreclaimable_kb: slice_nonreclaimable_kb_for(r),
                         overlaps_surviving_root: overlaps,
                     });
                 }
-                let slice_ms = add_slice_cpu(roots, &mut per_root, &prev.slices, &cur_slices);
+                let cur_slice_cpu: HashMap<ProcKey, SliceCpu> =
+                    cur_slices.iter().map(|(&k, s)| (k, s.cpu)).collect();
+                let slice_ms = add_slice_cpu(roots, &mut per_root, &prev.slices, &cur_slice_cpu);
                 let ours_cores = ((ours_cpu_s + slice_ms as f64 / 1000.0) / dt_s).max(0.0);
 
                 (
@@ -525,7 +538,7 @@ impl Sampler {
             busy: cur_busy,
             table: cur_table,
             yielding: cur_yielding,
-            slices: cur_slices,
+            slices: cur_slices.into_iter().map(|(k, s)| (k, s.cpu)).collect(),
         });
 
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
@@ -632,6 +645,14 @@ struct SliceCpu {
     twin_usec: Option<u64>,
 }
 
+/// Combined 1 s cgroup reading for one task: cumulative slice CPU plus instantaneous non-reclaimable
+/// memory (`memory.stat`) summed across the user slice and any rootful-twin container slice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SliceStats {
+    cpu: SliceCpu,
+    nonreclaimable_bytes: Option<u64>,
+}
+
 /// Filesystem identity `(st_dev, st_ino)` used to detect directory recreation.
 pub(crate) type DirIdentity = (u64, u64);
 
@@ -711,11 +732,14 @@ pub(crate) fn rootful_twin_slice_dir(cgroup_root: &Path, wrapper_pid: i32) -> Pa
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TwinSample {
     /// Current live memory usage (`memory.current`, bytes) across the task's containers in the
-    /// root-level slice.
+    /// root-level slice (populated when `read_current` is true).
     pub mem_bytes: u64,
     /// Cumulative CPU time (`usage_usec`, monotonically non-decreasing across slice recreations
     /// and sequential container scopes) for this task's containers in the root-level slice.
     pub cpu_usec: u64,
+    /// Current non-reclaimable memory (bytes, from `memory.stat`) across the task's containers in
+    /// the root-level slice (populated when `read_nonreclaimable` is true and readable).
+    pub nonreclaimable_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -785,10 +809,26 @@ impl RootfulTwinTracker {
         self.detected
     }
 
-    /// Samples this task's containers in the root-level slice. Returns `None` until the task
-    /// actually creates a root-level slice (or a non-stale `docker-*.scope` inside a pre-existing
-    /// slice).
+    /// Samples this task's containers in the root-level slice (reading `memory.current` + `cpu.stat`
+    /// for wrapper peak tracking). Returns `None` until the task actually creates a root-level slice
+    /// (or a non-stale `docker-*.scope` inside a pre-existing slice).
     pub(crate) fn sample(&mut self) -> Option<TwinSample> {
+        self.sample_inner(true, false)
+    }
+
+    /// Samples this task's containers in the root-level slice for the 1 s server sampler: reads
+    /// `cpu.stat` and `memory.stat` (non-reclaimable bytes), skipping `memory.current` which the
+    /// server sampler does not use.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn sample_for_server(&mut self) -> Option<TwinSample> {
+        self.sample_inner(false, true)
+    }
+
+    fn sample_inner(
+        &mut self,
+        read_current: bool,
+        read_nonreclaimable: bool,
+    ) -> Option<TwinSample> {
         match &mut self.mode {
             TwinMode::WholeSlice {
                 cur_id,
@@ -798,6 +838,7 @@ impl RootfulTwinTracker {
                 Err(_) => self.detected.then_some(TwinSample {
                     mem_bytes: 0,
                     cpu_usec: cpu_offset_usec.saturating_add(*cur_gen_cpu_usec),
+                    nonreclaimable_bytes: None,
                 }),
                 Ok(meta) => {
                     let id = meta_dev_ino(&meta);
@@ -811,7 +852,23 @@ impl RootfulTwinTracker {
                     } else {
                         *cur_id = Some(id);
                     }
-                    let mem_bytes = read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0);
+                    let mem_bytes = if read_current {
+                        read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let nonreclaimable_bytes = if read_nonreclaimable {
+                        #[cfg(any(target_os = "linux", test))]
+                        {
+                            read_cgroup_nonreclaimable_bytes(&self.twin_dir)
+                        }
+                        #[cfg(not(any(target_os = "linux", test)))]
+                        {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     if let Some(raw_cpu) = read_cpu_stat_usec(&self.twin_dir) {
                         if raw_cpu < *cur_gen_cpu_usec {
                             *cpu_offset_usec = cpu_offset_usec.saturating_add(*cur_gen_cpu_usec);
@@ -821,6 +878,7 @@ impl RootfulTwinTracker {
                     Some(TwinSample {
                         mem_bytes,
                         cpu_usec: cpu_offset_usec.saturating_add(*cur_gen_cpu_usec),
+                        nonreclaimable_bytes,
                     })
                 }
             },
@@ -839,14 +897,30 @@ impl RootfulTwinTracker {
                     self.detected.then_some(TwinSample {
                         mem_bytes: 0,
                         cpu_usec: banked,
+                        nonreclaimable_bytes: None,
                     })
                 }
                 Ok(meta) => {
                     let id = meta_dev_ino(&meta);
                     if id != *parent_id {
                         let banked: u64 = scope_cpu_usec.values().copied().sum();
-                        let mem_bytes =
-                            read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0);
+                        let mem_bytes = if read_current {
+                            read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        let nonreclaimable_bytes = if read_nonreclaimable {
+                            #[cfg(any(target_os = "linux", test))]
+                            {
+                                read_cgroup_nonreclaimable_bytes(&self.twin_dir)
+                            }
+                            #[cfg(not(any(target_os = "linux", test)))]
+                            {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let cur_gen_cpu_usec = read_cpu_stat_usec(&self.twin_dir).unwrap_or(0);
                         self.detected = true;
                         self.mode = TwinMode::WholeSlice {
@@ -857,18 +931,30 @@ impl RootfulTwinTracker {
                         return Some(TwinSample {
                             mem_bytes,
                             cpu_usec: banked.saturating_add(cur_gen_cpu_usec),
+                            nonreclaimable_bytes,
                         });
                     }
                     let mut mem_bytes = 0u64;
+                    let mut nr_bytes = 0u64;
+                    let mut nr_found = false;
                     for (name, scope_path, scope_id) in list_docker_scopes(&self.twin_dir) {
                         let key = (name, scope_id);
                         if stale_scopes.contains(&key) {
                             continue;
                         }
                         self.detected = true;
-                        mem_bytes = mem_bytes.saturating_add(
-                            read_cgroup_u64(&scope_path, "memory.current").unwrap_or(0),
-                        );
+                        if read_current {
+                            mem_bytes = mem_bytes.saturating_add(
+                                read_cgroup_u64(&scope_path, "memory.current").unwrap_or(0),
+                            );
+                        }
+                        if read_nonreclaimable {
+                            #[cfg(any(target_os = "linux", test))]
+                            if let Some(b) = read_cgroup_nonreclaimable_bytes(&scope_path) {
+                                nr_bytes = nr_bytes.saturating_add(b);
+                                nr_found = true;
+                            }
+                        }
                         let entry = scope_cpu_usec.entry(key).or_insert(0);
                         if let Some(raw_cpu) = read_cpu_stat_usec(&scope_path) {
                             *entry = (*entry).max(raw_cpu);
@@ -877,6 +963,7 @@ impl RootfulTwinTracker {
                     self.detected.then(|| TwinSample {
                         mem_bytes,
                         cpu_usec: scope_cpu_usec.values().copied().sum(),
+                        nonreclaimable_bytes: nr_found.then_some(nr_bytes),
                     })
                 }
             },
@@ -929,16 +1016,18 @@ impl RootfulTwinTracker {
     }
 }
 
-/// CPU time (µs) so far of each task's user-systemd slice (`nicely_<wrapper_pid>.slice`, Linux)
+/// CPU time (µs) and instantaneous non-reclaimable memory (bytes, from `memory.stat`) of each
+/// task's user-systemd slice (`nicely_<wrapper_pid>.slice`, falling back to
+/// `app.slice/nicely-<wrapper_pid>.scope` only when the slice directory itself does not exist)
 /// and, via `twin_trackers`, any containers placed by rootful Docker in the root-level slice of
 /// the same name.
 #[cfg(any(target_os = "linux", test))]
-fn task_slice_usec(
+fn task_slice_stats(
     roots: &[SampleRoot],
     cgroup_root: &Path,
     uid: u32,
     twin_trackers: &mut HashMap<ProcKey, RootfulTwinTracker>,
-) -> HashMap<ProcKey, SliceCpu> {
+) -> HashMap<ProcKey, SliceStats> {
     let active_keys: HashSet<ProcKey> = roots
         .iter()
         .filter(|r| matches!(r.id, crate::engine::types::OwnerId::Task(_)))
@@ -951,20 +1040,182 @@ fn task_slice_usec(
         .filter(|r| matches!(r.id, crate::engine::types::OwnerId::Task(_)))
         .filter_map(|r| {
             let k = r.root_proc?;
-            let own_usec = read_cpu_stat_usec(&task_slice_dir(cgroup_root, uid, k.pid));
+            let own_dir = task_slice_dir(cgroup_root, uid, k.pid);
+            let own_usec = read_cpu_stat_usec(&own_dir);
+            let own_mem = read_task_own_nonreclaimable_bytes(&own_dir, k.pid);
             let tracker = twin_trackers
                 .entry(k)
                 .or_insert_with(|| RootfulTwinTracker::new(cgroup_root, k.pid));
-            let twin_usec = tracker.sample().map(|s| s.cpu_usec);
+            let twin = tracker.sample_for_server();
+            let twin_usec = twin.map(|s| s.cpu_usec);
+            let twin_mem = twin.and_then(|s| s.nonreclaimable_bytes);
+            let nonreclaimable_bytes = match (own_mem, twin_mem) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
 
-            (own_usec.is_some() || twin_usec.is_some()).then_some((
-                k,
-                SliceCpu {
-                    own_usec,
-                    twin_usec,
-                },
-            ))
+            (own_usec.is_some() || twin_usec.is_some() || nonreclaimable_bytes.is_some()).then_some(
+                (
+                    k,
+                    SliceStats {
+                        cpu: SliceCpu {
+                            own_usec,
+                            twin_usec,
+                        },
+                        nonreclaimable_bytes,
+                    },
+                ),
+            )
         })
+        .collect()
+}
+
+/// Parses non-reclaimable memory (bytes) from a Linux cgroup v2 `memory.stat` payload.
+///
+/// Sums:
+/// - `anon`: anonymous memory (heap, stacks, private anonymous mappings; unreclaimable under
+///   `MemorySwapMax=0`)
+/// - `shmem`: tmpfs and shared memory (accounted inside `file`, not `anon`, in cgroup v2, and
+///   unreclaimable under `MemorySwapMax=0`)
+/// - non-reclaimable kernel memory: on Linux ≥ 5.18, `kernel - slab_reclaimable` (covers
+///   `slab_unreclaimable`, `kernel_stack`, `pagetables`, `sec_pagetables`, `percpu`, `sock`,
+///   `vmalloc`, and misc kernel buffers while excluding reclaimable dentry/inode slab cache); on
+///   older kernels lacking `kernel`, sums `slab_unreclaimable + kernel_stack + pagetables +
+///   sec_pagetables + percpu + sock + vmalloc`
+/// - `zswap`: compressed RAM in the zswap pool when nonzero (disjoint from `anon`, `file`, and
+///   `kernel`)
+///
+/// Excludes reclaimable page cache (`file`, `active_file`, `inactive_file`, `file_mapped`,
+/// `file_dirty`, `file_writeback`) and `slab_reclaimable`, and skips overlapping sub-counters
+/// (`slab`, `active_anon`, `inactive_anon`, `anon_thp`, `shmem_thp`, `unevictable`).
+///
+/// Returns `None` (never `Some(0)`) when no valid `anon` line exists.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> {
+    let mut anon: Option<u64> = None;
+    let mut shmem: u64 = 0;
+    let mut kernel: Option<u64> = None;
+    let mut slab_reclaimable: u64 = 0;
+    let mut kernel_explicit: u64 = 0;
+    let mut zswap: u64 = 0;
+
+    for line in stat_text.lines() {
+        let Some((key, rest)) = line.trim().split_once(|c: char| c.is_ascii_whitespace()) else {
+            continue;
+        };
+        let val = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if val.bytes().any(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        match key {
+            "anon" => {
+                if let Ok(b) = val.parse::<u64>() {
+                    anon = Some(b);
+                }
+            }
+            "shmem" => {
+                if let Ok(b) = val.parse::<u64>() {
+                    shmem = b;
+                }
+            }
+            "kernel" => {
+                if let Ok(b) = val.parse::<u64>() {
+                    kernel = Some(b);
+                }
+            }
+            "slab_reclaimable" => {
+                if let Ok(b) = val.parse::<u64>() {
+                    slab_reclaimable = b;
+                }
+            }
+            "slab_unreclaimable" | "kernel_stack" | "pagetables" | "sec_pagetables" | "percpu"
+            | "sock" | "vmalloc" => {
+                if let Ok(b) = val.parse::<u64>() {
+                    kernel_explicit = kernel_explicit.saturating_add(b);
+                }
+            }
+            "zswap" => {
+                if let Ok(b) = val.parse::<u64>() {
+                    zswap = b;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let anon = anon?;
+    let kernel_nonreclaimable = match kernel {
+        Some(k) => k.saturating_sub(slab_reclaimable),
+        None => kernel_explicit,
+    };
+    Some(
+        anon.saturating_add(shmem)
+            .saturating_add(kernel_nonreclaimable)
+            .saturating_add(zswap),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_cgroup_nonreclaimable_bytes(dir: &Path) -> Option<u64> {
+    use std::io::{ErrorKind, Read};
+    let mut f = std::fs::File::open(dir.join("memory.stat")).ok()?;
+    let mut buf = [0u8; 4096];
+    let mut len = 0usize;
+    loop {
+        match f.read(&mut buf[len..]) {
+            Ok(0) => {
+                let text = std::str::from_utf8(&buf[..len]).ok()?;
+                return parse_cgroup_nonreclaimable_bytes(text);
+            }
+            Ok(n) => {
+                len += n;
+                if len == buf.len() {
+                    let mut all = Vec::from(&buf[..]);
+                    f.read_to_end(&mut all).ok()?;
+                    let text = std::str::from_utf8(&all).ok()?;
+                    return parse_cgroup_nonreclaimable_bytes(text);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Reads non-reclaimable bytes from the task's slice (`nicely_<pid>.slice/memory.stat`), falling
+/// back to `app.slice/nicely-<pid>.scope/memory.stat` only when the slice directory itself does
+/// not exist (no `busctl` / older wrapper). When the slice exists without `memory.stat` (e.g.
+/// memory controller not delegated), returns `None` cleanly.
+#[cfg(any(target_os = "linux", test))]
+fn read_task_own_nonreclaimable_bytes(slice_dir: &Path, wrapper_pid: i32) -> Option<u64> {
+    if wrapper_pid <= 0 {
+        return None;
+    }
+    if let Some(bytes) = read_cgroup_nonreclaimable_bytes(slice_dir) {
+        return Some(bytes);
+    }
+    if slice_dir.exists() {
+        return None;
+    }
+    let scope_dir = slice_dir
+        .with_file_name("app.slice")
+        .join(format!("nicely-{wrapper_pid}.scope"));
+    read_cgroup_nonreclaimable_bytes(&scope_dir)
+}
+
+#[cfg(test)]
+fn task_slice_usec(
+    roots: &[SampleRoot],
+    cgroup_root: &Path,
+    uid: u32,
+    twin_trackers: &mut HashMap<ProcKey, RootfulTwinTracker>,
+) -> HashMap<ProcKey, SliceCpu> {
+    task_slice_stats(roots, cgroup_root, uid, twin_trackers)
+        .into_iter()
+        .filter(|(_, s)| s.cpu.own_usec.is_some() || s.cpu.twin_usec.is_some())
+        .map(|(k, s)| (k, s.cpu))
         .collect()
 }
 
@@ -2202,6 +2453,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             id,
             cpu_ms,
             rss_kb: 0,
+            slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
         };
         let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 300)).collect();
@@ -3089,6 +3341,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             id,
             cpu_ms,
             rss_kb: 0,
+            slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
         };
         let empty = HashMap::new();
@@ -3660,5 +3913,235 @@ anon_thp 2097152
         let anon_only = sample_daemon_mem(Path::new("/sys/fs/cgroup"), 0, &configured, false);
         assert_eq!(anon_only.mem_mb, None);
         assert!(anon_only.anon_mb.is_some());
+    }
+
+    #[test]
+    fn parse_cgroup_nonreclaimable_bytes_includes_anon_shmem_unreclaimable_kernel_and_excludes_cache()
+     {
+        let mib = 1024u64 * 1024;
+        let make_stat = |anon_mb: u64,
+                         file_mb: u64,
+                         shmem_mb: u64,
+                         slab_recl_mb: u64,
+                         slab_unrecl_mb: u64,
+                         pagetables_mb: u64,
+                         zswap_mb: u64| {
+            let kernel_mb = slab_recl_mb + slab_unrecl_mb + pagetables_mb + 2;
+            format!(
+                "anon {}\nfile {}\nkernel {}\nkernel_stack {}\npagetables {}\n\
+                 percpu 0\nsock 0\nvmalloc 0\nshmem {}\nzswap {}\n\
+                 file_mapped {}\nfile_dirty {}\ninactive_anon {}\nactive_anon {}\n\
+                 inactive_file {}\nactive_file {}\nunevictable {}\n\
+                 slab_reclaimable {}\nslab_unreclaimable {}\nslab {}\nanon_thp {}\n",
+                anon_mb * mib,
+                (file_mb + shmem_mb) * mib,
+                kernel_mb * mib,
+                2 * mib,
+                pagetables_mb * mib,
+                shmem_mb * mib,
+                zswap_mb * mib,
+                (file_mb / 2) * mib,
+                (file_mb / 4) * mib,
+                (anon_mb / 2) * mib,
+                (anon_mb / 2) * mib,
+                (file_mb / 2) * mib,
+                (file_mb / 2) * mib,
+                anon_mb * mib, // overlapping mlocked anon must not double-count
+                slab_recl_mb * mib,
+                slab_unrecl_mb * mib,
+                (slab_recl_mb + slab_unrecl_mb) * mib,
+                (anon_mb / 2) * mib,
+            )
+        };
+
+        let base = parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 10, 40, 8, 4, 0)).unwrap();
+        // Adding 400 MiB of reclaimable page cache or 200 MiB of slab_reclaimable does not move it.
+        let with_file_cache =
+            parse_cgroup_nonreclaimable_bytes(&make_stat(100, 450, 10, 40, 8, 4, 0)).unwrap();
+        let with_recl_slab =
+            parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 10, 240, 8, 4, 0)).unwrap();
+        assert_eq!(with_file_cache, base);
+        assert_eq!(with_recl_slab, base);
+
+        // Increasing anon, shmem, unreclaimable kernel, or zswap increases it by that exact delta.
+        let more_anon =
+            parse_cgroup_nonreclaimable_bytes(&make_stat(164, 50, 10, 40, 8, 4, 0)).unwrap();
+        let more_shmem =
+            parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 42, 40, 8, 4, 0)).unwrap();
+        let more_unrecl_slab =
+            parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 10, 40, 20, 4, 0)).unwrap();
+        let more_zswap =
+            parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 10, 40, 8, 4, 16)).unwrap();
+        assert_eq!(more_anon - base, 64 * mib);
+        assert_eq!(more_shmem - base, 32 * mib);
+        assert_eq!(more_unrecl_slab - base, 12 * mib);
+        assert_eq!(more_zswap - base, 16 * mib);
+
+        // Pre-5.18 fallback (no `kernel` aggregate line) sums explicit unreclaimable kernel fields
+        // and still ignores `file` and `slab_reclaimable`.
+        let legacy_a = format!(
+            "anon {}\nfile {}\nshmem {}\nslab_reclaimable {}\nslab_unreclaimable {}\n\
+             kernel_stack {}\npagetables {}\nsec_pagetables {}\npercpu {}\nsock {}\nvmalloc {}\n",
+            80 * mib,
+            200 * mib,
+            12 * mib,
+            300 * mib,
+            6 * mib,
+            2 * mib,
+            3 * mib,
+            mib,
+            mib,
+            mib,
+            2 * mib
+        );
+        let legacy_b = legacy_a
+            .replace(
+                &format!("file {}", 200 * mib),
+                &format!("file {}", 900 * mib),
+            )
+            .replace(
+                &format!("slab_reclaimable {}", 300 * mib),
+                &format!("slab_reclaimable {}", 800 * mib),
+            );
+        let legacy_val = parse_cgroup_nonreclaimable_bytes(&legacy_a).unwrap();
+        assert_eq!(
+            parse_cgroup_nonreclaimable_bytes(&legacy_b),
+            Some(legacy_val)
+        );
+        assert!(legacy_val > (80 + 12) * mib);
+        assert!(legacy_val < 200 * mib);
+
+        // Missing or invalid `anon` returns None (never Some(0)); genuine `anon 0` returns Some(0).
+        assert_eq!(parse_cgroup_nonreclaimable_bytes(""), None);
+        assert_eq!(parse_cgroup_nonreclaimable_bytes("file 4096000\n"), None);
+        assert_eq!(parse_cgroup_nonreclaimable_bytes("anon bad\n"), None);
+        assert_eq!(parse_cgroup_nonreclaimable_bytes("anon 100 extra\n"), None);
+        assert_eq!(
+            parse_cgroup_nonreclaimable_bytes("anon 0\nfile 999999999\n"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn task_slice_stats_reads_user_slice_rootful_twin_scope_fallback_and_skips_unavailable() {
+        use crate::engine::types::{LeaseId, OwnerId, TaskId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cg = tmp.path();
+        let uid = 1000;
+        let mib = 1024u64 * 1024;
+        let key = |pid| ProcKey { pid, start_time: 1 };
+
+        // Task 1: user slice + rootful-twin container slice.
+        let t1_own = task_slice_dir(cg, uid, 301);
+        std::fs::create_dir_all(&t1_own).unwrap();
+        std::fs::write(
+            t1_own.join("memory.stat"),
+            format!("anon {}\nfile {}\n", 60 * mib, 500 * mib),
+        )
+        .unwrap();
+
+        // Task 2: slice directory exists WITHOUT memory.stat (no memory controller delegation).
+        let t2_own = task_slice_dir(cg, uid, 302);
+        std::fs::create_dir_all(&t2_own).unwrap();
+        std::fs::write(t2_own.join("cpu.stat"), "usage_usec 1000\n").unwrap();
+
+        // Task 3: no slice dir, only app.slice/nicely-<pid>.scope fallback (missing busctl).
+        let t3_scope = task_slice_dir(cg, uid, 303)
+            .with_file_name("app.slice")
+            .join("nicely-303.scope");
+        std::fs::create_dir_all(&t3_scope).unwrap();
+        std::fs::write(
+            t3_scope.join("memory.stat"),
+            format!("anon {}\nshmem {}\nfile {}\n", 25 * mib, 5 * mib, 400 * mib),
+        )
+        .unwrap();
+
+        // Task 4: unsliced (NICELY_CGROUP=0) -> no cgroup directory at all.
+
+        // Task 5: recycled PID with a pre-existing rootful twin containing a stale scope.
+        let t5_own = task_slice_dir(cg, uid, 305);
+        std::fs::create_dir_all(&t5_own).unwrap();
+        std::fs::write(t5_own.join("memory.stat"), format!("anon {}\n", 20 * mib)).unwrap();
+        let t5_twin = rootful_twin_slice_dir(cg, 305);
+        let stale_scope = t5_twin.join("docker-aaaa11111111.scope");
+        std::fs::create_dir_all(&stale_scope).unwrap();
+        std::fs::write(
+            stale_scope.join("memory.stat"),
+            format!("anon {}\n", 900 * mib),
+        )
+        .unwrap();
+
+        // Register trackers before task 1's rootful twin appears and while task 5's stale scope exists.
+        let mut trackers = HashMap::new();
+        trackers.insert(key(301), RootfulTwinTracker::new(cg, 301));
+        trackers.insert(key(305), RootfulTwinTracker::new(cg, 305));
+
+        // Now task 1 starts a rootful container in its twin slice, and task 5 starts a new scope.
+        let t1_twin = rootful_twin_slice_dir(cg, 301);
+        std::fs::create_dir_all(&t1_twin).unwrap();
+        std::fs::write(
+            t1_twin.join("memory.stat"),
+            format!("anon {}\nfile {}\n", 90 * mib, 600 * mib),
+        )
+        .unwrap();
+        let t5_new_scope = t5_twin.join("docker-bbbb22222222.scope");
+        std::fs::create_dir_all(&t5_new_scope).unwrap();
+        std::fs::write(
+            t5_new_scope.join("memory.stat"),
+            format!("anon {}\n", 35 * mib),
+        )
+        .unwrap();
+
+        let roots = vec![
+            SampleRoot {
+                id: OwnerId::Task(TaskId(1)),
+                pgid: None,
+                root_proc: Some(key(301)),
+            },
+            SampleRoot {
+                id: OwnerId::Task(TaskId(2)),
+                pgid: None,
+                root_proc: Some(key(302)),
+            },
+            SampleRoot {
+                id: OwnerId::Task(TaskId(3)),
+                pgid: None,
+                root_proc: Some(key(303)),
+            },
+            SampleRoot {
+                id: OwnerId::Task(TaskId(4)),
+                pgid: None,
+                root_proc: Some(key(304)),
+            },
+            SampleRoot {
+                id: OwnerId::Task(TaskId(5)),
+                pgid: None,
+                root_proc: Some(key(305)),
+            },
+            SampleRoot {
+                id: OwnerId::Lease(LeaseId(1)),
+                pgid: None,
+                root_proc: Some(key(301)),
+            },
+        ];
+
+        let stats = task_slice_stats(&roots, cg, uid, &mut trackers);
+        assert_eq!(stats[&key(301)].nonreclaimable_bytes, Some(150 * mib));
+        assert_eq!(
+            stats[&key(302)].nonreclaimable_bytes,
+            None,
+            "slice without memory.stat must report None, never Some(0)"
+        );
+        assert_eq!(stats[&key(303)].nonreclaimable_bytes, Some(30 * mib));
+        assert!(
+            !stats.contains_key(&key(304)),
+            "unsliced task must be absent"
+        );
+        assert_eq!(
+            stats[&key(305)].nonreclaimable_bytes,
+            Some(55 * mib),
+            "stale container scope on recycled PID must be excluded"
+        );
     }
 }

@@ -324,6 +324,11 @@ pub struct SampleRecord {
     /// deserialization by `nicely report` and not yet emitted by `nicely serve`. Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
+    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`),
+    /// omitted on macOS, unsliced Linux, or when no running task has a readable slice `memory.stat`.
+    /// Telemetry only; stays local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ours_nonreclaimable_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_budget_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -425,6 +430,12 @@ pub struct TaskRecord {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub peak_mb: u64,
+    /// High-water mark of 1 s sampled non-reclaimable memory (MB) from the task's Linux cgroup
+    /// slice `memory.stat` (`anon + shmem + unreclaimable kernel + zswap`), including any
+    /// rootful-twin container slice. Absent on macOS, unsliced runs, short runs that finish before
+    /// a sample, or when `memory.stat` is unavailable. Telemetry only; stays local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_nonreclaimable_peak_mb: Option<u64>,
     #[serde(default)]
     pub cpu_ms: Option<u64>,
     #[serde(default)]
@@ -637,6 +648,11 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         start_ms,
         duration_ms,
         peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
+        slice_nonreclaimable_peak_mb: t
+            .grant
+            .is_some()
+            .then_some(t.slice_nonreclaimable_peak_mb)
+            .flatten(),
         cpu_ms: t
             .final_cpu_ms
             .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms)),
@@ -719,6 +735,7 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         mem_avail_mb: w.machine.mem_avail_mb,
         mem_ours_mb: None,
         daemon_mem_mb: None,
+        mem_ours_nonreclaimable_mb: w.machine.mem_ours_nonreclaimable_mb,
         container_budget_mb,
         container_reserved_mb,
         container_vm_mem_mb,
@@ -822,6 +839,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             .and(t.peak_mc_observed)
             .map(|mc| mc as f64 / 1000.0);
         let current_mb = t.grant.and(t.current_rss_mb);
+        let slice_nonreclaimable_current_mb = t.grant.and(t.slice_nonreclaimable_mb);
+        let slice_nonreclaimable_peak_mb = t.grant.and(t.slice_nonreclaimable_peak_mb);
         let unmeasured = t.want.unmeasured.then_some(true);
         let daemon_peak_mb = (t.grant.is_some() && t.want.unmeasured)
             .then_some(t.daemon_peak_mb)
@@ -862,6 +881,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                 .then_some(t.want.container_mem_per_worker_mb),
             peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
             current_mb,
+            slice_nonreclaimable_current_mb,
+            slice_nonreclaimable_peak_mb,
             cpu_ms,
             cores: cpu_ms
                 .zip(t.start_mono_ms)
@@ -980,6 +1001,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         mem_budget: w.host_mem_budget_mb(),
         mem_reserved: w.reserved_mem_mb(),
         mem_avail: w.machine.mem_avail_mb,
+        mem_ours_nonreclaimable_mb: w.machine.mem_ours_nonreclaimable_mb,
         mem_ceiling_cgroup: w
             .machine
             .mem_ceiling_mb
@@ -1058,6 +1080,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         mem_budget_mb: w.host_mem_budget_mb(),
         mem_reserved_mb: w.reserved_mem_mb(),
         mem_avail_mb: w.machine.mem_avail_mb,
+        mem_ours_nonreclaimable_mb: w.machine.mem_ours_nonreclaimable_mb,
         mem_ceiling_cgroup: w
             .machine
             .mem_ceiling_mb
@@ -1728,6 +1751,8 @@ mod tests {
             last_cpu_mc: None,
             sampled_rss_mb: 0,
             current_rss_mb: None,
+            slice_nonreclaimable_mb: None,
+            slice_nonreclaimable_peak_mb: None,
             peak_mc_observed: None,
             reported_peak_mc: None,
             reported_throttled_usec: None,
@@ -2310,6 +2335,7 @@ mod tests {
                         id: OwnerId::Task(TaskId(1)),
                         cpu_ms: 8_400,
                         rss_kb: 1_500 * 1024,
+                        slice_nonreclaimable_kb: None,
                         overlaps_surviving_root: false,
                     }],
                     mem_avail_mb: 12_000,
@@ -2355,6 +2381,7 @@ mod tests {
                         id: OwnerId::Task(TaskId(1)),
                         cpu_ms: 300,
                         rss_kb: 420 * 1024,
+                        slice_nonreclaimable_kb: None,
                         overlaps_surviving_root: false,
                     }],
                     mem_avail_mb: 14_000,
@@ -2507,12 +2534,14 @@ mod tests {
                                 id: OwnerId::Task(TaskId(1)),
                                 cpu_ms: 50,
                                 rss_kb: 12 * 1024,
+                                slice_nonreclaimable_kb: None,
                                 overlaps_surviving_root: false,
                             },
                             RootUsage {
                                 id: OwnerId::Task(TaskId(2)),
                                 cpu_ms: 450,
                                 rss_kb: 200 * 1024,
+                                slice_nonreclaimable_kb: None,
                                 overlaps_surviving_root: false,
                             },
                         ],

@@ -41,6 +41,11 @@ pub struct Snapshot {
     pub mem_reserved: usize,
     #[serde(rename = "mem_avail_mb")]
     pub mem_avail: usize,
+    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`),
+    /// omitted on macOS, unsliced Linux, or when no running task has a readable slice `memory.stat`.
+    /// Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ours_nonreclaimable_mb: Option<u64>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_cgroup: Option<String>,
@@ -148,6 +153,17 @@ pub struct TaskView {
     /// None until sampled (or from an older server).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_mb: Option<u64>,
+    /// Running (Linux cgroup slice): most recent 1 s sampled non-reclaimable memory (MB) from the
+    /// task slice's `memory.stat` (`anon + shmem + unreclaimable kernel + zswap`), including any
+    /// rootful-twin container slice. Absent on macOS, unsliced runs, or when `memory.stat` is
+    /// unavailable. Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_nonreclaimable_current_mb: Option<u64>,
+    /// Running (Linux cgroup slice): highest 1 s sampled non-reclaimable memory (MB) observed over
+    /// this task's run so far. Absent on macOS, unsliced runs, or when `memory.stat` is unavailable.
+    /// Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_nonreclaimable_peak_mb: Option<u64>,
     /// Running: its process tree's user + system CPU time so far (ms), and that over its elapsed
     /// time: the cores it has used on average. None until measured.
     #[serde(default)]
@@ -242,6 +258,11 @@ pub struct HttpStatus {
     pub mem_budget_mb: usize,
     pub mem_reserved_mb: usize,
     pub mem_avail_mb: usize,
+    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`),
+    /// omitted on macOS, unsliced Linux, or when no running task has a readable slice `memory.stat`.
+    /// Telemetry only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_ours_nonreclaimable_mb: Option<u64>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_cgroup: Option<String>,
