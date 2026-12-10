@@ -1472,12 +1472,27 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             });
             for &later in &ordered[1..] {
                 if let QueueId::Task(ltid) = later {
-                    let b = held_reason(
+                    if oversize_block(w, ltid, sched_policy, room, &mut plan) {
+                        continue;
+                    }
+                    let lt = &w.tasks[&ltid];
+                    let lb = lowest_booking(w, lt, sched_policy);
+                    let b = match shortfall_for_task(
                         w,
-                        QueueId::Task(drain_tid),
-                        ltid,
-                        "draining for an oversize job".into(),
-                    );
+                        lt,
+                        lb.cpus,
+                        lb.asked_host_mb,
+                        lb.asked_cmem_vm_mb,
+                        room,
+                    ) {
+                        Some(r) => r,
+                        None => held_reason(
+                            w,
+                            QueueId::Task(drain_tid),
+                            ltid,
+                            "draining for an oversize job".into(),
+                        ),
+                    };
                     plan.blocked.insert(ltid, b);
                 }
             }

@@ -1,6 +1,60 @@
 //! Queue admission rules for FIFO and EASY/group scheduling.
 use super::*;
 
+fn fifo_min_needs(inp: &DecideInput, t: &TaskState) -> (usize, usize, usize) {
+    pool::fifo_clamped(inp).map_or_else(
+        || {
+            let cmem_host = pool::cmem_for(inp, t.want.want.cpu_min);
+            let cmem_vm = pool::cmem_vm_for(inp, t.want.want.cpu_min);
+            (
+                t.want.want.cpu_min,
+                t.want
+                    .want
+                    .mem_fixed
+                    .saturating_add(
+                        t.want
+                            .want
+                            .cpu_min
+                            .saturating_mul(t.want.want.mem_per_worker),
+                    )
+                    .saturating_add(cmem_host),
+                cmem_vm,
+            )
+        },
+        |(g, cmem_host, _, _)| {
+            (
+                g.cpus,
+                g.mem.saturating_add(cmem_host),
+                pool::cmem_vm_at_mem_width(inp, g.cpus),
+            )
+        },
+    )
+}
+
+fn block_fifo_tail(
+    w: &WorldState,
+    head: QueueId,
+    tail: &[QueueId],
+    room: SimRoom,
+    plan: &mut SchedulePlan,
+) {
+    for &later in tail {
+        if let QueueId::Task(ltid) = later {
+            if oversize_block(w, ltid, PolicyBounds::Fifo, room, plan) {
+                continue;
+            }
+            let lt = &w.tasks[&ltid];
+            let inp = task_decide_input(w, lt, PolicyBounds::Fifo, room, 0, None);
+            let (need_cpus, need_host_mem, need_cmem) = fifo_min_needs(&inp, lt);
+            let b = match shortfall_for_task(w, lt, need_cpus, need_host_mem, need_cmem, room) {
+                Some(r) => r,
+                None => held_reason(w, head, ltid, "waits behind the head (FIFO)".into()),
+            };
+            plan.blocked.insert(ltid, b);
+        }
+    }
+}
+
 pub(super) fn plan_fifo_walk(
     w: &WorldState,
     queue: &[QueueId],
@@ -74,33 +128,7 @@ pub(super) fn plan_fifo_walk(
                         asked_client_mb: None,
                     });
                 } else {
-                    let (need_cpus, need_host_mem, need_cmem) = pool::fifo_clamped(&inp).map_or(
-                        {
-                            let cmem_host = pool::cmem_for(&inp, t.want.want.cpu_min);
-                            let cmem_vm = pool::cmem_vm_for(&inp, t.want.want.cpu_min);
-                            (
-                                t.want.want.cpu_min,
-                                t.want
-                                    .want
-                                    .mem_fixed
-                                    .saturating_add(
-                                        t.want
-                                            .want
-                                            .cpu_min
-                                            .saturating_mul(t.want.want.mem_per_worker),
-                                    )
-                                    .saturating_add(cmem_host),
-                                cmem_vm,
-                            )
-                        },
-                        |(g, cmem_host, _, _)| {
-                            (
-                                g.cpus,
-                                g.mem.saturating_add(cmem_host),
-                                pool::cmem_vm_at_mem_width(&inp, g.cpus),
-                            )
-                        },
-                    );
+                    let (need_cpus, need_host_mem, need_cmem) = fifo_min_needs(&inp, t);
                     if !helpable[idx] {
                         let reason = unhelpable_shortfall_for_task(
                             w,
@@ -123,15 +151,7 @@ pub(super) fn plan_fifo_walk(
                         need_cpus,
                         need_mem: need_host_mem,
                     });
-                    for &later in &queue[idx + 1..] {
-                        if let QueueId::Task(ltid) = later {
-                            if oversize_block(w, ltid, PolicyBounds::Fifo, *room, plan) {
-                                continue;
-                            }
-                            let b = held_reason(w, q, ltid, "waits behind the head (FIFO)".into());
-                            plan.blocked.insert(ltid, b);
-                        }
-                    }
+                    block_fifo_tail(w, q, &queue[idx + 1..], *room, plan);
                     // Strict FIFO stop (reverses parked #39 L1): Grow takes 0 when head is blocked.
                     *grow_cap_mc = Some(0);
                     return;
@@ -163,15 +183,7 @@ pub(super) fn plan_fifo_walk(
                         need_cpus: 1,
                         need_mem: 0,
                     });
-                    for &later in &queue[idx + 1..] {
-                        if let QueueId::Task(ltid) = later {
-                            if oversize_block(w, ltid, PolicyBounds::Fifo, *room, plan) {
-                                continue;
-                            }
-                            let b = held_reason(w, q, ltid, "waits behind the head (FIFO)".into());
-                            plan.blocked.insert(ltid, b);
-                        }
-                    }
+                    block_fifo_tail(w, q, &queue[idx + 1..], *room, plan);
                     *grow_cap_mc = Some(0);
                     return;
                 }
@@ -473,15 +485,7 @@ pub(super) fn plan_easy_walk(
                     let b =
                         match shortfall_for_task(w, lt, min_g.cpus, min_host_mem, need_cmem, *room)
                         {
-                            Some(r) if r.0 == BlockReason::Backstop => r,
-                            Some((_, why)) => held_reason(
-                                w,
-                                head,
-                                ltid,
-                                format!(
-                                    "{why}; the head can't fit even when everything running ends"
-                                ),
-                            ),
+                            Some(r) => r,
                             None => held_reason(
                                 w,
                                 head,
@@ -640,10 +644,7 @@ pub(super) fn plan_easy_walk(
                             need_cmem,
                             *room,
                         ) {
-                            Some(r) if r.0 == BlockReason::Backstop => r,
-                            Some((_, why)) => {
-                                held_reason(w, head, tid, format!("{why}; the head goes first"))
-                            }
+                            Some(r) => r,
                             None => held_reason(w, head, tid, "the head goes first".into()),
                         };
                         plan.blocked.insert(tid, b);

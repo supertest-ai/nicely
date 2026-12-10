@@ -3370,14 +3370,11 @@ fn unhelpable_head_ahead_of_reserved_head_keeps_head_view_and_why_truthful() {
             "{sched:?}: unhelpable must not inherit reserved_head's reservation"
         );
 
-        // reserved_head gets its reservation (in EASY/Group); tail_waiter waits behind reserved_head.
+        // reserved_head gets its reservation (in EASY/Group); tail_waiter cannot fit in 0 free
+        // CPUs now so it reports its own cpu shortfall while still inheriting the >= start bound.
         let r = &snap.queue[1];
         let tw = &snap.queue[2];
-        assert_eq!(
-            tw.blocked.as_deref(),
-            Some("reservation"),
-            "{sched:?}: {tw:?}"
-        );
+        assert_eq!(tw.blocked.as_deref(), Some("cpu"), "{sched:?}: {tw:?}");
         if sched != SchedMode::Fifo {
             assert!(r.start_in_s.is_some() && !r.start_at_least);
             assert!(tw.start_in_s.is_some() && tw.start_at_least);
@@ -6420,12 +6417,7 @@ fn task_record_for(effects: &[Effect], task_name: &str) -> crate::engine::effect
         .unwrap_or_else(|| panic!("expected TaskRecord for {task_name}"))
 }
 
-fn finish_task_at(
-    s: &mut EngineState,
-    seq: &mut u64,
-    mono_ms: u64,
-    conn: ConnId,
-) -> Vec<Effect> {
+fn finish_task_at(s: &mut EngineState, seq: &mut u64, mono_ms: u64, conn: ConnId) -> Vec<Effect> {
     *seq += 1;
     let mut out = step(
         s,
@@ -6667,8 +6659,18 @@ fn tail_behind_l7_no_backfill_head_charges_shortfall_when_unfit_and_reservation_
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, 50, ConnId(5), tail_unfit)).is_empty());
 
-        let fit_task = s.world.tasks.values().find(|t| t.want.task == "tail_fit").unwrap();
-        let unfit_task = s.world.tasks.values().find(|t| t.want.task == "tail_unfit").unwrap();
+        let fit_task = s
+            .world
+            .tasks
+            .values()
+            .find(|t| t.want.task == "tail_fit")
+            .unwrap();
+        let unfit_task = s
+            .world
+            .tasks
+            .values()
+            .find(|t| t.want.task == "tail_unfit")
+            .unwrap();
         assert_eq!(
             fit_task.last_blocked.as_ref().map(|b| b.0.as_str()),
             Some("reservation"),
@@ -6771,6 +6773,7 @@ fn cpu_pool_shrink_with_overbooked_pool_distinguishes_cpu_feedback_from_cpu() {
         );
         // Pool shrinks to 4 while 6 CPUs are running (free_mc = -2000; nominal free = 2000).
         s.world.pool_cpus = 4;
+        s.world.sync_debt_after_involuntary();
 
         // Task A needs 2 CPUs: WOULD fit at nominal (2 free) -> cpu_feedback.
         let mut ta = want_frame_mem(2, 2, PriorityClass::Gate, 500);

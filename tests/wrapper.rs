@@ -1492,9 +1492,10 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
         "wait",
         &["--pool", "2", "--mem-budget", "4000", "--sched", "easy"],
     );
-    // A history for the holder, so the head gets a reservation time.
+    // A history for the holder (1 CPU of 2, leaving 1 CPU free so app:b would fit now and is
+    // genuinely held by app:a's EASY reservation rather than a CPU shortfall).
     let c = e
-        .nicely(&["--cpus", "2", "--key", "h", "--", "sleep", "1"])
+        .nicely(&["--cpus", "1", "--key", "h", "--", "sleep", "1"])
         .spawn()
         .unwrap();
     assert!(finish(c).success());
@@ -1506,17 +1507,17 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
         .map(|d| d.unwrap().path())
         .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("h-"))
         .expect("history for h");
-    fs::write(&f, "2 1 600000\n").unwrap();
+    fs::write(&f, "1 1 600000\n").unwrap();
     let holder = e
-        .nicely(&["--cpus", "2", "--key", "h", "--", &e.hold()])
+        .nicely(&["--cpus", "1", "--key", "h", "--", &e.hold()])
         .spawn()
         .unwrap();
     until_listed(&e, "running", "h");
-    let waiter = |target: &str| {
+    let waiter = |target: &str, cpus: &str| {
         let err = fs::File::create(e.dir.join(format!("{target}.err"))).unwrap();
         (
             Instant::now(),
-            e.nicely(&["--cpus", "2", "--", "true"])
+            e.nicely(&["--cpus", cpus, "--", "true"])
                 .env("MOON_TARGET", target)
                 .env("NICELY_WAIT_EVERY", "2") // seconds between lines; 15 by default
                 .stderr(err)
@@ -1531,9 +1532,9 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
             .map(String::from)
             .collect()
     };
-    let (ta, a) = waiter("app:a");
+    let (ta, a) = waiter("app:a", "2");
     until_listed(&e, "queue", "app:a");
-    let (tb, b) = waiter("app:b");
+    let (tb, b) = waiter("app:b", "1");
     until_listed(&e, "queue", "app:b");
     // Both have said where they stand before the holder ends, and `a` has waited long enough
     // (8 s, 4 intervals) for throttling to show: the server tells it where it stands each second.
