@@ -234,11 +234,21 @@ To govern a compound shell pipeline, wrap the shell explicitly: `-- sh -c 'a -j{
 **Docker and other daemons:** a governed top-level task exports `NICELY_CONTAINER_ARGS` (Docker
 flags in `--flag=value` form to pass unquoted), `NICELY_TASK_ID` (its 16-character lowercase hex ID,
 matching `--label=nicely.task=<id>` and `task_id` in status and `events-YYYY-MM.jsonl`), and
-`NICELY_CGROUP_PARENT` (sliced Linux only, for Docker API callers such as testcontainers):
+`NICELY_CGROUP_PARENT` (sliced Linux only, for `docker run` / `docker create` and Docker API callers
+such as testcontainers):
 
 ```sh
 docker run $NICELY_CONTAINER_ARGS ...   # or docker create
 ```
+
+`--cgroup-parent` and `NICELY_CGROUP_PARENT` apply to `docker run` / `docker create` containers,
+**not** `docker build` / BuildKit: on rootless Docker with the systemd cgroup v2 driver, the
+embedded BuildKit (`docker`) builder ignores `docker build --cgroup-parent=$NICELY_CGROUP_PARENT`
+and runs `RUN` steps under `user@<uid>.service/app.slice/<25-char-id>` (`memory.max=max`) outside
+`nicely_<pid>.slice` (host-verified in 6/6 builds on rootless Docker 29.9.1 with containerd store:
+27 MB CLI peak vs. 286 MB step usage). Govern image builds with `--unmeasured` stand-in bookings
+plus host-wide visibility through `0.9.6+` [`daemon_cgroups`](#opt-in-and-configuration-precedence) (for example
+`user.slice/user-<uid>.slice/user@<uid>.service/app.slice/+([a-z0-9])`).
 
 All three are unset when governing is off or no server is reachable, and inherited by nested tasks.
 Do not pair `--unmeasured` with ranged `--container-mem*` tasks. For per-platform flag forms,
@@ -702,7 +712,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
 | `NICELY_TASK_ID` | Wrapper (nested), exported to `CMD` | The task's ID, as in `--label=nicely.task=<id>` (see `NICELY_CONTAINER_ARGS` above); inherited by nested tasks, unset when ungoverned. |
-| `NICELY_CGROUP_PARENT` | Exported to `CMD` (Linux) | The task's systemd slice (`nicely_<pid>.slice`), kept for compatibility and API callers (`HostConfig.CgroupParent`). Prefer `NICELY_CONTAINER_ARGS` in shell scripts. See "Docker and other daemons". |
+| `NICELY_CGROUP_PARENT` | Exported to `CMD` (Linux) | The task's systemd slice (`nicely_<pid>.slice`) for `docker run` / `docker create` containers and API callers (`HostConfig.CgroupParent`); ignored by embedded BuildKit (`docker build --cgroup-parent`), whose `RUN` steps stay outside the slice. Prefer `NICELY_CONTAINER_ARGS` in shell scripts. See "Docker and other daemons". |
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |
 | `NICELY_PROBE` | Wrapper | Set to `0` to silence the one-run advisory sizing probe on stderr completely (including for `--provisional`, `--probe-json`, and `NICELY_PROBE_JSON=1`). |
