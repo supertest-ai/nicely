@@ -233,13 +233,21 @@ pub(crate) fn serve(
 
     let host = crate::short_hostname().unwrap_or_else(|| "unknown".into());
     let mut state = EngineState::new(config, start_wall);
-    let mut status_http_server = status_http
-        .map(|addr| {
-            let initial = serde_json::to_vec(&build_http_status(&state.world, &host))
-                .unwrap_or_else(|_| b"{}".to_vec());
-            StatusHttpServer::start(addr, initial)
-        })
-        .transpose()?;
+    let mut status_http_server = match status_http.map(|addr| {
+        let initial = serde_json::to_vec(&build_http_status(&state.world, &host))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        StatusHttpServer::start(addr, initial)
+    }) {
+        None => None,
+        Some(Ok(server)) => Some(server),
+        // A supervisor asked for the endpoint, so it must notice its loss; anywhere else,
+        // governing without it beats leaving every caller ungoverned.
+        Some(Err(e)) if state.world.config.supervised => return Err(e.into()),
+        Some(Err(e)) => {
+            eprintln!("nicely: warning: {e}; serving without HTTP status");
+            None
+        }
+    };
 
     // A successful connect must already have an identity for cross-version handoff.
     let identity = identity::mine(&sock, state.world.config.supervised)?;
@@ -556,6 +564,11 @@ pub(crate) fn serve(
             } else {
                 leave_cleanup(&sock);
             }
+            // A wrapper waiting on `<sock>.start` spawns a replacement as soon as it gets it, so
+            // the port and `<sock>.lock` must already be free by then (#124).
+            drop(status_http_server);
+            drop(lock);
+            drop(_held_start_lock);
             return Ok(());
         }
     }
@@ -762,7 +775,8 @@ impl Drop for Live {
 
 impl Door {
     pub(crate) fn bind(sock: &Path) -> io::Result<Arc<Door>> {
-        let listener = UnixListener::bind(sock)?;
+        let listener = UnixListener::bind(sock)
+            .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", sock.display())))?;
         // Accepting polls first, so it never blocks while holding the gate.
         listener.set_nonblocking(true)?;
         Ok(Arc::new(Door {

@@ -48,7 +48,12 @@ impl StatusHttpServer {
                 {
                     thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("--status-http {addr}: {e}"),
+                    ));
+                }
             }
         };
         let bound_addr = listener.local_addr()?;
