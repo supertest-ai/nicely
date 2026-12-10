@@ -5535,3 +5535,240 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
     assert!(j5.get("daemon_shared").is_none(), "{j5}");
     assert!(j5.get("daemon_base_mb").is_none(), "{j5}");
 }
+
+#[test]
+fn macos_never_running_container_task_keeps_full_default_budget_with_and_without_vm() {
+    // 36 GiB Mac -> default budget = 27648 MB (same as 0.8.22).
+    // With no container-memory task booked, host tasks keep the full default budget whether the
+    // Docker VM is absent, 8 GiB, or 28 GiB.
+    let phys_mb = 36_864;
+    let base_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
+    for vm_mb in [None, Some(8_192), Some(28_672)] {
+        let mut cfg = EngineConfig::new(8, base_budget);
+        cfg.sched = SchedMode::Group;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = phys_mb;
+        cfg.container_vm_probe_enabled = true;
+        cfg.container_vm_mem_mb = vm_mb;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 12_288),
+        );
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 12_288),
+        );
+        assert_eq!(
+            granted_conns(&e1),
+            vec![ConnId(1)],
+            "vm={vm_mb:?}: first 12 GiB host task must start"
+        );
+        assert_eq!(
+            granted_conns(&e2),
+            vec![ConnId(2)],
+            "vm={vm_mb:?}: second 12 GiB host task must run concurrently when no container task is booked"
+        );
+        assert_eq!(s.world.host_mem_budget_mb(), base_budget, "vm={vm_mb:?}");
+        assert!(!s.world.has_run_alone_active(), "vm={vm_mb:?}");
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
+    // 36 GiB Mac (36864 MB, base default budget 27648 MB):
+    // - 8 GiB VM (8192 MB) -> active-container host budget = floor(0.75 * (36864 - 8192)) = 21504 MB
+    // - 28 GiB VM (28672 MB) -> active-container host budget = floor(0.75 * (36864 - 28672)) = 6144 MB
+    let phys_mb = 36_864;
+    let base_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
+
+    // 1. 8 GiB VM: drops to 21504 while container task runs, returns to 27648 on release.
+    {
+        let mut cfg = EngineConfig::new(8, base_budget);
+        cfg.sched = SchedMode::Group;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = phys_mb;
+        cfg.container_vm_probe_enabled = true;
+        cfg.container_vm_mem_mb = Some(8_192);
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        assert_eq!(s.world.host_mem_budget_mb(), 27_648);
+
+        // Admit container task (512 MB client, 2048 MB VM) -> host budget drops to 21504 MB.
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem_and_cmem(1, 1, 0, 512, 2_048, PriorityClass::Gate),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)]);
+        assert_eq!(s.world.host_mem_budget_mb(), 21_504);
+
+        // A 20000 MB host task fits alongside 512 MB client (20512 <= 21504).
+        let e2 = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 20_000),
+        );
+        assert_eq!(granted_conns(&e2), vec![ConnId(2)]);
+
+        // A 2000 MB host task waits on mem (20512 + 2000 > 21504).
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 2_000),
+        );
+        assert!(granted_conns(&e3).is_empty());
+
+        // Release the container task -> host budget returns to 27648 MB and the waiting 2000 MB
+        // task immediately starts alongside the still-running 20000 MB host task.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        let e_rel = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert_eq!(s.world.host_mem_budget_mb(), 27_648);
+        assert_eq!(granted_conns(&e_rel), vec![ConnId(3)]);
+        s.world.check_invariants().unwrap();
+    }
+
+    // 2. 28 GiB VM on 36 GiB Mac: active host budget is 6144 MB (NOT 0), overshoot on admission
+    //    goes through host_mem_debt_mb, and once cleared, multiple host tasks run concurrently
+    //    alongside the container task instead of serializing as run-alone.
+    {
+        let mut cfg = EngineConfig::new(8, base_budget);
+        cfg.sched = SchedMode::Group;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = phys_mb;
+        cfg.container_vm_probe_enabled = true;
+        cfg.container_vm_mem_mb = Some(28_672);
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // 10000 MB host task runs under full 27648 MB idle budget.
+        let e_host = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 10_000),
+        );
+        assert_eq!(granted_conns(&e_host), vec![ConnId(1)]);
+
+        // Container task (512 MB client, 4096 MB VM) starts -> host budget drops to 6144 MB;
+        // the 10512 - 6144 = 4368 MB overshoot is tracked as host_mem_debt_mb.
+        let e_cmem = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem_and_cmem(1, 1, 0, 512, 4_096, PriorityClass::Gate),
+        );
+        assert_eq!(granted_conns(&e_cmem), vec![ConnId(2)]);
+        assert_eq!(s.world.host_mem_budget_mb(), 6_144);
+        assert_eq!(s.world.host_mem_debt_mb, 10_512 - 6_144);
+        s.world.check_invariants().unwrap();
+
+        // Finish the 10000 MB host task -> debt clears; two 2560 MB host tasks run concurrently
+        // alongside the container task (512 + 2560 + 2560 = 5632 <= 6144), not run-alone.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert_eq!(s.world.host_mem_debt_mb, 0);
+
+        let e3 = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 2_560),
+        );
+        let e4 = request(
+            &mut s,
+            &mut seq,
+            ConnId(4),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 2_560),
+        );
+        assert_eq!(granted_conns(&e3), vec![ConnId(3)]);
+        assert_eq!(granted_conns(&e4), vec![ConnId(4)]);
+        assert!(!s.world.has_run_alone_active());
+        s.world.check_invariants().unwrap();
+
+        // Release the container task -> host budget returns to 27648 MB.
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(2),
+                frame: ClientFrame::Done,
+            },
+        );
+        send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(2) });
+        assert_eq!(s.world.host_mem_budget_mb(), 27_648);
+        s.world.check_invariants().unwrap();
+    }
+
+    // 3. VM >= physical RAM (36864 MB) -> active host budget reaches 0 while container task runs,
+    //    and returns to 27648 MB once the container task ends.
+    {
+        let mut cfg = EngineConfig::new(8, base_budget);
+        cfg.sched = SchedMode::Group;
+        cfg.reserve = 0;
+        cfg.initial_mem_avail_mb = phys_mb;
+        cfg.container_vm_probe_enabled = true;
+        cfg.container_vm_mem_mb = Some(36_864);
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let e1 = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            None,
+            want_frame_mem_and_cmem(1, 1, 0, 512, 4_096, PriorityClass::Gate),
+        );
+        assert_eq!(granted_conns(&e1), vec![ConnId(1)]);
+        assert_eq!(s.world.host_mem_budget_mb(), 0);
+        assert_eq!(s.world.host_mem_debt_mb, 512);
+        s.world.check_invariants().unwrap();
+
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert_eq!(s.world.host_mem_budget_mb(), 27_648);
+        assert_eq!(s.world.host_mem_debt_mb, 0);
+        s.world.check_invariants().unwrap();
+    }
+}
