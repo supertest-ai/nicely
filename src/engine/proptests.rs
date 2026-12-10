@@ -1674,3 +1674,456 @@ fn closing_spliced_child_lease_with_teardown_tokens_reparents_onto_owning_task()
     assert!(!h.state.world.leases.contains_key(&c));
     assert_eq!(h.state.world.total_root_charge_mc(), 1_000);
 }
+
+fn simple_want(cpus: usize, mem_fixed: usize, est_ms: u64, group: &str, task: &str) -> ClientFrame {
+    ClientFrame::Want(Box::new(WantFrame {
+        want: Want {
+            cpu_min: cpus,
+            cpu_max: cpus,
+            mem_per_worker: 0,
+            mem_fixed,
+            mem_cap: None,
+        },
+        class: PriorityClass::Gate,
+        est_ms,
+        group: group.into(),
+        task: task.into(),
+        run: "r".into(),
+        thread: None,
+        task_id: None,
+        pid: None,
+        enforce: None,
+        hist_mb: None,
+        hist_cores: None,
+        hist_cap: None,
+        hist_peak_mc: None,
+        model: vec![],
+        wait_updates: false,
+        container_mem_mb: 0,
+        container_mem_per_worker_mb: 0,
+        unmeasured: false,
+    }))
+}
+
+#[derive(Clone, Debug)]
+struct OverrunCandidateSpec {
+    offset_ms: u64,
+    cpus: usize,
+    mem_mb: usize,
+    est_ms: u64,
+}
+
+fn overrun_candidate_strategy() -> impl Strategy<Value = OverrunCandidateSpec> {
+    use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
+
+    let horizon = OVERRUN_SHADOW_HORIZON_MS;
+    (
+        0u64..=120_000,
+        1usize..=4,
+        prop_oneof![Just(0usize), Just(500), Just(1_500)],
+        prop_oneof![
+            3 => 1u64..=horizon,
+            2 => (horizon + 1)..=(horizon * 4),
+            1 => Just(0u64),
+        ],
+    )
+        .prop_map(|(offset_ms, cpus, mem_mb, est_ms)| OverrunCandidateSpec {
+            offset_ms,
+            cpus,
+            mem_mb,
+            est_ms,
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    #[test]
+    fn overrun_backfill_bounds_head_delay_and_prevents_short_task_starvation(
+        sched_idx in 0usize..2,
+        overrun_cpus in 2usize..=5,
+        free_cpus in 1usize..=4,
+        opt_future_cpus in prop::option::of(1usize..=3),
+        head_needs_both in any::<bool>(),
+        mem_blocked in any::<bool>(),
+        overrun_est_ms in 5_000u64..=30_000,
+        overrun_extra_ms in 1u64..=120_000,
+        future_rem_ms in prop_oneof![
+            1u64..=crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS,
+            (crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS + 1)
+                ..=(crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS * 4),
+        ],
+        cands in prop::collection::vec(overrun_candidate_strategy(), 1..=10),
+    ) {
+        use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let sched = [SchedMode::Easy, SchedMode::Group][sched_idx];
+        let horizon = OVERRUN_SHADOW_HORIZON_MS;
+        // When `head_needs_both` is false, give F the same width as O so neither O nor F
+        // leaves spare/unused CPUs: every backfill admitted must come strictly from OnTime.
+        let future_cpus = opt_future_cpus.map_or(0, |fc| {
+            if head_needs_both {
+                fc
+            } else {
+                overrun_cpus
+            }
+        });
+        let pool = overrun_cpus + future_cpus + free_cpus;
+        let mem_budget = 8_000usize;
+        let overrun_mem = if mem_blocked { 4_000 } else { 0 };
+        let head_mem = if mem_blocked { 6_000 } else { 0 };
+        let head_cpus = if opt_future_cpus.is_some() && !head_needs_both {
+            overrun_cpus + free_cpus
+        } else {
+            pool
+        };
+
+        let start_wall = 1_700_000_000_000u64;
+        let t_overrun_end = overrun_est_ms + overrun_extra_ms;
+        let t_future_end = overrun_est_ms + future_rem_ms;
+        let probe_est = (horizon / 10).max(1);
+
+        // Event order at equal timestamps: 0 = Complete, 1 = ArriveHead, 2 = ArriveProbe, 3 = ArriveCand.
+        #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+        enum Ev {
+            Complete(u64),
+            ArriveHead,
+            ArriveProbe,
+            ArriveCand(usize),
+        }
+
+        let run_sim = |include_cands: bool| -> (u64, Option<u64>) {
+            let mut cfg = EngineConfig::new(pool, mem_budget);
+            cfg.sched = sched;
+            cfg.reserve = 0;
+            cfg.idle_exit_s = 0;
+            let mut state = EngineState::new(cfg, start_wall);
+            let mut grants_seen = BTreeMap::new();
+            let mut seq = 0u64;
+
+            let mut push = |state: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+                seq += 1;
+                let pkt = WirePacket {
+                    seq,
+                    batch_id: seq,
+                    mono_ms,
+                    wall_ms: start_wall + mono_ms,
+                    kind,
+                };
+                let eff = step(state, &pkt);
+                assert_safety_invariants(state, &mut grants_seen, &eff);
+                eff
+            };
+
+            let mut pq: BinaryHeap<Reverse<(u64, u8, Ev)>> = BinaryHeap::new();
+            let mut conn_actual_dur: BTreeMap<u64, u64> = BTreeMap::new();
+            let mut head_start: Option<u64> = None;
+            let mut probe_start: Option<u64> = None;
+
+            let head_conn = 3u64;
+            let probe_conn = 4u64;
+
+            // Start overrunning task O at t = 0.
+            push(&mut state, 0, WireKind::ConnOpened { conn: ConnId(1), peer: None });
+            let e_o = push(
+                &mut state,
+                0,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: simple_want(overrun_cpus, overrun_mem, overrun_est_ms, "g-o", "o"),
+                },
+            );
+            assert!(e_o.iter().any(|ef| matches!(
+                ef,
+                Effect::Send { conn: ConnId(1), frame: ServerFrame::GrantTask { .. } }
+            )));
+            pq.push(Reverse((t_overrun_end, 0, Ev::Complete(1))));
+
+            // Optional concurrent non-overrun task F starting at t = 0.
+            if future_cpus > 0 {
+                push(&mut state, 0, WireKind::ConnOpened { conn: ConnId(2), peer: None });
+                let e_f = push(
+                    &mut state,
+                    0,
+                    WireKind::Frame {
+                        conn: ConnId(2),
+                        frame: simple_want(future_cpus, 0, t_future_end, "g-f", "f"),
+                    },
+                );
+                assert!(e_f.iter().any(|ef| matches!(
+                    ef,
+                    Effect::Send { conn: ConnId(2), frame: ServerFrame::GrantTask { .. } }
+                )));
+                pq.push(Reverse((t_future_end, 0, Ev::Complete(2))));
+            }
+
+            // Head arrives right when O hits overrun.
+            pq.push(Reverse((overrun_est_ms, 1, Ev::ArriveHead)));
+
+            if include_cands {
+                pq.push(Reverse((overrun_est_ms, 2, Ev::ArriveProbe)));
+                for (i, c) in cands.iter().enumerate() {
+                    let at = overrun_est_ms + (c.offset_ms % overrun_extra_ms.max(1));
+                    pq.push(Reverse((at, 3, Ev::ArriveCand(i))));
+                }
+            }
+
+            let handle_grants = |now: u64,
+                                 eff: &[Effect],
+                                 conn_actual_dur: &BTreeMap<u64, u64>,
+                                 pq: &mut BinaryHeap<Reverse<(u64, u8, Ev)>>,
+                                 head_start: &mut Option<u64>,
+                                 probe_start: &mut Option<u64>| {
+                for ef in eff {
+                    if let Effect::Send {
+                        conn,
+                        frame: ServerFrame::GrantTask { .. },
+                    } = ef
+                    {
+                        if conn.0 == head_conn {
+                            *head_start = Some(now);
+                        }
+                        if conn.0 == probe_conn {
+                            *probe_start = Some(now);
+                        }
+                        if let Some(&dur) = conn_actual_dur.get(&conn.0) {
+                            pq.push(Reverse((now.saturating_add(dur), 0, Ev::Complete(conn.0))));
+                        }
+                    }
+                }
+            };
+
+            while let Some(Reverse((now, _, ev))) = pq.pop() {
+                match ev {
+                    Ev::Complete(cid) => {
+                        let e1 = push(
+                            &mut state,
+                            now,
+                            WireKind::Frame { conn: ConnId(cid), frame: ClientFrame::Done },
+                        );
+                        handle_grants(now, &e1, &conn_actual_dur, &mut pq, &mut head_start, &mut probe_start);
+                        let e2 = push(&mut state, now, WireKind::ConnClosed { conn: ConnId(cid) });
+                        handle_grants(now, &e2, &conn_actual_dur, &mut pq, &mut head_start, &mut probe_start);
+                    }
+                    Ev::ArriveHead => {
+                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(head_conn), peer: None });
+                        let e = push(
+                            &mut state,
+                            now,
+                            WireKind::Frame {
+                                conn: ConnId(head_conn),
+                                frame: simple_want(head_cpus, head_mem, 30_000, "g-head", "head"),
+                            },
+                        );
+                        conn_actual_dur.insert(head_conn, 30_000);
+                        handle_grants(now, &e, &conn_actual_dur, &mut pq, &mut head_start, &mut probe_start);
+                    }
+                    Ev::ArriveProbe => {
+                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(probe_conn), peer: None });
+                        conn_actual_dur.insert(probe_conn, probe_est);
+                        let e = push(
+                            &mut state,
+                            now,
+                            WireKind::Frame {
+                                conn: ConnId(probe_conn),
+                                frame: simple_want(1, 0, probe_est, "g-probe", "probe"),
+                            },
+                        );
+                        handle_grants(now, &e, &conn_actual_dur, &mut pq, &mut head_start, &mut probe_start);
+                    }
+                    Ev::ArriveCand(i) => {
+                        let cid = 5 + i as u64;
+                        let c = &cands[i];
+                        let cpus = c.cpus.min(free_cpus);
+                        let mem = if mem_blocked { c.mem_mb.min(mem_budget - overrun_mem) } else { 0 };
+                        let actual_dur = if c.est_ms > 0 { c.est_ms } else { horizon * 4 };
+                        conn_actual_dur.insert(cid, actual_dur);
+                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(cid), peer: None });
+                        let e = push(
+                            &mut state,
+                            now,
+                            WireKind::Frame {
+                                conn: ConnId(cid),
+                                frame: simple_want(
+                                    cpus,
+                                    mem,
+                                    c.est_ms,
+                                    &format!("g-cand-{i}"),
+                                    &format!("cand-{i}"),
+                                ),
+                            },
+                        );
+                        handle_grants(now, &e, &conn_actual_dur, &mut pq, &mut head_start, &mut probe_start);
+                    }
+                }
+            }
+
+            (head_start.expect("head must eventually start"), probe_start)
+        };
+
+        let (head_no_bf, _) = run_sim(false);
+        let (head_with_bf, probe_start) = run_sim(true);
+
+        // Invariant 1: backfill admitted under the overrun rule never delays the head by more
+        // than the horizon bound.
+        prop_assert!(
+            head_with_bf <= head_no_bf.saturating_add(horizon),
+            "{:?}: head delayed by {} ms > bound {} ms (no_bf={}, with_bf={})",
+            sched,
+            head_with_bf.saturating_sub(head_no_bf),
+            horizon,
+            head_no_bf,
+            head_with_bf
+        );
+
+        // Invariant 1b: when a known soon-finishing task F alone frees enough room for H before
+        // the overrun horizon, backfill must not delay H past F's known completion.
+        if opt_future_cpus.is_some()
+            && !head_needs_both
+            && !mem_blocked
+            && future_rem_ms <= horizon
+            && overrun_extra_ms >= future_rem_ms
+        {
+            prop_assert!(
+                head_with_bf <= t_future_end,
+                "{:?}: head started at {} past F's known completion {}",
+                sched,
+                head_with_bf,
+                t_future_end
+            );
+        }
+
+        // Invariant 2: when capacity exists behind an overrunning task (no shorter known blocker),
+        // a short task within the bound starts immediately rather than waiting unboundedly for O.
+        if opt_future_cpus.is_none() {
+            prop_assert_eq!(
+                probe_start,
+                Some(overrun_est_ms),
+                "{:?}: short probe starved behind overrunning task (extra={} ms)",
+                sched,
+                overrun_extra_ms
+            );
+        }
+    }
+
+    #[test]
+    fn two_overrunning_tasks_never_coalesce_to_admit_long_backfill(
+        sched_idx in 0usize..2,
+        o1_cpus in 1usize..=4,
+        o2_cpus in 1usize..=4,
+        free_cpus in 1usize..=3,
+        o1_est in 1_000u64..=20_000,
+        o2_est in 1_000u64..=20_000,
+        cand_cpus_raw in 1usize..=3,
+        cand_unknown in any::<bool>(),
+        cand_extra_ms in 1u64..=60_000,
+        short_est_ms in 1u64..=crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS,
+        same_run in any::<bool>(),
+    ) {
+        use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
+
+        let sched = [SchedMode::Easy, SchedMode::Group][sched_idx];
+        let horizon = OVERRUN_SHADOW_HORIZON_MS;
+        let pool = o1_cpus + o2_cpus + free_cpus;
+        // O1 sorts first when o1_est <= o2_est (tie-broken by id 1 < 2), else O2 sorts first.
+        let first_cpus = if o1_est <= o2_est { o1_cpus } else { o2_cpus };
+        // Head needs free_cpus + first_cpus so the first overrun task alone fits it with 0 spare.
+        let head_cpus = first_cpus + free_cpus;
+        let cand_cpus = cand_cpus_raw.min(free_cpus);
+
+        let mut cfg = EngineConfig::new(pool, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let start_wall = 1_700_000_000_000u64;
+        let mut s = EngineState::new(cfg, start_wall);
+        let mut grants = BTreeMap::new();
+        let mut seq = 0u64;
+
+        let mut send = |s: &mut EngineState, mono_ms: u64, kind: WireKind| -> Vec<Effect> {
+            seq += 1;
+            let pkt = WirePacket {
+                seq,
+                batch_id: seq,
+                mono_ms,
+                wall_ms: start_wall + mono_ms,
+                kind,
+            };
+            let eff = step(s, &pkt);
+            assert_safety_invariants(s, &mut grants, &eff);
+            eff
+        };
+
+        let granted = |eff: &[Effect], cid: u64| {
+            eff.iter().any(|ef| matches!(
+                ef,
+                Effect::Send { conn, frame: ServerFrame::GrantTask { .. } } if conn.0 == cid
+            ))
+        };
+
+        send(&mut s, 0, WireKind::ConnOpened { conn: ConnId(1), peer: None });
+        send(
+            &mut s,
+            0,
+            WireKind::Frame { conn: ConnId(1), frame: simple_want(o1_cpus, 0, o1_est, "g-o1", "o1") },
+        );
+        send(&mut s, 0, WireKind::ConnOpened { conn: ConnId(2), peer: None });
+        send(
+            &mut s,
+            0,
+            WireKind::Frame { conn: ConnId(2), frame: simple_want(o2_cpus, 0, o2_est, "g-o2", "o2") },
+        );
+
+        let now = o1_est.max(o2_est) + 1_000;
+        // Keep `head` ahead of `cand` under Group mode's LPT order (unknown duration sorts before
+        // known duration within the same run, tie-broken by arrival seq).
+        let head_est = if sched == SchedMode::Group && same_run && cand_unknown {
+            0
+        } else {
+            horizon + 120_000
+        };
+        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(3), peer: None });
+        let e_head = send(
+            &mut s,
+            now,
+            WireKind::Frame {
+                conn: ConnId(3),
+                frame: simple_want(head_cpus, 0, head_est, "g-head", "head"),
+            },
+        );
+        prop_assert!(!granted(&e_head, 3), "head must queue");
+
+        let cand_group = if same_run { "g-head" } else { "g-cand" };
+        let cand_est = if cand_unknown { 0 } else { horizon + cand_extra_ms };
+        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(4), peer: None });
+        let e_long = send(
+            &mut s,
+            now,
+            WireKind::Frame {
+                conn: ConnId(4),
+                frame: simple_want(cand_cpus, 0, cand_est, cand_group, "long"),
+            },
+        );
+        prop_assert!(
+            !granted(&e_long, 4),
+            "{:?}: two overrunning tasks must not coalesce to admit long/unknown backfill",
+            sched
+        );
+
+        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(5), peer: None });
+        let e_short = send(
+            &mut s,
+            now,
+            WireKind::Frame {
+                conn: ConnId(5),
+                frame: simple_want(cand_cpus, 0, short_est_ms, "g-short", "short"),
+            },
+        );
+        prop_assert!(
+            granted(&e_short, 5),
+            "{:?}: short task within overrun horizon must backfill",
+            sched
+        );
+    }
+}

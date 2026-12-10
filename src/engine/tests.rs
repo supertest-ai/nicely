@@ -7736,3 +7736,402 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
     );
     s2.world.check_invariants().unwrap();
 }
+
+#[test]
+fn overrunning_task_allows_short_backfill_without_starving_behind_head() {
+    use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
+    use crate::engine::types::{BackfillKind, BlockReason};
+
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 16_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // Running job holds 6 of 8 CPUs with a 20-minute estimate and overruns it.
+        let mut overrun = want_frame_mem(6, 6, PriorityClass::Gate, 4_000);
+        if let ClientFrame::Want(w) = &mut overrun {
+            w.task = "ci-e2e".into();
+            w.group = "g-overrun".into();
+            w.est_ms = 1_200_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), overrun)),
+            vec![ConnId(1)]
+        );
+
+        // Advance past its expected end so it is overrunning.
+        let now = 1_205_000;
+
+        // Head needs all 8 CPUs -> blocked behind the overrunning job with 0 spare CPUs.
+        let mut head = want_frame_mem(8, 8, PriorityClass::Gate, 4_000);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            w.est_ms = 60_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(2), head)).is_empty());
+
+        // Short setup task (400 ms, fits in 2 free CPUs) must backfill on time immediately.
+        let mut short = want_frame_mem(1, 1, PriorityClass::Gate, 200);
+        if let ClientFrame::Want(w) = &mut short {
+            w.task = "setup".into();
+            w.group = "g-short".into();
+            w.est_ms = 400;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), short)),
+            vec![ConnId(3)],
+            "{sched:?}: short task must backfill immediately behind overrunning job"
+        );
+        let ctx = s.world.tasks[&TaskId(3)]
+            .grant_ctx
+            .as_ref()
+            .expect("grant context");
+        assert_eq!(ctx.backfill_kind, Some(BackfillKind::OnTime), "{sched:?}");
+
+        // Long task exceeding the overrun horizon must NOT backfill when head leaves 0 spare.
+        let mut long = want_frame_mem(1, 1, PriorityClass::Gate, 200);
+        if let ClientFrame::Want(w) = &mut long {
+            w.task = "long".into();
+            w.group = "g-long".into();
+            w.est_ms = OVERRUN_SHADOW_HORIZON_MS + 1;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(4), long)).is_empty(),
+            "{sched:?}: task longer than the overrun horizon must wait behind head"
+        );
+
+        // Head status still reports unknown ETA (no fake countdown) while blocked long task explains why.
+        let plan = crate::engine::schedule::project_schedule(
+            &s.world,
+            &crate::engine::world::WorldDelta::default(),
+        );
+        assert_eq!(
+            plan.head.as_ref().and_then(|h| h.reservation_mono_ms),
+            None,
+            "{sched:?}: overrun head must not report a synthetic countdown ETA"
+        );
+        let (reason, why) = &plan.blocked[&TaskId(4)];
+        assert_eq!(*reason, BlockReason::Reservation, "{sched:?}");
+        assert!(
+            why.contains("overrun backfill horizon"),
+            "{sched:?}: expected overrun horizon explanation, got: {why}"
+        );
+    }
+}
+
+#[test]
+fn overrunning_tasks_do_not_coalesce_to_invent_phantom_spare_capacity() {
+    use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
+
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        // Pool = 5 CPUs: O1 (2 CPUs, overrun) + O2 (2 CPUs, overrun) + 1 free CPU.
+        // Head needs 3 CPUs -> satisfied by O1 alone with 0 spare CPUs.
+        // If O1 and O2 coalesced at `now + OVERRUN_SHADOW_HORIZON_MS`, spare would appear to be
+        // 2 CPUs and long/unknown tasks would wrongly backfill as Spare/Unused!
+        let mut cfg = EngineConfig::new(5, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let mut o1 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut o1 {
+            w.task = "o1".into();
+            w.group = "g-o1".into();
+            w.est_ms = 10_000;
+        }
+        let mut o2 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut o2 {
+            w.task = "o2".into();
+            w.group = "g-o2".into();
+            w.est_ms = 12_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), o1)),
+            vec![ConnId(1)]
+        );
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(2), o2)),
+            vec![ConnId(2)]
+        );
+
+        let now = 20_000;
+        let mut head = want_frame_mem(3, 3, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            // Longer than `long_same_run` so `head` stays ahead under Group mode's LPT order.
+            w.est_ms = OVERRUN_SHADOW_HORIZON_MS * 10;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), head)).is_empty());
+
+        // Same-run (older/equal) long task and unknown-duration task must BOTH be blocked.
+        let mut long_same_run = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut long_same_run {
+            w.task = "long".into();
+            w.group = "g-head".into();
+            w.est_ms = OVERRUN_SHADOW_HORIZON_MS * 4;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(4), long_same_run)).is_empty(),
+            "{sched:?}: two overrunning tasks must not coalesce to create phantom spare for long task"
+        );
+
+        let mut unknown_younger_run = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut unknown_younger_run {
+            w.task = "unknown".into();
+            w.group = "g-unknown".into();
+            w.est_ms = 0;
+        }
+        assert!(
+            granted_conns(&request_at(
+                &mut s,
+                &mut seq,
+                now,
+                ConnId(5),
+                unknown_younger_run
+            ))
+            .is_empty(),
+            "{sched:?}: two overrunning tasks must not coalesce to create phantom unused for unknown-duration task"
+        );
+
+        // Short task within the overrun horizon still backfills on time.
+        let mut short = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut short {
+            w.task = "short".into();
+            w.group = "g-short".into();
+            w.est_ms = OVERRUN_SHADOW_HORIZON_MS;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(6), short)),
+            vec![ConnId(6)],
+            "{sched:?}: short task within overrun horizon must still backfill"
+        );
+    }
+}
+
+#[test]
+fn known_soon_completion_bounds_backfill_ahead_of_overrun_horizon() {
+    use crate::engine::schedule::OVERRUN_SHADOW_HORIZON_MS;
+
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        // Pool = 5 CPUs: O (2 CPUs, overrun) + F (2 CPUs, ends in 3s < horizon) + 1 free CPU.
+        // Head needs 3 CPUs -> satisfied by F alone at now + 3s even if O keeps overrunning.
+        let mut cfg = EngineConfig::new(5, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let mut overrun = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut overrun {
+            w.task = "overrun".into();
+            w.group = "g-o".into();
+            w.est_ms = 10_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), overrun)),
+            vec![ConnId(1)]
+        );
+
+        let now = 20_000;
+        let soon_ms = (OVERRUN_SHADOW_HORIZON_MS / 5).max(1_000);
+        let mut soon = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut soon {
+            w.task = "soon".into();
+            w.group = "g-f".into();
+            w.est_ms = soon_ms;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(2), soon)),
+            vec![ConnId(2)]
+        );
+
+        let mut head = want_frame_mem(3, 3, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            w.est_ms = 30_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), head)).is_empty());
+
+        // Candidate longer than F's remaining time (even though <= overrun horizon) must NOT
+        // delay head past F's known completion.
+        let mut past_f = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut past_f {
+            w.task = "past-f".into();
+            w.group = "g-past".into();
+            w.est_ms = (soon_ms + 1_000).min(OVERRUN_SHADOW_HORIZON_MS);
+        }
+        assert!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(4), past_f)).is_empty(),
+            "{sched:?}: backfill must respect F's known earlier completion ahead of overrun horizon"
+        );
+
+        // Candidate finishing within F's remaining time backfills on time.
+        let mut before_f = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut before_f {
+            w.task = "before-f".into();
+            w.group = "g-before".into();
+            w.est_ms = soon_ms;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(5), before_f)),
+            vec![ConnId(5)],
+            "{sched:?}: candidate fitting before F's known completion must backfill"
+        );
+    }
+}
+
+#[test]
+fn overrun_plus_unknown_history_still_blocks_on_time_backfill_when_unknown_is_needed() {
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        // Pool = 4 CPUs: O (1 CPU, overrun) + U (2 CPUs, no history) + 1 free CPU.
+        // Head needs 4 CPUs (requires BOTH O and U) -> shadow remains None; short backfill waits.
+        let mut cfg = EngineConfig::new(4, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let mut overrun = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut overrun {
+            w.task = "overrun".into();
+            w.group = "g-o".into();
+            w.est_ms = 5_000;
+        }
+        let mut unknown = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut unknown {
+            w.task = "unknown".into();
+            w.group = "g-u".into();
+            w.est_ms = 0;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), overrun)),
+            vec![ConnId(1)]
+        );
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(2), unknown)),
+            vec![ConnId(2)]
+        );
+
+        let now = 10_000;
+        let mut head = want_frame_mem(4, 4, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            w.est_ms = 30_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), head)).is_empty());
+
+        let mut short = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut short {
+            w.task = "short".into();
+            w.group = "g-short".into();
+            w.est_ms = 400;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(4), short)).is_empty(),
+            "{sched:?}: head still depends on a no-history task, so short task must not backfill on time"
+        );
+    }
+}
+
+#[test]
+fn done_or_backfilled_task_overrunning_does_not_chain_new_overrun_backfills() {
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        // Pool = 4 CPUs: O (2 CPUs, overrun) + H (4 CPUs, queued).
+        // B1 (1 CPU, est = 5s) backfills on time ahead of H.
+        // O completes; now H waits solely on B1.
+        // Even if B1 overruns its own 5s estimate (or sends DONE awaiting EOF), B2 (2 CPUs,
+        // short) MUST NOT backfill ahead of H and chain another overrun horizon delay.
+        let mut cfg = EngineConfig::new(4, 8_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        let mut o = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut o {
+            w.task = "o".into();
+            w.group = "g-o".into();
+            w.est_ms = 10_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), o)),
+            vec![ConnId(1)]
+        );
+
+        let now = 15_000;
+        let mut head = want_frame_mem(4, 4, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut head {
+            w.task = "head".into();
+            w.group = "g-head".into();
+            w.est_ms = 60_000;
+        }
+        assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(2), head)).is_empty());
+
+        // B1 backfills on time behind overrunning O.
+        let mut b1 = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b1 {
+            w.task = "b1".into();
+            w.group = "g-b1".into();
+            w.est_ms = 5_000;
+        }
+        assert_eq!(
+            granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), b1)),
+            vec![ConnId(3)],
+            "{sched:?}: B1 should backfill behind overrunning O"
+        );
+
+        // O finishes 1s later; 3 CPUs are now free, H waits only on B1 (expected end = 20_000).
+        let _ = finish_task_at(&mut s, &mut seq, 16_000, ConnId(1));
+
+        // B1 overruns past 20_000 -> B2 arrives at 21_000 (short, fits in 3 free CPUs).
+        // Because B1 was itself backfilled while H was queued, B1 must NOT open another overrun
+        // horizon for B2!
+        let mut b2 = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+        if let ClientFrame::Want(w) = &mut b2 {
+            w.task = "b2".into();
+            w.group = "g-b2".into();
+            w.est_ms = 2_000;
+        }
+        assert!(
+            granted_conns(&request_at(&mut s, &mut seq, 21_000, ConnId(4), b2)).is_empty(),
+            "{sched:?}: overrunning backfill B1 must not chain another overrun backfill B2 ahead of H"
+        );
+
+        // When B1 sends DONE (before ConnClosed EOF), B2 STILL must not slip in ahead of H.
+        seq += 1;
+        let e_done = step(
+            &mut s,
+            &make_pkt(
+                seq,
+                21_500,
+                WireKind::Frame {
+                    conn: ConnId(3),
+                    frame: ClientFrame::Done,
+                },
+            ),
+        );
+        assert!(
+            granted_conns(&e_done).is_empty(),
+            "{sched:?}: DONE awaiting EOF must not trigger backfill before ConnClosed"
+        );
+
+        // Once B1 closes, H starts immediately!
+        seq += 1;
+        let e_close = step(
+            &mut s,
+            &make_pkt(seq, 21_500, WireKind::ConnClosed { conn: ConnId(3) }),
+        );
+        assert_eq!(
+            granted_conns(&e_close),
+            vec![ConnId(2)],
+            "{sched:?}: head must start immediately once B1 closes"
+        );
+    }
+}
