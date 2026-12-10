@@ -1338,3 +1338,89 @@ finally:
         "expected sibling in parent group to read tty, got:\n{output}"
     );
 }
+
+#[test]
+fn redirected_stderr_cmd_calling_tcsetattr_does_not_stop_on_sigttou() {
+    // Minimal PTY repro of `nicely -- python -c 'import readline' 2>/dev/null` (and pytest's
+    // `_readline_workaround` under libedit / python-build-standalone): stderr is redirected away
+    // from the controlling terminal, so `open_owned_tty()` declines foreground transfer, while
+    // `supervise()` still places CMD in a new background process group on the PTY. `stty` calls
+    // `tcsetattr(0, ...)` portably across Linux and macOS, raising SIGTTOU when backgrounded.
+    let e = Env::new("ttou-redir");
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let mut c = e.nicely(&[
+        "--cpus",
+        "1",
+        "--",
+        "sh",
+        "-c",
+        "stty -echo; stty echo; echo tty-ok",
+    ]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    c.stderr(Stdio::null());
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        Duration::from_secs(5),
+        "redirected-stderr cmd calling tcsetattr on pty",
+    );
+    drop(master);
+    let output = drain.finish();
+
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert!(
+        output.contains("tty-ok"),
+        "expected cmd to complete tcsetattr without SIGTTOU stop, got:\n{output}"
+    );
+}
+
+#[test]
+fn shared_pgrp_cmd_calling_tcsetattr_does_not_stop_on_sigttou() {
+    // Minimal PTY repro of `bash -c 'a && nicely ... && b'` and `timeout N nicely ...`:
+    // the wrapper is in the PTY's foreground process group but is not its process-group leader
+    // (`getpgrp() != getpid()`), so `open_owned_tty()` declines foreground transfer while
+    // `supervise()` still moves CMD into a background process group on the PTY.
+    let e = Env::new("ttou-shared-pgrp");
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let cmd = format!(
+        "true && '{NICELY}' --cpus 1 -- sh -c 'stty -echo; stty echo; echo tty-ok' && true"
+    );
+    let mut c = Command::new("sh");
+    c.args(["-c", &cmd])
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env("NICELY_CGROUP", "0")
+        .env("XDG_STATE_HOME", &e.dir)
+        .env_remove("NICELY_PARENT")
+        .env_remove("NICELY_CLASS")
+        .env_remove("NICELY_GROUP")
+        .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
+        .current_dir(&e.dir);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        Duration::from_secs(5),
+        "non-leader wrapper cmd calling tcsetattr on pty",
+    );
+    drop(master);
+    let output = drain.finish();
+
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert!(
+        output.contains("tty-ok"),
+        "expected cmd under shared-pgrp wrapper to complete tcsetattr without SIGTTOU stop, got:\n{output}"
+    );
+}
