@@ -504,6 +504,7 @@ mod tests {
                         cpu_max: 1,
                         mem_per_worker: 0,
                         mem_fixed: 0,
+                        mem_cap: None,
                     },
                     class: PriorityClass::Background,
                     est_ms: 0,

@@ -383,6 +383,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         cpu_max,
         mem_per_worker: options.mem_per_worker.unwrap_or(0),
         mem_fixed: options.mem_fixed.unwrap_or(0),
+        mem_cap: None,
     };
     let container_mem_mb = options.container_mem.unwrap_or(0);
     let container_mem_per_worker_mb = options.container_mem_per_worker.unwrap_or(0);
@@ -516,7 +517,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{} task_id={task_id}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{} task_id={task_id}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -527,6 +528,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 std::process::id(),
                 if scoped { "cgroup" } else { "watchdog" },
                 crate::identity::PROTOCOL,
+                mem_cap_key(w),
                 hist_mb.map_or_else(String::new, |m| format!(" hist={m}")),
                 history::cores(&measured).map_or_else(String::new, |c| format!(" cores={c}")),
                 history::cap(&measured).map_or_else(String::new, |c| format!(" cap={c}")),
@@ -1047,6 +1049,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
 /// when no matching history exists.
 pub(crate) fn sized(want: Want, h: &[history::Run], client_only: bool) -> (Want, Option<usize>) {
     history::size_memory(h, want, client_only)
+}
+
+/// The WANT line's optional booking ceiling key: `" mem_cap_mb=N"`, or nothing when uncapped.
+pub(crate) fn mem_cap_key(w: &Want) -> String {
+    w.mem_cap
+        .filter(|&c| c > 0)
+        .map_or_else(String::new, |cap| format!(" mem_cap_mb={cap}"))
 }
 
 /// The WANT line's model key: " model=serial:work:spread,..." per run, or nothing.
@@ -1752,12 +1761,8 @@ fn fallback_grant(
     container_mem_per_worker_mb: usize,
     off_cpus: usize,
 ) -> (Grant, usize) {
-    let fitted = sized_want
-        .mem_fixed
-        .saturating_add(off_cpus.saturating_mul(sized_want.mem_per_worker));
-    let floor = declared
-        .mem_fixed
-        .saturating_add(off_cpus.saturating_mul(declared.mem_per_worker));
+    let fitted = pool::mem_for(sized_want, off_cpus);
+    let floor = pool::mem_for(declared, off_cpus);
     let cmem = container_mem_at(container_mem_mb, container_mem_per_worker_mb, off_cpus);
     (
         Grant {
@@ -1772,7 +1777,7 @@ fn fallback_grant(
 fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
     let cpus = width.min(nproc);
     let n = cpus.to_string();
-    let mem = (want.mem_fixed + cpus * want.mem_per_worker).to_string();
+    let mem = pool::mem_for(want, cpus).to_string();
     let argv = substitute(cmd, &n, &mem);
     let e = Command::new(&argv[0])
         .args(&argv[1..])
@@ -2617,11 +2622,16 @@ fn nested(
     };
     let cmem_fixed = kv_usize("cmem");
     let cmem_pw = kv_usize("cmem_pw");
+    let mem_cap = {
+        let c = kv_usize("mem_cap_mb");
+        (c > 0).then_some(c)
+    };
     let mut w = Want {
         cpu_min: f[0],
         cpu_max: f[1],
         mem_per_worker: f[2],
         mem_fixed: f[3],
+        mem_cap,
     };
     // Never more than the parent holds: a request that can't ever fit is cut down, not left waiting.
     w.cpu_max = w.cpu_max.min(total.cpus);
@@ -2641,6 +2651,7 @@ fn nested(
         cpu_max: w.cpu_max,
         mem_per_worker: cmem_pw,
         mem_fixed: cmem_fixed,
+        mem_cap: None,
     };
     let mut cmem_metered = total_cmem > 0 && (cmem_fixed > 0 || cmem_pw > 0);
     if cmem_metered && pool::fit(&cmem_want, total.cpus, total_cmem, 0).is_none() {
@@ -2665,6 +2676,7 @@ fn nested(
                     &Want {
                         mem_per_worker: 0,
                         mem_fixed: 0,
+                        mem_cap: None,
                         ..w
                     },
                     g.free_cpu,
@@ -2679,9 +2691,7 @@ fn nested(
             };
             if let (Some(cf), Some(cmf)) = (client_fit, cmem_fit) {
                 let cpus = cf.cpus.min(cmf.cpus);
-                let client_mem = w
-                    .mem_fixed
-                    .saturating_add(cpus.saturating_mul(w.mem_per_worker));
+                let client_mem = pool::mem_for(&w, cpus);
                 let child_cmem_host = container_mem_at(cmem_fixed, cmem_pw, cpus);
                 let free_before = g.free_cpu;
                 let mem_before = client_metered.then_some(g.free_mem);
@@ -2746,6 +2756,7 @@ fn nested(
     let cap_reason = if cap < total.cpus { "declared" } else { "none" };
     let rec = Done {
         grant,
+        mem_cap_bound: pool::mem_cap_bound(&w, grant.cpus),
         cmem_host_mb,
         arrival_ms,
         wait_ms,
@@ -2784,6 +2795,7 @@ fn nested(
 /// How a nested task went, as the wrapper that scheduled it saw.
 struct Done {
     grant: Grant,
+    mem_cap_bound: bool,
     cmem_host_mb: usize,
     arrival_ms: u64,
     wait_ms: u64,
@@ -2844,6 +2856,15 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
             .skip(8)
             .find_map(|x| x.strip_prefix(k)?.strip_prefix('='))
     };
+    if let Some(cap) = kv("mem_cap_mb")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&c| c > 0)
+    {
+        obj["mem_cap_mb"] = cap.into();
+    }
+    if d.mem_cap_bound {
+        obj["mem_cap_bound"] = true.into();
+    }
     if let Some(tid) = raw_kv("task_id").filter(|s| crate::engine::wire::is_valid_task_id(s)) {
         obj["task_id"] = tid.into();
     }
@@ -3071,21 +3092,25 @@ pub(crate) mod history {
     ///   (`want.mem_fixed == 0 && want.mem_per_worker == 0`), runs the same upper-envelope fit
     ///   once clean evidence runs span at least 2x in width (`widest >= 2 * narrowest`, which also
     ///   requires at least two distinct widths), capping extrapolation past the widest observed
-    ///   clean width `W` at `max(flat, fit(W)) + p * (w - W)` while keeping `w >= W` at or above
-    ///   the flat figure and honouring every active per-run floor.
+    ///   clean width `W` at `max(flat, fit(W)) + p * (w - W)` up to `2 * W` and holding the
+    ///   booking flat at the `2 * W` value beyond `2 * W` via `want.mem_cap` when `p > 0` and
+    ///   `2 * W < hi`, while keeping `w >= W` at or above the flat figure and honouring every
+    ///   active per-run floor.
     /// - Otherwise (declared fixed-only `--mem`, fixed-width undeclared `--cpus N`, fewer than two
     ///   distinct clean widths, or undeclared evidence spanning less than 2x), falls back to
     ///   [`estimate`] unchanged.
     ///
     /// **Hard invariant:** at every width `w` in `1..=hi` (covering both the declared range
     /// `lo..=hi` and any grant clamped below `lo` by the server, a nested parent, or `--off-cpus`),
-    /// the resulting booking `mem_fixed + w * mem_per_worker` is never below
+    /// the resulting booking `mem_for(want, w)` is never below
     /// `ceil(max_{r in active, r.workers <= w} r.mb * HEADROOM)` (and in particular never below
     /// any active run's `peak * 1.25` at its own width `<= hi`), nor below the declared booking
     /// `declared.mem_fixed + w * declared.mem_per_worker`. Beyond the widest observed width, the
     /// booking extrapolates linearly with non-negative slope `mem_per_worker` (flat when
-    /// `mem_per_worker == 0`), so it never falls below `(widest observed peak) * 1.25`.
+    /// `mem_per_worker == 0`, and held flat past `2 * W` for undeclared ranged fits when
+    /// `2 * W < hi`), so it never falls below `(widest observed peak) * 1.25`.
     pub fn size_memory(h: &[Run], mut want: Want, client_only: bool) -> (Want, Option<usize>) {
+        want.mem_cap = None;
         let lo = want.cpu_min.max(1);
         let hi = want.cpu_max.max(lo);
         let undeclared_ranged = want.mem_fixed == 0 && want.mem_per_worker == 0 && hi > lo;
@@ -3226,9 +3251,12 @@ pub(crate) mod history {
                         }
                     }
                     let f_out = anchor.saturating_sub(p_out.saturating_mul(w_max));
+                    let cap_w = w_max.saturating_mul(2);
 
                     want.mem_fixed = f_out;
                     want.mem_per_worker = p_out;
+                    want.mem_cap = (p_out > 0 && cap_w < hi)
+                        .then(|| f_out.saturating_add(p_out.saturating_mul(cap_w)));
                     let hist_mb = if p_out > 0 { p_out } else { f_out };
                     return (want, Some(hist_mb));
                 }

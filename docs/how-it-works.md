@@ -146,14 +146,19 @@ without its containers, a **marked** entry is a history line carrying the `clien
     clean evidence width) with the steepest integer slope `p ≤ floor(p_fit)` that clears every
     active floor run at `w_r < W` (`w_r ≤ hi`). That honours per-run floors, keeps bookings at
     `w ≥ W` at or above the flat figure, and caps extrapolation past `W` at
-    `max(flat, fit(W)) + p_fit·(w − W)`. Auto-fitting a per-worker term never turns on a hard memory
-    cap (`client_mem_declared` is computed from the user's flags before sizing).
+    `max(flat, fit(W)) + p_fit·(w − W)`. When `p > 0` and `2·W < hi`, the wrapper also sends an
+    additive booking ceiling (`mem_cap_mb = F + p·(2·W)`) so the slope continues only up to `2·W`
+    and holds flat beyond `2·W`: the fit is trusted only when evidence spans `≥ 2×`, so it is
+    extended by one more doubling, and beyond that the next wider run updates `W`. Auto-fitting a
+    per-worker term (or sending `mem_cap_mb`) never turns on a hard memory cap
+    (`client_mem_declared` is computed from the user's flags before sizing).
 - **Hard invariant and extrapolation:** At every width `w` up to the declared ceiling (`1..=hi`),
   the booking is enforced by construction to never fall below `(highest active observed peak at any
   width ≤ w) × 1.25`—and in particular never below any active run's `peak × 1.25` at its own width.
   Beyond the widest observed width `W`, declared per-worker tasks extrapolate linearly with
   non-negative slope `p` (flat when `p = 0`), while undeclared fits additionally cap extrapolation
-  at `max(flat, fit(W)) + p_fit·(w − W)` and never fall below the flat figure at `w ≥ W`.
+  at `max(flat, fit(W)) + p_fit·(w − W)`, hold flat past `2·W` when `2·W < hi`, and never fall
+  below the flat figure at `w ≥ W`.
 - **Exclusions from the fit:**
   - **OOM-killed runs (`killed`):** Excluded from the fit points. Their recorded peak is doubled
     (`2 × max(peak, cap)`) so the next run jumps past the cap instead of creeping up 25% per crash,

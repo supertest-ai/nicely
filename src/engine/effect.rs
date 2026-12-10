@@ -246,6 +246,10 @@ pub struct TaskRecord {
     pub cpus_max: usize,
     pub mem_per_worker_mb: usize,
     pub mem_fixed_mb: usize,
+    /// Optional booking ceiling (MB) from the additive `mem_cap_mb=` WANT key for undeclared
+    /// ranged auto-fits; omitted when uncapped. Stays local (not shipped by OTel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_cap_mb: Option<usize>,
     #[serde(default)]
     pub container_mem_mb: usize,
     #[serde(default)]
@@ -260,6 +264,10 @@ pub struct TaskRecord {
     pub ran: bool,
     pub width: Option<usize>,
     pub mem_mb: Option<usize>,
+    /// True when `mem_cap_mb` strictly lowered `mem_mb` at the granted width (omitted when false
+    /// or ungranted). Stays local (not shipped by OTel).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mem_cap_bound: bool,
     pub backfill: bool,
     pub backfill_kind: Option<String>,
     pub head_reserved_ms: Option<i64>,
@@ -406,6 +414,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         cpus_max: t.want.want.cpu_max,
         mem_per_worker_mb: t.want.want.mem_per_worker,
         mem_fixed_mb: t.want.want.mem_fixed,
+        mem_cap_mb: t.want.want.mem_cap,
         container_mem_mb: t.want.container_mem_mb,
         container_mem_per_worker_mb: t.want.container_mem_per_worker_mb,
         container_mem_host_mb: t.cmem_host_mb,
@@ -416,6 +425,10 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         ran: t.grant.is_some(),
         width: t.grant.map(|g| g.cpus),
         mem_mb: t.grant.map(|g| g.mem),
+        mem_cap_bound: t.grant.is_some_and(|g| {
+            let mem_w = ctx.map_or(g.cpus, |c| crate::pool::mem_width_for(&c.decision, g.cpus));
+            crate::pool::mem_cap_bound(&t.want.want, mem_w)
+        }),
         backfill: ctx.is_some_and(|c| c.backfill),
         backfill_kind: ctx.and_then(|c| c.backfill_kind.map(|k| k.as_str().to_string())),
         head_reserved_ms: ctx.and_then(|c| c.head_reserved_ms),
@@ -614,7 +627,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             task: t.want.task.clone(),
             class: t.want.class.as_str().to_string(),
             want_cpus: format!("{}..{}", t.want.want.cpu_min, t.want.want.cpu_max),
-            want_mem: t.want.want.mem_fixed + t.want.want.cpu_min * t.want.want.mem_per_worker,
+            want_mem: crate::pool::mem_for(&t.want.want, t.want.want.cpu_min),
             mem_per_worker: t.want.want.mem_per_worker,
             need_cpus: need.cpus,
             need_mem: need.mem,
@@ -1003,7 +1016,7 @@ pub fn project_effects(
             } else {
                 t.want.group.clone()
             };
-            let ev = serde_json::json!({
+            let mut ev = serde_json::json!({
                 "t": w.now_wall_ms,
                 "ev": "want",
                 "id": tid.0,
@@ -1016,6 +1029,9 @@ pub fn project_effects(
                 "task": t.want.task,
                 "est_ms": t.want.est_ms,
             });
+            if let Some(cap) = t.want.want.mem_cap {
+                ev["mem_cap_mb"] = cap.into();
+            }
             effects.push(Effect::DebugLog {
                 line: ev.to_string(),
             });
@@ -1430,6 +1446,7 @@ mod tests {
                     cpu_max: 4,
                     mem_fixed: 0,
                     mem_per_worker: 500,
+                    mem_cap: None,
                 },
                 class: PriorityClass::Background,
                 est_ms: 0,
@@ -1981,6 +1998,7 @@ mod tests {
                         cpu_max: 8,
                         mem_fixed: 3_000,
                         mem_per_worker: 0,
+                        mem_cap: None,
                     },
                     class: PriorityClass::Gate,
                     est_ms: 60_000,
@@ -2167,6 +2185,7 @@ mod tests {
                             cpu_max: 2,
                             mem_fixed: 1_000,
                             mem_per_worker: 0,
+                            mem_cap: None,
                         },
                         class: PriorityClass::Gate,
                         est_ms: 30_000,

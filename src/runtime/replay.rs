@@ -506,6 +506,11 @@ pub fn convert_events_jsonl_to_trace(
                 ev.v.get("mem_fixed_mb")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0) as usize;
+            let mem_cap =
+                ev.v.get("mem_cap_mb")
+                    .and_then(|x| x.as_u64())
+                    .filter(|&c| c > 0)
+                    .map(|x| x as usize);
             let container_mem_mb =
                 ev.v.get("container_mem_mb")
                     .and_then(|x| x.as_u64())
@@ -570,6 +575,7 @@ pub fn convert_events_jsonl_to_trace(
                             cpu_max,
                             mem_per_worker,
                             mem_fixed,
+                            mem_cap,
                         },
                         class,
                         est_ms,
@@ -890,6 +896,7 @@ mod tests {
                             cpu_max: 2,
                             mem_per_worker: 100,
                             mem_fixed: 0,
+                            mem_cap: None,
                         },
                         class: PriorityClass::Gate,
                         est_ms: 5_000,
@@ -1291,6 +1298,91 @@ mod tests {
         assert_eq!(
             task_ids,
             vec![("good", Some("0123456789abcdef")), ("bad", None)]
+        );
+    }
+
+    #[test]
+    fn replay_preserves_mem_cap_mb_and_replays_legacy_logs_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-mem-cap.jsonl");
+        let lines = [
+            serde_json::json!({
+                "t": 1_700_000_000_000u64, "kind": "server_start",
+                "cpus_nominal": 32, "mem_budget_mb": 4_000,
+                "sched": "group", "charge_rule": "v0_whole", "reserve": 0
+            }),
+            serde_json::json!({
+                "t": 1_700_000_001_000u64, "kind": "sample",
+                "cpus_nominal": 32, "cpus_pool": 32, "mem_budget_mb": 4_000,
+                "mem_avail_mb": 4_000, "mem_backstop": false, "load1": 0.1, "pressure": "normal"
+            }),
+            // Legacy task event recorded by an older binary without mem_cap_mb: stays uncapped
+            // (2413 + 19*83 = 3990 <= 4000 => granted w=19).
+            serde_json::json!({
+                "t": 1_700_000_004_000u64, "kind": "task",
+                "run": "r", "task": "legacy_uncapped", "group": "g1", "class": "gate",
+                "cpus_min": 1, "cpus_max": 32, "mem_per_worker_mb": 83, "mem_fixed_mb": 2413,
+                "width": 19, "wait_ms": 0, "duration_ms": 2_000, "start_ms": 1_700_000_002_000u64,
+                "est_ms": 2_000, "cpu_ms": 10_000, "exit": 0, "peak_mb": 2195
+            }),
+            // New task event with mem_cap_mb=3243: fits at full width w=32 with mem_mb=3243.
+            serde_json::json!({
+                "t": 1_700_000_009_000u64, "kind": "task",
+                "run": "r", "task": "capped_wide", "group": "g2", "class": "gate",
+                "cpus_min": 1, "cpus_max": 32, "mem_per_worker_mb": 83, "mem_fixed_mb": 2413,
+                "mem_cap_mb": 3243, "mem_cap_bound": true,
+                "width": 32, "wait_ms": 0, "duration_ms": 2_000, "start_ms": 1_700_000_007_000u64,
+                "est_ms": 2_000, "cpu_ms": 10_000, "exit": 0, "peak_mb": 2195
+            }),
+        ];
+        std::fs::write(
+            &ev_path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let (header, packets, truth) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        let caps: Vec<(&str, Option<usize>)> = packets
+            .iter()
+            .filter_map(|p| match &p.kind {
+                WireKind::Frame {
+                    frame: ClientFrame::Want(w),
+                    ..
+                } => Some((w.task.as_str(), w.want.mem_cap)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            caps,
+            vec![("legacy_uncapped", None), ("capped_wide", Some(3243))]
+        );
+
+        let (effects, report) =
+            run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
+        assert!(report.deterministic);
+        assert!(report.invariant_violations.is_empty(), "{report:?}");
+        let grants: Vec<(usize, usize)> = effects
+            .iter()
+            .filter_map(|eff| match eff {
+                Effect::Send {
+                    frame: crate::engine::wire::ServerFrame::GrantTask { cpus, mem_mb, .. },
+                    ..
+                } => Some((*cpus, *mem_mb)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(grants, vec![(19, 2413 + 19 * 83), (32, 3243)]);
+
+        // Old input-log JSON without `mem_cap` in Want deserializes identically with `None`.
+        let old_want: Want = serde_json::from_str(
+            r#"{"cpu_min":1,"cpu_max":32,"mem_per_worker":83,"mem_fixed":2413}"#,
+        )
+        .unwrap();
+        assert_eq!(old_want.mem_cap, None);
+        let reserialized = serde_json::to_string(&old_want).unwrap();
+        assert!(
+            !reserialized.contains("mem_cap"),
+            "uncapped Want serialization must omit mem_cap: {reserialized}"
         );
     }
 }

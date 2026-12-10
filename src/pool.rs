@@ -10,9 +10,14 @@ pub struct Want {
     pub cpu_max: usize,
     pub mem_per_worker: usize,
     pub mem_fixed: usize,
+    /// Optional booking ceiling (MB) for undeclared ranged auto-fits (`None` = uncapped).
+    /// Caps `mem_for(w, cpus)` at `min(mem_fixed + cpus * mem_per_worker, cap)` without enabling
+    /// any hard kill limit (`MemoryMax` / watchdog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_cap: Option<usize>,
 }
 
-/// What it gets: `cpus` = workers (a worker per CPU); `mem` = fixed + workers * per-worker.
+/// What it gets: `cpus` = workers (a worker per CPU); `mem` = booked client memory (`mem_for`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub cpus: usize,
@@ -190,9 +195,20 @@ pub fn decide_mc(inp: &DecideInput) -> Option<DecideOutput> {
     }
 }
 
-pub(crate) fn mem_for(w: &Want, cpus: usize) -> usize {
+fn mem_uncapped(w: &Want, cpus: usize) -> usize {
     w.mem_fixed
         .saturating_add(cpus.saturating_mul(w.mem_per_worker))
+}
+
+pub(crate) fn mem_for(w: &Want, cpus: usize) -> usize {
+    let raw = mem_uncapped(w, cpus);
+    w.mem_cap.map_or(raw, |cap| raw.min(cap))
+}
+
+/// True when `w.mem_cap` strictly lowered the booking at width `cpus`
+/// (i.e. `min(mem_fixed + cpus * mem_per_worker, cap)` picked `cap`).
+pub(crate) fn mem_cap_bound(w: &Want, cpus: usize) -> bool {
+    w.mem_cap.is_some_and(|cap| mem_uncapped(w, cpus) > cap)
 }
 
 /// Effective memory-booking width for `want` at granted/candidate `cpus` under `policy`.
@@ -256,17 +272,34 @@ fn split_host_mem(inp: &DecideInput, cpus: usize) -> (usize, usize) {
     (grant_mem, cmem_host)
 }
 
-fn max_workers_for_mem(inp: &DecideInput, free_mem: usize) -> Option<usize> {
-    let w = &inp.want;
-    let fixed_host = w.mem_fixed.saturating_add(inp.cmem_host_mb);
-    let per_worker_host = w.mem_per_worker.saturating_add(inp.cmem_host_per_worker_mb);
-    if per_worker_host == 0 && fixed_host == 0 {
+fn max_workers_linear(fixed: usize, per_worker: usize, free_mem: usize) -> Option<usize> {
+    if per_worker == 0 && fixed == 0 {
         return Some(usize::MAX);
     }
-    let room = free_mem.checked_sub(fixed_host)?;
-    match room.checked_div(per_worker_host) {
+    let room = free_mem.checked_sub(fixed)?;
+    match room.checked_div(per_worker) {
         Some(workers) => Some(workers),
         None => Some(usize::MAX),
+    }
+}
+
+fn max_workers_for_mem(inp: &DecideInput, free_mem: usize) -> Option<usize> {
+    let w = &inp.want;
+    let uncapped = max_workers_linear(
+        w.mem_fixed.saturating_add(inp.cmem_host_mb),
+        w.mem_per_worker.saturating_add(inp.cmem_host_per_worker_mb),
+        free_mem,
+    );
+    let capped = w.mem_cap.and_then(|cap| {
+        max_workers_linear(
+            cap.saturating_add(inp.cmem_host_mb),
+            inp.cmem_host_per_worker_mb,
+            free_mem,
+        )
+    });
+    match (uncapped, capped) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -616,17 +649,23 @@ pub fn fit(w: &Want, free_cpu: usize, free_mem: usize, behind: usize) -> Option<
     }
     let mut cpus = (free_cpu / (behind + 1)).max(w.cpu_min).min(w.cpu_max);
     if w.mem_per_worker > 0 || w.mem_fixed > 0 {
-        let room = free_mem.checked_sub(w.mem_fixed)?;
-        if let Some(workers) = room.checked_div(w.mem_per_worker) {
-            cpus = cpus.min(workers); // a CPU without a worker's memory is idle
-        }
+        let uncapped = max_workers_linear(w.mem_fixed, w.mem_per_worker, free_mem);
+        let capped = w
+            .mem_cap
+            .and_then(|cap| max_workers_linear(cap, 0, free_mem));
+        let workers = match (uncapped, capped) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return None,
+        };
+        cpus = cpus.min(workers); // a CPU without a worker's memory is idle
         if cpus < w.cpu_min {
             return None;
         }
     }
     Some(Grant {
         cpus,
-        mem: w.mem_fixed + cpus * w.mem_per_worker,
+        mem: mem_for(w, cpus),
     })
 }
 
@@ -640,6 +679,7 @@ mod tests {
             cpu_max,
             mem_per_worker,
             mem_fixed,
+            mem_cap: None,
         }
     }
 
@@ -932,5 +972,108 @@ mod tests {
             assert_eq!(out_over.grant.cpus, 8, "{policy:?}");
             assert_eq!(out_over.cmem_vm_mb, 8_500, "{policy:?}");
         }
+    }
+
+    #[test]
+    fn mem_cap_enables_wide_grant_across_fifo_easy_and_nested_fit() {
+        // Build-01 infra-interview:check shape: 2413 + 83*w, capped at 2*W=10 => 3243 MB.
+        // With 4000 MB free, uncapped w=32 needs 5069 MB (> 4000) so admission narrows to w=19;
+        // with mem_cap = Some(3243), w=32 books 3243 MB (<= 4000) and fits at full width.
+        let uncapped = Want {
+            cpu_min: 1,
+            cpu_max: 32,
+            mem_fixed: 2413,
+            mem_per_worker: 83,
+            mem_cap: None,
+        };
+        let capped = Want {
+            mem_cap: Some(3243),
+            ..uncapped
+        };
+
+        for policy in [PolicyBounds::Fifo, PolicyBounds::EasyOrGroup] {
+            let mut inp_uncapped = base_input(uncapped, policy, ChargeRule::V0Whole);
+            inp_uncapped.nominal = 32;
+            inp_uncapped.pool = 32;
+            inp_uncapped.free_mc = 32_000;
+            inp_uncapped.free_mem_mb = 4_000;
+            inp_uncapped.mem_budget_mb = 4_000;
+
+            let out_uncapped = decide_mc(&inp_uncapped).unwrap();
+            assert_eq!(out_uncapped.grant.cpus, 19, "{policy:?}");
+            assert_eq!(out_uncapped.grant.mem, 2413 + 19 * 83, "{policy:?}");
+
+            let mut inp_capped = inp_uncapped;
+            inp_capped.want = capped;
+            let out_capped = decide_mc(&inp_capped).unwrap();
+            assert_eq!(
+                out_capped.grant,
+                Grant {
+                    cpus: 32,
+                    mem: 3243,
+                },
+                "{policy:?}: wide grant should fit because of mem_cap"
+            );
+
+            // Below 2*W (free_mem=2800 => w=4 needs 2745, w=5 needs 2828), cap does not lower booking.
+            let mut inp_narrow = inp_capped;
+            inp_narrow.free_mem_mb = 2_800;
+            let out_narrow = decide_mc(&inp_narrow).unwrap();
+            assert_eq!(
+                out_narrow.grant,
+                Grant {
+                    cpus: 4,
+                    mem: 2413 + 4 * 83,
+                },
+                "{policy:?}"
+            );
+
+            // Combined with host container per-worker memory:
+            // client min(2000 + 100w, 3000) + cmem (500 + 100w) <= 5500 => w=20 (3000 + 2500 = 5500).
+            let mut inp_combo = base_input(
+                Want {
+                    cpu_min: 1,
+                    cpu_max: 32,
+                    mem_fixed: 2000,
+                    mem_per_worker: 100,
+                    mem_cap: Some(3000),
+                },
+                policy,
+                ChargeRule::V0Whole,
+            );
+            inp_combo.nominal = 32;
+            inp_combo.pool = 32;
+            inp_combo.free_mc = 32_000;
+            inp_combo.free_mem_mb = 5_500;
+            inp_combo.mem_budget_mb = 8_000;
+            inp_combo.cmem_host_mb = 500;
+            inp_combo.cmem_host_per_worker_mb = 100;
+            let out_combo = decide_mc(&inp_combo).unwrap();
+            assert_eq!(
+                out_combo.grant,
+                Grant {
+                    cpus: 20,
+                    mem: 3000
+                },
+                "{policy:?}"
+            );
+            assert_eq!(out_combo.cmem_host_mb, 2_500, "{policy:?}");
+        }
+
+        // Nested wrapper pool::fit uses the same capped booking.
+        assert_eq!(
+            fit(&uncapped, 32, 4_000, 0),
+            Some(Grant {
+                cpus: 19,
+                mem: 2413 + 19 * 83,
+            })
+        );
+        assert_eq!(
+            fit(&capped, 32, 4_000, 0),
+            Some(Grant {
+                cpus: 32,
+                mem: 3243,
+            })
+        );
     }
 }
