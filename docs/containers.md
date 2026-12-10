@@ -104,7 +104,8 @@ wrapper is top-level (not nested), `nicely` creates a transient systemd user sli
   flags are passed, `MemoryMax` and `MemorySwapMax` are omitted; history sizes the booking
   charge without adding a kernel kill limit.
 - **Session bus isolation:** `nicely` sets `DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent` for
-  `CMD` so tools such as Chromium cannot move themselves into an outside systemd scope.
+  `CMD` so tools such as Chromium cannot move themselves into an outside systemd scope, unless the
+  task passes `--session-bus`.
 - **Scope-only fallback:** If `busctl` is unavailable (or slice creation fails), `nicely` places
   `CPUQuota` and `MemoryMax` directly on `nicely-<wrapper_pid>.scope` under `app.slice`. In that
   fallback, the scope's `MemoryMax` covers only client memory (`--mem` / `--mem-per-worker`), and

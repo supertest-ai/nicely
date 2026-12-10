@@ -205,6 +205,11 @@ const CORPUS: &[(&[&str], &[&str], Expected)] = &[
         &["echo", "{cpus}", "{workers}", "{mem}"],
         Stdout("1 1 0"),
     ),
+    (
+        &["--cpus", "1", "--mem", "4.5G", "--session-bus"],
+        &["echo", "{cpus}", "{workers}", "{mem}"],
+        Stdout("1 1 4608"),
+    ),
 ];
 
 #[test]
