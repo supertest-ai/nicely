@@ -96,8 +96,11 @@ until it exits:
      shared-group mode, `nicely` never reports the caller's PGID to the server, walks only
      `CMD`'s `ppid` descendant tree for watchdog sampling and per-PID kills (never `killpg` of the
      caller's group), and skips re-forwarding kernel-generated `SIGINT`/`SIGQUIT`. **Cost:** on
-     macOS and unsliced Linux (`NICELY_CGROUP=0`), a double-forked orphan reparented to PID 1 in
-     this one shared-foreground case escapes `ppid`-tree sampling and kill. On sliced Linux, the
+     macOS and unsliced Linux (`NICELY_CGROUP=0`), in this one shared-foreground case: a
+     double-forked orphan reparented to PID 1 escapes `ppid`-tree sampling and kill; when the
+     command leader dies from an external signal, its children have already been reparented, so
+     only the leader is signalled; and if the wrapper itself crashes, the server reclaims the grant
+     but has no process group to stop, so `CMD` runs on ungoverned until it exits. On sliced Linux, the
      cgroup slice still accounts for and kills every process including orphans, and non-TTY CI,
      `moon`, background jobs, and direct foreground TTY runs all keep their own process group.
 

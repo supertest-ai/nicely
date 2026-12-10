@@ -1413,10 +1413,9 @@ finally:
 #[test]
 fn redirected_stderr_cmd_calling_tcsetattr_does_not_stop_on_sigttou() {
     // Minimal PTY repro of `nicely -- python -c 'import readline' 2>/dev/null` (and pytest's
-    // `_readline_workaround` under libedit / python-build-standalone): stderr is redirected away
-    // from the controlling terminal, so `open_owned_tty()` declines foreground transfer, while
-    // `supervise()` still places CMD in a new background process group on the PTY. `stty` calls
-    // `tcsetattr(0, ...)` portably across Linux and macOS, raising SIGTTOU when backgrounded.
+    // `_readline_workaround` under libedit / python-build-standalone) with stderr redirected away
+    // from the controlling terminal. `stty` calls `tcsetattr(0, ...)` portably across Linux and
+    // macOS, raising SIGTTOU if CMD is ever backgrounded.
     let e = Env::new("ttou-redir");
     let (master, slave) = open_pty();
     let drain = PtyDrain::start(master.try_clone().unwrap());
@@ -1454,8 +1453,7 @@ fn redirected_stderr_cmd_calling_tcsetattr_does_not_stop_on_sigttou() {
 fn shared_pgrp_cmd_calling_tcsetattr_does_not_stop_on_sigttou() {
     // Minimal PTY repro of `bash -c 'a && nicely ... && b'` and `timeout N nicely ...`:
     // the wrapper is in the PTY's foreground process group but is not its process-group leader
-    // (`getpgrp() != getpid()`), so `open_owned_tty()` declines foreground transfer while
-    // `supervise()` still moves CMD into a background process group on the PTY.
+    // (`getpgrp() != getpid()`).
     let e = Env::new("ttou-shared-pgrp");
     let (master, slave) = open_pty();
     let drain = PtyDrain::start(master.try_clone().unwrap());

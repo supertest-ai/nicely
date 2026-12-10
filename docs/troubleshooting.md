@@ -220,9 +220,8 @@ Common causes and fixes:
   attribute changes (such as Python `libedit` `import readline` / `pytest` or `stty`). Run it in the
   foreground, or redirect its standard descriptors away from the terminal (for example
   `< /dev/null`).
-- **External `SIGSTOP` (or non-job-control `SIGTSTP`):** An external `SIGSTOP` held longer than
-  30 s now ends the task and releases its grant. Resuming the command with `SIGCONT` within 30 s
-  lets the task continue normally. (Interactive foreground `Ctrl-Z` / `fg` in a job-control shell
+- **External `SIGSTOP` (or non-job-control `SIGTSTP`):** Resume the command with `SIGCONT` within
+  30 s to let the task continue. (Interactive foreground `Ctrl-Z` / `fg` in a job-control shell
   still mirrors stops and resumes without a timeout.)
 
 ### Handoff failed: server binary missing or changed

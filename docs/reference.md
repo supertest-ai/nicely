@@ -257,14 +257,8 @@ enforcement, teardown, and macOS Docker VM budgeting, see
 and [Enforcement by platform](containers.md#enforcement-by-platform).
 
 **Process group, signals, and controlling terminal:** when governing is on, `nicely` normally runs
-`CMD` in its own process group (`setpgid(0, 0)`), transferring controlling-terminal foreground
-ownership when `nicely` is the foreground leader with all three standard descriptors on `/dev/tty`.
-When `nicely` is in the controlling terminal's foreground but cannot transfer foreground (for
-example redirected/piped stdio, `bash -c`, `timeout N nicely …`, or nested `nicely`), `CMD` stays
-in the caller's foreground process group so it is never demoted into a background group on the TTY
-(cost: on macOS and unsliced Linux, a double-forked orphan in that one case escapes `ppid`-tree
-kill and sampling). Without interactive job control, a `SIGTTIN`/`SIGTTOU` stop fails fast and an
-external `SIGSTOP`/`SIGTSTP` held longer than 30 s ends the task and releases its grant. See
+`CMD` in its own process group, or in the caller's when it cannot take the terminal foreground.
+See
 [Enforcement and crash recovery](how-it-works.md#1-enforcement-and-crash-recovery) and
 [Troubleshooting](troubleshooting.md#task-stopped-by-sigttou-sigttin-sigstop-or-sigtstp-exits-145150).
 
