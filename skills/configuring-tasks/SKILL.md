@@ -230,6 +230,25 @@ nicely --provisional --cpus 1..4 --mem 1G --key api:new-suite -- pytest -n {cpus
   `--mem`, `--mem-per-worker`, `--container-mem`, `--container-mem-per-worker`, `--off-cpus`,
   `--key`, `--class`): duplicates exit `64`.
 
+## Benchmarking tasks (`nicely bench`)
+
+To measure a task's scaling knee and `fixed + per_worker` memory envelope across widths, run
+`nicely bench` with `{cpus}` in the command:
+
+```sh
+nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
+```
+
+- Timing validity (`widths[].valid`) and memory validity (`widths[].mem_valid`) are separate:
+  `outside_load` and `unsampled` disqualify timings only, while `failed`, `short_grant`,
+  `nested_clamp`, and `mem_pressure` disqualify both. Runs under 400 ms give no memory evidence.
+- Sweeping 2 or more widths fits `--mem` (`fixed_mb`) and `--mem-per-worker` (`per_worker_mb`) and
+  verifies `fixed_mb + per_worker_mb * w >= peak_mb * 1.25` at every measured width (`mem.checks`).
+  `fixed_only` is emitted only for single-width tasks or flat memory peaks (noted in `notes`).
+- If a ranged sweep has fewer than 2 memory-valid widths or fails a per-width check, `nicely bench`
+  prints the JSON report with `mem.fit = "failed"`, writes per-width rerun advice (`mem.advice`) to
+  stderr, and exits `1`.
+
 ## Re-declare from history
 
 `nicely status --brief` and `nicely top` show running tasks' use against their grant. To re-declare
