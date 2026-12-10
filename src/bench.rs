@@ -476,8 +476,10 @@ pub(crate) fn analyze(
 
     let proposed = Proposed {
         cpus: proposed_cpus,
-        mem: (mem.fixed_mb > 0).then(|| format_size_mb(mem.fixed_mb)),
-        mem_per_worker: (mem.per_worker_mb > 0).then(|| format_size_mb(mem.per_worker_mb)),
+        mem: (mem.fit != MemFitKind::Failed && mem.fixed_mb > 0)
+            .then(|| format_size_mb(mem.fixed_mb)),
+        mem_per_worker: (mem.fit != MemFitKind::Failed && mem.per_worker_mb > 0)
+            .then(|| format_size_mb(mem.per_worker_mb)),
     };
 
     let mut notes = Vec::new();
@@ -604,31 +606,53 @@ fn describe_mem_invalid_width(w: &WidthReport) -> String {
     }
 }
 
-fn format_rerun_advice(rerun_widths: &[usize], repeat: usize, reasons: &[String]) -> String {
-    let mut uniq: Vec<usize> = rerun_widths.to_vec();
+fn format_width_list(widths: &[usize]) -> (&'static str, String) {
+    let mut uniq: Vec<usize> = widths.to_vec();
     uniq.sort_unstable();
     uniq.dedup();
-    let width_list = uniq
+    let list = uniq
         .iter()
         .map(|w| w.to_string())
         .collect::<Vec<_>>()
         .join(",");
     let noun = if uniq.len() == 1 { "width" } else { "widths" };
+    (noun, list)
+}
+
+fn format_rerun_advice(rerun_widths: &[usize], repeat: usize, reasons: &[String]) -> String {
+    let (noun, width_list) = format_width_list(rerun_widths);
     format!(
         "rerun {noun} {width_list} with --repeat {repeat}: {}",
         reasons.join("; ")
     )
 }
 
-/// Upper-envelope memory fit `peak_mb <= fixed + per_worker * w` with history's 25% headroom.
-fn fit_memory(widths: &[WidthReport]) -> (MemReport, Option<String>) {
-    fit_memory_with(widths, fit_upper_envelope)
+fn format_unusable_advice(
+    rerun_widths: &[usize],
+    clamped_widths: &[usize],
+    repeat: usize,
+    reasons: &[String],
+) -> String {
+    match (rerun_widths.is_empty(), clamped_widths.is_empty()) {
+        (false, true) => format_rerun_advice(rerun_widths, repeat, reasons),
+        (true, false) => format!(
+            "bench the unwrapped inner command instead: {}",
+            reasons.join("; ")
+        ),
+        (false, false) => {
+            let (rerun_noun, rerun_list) = format_width_list(rerun_widths);
+            let (clamp_noun, clamp_list) = format_width_list(clamped_widths);
+            format!(
+                "rerun {rerun_noun} {rerun_list} with --repeat {repeat}, and bench the unwrapped inner command for clamped {clamp_noun} {clamp_list}: {}",
+                reasons.join("; ")
+            )
+        }
+        (true, true) => reasons.join("; "),
+    }
 }
 
-fn fit_memory_with<F>(widths: &[WidthReport], fitter: F) -> (MemReport, Option<String>)
-where
-    F: FnOnce(&[(usize, u64)]) -> Option<(f64, f64)>,
-{
+/// Upper-envelope memory fit `peak_mb <= fixed + per_worker * w` with history's 25% headroom.
+fn fit_memory(widths: &[WidthReport]) -> (MemReport, Option<String>) {
     let distinct_widths: BTreeSet<usize> = widths.iter().map(|w| w.width).collect();
     let is_ranged = distinct_widths.len() >= 2;
 
@@ -682,7 +706,7 @@ where
 
     if valid_peaks.len() < 2 {
         let unusable: Vec<&WidthReport> = widths.iter().filter(|w| !w.mem_valid).collect();
-        if unusable.is_empty() {
+        if any_evidence_max.is_none() || unusable.is_empty() {
             let note = if valid_peaks.is_empty() {
                 None
             } else {
@@ -707,7 +731,16 @@ where
             );
         }
 
-        let rerun_widths: Vec<usize> = unusable.iter().map(|w| w.width).collect();
+        let rerun_widths: Vec<usize> = unusable
+            .iter()
+            .filter(|w| w.mem_invalid_reason != Some(InvalidReason::NestedClamp))
+            .map(|w| w.width)
+            .collect();
+        let clamped_widths: Vec<usize> = unusable
+            .iter()
+            .filter(|w| w.mem_invalid_reason == Some(InvalidReason::NestedClamp))
+            .map(|w| w.width)
+            .collect();
         let mut reasons: Vec<String> = unusable
             .iter()
             .map(|w| describe_mem_invalid_width(w))
@@ -721,7 +754,12 @@ where
                 w.width
             ));
         }
-        let advice = format_rerun_advice(&rerun_widths, recommended_repeat(widths), &reasons);
+        let advice = format_unusable_advice(
+            &rerun_widths,
+            &clamped_widths,
+            recommended_repeat(widths),
+            &reasons,
+        );
         return (
             MemReport {
                 fit: MemFitKind::Failed,
@@ -735,25 +773,8 @@ where
         );
     }
 
-    let Some((fixed_raw, per_worker_raw)) = fitter(&valid_peaks) else {
-        let rerun_widths: Vec<usize> = valid_peaks.iter().map(|&(w, _)| w).collect();
-        let reasons: Vec<String> = valid_peaks
-            .iter()
-            .map(|&(w, _)| format!("width {w} could not be fitted"))
-            .collect();
-        let advice = format_rerun_advice(&rerun_widths, recommended_repeat(widths), &reasons);
-        return (
-            MemReport {
-                fit: MemFitKind::Failed,
-                fixed_mb: 0,
-                per_worker_mb: 0,
-                max_peak_mb,
-                checks: Vec::new(),
-                advice: Some(advice),
-            },
-            None,
-        );
-    };
+    let (fixed_raw, per_worker_raw) =
+        fit_upper_envelope(&valid_peaks).expect("valid_peaks has at least two distinct widths");
 
     let (fit, fixed_mb, per_worker_mb, flat_note) = if per_worker_raw > 0.0 {
         (
@@ -791,8 +812,8 @@ where
         return (
             MemReport {
                 fit: MemFitKind::Failed,
-                fixed_mb: 0,
-                per_worker_mb: 0,
+                fixed_mb,
+                per_worker_mb,
                 max_peak_mb,
                 checks,
                 advice: Some(advice),
