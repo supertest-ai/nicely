@@ -26,7 +26,7 @@ Example `config.toml`:
 
 ```toml
 govern = true                                     # wrappers ask the server when NICELY is unset
-serve = "--sched group --feedback --idle-exit 0"  # flags for a server auto-started by a wrapper
+serve = "--idle-exit 0"                           # host flags for auto-started servers (beats NICELY_SERVE_ARGS)
 supervised = true                                 # a supervisor runs `nicely serve --supervised`
 alone_grace_s = 600                               # seconds an oversize job waits before draining
 daemon_cgroups = ["system.slice/docker.service", "system.slice/containerd.service"]  # Linux daemon cgroups summed for telemetry
@@ -46,10 +46,14 @@ daemon_cgroups = ["system.slice/docker.service", "system.slice/containerd.servic
 
 **Server auto-start flags:**
 
-1. If `NICELY_SERVE_ARGS` is set in the environment (even if empty), it is split on whitespace and
-   used as `nicely serve` arguments.
-2. Otherwise, if `serve` is set in `config.toml`, it is split on whitespace and used.
-3. Otherwise, `nicely serve` starts with its built-in defaults.
+1. If `serve` is set in `config.toml` (even if empty), it is split on whitespace and used as
+   `nicely serve` arguments. When `NICELY_SERVE_ARGS` is also set and differs after whitespace
+   splitting, one stderr warning line is printed per server start
+   (`nicely: NICELY_SERVE_ARGS ignored; config.toml serve = wins (<path>)`); identical token lists
+   stay silent.
+2. Otherwise, if `NICELY_SERVE_ARGS` is set in the environment (even if empty), it is split on
+   whitespace and used as a fallback.
+3. Otherwise, `nicely serve` starts with its built-in defaults (`--sched group --feedback --idle-exit 600`).
 
 **Oversize run-alone grace (`alone_grace_s`):**
 
@@ -271,7 +275,7 @@ Wrappers start `nicely serve` automatically when needed, `nicely ensure` starts 
 or you can run it directly (for example in a terminal):
 
 ```sh
-nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] \
+nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--baseline B] \
   [--mem-budget MB] [--alone-grace SECS] [--sched fifo|easy|group] [--charge-rule whole|peak] \
   [--idle-exit SECS] [--status-http ADDR] [--supervised]
 ```
@@ -280,12 +284,13 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 |---|---|---|
 | `--pool N` | Available CPUs | Nominal CPU pool size (must be `>= 1`). |
 | `--reserve R` | `max(pool / 8, 1)` | Extra credit CPUs that `interactive` tasks can borrow above the pool. |
-| `--feedback` | Off | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). |
-| `--queue-aware-growth` | Off | With `--feedback`, add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
-| `--baseline B` | `0.0` | Competing outside cores ignored by `--feedback` as idle machine noise. Measure with `nicely sample`. |
+| `--feedback` | On | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). Accepted explicitly for compatibility and to override an earlier `--no-feedback`. |
+| `--no-feedback` | Off | Disable CPU feedback pool shrinking. Cannot be combined with `--queue-aware-growth` or `--baseline` (exits `64`). |
+| `--queue-aware-growth` | Off | With feedback on (rejected with `--no-feedback`), add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
+| `--baseline B` | `0.0` | Competing outside cores ignored by CPU feedback as idle machine noise (rejected with `--no-feedback`). Measure with `nicely sample`. |
 | `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` under a cgroup v2 `memory.max`; on macOS, switches to `⌊75% × (physical RAM − Docker VM MemTotal)⌋` while a container-memory task is running) | Maximum host memory (MB) the server will reserve across concurrent tasks, also bounded by OS available memory (and any Linux ceiling cgroup's free memory). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime; on macOS, the server logs one warning if the Docker VM's total RAM (`MemTotal`) is at least that explicit budget. |
 | `--alone-grace SECS` | `NICELY_ALONE_GRACE_S`, else `alone_grace_s` in `config.toml`, else `600` | Seconds an oversize job waits without blocking smaller tasks before draining the machine to run alone (`0` drains immediately). |
-| `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
+| `--sched MODE` | `group` | Queue policy: `group` (default, recommended for multi-agent / multi-run machines), `easy`, or `fifo`. |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
 | `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. |
@@ -367,6 +372,9 @@ one-line error (exiting `76`) if the server speaks another protocol.
 - **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 1`). Key fields:
   - `governing`: `{"on": true|false, "from": "env"|"config"|"default"}` — computed by the caller
     (not the server) for the current shell.
+  - `args_source`: where `nicely serve` got its arguments (`"config"`, `"env_fallback"`,
+    `"built_in"`, or `"explicit_argv"`; omitted by older servers, also shown in `nicely top`'s
+    title bar and `/v1/status`).
   - `cpus_nominal`, `cpus_pool`, `cpus_used`: nominal cores, current governed share, and rounded
     committed CPU charge across active tasks and top-level leases.
   - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset (on
@@ -701,7 +709,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | Variable | Read by | Meaning |
 |---|---|---|
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
-| `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated arguments for an auto-started `nicely serve`. Overrides `serve` in `config.toml`. |
+| `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated fallback arguments for an auto-started `nicely serve` when `serve` is absent from `config.toml`. Ignored (with one stderr warning per server start when different after whitespace splitting) if `config.toml` sets `serve =`. |
 | `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`; an invalid value exits `64`). |
 | `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
@@ -720,6 +728,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |
 | `NICELY_OTEL_TRACES_FILE` | Server | Opt-in path (`0600`) for writing OTLP-JSON lines for `engine.step` and `runtime.effect` spans. |
 | `NICELY_HANDOFF` | Wrapper, `status`, `top` | Internal marker set during binary handoff so the target binary does not hand off again; stripped before running `CMD`. |
+| `NICELY_SERVE_ARGS_SOURCE` | Wrapper (autostart), `ensure`, `serve` | Internal marker naming where an auto-started server got its arguments (`config`, `env_fallback`, or `built_in`); stripped before running `CMD`. |
 | `NICELY_PARENT`, `NICELY_PARENT_START` | Wrapper, `run` | Exported by a governed wrapper to `CMD` so nested wrappers and `nicely run` subdivide the parent's grant safely. |
 | `NICELY_CPUS`, `NICELY_WORKERS`, `NICELY_MEM_MB`, `NICELY_GRANTED` | Exported to `CMD` | Granted resources exported to child processes (`NICELY_GRANTED` is set by `nicely run`). |
 | `T3CODE_THREAD_ID` | Wrapper | If set, recorded with the task and run in `top`, `status --json`, and local `events-*.jsonl` (never shipped by the OTel recipe). |

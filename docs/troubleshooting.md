@@ -252,8 +252,8 @@ configuration and how the session is launched if the profile has no effect.
 
 ### The CPU pool shrank unexpectedly (`competing load`)
 
-When `--feedback` is enabled, `nicely` shrinks the governed pool to share the machine with outside
-work (never below half the nominal cores).
+CPU feedback is enabled by default (`--no-feedback` disables it) and shrinks the governed pool to
+share the machine with outside work (never below half the nominal cores).
 
 1. Check `nicely status --brief` or `nicely status --json` (`cpus_pool`, `cpus_nominal`,
    `cpus_outside`, `cpus_competing`).
@@ -264,7 +264,7 @@ work (never below half the nominal cores).
    ```
 
 3. Pass the measured baseline (typically around `median` or `p90`) via `--baseline B` in
-   `config.toml`'s `serve` line or `NICELY_SERVE_ARGS`.
+   `config.toml`'s `serve` line (or `NICELY_SERVE_ARGS` when `serve` is unset).
 4. If you previously measured `--baseline` on `nicely` 0.4.1 or earlier on macOS, measure it again:
    0.4.2+ excludes macOS background/maintenance QoS from competing cores.
 

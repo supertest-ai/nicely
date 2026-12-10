@@ -273,9 +273,9 @@ one unified priority queue and one conserved millicore pool.
 
 | Mode | Recommended for | Behavior |
 |---|---|---|
-| `--sched group` | **Recommended** for multi-agent / multi-run machines | Priority classes + oldest run first + longest expected task first within a run (Graham's LPT) + EASY backfilling + learned width caps. |
+| `--sched group` | **Default** (recommended for multi-agent / multi-run machines) | Priority classes + oldest run first + longest expected task first within a run (Graham's LPT) + EASY backfilling + learned width caps. |
 | `--sched easy` | Single-stream workloads without run grouping | Priority classes + arrival order + EASY backfilling + learned width caps. |
-| `--sched fifo` | Default (simplest behavior) | Priority classes + strict arrival order; stops at the first task that cannot fit; shares free capacity across queued tasks behind it. |
+| `--sched fifo` | Simplest strict-FIFO behavior (opt-in) | Priority classes + strict arrival order; stops at the first task that cannot fit; shares free capacity across queued tasks behind it. |
 
 ### Work-conserving ranges vs rigid tasks
 
@@ -377,7 +377,7 @@ must neither starve forever nor silently block the whole queue from the moment i
 
 ## 4. Machine backstops
 
-- **CPU feedback (`--feedback`):** Measures machine-wide CPU usage outside governed tasks' process
+- **CPU feedback (`--feedback`, on by default; `--no-feedback` disables it):** Measures machine-wide CPU usage outside governed tasks' process
   trees and shrinks the governed pool to `nominal - competing`, never below half the nominal cores
   (`max(pool / 2, 1)`). Changes require hysteresis (`band = 2`, `shrink_dwell = 5` samples,
   `grow_dwell = 15` samples, EMA smoothing) so short spikes do not flap the pool.
