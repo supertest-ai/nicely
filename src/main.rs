@@ -805,7 +805,7 @@ fn main() {
             cfg.sched = options.sched.unwrap_or(SchedMode::Group);
             cfg.charge_rule = options.charge_rule.unwrap_or(ChargeRule::V1Peak);
             cfg.reserve = options.reserve.map_or((pool / 8).max(1), |n| n as usize);
-            cfg.feedback = options.feedback_enabled();
+            cfg.feedback = !options.no_feedback;
             if !cfg.feedback && options.queue_aware_growth {
                 eprintln!(
                     "nicely serve: --queue-aware-growth requires feedback (remove --no-feedback)"
