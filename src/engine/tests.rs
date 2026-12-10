@@ -5975,7 +5975,6 @@ fn host_head_is_not_starved_by_container_backfill_stream_with_and_without_runnin
 
             // Track (conn, finish_mono_ms) for currently running tasks.
             let mut running: Vec<(ConnId, u64)> = Vec::new();
-            let mut next_conn = 10u64;
 
             // Initial blocker running from t=0 to t=10_000 ms.
             let init_conn = ConnId(1);
@@ -6055,8 +6054,7 @@ fn host_head_is_not_starved_by_container_backfill_stream_with_and_without_runnin
                 }
 
                 // Submit a new short container task at `now_ms`.
-                let c_conn = ConnId(next_conn);
-                next_conn += 1;
+                let c_conn = ConnId(9 + step_s);
                 let client_mb = if step_s % 2 == 1 { 512 } else { 0 };
                 let mut c_want =
                     want_frame_mem_and_cmem(1, 1, 0, client_mb, 2_048, PriorityClass::Gate);
