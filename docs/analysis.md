@@ -7,7 +7,7 @@
   start, run start/finish, completed task (including nested tasks), and 10-second machine sample.
   Use this for DuckDB performance analysis, knee discovery, and OpenTelemetry export.
 - **Checkpointed input segments (`inputs-YYYY-MM-DD-<instance>-<seq>.jsonl`, `0600`):** exact wire
-  packets and batches fed into the 0.6.0 pure-step engine, retained for 14 days. Use this for
+  packets and batches fed into the pure-step engine, retained for 14 days. Use this for
   byte-for-byte deterministic offline replay (`nicely replay`).
 
 Event files rotate monthly. Delete old `events-*.jsonl` months when you no longer need them.
@@ -24,7 +24,7 @@ or replay either `inputs-*.jsonl` (exact) or `events-*.jsonl` (approximate) thro
 
 ```mermaid
 flowchart LR
-    server["nicely serve (0.6.0 engine)"] --> events["events-YYYY-MM.jsonl (monthly summary)"]
+    server["nicely serve"] --> events["events-YYYY-MM.jsonl (monthly summary)"]
     server --> inputs["inputs-YYYY-MM-DD-instance-seq.jsonl (0600, 14d)"]
     server -. "optional NICELY_OTEL_TRACES_FILE" .-> spans["OTLP-JSON engine spans (0600)"]
     server -. "optional NICELY_LOG" .-> debug["Live debug event log"]
@@ -55,7 +55,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `task_id` | Optional unique per-task identifier matching `NICELY_TASK_ID`, `--label=nicely.task=<id>`, and `nicely status --json` (`task_id`). Nested tasks carry their parent's `task_id`. Omitted when sent by an older wrapper. Stays local (not shipped by OTel). |
 | `parent` | Nested tasks only: the task label of the wrapper whose grant it ran inside. Absent on top-level tasks. Stays local (not shipped by OTel). |
 | `class` | `interactive`, `gate`, or `background`. |
-| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb`, `mem_cap_mb`, `container_mem_mb`, `container_mem_per_worker_mb`, `container_mem_host_mb`, `container_mem_vm_mb` | The request after task history was applied (`--cpus A..B`, `A..`, or `A..all`, with open-ended ceilings resolved to the machine's available CPUs, at least `A`, plus `--mem-per-worker` / `--mem` with measured history replacing declared memory when available, optional `mem_cap_mb`, the booking ceiling in MB sent via the additive `mem_cap_mb=` `WANT` key for undeclared ranged auto-fits when `2·W < hi`—omitted when uncapped, never enabling a hard kill limit, and staying local until added to the OTel allowlist—declared `--container-mem` (`Cfix`) and `--container-mem-per-worker` (`Cpw`) in MB, `0` when omitted, `container_mem_host_mb`, how much container memory was booked on the host—`C(w_mem)` clamped to `mem_budget_mb` on Linux, `0` on macOS or when undeclared/unrun—and optional `container_mem_vm_mb`, how much container memory was booked against the macOS Docker VM budget, omitted when `0`; all container fields stay local until added to the OTel allowlist). |
+| `cpus_min`, `cpus_max`, `mem_per_worker_mb`, `mem_fixed_mb`, `mem_cap_mb`, `container_mem_mb`, `container_mem_per_worker_mb`, `container_mem_host_mb`, `container_mem_vm_mb` | The request after task history was applied (`--cpus A..B`, `A..`, or `A..all`, with open-ended ceilings resolved to the machine's available CPUs, at least `A`, plus `--mem-per-worker` / `--mem` with measured history raising bookings above any declared floor and never lowering it, optional `mem_cap_mb`, the booking ceiling in MB sent via the additive `mem_cap_mb=` `WANT` key for undeclared ranged auto-fits when `p > 0` and `2·W < hi`—omitted when uncapped, never enabling a hard kill limit, and staying local until added to the OTel allowlist—declared `--container-mem` (`Cfix`) and `--container-mem-per-worker` (`Cpw`) in MB, `0` when omitted, `container_mem_host_mb`, how much container memory was booked on the host—`C(w_mem)` clamped to `mem_budget_mb` on Linux, `0` on macOS or when undeclared/unrun—and optional `container_mem_vm_mb`, how much container memory was booked against the macOS Docker VM budget, omitted when `0`; all container fields stay local until added to the OTel allowlist). |
 | `est_ms`, `est_mem_mb` | History estimates when requested: expected duration in ms (`0` = unknown) and memory estimate in MB (per worker when the sized request has a per-worker term (declared, or fitted for an undeclared ranged task), else whole task; `null` = no history). |
 | `enforce` | `cgroup` (Linux systemd user scope) or `watchdog` (polling on macOS, Linux with `NICELY_CGROUP=0`, or nested tasks). `null` only if omitted by an older wrapper. |
 | `ran` | `true` if granted and started; `false` if the wrapper exited or was killed while queued. |
@@ -68,12 +68,12 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `backfill` | `true` if started ahead of the queue head via EASY backfilling. |
 | `arrival_ms`, `wait_ms`, `wait_by` | Arrival timestamp (epoch ms) and queued wait time (ms), total and split by blocking reason: `cpu`, `cpu_feedback` (waiting because CPU `--feedback` shrank the pool below nominal), `mem`, `container_mem` (waiting on the macOS container VM memory budget), `reservation` (fits in the current room, but held for the head's reservation or no-backfill rule), `backstop` (OS memory-pressure backstop), `priority` (fits in the current room, but held for a higher-class head), `unknown` (before the first scheduling pass), and `parent` (nested task waiting on its parent's grant). |
 | `start_ms`, `duration_ms` | Grant start timestamp (epoch ms) and wall duration holding the grant (ms). `null` when `ran` is `false`. |
-| `peak_mb` | Measured peak memory in MB (`memory.peak` of a Linux task's slice, or its scope, else process-tree `phys_footprint`/RSS). Always an integer on top-level tasks (`0` if unmeasured); `null` on a nested task if no positive whole-MB peak was reported. |
+| `peak_mb` | Measured peak memory in MB (`memory.peak` of a Linux task's slice or scope, or `max(own_slice_peak, max_sample(own_current + twin_current))` when `container_cgroup` is `"rootful-twin"` on `≥ 0.9.3`, else process-tree `phys_footprint`/RSS). Always an integer on top-level tasks (`0` if no peak was observed, including `--unmeasured` tasks when `CMD` itself reports no peak); `null` on a nested task if no positive whole-MB peak was reported. |
 | `container_peak_mb` | Optional (Linux task slices with declared container memory only): mirrors the approximate telemetry-only [`cmb=`](how-it-works.md#memory-learning) value (MB; user-slice `memory.peak` minus client scope peak, or combined own + root-level slice `memory.current` max minus client scope peak for rootful Docker). Omitted on macOS and unsliced Linux. Stays local. |
 | `container_cgroup` | Optional string (`"rootful-twin"`): present when Linux containers were measured through rootful Docker's root-level slice (`/sys/fs/cgroup/nicely_<pid>.slice`); omitted otherwise. See [Governing Containers](containers.md#container-environment-variables-nicely_container_args-nicely_cgroup_parent). Stays local (not shipped by OTel). |
 | `container_left_running` | Optional boolean (`true` only): present when a task's rootful Docker containers were still running in `/sys/fs/cgroup/nicely_<pid>.slice` after the wrapped command exited (the wrapper prints their container IDs to stderr without stopping the system slice; see [Governing Containers](containers.md#6-reap-containers-on-runner-crash-where-nicely-does-not-stop-them)). Omitted when false. Stays local (not shipped by OTel). |
 | `daemon_peak_mb`, `daemon_shared`, `daemon_base_mb` | Optional (Linux `--unmeasured` tasks when a `docker.service` cgroup is readable; sampled only while an `--unmeasured` task is running): maximum positive MB delta of Docker daemon `memory.current`, maximum concurrent `--unmeasured` tasks (`1` = single-task attribution, `> 1` = upper bound), and baseline daemon `memory.current` at the first sample in the task's window (or prior tick if another `--unmeasured` task was already running). Mirrors [`dmb=` and `dsh=`](how-it-works.md#memory-learning). Telemetry-only and [not a sizing signal](containers.md#what-is-not-covered-and-known-gaps); omitted on macOS or when no daemon cgroup is readable. Stay local. |
-| `cpu_ms`, `peak_mc` | Task tree user + system CPU time in ms (`cpu.stat` of a Linux task's slice or scope, else process tree including reaped children) and measured 1-second peak CPU in millicores (`peak_mc`). `cpu_ms / duration_ms` is average cores used. `null` when not measured. |
+| `cpu_ms`, `peak_mc` | Task tree user + system CPU time in ms (`cpu.stat` of a Linux task's slice or scope, summing both the user slice and root-level slice when `container_cgroup` is `"rootful-twin"` on `≥ 0.9.3`, else process tree including reaped children) and measured 1-second peak CPU in millicores (`peak_mc`). `cpu_ms / duration_ms` is average cores used. `null` when not measured. |
 | `throttled_usec` | Optional (Linux cgroup slice/scope runs only): cumulative `throttled_usec` from `cpu.stat`. Absent on macOS and non-cgroup runs. Stays local (not shipped by OTel). |
 | `exit` | Command exit code (`128 + signal` if killed by a signal); `null` if the wrapper vanished without reporting. |
 | `oom` | `true` if killed for exceeding its memory cap. |
@@ -193,13 +193,18 @@ CREATE VIEW ev AS
 SELECT * FROM read_json_auto('~/.local/state/nicely/events-*.jsonl', union_by_name = true,
                             sample_size = -1)
 UNION ALL BY NAME
-SELECT NULL::DOUBLE AS cores_yielding WHERE false;
+SELECT NULL::DOUBLE AS cores_yielding,
+       NULL::BIGINT AS container_mem_host_mb,
+       NULL::BOOLEAN AS mem_cap_bound,
+       NULL::VARCHAR AS container_cgroup
+WHERE false;
 ```
 
 A column that is `null` on every line so far is typed `JSON`; the casts below (`::INT`, `::DOUBLE`)
 keep the queries working from day one. `sample_size = -1` scans every line so fields introduced
-mid-month after an upgrade are still discovered, and the `UNION ALL BY NAME` declares
-`cores_yielding` (added after 0.4.1) so older logs read it as `NULL`.
+mid-month after an upgrade are still discovered, and the `UNION ALL BY NAME` declares optional
+newer fields (`cores_yielding`, `container_mem_host_mb`, `mem_cap_bound`, `container_cgroup`) so
+older logs read them as `NULL`.
 
 ### 1. The knee per task: width against duration
 
@@ -229,24 +234,37 @@ Use the resulting knee as the ceiling of `--cpus A..KNEE`.
 ### 2. Memory: estimate and grant against what was used
 
 ```sql
+WITH booked AS (
+  SELECT task,
+         peak_mb,
+         mem_mb + coalesce(container_mem_host_mb, 0) AS host_booked_mb,
+         coalesce(mem_cap_bound, false) AS mem_cap_bound,
+         container_cgroup,
+         oom
+  FROM ev
+  WHERE kind = 'task' AND ran
+    AND (mem_mb + coalesce(container_mem_host_mb, 0)) > 0
+)
 SELECT task, count(*) AS runs,
        round(median(peak_mb)) AS peak_mb,
-       round(median(mem_mb)) AS granted_mb,
-       round(median(peak_mb / mem_mb), 2) AS used_of_grant,
-       round(max(peak_mb / mem_mb), 2) AS worst,
-       round(median(peak_mb / CASE WHEN mem_per_worker_mb > 0
-                                   THEN est_mem_mb::DOUBLE * width
-                                   ELSE est_mem_mb::DOUBLE END), 2) AS actual_over_estimate,
+       round(median(host_booked_mb)) AS booked_mb,
+       round(median(peak_mb::DOUBLE / host_booked_mb), 2) AS used_of_grant,
+       round(max(peak_mb::DOUBLE / host_booked_mb), 2) AS worst,
+       count(*) FILTER (WHERE mem_cap_bound) AS cap_bound,
+       string_agg(DISTINCT container_cgroup, ',') AS container_cgroup,
        count(*) FILTER (WHERE oom) AS oom_kills
-FROM ev
-WHERE kind = 'task' AND ran AND mem_mb > 0
+FROM booked
 GROUP BY task
 ORDER BY used_of_grant;
 ```
 
-A low `used_of_grant` means reserved memory sits unused, reducing concurrency. Any `oom_kills`, or a
-`worst` approaching the cap (`max(1.5× grant, grant + 256 MB)`), means the 25% history margin is
-thin for that task.
+Comparing `peak_mb` against total host booking `mem_mb + coalesce(container_mem_host_mb, 0)` keeps
+sliced-Linux container tasks accurate (their `peak_mb` is whole-group while `mem_mb` is
+client-only). A low `used_of_grant` means reserved memory sits unused, reducing concurrency. Any
+`oom_kills`, or a `worst` approaching the cap (`max(floor(1.5 × grant), grant + 256 MB)`), means the
+25% history margin is thin for that task. Nonzero `cap_bound` flags undeclared ranged auto-fits that
+ran wider than `2·W` at `mem_cap_mb`, and `container_cgroup = 'rootful-twin'` confirms rootful
+Docker container measurement.
 
 ### 3. CPU: cores used against cores granted
 
@@ -320,14 +338,22 @@ so pin that version and run `tests/otel/check.py` before upgrading.
 ### Privacy and allowlist guarantees
 
 Every attribute is strictly allowlisted by exact key and checked for its documented type or value,
-so plain labels cannot leak through unexpected fields:
+so plain labels cannot leak through unexpected fields. Every field marked "Stays local" / omitted by
+OTel in the tables above is stripped by [`docs/otel/collector.yaml`](otel/collector.yaml):
 
-- **`task`:** ships the documented fields **except** `thread`, `parent`, `decision`, and `model`
-  (all four stay local).
+- **`task`:** ships the documented fields **except** the local-only fields: labels and decision
+  debug (`thread`, `parent`, `task_id`, `decision`, `model`), undeclared auto-fit cap (`mem_cap_mb`,
+  `mem_cap_bound`), container booking and telemetry (`container_mem_mb`,
+  `container_mem_per_worker_mb`, `container_mem_host_mb`, `container_mem_vm_mb`,
+  `container_peak_mb`, `container_cgroup`, `container_left_running`), Linux CPU throttling
+  (`throttled_usec`), and Linux daemon telemetry (`daemon_peak_mb`, `daemon_shared`,
+  `daemon_base_mb`).
 - **`run_start` and `run_finish`:** ship the documented fields **except** `thread`.
-- **`sample`:** ships all documented fields.
-- **`server_start`:** ships all documented fields (`version` must match semver
-  `X.Y.Z[-(alpha|beta|rc).N]`).
+- **`sample`:** ships the documented fields **except** the local-only replay helpers
+  (`mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb`) and macOS container VM fields
+  (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`).
+- **`server_start`:** ships the documented fields (`version` must match semver
+  `X.Y.Z[-(alpha|beta|rc).N]`) **except** `supervised`, `mem_ceiling_cgroup`, and `mem_ceiling_mb`.
 - **Unknown kinds:** sent as `kind: "other"` with only `t`.
 - **Type & enum checks:** numbers are kept only as numbers, booleans only as booleans, enums
   (`class`, `enforce`, `pressure`, `cap_reason`, `backfill_kind`, `charge_rule`, `pool_reason`,
