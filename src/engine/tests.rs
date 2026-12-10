@@ -2839,9 +2839,9 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
     assert_eq!(s.world.reserved_mem_mb(), 0);
     assert_eq!(s.world.reserved_container_mem_mb(), 5_000);
 
-    // VM shrinks to 4096 MB (3072 MB VM budget) on a sample: active host budget rises to
-    // floor(0.75 * (16000 - 4096)) = 8928 MB, and container_mem_debt_mb books the 1928 MB
-    // overshoot while both tasks keep running.
+    // VM shrinks to 4096 MB (3072 MB container budget) on a sample: host budget while container
+    // tasks run rises to floor(0.75 * (16000 - 4096)) = 8928 MB, and container_mem_debt_mb books
+    // the 1928 MB overshoot while both tasks keep running.
     let tick0 = send(&mut s, &mut seq, WireKind::Tick);
     let op = tick0
         .iter()
@@ -5424,8 +5424,8 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
 
     // 1. Lone --unmeasured task T1 + concurrent measured task M1.
     //    First sample while T1 runs establishes base=200; daemon rises to 550 (+350), then drops
-    //    to 400 (+200). T1 gets DAEMON dmb=350 dsh=1 on DONE and records daemon_base_mb=200,
-    //    daemon_peak_mb=350, daemon_shared=1. M1 (measured) gets NO daemon telemetry.
+    //    to 400 (+200). T1 gets DaemonStats (peak_mb=350, shared=1) on DONE and records
+    //    daemon_base_mb=200, daemon_peak_mb=350, daemon_shared=1. M1 (measured) gets NO telemetry.
     request(&mut s, &mut seq, ConnId(1), None, want_unmeasured());
     sample_daemon(&mut s, &mut seq, true, Some(200));
     sample_daemon(&mut s, &mut seq, true, Some(550));
@@ -5548,7 +5548,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
     // 3. Once no --unmeasured tasks remain, daemon cgroup sampling turns off again.
     sample_daemon(&mut s, &mut seq, false, Some(900));
 
-    // 4. When daemon cgroup is absent (macOS / no docker.service), tokens/fields are absent.
+    // 4. When daemon cgroup is absent (macOS / no docker.service), DaemonStats and daemon_* fields are absent.
     request(&mut s, &mut seq, ConnId(5), None, want_unmeasured());
     sample_daemon(&mut s, &mut seq, true, None);
     let e_done5 = send(
@@ -5585,7 +5585,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
 
 #[test]
 fn macos_never_running_container_task_keeps_full_default_budget_with_and_without_vm() {
-    // 36 GiB Mac -> default budget = 27648 MB (same as 0.8.22).
+    // 36 GiB Mac -> full default host budget = floor(0.75 * 36864) = 27648 MB.
     // With no container-memory task booked, host tasks keep the full default budget whether the
     // Docker VM is absent, 8 GiB, or 28 GiB.
     let phys_mb = 36_864;
@@ -5632,9 +5632,9 @@ fn macos_never_running_container_task_keeps_full_default_budget_with_and_without
 
 #[test]
 fn macos_host_budget_switches_while_container_task_booked_and_returns_after() {
-    // 36 GiB Mac (36864 MB, base default budget 27648 MB):
-    // - 8 GiB VM (8192 MB) -> active-container host budget = floor(0.75 * (36864 - 8192)) = 21504 MB
-    // - 28 GiB VM (28672 MB) -> active-container host budget = floor(0.75 * (36864 - 28672)) = 6144 MB
+    // 36 GiB Mac (36864 MB, idle default host budget 27648 MB):
+    // - 8 GiB VM (8192 MB) -> host budget while a container task runs = floor(0.75 * (36864 - 8192)) = 21504 MB
+    // - 28 GiB VM (28672 MB) -> host budget while a container task runs = floor(0.75 * (36864 - 28672)) = 6144 MB
     let phys_mb = 36_864;
     let base_budget = crate::engine::types::default_mem_budget_mb(phys_mb, None, None);
 

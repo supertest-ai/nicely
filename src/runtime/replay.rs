@@ -1082,8 +1082,9 @@ mod tests {
             run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
         assert!(report.deterministic);
         assert!(report.invariant_violations.is_empty(), "{report:?}");
-        // Host budget drops to 16000 - 8192 = 7808 MB when VM appears; task `a` books client 7000
-        // on host (cmem_host=0) and 2000 on VM (cmem_vm=2000), fitting without oversize clamping.
+        // With mem_budget_mb=16000 (inferred phys=21334) and V=8192, active host budget is
+        // floor(0.75 * (21334 - 8192)) = 9856 MB while a container task runs; task `a` books client
+        // 7000 on host (cmem_host=0) and 2000 on VM (cmem_vm=2000), fitting without oversize clamping.
         assert!(
             effects.iter().any(|ef| matches!(
                 ef,
@@ -1097,10 +1098,10 @@ mod tests {
                     ..
                 }
             )),
-            "expected client 7000 MB on host and 2000 MB on VM under 7808 MB host budget: {effects:?}"
+            "expected client 7000 MB on host and 2000 MB on VM under 9856 MB active host budget: {effects:?}"
         );
         // Task `b` carries container_mem_per_worker_mb=600 through events conversion and books
-        // client(8)=1000 MB on host and C(8)=300+600*8=5100 MB on VM (fits 6144 MB VM and 7808 MB host).
+        // client(8)=1000 MB on host and C(8)=300+600*8=5100 MB on VM (fits 6144 MB VM and 9856 MB host).
         assert!(
             packets.iter().any(|p| matches!(
                 &p.kind,
@@ -1133,9 +1134,9 @@ mod tests {
 
     #[test]
     fn events_jsonl_replay_starting_from_sample_does_not_double_subtract_vm() {
-        // 1. Sample-first log carrying additive `mem_budget_base_mb` (as emitted after month
-        //    rotation while a container task is active): replay restores the base budget instead
-        //    of deducting the VM a second time.
+        // 1. Log starting with a `sample` record (no `server_start`, as in a new monthly events
+        //    file rotated while a container task is active) carrying `mem_budget_base_mb`: replay
+        //    restores the base budget instead of reducing it for the VM a second time.
         let dir = tempfile::tempdir().unwrap();
         let ev_with_base = dir.path().join("events-with-base.jsonl");
         let lines = [
@@ -1191,7 +1192,8 @@ mod tests {
             "expected h1 to be granted normally under 21504 MB budget without double-subtraction: {effects:?}"
         );
 
-        // 2. Legacy sample-first log without `mem_budget_base_mb`: must not subtract V a second time.
+        // 2. Legacy log starting with a `sample` record without `mem_budget_base_mb`: must not
+        //    subtract the container VM memory a second time.
         let ev_legacy = dir.path().join("events-legacy-sample.jsonl");
         let legacy_lines = [
             serde_json::json!({

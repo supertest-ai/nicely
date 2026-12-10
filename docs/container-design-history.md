@@ -83,20 +83,20 @@ Trying to govern all three from one repository configuration creates six conflic
 
 - **What it was:** Designing how `nicely serve` on macOS should coordinate the host memory budget
   with the Docker Linux VM's memory budget:
-  - *Always-on host subtraction (Option A / B context):* An early design subtracted the Docker VM's
+  - *Always-on host subtraction:* An early design subtracted the Docker VM's
     `MemTotal` (`V`) from the default host `--mem-budget` continuously whenever the VM was up.
   - *Option C — "book what is declared" (`v0.8.14`):* Keep the default host `--mem-budget` unchanged
     at `75%` of host RAM on every OS, probe `docker info --format '{{.MemTotal}} {{.OSType}}'`
     lazily only when the first container-memory task arrives, set the VM budget to `75%` of `V`, and
     book each container-memory task against **both** budgets (`client(w) + C(w)` on host, `C(w)` on
     VM).
-  - *On-demand single-counted partitioning (shipped):* Keep the lazy probe, book container memory
-    `C(w)` against the VM budget only (`cmem_host = 0`) and `client(w)` against the host budget,
-    keep the default host budget at `75%` of host RAM whenever no container-memory task is booked
-    (`cmem_vm = 0`), and switch the default host budget to `⌊0.75 × (host_RAM − V)⌋` only while at
-    least one container-memory task is booked against an active VM (returning to `75%` of host RAM
-    when the last container task is released; explicit `--mem-budget` stays as declared, with one
-    warning when `V ≥` that budget).
+  - *On-demand single-counted partitioning (shipped):* Keep the lazy probe, reserve declared
+    container memory against the VM budget only (`cmem_host = 0`), and reserve `CMD`'s client memory
+    against the host budget. While no container-memory task is running, the default host budget
+    stays at `75%` of host RAM. While at least one container-memory task runs against an active VM,
+    the default host budget switches to `⌊0.75 × (host_RAM − V)⌋` and returns to `75%` of host RAM
+    when the last container task finishes. An explicit `--mem-budget` stays as declared, with one
+    warning when `V ≥` that budget.
 - **What was learned:**
   - Dynamic-memory VMs (such as OrbStack and Docker Desktop with Resource Saver) report a configured
     **ceiling** in `docker info`'s `MemTotal`, not live host RAM consumption. Subtracting `V` from
@@ -106,10 +106,10 @@ Trying to govern all three from one repository configuration creates six conflic
   - Option C protected idle machines but double-counted `C(w)` against both host and VM budgets,
     under-utilizing macOS hosts and making VM-only oversize tasks wait on host `mem_avail_mb` for
     memory already inside the VM.
-  - Switching to `⌊0.75 × (host_RAM − V)⌋` only while a container-memory task is booked preserves
-    full host capacity whenever no container task runs (with live VM RSS reflected once via
-    `mem_avail`), prevents double-counting while container tasks run, and keeps host concurrency
-    non-zero for large VMs (reaching `0` only when `V ≥ host_RAM`).
+  - Switching to `⌊0.75 × (host_RAM − V)⌋` only while a container-memory task runs keeps full host
+    capacity whenever no container task is active, with live VM RSS still reflected once via OS
+    `mem_avail`. It also eliminates double-counting while container tasks run and keeps host
+    concurrency non-zero for large VMs, reaching `0` only when `V ≥ host_RAM`.
 - **Status:** On-demand single-counted partitioning shipped, replacing Option C's double-booking.
 
 ### e. Fixed `--container-mem` (`v0.8.14`, `v0.8.16`, `v0.8.19`, `v0.8.20`)
@@ -199,9 +199,10 @@ recorded in `nicely`'s source or ADRs):
   figures rather than measured usage (reported by a client: over six hours on one build host, `55%`
   of booked memory went unused, mostly from build stand-ins, while build work ran across `22`–`30`
   cores outside any CPU limit). On Linux, `nicely serve` now records telemetry-only `docker.service`
-  cgroup deltas (`dmb=`/`dsh=`, `daemon_*` event fields) while `--unmeasured` tasks run, alongside
-  approximate sliced-Linux container peak telemetry (`cmb=` / `container_peak_mb`), but sizing and
-  admission do not read those telemetry fields yet.
+  cgroup deltas (history tokens `dmb=` for daemon peak delta and `dsh=` for concurrent `--unmeasured`
+  tasks, plus `daemon_*` event fields) while `--unmeasured` tasks run, alongside approximate
+  sliced-Linux container peak telemetry (`cmb=` / `container_peak_mb`), but sizing and admission do
+  not read those telemetry fields yet.
 
 ### What would close each gap
 

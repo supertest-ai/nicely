@@ -656,8 +656,8 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
     let script_dir = tempfile::tempdir().unwrap();
     let probe_marker = script_dir.path().join("probe-ran");
     // 4 GiB Linux VM -> container budget = 3/4 * 4096 = 3072 MB.
-    // Default host budget on 16000 MB machine is 3/4 * 16000 = 12000 MB before probe,
-    // and drops once by VM RAM to 12000 - 4096 = 7904 MB once the VM is discovered.
+    // Default host budget on 16000 MB machine is 3/4 * 16000 = 12000 MB while no container task is
+    // booked, and switches to floor(0.75 * (16000 - 4096)) = 8928 MB while a container task runs.
     let fake_docker = write_fake_docker(
         script_dir.path(),
         &format!(
@@ -713,9 +713,9 @@ fn container_mem_probe_is_lazy_and_vm_host_books_vm_only_and_deducts_vm_from_hos
     assert!(sample0.get("container_budget_mb").is_none(), "{sample0}");
     assert!(sample0.get("container_reserved_mb").is_none(), "{sample0}");
 
-    // First --container-mem task triggers the probe, activates the VM budget, deducts VM RAM from
-    // the default host budget (12000 - 4096 = 7904 MB), and books ONLY client (500 MB) on host and
-    // container (2048 MB) on VM.
+    // First --container-mem task triggers the probe, activates the VM budget, switches the default
+    // host budget to floor(0.75 * (16000 - 4096)) = 8928 MB while running, and books ONLY client
+    // (500 MB) on host and container (2048 MB) on VM.
     let first = e
         .nicely(&[
             "--cpus",

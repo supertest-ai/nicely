@@ -2819,8 +2819,8 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
             panic!("expected `cmb=<MB>` token on sliced --container-mem history line: {line:?}")
         });
 
-    // Task event peak_mb keeps the slice peak (client + sibling >= 170 MB) and mirrors cmb= as
-    // container_peak_mb.
+    // Task event peak_mb keeps the slice peak (client + sibling >= 170 MB) and mirrors the
+    // history `cmb=` (approximate container peak memory) token as `container_peak_mb`.
     let (event_peak_mb, event_container_peak_mb) = until("task event for cmem-slice-scope", || {
         for f in fs::read_dir(e.dir.join("nicely"))
             .into_iter()

@@ -43,9 +43,11 @@ C(w) = Cfix + Cpw · w
 
 - **Linux (shared host kernel):** Host booking is `client(w) + C(w)`.
 - **macOS (Docker VM):** Host booking is `client(w)` only; `C(w)` books against the VM budget when
-  a Docker VM is reachable, while the VM's `MemTotal` is subtracted once from the default host
-  `--mem-budget` (an explicit `--mem-budget` stays fixed). When the VM is down or cold, only
-  `client(w)` is booked on the host.
+  a Docker VM is reachable. The default host `--mem-budget` stays at `75%` of host RAM when no
+  container-memory task is booked and switches to `⌊75% × (host_RAM − V)⌋` while at least one
+  container-memory task is booked against an active VM of size `V` (see
+  [macOS VM budget](#lazy-docker-vm-probe-and-vm-budget-macos); an explicit `--mem-budget` stays
+  fixed). When the VM is down or cold, only `client(w)` is booked on the host.
 
 `C(w)` acts as a floor at every width `1..=hi`:
 
@@ -165,8 +167,8 @@ arrives.
   budget is `⌊75% × V⌋` (leaving `25%` for `dockerd`, the VM kernel, and page cache), and
   container-memory tasks book `client(w)` on the host and `C(w)` on the VM budget only. When no
   container-memory task is booked (`cmem_vm = 0`), the default host `--mem-budget` stays at `75%` of
-  host RAM (any live VM RSS lowers `mem_avail` on the live side of `min`, so idle dynamic VMs such
-  as OrbStack or Docker Desktop with Resource Saver cost no host budget). While at least one
+  host RAM (any live VM RSS still lowers OS `mem_avail`, so idle dynamic VMs such as OrbStack or
+  Docker Desktop with Resource Saver cost no host budget). While at least one
   container-memory task is booked (`cmem_vm > 0`), the default host budget switches to
   `⌊75% × (host_RAM − V)⌋` (reaching `0` only when `V ≥ host_RAM`), and returns to `75% × host_RAM`
   once the last container-memory task is released. Any overshoot of already-running host tasks at

@@ -107,7 +107,8 @@ plus a leading `failed` marker when the run exited nonzero or on a signal. The t
 are ignored by memory sizing and omitted when unavailable.
 
 In this section, **`CMD`** is the wrapped command, a **client-only peak** is `CMD`'s own memory
-without its containers, a **marked** entry is a history line ending in `client_only`, and the
+without its containers, a **marked** entry is a history line carrying the `client_only` token
+(which precedes any optional telemetry tokens such as `cmb=`), and the
 **upper envelope** is the highest measured peak at each distinct worker width.
 
 ### Memory learning
@@ -154,8 +155,9 @@ without its containers, a **marked** entry is a history line ending in `client_o
     without a slice), it is `CMD`'s process-tree peak. Fitting, floors, and kill settlement match
     only entries with the same `client_only` marking as the request:
     - A container-memory request (`Cfix > 0` or `Cpw > 0`) sizes `CMD`'s memory (`client(w)`) from
-      marked entries only, ignoring prior unmarked entries so learned client memory never includes
-      containers while the server adds `C(w) = Cfix + Cpw·w` separately instead of double-counting.
+      marked entries only and ignores prior unmarked entries. That keeps container memory out of
+      learned client memory, so the server can add `C(w) = Cfix + Cpw·w` separately without
+      double-counting.
     - Requests without container memory ignore marked entries so undeclared containers still count via
       history.
     - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
@@ -365,9 +367,10 @@ must neither starve forever nor silently block the whole queue from the moment i
       missing `docker`, unparseable output) switch the VM budget off only after 3 consecutive failed
       refreshes.
     - **When no container-memory task is booked (`cmem_vm = 0`):** The host budget stays at the full
-      default (`75%` of physical RAM, or an explicit `--mem-budget`). The VM's live RSS lowers
-      `mem_avail` on the live side of `min(host_budget − reserved, mem_avail)`, so a Mac that never
-      runs a container-memory task (or whose dynamic-memory VM is idle) keeps its full host budget.
+      default (`75%` of physical RAM, or an explicit `--mem-budget`). Free memory is
+      `min(host_budget − reserved_mem, mem_avail)`, so the VM's live RSS still lowers OS `mem_avail`
+      directly while a Mac that never runs a container-memory task (or whose dynamic-memory VM is
+      idle) keeps its full host budget.
     - **While at least one container-memory task is booked (`cmem_vm > 0`) and a VM of size `V`
       (`MemTotal`) is active:**
       - Without an explicit `--mem-budget`, the default host budget switches to `⌊0.75 × (physical_RAM

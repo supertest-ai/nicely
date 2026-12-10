@@ -204,6 +204,8 @@ pub struct SampleRecord {
     pub cores_yielding: f64,
     pub cores_competing_ema: f64,
     pub mem_budget_mb: usize,
+    /// Unadjusted base host memory budget (`config.mem_budget_mb`), emitted only when a container
+    /// VM is present so logs that begin with a `sample` record can reconstruct the base budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_budget_base_mb: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -314,7 +314,7 @@ pub struct EngineConfig {
     pub baseline: f64,
     pub mem_budget_mb: usize,
     /// Physical host RAM (MB) when known at server start; used with the default budget fraction to
-    /// compute `floor(fraction * (physical - V))` while a macOS container-memory task is booked.
+    /// compute `floor(3/4 * (physical - vm_mem_mb))` while a macOS container-memory task is booked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_phys_mb: Option<usize>,
     /// True when `--mem-budget` was passed explicitly (stays fixed even when a macOS container
