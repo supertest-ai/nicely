@@ -1378,4 +1378,54 @@ mod tests {
             "uncapped Want serialization must omit mem_cap: {reserialized}"
         );
     }
+
+    #[test]
+    fn replay_reads_old_fifo_no_feedback_logs_without_args_source_unaffected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-old-defaults.jsonl");
+        let lines = [
+            serde_json::json!({
+                "t": 1_700_000_000_000u64, "kind": "server_start",
+                "version": "0.9.5", "protocol": 1, "pid": 42,
+                "sched": "fifo", "charge_rule": "v1_peak", "feedback": false,
+                "reserve": 1, "baseline": 0.0, "mem_budget_mb": 16_000,
+                "cpus_nominal": 8, "cpus_pool": 8, "pool_reason": "nominal",
+                "governed_share_floor": 4, "idle_exit_s": 600,
+                "shrink_dwell": 5, "grow_dwell": 15, "band": 2, "ema_alpha": 0.095
+            }),
+            serde_json::json!({
+                "t": 1_700_000_001_000u64, "kind": "sample",
+                "cpus_nominal": 8, "cpus_pool": 8, "mem_budget_mb": 16_000,
+                "mem_avail_mb": 16_000, "mem_backstop": false, "load1": 0.1, "pressure": "normal"
+            }),
+            serde_json::json!({
+                "t": 1_700_000_004_000u64, "kind": "task",
+                "run": "r", "task": "old_fifo_task", "group": "g1", "class": "gate",
+                "cpus_min": 1, "cpus_max": 4, "mem_per_worker_mb": 0, "mem_fixed_mb": 500,
+                "width": 4, "wait_ms": 0, "duration_ms": 2_000, "start_ms": 1_700_000_002_000u64,
+                "est_ms": 2_000, "cpu_ms": 4_000, "exit": 0, "peak_mb": 200
+            }),
+        ];
+        std::fs::write(
+            &ev_path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        let (header, packets, truth) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        assert_eq!(header.config.sched, SchedMode::Fifo);
+        assert!(!header.config.feedback);
+
+        let (_effects, report) =
+            run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
+        assert!(report.deterministic);
+        assert!(report.invariant_violations.is_empty(), "{report:?}");
+
+        // Legacy EngineConfig JSON without `args_source` still deserializes cleanly.
+        let mut cfg_val = serde_json::to_value(&header.config).unwrap();
+        cfg_val.as_object_mut().unwrap().remove("args_source");
+        let parsed: EngineConfig = serde_json::from_value(cfg_val).unwrap();
+        assert_eq!(parsed.sched, SchedMode::Fifo);
+        assert!(!parsed.feedback);
+    }
 }
