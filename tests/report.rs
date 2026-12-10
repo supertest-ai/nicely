@@ -583,3 +583,690 @@ fn handles_pre45_task_without_start_ms_or_ran_and_escapes_crafted_csv_causes() {
         lines[2]
     );
 }
+
+fn synth_server_start(t: u64, daemon_cgroups: Option<&[&str]>) -> String {
+    let mut obj = serde_json::json!({
+        "kind": "server_start",
+        "t": t,
+        "version": "0.9.6",
+        "protocol": 1,
+        "pid": 100,
+        "sched": "group",
+        "charge_rule": "v1_peak",
+        "feedback": true,
+        "reserve": 1,
+        "baseline": 0.0,
+        "mem_budget_mb": 18432,
+        "cpus_nominal": 32,
+        "cpus_pool": 32,
+        "pool_reason": "nominal",
+        "governed_share_floor": 16,
+        "idle_exit_s": 300,
+        "shrink_dwell": 5,
+        "grow_dwell": 15,
+        "band": 2,
+        "ema_alpha": 0.095
+    });
+    if let Some(cgs) = daemon_cgroups {
+        obj["daemon_cgroups"] = serde_json::json!(cgs);
+    }
+    obj.to_string()
+}
+
+fn synth_sample(t: u64, queued: usize) -> String {
+    serde_json::json!({
+        "kind": "sample",
+        "t": t,
+        "cpus_nominal": 32,
+        "cpus_pool": 32,
+        "cpus_granted": 16,
+        "pool_target": 32,
+        "pool_reason": "nominal",
+        "pool_dwell": 0,
+        "cores_busy": 8.0,
+        "cores_ours": 8.0,
+        "cores_outside": 0.0,
+        "cores_yielding": 0.0,
+        "cores_competing_ema": 0.0,
+        "mem_budget_mb": 18432,
+        "mem_reserved_mb": 8192,
+        "mem_avail_mb": 12000,
+        "load1": 4.0,
+        "psi_cpu_pct": 0.0,
+        "pressure": "psi 0.00%",
+        "mem_backstop": false,
+        "running": 2,
+        "queued": queued
+    })
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synth_task(
+    task: &str,
+    start_ms: u64,
+    dur_ms: u64,
+    cpus_min: usize,
+    cpus_max: usize,
+    width: usize,
+    mem_fixed_mb: usize,
+    peak_mb: u64,
+    cpu_ms: u64,
+    peak_mc: Option<u64>,
+    throttled_usec: Option<u64>,
+    exit: i32,
+    oom: bool,
+    unmeasured: Option<bool>,
+    daemon_anon_peak_mb: Option<u64>,
+    daemon_shared: Option<usize>,
+) -> String {
+    let mut obj = serde_json::json!({
+        "kind": "task",
+        "t": start_ms + dur_ms,
+        "run": "main",
+        "task": task,
+        "thread": null,
+        "group": "g1",
+        "class": "gate",
+        "cpus_min": cpus_min,
+        "cpus_max": cpus_max,
+        "mem_per_worker_mb": 0,
+        "mem_fixed_mb": mem_fixed_mb,
+        "est_ms": 0,
+        "est_mem_mb": null,
+        "enforce": "cgroup",
+        "ran": true,
+        "width": width,
+        "mem_mb": mem_fixed_mb,
+        "backfill": false,
+        "backfill_kind": null,
+        "head_reserved_ms": null,
+        "arrival_ms": start_ms,
+        "wait_ms": 0,
+        "wait_by": {},
+        "start_ms": start_ms,
+        "duration_ms": dur_ms,
+        "peak_mb": peak_mb,
+        "cpu_ms": cpu_ms,
+        "peak_mc": peak_mc,
+        "exit": exit,
+        "oom": oom,
+        "clean": true,
+        "reclaimed": false
+    });
+    if let Some(tu) = throttled_usec {
+        obj["throttled_usec"] = serde_json::json!(tu);
+    }
+    if let Some(u) = unmeasured {
+        obj["unmeasured"] = serde_json::json!(u);
+    }
+    if let Some(danon) = daemon_anon_peak_mb {
+        obj["daemon_anon_peak_mb"] = serde_json::json!(danon);
+    }
+    if let Some(dsh) = daemon_shared {
+        obj["daemon_shared"] = serde_json::json!(dsh);
+    }
+    obj.to_string()
+}
+
+#[test]
+fn report_tasks_full_synthetic_regression() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("events-tasks.jsonl");
+
+    // 2026-12-08T00:00:00Z = 1796688000000 ms; 2026-12-09T00:00:00Z = +86_400_000 ms.
+    let day8: u64 = 1_796_688_000_000;
+    let day9: u64 = day8 + 86_400_000;
+    let mut lines: Vec<String> = Vec::new();
+
+    lines.push(synth_server_start(
+        day8,
+        Some(&[
+            "system.slice/docker.service",
+            "user.slice/user-900.slice/user@900.service/app.slice/+([a-z0-9])",
+        ]),
+    ));
+
+    // Samples across 12 minutes on day 8 and 12 minutes on day 9, all with queued=1 so
+    // per-week queued-overlap savings are material (> 1 GB·h/wk).
+    for base in [day8, day9] {
+        for i in 1..=72u64 {
+            lines.push(synth_sample(base + i * 10_000, 1));
+        }
+    }
+
+    // 1. over-mem: books 4.0 GB (4096M), uses 1.9 GB (1945M) -> need 2560M.
+    for i in 0..4u64 {
+        lines.push(synth_task(
+            "web:unit",
+            day9 + 10_000 + i * 120_000,
+            100_000,
+            1,
+            4,
+            2,
+            4096,
+            1945,
+            150_000,
+            Some(1800),
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+
+    // 2. over-cpu: granted 5 cores, peaks at 0.9 -> need 2 cores -> bench.
+    for i in 0..4u64 {
+        lines.push(synth_task(
+            "api:lint",
+            day9 + 10_000 + i * 120_000,
+            100_000,
+            1,
+            8,
+            5,
+            1024,
+            800,
+            70_000,
+            Some(900),
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+
+    // 3. unresolved OOM kill: 3 runs, last one OOM -> sorts FIRST in Worth tuning.
+    lines.push(synth_task(
+        "db:migrate",
+        day8 + 10_000,
+        60_000,
+        1,
+        2,
+        2,
+        2048,
+        1900,
+        60_000,
+        Some(1500),
+        None,
+        0,
+        false,
+        None,
+        None,
+        None,
+    ));
+    lines.push(synth_task(
+        "db:migrate",
+        day8 + 100_000,
+        60_000,
+        1,
+        2,
+        2,
+        2048,
+        1950,
+        60_000,
+        Some(1500),
+        None,
+        0,
+        false,
+        None,
+        None,
+        None,
+    ));
+    lines.push(synth_task(
+        "db:migrate",
+        day9 + 10_000,
+        30_000,
+        1,
+        2,
+        2,
+        2048,
+        2048,
+        30_000,
+        Some(1500),
+        None,
+        137,
+        true,
+        None,
+        None,
+        None,
+    ));
+
+    // 4. In-window resolved OOM + booking changed on 2026-12-09 (4096M -> 8192M), still over-mem
+    //    at 8192M (peak 1900M -> need 2560M): must show BOTH cautions!
+    lines.push(synth_task(
+        "worker:compile",
+        day8 + 10_000,
+        60_000,
+        1,
+        2,
+        2,
+        4096,
+        4096,
+        60_000,
+        Some(1500),
+        None,
+        137,
+        true,
+        None,
+        None,
+        None,
+    ));
+    for i in 0..3u64 {
+        lines.push(synth_task(
+            "worker:compile",
+            day9 + 10_000 + i * 120_000,
+            100_000,
+            1,
+            2,
+            2,
+            8192,
+            1900,
+            150_000,
+            Some(1600),
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+
+    // 5. Throttled keys: consistent `×` phrasing (3.3× and 0.95×, plus width=2).
+    for i in 0..3u64 {
+        lines.push(synth_task(
+            "ui:bundle",
+            day9 + 10_000 + i * 120_000,
+            100_000,
+            1,
+            1,
+            1,
+            1024,
+            800,
+            91_000,
+            Some(1000),
+            Some(330_000_000), // 3.3x
+            0,
+            false,
+            None,
+            None,
+            None,
+        ));
+        lines.push(synth_task(
+            "ui:check",
+            day9 + 10_000 + i * 120_000,
+            100_000,
+            1,
+            1,
+            1,
+            1024,
+            800,
+            94_000,
+            Some(1000),
+            Some(95_000_000), // 0.95x
+            0,
+            false,
+            None,
+            None,
+            None,
+        ));
+        lines.push(synth_task(
+            "rust:clippy",
+            day9 + 10_000 + i * 120_000,
+            100_000,
+            1,
+            2,
+            2,
+            1024,
+            800,
+            190_000,
+            Some(2000),
+            Some(300_000_000), // 1.5x on 2 cores
+            0,
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+
+    // 6. Stand-in with dsh=1 + BuildKit daemon_cgroups: cut allowed (8192M -> 2304M).
+    for i in 0..3u64 {
+        lines.push(synth_task(
+            "docker:solo-build",
+            day9 + 10_000 + i * 120_000,
+            100_000,
+            4,
+            4,
+            4,
+            8192,
+            40,
+            500,
+            Some(100),
+            None,
+            0,
+            false,
+            Some(true),
+            Some(1800),
+            Some(1),
+        ));
+    }
+
+    // 7. Stand-in with dsh>1: NEVER cut, lands in Cannot judge yet.
+    for i in 0..3u64 {
+        lines.push(synth_task(
+            "docker:shared-build",
+            day9 + 10_000 + i * 120_000,
+            100_000,
+            4,
+            4,
+            4,
+            8192,
+            40,
+            500,
+            Some(100),
+            None,
+            0,
+            false,
+            Some(true),
+            Some(1200),
+            Some(2),
+        ));
+    }
+
+    // 8. Thin-history key (1 of 3 clean runs) -> Cannot judge yet.
+    lines.push(synth_task(
+        "etl:probe",
+        day9 + 10_000,
+        100_000,
+        1,
+        2,
+        2,
+        2048,
+        500,
+        100_000,
+        Some(1500),
+        None,
+        0,
+        false,
+        None,
+        None,
+        None,
+    ));
+
+    fs::write(&log_path, lines.join("\n") + "\n").unwrap();
+    let log_str = log_path.to_str().unwrap();
+
+    // Default human output.
+    let human = run_report(&["--tasks", log_str, "--host", "b01"], tmp.path());
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let out = String::from_utf8(human.stdout).unwrap();
+
+    assert!(
+        out.starts_with("b01 · 2026-12-08 00:00 to 2026-12-09 00:12 UTC (24.2 h, 10 tasks)\n"),
+        "{out}"
+    );
+    assert!(out.contains("Worth tuning\n"), "{out}");
+    assert!(out.contains("Slowed by too few CPUs\n"), "{out}");
+    assert!(
+        out.contains("Cannot judge yet (measure these next)\n"),
+        "{out}"
+    );
+
+    // Unresolved OOM sorts first in Worth tuning.
+    let db_pos = out.find("db:migrate").unwrap();
+    let web_pos = out.find("web:unit").unwrap();
+    assert!(
+        db_pos < web_pos,
+        "unresolved OOM must sort before over-mem:\n{out}"
+    );
+
+    // Exact wording checks.
+    assert!(out.contains("books 4.0 GB, uses 1.9 GB"), "{out}");
+    assert!(out.contains("--mem 4096M -> 2560M"), "{out}");
+    assert!(out.contains("granted 5 cores, peaks at 0.9"), "{out}");
+    assert!(out.contains("nicely bench --key api:lint"), "{out}");
+    assert!(
+        out.contains("(killed for memory 1 time in this window)"),
+        "{out}"
+    );
+    assert!(out.contains("(booking changed on 2026-12-09)"), "{out}");
+    assert!(out.contains("--mem 8192M -> 2304M"), "{out}"); // docker:solo-build cut
+
+    // Consistent throttle phrasing (never mix × and % for throttle ratio).
+    assert!(
+        out.contains("pinned at 1 core (91% busy, held back for 3.3× its run time)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pinned at 1 core (94% busy, held back for 0.95× its run time)"),
+        "{out}"
+    );
+    assert!(out.contains("wire worker knob, then --cpus 1..2"), "{out}");
+    assert!(
+        out.contains("pinned at 2 cores (95% busy, held back for 1.5× its run time)"),
+        "{out}"
+    );
+    assert!(out.contains("widen --cpus above 2 and bench"), "{out}");
+
+    // Hold rows.
+    assert!(out.contains("docker:shared-build"), "{out}");
+    assert!(out.contains("books 8.0 GB (0 of 3 measurements)"), "{out}");
+    assert!(out.contains("measure 3 builds running alone"), "{out}");
+    assert!(out.contains("only 1 of 3 clean runs"), "{out}");
+    assert!(
+        out.contains("wait for more runs, or run nicely bench"),
+        "{out}"
+    );
+
+    // Closing line with unmeasured parenthetical and NO "Savings here are small".
+    assert!(out.contains("Total booked while queued:"), "{out}");
+    assert!(out.contains("from unmeasured builds,"), "{out}");
+    assert!(
+        out.contains("still unmeasured). Run --verbose or --json for details."),
+        "{out}"
+    );
+    assert!(
+        !out.contains("Savings here are small; tuning is optional."),
+        "{out}"
+    );
+
+    // Default output hygiene: no internal metrics/abbreviations.
+    for forbidden in [
+        "score",
+        "q_mh",
+        "all_mh",
+        "over-mem",
+        "over-cpu",
+        "under-mem",
+        "dsh",
+    ] {
+        assert!(
+            !out.contains(forbidden),
+            "default output must not contain {forbidden:?}:\n{out}"
+        );
+    }
+
+    // --verbose includes score, q_mh, all_mh, gate names, dsh, and daemon_cgroups.
+    let verbose = run_report(
+        &["--tasks", log_str, "--host", "b01", "--verbose"],
+        tmp.path(),
+    );
+    assert!(verbose.status.success());
+    let vout = String::from_utf8(verbose.stdout).unwrap();
+    for expected in [
+        "daemon_cgroups:",
+        "covers BuildKit: yes",
+        "score",
+        "q_mh",
+        "all_mh",
+        "over-mem",
+        "over-cpu",
+        "dsh=1",
+    ] {
+        assert!(
+            vout.contains(expected),
+            "verbose missing {expected:?}:\n{vout}"
+        );
+    }
+
+    // --json carries structured schema 1 data with every field.
+    let json_out = run_report(&["--tasks", log_str, "--host", "b01", "--json"], tmp.path());
+    assert!(json_out.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(doc["schema"], 1);
+    assert_eq!(doc["host"], "b01");
+    assert_eq!(doc["daemon_cgroups_covers_buildkit"], true);
+    assert_eq!(doc["summary"]["task_count"], 10);
+    assert_eq!(doc["summary"]["unresolved_oom_count"], 1);
+    assert_eq!(doc["summary"]["small_savings"], false);
+    let tasks = doc["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 10);
+    assert_eq!(tasks[0]["task"], "db:migrate");
+    let wc = tasks
+        .iter()
+        .find(|t| t["task"] == "worker:compile")
+        .unwrap();
+    assert_eq!(wc["oom_count"], 1);
+    assert_eq!(wc["unresolved_oom_count"], 0);
+    assert_eq!(wc["booking_changed_date"], "2026-12-09");
+    assert!(wc["score"].as_f64().unwrap() > 0.0);
+    assert!(wc["frees_gbh_per_week"].as_f64().unwrap() > 0.0);
+
+    // --key glob filter narrows analysis to matching keys.
+    let filtered = run_report(
+        &["--tasks", log_str, "--host", "b01", "--key", "docker:*"],
+        tmp.path(),
+    );
+    assert!(filtered.status.success());
+    let fout = String::from_utf8(filtered.stdout).unwrap();
+    assert!(fout.contains("(24.2 h, 2 tasks)"), "{fout}");
+    assert!(fout.contains("docker:solo-build"), "{fout}");
+    assert!(fout.contains("docker:shared-build"), "{fout}");
+    assert!(!fout.contains("web:unit"), "{fout}");
+
+    // --top 1 caps Worth tuning to the single highest-priority row (unresolved OOM).
+    let top1 = run_report(
+        &["--tasks", log_str, "--host", "b01", "--top", "1"],
+        tmp.path(),
+    );
+    assert!(top1.status.success());
+    let t1out = String::from_utf8(top1.stdout).unwrap();
+    assert!(t1out.contains("db:migrate"), "{t1out}");
+    assert!(!t1out.contains("web:unit"), "{t1out}");
+
+    // JSON window timestamps are ISO-8601 UTC.
+    assert_eq!(doc["window"]["first_event_utc"], "2026-12-08T00:00Z");
+    assert_eq!(doc["window"]["last_event_utc"], "2026-12-09T00:12Z");
+}
+
+#[test]
+fn report_tasks_nothing_needs_tuning_small_savings_and_cli_validation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let t0: u64 = 1_796_688_000_000;
+
+    // 1. Healthy log: nothing past materiality thresholds, no unresolved OOM kills.
+    let healthy_path = tmp.path().join("healthy.jsonl");
+    let mut h_lines = vec![synth_sample(t0 + 10_000, 0), synth_sample(t0 + 600_000, 0)];
+    for i in 0..3u64 {
+        h_lines.push(synth_task(
+            "healthy:test",
+            t0 + i * 100_000,
+            20_000,
+            1,
+            2,
+            2,
+            2048,
+            1600,
+            30_000,
+            Some(1800),
+            Some(100_000),
+            0,
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+    fs::write(&healthy_path, h_lines.join("\n") + "\n").unwrap();
+    let h_out = run_report(
+        &["--tasks", healthy_path.to_str().unwrap(), "--host", "h1"],
+        tmp.path(),
+    );
+    assert!(h_out.status.success());
+    let hs = String::from_utf8(h_out.stdout).unwrap();
+    assert!(
+        hs.contains("h1: nothing needs tuning (1 tasks; none past materiality thresholds, no unresolved OOM kills)."),
+        "{hs}"
+    );
+    assert!(!hs.contains("Worth tuning"), "{hs}");
+    assert!(!hs.contains("Slowed by too few CPUs"), "{hs}");
+    assert!(!hs.contains("Cannot judge yet"), "{hs}");
+
+    // 2. Small savings (< 1.0 GB·h/wk and < 1.0 core·h/wk, no unresolved OOM kills, no unmeasured).
+    let small_path = tmp.path().join("small.jsonl");
+    let mut s_lines = vec![
+        synth_sample(t0, 0),
+        synth_sample(t0 + 10_000, 1), // tiny 10s queued overlap over a 7-day span
+        synth_sample(t0 + 7 * 86_400_000, 0),
+    ];
+    for i in 0..3u64 {
+        s_lines.push(synth_task(
+            "tiny:job",
+            t0 + i * 20_000,
+            5_000,
+            1,
+            2,
+            2,
+            4096,
+            1000,
+            5_000,
+            Some(1500),
+            None,
+            0,
+            false,
+            None,
+            None,
+            None,
+        ));
+    }
+    fs::write(&small_path, s_lines.join("\n") + "\n").unwrap();
+    let s_out = run_report(
+        &["--tasks", small_path.to_str().unwrap(), "--host", "h2"],
+        tmp.path(),
+    );
+    assert!(s_out.status.success());
+    let ss = String::from_utf8(s_out.stdout).unwrap();
+    assert!(ss.contains("Worth tuning"), "{ss}");
+    assert!(ss.contains("<0.1 GB·h/wk"), "{ss}");
+    assert!(
+        ss.contains("Savings here are small; tuning is optional."),
+        "{ss}"
+    );
+    assert!(!ss.contains("from unmeasured builds"), "{ss}");
+
+    // 3. CLI validation errors exit 64.
+    for bad_args in [
+        &["--tasks", "--csv"][..],
+        &["--top", "5"][..],
+        &["--tasks", "--top", "0"][..],
+        &["--tasks", "--min-runs", "0"][..],
+        &["--tasks", "--key", "a*", "--key", "b*"][..],
+    ] {
+        let res = run_report(bad_args, tmp.path());
+        assert_eq!(
+            res.status.code(),
+            Some(64),
+            "expected exit 64 for {bad_args:?}, got {:?}",
+            res.status.code()
+        );
+    }
+}

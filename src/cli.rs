@@ -91,18 +91,38 @@ pub(crate) struct TopOptions {
 )]
 pub(crate) struct ReportOptions {
     pub paths: Vec<PathBuf>,
+    #[arg(long, conflicts_with = "csv")]
+    pub tasks: bool,
     #[arg(long)]
     pub since: Option<String>,
     #[arg(long)]
     pub until: Option<String>,
     #[arg(long)]
     pub host: Option<String>,
+    #[arg(long, requires = "tasks", value_parser = positive_usize)]
+    pub top: Option<usize>,
+    #[arg(long, requires = "tasks")]
+    pub all: bool,
+    #[arg(long = "min-runs", requires = "tasks", value_parser = positive_usize)]
+    pub min_runs: Option<usize>,
+    #[arg(long, requires = "tasks")]
+    pub key: Option<String>,
+    #[arg(long, requires = "tasks")]
+    pub verbose: bool,
     #[arg(long, conflicts_with = "csv")]
     pub json: bool,
     #[arg(long, conflicts_with = "json")]
     pub csv: bool,
     #[arg(short = 'h', long = "help")]
     pub help: bool,
+}
+
+fn positive_usize(value: &str) -> Result<usize, &'static str> {
+    let n: usize = value.parse().map_err(|_| "expected a positive integer")?;
+    if n == 0 {
+        return Err("expected a positive integer (>= 1)");
+    }
+    Ok(n)
 }
 
 pub(crate) use crate::bench_cli::BenchOptions;

@@ -212,6 +212,10 @@ pub struct ServerStartRecord {
     /// `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Configured Linux `daemon_cgroups` patterns (normalized relative to `/sys/fs/cgroup`), or
+    /// `None` when using default `docker.service`-only discovery. Stays local (not shipped by OTel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_cgroups: Option<Vec<String>>,
     /// Container VM memory budget (MB), reserved (MB), and VM RAM (MB) at start (omitted when off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_budget_mb: Option<usize>,
@@ -437,6 +441,10 @@ pub struct TaskRecord {
     /// after the wrapped command exited (omitted when false). Stays local (not shipped by OTel).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_left_running: bool,
+    /// True when the task ran with `--unmeasured` (stand-in whose real work runs outside the
+    /// wrapper). Omitted when false; stays local (not shipped by OTel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured: Option<bool>,
     /// Max positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's
     /// window (`None` for measured tasks, on macOS, or when no daemon cgroup is readable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -627,6 +635,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         container_peak_mb: t.reported_container_peak_mb,
         container_cgroup: t.rootful_twin.then(|| "rootful-twin".to_string()),
         container_left_running: t.container_left_running,
+        unmeasured: t.want.unmeasured.then_some(true),
         daemon_peak_mb: t.want.unmeasured.then_some(t.daemon_peak_mb).flatten(),
         daemon_anon_peak_mb: t.want.unmeasured.then_some(t.daemon_anon_peak_mb).flatten(),
         daemon_shared: (t.want.unmeasured
@@ -1129,6 +1138,7 @@ pub fn project_effects(
                 mem_budget_explicit: w.config.mem_budget_explicit.then_some(true),
                 mem_ceiling_cgroup: w.config.mem_ceiling_cgroup.clone(),
                 mem_ceiling_mb: w.config.mem_ceiling_mb,
+                daemon_cgroups: w.config.daemon_cgroups.clone(),
                 container_budget_mb,
                 container_reserved_mb,
                 container_vm_mem_mb,

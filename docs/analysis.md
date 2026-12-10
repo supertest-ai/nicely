@@ -72,6 +72,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `container_peak_mb` | Optional (Linux task slices with declared container memory only): mirrors the approximate telemetry-only [`cmb=`](how-it-works.md#memory-learning) value (MB; user-slice `memory.peak` minus client scope peak, or combined own + root-level slice `memory.current` max minus client scope peak for rootful Docker). Omitted on macOS and unsliced Linux. Stays local. |
 | `container_cgroup` | Optional string (`"rootful-twin"`): present when Linux containers were measured through rootful Docker's root-level slice (`/sys/fs/cgroup/nicely_<pid>.slice`); omitted otherwise. See [Governing Containers](containers.md#container-environment-variables-nicely_container_args-nicely_cgroup_parent). Stays local (not shipped by OTel). |
 | `container_left_running` | Optional boolean (`true` only): present when a task's rootful Docker containers were still running in `/sys/fs/cgroup/nicely_<pid>.slice` after the wrapped command exited (the wrapper prints their container IDs to stderr without stopping the system slice; see [Governing Containers](containers.md#6-reap-containers-on-runner-crash-where-nicely-does-not-stop-them)). Omitted when false. Stays local (not shipped by OTel). |
+| `unmeasured` | Optional boolean (`true` only): present when the task ran with `--unmeasured` (stand-in whose real work runs outside the wrapper); omitted when false. Stays local (not shipped by OTel). |
 | `daemon_peak_mb`, `daemon_anon_peak_mb`, `daemon_shared`, `daemon_base_mb`, `daemon_anon_base_mb` | Optional (Linux `--unmeasured` tasks when daemon cgroups are readable): `daemon_peak_mb` / `daemon_base_mb` record the maximum positive MB delta and baseline of `memory.current` (sampled only while an `--unmeasured` task runs; includes reclaimable page cache and is [not a sizing signal](containers.md#what-is-not-covered-and-known-gaps)). `daemon_anon_peak_mb` / `daemon_anon_base_mb` record the maximum positive MB delta and pre-task baseline of non-reclaimable `memory.stat` `anon` summed across `daemon_cgroups` (or default `docker.service`). `daemon_shared` is the maximum concurrent `--unmeasured` tasks (`1` = single-task attribution, `> 1` = upper bound). Mirrors [`dmb=`, `dsh=`, and `danon=`](how-it-works.md#memory-learning). Telemetry-only; omitted on macOS or when no daemon cgroup is readable. Stay local. |
 | `cpu_ms`, `peak_mc` | Task tree user + system CPU time in ms (`cpu.stat` of a Linux task's slice or scope, summing both the user slice and root-level slice when `container_cgroup` is `"rootful-twin"` on `≥ 0.9.3`, else process tree including reaped children) and measured 1-second peak CPU in millicores (`peak_mc`). `cpu_ms / duration_ms` is average cores used. `null` when not measured. |
 | `throttled_usec` | Optional (Linux cgroup slice/scope runs only): cumulative `throttled_usec` from `cpu.stat`. Absent on macOS and non-cgroup runs. Stays local (not shipped by OTel). |
@@ -110,8 +111,10 @@ Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched`
 `idle_exit_s`, `shrink_dwell`, `grow_dwell`, `band`, and `ema_alpha`. The optional boolean
 `queue_aware_growth` appears when the daemon opts into the trial rule, `supervised` when it runs
 as `nicely serve --supervised` (it then never idle-exits, whatever `idle_exit_s` says; the OTel
-recipe doesn't ship it), and on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
-cgroup v2 sets `memory.max` (not shipped by the OTel recipe). Container VM fields
+recipe doesn't ship it), on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
+cgroup v2 sets `memory.max` (not shipped by the OTel recipe), and `daemon_cgroups` when
+`config.toml` sets explicit `daemon_cgroups` patterns (normalized relative to `/sys/fs/cgroup`;
+omitted when using default `docker.service`-only discovery; not shipped by the OTel recipe). Container VM fields
 (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`) are omitted at server start
 because `docker info` is probed lazily on the first `--container-mem` task.
 
@@ -351,15 +354,17 @@ OTel in the tables above is stripped by [`docs/otel/collector.yaml`](otel/collec
   `mem_cap_bound`), container booking and telemetry (`container_mem_mb`,
   `container_mem_per_worker_mb`, `container_mem_host_mb`, `container_mem_vm_mb`,
   `container_peak_mb`, `container_cgroup`, `container_left_running`), Linux CPU throttling
-  (`throttled_usec`), and Linux daemon telemetry (`daemon_peak_mb`, `daemon_shared`,
-  `daemon_base_mb`).
+  (`throttled_usec`), `--unmeasured` marker (`unmeasured`), and Linux daemon telemetry
+  (`daemon_peak_mb`, `daemon_anon_peak_mb`, `daemon_shared`, `daemon_base_mb`,
+  `daemon_anon_base_mb`).
 - **`run_start` and `run_finish`:** ship the documented fields **except** `thread`.
 - **`sample`:** ships the documented fields **except** the local-only replay helpers
   (`mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb`), macOS container VM fields
   (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`), and measured memory
   fields (`mem_ours_mb`, `daemon_mem_mb`, `daemon_anon_mb`).
 - **`server_start`:** ships the documented fields (`version` must match semver
-  `X.Y.Z[-(alpha|beta|rc).N]`) **except** `supervised`, `mem_ceiling_cgroup`, and `mem_ceiling_mb`.
+  `X.Y.Z[-(alpha|beta|rc).N]`) **except** `supervised`, `mem_ceiling_cgroup`, `mem_ceiling_mb`, and
+  `daemon_cgroups`.
 - **Unknown kinds:** sent as `kind: "other"` with only `t`.
 - **Type & enum checks:** numbers are kept only as numbers, booleans only as booleans, enums
   (`class`, `enforce`, `pressure`, `cap_reason`, `backfill_kind`, `charge_rule`, `pool_reason`,

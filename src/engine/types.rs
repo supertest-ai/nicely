@@ -331,6 +331,10 @@ pub struct EngineConfig {
     /// Initial `memory.max` (MB) of `mem_ceiling_cgroup` at server start (absent when uncapped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ceiling_mb: Option<usize>,
+    /// Configured Linux `daemon_cgroups` patterns (normalized relative to `/sys/fs/cgroup`), or
+    /// `None` when using default `docker.service`-only discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_cgroups: Option<Vec<String>>,
     /// True when the runtime can lazily probe a container VM (`docker info`) on the first
     /// `--container-mem` task (macOS, or debug builds with `NICELY_TEST_DOCKER`).
     #[serde(default)]
@@ -371,6 +375,7 @@ impl EngineConfig {
             initial_mem_avail_mb: mem_budget_mb,
             mem_ceiling_cgroup: None,
             mem_ceiling_mb: None,
+            daemon_cgroups: None,
             container_vm_probe_enabled: false,
             container_vm_mem_mb: None,
             idle_exit_s: 300,
