@@ -89,3 +89,9 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   in 10 s makes it inconclusive: a warning annotation, not a failure. A wrong ratio fails. Scheduling verdicts are on injected counters.
 - Every change to `main` goes through a pull request with green checks. A release is a `vX.Y.Z`
   tag on `main`, which publishes binaries for mise's github backend.
+- Anyone may open a pull request, but one release owner cuts releases: the version bump, the tag
+  and the release notes. Two people releasing at once produce overlapping versions that hosts
+  then have to choose between. If you need a release, ask the owner rather than tagging.
+- Before it merges, every pull request, release bumps included, passes
+  `mise run gate-evidence -- <PR>`: an approving local review of its exact tree, `verify` on its
+  head, and green CI.
