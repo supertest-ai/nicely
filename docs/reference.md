@@ -89,10 +89,10 @@ The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are **addit
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, free_mem / per_worker)`. Measured history raises bookings above the declared floor at every width (including clamped `< lo` grants and `--off-cpus` fallbacks) and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
 | `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises bookings above the declared floor and never lowers them (see [Memory learning](how-it-works.md#memory-learning)). |
-| `--container-mem SIZE` | `0` | Fixed memory of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.14`). Combines with `--container-mem-per-worker` as `C(w) = Cfix + Cpw·w` at the granted width `w`; either may be given alone. On Linux, books `client(w) + C(w)` on the host budget. On macOS, books `client(w)` on the host budget and `C(w)` against the Docker VM budget (probing `docker info` lazily on the first container-memory task and deducting VM `MemTotal` once from the default host `--mem-budget`); when the VM is down or cold, only `client(w)` is booked on the host. `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own memory, and history learns `CMD`'s memory separately (see [Memory learning](how-it-works.md#memory-learning) and [Machine backstops](how-it-works.md#4-machine-backstops)). |
+| `--container-mem SIZE` | `0` | Fixed memory of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.14`). Combines with `--container-mem-per-worker` as `C(w) = Cfix + Cpw·w` at the granted width `w`; either may be given alone. On Linux, books `client(w) + C(w)` on the host budget. On macOS, books `client(w)` on the host budget and `C(w)` against the Docker VM budget (probed lazily on the first container-memory task; see [macOS VM budget](containers.md#lazy-docker-vm-probe-and-vm-budget-macos)). `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own memory, and history learns `CMD`'s memory separately (see [Memory learning](how-it-works.md#memory-learning)). |
 | `--container-mem-per-worker SIZE` | `0` | Per-worker memory of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.21`). Adds a slope to `--container-mem` so container memory scales with the granted width `w`: `C(w) = Cfix + Cpw·w`, acting as a floor at every width `1..=hi` (including clamped grants and `--off-cpus` fallbacks). Either flag may be given alone; on an older server the wrapper waits to replace it or exits `76` when waiting is unsafe (see [Exit codes](#exit-codes)). |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
-| `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. On Linux, when the Docker daemon cgroup's `memory.current` is readable, the server records telemetry-only daemon deltas (`daemon_peak_mb`, `daemon_shared`, `daemon_base_mb` in events; `dmb=`, `dsh=` in history). |
+| `--unmeasured` | off | The task's real work runs where nicely can't measure it (a `docker build`, or a container outside the task's slice, runs in the Docker daemon). It is granted exactly its declaration: the top of `--cpus` (waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. Its runs are recorded, marked `unmeasured`, and never size the task's measured runs. On Linux, when a `docker.service` cgroup is readable, the server records telemetry-only daemon deltas while `--unmeasured` tasks run (see [Memory learning](how-it-works.md#memory-learning) and [`task` event fields](analysis.md#task-one-per-task-when-it-ends)). |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
 
 **Memory size syntax (`SIZE`):** `1.5G`, `450M`, `1024K`, or plain MB (`450`). Suffixes are
@@ -194,7 +194,7 @@ nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--bas
 | `--feedback` | Off | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). |
 | `--queue-aware-growth` | Off | With `--feedback`, add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
 | `--baseline B` | `0.0` | Competing outside cores ignored by `--feedback` as idle machine noise. Measure with `nicely sample`. |
-| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` when an ancestor cgroup v2 sets `memory.max`; on macOS, minus the active Docker VM's `MemTotal` once container probing is active) | Maximum host memory (MB) the server will reserve across concurrent tasks (also capped by OS available memory and, on Linux, the ceiling cgroup's non-reclaimable headroom). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime. |
+| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` under a cgroup v2 `memory.max`; on macOS, switches to `⌊75% × (physical RAM − VM MemTotal)⌋` while a container-memory task is booked) | Maximum host memory (MB) the server will reserve across concurrent tasks, also bounded by OS available memory (and any Linux ceiling cgroup's free memory). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime; on macOS, the server logs one warning if the Docker VM's `MemTotal` is at least that explicit budget. |
 | `--alone-grace SECS` | `NICELY_ALONE_GRACE_S`, else `alone_grace_s` in `config.toml`, else `600` | Seconds an oversize job waits without blocking smaller tasks before draining the machine to run alone (`0` drains immediately). |
 | `--sched MODE` | `fifo` | Queue policy: `fifo`, `easy`, or `group` (`group` is recommended for multi-agent / multi-run machines). |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted on live bursts) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
@@ -273,16 +273,15 @@ keeps its UI features against a busy older server and flags the server version i
     `cpus_competing`; read `cpus_outside` as a fallback.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
     `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`,
-    `mem_pressure`, `mem_backstop`: host memory budget (on macOS, reduced once by
-    `container_vm_mem_mb` while a VM is active unless `--mem-budget` was explicit), host
-    reservations (client plus host-booked container memory on Linux; client-only on macOS),
-    available RAM (capped by the tightest Linux ancestor cgroup v2 `memory.max`
-    when present), optional Linux ceiling cgroup path and live limit in MB (omitted when uncapped),
-    optional macOS container VM budget/reserved/total RAM in MB (omitted until a `--container-mem`
-    task activates the probe and while Docker is off; also included in `nicely status` text and
-    `/v1/status`), pressure label (`normal`/`warn`/`critical` on macOS; `psi N%` on Linux, showing
-    the higher of host `/proc/pressure/memory` and active `nicely` task scope `memory.pressure`
-    `some avg10`), and whether the memory-pressure backstop is pausing new memory grants (see
+    `mem_pressure`, `mem_backstop`: host memory budget (on macOS, stays at the full default while no
+    container-memory task is booked and switches to `⌊75% × (physical RAM − container_vm_mem_mb)⌋`
+    while one is booked unless `--mem-budget` was explicit), host reservations (client plus
+    host-booked container memory on Linux; client-only on macOS), available RAM (capped by any Linux
+    ancestor cgroup v2 `memory.max`), optional Linux ceiling cgroup path and live limit in MB,
+    optional macOS Docker VM budget, VM reserved memory, and VM total RAM in MB (omitted until a
+    `--container-mem` task activates the probe and while Docker is off; also included in
+    `nicely status` text and `/v1/status`), pressure label (`normal`/`warn`/`critical` on macOS;
+    `psi N%` on Linux), and whether the memory-pressure backstop is pausing new memory grants (see
     [how-it-works.md](how-it-works.md#4-machine-backstops)).
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks, and queued tasks with `blocked`, `why`, `start_in_s`, and `start_at_least`.
@@ -533,27 +532,7 @@ copy into its prompt, without writing any files.
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
 | `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and jobserver FIFOs. Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
 
-### Container and daemon telemetry (history tokens and `task` event fields)
-
-All fields and tokens below are optional, telemetry-only (no sizing or admission decision reads
-them), omitted when unavailable, and kept local (not shipped by OTel). Existing history lines and
-wrappers without them continue to parse unchanged.
-
-**Per-task history tokens (`$XDG_STATE_HOME/nicely/mem/`):**
-
-| Token | Present when | Meaning |
-|---|---|---|
-| `cmb=<MB>` | Linux task slice with declared container memory | Observed container peak MB: `slice memory.peak − client scope memory.peak`. Omitted on macOS and unsliced Linux. |
-| `dmb=<MB>` | Linux `--unmeasured` task with readable `docker.service` cgroup | Maximum positive delta in Docker daemon cgroup `memory.current` (MB) during the task's window. Omitted on macOS and when no daemon cgroup is readable. |
-| `dsh=<N>` | Linux `--unmeasured` task with readable `docker.service` cgroup | Maximum concurrent `--unmeasured` tasks during the task's window (`dsh=1` is a usable attribution; `dsh>1` is an upper bound). |
-
-**Server `task` event fields (`$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl`):**
-
-| Field | Present when | Meaning |
-|---|---|---|
-| `container_mem_host_mb` | Always on `task` events (`0` when undeclared/macOS) | Container memory booked against the host budget (MB). `C(w_mem)` clamped to `mem_budget_mb` on Linux; `0` on macOS. |
-| `container_mem_vm_mb` | macOS task booked against an active Docker VM budget | Container memory booked against the macOS Docker VM budget (MB). Omitted when `0`. |
-| `container_peak_mb` | Linux task slice with declared container memory | Mirrors `cmb=` (observed slice peak minus client scope peak, MB). Omitted when unavailable. |
-| `daemon_peak_mb` | Linux `--unmeasured` task with readable daemon cgroup | Mirrors `dmb=` (maximum positive delta in Docker daemon `memory.current`, MB). Omitted on macOS or when no daemon cgroup is readable. |
-| `daemon_shared` | Linux `--unmeasured` task with readable daemon cgroup | Mirrors `dsh=` (maximum concurrent `--unmeasured` tasks during the window; `1` = usable, `>1` = upper bound). Omitted when unavailable. |
-| `daemon_base_mb` | Linux `--unmeasured` task with readable daemon cgroup | Docker daemon cgroup `memory.current` (MB) sampled at task grant time. Omitted when unavailable. |
+For optional telemetry-only history tokens (`cmb=`, `dmb=`, `dsh=`), see
+[Memory learning](how-it-works.md#memory-learning); for the corresponding `task` event fields
+(`container_mem_host_mb`, `container_mem_vm_mb`, `container_peak_mb`, `daemon_peak_mb`,
+`daemon_shared`, `daemon_base_mb`), see [`task` event fields](analysis.md#task-one-per-task-when-it-ends).

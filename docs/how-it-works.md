@@ -148,19 +148,30 @@ without its containers, a **marked** entry is a history line ending in `client_o
   - **Unmeasured runs (`unmeasured`):** Excluded from both fitting and floors.
   - **`client_only` marking (separate history for container memory):** A history line is **marked**
     (`client_only`) when the task declared any container memory (`--container-mem` or
-    `--container-mem-per-worker`) and the wrapper recorded a
-    **client-only peak**—`CMD`'s own cgroup scope peak on a Linux task slice when container memory
-    is booked on the host (while the task event's `peak_mb` keeps the full slice peak and
-    `cmb=` / `container_peak_mb` records the slice peak minus the client scope peak), or the
-    process-tree peak without a slice (macOS, or Linux without a slice). Fitting, floors, and kill
-    settlement match only entries with the same `client_only` marking as the request:
-    - A container-memory request (`Cfix > 0` or `Cpw > 0`) sizes `CMD`'s memory (`client(w) =
-      max(shape fit, M + p·w)`) from marked entries only, ignoring prior unmarked entries so the
-      client shape fit never sees container memory while the server adds `C(w) = Cfix + Cpw·w` on
-      top instead of double-counting containers.
+    `--container-mem-per-worker`) and the wrapper recorded a **client-only peak**. On a Linux task
+    slice with host-booked container memory, that peak is `CMD`'s own cgroup scope peak (while the
+    server's `task` event `peak_mb` keeps the full slice peak); without a slice (macOS, or Linux
+    without a slice), it is `CMD`'s process-tree peak. Fitting, floors, and kill settlement match
+    only entries with the same `client_only` marking as the request:
+    - A container-memory request (`Cfix > 0` or `Cpw > 0`) sizes `CMD`'s memory (`client(w)`) from
+      marked entries only, ignoring prior unmarked entries so learned client memory never includes
+      containers while the server adds `C(w) = Cfix + Cpw·w` separately instead of double-counting.
     - Requests without container memory ignore marked entries so undeclared containers still count via
       history.
     - Duration and CPU-peak learning still use all measured runs, marked or unmarked.
+  - **Container and daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`):** Optional trailing history
+    tokens recorded for observation only (no sizing or admission decision reads them; omitted on
+    macOS and when unavailable):
+    - `cmb=<MB>` (mirrored as `container_peak_mb` in `task` events): `slice memory.peak − client
+      scope memory.peak` on a Linux task slice with declared container memory. Because the slice
+      peak and the client scope peak are independent lifetime maxima that can occur at different
+      moments, `cmb=` is an approximation rather than an exact container peak.
+    - `dmb=<MB>` and `dsh=<N>` (mirrored as `daemon_peak_mb`, `daemon_shared`, and `daemon_base_mb`
+      in `task` events): on Linux, `nicely serve` samples the `docker.service` cgroup's
+      `memory.current` (preferring user rootless `docker.service`, then system `docker.service`)
+      only while at least one `--unmeasured` task is running. `dmb=` is the maximum positive delta
+      over the task's window; `dsh=` is the maximum number of concurrent `--unmeasured` tasks
+      during that window (`1` = single-task attribution, `> 1` = upper bound).
   - **Short runs (`< 400 ms`):** Runs shorter than 400 ms (`MIN_MEM_EVIDENCE_MS`) are excluded from
     the fit points because the 200 ms memory sampler can miss their peak; if a short run still
     records a high peak, it remains subject to the floor invariant.
@@ -353,17 +364,25 @@ must neither starve forever nor silently block the whole queue from the moment i
       the last good reading so a busy VM never disables gating; fast failures (non-zero exit,
       missing `docker`, unparseable output) switch the VM budget off only after 3 consecutive failed
       refreshes.
-    - **When the VM is active (size `V` = VM `MemTotal`):**
-      - Without an explicit `--mem-budget`, the server subtracts `V` once from the default host
-        budget (`host_mem_budget = 0.75 × physical_RAM − V`); an explicit `--mem-budget` stays
-        fixed. Host free memory is `min(host_mem_budget − reserved_client, mem_avail)`: subtracting
-        `V` only from the static budget on the left while the VM's live RSS appears inside
-        `mem_avail` on the right avoids counting the VM twice when warm and reserves the VM's
-        unallocated growth headroom (`V − RSS`) from host clients when cold.
-      - The server sets a container VM budget equal to 75% of `V` (leaving 25% for `dockerd`, the
-        VM kernel, and page cache). A container-memory task books only `client(w)` against the host
-        budget and books `C(w)` against the VM budget (`reserved + C(w) ≤ container_budget`,
+    - **When no container-memory task is booked (`cmem_vm = 0`):** The host budget stays at the full
+      default (`75%` of physical RAM, or an explicit `--mem-budget`). The VM's live RSS lowers
+      `mem_avail` on the live side of `min(host_budget − reserved, mem_avail)`, so a Mac that never
+      runs a container-memory task (or whose dynamic-memory VM is idle) keeps its full host budget.
+    - **While at least one container-memory task is booked (`cmem_vm > 0`) and a VM of size `V`
+      (`MemTotal`) is active:**
+      - Without an explicit `--mem-budget`, the default host budget switches to `⌊0.75 × (physical_RAM
+        − V)⌋`, applying the default budget fraction to the host RAM not given to the VM (reaching `0`
+        only when `V ≥ physical_RAM`). An explicit `--mem-budget` (CLI or `config.toml` `serve` args)
+        stays as declared; if `V ≥` that explicit budget, the server logs one warning.
+      - The server sets a container VM budget equal to `⌊0.75 × V⌋` (leaving 25% for `dockerd`, the
+        VM kernel, and page cache). Container-memory tasks book only `client(w)` against the host
+        budget and book `C(w)` against the VM budget (`reserved + C(w) ≤ container_budget`,
         narrowing `w` to fit when `Cpw > 0`).
+      - Switching happens when the first container-memory task is admitted and reverses when the last
+        one is released. If already-running host tasks exceed the lower active budget at admission (or
+        when the VM grows while container tasks are booked), the overshoot is held as host memory
+        debt until running tasks finish. When the last container-memory task finishes, the default
+        host budget returns to `75%` of physical RAM.
       - A task whose lowest-width `C(w_mem)` exceeds the VM budget follows the unified
         [run-alone rule](#oversize-jobs-running-alone-grace-draining-and-ceiling-refusal) (waiting for
         all tasks and leases, with the same grace period and draining, and sizing container
@@ -373,32 +392,20 @@ must neither starve forever nor silently block the whole queue from the moment i
       default (`0.75 × physical_RAM`), the VM budget is omitted, and a container-memory task books
       only its client part (`client(w)`) on the host (`cmem_host = 0`, `cmem_vm = 0`), avoiding
       phantom host reservations for containers that cannot run.
-    - **Live VM start, stop, and resize:** When the VM starts or grows while the server is running
-      (detected on the initial lazy probe or the next 60-second refresh), the default host budget
-      drops by the new `V` and the VM budget updates to `0.75 × V`; if running host tasks already
-      exceed the lower host budget (or running container tasks exceed a shrunk VM budget), the
-      overshoot is booked as involuntary memory debt so no new memory-needing work starts on that
-      budget until completions repay it. When the VM stops (after 3 consecutive fast failures) or
-      shrinks, the default host budget rises back toward `0.75 × physical_RAM` and debt is repaid
-      or cleared.
+    - **Live VM start, stop, and resize:** When the VM starts, stops (after 3 consecutive fast
+      failures), or resizes (detected on the initial lazy probe or the next 60-second refresh), the
+      VM budget updates to `⌊0.75 × V⌋` (or off). While container-memory tasks are booked, the
+      default host budget updates to `⌊0.75 × (physical_RAM − V)⌋` and any overshoot on either
+      budget is held as memory debt until completions repay it; when no container-memory task is
+      booked, the default host budget stays at `0.75 × physical_RAM`.
   - **Wrapper handling:** `GRANT` carries `cmem_host=<MB>` on Linux (host-booked container memory)
     and `cmem_vm=<MB>` on macOS when booked against the VM budget. `{mem}` and `NICELY_MEM_MB` stay
     `CMD`'s own `client(w)` share. On a Linux task slice, the hard cap is `cap_mb(client(w) +
     cmem_host)`, and task events keep the full slice peak. Without a slice (macOS watchdog, or Linux
     without a slice), the client cap stays `cap_mb(client(w))` and containers get
-    `--memory=cap_mb(C(w))` via `$NICELY_CONTAINER_ARGS`. For how history marks and sizes
-    container-memory runs, see [Memory learning](#memory-learning).
-  - **Container and daemon telemetry (telemetry-only):**
-    - On a Linux task slice with declared container memory, the wrapper records observed container
-      peak MB (`slice memory.peak − client scope memory.peak`) as `cmb=<MB>` in history and
-      `container_peak_mb` in the server `task` event. Omitted on macOS and unsliced Linux.
-    - On Linux, `nicely serve` samples the Docker daemon cgroup's `memory.current` (preferring the
-      user's rootless `docker.service`, then system `docker.service`) and, for each `--unmeasured`
-      task, records the maximum positive delta over the task's window as `daemon_peak_mb`,
-      `daemon_shared` (maximum concurrent `--unmeasured` tasks during the window: `1` is usable,
-      `> 1` is an upper bound), and `daemon_base_mb` in the `task` event, plus `dmb=<MB>` and
-      `dsh=<N>` in history. Omitted on macOS and when no daemon cgroup is readable.
-    - Neither `cmb=` nor daemon telemetry feeds into sizing or admission decisions.
+    `--memory=cap_mb(C(w))` via `$NICELY_CONTAINER_ARGS`. For `client_only` history marks and
+    optional container/daemon telemetry tokens (`cmb=`, `dmb=`, `dsh=`), see
+    [Memory learning](#memory-learning) and [`task` event fields](analysis.md#task-one-per-task-when-it-ends).
 - **Memory-pressure backstop:** While the OS reports severe memory pressure, the server pauses new
   memory grants whenever at least one other task already holds memory (a lone task can still make
   progress):

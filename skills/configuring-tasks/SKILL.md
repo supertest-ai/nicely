@@ -135,9 +135,11 @@ To make a repository's tasks play nicely, when asked to:
   as `C(w) = Cfix + Cpw·w` at the granted width `w`. Either flag may be given alone; use
   `--container-mem-per-worker` when each worker spawns its own containers or browsers so narrower
   grants are not over-booked. Declare `--mem` (or `--mem-per-worker`) for the client and container
-  flags for the containers, on every OS, in the same line. On a macOS Docker VM host it books both
-  the host budget and the VM budget (probed lazily on the first container-memory task, with the
-  default host budget staying ¾·RAM); elsewhere it books the host budget only.
+  flags for the containers, on every OS, in the same line. On a macOS Docker VM host it books
+  client memory on the host budget and container memory on the VM budget only (probed lazily on the
+  first container-memory task; the default host budget stays ¾·RAM when no container task is booked
+  and switches to ¾·(RAM − V) while one is booked, while the VM budget is ¾·V); on Linux it books
+  both on the host budget.
 - Declare roughly the task's peak, a little high for a new task. The declaration is a floor: after
   a run, nicely raises memory to the task's measured peaks, never below what it declared. A task far past its
   grant is killed (`nicely: killed, exceeded memory grant …`), so an under-declared new task can

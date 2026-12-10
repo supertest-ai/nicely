@@ -1,8 +1,8 @@
 # Container Governing: Design History and Trade-offs
 
-This page records how `nicely`'s container-governing model evolved across releases `v0.8.8` through
-`v0.8.21`, alongside client-side experiments reported by a client repository, the trade-offs
-currently accepted, and what would close each remaining gap.
+This page records how `nicely`'s container-governing model evolved across the `v0.8.x` series,
+alongside client-side experiments reported by a client repository, the trade-offs currently
+accepted, and what would close each remaining gap.
 
 - Looking for current behavior, flags, and integration steps? See [Governing Containers](containers.md).
 - Looking for exact CLI and environment definitions? See [CLI, Config & Environment Reference](reference.md).
@@ -10,9 +10,8 @@ currently accepted, and what would close each remaining gap.
 
 > [!NOTE]
 > Statements about `nicely` releases, flags, and code behavior below are verified against `nicely`
-> source and git history through `v0.8.21`. Client-side experiments, operational incidents, and
-> BuildKit spikes that live outside `nicely`'s repository are explicitly marked **reported by a
-> client**.
+> source and git history. Client-side experiments, operational incidents, and BuildKit spikes that
+> live outside `nicely`'s repository are explicitly marked **reported by a client**.
 
 ## The core problem and conflicting requirements
 
@@ -80,32 +79,38 @@ Trying to govern all three from one repository configuration creates six conflic
   in this mechanism bounds the macOS Docker VM or covers BuildKit image builds.
 - **Status:** Kept.
 
-### d. macOS VM budget options (A / B / C) and choosing Option C (`v0.8.14`)
+### d. macOS VM budget options (A / B / C) and on-demand single-counted partitioning
 
 - **What it was:** Designing how `nicely serve` on macOS should coordinate the host memory budget
   with the Docker Linux VM's memory budget:
-  - *Up-front host subtraction (Option A / B context):* An initial implementation during `v0.8.14`
-    development subtracted the Docker VM's `MemTotal` from the default host `--mem-budget` (and
-    recomputed the host budget live when the VM started, resized, or stopped). In the broader A/B/C
-    design comparison (not formally recorded in a prior repo ADR; option taxonomy and dynamic-VM
-    context reported by a client), alternatives that reserve the whole VM ceiling up front or rely
-    on live VM usage telemetry were compared against booking declared container memory.
-  - *Option C — "book what is declared" (named explicitly in `v0.8.14` commit history):* Keep the
-    default host `--mem-budget` unchanged at `75%` of host RAM on every OS, probe
-    `docker info --format '{{.MemTotal}} {{.OSType}}'` lazily only when the first container-memory
-    task arrives, set the VM budget to `75%` of VM `MemTotal`, and book each container-memory task
-    against **both** budgets (`client(w) + C(w)` on host, `C(w)` on VM).
+  - *Always-on host subtraction (Option A / B context):* An early design subtracted the Docker VM's
+    `MemTotal` (`V`) from the default host `--mem-budget` continuously whenever the VM was up.
+  - *Option C — "book what is declared" (`v0.8.14`):* Keep the default host `--mem-budget` unchanged
+    at `75%` of host RAM on every OS, probe `docker info --format '{{.MemTotal}} {{.OSType}}'`
+    lazily only when the first container-memory task arrives, set the VM budget to `75%` of `V`, and
+    book each container-memory task against **both** budgets (`client(w) + C(w)` on host, `C(w)` on
+    VM).
+  - *On-demand single-counted partitioning (shipped):* Keep the lazy probe, book container memory
+    `C(w)` against the VM budget only (`cmem_host = 0`) and `client(w)` against the host budget,
+    keep the default host budget at `75%` of host RAM whenever no container-memory task is booked
+    (`cmem_vm = 0`), and switch the default host budget to `⌊0.75 × (host_RAM − V)⌋` only while at
+    least one container-memory task is booked against an active VM (returning to `75%` of host RAM
+    when the last container task is released; explicit `--mem-budget` stays as declared, with one
+    warning when `V ≥` that budget).
 - **What was learned:**
-  - Dynamic-memory VMs report a configured **ceiling** in `docker info`'s `MemTotal`, not active
-    host RAM consumption (reported by a client). Subtracting `MemTotal` from default host
-    `--mem-budget` up front penalizes non-container workloads on every machine with Docker
-    installed, even when no containers are running.
-  - Lazy probing plus Option C keeps behavior completely unchanged for machines and tasks that
-    never declare container memory, while gating concurrent container tasks against the VM budget.
-  - Booking `C(w)` against both host and VM produces a known **double count** on macOS hosts with
-    fixed-memory VMs (where the VM's RAM is already deducted from host `mem_avail_mb`).
-- **Status:** Option C shipped in `v0.8.14`; kept, with the macOS host+VM double count accepted as
-  a temporary trade-off.
+  - Dynamic-memory VMs (such as OrbStack and Docker Desktop with Resource Saver) report a configured
+    **ceiling** in `docker info`'s `MemTotal`, not live host RAM consumption. Subtracting `V` from
+    the default host budget all the time penalizes idle or non-container workloads on Macs with
+    Docker installed, and subtracting `V` directly from `0.75 × host_RAM` saturates to `0` when
+    `V ≥ 0.75 × host_RAM` (forcing every `--mem` task into serial run-alone mode).
+  - Option C protected idle machines but double-counted `C(w)` against both host and VM budgets,
+    under-utilizing macOS hosts and making VM-only oversize tasks wait on host `mem_avail_mb` for
+    memory already inside the VM.
+  - Switching to `⌊0.75 × (host_RAM − V)⌋` only while a container-memory task is booked preserves
+    full host capacity whenever no container task runs (with live VM RSS reflected once via
+    `mem_avail`), prevents double-counting while container tasks run, and keeps host concurrency
+    non-zero for large VMs (reaching `0` only when `V ≥ host_RAM`).
+- **Status:** On-demand single-counted partitioning shipped, replacing Option C's double-booking.
 
 ### e. Fixed `--container-mem` (`v0.8.14`, `v0.8.16`, `v0.8.19`, `v0.8.20`)
 
@@ -185,27 +190,24 @@ recorded in `nicely`'s source or ADRs):
 
 ### Accepted trade-offs today
 
-- **macOS host + VM double booking:** `--container-mem` / `--container-mem-per-worker` books `C(w)`
-  against both the Docker VM budget and host memory (`client(w) + C(w)`). On fixed-memory macOS VMs
-  where VM memory is already subtracted from host `mem_avail_mb`, this double-counts container RAM
-  and can prevent a VM-only oversize task from running while host `mem_avail_mb` is below
-  `client(w) + C(w)` (though it does not block other tasks).
-- **Client-side trade-offs (reported by a client):** Until hosts run `0.8.21` and the macOS double
-  count is resolved, a client repository may leave macOS developer lanes without container
-  reservations (choosing *never block a developer* over *never overfill the VM*), leave
-  developer-run container lanes without a hard Linux memory cap (relying on history), keep fixed
-  widths on some CI-only container lanes, and maintain two leaf definitions for split
-  native/container tasks.
+- **Dynamic-VM ceiling while a container task is booked:** While a container-memory task is active on
+  macOS, the default host budget uses `⌊0.75 × (host_RAM − V)⌋`, where `V` is the VM's configured
+  `MemTotal` ceiling rather than instantaneous VM RSS. That conservatively reserves the VM's growth
+  headroom while containers run, even if a dynamic-memory VM's current RSS is smaller; once the last
+  container task finishes, the default host budget returns to `75%` of host RAM.
 - **Unmeasured image builds and daemon memory:** Image builds book fixed `--unmeasured` stand-in
   figures rather than measured usage (reported by a client: over six hours on one build host, `55%`
   of booked memory went unused, mostly from build stand-ins, while build work ran across `22`–`30`
-  cores outside any CPU limit). Docker daemon memory itself is unmeasured.
+  cores outside any CPU limit). On Linux, `nicely serve` now records telemetry-only `docker.service`
+  cgroup deltas (`dmb=`/`dsh=`, `daemon_*` event fields) while `--unmeasured` tasks run, alongside
+  approximate sliced-Linux container peak telemetry (`cmb=` / `container_peak_mb`), but sizing and
+  admission do not read those telemetry fields yet.
 
 ### What would close each gap
 
 | Gap | Status | What closes it |
 |---|---|---|
-| **macOS VM + host double count** (and VM-only oversize waiting on `mem_avail_mb`) | **Planned fix** | Stop booking container memory against host RAM on macOS when a VM budget already accounts for it, so host admission tracks `client(w)` while VM admission tracks `C(w)`. |
-| **Over-reserved `--unmeasured` stand-ins and invisible `dockerd` memory** | **Planned** | Docker daemon memory telemetry so the server can observe actual daemon/BuildKit memory rather than relying solely on static `--unmeasured` guesses. |
+| **macOS VM + host double count** (and VM-only oversize waiting on `mem_avail_mb`) | **Shipped** | Container memory books the VM budget only (`cmem_host = 0`) while host admission tracks `client(w)`. Default host budget stays `75%` of host RAM with no container task booked and switches to `⌊0.75 × (host_RAM − V)⌋` while a container task is booked. |
+| **Over-reserved `--unmeasured` stand-ins and invisible `dockerd` memory** | **Telemetry shipped; sizing open** | Linux `docker.service` cgroup delta telemetry (`dmb=`/`dsh=`, `daemon_*`) and sliced-Linux `cmb=`/`container_peak_mb` are recorded for observation; using them for admission or sizing remains open. |
 | **Governed image builds (`--builder` flag)** | **OPEN PROPOSAL (not a decision)** | Add a `--builder` flag only once an ephemeral-container + local-cache-registry approach (or upstream BuildKit cgroup isolation that preserves the build cache) is proven operationally across hosts. |
 | **Task-line shape enforcement (`nicely lint`)** | **OPEN PROPOSAL (not a decision)** | A possible `nicely lint` command checking repository task definitions (leaf-only wrapping, `{cpus}` forwarding, container flag shape) so client repositories do not have to maintain bespoke policy checks of their own. |
