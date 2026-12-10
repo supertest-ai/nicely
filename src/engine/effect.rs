@@ -174,11 +174,6 @@ impl EventRecord {
             Self::NestedTask(r) => r.t,
         }
     }
-
-    /// Parse one JSONL line from `events-YYYY-MM.jsonl`.
-    pub fn from_json_line(line: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(line)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2493,7 +2488,7 @@ mod tests {
         // Legacy sample missing mem_backstop, pool_target, pool_reason, pool_dwell,
         // cores_yielding, cores_competing_ema, cpus_granted, running, queued.
         let legacy_sample = r#"{"t":1700000001000,"kind":"sample","cpus_nominal":8,"cpus_pool":8,"mem_budget_mb":7808,"cores_busy":1.5,"cores_ours":1.0,"mem_avail_mb":16000,"load1":0.5,"pressure":"normal"}"#;
-        match EventRecord::from_json_line(legacy_sample).unwrap() {
+        match serde_json::from_str::<EventRecord>(legacy_sample).unwrap() {
             EventRecord::Sample(s) => {
                 assert_eq!(s.t, 1_700_000_001_000);
                 assert_eq!(s.cpus_nominal, 8);
@@ -2505,7 +2500,7 @@ mod tests {
 
         // Legacy task shape (as in replay.rs) missing ran, backfill, arrival_ms, wait_by, oom, clean, reclaimed.
         let legacy_task = r#"{"t":1700000005000,"kind":"task","run":"r","task":"a","group":"g1","class":"gate","cpus_min":1,"cpus_max":1,"mem_per_worker_mb":0,"mem_fixed_mb":7000,"width":1,"wait_ms":0,"duration_ms":3000,"start_ms":1700000002000,"est_ms":3000,"cpu_ms":1000,"exit":0,"peak_mb":500}"#;
-        match EventRecord::from_json_line(legacy_task).unwrap() {
+        match serde_json::from_str::<EventRecord>(legacy_task).unwrap() {
             EventRecord::Task(t) => {
                 assert_eq!(t.t, 1_700_000_005_000);
                 assert!(t.ran);
@@ -2525,7 +2520,7 @@ mod tests {
             r#"{"t":1700000005000}"#,
         ] {
             assert!(
-                EventRecord::from_json_line(bad).is_err(),
+                serde_json::from_str::<EventRecord>(bad).is_err(),
                 "expected error for {bad}"
             );
         }
@@ -2533,7 +2528,7 @@ mod tests {
         // Nested task (kind:"task" + non-empty parent) still routes to NestedTask and roundtrips kind:"task".
         let nested =
             r#"{"t":1700000005000,"kind":"task","parent":"outer","task":"inner","peak_mb":null}"#;
-        let parsed = EventRecord::from_json_line(nested).unwrap();
+        let parsed: EventRecord = serde_json::from_str(nested).unwrap();
         assert!(matches!(parsed, EventRecord::NestedTask(_)));
         let ser: serde_json::Value = serde_json::to_value(&parsed).unwrap();
         assert_eq!(ser["kind"], "task");

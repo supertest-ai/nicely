@@ -426,9 +426,9 @@ fn skips_malformed_and_torn_lines_with_warning_and_json_count() {
         String::from_utf8_lossy(&json_out.stderr)
     );
     let stderr = String::from_utf8_lossy(&json_out.stderr);
-    assert!(
-        stderr.contains("4") && stderr.contains("skipped"),
-        "expected skipped-line count on stderr, got: {stderr:?}"
+    assert_eq!(
+        stderr.trim(),
+        "nicely report: warning: skipped 4 unreadable lines"
     );
     let doc: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(doc["skipped_lines"], 4);
@@ -440,7 +440,10 @@ fn skips_malformed_and_torn_lines_with_warning_and_json_count() {
     let human_out = run_report(&[log_path.to_str().unwrap(), "--host", "torn"], tmp.path());
     assert!(human_out.status.success());
     let human_stderr = String::from_utf8_lossy(&human_out.stderr);
-    assert!(human_stderr.contains("4") && human_stderr.contains("skipped"));
+    assert_eq!(
+        human_stderr.trim(),
+        "nicely report: warning: skipped 4 unreadable lines"
+    );
     assert!(
         String::from_utf8_lossy(&human_out.stdout)
             .contains("[torn] minutes with queue>0: 9 (0.1 h)")

@@ -260,7 +260,6 @@ impl FoldState {
                 mem_avail_mb,
                 mem_ours_mb,
                 daemon_mem_mb,
-                mem_inslice_measured: mem_ours_mb.is_some(),
                 cause,
             });
         }
@@ -274,7 +273,7 @@ impl FoldState {
         let last_minute_utc = minutes.last().map(|r| r.minute_utc.clone());
         let total_minutes = minutes.len();
 
-        let measured_count = minutes.iter().filter(|r| r.mem_inslice_measured).count();
+        let measured_count = minutes.iter().filter(|r| r.mem_ours_mb.is_some()).count();
         let memory_source = if measured_count == 0 {
             MemorySource::PeakSumFallback
         } else if measured_count == total_minutes {
@@ -408,7 +407,6 @@ pub struct MinuteRow {
     pub mem_avail_mb: f64,
     pub mem_ours_mb: Option<f64>,
     pub daemon_mem_mb: Option<f64>,
-    pub mem_inslice_measured: bool,
     pub cause: BTreeMap<String, f64>,
 }
 
@@ -962,10 +960,10 @@ mod tests {
 
         let report = fold.build_report("test".into());
         assert_eq!(report.memory_source, MemorySource::Mixed);
-        assert!(report.minutes[0].mem_inslice_measured);
+        assert!(report.minutes[0].mem_ours_mb.is_some());
         assert!((report.minutes[0].mem_inslice - 2_304.0 / 18_432.0).abs() < 1e-9);
         assert!((report.minutes[0].mem_real - (2_304.0 + 1_152.0) / 18_432.0).abs() < 1e-9);
-        assert!(!report.minutes[1].mem_inslice_measured);
+        assert!(report.minutes[1].mem_ours_mb.is_none());
         assert!((report.minutes[1].mem_inslice - 9_216.0 / 18_432.0).abs() < 1e-9);
         assert!((report.minutes[1].mem_real - 9_216.0 / 18_432.0).abs() < 1e-9);
     }
@@ -989,7 +987,7 @@ mod tests {
             "parent".into(),
             serde_json::Value::String("outer:task".into()),
         );
-        let parsed = EventRecord::from_json_line(&nested_val.to_string()).unwrap();
+        let parsed: EventRecord = serde_json::from_str(&nested_val.to_string()).unwrap();
         assert!(matches!(parsed, EventRecord::NestedTask(_)));
         fold.fold_record(&parsed);
 

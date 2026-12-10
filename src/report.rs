@@ -68,7 +68,7 @@ fn fold_file(state: &mut FoldState, path: &Path) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        match EventRecord::from_json_line(trimmed) {
+        match serde_json::from_str::<EventRecord>(trimmed) {
             Ok(record) => state.fold_record(&record),
             Err(_) => state.record_skipped_line(),
         }
