@@ -7,7 +7,7 @@ waits its turn when the machine is busy, fills the grant into the command line, 
 and returns the grant when the command exits:
 
 ```sh
-nicely --cpus 2..6 --mem-per-worker 450M -- playwright test --workers={cpus}
+nicely --cpus 1..6 -- playwright test --workers={cpus}
 ```
 
 ## Why nicely?
@@ -56,13 +56,13 @@ that width instead, for hosts such as CI that nicely doesn't govern). It contact
 server, writes no history, and preserves the command's PID, signals, and exit code:
 
 ```sh
-NICELY=0 nicely --cpus 1..4 --mem-per-worker 250M -- echo "workers={cpus} mem={mem}MB"
+NICELY=0 nicely --cpus 1..4 -- echo "workers={cpus}"
 ```
 
 On a machine with at least 4 CPUs, this prints:
 
 ```text
-workers=4 mem=1000MB
+workers=4
 ```
 
 ### 2. Turn governing on for your machine
@@ -87,8 +87,8 @@ No service installation is required: the first governed wrapper starts the serve
 the background and connects to it.
 
 ```sh
-nicely --cpus 1..4 --mem-per-worker 250M --key demo:hello -- \
-  sh -c 'echo "granted {cpus} CPUs / {mem} MB (env NICELY_CPUS=$NICELY_CPUS)"'
+nicely --cpus 1..4 --key demo:hello -- \
+  sh -c 'echo "granted {cpus} CPUs (env NICELY_CPUS=$NICELY_CPUS)"'
 ```
 
 Add `nicely` in front of heavy leaf tasks in your task runner (for example, `moon.yml`):
@@ -96,22 +96,27 @@ Add `nicely` in front of heavy leaf tasks in your task runner (for example, `moo
 ```yaml
 tasks:
   e2e:
-    command: nicely --cpus 2..6 --mem-per-worker 450M -- playwright test --workers={cpus}
+    command: nicely --cpus 1..6 -- playwright test --workers={cpus}
   test:
-    command: nicely --cpus 2..8 --mem-per-worker 300M -- vitest run --maxWorkers={cpus}
+    command: nicely --cpus 1..8 -- vitest run --maxWorkers={cpus}
   build:
-    command: nicely --cpus 1.. --mem-per-worker 500M -- cargo build -j {cpus}
+    command: nicely --cpus 1.. -- cargo build -j {cpus}
   typecheck:
-    command: nicely --cpus 1 --mem 800M -- tsc --noEmit
+    command: nicely --cpus 1 -- tsc --noEmit
   image:
     command: nicely --cpus 4 --mem 4G --unmeasured -- docker build -t app .
 ```
 
-`--unmeasured` marks a task whose real work runs where nicely can't measure it, such as a
-`docker build` or a container left outside its slice, whose work runs in the Docker daemon. Such a
-task is granted exactly what it declares: the top of `--cpus` and its `--mem` / `--mem-per-worker`,
-with no history applied, since history would measure only the client. Its runs are still recorded,
-marked so they never size the task's measured runs.
+Memory is learned from history by default (including automatic base + per-worker fitting for ranged
+tasks once clean runs span `≥ 2×` in width) without enabling a hard OOM kill cap; declare `--mem`
+or `--mem-per-worker` only when you need a run-one floor or a hard cap (see
+[Sizing Tasks](docs/sizing.md)).
+
+`--unmeasured` marks daemon-only work whose real work runs outside `nicely`'s measurement, such as
+`docker build` / BuildKit (or containers without `--container-mem*` whose work runs outside a Linux
+slice). Such a task is granted the top of `--cpus` and its declared memory with no history applied,
+and its runs never size measured runs (hard limits still apply to `CMD`; see
+[Sizing Tasks](docs/sizing.md#floors-hard-caps-and---unmeasured)).
 
 To adopt an existing repository's tasks (mise, Make, moon, `package.json`, or shell scripts) and
 pick flags consistently, see the bundled agent skill
@@ -119,28 +124,20 @@ pick flags consistently, see the bundled agent skill
 
 ## Sizing a task
 
-For the full day-one-to-refinement sizing workflow — starting without declared memory, reading the
-one-run `--provisional` probe, letting history size tasks, deciding when to declare memory, and
-tuning from telemetry — see [Sizing Tasks](docs/sizing.md).
+For the full day-one-to-refinement sizing workflow — leaving memory undeclared by default, how
+history and ranged auto-fit learn, when to declare memory, when to bench, and checking telemetry —
+see [Sizing Tasks](docs/sizing.md).
 
-When you need a measured scaling curve and base + per-worker memory split for a ranged task, sweep
-widths with `nicely bench`:
+When you need a verified `--mem` + `--mem-per-worker` split from run one, a measured CPU scaling
+knee, or widths history has never seen, sweep widths with `nicely bench`:
 
 ```sh
-nicely bench --key api:test -- cargo test -j {cpus} -- --test-threads={cpus}
+nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
 ```
 
-`nicely bench` runs the command as a normal governed task at width `1`, then doubling widths up to
-the host's cores (`--repeat 3` by default), bisects the midpoint where scaling flattens, excludes
-runs hit by outside load, missing samples, or memory pressure from timing fits (keeping
-outside-load and unsampled runs for memory), fits and verifies an upper memory envelope with 25%
-headroom (exiting `1` with rerun advice if a ranged fit fails), and prints one JSON report
-(`schema: 1`) with `knee`, `mem`, and `proposed` flags on stdout (progress and a per-width timing
-summary on stderr). Pass `{cpus}` (or read `NICELY_CPUS`) in the command so each width changes
-worker count; `runs[].duration_ms` and `widths[].median_ms` exclude grant wait (pass `--class
-gate` to queue bench runs ahead of background CI). Memory never lowers the proposed CPU top. Run
-`nicely bench --help` or see [`nicely bench`](docs/reference.md#sizing-tasks-nicely-bench) for
-flags and the JSON schema.
+See [Sizing Tasks — When to run `nicely bench`](docs/sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees)
+for how to interpret results and container caveats, or
+[`nicely bench`](docs/reference.md#sizing-tasks-nicely-bench) for flags and the JSON schema.
 
 ## Use Nicely with coding agents
 
@@ -293,19 +290,17 @@ When governing is on:
    memory; history only sizes the charge of one that didn't). Scripts that start containers should
    pass `$NICELY_CONTAINER_ARGS` unquoted (`docker run $NICELY_CONTAINER_ARGS …`); what it limits
    on each OS is in [the reference](docs/reference.md). On macOS, a 200 ms watchdog enforces
-   the same memory cap (`max(1.5× grant, grant + 256 MB)`), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
+   the same memory cap (`max(⌊1.5·grant⌋, grant + 256)` MB), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
    grant when the socket closes and stops the task's process group. On Linux the server also kills
    and stops the task's slice immediately, and `nicely serve` sweeps any stale slices at server
    start. When
    the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),
    `nicely` derives its default memory budget from that ceiling and caps available memory by the
-   ceiling's non-reclaimable headroom. Tasks that start containers declare `--container-mem SIZE`
-   alongside `--mem` for the client; the server books it against both the host budget and the macOS
-   Docker VM budget on a VM host (probing `docker info` lazily on the first `--container-mem` task,
-   leaving the default ¾·RAM host budget unchanged everywhere) and against the host budget only
-   elsewhere (see [how-it-works.md](docs/how-it-works.md#4-machine-backstops)). History tracks
-   `--container-mem` client memory separately so containers are not double-counted (see
-   [Memory learning](docs/how-it-works.md#memory-learning)).
+   ceiling's non-reclaimable headroom. Tasks declaring `--container-mem` /
+   `--container-mem-per-worker` book container memory on the host budget on Linux and against the
+   Docker VM budget only on macOS (where the default host budget temporarily adjusts to
+   `⌊0.75 × (host_RAM − V)⌋` while container tasks run), while history tracks client memory
+   separately; see [Governing Containers](docs/containers.md).
 
 ```mermaid
 flowchart LR
@@ -325,7 +320,7 @@ flowchart LR
 |---|---|
 | [Sizing Tasks](docs/sizing.md) | Ordered workflow for task authors: day-one leaf wrapping and `--provisional`, letting history size tasks, when to declare memory, when to run `nicely bench`, picking CPU knees, refining from telemetry, and container/build caveats. |
 | [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely bench`/`top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
-| [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, 0.6.0 fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
+| [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
 | [Governing Containers](docs/containers.md) | Client integration guide for container workloads: Linux task slices, `NICELY_CONTAINER_ARGS` and `NICELY_CGROUP_PARENT`, `--container-mem` / `--container-mem-per-worker`, macOS Docker VM budgets, platform enforcement, known gaps, and sizing. |
 | [Container Governing: Design History and Trade-offs](docs/container-design-history.md) | Multi-release design history (`v0.8.8`–`v0.8.21`), client-reported experiments and BuildKit spikes, accepted trade-offs, planned fixes, and open proposals. |
 | [Versions, Handoff & Troubleshooting](docs/troubleshooting.md) | Running multiple versions on one machine, verified binary handoff, autostart and idle upgrades, and diagnosing common issues (ungoverned runs, OOM kills, queue waits, server handoff errors). |

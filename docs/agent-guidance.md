@@ -11,10 +11,12 @@ and memory so everyone can keep working. It works when everyone participates.
   `git status` alone.
 - Choose a stable `--key` for the task. If its worker count can vary, start with floor `1`
   (`--cpus 1..N`) and pass `{cpus}` to its worker flag. Leave memory undeclared by default so
-  history sizes it without a hard kill cap—from `0.9.2`, ranged tasks fit base + per-worker on
-  their own once runs span `≥ 2×` in width (add `--provisional` for a first-run sizing line).
+  history sizes it without a hard kill cap—ranged tasks auto-fit base + per-worker once runs span
+  `≥ 2×` in width (`≥ 0.9.2`). Add `--provisional` for a first-run sizing line, but do **not**
+  paste its fixed `--mem` onto a ranged task (that disables auto-fit and turns on `MemoryMax`).
   Declare memory only when first runs must not overshoot, a hard cap is needed, or a ranged task
-  needs width-proportional bookings from run one:
+  needs width-proportional bookings from run one (`--unmeasured` is **not** exempt from `MemoryMax`
+  / watchdog when memory is declared, and its OOM kills never auto-double):
 
   ```sh
   nicely --cpus 1..8 --key myproject:rust-tests -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
@@ -34,17 +36,18 @@ For the full day-one-to-refinement workflow, see
   history size it. Do not repeat value flags (`--cpus`, `--mem`, `--mem-per-worker`,
   `--container-mem`, `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`): duplicates
   exit `64` (`≥ 0.8.24`).
-- **Exception — `nicely bench`:** use `nicely bench` for new ranged tasks that need a verified
-  base `--mem` + `--mem-per-worker` split or to measure widths history has never seen. Pass
-  `{cpus}` (or read `NICELY_CPUS`) in the command and `--class gate` if bench runs should queue
-  ahead of background CI:
+- **Exception — `nicely bench`:** use `nicely bench` for new ranged tasks needing a verified
+  declared `--mem` + `--mem-per-worker` split, a measured CPU knee, or widths history has never
+  seen. Pass `{cpus}` (or read `NICELY_CPUS`) in the command and `--class gate` to queue ahead of
+  background CI (`nicely bench` does not accept `--container-mem*`; see Sizing Tasks for container
+  caveats):
 
   ```sh
   nicely bench --key myproject:rust-tests --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
   ```
 
   Read the JSON on stdout (`proposed`, `knee`, `mem`, `notes`; run times exclude grant wait).
-  Outside CPU load and missing samples invalidate timings only, not memory (`≥ 0.8.25`). If a
-  ranged sweep cannot fit memory, `mem.fit` is `"failed"`, `proposed.mem` /
-  `proposed.mem_per_worker` are `null`, `nicely bench` exits `1` (`≥ 0.8.25`), and `mem.advice`
-  (also on stderr) says which widths to rerun or to bench the unwrapped inner command.
+  Outside CPU load and missing samples invalidate timings only, not memory. When memory-invalid
+  widths or a failed check prevent a ranged fit, `mem.fit` is `"failed"`, `proposed.mem` /
+  `proposed.mem_per_worker` are `null`, `nicely bench` exits `1`, and `mem.advice` (also on stderr)
+  says which widths to rerun or to bench the unwrapped inner command.

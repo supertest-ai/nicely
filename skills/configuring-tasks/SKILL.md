@@ -34,8 +34,8 @@ nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem 
 - **Breaking changes to watch:**
   - **≥ `0.8.24`:** Repeating any value flag (`--cpus`, `--mem`, `--mem-per-worker`,
     `--container-mem`, `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`, including
-    `=` forms) exits `64`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`) remain
-    idempotent.
+    `=` forms) exits `64`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`,
+    `--session-bus`) remain idempotent.
   - **≥ `0.8.25`:** `nicely bench` exits `1` when a ranged sweep cannot verify a memory fit
     (`mem.fit: "failed"`, `mem.advice` on stderr and in JSON).
 
@@ -49,8 +49,8 @@ needed; see [Choosing memory](#choosing-memory)):
 nicely --cpus 1..8 --key app:test -- cargo test -j {cpus} -- --test-threads={cpus}
 nicely --cpus 1..8 --key api:test -- pytest -n {cpus}
 nicely --cpus 1 --key web:typecheck -- tsc --noEmit
-nicely --cpus 1..4 --mem 1G --container-mem 2G --key api:integration -- pytest -n {cpus} tests/integration
-nicely --cpus 1..12 --mem 500M --container-mem 1G --container-mem-per-worker 750M --key web:e2e -- playwright test --workers={cpus}
+nicely --cpus 1..4 --container-mem 2G --key api:integration -- pytest -n {cpus} tests/integration
+nicely --cpus 1..12 --container-mem 1G --container-mem-per-worker 750M --key web:e2e -- playwright test --workers={cpus}
 ```
 
 | Tool | Knob |
@@ -113,45 +113,49 @@ To make a repository's tasks play nicely, when asked to:
 
 - **The tool accepts a worker count:** declare a range `--cpus 1..N` and pass `{cpus}` to that
   knob. Keep the floor at `1` (or the lowest width that passes reliably) so tasks can narrow under
-  load or tight memory. Use `--cpus 1..` / `--cpus 1..all` (`≥ 0.8.0`) when no lower ceiling is
-  known.
+  load or tight memory. Use `--cpus 1..` / `--cpus 1..all` when no lower ceiling is known.
 - **No worker knob** (or more workers don't help, e.g. installs, codegen, migrations): `--cpus 1`.
 - **Fixed width** (`--cpus 4`): only when the command has no useful range; pass `{cpus}` if a knob
   exists.
-- **Different ungoverned CI width:** add `--off-cpus <CI value>` (`≥ 0.8.6`), e.g.
+- **Different ungoverned CI width:** add `--off-cpus <CI value>`, e.g.
   `--cpus 1..all --off-cpus 2`. Ignored when governed; prevents an open-ended range from grabbing
   every core on an ungoverned CI host.
 
 ## Choosing memory
 
-- **Default: declare no memory.** Without `--mem` or `--mem-per-worker`, history sizes the booking
-  charge from the last 10 runs without turning on a hard OOM kill cap (`≥ 0.8.9`): from `0.9.2`,
-  ranged tasks automatically fit base + per-worker once clean runs span `≥ 2×` in width (falling
-  back to flat `max × 1.25` otherwise; fixed-width tasks stay flat). For a first-run sizing line on
-  a new task, add `--provisional` (`≥ 0.8.24`):
+- **Default: declare no memory.** Without `--mem` or `--mem-per-worker`, history sizes bookings from
+  the last 10 runs without turning on a hard OOM kill cap: ranged tasks automatically fit base +
+  per-worker once clean runs span `≥ 2×` in width (`≥ 0.9.2`, capped at `2·W` when `p > 0` and
+  `2·W < hi`), falling back to flat `max × 1.25` otherwise; fixed-width tasks stay flat. For a
+  first-run sizing reading on a new task, add `--provisional`:
 
   ```sh
   nicely --provisional --cpus 1..8 --key api:new-check -- pytest -n {cpus}
   ```
 
-  Once the first run looks reasonable, remove `--provisional` and let history handle sizing. (See
-  [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#1-day-one-wrap-the-leaf-and-get-a-first-line)
-  for confidence words and reason codes.)
+  Once the first run looks reasonable, remove `--provisional` and let history handle sizing. **Do
+  not paste the probe's fixed `--mem` onto a ranged task** — it disables undeclared ranged auto-fit,
+  locks in a floor, and turns on `MemoryMax` / watchdog from a single run (copy `--mem` only when
+  you intentionally want a fixed run-one floor and kill cap). See
+  [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#using---provisional-and-reading-the-probe).
 - **When to declare memory:** declare `--mem` and/or `--mem-per-worker` only when first runs must
-  not overshoot, the lane needs a hard OOM cap (`max(1.5× grant, grant + 256 MB)`), `{mem}` is read
-  ungoverned, or a ranged task needs width-proportional bookings from run one (or over a `< 2×`
-  width span).
+  not overshoot, the lane needs a hard OOM cap (`max(⌊1.5·grant⌋, grant + 256)` MB), `{mem}`
+  is read ungoverned, or a ranged task needs width-proportional bookings from run one (or over a
+  `< 2×` width span).
 - **Ranged declarations use base + per-worker:** when declaring memory on a ranged task, declare
   `--mem <base>` + `--mem-per-worker <slope>` so the server picks the widest width that fits free
-  memory from run one and history activates multi-width upper-envelope fitting at any two widths
-  (`≥ 0.8.17`). Check `mem + mem_per_worker × w ≥ ceil(peak × 1.25)` at every measured width.
-  Remember declarations are floors: history raises bookings above them and never lowers them.
+  memory from run one and history activates multi-width upper-envelope fitting at any two widths.
+  Check `mem + mem_per_worker × w ≥ ceil(peak × 1.25)` at every measured width. Remember
+  declarations are floors: history raises bookings above them and never lowers them.
 - **Containers and image builds:** pass `$NICELY_CONTAINER_ARGS` unquoted on `docker run` /
-  `docker create` (`≥ 0.8.12`), declare `--container-mem` (`≥ 0.8.14`) and/or
-  `--container-mem-per-worker` (`≥ 0.8.21`) alongside client memory, and use `--unmeasured`
-  (`≥ 0.8.9`) with stand-in `--cpus` / `--mem` for daemon-only work like `docker build` (and
-  containers outside a Linux slice). See
-  [docs/containers.md](https://github.com/supertest-ai/nicely/blob/main/docs/containers.md).
+  `docker create` (or `NICELY_CGROUP_PARENT` for API callers) and declare `--container-mem` and/or
+  `--container-mem-per-worker` (client `--mem` is optional unless you need a run-one floor under
+  Linux slice `MemoryMax`). Use `--unmeasured` with stand-in `--cpus` / `--mem` **only** for
+  daemon-only work like `docker build` / BuildKit (or containers without `--container-mem*` whose
+  work cannot be measured); never add `--unmeasured` to ranged `--container-mem*` tasks. Hard caps
+  still apply to `CMD` when memory is declared with `--unmeasured` (see
+  [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#floors-hard-caps-and---unmeasured)).
+  See [docs/containers.md](https://github.com/supertest-ai/nicely/blob/main/docs/containers.md).
 
 ## Class and key
 
@@ -171,15 +175,17 @@ A mise task (single braces pass through mise's templates unchanged), and a compo
 run = "nicely --cpus 1..8 --key web:test -- vitest run --maxWorkers={cpus}"
 
 [tasks.build]
-run = "nicely --cpus 1..8 --mem 500M --mem-per-worker 500M --key api:build -- sh -c 'make -j{cpus} && make check'"
+run = "nicely --cpus 1..8 --key api:build -- sh -c 'make -j{cpus} && make check'"
 ```
 
-Make recipes wrap the heavy commands where they run:
+Make recipes wrap the heavy commands where they run (declaring memory only on the opt-in `e2e` task
+that wants a run-one floor and hard cap):
 
 ```make
 build:
-	nicely --cpus 1.. --mem 500M --mem-per-worker 600M --key app:build -- ninja -C out -j {cpus}
+	nicely --cpus 1.. --key app:build -- ninja -C out -j {cpus}
 
+# Opt-in declared memory (run-one budget + hard cap):
 e2e:
 	nicely --cpus 1..6 --mem 500M --mem-per-worker 450M --key app:e2e -- playwright test --workers={cpus}
 ```
@@ -202,30 +208,30 @@ A script wraps the heavy command and `exec`s it, so signals and the exit code pa
 
 ```sh
 #!/bin/sh
-exec nicely --cpus 1..8 --mem 500M --mem-per-worker 600M --key app:build -- cargo build --release -j {cpus} "$@"
+exec nicely --cpus 1..8 --key app:build -- cargo build --release -j {cpus} "$@"
 ```
 
 ## Benchmarking tasks (`nicely bench`) — the exception
 
-Use `nicely bench` only for new ranged tasks needing a verified `--mem` + `--mem-per-worker` split,
-for widths history has never observed, or for core-hour-heavy / fixed-width tasks that need a
-measured CPU knee:
+Use `nicely bench` when you need a verified declared `--mem` + `--mem-per-worker` split, a measured
+CPU knee, or widths history has never seen:
 
 ```sh
 nicely bench --key api:test --class gate -- cargo test -j '{cpus}' -- --test-threads='{cpus}'
 ```
 
-- Timing validity (`widths[].valid`) and memory validity (`widths[].mem_valid`) are separate
-  (`≥ 0.8.25`): `outside_load` and `unsampled` disqualify timings only, not memory. Runs `< 400 ms`
-  give no memory evidence.
-- If a ranged sweep cannot verify `fixed_mb + per_worker_mb × w ≥ peak_mb × 1.25` across at least 2
-  memory-valid widths, `nicely bench` prints JSON with `mem.fit: "failed"`, writes `mem.advice` to
-  stderr (widths/`--repeat` to rerun, or to bench the unwrapped inner command for `nested_clamp`),
-  and **exits `1`** (`≥ 0.8.25`).
+Outside CPU load and missing samples disqualify timings only, not memory; `nicely bench` exits `1`
+with `mem.fit: "failed"` and `mem.advice` only when memory-invalid widths leave fewer than 2 usable
+`≥ 400 ms` widths or a per-width check fails (all-valid short sweeps yield `"unmeasured"`, exit `0`).
+`nicely bench` does not accept `--container-mem*`; see
+[docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#container-caveat)
+and [When to run `nicely bench`](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#4-when-to-run-nicely-bench-and-picking-cpu-knees).
 
 ## Refining over time
 
-Watch `events-YYYY-MM.jsonl`, `nicely status --brief`, and `nicely top` for `mem` waits, `oom: true`
-/ `killed` history entries, bookings far above `peak_mb`, and (on Linux) `throttled_usec` — see
-[docs/sizing.md#6-refining-over-time](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#6-refining-over-time)
+Watch `events-YYYY-MM.jsonl`, `nicely status --brief`, and `nicely top` (or `nicely top --once` in
+scripts and agent shells, `≥ 0.9.3`) for `mem` waits, `oom: true` / `killed` history entries,
+bookings far above `peak_mb`, `mem_cap_bound`, `container_left_running`, and (on Linux)
+`throttled_usec` — see
+[docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#5-checking-and-refining-sizing-from-events-and-live-views)
 and [docs/analysis.md](https://github.com/supertest-ai/nicely/blob/main/docs/analysis.md).

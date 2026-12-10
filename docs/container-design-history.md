@@ -203,14 +203,15 @@ recorded in `nicely`'s source or ADRs):
   cores outside any CPU limit). On Linux, `nicely serve` now records telemetry-only `docker.service`
   cgroup deltas (history tokens `dmb=` for daemon peak delta and `dsh=` for concurrent `--unmeasured`
   tasks, plus `daemon_*` event fields) while `--unmeasured` tasks run, alongside approximate
-  sliced-Linux container peak telemetry (`cmb=` / `container_peak_mb`), but sizing and admission do
-  not read those telemetry fields yet.
+  sliced-Linux container peak telemetry (`cmb=` / `container_peak_mb`). Neither is read by sizing
+  or admission, and `daemon_peak_mb` (`dmb=`/`dsh=`) is unsuitable for sizing; see
+  [Governing Containers — What is not covered and known gaps](containers.md#what-is-not-covered-and-known-gaps).
 
 ### What would close each gap
 
 | Gap | Status | What closes it |
 |---|---|---|
 | **macOS VM + host double count** (and VM-only oversize waiting on `mem_avail_mb`) | **Shipped** | Container memory books the VM budget only (`cmem_host = 0`) while host admission tracks `client(w)`. Default host budget stays `75%` of host RAM with no container task booked and switches to `⌊0.75 × (host_RAM − V)⌋` while a container task is booked. |
-| **Over-reserved `--unmeasured` stand-ins and invisible `dockerd` memory** | **Telemetry shipped; sizing open** | Linux `docker.service` cgroup delta telemetry (`dmb=`/`dsh=`, `daemon_*`) and sliced-Linux `cmb=`/`container_peak_mb` are recorded for observation; using them for admission or sizing remains open. |
+| **Over-reserved `--unmeasured` stand-ins and invisible `dockerd` memory** | **Telemetry-only (not for sizing)** | Linux `docker.service` cgroup delta telemetry (`dmb=`/`dsh=`, `daemon_*`) is telemetry-only and unsuitable for automatic or manual sizing (see [known gaps](containers.md#what-is-not-covered-and-known-gaps)); sliced-Linux `cmb=`/`container_peak_mb` remains approximate observation-only telemetry. |
 | **Governed image builds (`--builder` flag)** | **OPEN PROPOSAL (not a decision)** | Add a `--builder` flag only once an ephemeral-container + local-cache-registry approach (or upstream BuildKit cgroup isolation that preserves the build cache) is proven operationally across hosts. |
 | **Task-line shape enforcement (`nicely lint`)** | **OPEN PROPOSAL (not a decision)** | A possible `nicely lint` command checking repository task definitions (leaf-only wrapping, `{cpus}` forwarding, container flag shape) so client repositories do not have to maintain bespoke policy checks of their own. |
