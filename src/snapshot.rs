@@ -76,6 +76,10 @@ pub struct Snapshot {
     /// A supervisor owns the server (`nicely serve --supervised`). Absent from an older server.
     #[serde(default)]
     pub supervised: bool,
+    /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
+    /// Absent from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_source: Option<String>,
     /// The task at the head of the queue and, if known, how long until its reservation.
     pub head: Option<Head>,
     /// Oldest first.
@@ -271,6 +275,9 @@ pub struct HttpStatus {
     /// A supervisor owns the server (`nicely serve --supervised`).
     #[serde(default)]
     pub supervised: bool,
+    /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_source: Option<String>,
 }
 
 /// 42s, 3m05s, 1h02m.

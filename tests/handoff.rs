@@ -43,7 +43,8 @@ impl Env {
     /// Starts the server from `exe`, and waits for its identity.
     fn serve(&mut self, exe: &Path) {
         let mut c = Command::new(exe);
-        c.args(["serve", "--pool", "2"]).stderr(Stdio::null());
+        c.args(["serve", "--no-feedback", "--pool", "2"])
+            .stderr(Stdio::null());
         self.env(&mut c);
         self.server = Some(c.spawn().unwrap());
         until("the server listens with an identity", || {

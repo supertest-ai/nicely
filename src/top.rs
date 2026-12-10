@@ -733,6 +733,16 @@ fn title_line(app: &App, s: &Snapshot, w: u16) -> Line<'static> {
     if let Some(pid) = app.server_pid {
         parts.push((3, vec![Span::styled(format!("pid {pid}"), dim())]));
     }
+    if let Some(src) = s.args_source.as_deref() {
+        let label = match src {
+            "config" => "config",
+            "env_fallback" => "env fallback",
+            "built_in" => "built-in",
+            "explicit_argv" => "explicit argv",
+            other => other,
+        };
+        parts.push((4, vec![Span::styled(format!("args {label}"), dim())]));
+    }
 
     let brand_w = Line::from(parts[0].1.clone()).width();
     let must_w = Line::from(
@@ -2210,6 +2220,7 @@ mod tests {
                 pressure: "psi 0%".into(),
                 mem_backstop: false,
                 supervised: false,
+                args_source: None,
                 head: Some(Head {
                     id: 13,
                     reservation_in_s: Some(42.0),
@@ -2391,6 +2402,34 @@ mod tests {
         let narrow = text_at(&app, 64, 24);
         let first = narrow.lines().next().unwrap();
         assert!(first.contains("nicely v0.8.2 group"), "{first}");
+    }
+
+    #[test]
+    fn title_bar_shows_args_source_when_present_and_drops_it_first_when_narrow() {
+        for (raw, shown) in [
+            ("config", "args config"),
+            ("env_fallback", "args env fallback"),
+            ("built_in", "args built-in"),
+            ("explicit_argv", "args explicit argv"),
+        ] {
+            let mut app = fixture();
+            app.version = "0.10.0".into();
+            app.host = Some("orchestra".into());
+            app.server_pid = Some(27773);
+            snap(&mut app).args_source = Some(raw.into());
+
+            let wide = text_at(&app, 160, 24);
+            let first = wide.lines().next().unwrap();
+            assert!(first.contains(shown), "{raw}: {first}");
+            assert!(first.contains("orchestra"), "{raw}: {first}");
+            assert!(first.contains("pid 27773"), "{raw}: {first}");
+        }
+
+        // Absent from older servers: renders cleanly with no args tag.
+        let mut old = fixture();
+        old.version = "0.10.0".into();
+        let wide = text_at(&old, 160, 24);
+        assert!(!wide.lines().next().unwrap().contains("args "));
     }
 
     #[test]

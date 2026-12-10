@@ -17,6 +17,7 @@
 //!
 //! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
 //! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
+use crate::engine::types::ServeArgsSource;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -351,11 +352,63 @@ pub fn load() -> &'static Config {
     })
 }
 
-pub fn serve_args() -> String {
-    match std::env::var_os("NICELY_SERVE_ARGS") {
-        Some(args) => args.into_string().unwrap_or_default(),
-        None => load().serve.clone().unwrap_or_default(),
+/// Internal environment variable set by wrapper autostart and `nicely ensure` on the spawned
+/// `nicely serve` process so the server records where its arguments came from.
+pub const SERVE_ARGS_SOURCE_ENV: &str = "NICELY_SERVE_ARGS_SOURCE";
+
+/// Resolved arguments for an auto-started `nicely serve` process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedServeArgs {
+    /// Whitespace-separated arguments to pass to `nicely serve`.
+    pub args: String,
+    /// Which source supplied the arguments (`Config`, `EnvFallback`, or `BuiltIn`).
+    pub source: ServeArgsSource,
+    /// One-line warning to print once per server start when both `config.toml` `serve =` and
+    /// `NICELY_SERVE_ARGS` are set and differ after whitespace splitting.
+    pub ignored_env_warning: Option<String>,
+}
+
+fn resolve_serve_args(
+    file: Option<&str>,
+    env: Option<&str>,
+    config_path: &Path,
+) -> ResolvedServeArgs {
+    if let Some(cfg_args) = file {
+        let ignored_env_warning = env
+            .filter(|env_args| !cfg_args.split_whitespace().eq(env_args.split_whitespace()))
+            .map(|_| {
+                format!(
+                    "nicely: NICELY_SERVE_ARGS ignored; config.toml serve = wins ({})",
+                    config_path.display()
+                )
+            });
+        return ResolvedServeArgs {
+            args: cfg_args.to_string(),
+            source: ServeArgsSource::Config,
+            ignored_env_warning,
+        };
     }
+    if let Some(env_args) = env {
+        return ResolvedServeArgs {
+            args: env_args.to_string(),
+            source: ServeArgsSource::EnvFallback,
+            ignored_env_warning: None,
+        };
+    }
+    ResolvedServeArgs {
+        args: String::new(),
+        source: ServeArgsSource::BuiltIn,
+        ignored_env_warning: None,
+    }
+}
+
+/// Resolves auto-start server arguments: `config.toml` `serve =` wins when present,
+/// `NICELY_SERVE_ARGS` is a fallback when `serve =` is absent, else built-in defaults.
+pub fn serve_args() -> ResolvedServeArgs {
+    let file = load().serve.as_deref();
+    let env = std::env::var_os("NICELY_SERVE_ARGS").map(|v| v.to_string_lossy().into_owned());
+    let p = path();
+    resolve_serve_args(file, env.as_deref(), &p)
 }
 
 /// A switch: the environment when set, else the file, else off. `env` is whether its variable is
@@ -792,5 +845,74 @@ mod tests {
         ));
         assert!(!hex_scope.matches("docker-.scope"));
         assert!(!hex_scope.matches("docker-xyz.scope"));
+    }
+
+    #[test]
+    fn serve_args_prefers_config_then_env_fallback_then_built_in_and_warns_only_when_different() {
+        let p = Path::new("/cfg/nicely/config.toml");
+
+        assert_eq!(
+            resolve_serve_args(Some("--pool 4"), None, p),
+            ResolvedServeArgs {
+                args: "--pool 4".into(),
+                source: ServeArgsSource::Config,
+                ignored_env_warning: None,
+            }
+        );
+        assert_eq!(
+            resolve_serve_args(None, Some("--pool 2"), p),
+            ResolvedServeArgs {
+                args: "--pool 2".into(),
+                source: ServeArgsSource::EnvFallback,
+                ignored_env_warning: None,
+            }
+        );
+        // Equal after whitespace splitting -> silent.
+        assert_eq!(
+            resolve_serve_args(
+                Some("--sched group --idle-exit 0"),
+                Some("  --sched\tgroup  --idle-exit 0 "),
+                p
+            ),
+            ResolvedServeArgs {
+                args: "--sched group --idle-exit 0".into(),
+                source: ServeArgsSource::Config,
+                ignored_env_warning: None,
+            }
+        );
+        // Empty config serve = "" vs whitespace-only env -> equal, silent, source = config.
+        assert_eq!(
+            resolve_serve_args(Some(""), Some("   "), p),
+            ResolvedServeArgs {
+                args: "".into(),
+                source: ServeArgsSource::Config,
+                ignored_env_warning: None,
+            }
+        );
+        // Different tokens -> config wins with one warning naming the file.
+        let diff = resolve_serve_args(Some("--pool 4"), Some("--pool 2"), p);
+        assert_eq!(diff.args, "--pool 4");
+        assert_eq!(diff.source, ServeArgsSource::Config);
+        let warn = diff.ignored_env_warning.expect("warning when differing");
+        assert!(
+            warn.contains("NICELY_SERVE_ARGS") && warn.contains("/cfg/nicely/config.toml"),
+            "{warn}"
+        );
+
+        // Empty config serve = "" beats non-empty env and warns.
+        let empty_cfg = resolve_serve_args(Some(""), Some("--pool 2"), p);
+        assert_eq!(empty_cfg.args, "");
+        assert_eq!(empty_cfg.source, ServeArgsSource::Config);
+        assert!(empty_cfg.ignored_env_warning.is_some());
+
+        // Neither -> built-in.
+        assert_eq!(
+            resolve_serve_args(None, None, p),
+            ResolvedServeArgs {
+                args: "".into(),
+                source: ServeArgsSource::BuiltIn,
+                ignored_env_warning: None,
+            }
+        );
     }
 }

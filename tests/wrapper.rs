@@ -29,7 +29,7 @@ impl Env {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let server = Command::new(NICELY)
-            .arg("serve")
+            .args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
@@ -3811,7 +3811,16 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
 fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
     let e = Env::with_machine(
         "cmempw-clonly",
-        &["--pool", "6", "--mem-budget", "20000", "--reserve", "0"],
+        &[
+            "--pool",
+            "6",
+            "--mem-budget",
+            "20000",
+            "--reserve",
+            "0",
+            "--sched",
+            "fifo",
+        ],
         "cpus=6,mem_avail=24000",
     );
     let key = "cmempw-only-key";

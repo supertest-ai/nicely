@@ -686,7 +686,7 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }
@@ -802,16 +802,32 @@ fn main() {
             cfg.mem_phys_mb = Some(phys_mb);
             cfg.mem_budget_explicit = options.mem_budget.is_some();
             cfg.pid = std::process::id();
-            cfg.sched = options.sched.unwrap_or(SchedMode::Fifo);
+            cfg.sched = options.sched.unwrap_or(SchedMode::Group);
             cfg.charge_rule = options.charge_rule.unwrap_or(ChargeRule::V1Peak);
             cfg.reserve = options.reserve.map_or((pool / 8).max(1), |n| n as usize);
-            cfg.feedback = options.feedback;
+            cfg.feedback = options.feedback_enabled();
+            if !cfg.feedback && options.queue_aware_growth {
+                eprintln!(
+                    "nicely serve: --queue-aware-growth requires feedback (remove --no-feedback)"
+                );
+                exit(64);
+            }
+            if !cfg.feedback && options.baseline.is_some() {
+                eprintln!("nicely serve: --baseline requires feedback (remove --no-feedback)");
+                exit(64);
+            }
             cfg.queue_aware_growth = options.queue_aware_growth;
             cfg.baseline = options.baseline.unwrap_or(0.0);
             if !cfg.baseline.is_finite() {
                 eprintln!("nicely serve: --baseline must be finite");
                 exit(64);
             }
+            cfg.args_source = Some(
+                std::env::var(config::SERVE_ARGS_SOURCE_ENV)
+                    .ok()
+                    .and_then(|s| engine::types::ServeArgsSource::parse(&s))
+                    .unwrap_or(engine::types::ServeArgsSource::ExplicitArgv),
+            );
             cfg.initial_mem_avail_mb = avail_mb;
             cfg.mem_ceiling_cgroup = ceiling.as_ref().map(|c| c.cgroup.clone());
             cfg.mem_ceiling_mb = ceiling_limit_mb;
