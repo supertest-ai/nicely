@@ -862,7 +862,11 @@ mod tests {
             vec!["/usr/bin/docker".into(), "compose".into(), "up".into()],
             vec!["docker-compose".into(), "up".into()],
             vec!["podman".into(), "run".into(), "alpine".into()],
-            vec!["/usr/local/bin/nerdctl".into(), "run".into(), "alpine".into()],
+            vec![
+                "/usr/local/bin/nerdctl".into(),
+                "run".into(),
+                "alpine".into(),
+            ],
             vec![
                 "env".into(),
                 "COMPOSE_PROJECT_NAME=x".into(),
@@ -875,14 +879,26 @@ mod tests {
                 "-c".into(),
                 "docker compose up --exit-code-from app".into(),
             ],
-            vec!["bash".into(), "-c".into(), "sleep 0.5; docker run alpine".into()],
+            vec![
+                "bash".into(),
+                "-c".into(),
+                "sleep 0.5; docker run alpine".into(),
+            ],
             vec![
                 "sh".into(),
                 "-c".into(),
                 "true && /usr/bin/docker-compose up".into(),
             ],
-            vec!["bash".into(), "-c".into(), "false || podman run alpine".into()],
-            vec!["sh".into(), "-c".into(), "cat img.tar | nerdctl load".into()],
+            vec![
+                "bash".into(),
+                "-c".into(),
+                "false || podman run alpine".into(),
+            ],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "cat img.tar | nerdctl load".into(),
+            ],
             vec!["sh".into(), "-c".into(), "FOO=1 compose up".into()],
         ] {
             let mut input = clean_linux_sliced();
@@ -936,7 +952,9 @@ mod tests {
                 );
                 assert!(p_off.proposed.is_some(), "{platform:?}");
                 assert!(
-                    p_off.format_text().contains("container-mem not observable here"),
+                    p_off
+                        .format_text()
+                        .contains("container-mem not observable here"),
                     "{platform:?}: {}",
                     p_off.format_text()
                 );
@@ -964,7 +982,11 @@ mod tests {
             vec!["sh".into(), "-c".into(), "echo docker".into()],
             vec!["bash".into(), "-c".into(), "sleep 0.5; echo docker".into()],
             vec!["sh".into(), "-c".into(), "echo 'a; docker run x'".into()],
-            vec!["sh".into(), "-c".into(), "echo \"a && podman run x\"".into()],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "echo \"a && podman run x\"".into(),
+            ],
             vec!["sh".into(), "-c".into(), "echo ok 2>&1 nerdctl".into()],
         ] {
             let mut non_docker = clean_linux_sliced();
