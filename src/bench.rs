@@ -147,10 +147,6 @@ pub(crate) struct RunRecord {
     pub nested_cpus_max: Option<usize>,
     pub throttled_usec: Option<u64>,
     pub throttled_ratio: Option<f64>,
-    /// True when the task event shows container work ran outside nicely's cgroup measurement
-    /// (for example on macOS, on Linux without a task slice, or for an `--unmeasured` Docker task).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub container_unmeasured: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -162,7 +158,6 @@ pub(crate) enum InvalidReason {
     Unsampled,
     ShortGrant,
     NestedClamp,
-    ContainerUnmeasured,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -293,8 +288,6 @@ pub(crate) fn analyze(
                 .any(|r| r.nested_cpus_max.is_some_and(|n| n < width))
             {
                 Some(InvalidReason::NestedClamp)
-            } else if runs.iter().any(|r| r.container_unmeasured) {
-                Some(InvalidReason::ContainerUnmeasured)
             } else if runs.iter().any(|r| r.samples == 0) {
                 Some(InvalidReason::Unsampled)
             } else if runs.iter().any(|r| r.mem_pressure) {
@@ -305,8 +298,8 @@ pub(crate) fn analyze(
                 None
             };
             // Outside load and unsampled runs qualify timings only; memory peaks barely move with
-            // host CPU load, so only run failures, short grants, nested clamps, unmeasured
-            // container work, and memory pressure disqualify a width for memory fitting.
+            // host CPU load, so only run failures, short grants, nested clamps, and memory pressure
+            // disqualify a width for memory fitting.
             let mem_invalid_reason = if runs.is_empty() || runs.iter().any(|r| r.exit != Some(0)) {
                 Some(InvalidReason::Failed)
             } else if runs.iter().any(|r| r.granted.is_some_and(|g| g < width)) {
@@ -316,8 +309,6 @@ pub(crate) fn analyze(
                 .any(|r| r.nested_cpus_max.is_some_and(|n| n < width))
             {
                 Some(InvalidReason::NestedClamp)
-            } else if runs.iter().any(|r| r.container_unmeasured) {
-                Some(InvalidReason::ContainerUnmeasured)
             } else if runs.iter().any(|r| r.mem_pressure) {
                 Some(InvalidReason::MemPressure)
             } else {
@@ -611,9 +602,6 @@ fn describe_mem_invalid_width(w: &WidthReport) -> String {
             }
         }
         Some(InvalidReason::MemPressure) => format!("width {} hit memory pressure", w.width),
-        Some(InvalidReason::ContainerUnmeasured) => {
-            format!("width {} had unmeasured container work", w.width)
-        }
         _ => format!("width {} was unusable for memory", w.width),
     }
 }
@@ -686,23 +674,6 @@ fn fit_memory(widths: &[WidthReport]) -> (MemReport, Option<String>) {
         .max()
         .or(any_evidence_max)
         .unwrap_or(0);
-
-    if widths
-        .iter()
-        .any(|w| w.mem_invalid_reason == Some(InvalidReason::ContainerUnmeasured))
-    {
-        return (
-            MemReport {
-                fit: MemFitKind::Unmeasured,
-                fixed_mb: 0,
-                per_worker_mb: 0,
-                max_peak_mb,
-                checks: Vec::new(),
-                advice: None,
-            },
-            Some("container not measured on this host".to_string()),
-        );
-    }
 
     if !is_ranged {
         if any_evidence_max.is_none() {
@@ -1127,12 +1098,6 @@ struct RawTaskEvent {
     peak_mc: Option<u64>,
     exit: Option<i32>,
     throttled_usec: Option<u64>,
-    /// Observed container peak memory (MB), present on sliced Linux runs with declared container memory.
-    container_peak_mb: Option<u64>,
-    /// True when the task declared `--container-mem` or `--container-mem-per-worker`.
-    container_mem_declared: bool,
-    /// Docker daemon (`docker.service`) memory delta (MB) recorded for `--unmeasured` Linux tasks.
-    docker_daemon_peak_mb: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1233,10 +1198,6 @@ fn read_matching_events(
                         peak_mc: v["peak_mc"].as_u64(),
                         exit,
                         throttled_usec: v["throttled_usec"].as_u64(),
-                        container_peak_mb: v["container_peak_mb"].as_u64(),
-                        container_mem_declared: v["container_mem_mb"].as_u64().unwrap_or(0) > 0
-                            || v["container_mem_per_worker_mb"].as_u64().unwrap_or(0) > 0,
-                        docker_daemon_peak_mb: v["daemon_peak_mb"].as_u64(),
                     });
                 }
                 Some("sample") => {
@@ -1301,14 +1262,6 @@ fn join_runs(
         let throttled_ratio = task.throttled_usec.and_then(|us| {
             (task.duration_ms > 0).then(|| us as f64 / (task.duration_ms as f64 * 1000.0))
         });
-        // On sliced Linux (both rootless and rootful-twin), runs with declared container memory
-        // emit `container_peak_mb`. Its absence on a long-enough run indicates an unsliced host
-        // (macOS, Linux with `NICELY_CGROUP=0`, or Linux scope-only without `busctl`).
-        let declared_container_mem_unmeasured = task.container_mem_declared
-            && task.container_peak_mb.is_none()
-            && task.duration_ms >= MIN_MEM_EVIDENCE_MS;
-        let container_unmeasured =
-            declared_container_mem_unmeasured || task.docker_daemon_peak_mb.is_some();
         let rec = RunRecord {
             duration_ms: task.duration_ms,
             wait_ms: task.wait_ms,
@@ -1324,7 +1277,6 @@ fn join_runs(
             nested_cpus_max: task.nested_cpus_max,
             throttled_usec: task.throttled_usec,
             throttled_ratio,
-            container_unmeasured,
         };
         by_width.entry(task.requested_width).or_default().push(rec);
     }
@@ -1597,13 +1549,7 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
     for summary in summarize_widths(&analysis.widths) {
         eprintln!("{}", format_width_summary(&summary));
     }
-    if analysis
-        .widths
-        .iter()
-        .any(|w| w.mem_invalid_reason == Some(InvalidReason::ContainerUnmeasured))
-    {
-        eprintln!("nicely bench: container not measured on this host");
-    } else if let Some(ref advice) = analysis.mem.advice {
+    if let Some(ref advice) = analysis.mem.advice {
         eprintln!("nicely bench: cannot fit memory: {advice}");
     }
 
@@ -1659,7 +1605,6 @@ mod tests {
             nested_cpus_max: None,
             throttled_usec: None,
             throttled_ratio: None,
-            container_unmeasured: false,
         }
     }
 
@@ -2410,7 +2355,6 @@ mod tests {
                         nested_cpus_max: r["nested_cpus_max"].as_u64().map(|x| x as usize),
                         throttled_usec: r["throttled_usec"].as_u64(),
                         throttled_ratio: r["throttled_ratio"].as_f64(),
-                        container_unmeasured: r["container_unmeasured"].as_bool().unwrap_or(false),
                     })
                     .collect();
                 (width, runs)
@@ -2878,106 +2822,5 @@ mod tests {
         assert!(a.mem.advice.is_none());
         assert!(a.proposed.mem.is_none());
         assert!(a.proposed.mem_per_worker.is_none());
-    }
-
-    #[test]
-    fn unmeasured_container_runs_report_container_not_measured_with_no_rerun_advice() {
-        let make_task = |width: usize,
-                         container_peak_mb: Option<u64>,
-                         docker_daemon_peak_mb: Option<u64>,
-                         container_mem_declared: bool,
-                         peak_mb: u64| RawTaskEvent {
-            requested_width: width,
-            granted: Some(width),
-            nested_cpus_max: None,
-            start_ms: 1_000,
-            end_ms: 11_000,
-            duration_ms: 10_000,
-            wait_ms: 0,
-            cpu_ms: Some(if container_peak_mb.is_some() {
-                width as u64 * 8_000
-            } else {
-                200
-            }),
-            peak_mb,
-            peak_mc: Some(1_000),
-            exit: Some(0),
-            throttled_usec: Some(0),
-            container_peak_mb,
-            container_mem_declared,
-            docker_daemon_peak_mb,
-        };
-        let noisy_samples = vec![RawSampleEvent {
-            t: 6_000,
-            cores_outside: 3.5,
-            pressure: "psi 0.00%".into(),
-            mem_backstop: false,
-        }];
-
-        // Case 1: unsliced host (macOS, Linux with NICELY_CGROUP=0, or Linux scope-only without
-        // busctl) where container memory was declared but no container_peak_mb was recorded.
-        let unsliced_tasks = vec![
-            make_task(1, None, None, true, 32),
-            make_task(2, None, None, true, 34),
-        ];
-        let inputs = join_runs(&unsliced_tasks, &noisy_samples, &[1, 2]);
-        assert!(inputs[0].1[0].container_unmeasured);
-        assert!(inputs[1].1[0].container_unmeasured);
-        let a = analyze(&inputs, 8, 0.5, None);
-        assert_eq!(
-            a.widths[0].invalid_reason,
-            Some(InvalidReason::ContainerUnmeasured)
-        );
-        assert_eq!(
-            a.widths[0].mem_invalid_reason,
-            Some(InvalidReason::ContainerUnmeasured)
-        );
-        assert_eq!(a.mem.fit, MemFitKind::Unmeasured);
-        assert!(
-            a.mem.advice.is_none(),
-            "must give no rerun advice: {:?}",
-            a.mem.advice
-        );
-        assert!(a.proposed.mem.is_none());
-        assert!(a.proposed.mem_per_worker.is_none());
-        assert!(
-            a.notes
-                .iter()
-                .any(|n| n.contains("container not measured on this host")),
-            "{:?}",
-            a.notes
-        );
-
-        // Case 2: undeclared `--unmeasured` container work, seen only as docker daemon growth.
-        let explicit_unmeasured = vec![
-            make_task(1, None, Some(900), false, 32),
-            make_task(2, None, Some(1_400), false, 34),
-        ];
-        let explicit_inputs = join_runs(&explicit_unmeasured, &noisy_samples, &[1, 2]);
-        assert!(explicit_inputs[0].1[0].container_unmeasured);
-        let explicit = analyze(&explicit_inputs, 8, 0.5, None);
-        assert_eq!(explicit.mem.fit, MemFitKind::Unmeasured);
-        assert!(explicit.mem.advice.is_none());
-
-        // Case 3: measured rootful-twin container runs (container_peak_mb present, low
-        // outside load, GB-range peaks) stay valid and produce a per-worker memory fit.
-        let quiet_samples = vec![RawSampleEvent {
-            t: 6_000,
-            cores_outside: 0.1,
-            pressure: "psi 0.00%".into(),
-            mem_backstop: false,
-        }];
-        let measured_tasks = vec![
-            make_task(1, Some(2470), None, true, 2500),
-            make_task(2, Some(3465), None, true, 3500),
-        ];
-        let measured_inputs = join_runs(&measured_tasks, &quiet_samples, &[1, 2]);
-        assert!(!measured_inputs[0].1[0].container_unmeasured);
-        assert!(!measured_inputs[1].1[0].container_unmeasured);
-        let measured = analyze(&measured_inputs, 8, 0.5, None);
-        assert!(measured.widths.iter().all(|w| w.valid && w.mem_valid));
-        assert_eq!(measured.mem.fit, MemFitKind::PerWorker);
-        assert!(measured.mem.fixed_mb > 0 && measured.mem.per_worker_mb > 0);
-        assert!(measured.mem.advice.is_none());
     }
 }

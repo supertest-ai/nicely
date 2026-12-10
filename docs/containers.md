@@ -145,17 +145,9 @@ Notes on `NICELY_CONTAINER_ARGS`:
   or `cap_mb(asked_client)` when only `--mem` / `--mem-per-worker` was declared, bounded by any
   Linux cgroup ceiling.
 - The sliced form **measures and limits** containers under rootless Docker with the systemd cgroup
-  driver (shared `CPUQuota`, `MemoryMax`, and teardown). Under **rootful** Docker with the systemd
-  cgroup driver, `dockerd` resolves `nicely_<pid>.slice` in the system manager, placing the task's
-  containers in a root-level slice of the same name (`/sys/fs/cgroup/nicely_<pid>.slice`). `nicely`
-  **measures** that slice alongside the user slice—summing both slices' `memory.current` on each
-  sample and taking the maximum of the sum, and adding the root-level slice's `cpu.stat` to both
-  the task's CPU time and the server's governed CPU share—while ignoring any pre-existing
-  `docker-*.scope` children present before task start if a PID was recycled. It records
-  `container_cgroup: "rootful-twin"` on the `task` event and `cg=rootful-twin` in history, but
-  **cannot limit or stop** the system slice (no `MemoryMax`, no `CPUQuota`, and any container `CMD`
-  leaves behind keeps running past the task). Set `NICELY_CGROUP=0` on such hosts if you prefer
-  per-container `--memory` caps instead of slice measurement.
+  driver (shared `CPUQuota`, `MemoryMax`, and teardown). Under **rootful** Docker it **measures but
+  cannot limit or stop** them (see [Enforcement by platform](#enforcement-by-platform)). Set
+  `NICELY_CGROUP=0` on such hosts if you prefer per-container `--memory` caps instead.
 - No form emits `--cpus`: `dockerd` rejects a `--cpus` value above its VM's CPU count, which the
   wrapper does not see.
 - `NICELY_CGROUP_PARENT` (sliced Linux) and `NICELY_TASK_ID` (all governed tasks; see
@@ -258,9 +250,7 @@ Relevant exit codes for container tasks:
     rootful Docker (systemd cgroup driver), it measures whole-group `peak_mb` and CPU (client plus
     containers combined, via the user slice or root-level twin) into a single combined memory
     proposal. Elsewhere it cannot see container memory: on macOS the containers run inside the VM,
-    and on unsliced Linux they run outside the task's cgroup (when `nicely bench` detects an
-    unmeasured container path, it reports `"container not measured on this host"` with no rerun
-    advice).
+    and on unsliced Linux they run outside the task's cgroup.
 
 ## Client integration checklist
 
