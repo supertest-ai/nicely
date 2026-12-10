@@ -1750,6 +1750,7 @@ mod tests {
             final_cpu_credited: false,
             last_sampled_cpu_ms: 0,
             last_cpu_mc: None,
+            recent_cpu_mc: VecDeque::new(),
             sampled_rss_mb: 0,
             current_rss_mb: None,
             slice_nonreclaimable_mb: None,
