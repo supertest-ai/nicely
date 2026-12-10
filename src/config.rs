@@ -5,11 +5,16 @@
 //!
 //! ```toml
 //! govern = true                                     # NICELY, when set, wins
-//! serve = "--sched group --feedback --idle-exit 0"  # NICELY_SERVE_ARGS, when set, wins
+//! serve = "--idle-exit 0"                           # wins over NICELY_SERVE_ARGS (env is fallback only)
 //! supervised = true                                 # NICELY_SUPERVISED, when set, wins
 //! alone_grace_s = 600                               # NICELY_ALONE_GRACE_S, when set, wins
 //! daemon_cgroups = ["system.slice/docker.service"]  # Linux daemon cgroups summed for telemetry
 //! ```
+//!
+//! Server arguments belong to the host: when `serve` is present in `config.toml` it beats
+//! `NICELY_SERVE_ARGS` (printing one warning per server start if both are set and differ after
+//! whitespace splitting). When neither is set, `nicely serve` uses its built-in defaults
+//! (`--sched group --feedback --idle-exit 600`).
 //!
 //! `supervised` says this host has a supervisor running `nicely serve --supervised`: no wrapper
 //! and no `nicely ensure` ever starts a server or asks one to retire. A wrapper finding no server
