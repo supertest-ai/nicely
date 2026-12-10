@@ -373,6 +373,8 @@ pub struct Sampler {
     prev: Option<PrevSnapshot>,
     ceiling: Option<MemCeiling>,
     container_vm: ContainerVmProbe,
+    #[cfg(target_os = "linux")]
+    twin_trackers: HashMap<ProcKey, RootfulTwinTracker>,
 }
 
 struct PrevSnapshot {
@@ -380,7 +382,7 @@ struct PrevSnapshot {
     busy: f64,
     table: HashMap<ProcKey, ProcEntry>,
     yielding: crate::Yields,
-    slices: HashMap<ProcKey, u64>,
+    slices: HashMap<ProcKey, SliceCpu>,
 }
 
 impl Sampler {
@@ -389,7 +391,15 @@ impl Sampler {
             prev: None,
             ceiling,
             container_vm,
+            #[cfg(target_os = "linux")]
+            twin_trackers: HashMap::new(),
         }
+    }
+
+    /// Registers a task's grant-time rootful-slice baseline before `GRANT` is sent to the wrapper.
+    #[cfg(target_os = "linux")]
+    pub fn register_task_twin(&mut self, key: ProcKey, tracker: RootfulTwinTracker) {
+        self.twin_trackers.insert(key, tracker);
     }
 
     pub fn probe_container_vm(&mut self) -> Option<usize> {
@@ -411,11 +421,14 @@ impl Sampler {
         let cur_busy = crate::machine_busy();
         let cur_table = full_proc_table();
         #[cfg(target_os = "linux")]
-        let cur_slices = task_slice_usec(roots, Path::new("/sys/fs/cgroup"), unsafe {
-            libc::getuid()
-        });
+        let cur_slices = task_slice_usec(
+            roots,
+            Path::new("/sys/fs/cgroup"),
+            unsafe { libc::getuid() },
+            &mut self.twin_trackers,
+        );
         #[cfg(not(target_os = "linux"))]
-        let cur_slices = HashMap::new();
+        let cur_slices: HashMap<ProcKey, SliceCpu> = HashMap::new();
         let mut union_cur: HashSet<ProcKey> = HashSet::new();
         let mut per_root_cur: Vec<(SampleRoot, HashSet<ProcKey>)> = Vec::new();
         for r in roots {
@@ -602,43 +615,396 @@ fn is_nicely_task_scope(name: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// CPU time (µs) so far of each task's slice (`nicely_<wrapper_pid>.slice`, Linux), by its wrapper.
-/// The slice holds the task's scope and work it handed to a daemon (a container given
-/// `--cgroup-parent`), which its process tree doesn't show. A wrapper from before task slices makes none.
+/// Cumulative CPU time (µs) observed for a task's user-systemd slice and, when containers run
+/// under rootful Docker with the systemd cgroup driver, its root-level slice of the same name
+/// (`/sys/fs/cgroup/nicely_<wrapper_pid>.slice`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SliceCpu {
+    own_usec: Option<u64>,
+    twin_usec: Option<u64>,
+}
+
+/// Filesystem identity `(st_dev, st_ino)` used to detect directory recreation.
+pub(crate) type DirIdentity = (u64, u64);
+
+/// Reads `(st_dev, st_ino)` from `meta`.
+pub(crate) fn meta_dev_ino(meta: &std::fs::Metadata) -> DirIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// Parses `usage_usec` from a cgroup v2 `cpu.stat` payload.
+pub(crate) fn parse_cpu_stat_usec(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|l| l.strip_prefix("usage_usec ")?.parse::<u64>().ok())
+}
+
+/// Reads `usage_usec` from `<dir>/cpu.stat`.
+pub(crate) fn read_cpu_stat_usec(dir: &Path) -> Option<u64> {
+    let stat = std::fs::read_to_string(dir.join("cpu.stat")).ok()?;
+    parse_cpu_stat_usec(&stat)
+}
+
+/// Reads a single unsigned integer from `<dir>/<file>` (e.g. `memory.current`).
+pub(crate) fn read_cgroup_u64(dir: &Path, file: &str) -> Option<u64> {
+    std::fs::read_to_string(dir.join(file))
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+/// True when a cgroup v2 directory's `cgroup.events` reports `populated 1`.
+fn cgroup_dir_populated(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("cgroup.events")).is_ok_and(|events| {
+        events.lines().any(|l| {
+            l.strip_prefix("populated ")
+                .is_some_and(|v| v.trim() != "0")
+        })
+    })
+}
+
+/// Extracts the 12-character container ID prefix from a `docker-<id>.scope` directory name.
+fn parse_docker_scope_id(name: &str) -> Option<String> {
+    let raw = name.strip_prefix("docker-")?.strip_suffix(".scope")?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.chars().take(12).collect())
+}
+
+/// Lists direct `docker-<id>.scope` child directories under `dir` with their `(dev, ino)`.
+fn list_docker_scopes(dir: &Path) -> Vec<(String, PathBuf, DirIdentity)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if parse_docker_scope_id(&name).is_none() {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_dir()
+        {
+            out.push((name, path, meta_dev_ino(&meta)));
+        }
+    }
+    out
+}
+
+/// Root-level cgroup directory where rootful Docker with the systemd cgroup driver places
+/// containers started with `--cgroup-parent=nicely_<wrapper_pid>.slice`.
+pub(crate) fn rootful_twin_slice_dir(cgroup_root: &Path, wrapper_pid: i32) -> PathBuf {
+    cgroup_root.join(format!("nicely_{wrapper_pid}.slice"))
+}
+
+/// One live reading from [`RootfulTwinTracker::sample`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TwinSample {
+    /// Current live memory usage (`memory.current`, bytes) across the task's containers in the
+    /// root-level slice.
+    pub mem_bytes: u64,
+    /// Cumulative CPU time (`usage_usec`, monotonically non-decreasing across slice recreations
+    /// and sequential container scopes) for this task's containers in the root-level slice.
+    pub cpu_usec: u64,
+}
+
+#[derive(Clone, Debug)]
+enum TwinMode {
+    /// The root-level slice was absent at task start (or a pre-existing slice was later removed
+    /// and recreated). Read the parent slice's totals and accumulate CPU across slice generations.
+    WholeSlice {
+        /// `(dev, ino)` of the slice generation currently being read (`None` until first seen).
+        cur_id: Option<DirIdentity>,
+        /// Last `usage_usec` observed in the current slice generation.
+        cur_gen_cpu_usec: u64,
+        /// Cumulative `usage_usec` banked from earlier slice generations before recreation.
+        cpu_offset_usec: u64,
+    },
+    /// The root-level slice already existed at task start (recycled PID). Snapshot its existing
+    /// `docker-*.scope` children by `(name, (dev, ino))` and measure only scopes not in that set,
+    /// retaining each new scope's last seen `usage_usec` after it exits.
+    NewScopesOnly {
+        /// `(dev, ino)` of the pre-existing parent slice directory.
+        parent_id: DirIdentity,
+        /// `docker-*.scope` children present at task start, excluded from measurement.
+        stale_scopes: HashSet<(String, DirIdentity)>,
+        /// Last observed `usage_usec` for each non-stale scope `(name, (dev, ino))`.
+        scope_cpu_usec: HashMap<(String, DirIdentity), u64>,
+    },
+}
+
+/// Tracks a task's root-level slice (`/sys/fs/cgroup/nicely_<wrapper_pid>.slice`) shared by both
+/// the wrapper sampler and the server sampler.
+///
+/// Snapshot at task start (wrapper before launch; server before sending `GRANT`):
+/// - If the root-level slice does not exist yet, read the parent slice's `memory.current` and
+///   `cpu.stat` totals, banking CPU across slice recreations (new inode or counter reset).
+/// - If the root-level slice already exists (recycled PID), record the `(name, (dev, ino))` of
+///   every `docker-*.scope` child present at start and measure only newly created scopes (summing
+///   their live `memory.current` and retaining each scope's last `usage_usec` after exit). If the
+///   pre-existing slice is later removed and recreated with a new inode, switch to whole-slice
+///   tracking while carrying forward CPU accumulated from earlier new scopes.
+#[derive(Clone, Debug)]
+pub(crate) struct RootfulTwinTracker {
+    twin_dir: PathBuf,
+    mode: TwinMode,
+    detected: bool,
+}
+
+impl RootfulTwinTracker {
+    pub(crate) fn new(cgroup_root: &Path, wrapper_pid: i32) -> Self {
+        let twin_dir = rootful_twin_slice_dir(cgroup_root, wrapper_pid);
+        let mode = match std::fs::metadata(&twin_dir) {
+            Ok(meta) => {
+                let parent_id = meta_dev_ino(&meta);
+                let stale_scopes = list_docker_scopes(&twin_dir)
+                    .into_iter()
+                    .map(|(name, _, id)| (name, id))
+                    .collect();
+                TwinMode::NewScopesOnly {
+                    parent_id,
+                    stale_scopes,
+                    scope_cpu_usec: HashMap::new(),
+                }
+            }
+            Err(_) => TwinMode::WholeSlice {
+                cur_id: None,
+                cur_gen_cpu_usec: 0,
+                cpu_offset_usec: 0,
+            },
+        };
+        Self {
+            twin_dir,
+            mode,
+            detected: false,
+        }
+    }
+
+    pub(crate) fn detected(&self) -> bool {
+        self.detected
+    }
+
+    /// Samples this task's containers in the root-level slice. Returns `None` until the task
+    /// actually creates a root-level slice (or a non-stale `docker-*.scope` inside a pre-existing
+    /// slice).
+    pub(crate) fn sample(&mut self) -> Option<TwinSample> {
+        match &mut self.mode {
+            TwinMode::WholeSlice {
+                cur_id,
+                cur_gen_cpu_usec,
+                cpu_offset_usec,
+            } => match std::fs::metadata(&self.twin_dir) {
+                Err(_) => self.detected.then_some(TwinSample {
+                    mem_bytes: 0,
+                    cpu_usec: cpu_offset_usec.saturating_add(*cur_gen_cpu_usec),
+                }),
+                Ok(meta) => {
+                    let id = meta_dev_ino(&meta);
+                    self.detected = true;
+                    if let Some(prev_id) = *cur_id {
+                        if prev_id != id {
+                            *cpu_offset_usec = cpu_offset_usec.saturating_add(*cur_gen_cpu_usec);
+                            *cur_gen_cpu_usec = 0;
+                            *cur_id = Some(id);
+                        }
+                    } else {
+                        *cur_id = Some(id);
+                    }
+                    let mem_bytes = read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0);
+                    if let Some(raw_cpu) = read_cpu_stat_usec(&self.twin_dir) {
+                        if raw_cpu < *cur_gen_cpu_usec {
+                            *cpu_offset_usec = cpu_offset_usec.saturating_add(*cur_gen_cpu_usec);
+                        }
+                        *cur_gen_cpu_usec = raw_cpu;
+                    }
+                    Some(TwinSample {
+                        mem_bytes,
+                        cpu_usec: cpu_offset_usec.saturating_add(*cur_gen_cpu_usec),
+                    })
+                }
+            },
+            TwinMode::NewScopesOnly {
+                parent_id,
+                stale_scopes,
+                scope_cpu_usec,
+            } => match std::fs::metadata(&self.twin_dir) {
+                Err(_) => {
+                    let banked: u64 = scope_cpu_usec.values().copied().sum();
+                    self.mode = TwinMode::WholeSlice {
+                        cur_id: None,
+                        cur_gen_cpu_usec: 0,
+                        cpu_offset_usec: banked,
+                    };
+                    self.detected.then_some(TwinSample {
+                        mem_bytes: 0,
+                        cpu_usec: banked,
+                    })
+                }
+                Ok(meta) => {
+                    let id = meta_dev_ino(&meta);
+                    if id != *parent_id {
+                        let banked: u64 = scope_cpu_usec.values().copied().sum();
+                        let mem_bytes =
+                            read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0);
+                        let cur_gen_cpu_usec = read_cpu_stat_usec(&self.twin_dir).unwrap_or(0);
+                        self.detected = true;
+                        self.mode = TwinMode::WholeSlice {
+                            cur_id: Some(id),
+                            cur_gen_cpu_usec,
+                            cpu_offset_usec: banked,
+                        };
+                        return Some(TwinSample {
+                            mem_bytes,
+                            cpu_usec: banked.saturating_add(cur_gen_cpu_usec),
+                        });
+                    }
+                    let mut mem_bytes = 0u64;
+                    for (name, scope_path, scope_id) in list_docker_scopes(&self.twin_dir) {
+                        let key = (name, scope_id);
+                        if stale_scopes.contains(&key) {
+                            continue;
+                        }
+                        self.detected = true;
+                        mem_bytes = mem_bytes.saturating_add(
+                            read_cgroup_u64(&scope_path, "memory.current").unwrap_or(0),
+                        );
+                        let entry = scope_cpu_usec.entry(key).or_insert(0);
+                        if let Some(raw_cpu) = read_cpu_stat_usec(&scope_path) {
+                            *entry = (*entry).max(raw_cpu);
+                        }
+                    }
+                    self.detected.then(|| TwinSample {
+                        mem_bytes,
+                        cpu_usec: scope_cpu_usec.values().copied().sum(),
+                    })
+                }
+            },
+        }
+    }
+
+    /// Checks whether this task's containers in the root-level slice still have running processes
+    /// at exit, returning `(has_processes, sorted_short_container_ids)` from populated
+    /// `docker-<id>.scope` directories. Ignores pre-existing stale scopes on recycled PIDs and
+    /// never writes to or stops the system slice.
+    pub(crate) fn leftover_containers(&self) -> (bool, Vec<String>) {
+        if !self.detected || !self.twin_dir.is_dir() {
+            return (false, Vec::new());
+        }
+        match &self.mode {
+            TwinMode::WholeSlice { .. } => {
+                let mut ids: Vec<String> = list_docker_scopes(&self.twin_dir)
+                    .into_iter()
+                    .filter(|(_, path, _)| cgroup_dir_populated(path))
+                    .filter_map(|(name, _, _)| parse_docker_scope_id(&name))
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                let has_procs = cgroup_dir_populated(&self.twin_dir) || !ids.is_empty();
+                (has_procs, ids)
+            }
+            TwinMode::NewScopesOnly {
+                parent_id,
+                stale_scopes,
+                ..
+            } => {
+                let same_parent = std::fs::metadata(&self.twin_dir)
+                    .ok()
+                    .is_some_and(|m| meta_dev_ino(&m) == *parent_id);
+                let mut ids: Vec<String> = list_docker_scopes(&self.twin_dir)
+                    .into_iter()
+                    .filter(|(name, _, id)| {
+                        !same_parent || !stale_scopes.contains(&(name.clone(), *id))
+                    })
+                    .filter(|(_, path, _)| cgroup_dir_populated(path))
+                    .filter_map(|(name, _, _)| parse_docker_scope_id(&name))
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                let has_procs =
+                    !ids.is_empty() || (!same_parent && cgroup_dir_populated(&self.twin_dir));
+                (has_procs, ids)
+            }
+        }
+    }
+}
+
+/// CPU time (µs) so far of each task's user-systemd slice (`nicely_<wrapper_pid>.slice`, Linux)
+/// and, via `twin_trackers`, any containers placed by rootful Docker in the root-level slice of
+/// the same name.
 #[cfg(any(target_os = "linux", test))]
-fn task_slice_usec(roots: &[SampleRoot], cgroup_root: &Path, uid: u32) -> HashMap<ProcKey, u64> {
+fn task_slice_usec(
+    roots: &[SampleRoot],
+    cgroup_root: &Path,
+    uid: u32,
+    twin_trackers: &mut HashMap<ProcKey, RootfulTwinTracker>,
+) -> HashMap<ProcKey, SliceCpu> {
+    let active_keys: HashSet<ProcKey> = roots
+        .iter()
+        .filter(|r| matches!(r.id, crate::engine::types::OwnerId::Task(_)))
+        .filter_map(|r| r.root_proc)
+        .collect();
+    twin_trackers.retain(|k, _| active_keys.contains(k));
+
     roots
         .iter()
         .filter(|r| matches!(r.id, crate::engine::types::OwnerId::Task(_)))
         .filter_map(|r| {
             let k = r.root_proc?;
-            let stat =
-                std::fs::read_to_string(task_slice_dir(cgroup_root, uid, k.pid).join("cpu.stat"))
-                    .ok()?;
-            let usec = stat
-                .lines()
-                .find_map(|l| l.strip_prefix("usage_usec ")?.parse().ok())?;
-            Some((k, usec))
+            let own_usec = read_cpu_stat_usec(&task_slice_dir(cgroup_root, uid, k.pid));
+            let tracker = twin_trackers
+                .entry(k)
+                .or_insert_with(|| RootfulTwinTracker::new(cgroup_root, k.pid));
+            let twin_usec = tracker.sample().map(|s| s.cpu_usec);
+
+            (own_usec.is_some() || twin_usec.is_some()).then_some((
+                k,
+                SliceCpu {
+                    own_usec,
+                    twin_usec,
+                },
+            ))
         })
         .collect()
 }
 
-/// Adds to each root what its task slice used beyond its process tree since the last sample (a
-/// slice new since then counts from zero); returns the total added (ms). The tree is in the slice,
-/// so the larger of the two is the task's.
+/// Adds two cgroup CPU contributions to each task root and returns the total added (ms):
+/// - User-systemd slice delta beyond the already-counted process tree: `max(0, own_delta - tree_cpu)`,
+///   because the task's process tree runs inside the user slice.
+/// - Rootful Docker root-level slice delta (`twin_delta`), added directly because those containers
+///   are owned by `containerd-shim` outside the task's process tree and user slice.
 fn add_slice_cpu(
     roots: &[SampleRoot],
     per_root: &mut [RootUsage],
-    prev: &HashMap<ProcKey, u64>,
-    cur: &HashMap<ProcKey, u64>,
+    prev: &HashMap<ProcKey, SliceCpu>,
+    cur: &HashMap<ProcKey, SliceCpu>,
 ) -> u64 {
     let mut added = 0;
     for (r, u) in roots.iter().zip(per_root) {
         let Some(&now) = r.root_proc.and_then(|k| cur.get(&k)) else {
             continue;
         };
-        let before = r.root_proc.and_then(|k| prev.get(&k)).copied().unwrap_or(0);
-        let extra = (now.saturating_sub(before) / 1000).saturating_sub(u.cpu_ms);
+        let before = r
+            .root_proc
+            .and_then(|k| prev.get(&k))
+            .copied()
+            .unwrap_or_default();
+        let own_extra = match now.own_usec {
+            Some(now_own) => {
+                let prev_own = before.own_usec.unwrap_or(0);
+                (now_own.saturating_sub(prev_own) / 1000).saturating_sub(u.cpu_ms)
+            }
+            None => 0,
+        };
+        let twin_extra = match now.twin_usec {
+            Some(now_twin) => {
+                let prev_twin = before.twin_usec.unwrap_or(0);
+                now_twin.saturating_sub(prev_twin) / 1000
+            }
+            None => 0,
+        };
+        let extra = own_extra.saturating_add(twin_extra);
         u.cpu_ms += extra;
         added += extra;
     }
@@ -1549,11 +1915,12 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         stat(101, 1_000_000);
         stat(102, 1_000_000);
         stat(104, 1_000_000);
-        let prev = task_slice_usec(&roots, tmp.path(), 1000);
+        let mut trackers = HashMap::new();
+        let prev = task_slice_usec(&roots, tmp.path(), 1000, &mut trackers);
         stat(101, 3_500_000);
         stat(102, 1_200_000);
         stat(104, 9_000_000);
-        let cur = task_slice_usec(&roots, tmp.path(), 1000);
+        let cur = task_slice_usec(&roots, tmp.path(), 1000, &mut trackers);
 
         let usage = |id, cpu_ms| RootUsage {
             id,
@@ -1578,7 +1945,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
         // A slice that appeared since the last sample counts from zero.
         stat(103, 700_000);
-        let cur = task_slice_usec(&roots, tmp.path(), 1000);
+        let cur = task_slice_usec(&roots, tmp.path(), 1000, &mut trackers);
         let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 0)).collect();
         add_slice_cpu(&roots, &mut per_root, &prev, &cur);
         assert_eq!(per_root[2].cpu_ms, 700);
@@ -2346,5 +2713,133 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
         // Another user without rootless docker still falls back to system docker.service.
         assert_eq!(sample_docker_daemon_mem_mb(cg, 2000), Some(512));
+    }
+
+    #[test]
+    fn rootful_twin_cpu_attribution_handles_grant_baseline_and_slice_recreation() {
+        use crate::engine::types::{LeaseId, OwnerId, TaskId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cg_root = tmp.path();
+        let uid = 1000u32;
+        let user = cg_root.join("user.slice/user-1000.slice/user@1000.service");
+
+        let key = |pid| ProcKey {
+            pid,
+            start_time: pid as u64,
+        };
+        let write_stat = |dir: &Path, usec: u64| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("cpu.stat"),
+                format!("usage_usec {usec}\nuser_usec 0\nsystem_usec 0\n"),
+            )
+            .unwrap();
+        };
+
+        // Pre-existing root-level slice for recycled PID 202 with two stale containers before grant.
+        let recycled_slice = rootful_twin_slice_dir(cg_root, 202);
+        let stale_a = recycled_slice.join("docker-aaaa11111111.scope");
+        let stale_b = recycled_slice.join("docker-bbbb22222222.scope");
+        write_stat(&recycled_slice, 99_000_000);
+        write_stat(&stale_a, 50_000_000);
+        write_stat(&stale_b, 49_000_000);
+
+        // Lease PID 204 has a root-level slice; leases must never be counted.
+        let lease_slice = rootful_twin_slice_dir(cg_root, 204);
+        write_stat(&lease_slice, 1_000_000);
+
+        // User slices for tasks 201 and 202.
+        write_stat(&user.join("nicely_201.slice"), 500_000);
+        write_stat(&user.join("nicely_202.slice"), 500_000);
+
+        let roots = [
+            // Task 1 (PID 201): no root-level slice at grant (normal case).
+            SampleRoot {
+                id: OwnerId::Task(TaskId(1)),
+                pgid: None,
+                root_proc: Some(key(201)),
+            },
+            // Task 2 (PID 202): root-level slice already exists at grant (recycled PID).
+            SampleRoot {
+                id: OwnerId::Task(TaskId(2)),
+                pgid: None,
+                root_proc: Some(key(202)),
+            },
+            // Lease (PID 204): never counted.
+            SampleRoot {
+                id: OwnerId::Lease(LeaseId(1)),
+                pgid: None,
+                root_proc: Some(key(204)),
+            },
+        ];
+
+        // Server snapshots grant-time baselines before sending GRANT to the wrappers.
+        let mut trackers = HashMap::new();
+        trackers.insert(key(201), RootfulTwinTracker::new(cg_root, 201));
+        trackers.insert(key(202), RootfulTwinTracker::new(cg_root, 202));
+
+        // Tick 1:
+        // - Task 1 starts container 1 in a fresh root-level slice (2000 ms CPU).
+        // - In Task 2's pre-existing slice, stale sibling B exits (rmdir) while stale A keeps
+        //   burning CPU (+10 s); neither must be credited to Task 2.
+        let task1_slice = rootful_twin_slice_dir(cg_root, 201);
+        write_stat(&task1_slice, 2_000_000);
+        std::fs::remove_dir_all(&stale_b).unwrap();
+        write_stat(&stale_a, 60_000_000);
+        write_stat(&recycled_slice, 109_000_000);
+        write_stat(&lease_slice, 9_000_000);
+
+        let usage = |id, cpu_ms| RootUsage {
+            id,
+            cpu_ms,
+            rss_kb: 0,
+            overlaps_surviving_root: false,
+        };
+        let empty = HashMap::new();
+        let t1 = task_slice_usec(&roots, cg_root, uid, &mut trackers);
+        assert_eq!(t1[&key(201)].twin_usec, Some(2_000_000));
+        assert_eq!(t1[&key(202)].twin_usec, None);
+
+        let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 200)).collect();
+        let added1 = add_slice_cpu(&roots, &mut per_root, &empty, &t1);
+        assert_eq!(per_root[0].cpu_ms, 500 + 2_000);
+        assert_eq!(per_root[1].cpu_ms, 500, "stale scopes must not be credited");
+        assert_eq!(per_root[2].cpu_ms, 200, "leases never get twin CPU");
+        assert_eq!(added1, 300 + 2_000 + 300);
+
+        // Tick 2:
+        // - Task 1's root-level slice is removed and recreated with a new inode between two
+        //   containers (counter resets to 0 and reaches 900 ms). Keep a placeholder file to
+        //   guarantee the recreated directory gets a distinct inode.
+        // - Task 2 starts its own container scope `docker-cccc33333333.scope` (1400 ms CPU)
+        //   while stale A keeps burning CPU (+5 s). Only the new scope's 1400 ms counts.
+        let inode_pin = cg_root.join("pin_old_inode");
+        std::fs::rename(&task1_slice, &inode_pin).unwrap();
+        write_stat(&task1_slice, 900_000);
+        std::fs::remove_dir_all(&inode_pin).unwrap();
+
+        let task2_new = recycled_slice.join("docker-cccc33333333.scope");
+        write_stat(&stale_a, 65_000_000);
+        write_stat(&task2_new, 1_400_000);
+
+        let t2 = task_slice_usec(&roots, cg_root, uid, &mut trackers);
+        assert_eq!(t2[&key(201)].twin_usec, Some(2_900_000));
+        assert_eq!(t2[&key(202)].twin_usec, Some(1_400_000));
+
+        let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 200)).collect();
+        let added2 = add_slice_cpu(&roots, &mut per_root, &t1, &t2);
+        assert_eq!(
+            per_root[0].cpu_ms,
+            200 + 900,
+            "recreated slice must accumulate container 2 CPU"
+        );
+        assert_eq!(
+            per_root[1].cpu_ms,
+            200 + 1_400,
+            "only the new scope in the recycled-PID slice counts"
+        );
+        assert_eq!(per_root[2].cpu_ms, 200);
+        assert_eq!(added2, 900 + 1_400);
     }
 }

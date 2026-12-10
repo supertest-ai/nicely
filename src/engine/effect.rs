@@ -286,6 +286,15 @@ pub struct TaskRecord {
     /// scope peak; absent on macOS and unsliced runs). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_peak_mb: Option<u64>,
+    /// Set to `"rootful-twin"` when Linux rootful Docker with the systemd cgroup driver placed
+    /// containers in the root-level cgroup slice `/sys/fs/cgroup/nicely_<pid>.slice` and `nicely`
+    /// measured them there. Omitted otherwise. Stays local (not shipped by OTel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_cgroup: Option<String>,
+    /// True when containers placed in rootful Docker's root-level cgroup slice were still running
+    /// after the wrapped command exited (omitted when false). Stays local (not shipped by OTel).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_left_running: bool,
     /// Max positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's
     /// window (`None` for measured tasks, on macOS, or when no daemon cgroup is readable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,6 +453,8 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         peak_mc: t.reported_peak_mc.or(t.peak_mc_observed),
         throttled_usec: t.reported_throttled_usec,
         container_peak_mb: t.reported_container_peak_mb,
+        container_cgroup: t.rootful_twin.then(|| "rootful-twin".to_string()),
+        container_left_running: t.container_left_running,
         daemon_peak_mb: t.want.unmeasured.then_some(t.daemon_peak_mb).flatten(),
         daemon_shared: (t.want.unmeasured && t.daemon_peak_mb.is_some())
             .then_some(t.daemon_shared_max.max(1)),
@@ -1493,6 +1504,8 @@ mod tests {
             reported_peak_mc: None,
             reported_throttled_usec: None,
             reported_container_peak_mb: None,
+            rootful_twin: false,
+            container_left_running: false,
             daemon_base_mb: None,
             daemon_peak_mb: None,
             daemon_shared_max: 0,

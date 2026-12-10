@@ -97,6 +97,8 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             reported_peak_mc: None,
             reported_throttled_usec: None,
             reported_container_peak_mb: None,
+            rootful_twin: false,
+            container_left_running: false,
             daemon_base_mb: None,
             daemon_peak_mb: None,
             daemon_shared_max: 0,
