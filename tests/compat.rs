@@ -173,7 +173,14 @@ const CORPUS: &[(&[&str], &[&str], &str)] = &[
         "1 1 0",
     ),
     (
-        &["--provisional", "--provisional", "--cpus", "1..4", "--mem", "1G"],
+        &[
+            "--provisional",
+            "--provisional",
+            "--cpus",
+            "1..4",
+            "--mem",
+            "1G",
+        ],
         &["echo", "{cpus}", "{workers}", "{mem}"],
         "4 4 1024",
     ),
@@ -455,7 +462,11 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(64), "{flag} {first} {second}: {out:?}");
+        assert_eq!(
+            out.status.code(),
+            Some(64),
+            "{flag} {first} {second}: {out:?}"
+        );
         assert!(out.stdout.is_empty(), "{flag}: command must not run");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -472,7 +483,11 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
             .output()
             .unwrap();
-        assert_eq!(out_eq.status.code(), Some(64), "{eq} {flag} {second}: {out_eq:?}");
+        assert_eq!(
+            out_eq.status.code(),
+            Some(64),
+            "{eq} {flag} {second}: {out_eq:?}"
+        );
         assert!(out_eq.stdout.is_empty(), "{eq}: command must not run");
         let stderr_eq = String::from_utf8_lossy(&out_eq.stderr);
         assert!(

@@ -399,8 +399,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     let unmeasured = options.unmeasured;
     let provisional = options.provisional;
-    let probe_json =
-        options.probe_json || std::env::var("NICELY_PROBE_JSON").as_deref() == Ok("1");
+    let probe_json = options.probe_json || std::env::var("NICELY_PROBE_JSON").as_deref() == Ok("1");
     let any_sizing_declared = options.cpus.is_some()
         || options.mem_fixed.is_some()
         || options.mem_per_worker.is_some()
@@ -1002,8 +1001,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         let requested_cpus_max = hist_cap.map_or(want.cpu_max, |c| {
             want.cpu_max.min((c.ceil() as usize).max(want.cpu_min))
         });
-        let (outside_cores, mem_pressure) =
-            crate::probe::recent_sample_load(&crate::state_dir(), run_start_wall_ms, run_end_wall_ms);
+        let (outside_cores, mem_pressure) = crate::probe::recent_sample_load(
+            &crate::state_dir(),
+            run_start_wall_ms,
+            run_end_wall_ms,
+        );
         let proposal = crate::probe::evaluate(&crate::probe::ProbeInput {
             key,
             cmd: cmd.clone(),

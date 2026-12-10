@@ -684,7 +684,12 @@ fn provisional_books_declaration_or_conservative_default_when_history_is_empty()
     let hist_file = fs::read_dir(&mem_dir)
         .unwrap()
         .map(|d| d.unwrap().path())
-        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("prov-default-"))
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("prov-default-")
+        })
         .expect("prov-default history file");
     fs::write(&hist_file, "2 100 1000 500 500\n").unwrap();
 
@@ -764,7 +769,14 @@ fn advisory_probe_prints_text_and_json_on_stderr_and_skips_unmeasured() {
 
     // 3. NICELY_PROBE_JSON=1 also selects JSON output without changing task flags.
     let json_env = e
-        .nicely(&["--provisional", "--key", "probe-env", "--", "echo", "env-out"])
+        .nicely(&[
+            "--provisional",
+            "--key",
+            "probe-env",
+            "--",
+            "echo",
+            "env-out",
+        ])
         .env("NICELY_PROBE_JSON", "1")
         .output()
         .unwrap();

@@ -268,9 +268,9 @@ pub(crate) fn evaluate(input: &ProbeInput) -> SizingProposal {
     };
     let used_cores_rounded = (used_cores * 1000.0).round() / 1000.0;
 
-    let throttled_ratio = input.throttled_usec.and_then(|us| {
-        (input.dur_ms > 0).then(|| us as f64 / (input.dur_ms as f64 * 1000.0))
-    });
+    let throttled_ratio = input
+        .throttled_usec
+        .and_then(|us| (input.dur_ms > 0).then(|| us as f64 / (input.dur_ms as f64 * 1000.0)));
     let throttled_ratio_rounded = throttled_ratio.map(|r| (r * 10_000.0).round() / 10_000.0);
 
     // Container memory (slice minus scope) is observable only on sliced Linux when scope peak was
@@ -281,9 +281,7 @@ pub(crate) fn evaluate(input: &ProbeInput) -> SizingProposal {
             && input.scope_peak_mb == 0);
     let container_mem_note = (!container_mem_observable).then(|| "not observable here".to_string());
 
-    let client_peak_mb = if container_mem_observable {
-        input.scope_peak_mb
-    } else if input.scope_peak_mb > 0 {
+    let client_peak_mb = if container_mem_observable || input.scope_peak_mb > 0 {
         input.scope_peak_mb
     } else {
         input.slice_peak_mb
@@ -381,7 +379,10 @@ pub(crate) fn evaluate(input: &ProbeInput) -> SizingProposal {
         None
     };
 
-    let container_mem = if !short_run && let Some(raw_cmem) = container_peak_mb && raw_cmem > 0 {
+    let container_mem = if !short_run
+        && let Some(raw_cmem) = container_peak_mb
+        && raw_cmem > 0
+    {
         let mb = (raw_cmem as f64 * HEADROOM).ceil() as u64;
         Some(format_size_mb(mb))
     } else {
@@ -553,10 +554,7 @@ mod tests {
         assert_eq!(flags.container_mem.as_deref(), Some("1000M"));
         assert_eq!(flags.mem_per_worker, None);
         assert_eq!(flags.container_mem_per_worker, None);
-        assert_eq!(
-            flags.flags,
-            "--cpus 1..4 --mem 500M --container-mem 1000M"
-        );
+        assert_eq!(flags.flags, "--cpus 1..4 --mem 500M --container-mem 1000M");
 
         let line = proposal.format_text();
         assert_eq!(
@@ -664,7 +662,10 @@ mod tests {
         at_400.dur_ms = 400;
         let p400 = evaluate(&at_400);
         assert!(!p400.reasons.contains(&LowConfidenceReason::ShortRun));
-        assert!(p400.reasons.contains(&LowConfidenceReason::SuspectedCacheHit));
+        assert!(
+            p400.reasons
+                .contains(&LowConfidenceReason::SuspectedCacheHit)
+        );
         assert_eq!(p400.proposed.as_ref().unwrap().mem.as_deref(), Some("500M"));
     }
 
@@ -697,7 +698,11 @@ mod tests {
         // Exactly grant * 1.25 is not flagged.
         mac.peak_mc = 2_500;
         let p_mac_ok = evaluate(&mac);
-        assert!(!p_mac_ok.reasons.contains(&LowConfidenceReason::OverGrantPeak));
+        assert!(
+            !p_mac_ok
+                .reasons
+                .contains(&LowConfidenceReason::OverGrantPeak)
+        );
     }
 
     #[test]
@@ -752,7 +757,11 @@ mod tests {
             vec!["docker".into(), "run".into(), "alpine".into()],
             vec!["/usr/bin/docker".into(), "compose".into(), "up".into()],
             vec!["docker-compose".into(), "up".into()],
-            vec!["sh".into(), "-c".into(), "docker compose up --exit-code-from app".into()],
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "docker compose up --exit-code-from app".into(),
+            ],
         ] {
             let mut input = clean_linux_sliced();
             input.cmd = cmd.clone();
@@ -815,7 +824,10 @@ mod tests {
     fn json_format_is_single_line_and_round_trips_for_proposal_and_refusal() {
         let proposal = evaluate(&clean_linux_sliced());
         let json = proposal.format_json();
-        assert!(!json.contains('\n'), "JSON output must be a single line: {json}");
+        assert!(
+            !json.contains('\n'),
+            "JSON output must be a single line: {json}"
+        );
         let parsed: SizingProposal = serde_json::from_str(&json).expect("valid JSON");
         assert_eq!(parsed, proposal);
         let raw: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -835,7 +847,8 @@ mod tests {
         let ref_prop = evaluate(&refused);
         let ref_json = ref_prop.format_json();
         assert!(!ref_json.contains('\n'));
-        let ref_parsed: SizingProposal = serde_json::from_str(&ref_json).expect("valid refusal JSON");
+        let ref_parsed: SizingProposal =
+            serde_json::from_str(&ref_json).expect("valid refusal JSON");
         assert_eq!(ref_parsed, ref_prop);
         assert!(ref_parsed.refused);
         assert_eq!(ref_parsed.proposed, None);
