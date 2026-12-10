@@ -305,4 +305,4 @@ observation only). See
 > - **Drift view:** a built-in view comparing declared task lines against ongoing observed peaks and
 >   widths.
 > - **macOS container measurement by label:** measuring per-task container memory inside the macOS
->   Docker VM via the `nicely.task=<pid>` label.
+>   Docker VM via the `nicely.task=<id>` label.
