@@ -373,7 +373,7 @@ fn a_queued_wrapper_requeues_on_the_server_that_replaces_a_stopped_one() {
     ok(&holder.wait_with_output().unwrap());
 }
 
-/// Every `task` record in this env's event log, by task label.
+/// Every `task` record in this env's event log.
 fn task_records(e: &Env) -> Vec<serde_json::Value> {
     let state = e.dir.join("nicely");
     let mut out = Vec::new();

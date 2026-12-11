@@ -182,7 +182,8 @@ pub struct TaskState {
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
     /// Original arrival (epoch ms) honoured from a re-asked WANT's `arrived_ms=`: the task first
-    /// queued on a server this one replaced. Orders the queue and anchors `arrival_ms`/`wait_ms`.
+    /// queued on a server this one replaced. Orders the queue and anchors the `task` record's
+    /// `arrival_ms` and `wait_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orig_arrival_ms: Option<u64>,
     pub grant: Option<Grant>,

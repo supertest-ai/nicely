@@ -478,11 +478,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
     unsafe { std::env::remove_var("NICELY_HANDOFF") };
     // A queued wrapper that handed off passes on its original arrival, for this one to re-ask with.
-    let requeued_from = std::env::var("NICELY_REQUEUE")
+    let handed_arrival_ms = std::env::var("NICELY_REQUEUE")
         .ok()
         .and_then(|v| v.parse::<u64>().ok());
     unsafe { std::env::remove_var("NICELY_REQUEUE") };
-    if let Some(ms) = requeued_from {
+    if let Some(ms) = handed_arrival_ms {
         handoff::REQUEUE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
     unsafe { crate::supervise::take_handoff_no_job_control() };
@@ -567,10 +567,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             let mut said: Option<std::time::Instant> = None;
             // How often the server went away while this task waited.
             let mut lost = 0;
-            let arrived_ms = requeued_from.unwrap_or_else(|| now_ms() as u64);
+            let arrived_ms = handed_arrival_ms.unwrap_or_else(|| now_ms() as u64);
             'ask: loop {
                 // Re-asking after the server went away: keep the original place in the queue.
-                if lost > 0 || requeued_from.is_some() {
+                if lost > 0 || handed_arrival_ms.is_some() {
                     let _ = writeln!(s, "{want_line} arrived_ms={arrived_ms}");
                 } else {
                     let _ = writeln!(s, "{want_line}");
@@ -580,7 +580,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     let mut line = String::new();
                     let n = r.read_line(&mut line).unwrap_or(0);
                     // The server stopped before granting (a supervisor restarting it, an upgrade): ask
-                    // the one that replaces it, so a restart costs a queued task only its place.
+                    // the one that replaces it with the original arrival, so the task keeps its place.
                     if n == 0 && !nested && lost < REQUEUES {
                         lost += 1;
                         handoff::REQUEUE_MS.store(arrived_ms, std::sync::atomic::Ordering::Relaxed);

@@ -8583,7 +8583,7 @@ fn non_backfilled_overrunning_task_sending_done_blocks_on_time_backfill() {
 }
 
 #[test]
-fn a_requeued_task_keeps_its_place_only_for_an_arrival_before_the_server_started() {
+fn a_requeued_task_keeps_its_place_only_for_a_recent_arrival_before_the_server_started() {
     const START: u64 = 1_700_000_000_000;
     let want = |group: &str, arrived_ms: Option<u64>| {
         let mut f = want_frame(1, 1, PriorityClass::Gate, None);
@@ -8633,8 +8633,8 @@ fn a_requeued_task_keeps_its_place_only_for_an_arrival_before_the_server_started
             let expected = if keeps_place { requeued } else { fresh };
             assert_eq!(first, [expected], "{ctx}");
 
-            let records = done(&mut s, &mut seq, expected);
-            let rec = records
+            let effects = done(&mut s, &mut seq, expected);
+            let rec = effects
                 .iter()
                 .find_map(|ef| match ef {
                     Effect::Record { record } => match record.as_ref() {
