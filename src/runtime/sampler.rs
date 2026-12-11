@@ -438,6 +438,7 @@ impl Sampler {
         );
         #[cfg(not(target_os = "linux"))]
         let cur_slices: HashMap<ProcKey, SliceStats> = HashMap::new();
+        let cur_slice_cpu = slice_cpu(&cur_slices);
         let mut union_cur: HashSet<ProcKey> = HashSet::new();
         let mut per_root_cur: Vec<(SampleRoot, HashSet<ProcKey>)> = Vec::new();
         for r in roots {
@@ -518,8 +519,6 @@ impl Sampler {
                         overlaps_surviving_root: overlaps,
                     });
                 }
-                let cur_slice_cpu: HashMap<ProcKey, SliceCpu> =
-                    cur_slices.iter().map(|(&k, s)| (k, s.cpu)).collect();
                 let slice_ms = add_slice_cpu(roots, &mut per_root, &prev.slices, &cur_slice_cpu);
                 let ours_cores = ((ours_cpu_s + slice_ms as f64 / 1000.0) / dt_s).max(0.0);
 
@@ -538,7 +537,7 @@ impl Sampler {
             busy: cur_busy,
             table: cur_table,
             yielding: cur_yielding,
-            slices: cur_slices.into_iter().map(|(k, s)| (k, s.cpu)).collect(),
+            slices: cur_slice_cpu,
         });
 
         let (host_total_mb, host_avail_mb) = crate::mem_mb();
@@ -1000,12 +999,10 @@ fn task_slice_stats(
             let twin = tracker.sample();
             let twin_usec = twin.map(|s| s.cpu_usec);
             let twin_mem = twin.and_then(|s| s.nonreclaimable_bytes);
-            let nonreclaimable_bytes = match (own_mem, twin_mem) {
-                (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            let nonreclaimable_bytes = own_mem
+                .into_iter()
+                .chain(twin_mem)
+                .reduce(u64::saturating_add);
 
             (own_usec.is_some() || twin_usec.is_some() || nonreclaimable_bytes.is_some()).then_some(
                 (
@@ -1133,18 +1130,9 @@ fn read_task_own_nonreclaimable_bytes(slice_dir: &Path, wrapper_pid: i32) -> Opt
     read_cgroup_nonreclaimable_bytes(&scope_dir)
 }
 
-#[cfg(test)]
-fn task_slice_usec(
-    roots: &[SampleRoot],
-    cgroup_root: &Path,
-    uid: u32,
-    twin_trackers: &mut HashMap<ProcKey, RootfulTwinTracker>,
-) -> HashMap<ProcKey, SliceCpu> {
-    task_slice_stats(roots, cgroup_root, uid, twin_trackers)
-        .into_iter()
-        .filter(|(_, s)| s.cpu.own_usec.is_some() || s.cpu.twin_usec.is_some())
-        .map(|(k, s)| (k, s.cpu))
-        .collect()
+/// The CPU half of [`task_slice_stats`], as [`add_slice_cpu`] takes it.
+fn slice_cpu(stats: &HashMap<ProcKey, SliceStats>) -> HashMap<ProcKey, SliceCpu> {
+    stats.iter().map(|(&k, s)| (k, s.cpu)).collect()
 }
 
 /// Adds two cgroup CPU contributions to each task root and returns the total added (ms):
@@ -2371,11 +2359,11 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         stat(102, 1_000_000);
         stat(104, 1_000_000);
         let mut trackers = HashMap::new();
-        let prev = task_slice_usec(&roots, tmp.path(), 1000, &mut trackers);
+        let prev = slice_cpu(&task_slice_stats(&roots, tmp.path(), 1000, &mut trackers));
         stat(101, 3_500_000);
         stat(102, 1_200_000);
         stat(104, 9_000_000);
-        let cur = task_slice_usec(&roots, tmp.path(), 1000, &mut trackers);
+        let cur = slice_cpu(&task_slice_stats(&roots, tmp.path(), 1000, &mut trackers));
 
         let usage = |id, cpu_ms| RootUsage {
             id,
@@ -2401,7 +2389,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
         // A slice that appeared since the last sample counts from zero.
         stat(103, 700_000);
-        let cur = task_slice_usec(&roots, tmp.path(), 1000, &mut trackers);
+        let cur = slice_cpu(&task_slice_stats(&roots, tmp.path(), 1000, &mut trackers));
         let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 0)).collect();
         add_slice_cpu(&roots, &mut per_root, &prev, &cur);
         assert_eq!(per_root[2].cpu_ms, 700);
@@ -3273,7 +3261,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             overlaps_surviving_root: false,
         };
         let empty = HashMap::new();
-        let t1 = task_slice_usec(&roots, cg_root, uid, &mut trackers);
+        let t1 = slice_cpu(&task_slice_stats(&roots, cg_root, uid, &mut trackers));
         assert_eq!(t1[&key(201)].twin_usec, Some(2_000_000));
         assert_eq!(t1[&key(202)].twin_usec, None);
 
@@ -3299,7 +3287,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         write_stat(&stale_a, 65_000_000);
         write_stat(&task2_new, 1_400_000);
 
-        let t2 = task_slice_usec(&roots, cg_root, uid, &mut trackers);
+        let t2 = slice_cpu(&task_slice_stats(&roots, cg_root, uid, &mut trackers));
         assert_eq!(t2[&key(201)].twin_usec, Some(2_900_000));
         assert_eq!(t2[&key(202)].twin_usec, Some(1_400_000));
 
