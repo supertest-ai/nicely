@@ -529,6 +529,7 @@ pub fn parse_client_line(
             let mut container_mem_mb = 0usize;
             let mut container_mem_per_worker_mb = 0usize;
             let mut unmeasured = false;
+            let mut arrived_ms = None;
 
             for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
                 match k {
@@ -548,6 +549,7 @@ pub fn parse_client_line(
                     "cmem" => container_mem_mb = v.parse().unwrap_or(0),
                     "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
                     "unmeasured" => unmeasured = v == "1",
+                    "arrived_ms" => arrived_ms = v.parse().ok(),
                     _ => {}
                 }
             }
@@ -596,7 +598,7 @@ pub fn parse_client_line(
                         container_mem_mb,
                         container_mem_per_worker_mb,
                         unmeasured,
-                        arrived_ms: None,
+                        arrived_ms,
                     }))
                 }
                 _ => ClientFrame::BadRequest,

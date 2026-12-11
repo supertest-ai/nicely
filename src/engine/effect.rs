@@ -626,9 +626,13 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         backfill: ctx.is_some_and(|c| c.backfill),
         backfill_kind: ctx.and_then(|c| c.backfill_kind.map(|k| k.as_str().to_string())),
         head_reserved_ms: ctx.and_then(|c| c.head_reserved_ms),
-        arrival_ms: t.arrival_wall_ms,
-        reattached: false,
-        wait_ms: t.wait.total(),
+        arrival_ms: t.orig_arrival_ms.unwrap_or(t.arrival_wall_ms),
+        reattached: t.orig_arrival_ms.is_some(),
+        // The whole wait, including the part queued on the server this one replaced.
+        wait_ms: t.wait.total().saturating_add(
+            t.orig_arrival_ms
+                .map_or(0, |o| t.arrival_wall_ms.saturating_sub(o)),
+        ),
         wait_by,
         start_ms,
         duration_ms,
@@ -1659,6 +1663,7 @@ mod tests {
                 last_wall_ms: 0,
                 last_seen_mono_ms: 10_000,
                 done_count: 0,
+                first_arrival_ms: 0,
             },
         );
 
@@ -1739,6 +1744,7 @@ mod tests {
             past_head: None,
             legacy_children: BTreeMap::new(),
             local_queue: VecDeque::new(),
+            orig_arrival_ms: None,
         };
 
         // Two running tasks (one with explicit thread, one inheriting from RunState).

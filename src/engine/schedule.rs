@@ -538,11 +538,22 @@ fn task_run_id(t: &TaskState) -> RunId {
     })
 }
 
-fn task_run_arrival(w: &WorldState, t: &TaskState) -> u64 {
-    w.runs.get(&task_run_id(t)).map_or(t.seq, |r| r.first_seq)
+/// Queue order within a class: arrival time, then arrival sequence.
+fn task_arrival(w: &WorldState, t: &TaskState) -> (u64, u64) {
+    (w.arrival_ms(t.arrival_mono_ms, t.orig_arrival_ms), t.seq)
 }
 
-fn queue_class_and_run(w: &WorldState, q: QueueId) -> (u8, u64) {
+fn lease_arrival(w: &WorldState, l: &LeaseState) -> (u64, u64) {
+    (w.arrival_ms(l.arrival_mono_ms, None), l.seq)
+}
+
+fn task_run_arrival(w: &WorldState, t: &TaskState) -> (u64, u64) {
+    w.runs
+        .get(&task_run_id(t))
+        .map_or_else(|| task_arrival(w, t), |r| (r.first_arrival_ms, r.first_seq))
+}
+
+fn queue_class_and_run(w: &WorldState, q: QueueId) -> (u8, (u64, u64)) {
     match q {
         QueueId::Task(tid) => {
             let t = &w.tasks[&tid];
@@ -550,7 +561,7 @@ fn queue_class_and_run(w: &WorldState, q: QueueId) -> (u8, u64) {
         }
         QueueId::Lease(lid) => {
             let l = &w.leases[&lid];
-            (l.class.rank(), l.seq)
+            (l.class.rank(), lease_arrival(w, l))
         }
     }
 }
@@ -582,12 +593,13 @@ pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
                         t.want.class.rank(),
                         task_run_arrival(w, t),
                         Reverse(est),
-                        t.seq,
+                        task_arrival(w, t),
                     )
                 }
                 QueueId::Lease(lid) => {
                     let l = &w.leases[&lid];
-                    (l.class.rank(), l.seq, Reverse(u64::MAX), l.seq)
+                    let arrival = lease_arrival(w, l);
+                    (l.class.rank(), arrival, Reverse(u64::MAX), arrival)
                 }
             });
         }
@@ -595,11 +607,11 @@ pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
             items.sort_by_key(|&q| match q {
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
-                    (t.want.class.rank(), t.seq)
+                    (t.want.class.rank(), task_arrival(w, t))
                 }
                 QueueId::Lease(lid) => {
                     let l = &w.leases[&lid];
-                    (l.class.rank(), l.seq)
+                    (l.class.rank(), lease_arrival(w, l))
                 }
             });
         }
