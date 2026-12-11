@@ -1028,12 +1028,13 @@ fn task_slice_stats(
 /// - `shmem`: tmpfs and shared memory (accounted inside `file`, not `anon`, in cgroup v2, and
 ///   unreclaimable under `MemorySwapMax=0`)
 /// - non-reclaimable kernel memory: on Linux ≥ 5.18, `kernel - slab_reclaimable` (covers
-///   `slab_unreclaimable`, `kernel_stack`, `pagetables`, `sec_pagetables`, `percpu`, `sock`,
-///   `vmalloc`, and misc kernel buffers while excluding reclaimable dentry/inode slab cache); on
-///   older kernels lacking `kernel`, sums `slab_unreclaimable + kernel_stack + pagetables +
-///   sec_pagetables + percpu + sock + vmalloc`
-/// - `zswap`: compressed RAM in the zswap pool when nonzero (disjoint from `anon`, `file`, and
-///   `kernel`)
+///   `slab_unreclaimable`, `kernel_stack`, `pagetables`, `sec_pagetables`, `percpu`, `vmalloc`,
+///   the zswap pool, and misc kernel buffers while excluding reclaimable dentry/inode slab cache);
+///   on older kernels lacking `kernel`, sums `slab_unreclaimable + kernel_stack + pagetables +
+///   sec_pagetables + percpu + vmalloc`
+/// - `sock`: network buffers, which are charged outside `kernel`
+///
+/// `zswap` is not added: it is charged as kernel memory, so `kernel` already holds it.
 ///
 /// Excludes reclaimable page cache (`file`, `active_file`, `inactive_file`, `file_mapped`,
 /// `file_dirty`, `file_writeback`) and `slab_reclaimable`, and skips overlapping sub-counters
@@ -1046,7 +1047,7 @@ pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> 
     let mut kernel: Option<u64> = None;
     let mut slab_reclaimable: u64 = 0;
     let mut kernel_explicit: u64 = 0;
-    let mut zswap: u64 = 0;
+    let mut sock: u64 = 0;
 
     for line in stat_text.lines() {
         let Some((key, rest)) = line.trim().split_once(|c: char| c.is_ascii_whitespace()) else {
@@ -1078,14 +1079,14 @@ pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> 
                 }
             }
             "slab_unreclaimable" | "kernel_stack" | "pagetables" | "sec_pagetables" | "percpu"
-            | "sock" | "vmalloc" => {
+            | "vmalloc" => {
                 if let Ok(b) = val.parse::<u64>() {
                     kernel_explicit = kernel_explicit.saturating_add(b);
                 }
             }
-            "zswap" => {
+            "sock" => {
                 if let Ok(b) = val.parse::<u64>() {
-                    zswap = b;
+                    sock = b;
                 }
             }
             _ => {}
@@ -1093,6 +1094,8 @@ pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> 
     }
 
     let anon = anon?;
+    // `kernel` is MEMCG_KMEM, which obj_cgroup_charge_zswap charges and mem_cgroup_charge_skmem
+    // does not (Linux mm/memcontrol.c; Documentation/admin-guide/cgroup-v2.rst, memory.stat).
     let kernel_nonreclaimable = match kernel {
         Some(k) => k.saturating_sub(slab_reclaimable),
         None => kernel_explicit,
@@ -1100,7 +1103,7 @@ pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> 
     Some(
         anon.saturating_add(shmem)
             .saturating_add(kernel_nonreclaimable)
-            .saturating_add(zswap),
+            .saturating_add(sock),
     )
 }
 
@@ -3841,11 +3844,12 @@ anon_thp 2097152
                          slab_recl_mb: u64,
                          slab_unrecl_mb: u64,
                          pagetables_mb: u64,
-                         zswap_mb: u64| {
-            let kernel_mb = slab_recl_mb + slab_unrecl_mb + pagetables_mb + 2;
+                         sock_mb: u64| {
+            // `kernel` holds the 16 MiB zswap pool; `sock` sits outside it.
+            let kernel_mb = slab_recl_mb + slab_unrecl_mb + pagetables_mb + 2 + 16;
             format!(
                 "anon {}\nfile {}\nkernel {}\nkernel_stack {}\npagetables {}\n\
-                 percpu 0\nsock 0\nvmalloc 0\nshmem {}\nzswap {}\n\
+                 percpu 0\nsock {}\nvmalloc 0\nshmem {}\nzswap {}\n\
                  file_mapped {}\nfile_dirty {}\ninactive_anon {}\nactive_anon {}\n\
                  inactive_file {}\nactive_file {}\nunevictable {}\n\
                  slab_reclaimable {}\nslab_unreclaimable {}\nslab {}\nanon_thp {}\n",
@@ -3854,8 +3858,9 @@ anon_thp 2097152
                 kernel_mb * mib,
                 2 * mib,
                 pagetables_mb * mib,
+                sock_mb * mib,
                 shmem_mb * mib,
-                zswap_mb * mib,
+                16 * mib,
                 (file_mb / 2) * mib,
                 (file_mb / 4) * mib,
                 (anon_mb / 2) * mib,
@@ -3871,6 +3876,8 @@ anon_thp 2097152
         };
 
         let base = parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 10, 40, 8, 4, 0)).unwrap();
+        // anon + shmem + (kernel - slab_reclaimable), with zswap counted once, inside `kernel`.
+        assert_eq!(base, (100 + 10 + 8 + 4 + 2 + 16) * mib);
         // Adding 400 MiB of reclaimable page cache or 200 MiB of slab_reclaimable does not move it.
         let with_file_cache =
             parse_cgroup_nonreclaimable_bytes(&make_stat(100, 450, 10, 40, 8, 4, 0)).unwrap();
@@ -3879,19 +3886,19 @@ anon_thp 2097152
         assert_eq!(with_file_cache, base);
         assert_eq!(with_recl_slab, base);
 
-        // Increasing anon, shmem, unreclaimable kernel, or zswap increases it by that exact delta.
+        // Increasing anon, shmem, unreclaimable kernel, or sock increases it by that exact delta.
         let more_anon =
             parse_cgroup_nonreclaimable_bytes(&make_stat(164, 50, 10, 40, 8, 4, 0)).unwrap();
         let more_shmem =
             parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 42, 40, 8, 4, 0)).unwrap();
         let more_unrecl_slab =
             parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 10, 40, 20, 4, 0)).unwrap();
-        let more_zswap =
+        let more_sock =
             parse_cgroup_nonreclaimable_bytes(&make_stat(100, 50, 10, 40, 8, 4, 16)).unwrap();
         assert_eq!(more_anon - base, 64 * mib);
         assert_eq!(more_shmem - base, 32 * mib);
         assert_eq!(more_unrecl_slab - base, 12 * mib);
-        assert_eq!(more_zswap - base, 16 * mib);
+        assert_eq!(more_sock - base, 16 * mib);
 
         // Pre-5.18 fallback (no `kernel` aggregate line) sums explicit unreclaimable kernel fields
         // and still ignores `file` and `slab_reclaimable`.
