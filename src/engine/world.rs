@@ -26,6 +26,9 @@ pub(crate) const FEEDBACK_BUSY_FRACTION: f64 = 0.75;
 /// Linux CPU PSI `some avg10` percentage at or above which competing load feeds `Ctl` even below
 /// `FEEDBACK_BUSY_FRACTION`.
 pub(crate) const FEEDBACK_PSI_CPU_PCT: f64 = 10.0;
+/// Samples the pool controller holds a raise before growing the pool (symmetric with the 5-sample
+/// shrink dwell).
+pub(crate) const DEFAULT_GROW_DWELL: u32 = 5;
 /// Minimum task runtime (ms) before live `V1Peak` `charge_mc` is allowed to decay below grant/peak.
 pub(crate) const CHARGE_DECAY_WARMUP_MS: u64 = 30_000;
 /// Trailing window (ms) over which `V1Peak` live CPU samples are retained for charge decay.
