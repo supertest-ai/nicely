@@ -2202,6 +2202,7 @@ mod tests {
                 mem_budget: 9000,
                 mem_reserved: 6100,
                 mem_avail: 14200,
+                mem_ours_nonreclaimable_mb: None,
                 mem_ceiling_cgroup: None,
                 mem_ceiling_mb: None,
                 container_budget_mb: None,

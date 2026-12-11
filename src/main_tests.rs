@@ -213,6 +213,7 @@ impl Harness {
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         });
     }
@@ -981,6 +982,7 @@ fn the_machine_is_sampled_into_the_record_every_ten_seconds() {
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         });
         for e in effs {
@@ -1029,6 +1031,7 @@ fn runs_are_recorded_when_they_start_and_when_they_finish() {
             load1: 0.0,
             psi_cpu_pct: None,
             run_liveness: vec![(RunId("4242".into()), false)],
+            slice_mem_supported: false,
         },
     });
     assert!(effs2.iter().any(|e| matches!(

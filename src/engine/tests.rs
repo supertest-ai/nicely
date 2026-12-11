@@ -266,6 +266,7 @@ fn an_expired_group_starts_a_new_run_when_it_is_reused() {
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         ),
@@ -1716,6 +1717,7 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                         load1: competing as f64,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
+                        slice_mem_supported: false,
                     },
                 },
             )
@@ -2444,6 +2446,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         },
     );
@@ -2585,6 +2588,7 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         },
     );
@@ -2878,6 +2882,7 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         },
     );
@@ -3070,6 +3075,7 @@ fn sample_mem(
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: vec![],
+                slice_mem_supported: false,
             },
         },
     )
@@ -3161,6 +3167,7 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: vec![],
+                        slice_mem_supported: false,
                     },
                 },
             );
@@ -3509,6 +3516,7 @@ fn undeclared_running_task_with_high_sampled_rss_keeps_head_helpable_and_blockin
                 id: OwnerId::Task(TaskId(1)),
                 cpu_ms: 500,
                 rss_kb: 5_000 * 1024,
+                slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
         );
@@ -3673,6 +3681,7 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -3734,6 +3743,7 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_through_ki
                 id: OwnerId::Task(TaskId(1)),
                 cpu_ms: 500,
                 rss_kb: 5_000 * 1024,
+                slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
         );
@@ -3834,6 +3844,7 @@ fn unclean_disconnect_kill_op_failed_keeps_head_helpable_until_post_exit_sample(
                 id: OwnerId::Task(TaskId(1)),
                 cpu_ms: 500,
                 rss_kb: 5_000 * 1024,
+                slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
         );
@@ -5169,6 +5180,7 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -5490,6 +5502,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
+                        slice_mem_supported: false,
                     },
                 },
             );
@@ -5725,6 +5738,7 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
+                    slice_mem_supported: false,
                 },
             },
         )
@@ -6171,6 +6185,7 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
+                    slice_mem_supported: false,
                 },
             },
         )
@@ -6455,9 +6470,12 @@ fn deserialize_checkpoint_from_0_8_22_shape_defaults_new_fields() {
     let machine = world["machine"].as_object_mut().unwrap();
     machine.remove("daemon_mem_mb");
     machine.remove("daemon_anon_mb");
+    machine.remove("mem_ours_nonreclaimable_mb");
     for task in world["tasks"].as_object_mut().unwrap().values_mut() {
         let obj = task.as_object_mut().unwrap();
         obj.remove("reported_container_peak_mb");
+        obj.remove("slice_nonreclaimable_mb");
+        obj.remove("slice_nonreclaimable_peak_mb");
         obj.remove("daemon_base_mb");
         obj.remove("daemon_peak_mb");
         obj.remove("daemon_anon_base_mb");
@@ -6527,6 +6545,7 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -6602,6 +6621,7 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -7323,6 +7343,7 @@ fn feed_machine_sample_at(
                 load1: busy_mc as f64 / 1000.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         },
     )
@@ -7390,6 +7411,7 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
             id: OwnerId::Task(m1_tid),
             cpu_ms: 3_500,
             rss_kb: 0,
+            slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
         }]
     };
@@ -7462,6 +7484,7 @@ fn unmeasured_daemon_cpu_within_booked_cores_does_not_shrink_pool() {
                 id: OwnerId::Task(tid),
                 cpu_ms: 100,
                 rss_kb: 0,
+                slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
         );
@@ -7551,6 +7574,7 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
                 id: OwnerId::Task(tid_u),
                 cpu_ms: 100,
                 rss_kb: 0,
+                slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
         );
@@ -7566,6 +7590,7 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
                 id: OwnerId::Task(tid_m),
                 cpu_ms: 100,
                 rss_kb: 0,
+                slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
         );
@@ -7651,6 +7676,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
                 id: OwnerId::Task(tid),
                 cpu_ms: 100,
                 rss_kb: 0,
+                slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
         );
@@ -7727,6 +7753,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
             id: OwnerId::Task(tid2),
             cpu_ms: 100,
             rss_kb: 0,
+            slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
         }],
     );
@@ -8655,4 +8682,245 @@ fn a_requeued_task_keeps_its_place_only_for_a_recent_arrival_before_the_server_s
             }
         }
     }
+}
+
+#[test]
+fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changing_bookings() {
+    use crate::engine::effect::{build_http_status, build_snapshot};
+    use crate::engine::schedule::SchedulePlan;
+    use crate::engine::wire::RootUsage;
+
+    // Older RootUsage JSON without slice_nonreclaimable_kb deserializes cleanly with None.
+    let legacy_root: RootUsage = serde_json::from_str(
+        r#"{"id":{"task":1},"cpu_ms":100,"rss_kb":4096,"overlaps_surviving_root":false}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_root.slice_nonreclaimable_kb, None);
+
+    let cfg = EngineConfig::new(8, 16_000);
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let send_sample = |s: &mut EngineState,
+                       seq: &mut u64,
+                       mono_ms: u64,
+                       supported: bool,
+                       per_root: Vec<RootUsage>|
+     -> Vec<Effect> {
+        let tick = send_at(s, seq, mono_ms, WireKind::Tick);
+        let op = tick
+            .iter()
+            .find_map(|ef| match ef {
+                Effect::SampleMachine { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("sample op");
+        send_at(
+            s,
+            seq,
+            mono_ms,
+            WireKind::Sampled {
+                op,
+                sample: crate::engine::wire::MachineSample {
+                    dt_ms: 1_000,
+                    busy_mc: 1_000,
+                    ours_mc: 1_000,
+                    yielding_mc: 0,
+                    per_root,
+                    mem_avail_mb: 16_000,
+                    mem_ceiling_mb: None,
+                    container_vm_mem_mb: None,
+                    daemon_mem_mb: None,
+                    daemon_anon_mb: None,
+                    mem_pressure: false,
+                    pressure_label: "normal".into(),
+                    load1: 1.0,
+                    psi_cpu_pct: None,
+                    run_liveness: Vec::new(),
+                    slice_mem_supported: supported,
+                },
+            },
+        )
+    };
+
+    // Start two running tasks: task 1 (booked 2000 MB) and task 2 (booked 1000 MB).
+    let mut w1 = want_frame_mem(2, 2, PriorityClass::Gate, 2_000);
+    if let ClientFrame::Want(ref mut w) = w1 {
+        w.task = "t1".into();
+        w.group = "g1".into();
+    }
+    let mut w2 = want_frame_mem(2, 2, PriorityClass::Gate, 1_000);
+    if let ClientFrame::Want(ref mut w) = w2 {
+        w.task = "t2".into();
+        w.group = "g1".into();
+    }
+    request_at(&mut s, &mut seq, 100, ConnId(1), w1);
+    request_at(&mut s, &mut seq, 100, ConnId(2), w2);
+    let reserved_before = s.world.reserved_mem_mb();
+    assert_eq!(reserved_before, 3_000);
+
+    // Sample 1 (t=1s, emits initial 10s SampleRecord):
+    // Task 1: 300.5 MiB non-reclaimable (307_712 KiB), RSS 50 MiB (simulating in-slice container).
+    // Task 2: 100.5 MiB non-reclaimable (102_912 KiB).
+    // Combined sum in KB: 410_624 KiB >> 10 = 401 MiB (not truncated 300 + 100 = 400).
+    let effs1 = send_sample(
+        &mut s,
+        &mut seq,
+        1_000,
+        true,
+        vec![
+            RootUsage {
+                id: OwnerId::Task(TaskId(1)),
+                cpu_ms: 500,
+                rss_kb: 50 * 1024,
+                slice_nonreclaimable_kb: Some(300 * 1024 + 512),
+                overlaps_surviving_root: false,
+            },
+            RootUsage {
+                id: OwnerId::Task(TaskId(2)),
+                cpu_ms: 500,
+                rss_kb: 100 * 1024,
+                slice_nonreclaimable_kb: Some(100 * 1024 + 512),
+                overlaps_surviving_root: false,
+            },
+        ],
+    );
+    let sr1 = effs1
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Sample(sr) => Some(sr),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("initial SampleRecord");
+    assert_eq!(sr1.mem_ours_nonreclaimable_mb, Some(401));
+    assert_eq!(
+        s.world.reserved_mem_mb(),
+        reserved_before,
+        "slice non-reclaimable telemetry must never alter memory bookings"
+    );
+
+    let snap1 = build_snapshot(&s.world, &SchedulePlan::default());
+    assert_eq!(snap1.mem_ours_nonreclaimable_mb, Some(401));
+    let http1 = build_http_status(&s.world, "orchestra");
+    assert_eq!(http1.mem_ours_nonreclaimable_mb, Some(401));
+    let tv1 = snap1.running.iter().find(|t| t.task == "t1").unwrap();
+    assert_eq!(tv1.slice_nonreclaimable_current_mb, Some(300));
+    assert_eq!(tv1.slice_nonreclaimable_peak_mb, Some(300));
+    // Releasable host memory and booking remain based on grant/RSS/peak, never slice nonreclaimable.
+    assert_eq!(s.world.tasks[&TaskId(1)].releasable_host_mem_mb(), 2_000);
+
+    // Sample 2 (t=2s): Task 1 drops to 120 MiB; Task 2's slice disappears (None).
+    // High-water marks must persist for both tasks, and the machine total, now missing a running
+    // task, is omitted rather than undercounted.
+    send_sample(
+        &mut s,
+        &mut seq,
+        2_000,
+        true,
+        vec![
+            RootUsage {
+                id: OwnerId::Task(TaskId(1)),
+                cpu_ms: 200,
+                rss_kb: 40 * 1024,
+                slice_nonreclaimable_kb: Some(120 * 1024),
+                overlaps_surviving_root: false,
+            },
+            RootUsage {
+                id: OwnerId::Task(TaskId(2)),
+                cpu_ms: 0,
+                rss_kb: 0,
+                slice_nonreclaimable_kb: None,
+                overlaps_surviving_root: false,
+            },
+        ],
+    );
+    let snap2 = build_snapshot(&s.world, &SchedulePlan::default());
+    assert_eq!(snap2.mem_ours_nonreclaimable_mb, None);
+    let tv1_2 = snap2.running.iter().find(|t| t.task == "t1").unwrap();
+    let tv2_2 = snap2.running.iter().find(|t| t.task == "t2").unwrap();
+    assert_eq!(tv1_2.slice_nonreclaimable_current_mb, Some(120));
+    assert_eq!(tv1_2.slice_nonreclaimable_peak_mb, Some(300));
+    assert_eq!(tv2_2.slice_nonreclaimable_current_mb, None);
+    assert_eq!(tv2_2.slice_nonreclaimable_peak_mb, Some(100));
+
+    // Task 1 reports memory.peak = 950 MB (e.g. with page cache) and exits.
+    send_at(
+        &mut s,
+        &mut seq,
+        2_500,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Exit {
+                rc: 0,
+                peak_mb: 950,
+            },
+        },
+    );
+    let e1_done = finish_task_at(&mut s, &mut seq, 2_600, ConnId(1));
+    let rec1 = task_record_for(&e1_done, "t1");
+    assert_eq!(rec1.peak_mb, 950);
+    assert_eq!(rec1.slice_nonreclaimable_peak_mb, Some(300));
+
+    let e2_done = finish_task_at(&mut s, &mut seq, 2_700, ConnId(2));
+    let rec2 = task_record_for(&e2_done, "t2");
+    assert_eq!(rec2.slice_nonreclaimable_peak_mb, Some(100));
+
+    // Idle: a supported host reports 0 governed slice memory; an unsupported one omits it.
+    send_sample(&mut s, &mut seq, 2_800, true, Vec::new());
+    assert_eq!(s.world.machine.mem_ours_nonreclaimable_mb, Some(0));
+    send_sample(&mut s, &mut seq, 2_900, false, Vec::new());
+    assert_eq!(s.world.machine.mem_ours_nonreclaimable_mb, None);
+
+    // Task 3 runs where slice memory.stat is unavailable (macOS / unsliced / no delegation).
+    let mut w3 = want_frame_mem(1, 1, PriorityClass::Gate, 512);
+    if let ClientFrame::Want(ref mut w) = w3 {
+        w.task = "t3".into();
+        w.group = "g2".into();
+    }
+    request_at(&mut s, &mut seq, 3_000, ConnId(3), w3);
+    let effs3 = send_sample(
+        &mut s,
+        &mut seq,
+        12_000,
+        true,
+        vec![RootUsage {
+            id: OwnerId::Task(TaskId(3)),
+            cpu_ms: 100,
+            rss_kb: 80 * 1024,
+            slice_nonreclaimable_kb: None,
+            overlaps_surviving_root: false,
+        }],
+    );
+    let sr3 = effs3
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Sample(sr) => Some(sr),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("second 10s SampleRecord");
+    let sr3_json = serde_json::to_value(sr3).unwrap();
+    assert!(
+        sr3_json.get("mem_ours_nonreclaimable_mb").is_none(),
+        "must omit mem_ours_nonreclaimable_mb when unavailable: {sr3_json}"
+    );
+    let snap3_json =
+        serde_json::to_value(build_snapshot(&s.world, &SchedulePlan::default())).unwrap();
+    assert!(snap3_json.get("mem_ours_nonreclaimable_mb").is_none());
+    let tv3_json = &snap3_json["running"][0];
+    assert!(tv3_json.get("slice_nonreclaimable_current_mb").is_none());
+    assert!(tv3_json.get("slice_nonreclaimable_peak_mb").is_none());
+
+    let e3_done = finish_task_at(&mut s, &mut seq, 12_500, ConnId(3));
+    let rec3_json = serde_json::to_value(task_record_for(&e3_done, "t3")).unwrap();
+    assert!(
+        rec3_json.get("slice_nonreclaimable_peak_mb").is_none(),
+        "must omit slice_nonreclaimable_peak_mb when unavailable: {rec3_json}"
+    );
+    s.world.check_invariants().unwrap();
 }
