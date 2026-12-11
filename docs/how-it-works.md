@@ -557,8 +557,10 @@ A supervisor restart or an upgrade replaces the server. What survives so far:
   replacement (up to 3 times) with `arrived_ms=<epoch ms>`, the time it first asked. If the
   replacement is another binary, the wrapper hands off to it and passes the time on in
   `NICELY_REQUEUE`. The new server honours the value only when it is earlier than its own start
-  and at most 24 hours before it; otherwise the task queues as a new arrival. A forged value can
-  therefore move a task ahead only of tasks that arrived after the restart, within its own class.
+  and at most 24 hours before it; otherwise the task queues as a new arrival. A forged value (any
+  same-user process can send one) can therefore move a task ahead of every task queued since the
+  server started, within its own class; under `--sched group` it lowers the whole run's key, so
+  the run's other members move with it.
   The task's `task` record then carries the original `arrival_ms`, a `wait_ms` counted from it
   (the outage included), and `reattached: true`.
 - **Older servers** ignore `arrived_ms=`, so a re-asking task joins their queue at the back, as

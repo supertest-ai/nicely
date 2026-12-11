@@ -474,7 +474,6 @@ fn queued_tasks_keep_their_arrival_order_across_a_server_restart() {
         until("the second task asks again", || queued(&e) == 1);
         unsafe { libc::kill(first.id() as i32, libc::SIGCONT) };
         until("the first task asks again", || queued(&e) == 2);
-        let released = wall_ms();
         release(holder);
 
         let out_first = first.wait_with_output().unwrap();
@@ -506,8 +505,10 @@ fn queued_tasks_keep_their_arrival_order_across_a_server_restart() {
                 (before_first..restarted).contains(&arrival),
                 "{sched}: arrival is the original one: {r}"
             );
+            // `restarted`, not the release instant: start_ms adds a ms-truncated monotonic delta to wall
+            // time, so it can land 1-2 ms before the release instant.
             assert!(
-                arrival + wait >= released,
+                arrival + wait >= restarted,
                 "{sched}: the wait spans the restart: {r}"
             );
         }
