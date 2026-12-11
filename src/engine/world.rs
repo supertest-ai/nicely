@@ -17,6 +17,9 @@ use crate::engine::types::{
 use crate::engine::wire::{LeaveOutcome, MachineSample, RawNested, WantFrame};
 use crate::pool::{CapReason, ChargeRule, DecideInput, Grant, ceil50};
 
+/// Oldest original arrival a re-asked WANT's `arrived_ms=` may claim, before this server's start.
+pub const REQUEUE_MAX_AGE_MS: u64 = 24 * 3_600_000;
+
 /// Pool-size feedback controller fed one competing-load sample per accepted interval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ctl {
@@ -178,6 +181,11 @@ pub struct TaskState {
     pub want: WantFrame,
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
+    /// Original arrival (epoch ms) honoured from a re-asked WANT's `arrived_ms=`: the task first
+    /// queued on a server this one replaced. Orders the queue and anchors the `task` record's
+    /// `arrival_ms` and `wait_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_arrival_ms: Option<u64>,
     pub grant: Option<Grant>,
     /// Container memory (MB) booked on the host alongside `grant.mem` at grant time (`0` when
     /// ungranted, undeclared, or clamped to 0 because `grant.mem` filled `mem_budget_mb`).
@@ -492,6 +500,9 @@ pub struct RunState {
     pub class: PriorityClass,
     pub thread: Option<String>,
     pub first_seq: u64,
+    /// Earliest queue arrival key (epoch ms) of the run's tasks; see `WorldState::arrival_ms`.
+    #[serde(default)]
+    pub first_arrival_ms: u64,
     pub start_wall_ms: u64,
     pub last_wall_ms: u64,
     pub last_seen_mono_ms: u64,
@@ -594,6 +605,9 @@ pub struct WorldState {
     pub lifecycle: ServerLifecycle,
     pub now_mono_ms: u64,
     pub now_wall_ms: u64,
+    /// Wall clock (epoch ms) when this server started.
+    #[serde(default)]
+    pub start_wall_ms: u64,
     pub next_arrival_seq: u64,
     pub next_op_id: u64,
     /// Current governed pool in CPUs (`pool_mc() == pool_cpus * 1000`).
@@ -665,6 +679,7 @@ impl WorldState {
             lifecycle: ServerLifecycle::Running,
             now_mono_ms: 0,
             now_wall_ms: start_wall_ms,
+            start_wall_ms,
             next_arrival_seq: 1,
             next_op_id: 1,
             pool_cpus,
@@ -690,6 +705,14 @@ impl WorldState {
             emitted_server_start: false,
             explicit_budget_vm_warned: false,
         }
+    }
+
+    /// Arrival time (epoch ms) that orders the queue, with `seq` breaking ties. A task queued
+    /// on a server this one replaced keeps its original arrival, which precedes this server's
+    /// start. Others count from this server's start on the monotonic clock, so a wall-clock step
+    /// never reorders them.
+    pub fn arrival_ms(&self, arrival_mono_ms: u64, orig_arrival_ms: Option<u64>) -> u64 {
+        orig_arrival_ms.unwrap_or(self.start_wall_ms.saturating_add(arrival_mono_ms))
     }
 
     pub fn alloc_op(&mut self) -> OpId {
@@ -1158,6 +1181,17 @@ impl WorldState {
             } => {
                 let seq = self.next_arrival_seq;
                 self.next_arrival_seq += 1;
+                // A re-asked task keeps its original arrival only if it predates this server and
+                // is under a day old, so a forged value cannot jump ahead of tasks that queued
+                // here first, nor sit at the head forever.
+                let orig_arrival_ms = want
+                    .arrived_ms
+                    .filter(|&a| {
+                        a < self.start_wall_ms
+                            && a >= self.start_wall_ms.saturating_sub(REQUEUE_MAX_AGE_MS)
+                    })
+                    .map(|a| a.min(self.now_wall_ms));
+                let arrival_ms = self.arrival_ms(self.now_mono_ms, orig_arrival_ms);
                 let run_id = RunId(if want.group.is_empty() {
                     format!("task-{}", task.0)
                 } else {
@@ -1172,6 +1206,7 @@ impl WorldState {
                         class: want.class,
                         thread: want.thread.clone(),
                         first_seq: seq,
+                        first_arrival_ms: arrival_ms,
                         start_wall_ms: self.now_wall_ms,
                         last_wall_ms: self.now_wall_ms,
                         last_seen_mono_ms: self.now_mono_ms,
@@ -1179,6 +1214,7 @@ impl WorldState {
                     }
                 });
                 run_entry.last_seen_mono_ms = self.now_mono_ms;
+                run_entry.first_arrival_ms = run_entry.first_arrival_ms.min(arrival_ms);
                 if is_new_run {
                     delta.started_runs.push(run_entry.clone());
                 }
@@ -1196,6 +1232,7 @@ impl WorldState {
                         want: *want,
                         arrival_mono_ms: self.now_mono_ms,
                         arrival_wall_ms: self.now_wall_ms,
+                        orig_arrival_ms,
                         grant: None,
                         cmem_host_mb: 0,
                         cmem_vm_mb: 0,

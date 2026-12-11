@@ -399,6 +399,10 @@ must neither starve forever nor silently block the whole queue from the moment i
 - **Runs (`--sched group`):** Every `moon run` (or shared `NICELY_GROUP`) forms a run. Runs finish
   in arrival order (oldest run first) so a second agent's small lint jobs do not stretch the first
   agent's check, and within a run the longest expected task starts first (LPT) to avoid a long tail.
+- **Arrival order:** Within a class, the queue (and, under `--sched group`, each run) is ordered by
+  arrival time, ties broken by arrival sequence. A task that queued on a server this one replaced
+  keeps its original arrival (see [Server restarts](#server-restarts)), which precedes every task
+  that arrived after the restart.
 - **Priority classes:** `interactive` > `gate` > `background`. An `interactive` task can draw on
   `--reserve` credit above the pool to start promptly.
 
@@ -544,6 +548,26 @@ flowchart LR
 
 For the historical design record behind the 0.6.0 rewrite and token-ownership model, see
 [ADR 0001](adr/0001-pure-step-engine.md).
+
+### Server restarts
+
+A supervisor restart or an upgrade replaces the server. What survives so far:
+
+- **Queued tasks keep their place.** A wrapper still waiting when its server goes away asks the
+  replacement (up to 3 times) with `arrived_ms=<epoch ms>`, the time it first asked. If the
+  replacement is another binary, the wrapper hands off to it and passes the time on in
+  `NICELY_REQUEUE`. The new server honours the value only when it is earlier than its own start
+  and at most 24 hours before it; otherwise the task queues as a new arrival. A forged value (any
+  same-user process can send one) can therefore move a task ahead of every task queued since the
+  server started, within its own class; under `--sched group` it lowers the whole run's key, so
+  the run's other members move with it.
+  The task's `task` record then carries the original `arrival_ms`, a `wait_ms` counted from it
+  (the outage included), and `reattached: true`.
+- **Older servers** ignore `arrived_ms=`, so a re-asking task joins their queue at the back, as
+  before.
+- **Not yet preserved:** grants of tasks already running (their bookings and completion records),
+  and `nicely run` jobserver leases (`REQ` tokens, [#169](https://github.com/supertest-ai/nicely/issues/169)). A restart while tasks run can still over-admit
+  until they finish; restart at an idle gap.
 
 ## 7. Known limits and tradeoffs
 

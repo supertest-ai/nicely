@@ -1223,3 +1223,126 @@ fn old_servers_0_9_3_and_0_8_21_ignore_stopped_wire_line() {
         verify_stopped_wire_against_server(&bin, &ver.replace('.', "_"), false);
     }
 }
+
+/// Queues a fresh task, then one re-asking with an `arrived_ms=` from before the server started,
+/// and reports which of the two the server grants first once the pool frees.
+fn first_granted_after_a_requeue(server_bin: &Path, tag: &str) -> &'static str {
+    let dir = PathBuf::from("/tmp").join(format!("ncompat-arr-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("config")).unwrap();
+    let sock = dir.join("s");
+    let before_start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut server = Command::new(server_bin)
+        .args(["serve", "--pool", "1"])
+        .env("NICELY_SOCK", &sock)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("NICELY_TEST_MACHINE", "cpus=4,mem_avail=8000")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while UnixStream::connect(&sock).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(10), "{tag}: no socket");
+        sleep(Duration::from_millis(20));
+    }
+    let status = || {
+        let mut s = UnixStream::connect(&sock).unwrap();
+        writeln!(s, "STATUS").unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        line
+    };
+    let until_waiting = |n: usize| {
+        let t = Instant::now();
+        while !status().contains(&format!("tasks_waiting={n} ")) {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "{tag}: never {n} waiting"
+            );
+            sleep(Duration::from_millis(20));
+        }
+    };
+    let want = |name: &str, extra: &str| {
+        let mut s = UnixStream::connect(&sock).unwrap();
+        writeln!(
+            s,
+            "WANT 1 1 0 0 gate 0 {name} task={name} run=compat pid=1 enforce=watchdog wait=1 proto=1{extra}"
+        )
+        .unwrap();
+        s
+    };
+
+    let mut holder = want("holder", "");
+    let mut reply = String::new();
+    BufReader::new(holder.try_clone().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    assert!(reply.starts_with("GRANT 1 "), "{tag}: {reply:?}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut conns = Vec::new();
+    for (i, (name, extra)) in [
+        ("fresh", String::new()),
+        ("requeued", format!(" arrived_ms={}", before_start - 60_000)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = want(name, &extra);
+        until_waiting(i + 1);
+        let r = s.try_clone().unwrap();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(r).lines().map_while(Result::ok) {
+                if line.starts_with("GRANT ") {
+                    let _ = tx.send(name);
+                    return;
+                }
+            }
+        });
+        conns.push(s);
+    }
+    writeln!(holder, "DONE\nEXIT 0 1").unwrap();
+    drop(holder);
+    let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    for mut s in conns {
+        let _ = writeln!(s, "DONE\nEXIT 0 1");
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = fs::remove_dir_all(&dir);
+    first
+}
+
+#[test]
+fn a_requeued_want_keeps_its_place_on_a_server_that_understands_arrived_ms() {
+    assert_eq!(
+        first_granted_after_a_requeue(Path::new(NICELY), "current"),
+        "requeued"
+    );
+}
+
+#[test]
+#[ignore = "requires installed 0.9.9 and 0.8.21 binaries (or NICELY_COMPAT_0_9_9 / NICELY_COMPAT_0_8_21)"]
+fn old_servers_0_9_9_and_0_8_21_ignore_arrived_ms() {
+    for (ver, env_var) in [
+        ("0.9.9", "NICELY_COMPAT_0_9_9"),
+        ("0.8.21", "NICELY_COMPAT_0_8_21"),
+    ] {
+        let bin = find_old_binary(ver, env_var);
+        let out = Command::new(&bin).arg("--version").output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("nicely {ver}")
+        );
+        assert_eq!(
+            first_granted_after_a_requeue(&bin, &ver.replace('.', "_")),
+            "fresh",
+            "{ver}: an old server ignores arrived_ms and queues in arrival order"
+        );
+    }
+}

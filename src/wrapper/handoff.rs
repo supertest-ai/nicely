@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,17 @@ mod watchdog;
 /// `EX_PROTOCOL` (76), distinct from `64` (`EX_USAGE`), `70` (`EX_SOFTWARE`), and `75`
 /// (`EX_TEMPFAIL`).
 pub(crate) const EXIT_SERVER_TOO_OLD: i32 = 76;
+
+/// Original arrival (epoch ms) of this wrapper's queued request once it has asked a server, or 0.
+/// A hand-off passes it on as `NICELY_REQUEUE`, so the binary taking over re-asks with
+/// `arrived_ms=` and keeps the task's place in the queue.
+pub(crate) static REQUEUE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `NICELY_REQUEUE=<ms>` for the binary a hand-off runs, when this request already queued.
+fn requeue_env() -> Option<(&'static str, String)> {
+    let ms = REQUEUE_MS.load(Ordering::Relaxed);
+    (ms > 0).then(|| ("NICELY_REQUEUE", ms.to_string()))
+}
 
 /// Poll interval while waiting for a busy older server to go idle so it can be replaced.
 const SKEW_WAIT_POLL: Duration = Duration::from_millis(50);
@@ -336,10 +348,13 @@ pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
             }
         }
     }
-    let e = Command::new(&id.exe)
-        .args(std::env::args_os().skip(1))
-        .env("NICELY_HANDOFF", "1")
-        .exec();
+    let mut c = Command::new(&id.exe);
+    c.args(std::env::args_os().skip(1))
+        .env("NICELY_HANDOFF", "1");
+    if let Some((k, v)) = requeue_env() {
+        c.env(k, v);
+    }
+    let e = c.exec();
     eprintln!(
         "nicely: this machine's server (pid {}, nicely {}) runs {}, which can't be run: {e}; \
          stop that server (kill {}) or restore its binary",
@@ -388,6 +403,9 @@ fn verified_handoff(
         }
     }
     env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    if let Some((k, v)) = requeue_env() {
+        env_c.push(CString::new(format!("{k}={v}")).unwrap());
+    }
     let mut env_ptrs: Vec<*const libc::c_char> = env_c.iter().map(|s| s.as_ptr()).collect();
     env_ptrs.push(std::ptr::null());
 
@@ -439,6 +457,9 @@ fn verified_handoff(
         }
     }
     env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    if let Some((k, v)) = requeue_env() {
+        env_c.push(CString::new(format!("{k}={v}")).unwrap());
+    }
     if !job_control_parent {
         env_c.push(CString::new(format!("{}=1", crate::supervise::NO_JOB_CONTROL_ENV)).unwrap());
     }

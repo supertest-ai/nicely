@@ -199,9 +199,12 @@ draining work): grants are not preserved across a restart, so restarting while h
 running leaves the new server with an empty grant table and risks temporary memory over-admission
 until those in-flight tasks finish. In-flight tasks still finish with their own exit code and write
 their local history, but lose their completion record in `events-*.jsonl` because their socket to
-the old server closed. A task still queued asks the replacement server (up to 3 times) and joins its
-queue afresh, exiting [`70`](docs/reference.md#exit-codes) only if no replacement comes back in time
-or after more than 3 restarts.
+the old server closed. A task still queued asks the replacement server (up to 3 times) and keeps
+its place: it sends its original arrival, so the new server queues it ahead of tasks that arrived
+after the restart, in the order the tasks first queued (see
+[How nicely Works](docs/how-it-works.md#server-restarts)). It exits
+[`70`](docs/reference.md#exit-codes) only if no replacement comes back in time or after more than 3
+restarts.
 
 Linux, as a systemd user unit (`~/.config/systemd/user/nicely.service`, then
 `systemctl --user enable --now nicely.service`, and `loginctl enable-linger` so it runs without a

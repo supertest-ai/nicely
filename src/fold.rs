@@ -969,6 +969,7 @@ mod tests {
             pred_ms: None,
             pred_knee: None,
             model: None,
+            reattached: false,
         }
     }
 
