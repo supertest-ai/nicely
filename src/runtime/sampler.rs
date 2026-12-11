@@ -1213,7 +1213,7 @@ fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> O
 
 /// Whether the user's systemd manager delegates the memory controller, so task slices have a
 /// readable `memory.stat`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn user_slice_memory_delegated(cgroup_root: &Path, uid: u32) -> bool {
     let manager = task_slice_dir(cgroup_root, uid, 0).with_file_name("cgroup.subtree_control");
     std::fs::read_to_string(manager).is_ok_and(|s| s.split_whitespace().any(|c| c == "memory"))

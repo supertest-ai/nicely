@@ -41,10 +41,7 @@ pub struct Snapshot {
     pub mem_reserved: usize,
     #[serde(rename = "mem_avail_mb")]
     pub mem_avail: usize,
-    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`): 0
-    /// when idle on a host that delegates the memory controller; omitted on macOS, without
-    /// delegation, or while any running task has no slice reading (e.g. `NICELY_CGROUP=0`).
-    /// Telemetry only.
+    /// As [`crate::engine::effect::SampleRecord::mem_ours_nonreclaimable_mb`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ours_nonreclaimable_mb: Option<u64>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
@@ -258,10 +255,7 @@ pub struct HttpStatus {
     pub mem_budget_mb: usize,
     pub mem_reserved_mb: usize,
     pub mem_avail_mb: usize,
-    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`): 0
-    /// when idle on a host that delegates the memory controller; omitted on macOS, without
-    /// delegation, or while any running task has no slice reading (e.g. `NICELY_CGROUP=0`).
-    /// Telemetry only.
+    /// As [`crate::engine::effect::SampleRecord::mem_ours_nonreclaimable_mb`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ours_nonreclaimable_mb: Option<u64>,
     /// Linux cgroup v2 ancestor whose `memory.max` caps available memory (absent when uncapped).
