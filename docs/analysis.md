@@ -101,8 +101,9 @@ A run corresponds to a scheduling group (one `moon run` or one `NICELY_GROUP`):
 | Queue counts | `running`, `queued` |
 
 Optional local-only measured memory fields `mem_ours_mb` and `daemon_mem_mb` are also recognised by
-`nicely report` when present on `sample` records (`nicely report` prefers `daemon_anon_mb` when
-present and falls back to `daemon_mem_mb`); `nicely serve` does not emit `mem_ours_mb` or
+`nicely report` when present on `sample` records (`nicely report` prefers
+`mem_ours_nonreclaimable_mb` and `daemon_anon_mb` when present and falls back to `mem_ours_mb` and
+`daemon_mem_mb`); `nicely serve` does not emit `mem_ours_mb` or
 `daemon_mem_mb` yet (and the OTel recipe does not ship any of these fields).
 
 ### `server_start`: once when the server starts

@@ -154,7 +154,9 @@ impl FoldState {
         acc.mem_avail_mb_sum += s.mem_avail_mb as f64;
         acc.mem_budget_mb_sum += s.mem_budget_mb as f64;
         acc.cpus_nominal_sum += s.cpus_nominal as f64;
-        if let Some(mb) = s.mem_ours_mb {
+        // Prefer the non-reclaimable slice sum (emitted by live Linux servers) and fall back to
+        // legacy/synthetic `mem_ours_mb` when absent.
+        if let Some(mb) = s.mem_ours_nonreclaimable_mb.or(s.mem_ours_mb) {
             acc.mem_ours_mb_sum += mb as f64;
             acc.mem_ours_mb_count += 1;
         }
@@ -1157,6 +1159,41 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!((rows[0].cause["mem"] - 0.75).abs() < 1e-9);
         assert!((rows[0].cause["cpu"] - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prefers_mem_ours_nonreclaimable_mb_over_mem_ours_mb() {
+        let t0 = 5_100 * MINUTE_MS;
+        let mut fold = FoldState::unbounded();
+
+        // Minute 5100: only mem_ours_nonreclaimable_mb set (live Linux server output).
+        let mut s0 = base_sample(t0, 1);
+        s0.mem_ours_nonreclaimable_mb = Some(2_304);
+        fold.fold_record(&EventRecord::Sample(s0));
+
+        // Minute 5101: both set; prefers the non-reclaimable slice measure.
+        let mut s1 = base_sample(t0 + MINUTE_MS, 1);
+        s1.mem_ours_nonreclaimable_mb = Some(1_152);
+        s1.mem_ours_mb = Some(9_216);
+        fold.fold_record(&EventRecord::Sample(s1));
+
+        // Minute 5102: only legacy/synthetic mem_ours_mb set; falls back to it.
+        let mut s2 = base_sample(t0 + 2 * MINUTE_MS, 1);
+        s2.mem_ours_mb = Some(4_608);
+        fold.fold_record(&EventRecord::Sample(s2));
+
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].mem_ours_mb, Some(2_304.0));
+        assert!((rows[0].mem_inslice - 2_304.0 / 18_432.0).abs() < 1e-9);
+        assert_eq!(rows[1].mem_ours_mb, Some(1_152.0));
+        assert!((rows[1].mem_inslice - 1_152.0 / 18_432.0).abs() < 1e-9);
+        assert_eq!(rows[2].mem_ours_mb, Some(4_608.0));
+        assert!((rows[2].mem_inslice - 4_608.0 / 18_432.0).abs() < 1e-9);
+        assert_eq!(
+            fold.build_report("h".into()).memory_source,
+            MemorySource::Measured
+        );
     }
 
     #[test]
