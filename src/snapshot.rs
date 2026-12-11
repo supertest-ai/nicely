@@ -153,10 +153,9 @@ pub struct TaskView {
     /// None until sampled (or from an older server).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_mb: Option<u64>,
-    /// Running (Linux cgroup slice): most recent 1 s sampled non-reclaimable memory (MB) from the
-    /// task slice's `memory.stat` (`anon + shmem + unreclaimable kernel + zswap`), including any
-    /// rootful-twin container slice. Absent on macOS, unsliced runs, or when `memory.stat` is
-    /// unavailable. Telemetry only.
+    /// Running (Linux cgroup slice): most recent 1 s sampled non-reclaimable memory (MB) of the
+    /// task's slice; see `parse_cgroup_nonreclaimable_bytes` for what counts. Absent on macOS,
+    /// unsliced runs, or when `memory.stat` is unavailable. Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_nonreclaimable_current_mb: Option<u64>,
     /// Running (Linux cgroup slice): highest 1 s sampled non-reclaimable memory (MB) observed over

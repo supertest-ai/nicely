@@ -732,13 +732,13 @@ pub(crate) fn rootful_twin_slice_dir(cgroup_root: &Path, wrapper_pid: i32) -> Pa
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TwinSample {
     /// Current live memory usage (`memory.current`, bytes) across the task's containers in the
-    /// root-level slice (populated when `read_current` is true).
+    /// root-level slice.
     pub mem_bytes: u64,
     /// Cumulative CPU time (`usage_usec`, monotonically non-decreasing across slice recreations
     /// and sequential container scopes) for this task's containers in the root-level slice.
     pub cpu_usec: u64,
     /// Current non-reclaimable memory (bytes, from `memory.stat`) across the task's containers in
-    /// the root-level slice (populated when `read_nonreclaimable` is true and readable).
+    /// the root-level slice (`None` when unreadable).
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub nonreclaimable_bytes: Option<u64>,
 }
@@ -810,26 +810,10 @@ impl RootfulTwinTracker {
         self.detected
     }
 
-    /// Samples this task's containers in the root-level slice (reading `memory.current` + `cpu.stat`
-    /// for wrapper peak tracking). Returns `None` until the task actually creates a root-level slice
-    /// (or a non-stale `docker-*.scope` inside a pre-existing slice).
+    /// Samples this task's containers in the root-level slice (`memory.current`, `cpu.stat` and
+    /// `memory.stat`). Returns `None` until the task actually creates a root-level slice (or a
+    /// non-stale `docker-*.scope` inside a pre-existing slice).
     pub(crate) fn sample(&mut self) -> Option<TwinSample> {
-        self.sample_inner(true, false)
-    }
-
-    /// Samples this task's containers in the root-level slice for the 1 s server sampler: reads
-    /// `cpu.stat` and `memory.stat` (non-reclaimable bytes), skipping `memory.current` which the
-    /// server sampler does not use.
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn sample_for_server(&mut self) -> Option<TwinSample> {
-        self.sample_inner(false, true)
-    }
-
-    fn sample_inner(
-        &mut self,
-        read_current: bool,
-        read_nonreclaimable: bool,
-    ) -> Option<TwinSample> {
         match &mut self.mode {
             TwinMode::WholeSlice {
                 cur_id,
@@ -853,16 +837,8 @@ impl RootfulTwinTracker {
                     } else {
                         *cur_id = Some(id);
                     }
-                    let mem_bytes = if read_current {
-                        read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let nonreclaimable_bytes = if read_nonreclaimable {
-                        read_cgroup_nonreclaimable_bytes(&self.twin_dir)
-                    } else {
-                        None
-                    };
+                    let mem_bytes = read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0);
+                    let nonreclaimable_bytes = read_cgroup_nonreclaimable_bytes(&self.twin_dir);
                     if let Some(raw_cpu) = read_cpu_stat_usec(&self.twin_dir) {
                         if raw_cpu < *cur_gen_cpu_usec {
                             *cpu_offset_usec = cpu_offset_usec.saturating_add(*cur_gen_cpu_usec);
@@ -898,16 +874,9 @@ impl RootfulTwinTracker {
                     let id = meta_dev_ino(&meta);
                     if id != *parent_id {
                         let banked: u64 = scope_cpu_usec.values().copied().sum();
-                        let mem_bytes = if read_current {
-                            read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        let nonreclaimable_bytes = if read_nonreclaimable {
-                            read_cgroup_nonreclaimable_bytes(&self.twin_dir)
-                        } else {
-                            None
-                        };
+                        let mem_bytes =
+                            read_cgroup_u64(&self.twin_dir, "memory.current").unwrap_or(0);
+                        let nonreclaimable_bytes = read_cgroup_nonreclaimable_bytes(&self.twin_dir);
                         let cur_gen_cpu_usec = read_cpu_stat_usec(&self.twin_dir).unwrap_or(0);
                         self.detected = true;
                         self.mode = TwinMode::WholeSlice {
@@ -930,14 +899,10 @@ impl RootfulTwinTracker {
                             continue;
                         }
                         self.detected = true;
-                        if read_current {
-                            mem_bytes = mem_bytes.saturating_add(
-                                read_cgroup_u64(&scope_path, "memory.current").unwrap_or(0),
-                            );
-                        }
-                        if read_nonreclaimable
-                            && let Some(b) = read_cgroup_nonreclaimable_bytes(&scope_path)
-                        {
+                        mem_bytes = mem_bytes.saturating_add(
+                            read_cgroup_u64(&scope_path, "memory.current").unwrap_or(0),
+                        );
+                        if let Some(b) = read_cgroup_nonreclaimable_bytes(&scope_path) {
                             nr_bytes = nr_bytes.saturating_add(b);
                             nr_found = true;
                         }
@@ -1032,7 +997,7 @@ fn task_slice_stats(
             let tracker = twin_trackers
                 .entry(k)
                 .or_insert_with(|| RootfulTwinTracker::new(cgroup_root, k.pid));
-            let twin = tracker.sample_for_server();
+            let twin = tracker.sample();
             let twin_usec = twin.map(|s| s.cpu_usec);
             let twin_mem = twin.and_then(|s| s.nonreclaimable_bytes);
             let nonreclaimable_bytes = match (own_mem, twin_mem) {

@@ -431,9 +431,9 @@ pub struct TaskRecord {
     #[serde(default)]
     pub peak_mb: u64,
     /// High-water mark of 1 s sampled non-reclaimable memory (MB) from the task's Linux cgroup
-    /// slice `memory.stat` (`anon + shmem + unreclaimable kernel + zswap`), including any
-    /// rootful-twin container slice. Absent on macOS, unsliced runs, short runs that finish before
-    /// a sample, or when `memory.stat` is unavailable. Telemetry only; stays local.
+    /// slice; see `parse_cgroup_nonreclaimable_bytes` for what counts. Absent on macOS, unsliced
+    /// runs, short runs that finish before a sample, or when `memory.stat` is unavailable.
+    /// Telemetry only; stays local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slice_nonreclaimable_peak_mb: Option<u64>,
     #[serde(default)]
