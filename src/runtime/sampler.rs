@@ -1026,27 +1026,9 @@ fn task_slice_stats(
         .collect()
 }
 
-/// Parses non-reclaimable memory (bytes) from a Linux cgroup v2 `memory.stat` payload.
-///
-/// Sums:
-/// - `anon`: anonymous memory (heap, stacks, private anonymous mappings; unreclaimable under
-///   `MemorySwapMax=0`)
-/// - `shmem`: tmpfs and shared memory (accounted inside `file`, not `anon`, in cgroup v2, and
-///   unreclaimable under `MemorySwapMax=0`)
-/// - non-reclaimable kernel memory: on Linux ≥ 5.18, `kernel - slab_reclaimable` (covers
-///   `slab_unreclaimable`, `kernel_stack`, `pagetables`, `sec_pagetables`, `percpu`, `vmalloc`,
-///   the zswap pool, and misc kernel buffers while excluding reclaimable dentry/inode slab cache);
-///   on older kernels lacking `kernel`, sums `slab_unreclaimable + kernel_stack + pagetables +
-///   sec_pagetables + percpu + vmalloc`
-/// - `sock`: network buffers, which are charged outside `kernel`
-///
-/// `zswap` is not added: it is charged as kernel memory, so `kernel` already holds it.
-///
-/// Excludes reclaimable page cache (`file`, `active_file`, `inactive_file`, `file_mapped`,
-/// `file_dirty`, `file_writeback`) and `slab_reclaimable`, and skips overlapping sub-counters
-/// (`slab`, `active_anon`, `inactive_anon`, `anon_thp`, `shmem_thp`, `unevictable`).
-///
-/// Returns `None` (never `Some(0)`) when no valid `anon` line exists.
+/// Non-reclaimable bytes from a cgroup v2 `memory.stat`: `anon + shmem` (both pinned under
+/// `MemorySwapMax=0`) plus unreclaimable kernel memory and `sock`; page cache and reclaimable slab
+/// are left out. `None` when no valid `anon` line exists.
 pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> {
     let mut anon: Option<u64> = None;
     let mut shmem: u64 = 0;
