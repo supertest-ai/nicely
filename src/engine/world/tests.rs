@@ -143,6 +143,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
         load1: 0.0,
         psi_cpu_pct: None,
         run_liveness: vec![],
+        slice_mem_supported: false,
     };
     w.apply_fact(
         DomainFact::MachineSampled {

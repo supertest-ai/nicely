@@ -437,6 +437,7 @@ fn scenario_fed(
                         load1: ours + comp + y,
                         psi_cpu_pct: None,
                         run_liveness: vec![],
+                        slice_mem_supported: false,
                     },
                 },
             });
@@ -1312,6 +1313,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                     load1: 6.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
+                    slice_mem_supported: false,
                 },
             },
         }],

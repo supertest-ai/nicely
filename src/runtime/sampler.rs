@@ -550,6 +550,11 @@ impl Sampler {
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
         let load1 = os_load1();
         let psi_cpu_pct = crate::psi_some10();
+        #[cfg(target_os = "linux")]
+        let slice_mem_supported =
+            user_slice_memory_delegated(Path::new("/sys/fs/cgroup"), unsafe { libc::getuid() });
+        #[cfg(not(target_os = "linux"))]
+        let slice_mem_supported = false;
 
         MachineSample {
             dt_ms,
@@ -567,6 +572,7 @@ impl Sampler {
             load1,
             psi_cpu_pct,
             run_liveness,
+            slice_mem_supported,
         }
     }
 
@@ -1203,6 +1209,14 @@ fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> O
         }
     }
     None
+}
+
+/// Whether the user's systemd manager delegates the memory controller, so task slices have a
+/// readable `memory.stat`.
+#[cfg(any(target_os = "linux", test))]
+fn user_slice_memory_delegated(cgroup_root: &Path, uid: u32) -> bool {
+    let manager = task_slice_dir(cgroup_root, uid, 0).with_file_name("cgroup.subtree_control");
+    std::fs::read_to_string(manager).is_ok_and(|s| s.split_whitespace().any(|c| c == "memory"))
 }
 
 /// The cgroup directory of the task slice the wrapper with pid `wrapper_pid` makes, under the user's

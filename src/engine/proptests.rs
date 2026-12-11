@@ -500,6 +500,7 @@ proptest! {
                                         load1: 0.5,
                                         psi_cpu_pct: None,
                                         run_liveness: vec![],
+                                        slice_mem_supported: false,
                                     },
                                 },
                                 PendingOp::ProbeContainerVm => WireKind::ContainerVmProbed {
@@ -543,6 +544,7 @@ proptest! {
                                     load1: busy_mc as f64 / 1000.0,
                                     psi_cpu_pct: None,
                                     run_liveness: vec![],
+                                    slice_mem_supported: false,
                                 },
                             },
                             10,

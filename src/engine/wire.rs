@@ -282,6 +282,10 @@ pub struct MachineSample {
     /// configured or default Linux daemon cgroups (`None` on macOS or when absent). Telemetry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_anon_mb: Option<u64>,
+    /// True when per-task slice memory can be read on this host (Linux with the memory controller
+    /// delegated to the user's systemd manager), so no running slice means 0 governed slice memory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slice_mem_supported: bool,
     /// True if OS memory pressure backstop is active.
     pub mem_pressure: bool,
     /// Human-readable pressure string (`normal` | `warn` | `critical` | `psi N%`).

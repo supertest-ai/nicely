@@ -707,6 +707,7 @@ pub fn convert_events_jsonl_to_trace(
                         load1,
                         psi_cpu_pct,
                         run_liveness: Vec::new(),
+                        slice_mem_supported: false,
                     },
                 },
             ));

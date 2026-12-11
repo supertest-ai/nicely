@@ -1577,11 +1577,21 @@ fn find_non_tmpfs_dir(preferred: &std::path::Path) -> Option<PathBuf> {
 #[test]
 fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excluding_page_cache() {
     if !linux_has_user_slice_memory_stat() {
-        eprintln!("skipping: systemd user slice memory controller delegation unavailable");
+        // Written past libtest's capture so the skip shows in a normal `cargo test` run.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excluding_page_cache: \
+             systemd user slice memory controller delegation unavailable"
+        );
         return;
     }
 
     let e = Env::new("slicenr", &["--pool", "4", "--mem-budget", "8000"]);
+    // 0. Idle on a delegated host: governed slice memory reads 0, not absent.
+    until(20, "idle mem_ours_nonreclaimable_mb == 0", || {
+        e.status()["mem_ours_nonreclaimable_mb"] == 0
+    });
     let wait_running = |e: &Env, key: &str, pred: &dyn Fn(&serde_json::Value) -> bool| {
         until(20, &format!("running task {key} sample"), || {
             let st = e.status();
@@ -1835,6 +1845,10 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         .iter()
         .find(|t| t["task"] == "unsliced-task")
         .unwrap();
+    assert!(
+        st_nocg.get("mem_ours_nonreclaimable_mb").is_none(),
+        "a running unsliced task must leave the slice memory total absent, not undercounted: {st_nocg}"
+    );
     assert!(
         nocg_view.get("slice_nonreclaimable_current_mb").is_none(),
         "unsliced task must omit slice_nonreclaimable_current_mb: {nocg_view}"

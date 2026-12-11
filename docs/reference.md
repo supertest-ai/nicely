@@ -382,8 +382,9 @@ one-line error (exiting `76`) if the server speaks another protocol.
     while one is booked unless `--mem-budget` was explicit), host reservations (client plus
     host-booked container memory on Linux; client-only on macOS), available RAM (capped by any Linux
     ancestor cgroup v2 `memory.max`), optional Linux sum of running tasks' non-reclaimable slice
-    memory in MB (`memory.stat`, also in `/v1/status` and `sample` events; omitted on macOS,
-    unsliced runs, or when idle), optional Linux ceiling cgroup path and live limit in MB,
+    memory in MB (`memory.stat`, also in `/v1/status` and `sample` events; `0` when idle with the
+    memory controller delegated; omitted on macOS, without delegation, or while any running task
+    is unsliced), optional Linux ceiling cgroup path and live limit in MB,
     optional macOS Docker VM budget, VM reserved memory, and VM total RAM in MB (omitted until a
     `--container-mem` task activates the probe and while Docker is off; also included in
     `nicely status` text and `/v1/status`), optional Linux non-reclaimable daemon anonymous memory
@@ -675,7 +676,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
   the minute). Nested tasks (`"parent"` set) are excluded so they are not double-counted against
   their parent's grant.
 - **In-slice and real memory:** when `sample` records carry measured `mem_ours_nonreclaimable_mb`
-  (emitted on Linux when a running task's cgroup slice `memory.stat` is readable; falling back to
+  (emitted on Linux when the memory controller is delegated, `0` when idle; falling back to
   optional `mem_ours_mb` when present) or `daemon_anon_mb` (emitted on Linux when a daemon cgroup is
   readable; falling back to optional `daemon_mem_mb` when present), `nicely report` uses them;
   when both in-slice fields are absent, in-slice memory falls back to the sum of overlapping tasks'

@@ -324,8 +324,9 @@ pub struct SampleRecord {
     /// deserialization by `nicely report` and not yet emitted by `nicely serve`. Local only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_mem_mb: Option<u64>,
-    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`),
-    /// omitted on macOS, unsliced Linux, or when no running task has a readable slice `memory.stat`.
+    /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`): 0
+    /// when idle on a host that delegates the memory controller; omitted on macOS, without
+    /// delegation, or while any running task has no slice reading (e.g. `NICELY_CGROUP=0`).
     /// Telemetry only; stays local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_ours_nonreclaimable_mb: Option<u64>,
@@ -1955,6 +1956,7 @@ mod tests {
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
+                        slice_mem_supported: false,
                     },
                 },
             },
@@ -2016,6 +2018,7 @@ mod tests {
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
+                        slice_mem_supported: false,
                     },
                 },
             },
@@ -2163,6 +2166,7 @@ mod tests {
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
+                        slice_mem_supported: false,
                     },
                 },
             },
@@ -2348,6 +2352,7 @@ mod tests {
                     load1: 4.5,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -2394,6 +2399,7 @@ mod tests {
                     load1: 2.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -2555,6 +2561,7 @@ mod tests {
                         load1: 1.0,
                         psi_cpu_pct: None,
                         run_liveness: vec![],
+                        slice_mem_supported: false,
                     },
                 },
             );

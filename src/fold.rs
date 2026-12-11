@@ -1197,6 +1197,34 @@ mod tests {
     }
 
     #[test]
+    fn slice_memory_averages_over_idle_samples_and_idle_minutes_stay_measured() {
+        // Live servers write a sample record every 10 s. A task holding 6_000 MB for the first
+        // 10 s of a minute, idle for the other 50 s, averages to a sixth of it.
+        let t0 = 5_200 * MINUTE_MS;
+        let mut fold = FoldState::unbounded();
+        for i in 0..6 {
+            let mut s = base_sample(t0 + i * 10_000, 0);
+            s.mem_ours_nonreclaimable_mb = Some(if i == 0 { 6_000 } else { 0 });
+            fold.fold_record(&EventRecord::Sample(s));
+        }
+        for i in 0..6 {
+            let mut s = base_sample(t0 + MINUTE_MS + i * 10_000, 0);
+            s.mem_ours_nonreclaimable_mb = Some(0);
+            fold.fold_record(&EventRecord::Sample(s));
+        }
+
+        let rows = fold.minute_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].mem_ours_mb, Some(1_000.0));
+        assert_eq!(rows[1].mem_ours_mb, Some(0.0));
+        assert_eq!(rows[1].mem_inslice, 0.0);
+        assert_eq!(
+            fold.build_report("h".into()).memory_source,
+            MemorySource::Measured
+        );
+    }
+
+    #[test]
     fn prefers_daemon_anon_mb_over_daemon_mem_mb() {
         let t0 = 5_000 * MINUTE_MS;
         let mut fold = FoldState::unbounded();

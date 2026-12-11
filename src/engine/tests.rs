@@ -266,6 +266,7 @@ fn an_expired_group_starts_a_new_run_when_it_is_reused() {
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         ),
@@ -1716,6 +1717,7 @@ fn queue_aware_growth_waits_for_consecutive_cpu_headroom_then_admits_a_task() {
                         load1: competing as f64,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
+                        slice_mem_supported: false,
                     },
                 },
             )
@@ -2444,6 +2446,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         },
     );
@@ -2585,6 +2588,7 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         },
     );
@@ -2878,6 +2882,7 @@ fn host_budget_follows_container_vm_changes_and_vm_shrink_tracks_container_debt(
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         },
     );
@@ -3070,6 +3075,7 @@ fn sample_mem(
                 load1: 0.0,
                 psi_cpu_pct: None,
                 run_liveness: vec![],
+                slice_mem_supported: false,
             },
         },
     )
@@ -3161,6 +3167,7 @@ fn unhelpable_head_on_low_mem_avail_does_not_block_queue_and_admits_on_recovery(
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: vec![],
+                        slice_mem_supported: false,
                     },
                 },
             );
@@ -3674,6 +3681,7 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -5172,6 +5180,7 @@ fn macos_vm_absent_and_cold_do_not_book_phantom_host_memory_for_containers() {
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -5493,6 +5502,7 @@ fn daemon_telemetry_records_max_delta_and_concurrency_for_unmeasured_tasks_only(
                         load1: 0.0,
                         psi_cpu_pct: None,
                         run_liveness: Vec::new(),
+                        slice_mem_supported: false,
                     },
                 },
             );
@@ -5728,6 +5738,7 @@ fn daemon_anon_mb_flows_unconditionally_to_samples_snapshots_http_status_and_unm
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
+                    slice_mem_supported: false,
                 },
             },
         )
@@ -6174,6 +6185,7 @@ fn explicit_mem_budget_stays_fixed_and_warns_once_when_vm_reaches_budget() {
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
+                    slice_mem_supported: false,
                 },
             },
         )
@@ -6533,6 +6545,7 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -6608,6 +6621,7 @@ fn scope_pressure_grants_memory_task_on_ample_host_and_holds_with_backstop_when_
                     load1: 0.0,
                     psi_cpu_pct: None,
                     run_liveness: vec![],
+                    slice_mem_supported: false,
                 },
             },
         );
@@ -7329,6 +7343,7 @@ fn feed_machine_sample_at(
                 load1: busy_mc as f64 / 1000.0,
                 psi_cpu_pct: None,
                 run_liveness: Vec::new(),
+                slice_mem_supported: false,
             },
         },
     )
@@ -8689,6 +8704,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     let send_sample = |s: &mut EngineState,
                        seq: &mut u64,
                        mono_ms: u64,
+                       supported: bool,
                        per_root: Vec<RootUsage>|
      -> Vec<Effect> {
         let tick = send_at(s, seq, mono_ms, WireKind::Tick);
@@ -8721,6 +8737,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
                     load1: 1.0,
                     psi_cpu_pct: None,
                     run_liveness: Vec::new(),
+                    slice_mem_supported: supported,
                 },
             },
         )
@@ -8750,6 +8767,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
         &mut s,
         &mut seq,
         1_000,
+        true,
         vec![
             RootUsage {
                 id: OwnerId::Task(TaskId(1)),
@@ -8795,11 +8813,13 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     assert_eq!(s.world.tasks[&TaskId(1)].releasable_host_mem_mb(), 2_000);
 
     // Sample 2 (t=2s): Task 1 drops to 120 MiB; Task 2's slice disappears (None).
-    // High-water marks must persist for both tasks.
+    // High-water marks must persist for both tasks, and the machine total, now missing a running
+    // task, is omitted rather than undercounted.
     send_sample(
         &mut s,
         &mut seq,
         2_000,
+        true,
         vec![
             RootUsage {
                 id: OwnerId::Task(TaskId(1)),
@@ -8818,7 +8838,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
         ],
     );
     let snap2 = build_snapshot(&s.world, &SchedulePlan::default());
-    assert_eq!(snap2.mem_ours_nonreclaimable_mb, Some(120));
+    assert_eq!(snap2.mem_ours_nonreclaimable_mb, None);
     let tv1_2 = snap2.running.iter().find(|t| t.task == "t1").unwrap();
     let tv2_2 = snap2.running.iter().find(|t| t.task == "t2").unwrap();
     assert_eq!(tv1_2.slice_nonreclaimable_current_mb, Some(120));
@@ -8848,6 +8868,12 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     let rec2 = task_record_for(&e2_done, "t2");
     assert_eq!(rec2.slice_nonreclaimable_peak_mb, Some(100));
 
+    // Idle: a supported host reports 0 governed slice memory; an unsupported one omits it.
+    send_sample(&mut s, &mut seq, 2_800, true, Vec::new());
+    assert_eq!(s.world.machine.mem_ours_nonreclaimable_mb, Some(0));
+    send_sample(&mut s, &mut seq, 2_900, false, Vec::new());
+    assert_eq!(s.world.machine.mem_ours_nonreclaimable_mb, None);
+
     // Task 3 runs where slice memory.stat is unavailable (macOS / unsliced / no delegation).
     let mut w3 = want_frame_mem(1, 1, PriorityClass::Gate, 512);
     if let ClientFrame::Want(ref mut w) = w3 {
@@ -8859,6 +8885,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
         &mut s,
         &mut seq,
         12_000,
+        true,
         vec![RootUsage {
             id: OwnerId::Task(TaskId(3)),
             cpu_ms: 100,

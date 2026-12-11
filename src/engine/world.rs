@@ -1633,16 +1633,18 @@ impl WorldState {
             }
         }
         let mut unmeasured_credit_mc: u64 = 0;
-        let mut slice_nonreclaimable_kb_sum = 0u64;
-        let mut slice_nonreclaimable_found = false;
-        for &(_, _, nr_kb, _) in usage_by_task.values() {
-            if let Some(kb) = nr_kb {
-                slice_nonreclaimable_kb_sum = slice_nonreclaimable_kb_sum.saturating_add(kb);
-                slice_nonreclaimable_found = true;
+        // A total only when it covers every running task: 0 when none runs on a supported host,
+        // and absent when any running task has no slice reading (unsliced, or not yet sampled).
+        let mut slice_nonreclaimable_kb_sum = sample.slice_mem_supported.then_some(0u64);
+        for (tid, t) in &self.tasks {
+            if t.grant.is_some() {
+                let kb = usage_by_task.get(tid).and_then(|&(_, _, nr_kb, _)| nr_kb);
+                slice_nonreclaimable_kb_sum = slice_nonreclaimable_kb_sum
+                    .zip(kb)
+                    .map(|(sum, kb)| sum.saturating_add(kb));
             }
         }
-        self.machine.mem_ours_nonreclaimable_mb =
-            slice_nonreclaimable_found.then_some(slice_nonreclaimable_kb_sum >> 10);
+        self.machine.mem_ours_nonreclaimable_mb = slice_nonreclaimable_kb_sum.map(|kb| kb >> 10);
         for (&tid, t) in self.tasks.iter_mut() {
             let sampled = usage_by_task.get(&tid).copied();
             let (interval_ms, rss_kb, slice_nonreclaimable_kb, overlaps) =
