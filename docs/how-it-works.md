@@ -276,7 +276,8 @@ grants whole worker counts (`{cpus}`):
   (up to `width * 1000`) and books any overshoot over `pool_mc` as debt that is repaid before
   admitting new work. Once a measured task has run for at least 30 seconds, the server allows
   `charge_mc` to decay down toward
-  `clamp(max(ceil_50(rolling_30s_peak × 1.25), 250 mc, lent_legacy_slots × 1000), 0, width * 1000)`
+  `min(max(ceil_50(rolling_30s_peak × 1.25), 250 mc, lent × 1000), width * 1000)`, where `lent` is the
+  whole cores the task has lent to nested legacy child tasks,
   and repays any cleared debt, reclaiming stranded CPU slots from long I/O-bound jobs while keeping
   upward burst ratchets immediate. `--unmeasured` tasks keep their stand-in CPU booking for the
   entire run.
@@ -416,9 +417,10 @@ must neither starve forever nor silently block the whole queue from the moment i
 
 - **CPU feedback (`--feedback`):** Measures machine-wide CPU usage outside governed tasks' process
   trees and shrinks the governed pool to `nominal - competing`, never below half the nominal cores
-  (`max(pool / 2, 1)`). Competing outside load feeds the controller only when non-yielding machine
-  CPU utilization reaches at least 75% of `cpus_nominal` or Linux CPU PSI (`some avg10`) reaches
-  at least 10%; otherwise the controller is fed `0` so idle-ish hosts do not shrink the pool.
+  (`max(pool / 2, 1)`). Competing outside load feeds the controller only when machine busy
+  cores, less macOS background/maintenance QoS (`cores_yielding`), reach at least 75% of
+  `cpus_nominal` or Linux CPU PSI (`some avg10`) reaches at least 10%; otherwise the controller
+  is fed `0` so idle-ish hosts do not shrink the pool.
   Changes require hysteresis (`band = 2`, `shrink_dwell = 5` samples, `grow_dwell = 5` samples,
   EMA smoothing) so short spikes do not flap the pool while recovery matches shrink speed.
   - **`--queue-aware-growth`:** The opt-in rule can also add one core when the smoothed target
@@ -431,6 +433,9 @@ must neither starve forever nor silently block the whole queue from the moment i
     `competing`. Daemon CPU within booked cores leaves `cpus_pool` unchanged, while daemon bursts
     above booked cores still feed `competing` and shrink `cpus_pool`; raw `cores_outside` and
     `cpus_outside` telemetry remain unchanged.
+    The utilization/PSI gate above reads busy cores before this credit, so daemon work inside
+    booked cores still counts toward opening the gate; the credit only lowers what is fed once
+    the gate is open.
   - **macOS background QoS:** Processes owned by your user running at background or maintenance QoS
     (Spotlight, Time Machine, Photos analysis) are classified as `yielding` and do **not** shrink
     the governed pool. Root daemons and short-lived processes that exit between samples still count
