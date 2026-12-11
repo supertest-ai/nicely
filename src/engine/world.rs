@@ -20,6 +20,25 @@ use crate::pool::{CapReason, ChargeRule, DecideInput, Grant, ceil50};
 /// Oldest original arrival a re-asked WANT's `arrived_ms=` may claim, before this server's start.
 pub const REQUEUE_MAX_AGE_MS: u64 = 24 * 3_600_000;
 
+/// Non-yielding busy fraction of `cpus_nominal` at or above which competing load feeds `Ctl`.
+/// Must stay below `1.0` so macOS (which lacks CPU PSI) still triggers CPU feedback.
+pub(crate) const FEEDBACK_BUSY_FRACTION: f64 = 0.75;
+/// Linux CPU PSI `some avg10` percentage at or above which competing load feeds `Ctl` even below
+/// `FEEDBACK_BUSY_FRACTION`.
+pub(crate) const FEEDBACK_PSI_CPU_PCT: f64 = 10.0;
+/// Samples the pool controller holds a raise before growing the pool back (shrink dwell is 5).
+pub(crate) const DEFAULT_GROW_DWELL: u32 = 15;
+/// Minimum task runtime (ms) before live `V1Peak` `charge_mc` is allowed to decay below grant/peak.
+pub(crate) const CHARGE_DECAY_WARMUP_MS: u64 = 30_000;
+/// Trailing window (ms) over which `V1Peak` live CPU samples are retained for charge decay.
+pub(crate) const CHARGE_DECAY_WINDOW_MS: u64 = 30_000;
+/// Headroom multiplier numerator applied to the rolling peak (`5/4 = 1.25×`).
+pub(crate) const CHARGE_DECAY_HEADROOM_NUM: u64 = 5;
+/// Headroom multiplier denominator applied to the rolling peak (`5/4 = 1.25×`).
+pub(crate) const CHARGE_DECAY_HEADROOM_DEN: u64 = 4;
+/// Minimum millicores a decayed `V1Peak` task retains (capped at its grant width).
+pub(crate) const CHARGE_DECAY_FLOOR_MC: u64 = 250;
+
 /// Pool-size feedback controller fed one competing-load sample per accepted interval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ctl {
@@ -217,6 +236,9 @@ pub struct TaskState {
     /// Most recent sample-to-sample CPU rate (millicores) observed for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cpu_mc: Option<u64>,
+    /// Trailing window of `(mono_ms, cpu_mc)` samples for `V1Peak` live CPU charge decay.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub recent_cpu_mc: VecDeque<(u64, u64)>,
     pub sampled_rss_mb: u64,
     /// Most recent sampled RSS / physical footprint (MB) observed for this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +321,51 @@ impl TaskState {
 
     pub fn legacy_lent_total(&self) -> usize {
         self.legacy_children.values().sum()
+    }
+
+    /// Records a live CPU sample and computes the decayed `V1Peak` target millicores once the
+    /// task has run past `CHARGE_DECAY_WARMUP_MS`. Never raises `charge_mc`, never decays below
+    /// `CHARGE_DECAY_FLOOR_MC` or the integer millicores backing lent legacy child slots (capped
+    /// at `max_mc`), and never exceeds `max_mc`.
+    fn decay_charge_target_mc(
+        &mut self,
+        now_mono_ms: u64,
+        cpu_mc: u64,
+        max_mc: u64,
+    ) -> Option<u64> {
+        if let Some(back) = self.recent_cpu_mc.back_mut()
+            && back.0 == now_mono_ms
+        {
+            back.1 = back.1.max(cpu_mc);
+        } else {
+            self.recent_cpu_mc.push_back((now_mono_ms, cpu_mc));
+        }
+        while let Some(&(ts, _)) = self.recent_cpu_mc.front() {
+            if now_mono_ms.saturating_sub(ts) >= CHARGE_DECAY_WINDOW_MS {
+                self.recent_cpu_mc.pop_front();
+            } else {
+                break;
+            }
+        }
+        let elapsed = self
+            .start_mono_ms
+            .map(|start| now_mono_ms.saturating_sub(start))?;
+        if elapsed < CHARGE_DECAY_WARMUP_MS {
+            return None;
+        }
+        let rolling_peak = self
+            .recent_cpu_mc
+            .iter()
+            .map(|&(_, mc)| mc)
+            .max()
+            .unwrap_or(0);
+        let with_headroom = rolling_peak
+            .saturating_mul(CHARGE_DECAY_HEADROOM_NUM)
+            .div_ceil(CHARGE_DECAY_HEADROOM_DEN);
+        let lent_floor_mc = (self.legacy_lent_total() as u64).saturating_mul(1000);
+        let floor_mc = CHARGE_DECAY_FLOOR_MC.max(lent_floor_mc);
+        let target = ceil50(with_headroom).max(floor_mc).min(max_mc);
+        (target < self.charge_mc).then_some(target)
     }
 }
 
@@ -1252,6 +1319,7 @@ impl WorldState {
                         final_cpu_credited: false,
                         last_sampled_cpu_ms: 0,
                         last_cpu_mc: None,
+                        recent_cpu_mc: VecDeque::new(),
                         sampled_rss_mb: 0,
                         current_rss_mb: None,
                         peak_mc_observed: None,
@@ -1610,6 +1678,8 @@ impl WorldState {
             }
         }
         let mut unmeasured_credit_mc: u64 = 0;
+        let now = self.now_mono_ms;
+        let mut charge_decayed = false;
         for (&tid, t) in self.tasks.iter_mut() {
             let sampled = usage_by_task.get(&tid).copied();
             let (interval_ms, rss_kb, overlaps) = sampled.unwrap_or((0, 0, false));
@@ -1625,7 +1695,7 @@ impl WorldState {
                     t.last_cpu_mc = Some(cpu_mc);
                     t.current_rss_mb = Some(rss_kb / 1024);
                 }
-                // Live burst ratchet under V1Peak: raise charge_mc up to width * 1000.
+                // Live burst ratchet and post-warmup windowed decay under V1Peak.
                 if self.config.charge_rule == ChargeRule::V1Peak
                     && let Some(g) = t.grant
                 {
@@ -1633,6 +1703,14 @@ impl WorldState {
                     let needed = max_mc.min(ceil50(cpu_mc));
                     if needed > t.charge_mc {
                         t.charge_mc = needed;
+                    }
+                    if sampled.is_some()
+                        && !t.done
+                        && !t.want.unmeasured
+                        && let Some(decayed) = t.decay_charge_target_mc(now, cpu_mc, max_mc)
+                    {
+                        t.charge_mc = decayed;
+                        charge_decayed = true;
                     }
                 }
             }
@@ -1668,6 +1746,19 @@ impl WorldState {
         let unmeasured_credit = unmeasured_credit_mc as f64 / 1000.0;
         let outside = (busy - ours).max(0.0);
         let competing = (busy - ours - yielding - unmeasured_credit).max(0.0);
+        // The gate reads physical utilization, so booked `--unmeasured` daemon work still counts
+        // as busy here; the credit above only shrinks how much `competing` is fed once it opens.
+        let non_yielding_busy = (busy - yielding).max(0.0);
+        let busy_saturated =
+            non_yielding_busy >= (self.config.cpus_nominal as f64) * FEEDBACK_BUSY_FRACTION;
+        let psi_saturated = sample
+            .psi_cpu_pct
+            .is_some_and(|p| p >= FEEDBACK_PSI_CPU_PCT);
+        let effective_competing = if busy_saturated || psi_saturated {
+            competing
+        } else {
+            0.0
+        };
 
         self.machine.busy_cores = busy;
         self.machine.peak_busy_cores = Some(
@@ -1729,13 +1820,13 @@ impl WorldState {
         self.machine.has_sample = true;
 
         // Always update controller telemetry even when feedback resizing is disabled (#45-14).
-        let mut maybe_resize = self.ctl.step(competing, self.pool_cpus);
+        let mut maybe_resize = self.ctl.step(effective_competing, self.pool_cpus);
         if self.config.feedback && self.config.queue_aware_growth {
             let pool = self.pool_cpus;
             let target = self.ctl.target();
             let eligible = maybe_resize.is_none()
                 && (1..=self.ctl.band).contains(&target.saturating_sub(pool))
-                && competing + (pool + 1) as f64 <= self.config.cpus_nominal as f64
+                && effective_competing + (pool + 1) as f64 <= self.config.cpus_nominal as f64
                 && !self.machine.mem_pressure
                 && super::schedule::a_task_fits_with_another_pool_core(self);
             if eligible {
@@ -1760,6 +1851,9 @@ impl WorldState {
             delta.pool_resized = Some((old, new_pool));
         }
         self.sync_debt_after_involuntary();
+        if charge_decayed {
+            self.repay_debt();
+        }
         delta.accepted_sample = true;
 
         // Check run liveness for deterministic `run_finish`.
@@ -2109,6 +2203,14 @@ impl WorldState {
         }
         for (&tid, t) in &self.tasks {
             if let Some(g) = t.grant {
+                let lent_mc = ((t.legacy_lent_total() as u64).saturating_mul(1000))
+                    .min((g.cpus as u64).saturating_mul(1000));
+                if t.charge_mc < lent_mc {
+                    return Err(format!(
+                        "task {tid:?} charge {} is below lent legacy commitment {lent_mc}",
+                        t.charge_mc
+                    ));
+                }
                 let policy = match self.config.sched {
                     crate::engine::types::SchedMode::Fifo => crate::pool::PolicyBounds::Fifo,
                     crate::engine::types::SchedMode::Easy
