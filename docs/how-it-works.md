@@ -421,8 +421,8 @@ must neither starve forever nor silently block the whole queue from the moment i
   cores, less macOS background/maintenance QoS (`cores_yielding`), reach at least 75% of
   `cpus_nominal` or Linux CPU PSI (`some avg10`) reaches at least 10%; otherwise the controller
   is fed `0` so idle-ish hosts do not shrink the pool.
-  Changes require hysteresis (`band = 2`, `shrink_dwell = 5` samples, `grow_dwell = 5` samples,
-  EMA smoothing) so short spikes do not flap the pool while recovery matches shrink speed.
+  Changes require hysteresis (`band = 2`, `shrink_dwell = 5` samples, `grow_dwell = 15` samples,
+  EMA smoothing) so short spikes do not flap the pool.
   - **`--queue-aware-growth`:** The opt-in rule can also add one core when the smoothed target
     is one or two cores above the pool for ten consecutive eligible samples. Each sample needs
     outside CPU headroom, no memory pressure, and a waiting task that fits with the extra core.
