@@ -7307,6 +7307,8 @@ fn mem_cap_drives_admission_snapshot_and_task_event_fields() {
     }
 }
 
+const OPEN_GATE: Option<f64> = Some(50.0);
+
 fn feed_machine_sample_at(
     s: &mut EngineState,
     seq: &mut u64,
@@ -7315,6 +7317,31 @@ fn feed_machine_sample_at(
     ours_mc: u64,
     yielding_mc: u64,
     per_root: Vec<crate::engine::wire::RootUsage>,
+) -> Vec<Effect> {
+    feed_machine_sample_psi_at(
+        s,
+        seq,
+        mono_ms,
+        busy_mc,
+        ours_mc,
+        yielding_mc,
+        per_root,
+        None,
+    )
+}
+
+/// `feed_machine_sample_at` with a Linux CPU PSI reading (`Some(p)` with `p >= 10` opens the
+/// feedback gate regardless of busy cores).
+#[allow(clippy::too_many_arguments)]
+fn feed_machine_sample_psi_at(
+    s: &mut EngineState,
+    seq: &mut u64,
+    mono_ms: u64,
+    busy_mc: u64,
+    ours_mc: u64,
+    yielding_mc: u64,
+    per_root: Vec<crate::engine::wire::RootUsage>,
+    psi_cpu_pct: Option<f64>,
 ) -> Vec<Effect> {
     let tick = send_at(s, seq, mono_ms, WireKind::Tick);
     let op = tick
@@ -7344,7 +7371,7 @@ fn feed_machine_sample_at(
                 mem_pressure: false,
                 pressure_label: "normal".into(),
                 load1: busy_mc as f64 / 1000.0,
-                psi_cpu_pct: None,
+                psi_cpu_pct,
                 run_liveness: Vec::new(),
                 slice_mem_supported: false,
             },
@@ -7389,7 +7416,13 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
         let ours = ours_mc as f64 / 1000.0;
         let yielding = yielding_mc as f64 / 1000.0;
         let outside = (busy - ours).max(0.0);
-        let competing = (busy - ours - yielding).max(0.0);
+        let gate_open = busy - yielding
+            >= cfg.cpus_nominal as f64 * crate::engine::world::FEEDBACK_BUSY_FRACTION;
+        let competing = if gate_open {
+            (busy - ours - yielding).max(0.0)
+        } else {
+            0.0
+        };
         ref_outside_ema +=
             ref_ctl.ema_alpha * ((outside - ref_ctl.baseline).max(0.0) - ref_outside_ema);
         if let Some(new_pool) = ref_ctl.step(competing, ref_pool) {
@@ -7419,13 +7452,14 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
         }]
     };
 
-    // Phase 1: sustained 5.5c competing outside load shrinks pool from 16 -> 11.
+    // Phase 1: sustained 9c competing outside load (12.5c non-yielding busy opens the 75% gate)
+    // shrinks the pool from 16 toward its floor.
     for _ in 0..45 {
-        step_both(&mut s, &mut seq, &mut t_ms, 9_500, 3_500, 500, m1_root());
+        step_both(&mut s, &mut seq, &mut t_ms, 13_000, 3_500, 500, m1_root());
     }
     assert!(
         s.world.pool_cpus <= 11,
-        "expected shrunk pool under 5.5c competing load, got {}",
+        "expected shrunk pool under 9c competing load, got {}",
         s.world.pool_cpus
     );
 
@@ -7444,7 +7478,7 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
 
     // Phase 2: competing load disappears -> pool grows back to 16 and admits W1.
     let mut w1_granted = false;
-    for _ in 0..70 {
+    for _ in 0..150 {
         let effects = step_both(&mut s, &mut seq, &mut t_ms, 3_500, 3_500, 0, m1_root());
         if granted_conns(&effects).contains(&ConnId(2)) {
             w1_granted = true;
@@ -7524,7 +7558,48 @@ fn unmeasured_daemon_cpu_within_booked_cores_does_not_shrink_pool() {
 }
 
 #[test]
+fn booked_unmeasured_daemon_cpu_counts_toward_the_feedback_gate() {
+    // 16 cores, a 4-CPU --unmeasured task whose daemon fills its booking, plus 8.1c of outside
+    // work: 12.1c busy opens the 75% gate even though only 8.1c is credited as competing.
+    let mut cfg = EngineConfig::new(16, 16_000);
+    cfg.feedback = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let mut frame = want_frame(4, 4, PriorityClass::Gate, None);
+    if let ClientFrame::Want(w) = &mut frame {
+        w.unmeasured = true;
+    }
+    assert_eq!(
+        granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(1), frame)),
+        vec![ConnId(1)]
+    );
+    let tid = *s.world.tasks.keys().next().unwrap();
+    for i in 1..=30u64 {
+        feed_machine_sample_at(
+            &mut s,
+            &mut seq,
+            i * 1_000,
+            12_100,
+            100,
+            0,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid),
+                cpu_ms: 100,
+                rss_kb: 0,
+                overlaps_surviving_root: false,
+                slice_nonreclaimable_kb: None,
+            }],
+        );
+        let fed = s.world.ctl.recent.back().copied().unwrap();
+        assert!((fed - 8.1).abs() < 1e-9, "tick {i}: fed {fed}, want 8.1");
+    }
+    assert!(s.world.pool_cpus < 16, "pool {}", s.world.pool_cpus);
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
 fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
+    // PSI holds the feedback gate open so the credit arithmetic alone decides `competing`.
     let mut cfg = EngineConfig::new(16, 16_000);
     cfg.feedback = true;
     let mut with_unmeasured = EngineState::new(cfg.clone(), 1_700_000_000_000);
@@ -7566,7 +7641,7 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
     let mut saw_sample_record = false;
     for i in 1..=45u64 {
         let t_ms = i * 1_000;
-        let ef_u = feed_machine_sample_at(
+        let ef_u = feed_machine_sample_psi_at(
             &mut with_unmeasured,
             &mut seq_u,
             t_ms,
@@ -7580,9 +7655,19 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
+            OPEN_GATE,
         );
-        feed_machine_sample_at(&mut ref_6c, &mut seq_r, t_ms, 6_000, 0, 0, Vec::new());
-        feed_machine_sample_at(
+        feed_machine_sample_psi_at(
+            &mut ref_6c,
+            &mut seq_r,
+            t_ms,
+            6_000,
+            0,
+            0,
+            Vec::new(),
+            OPEN_GATE,
+        );
+        feed_machine_sample_psi_at(
             &mut without_credit,
             &mut seq_m,
             t_ms,
@@ -7596,6 +7681,7 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
+            OPEN_GATE,
         );
 
         assert!(
@@ -7651,6 +7737,7 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
 
 #[test]
 fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_credit() {
+    // PSI holds the feedback gate open so the credit arithmetic alone decides `competing`.
     let mut cfg = EngineConfig::new(16, 16_000);
     cfg.feedback = true;
     let mut s = EngineState::new(cfg.clone(), 1_700_000_000_000);
@@ -7668,7 +7755,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
 
     // While running, 4c outside load is fully offset -> pool stays at 16.
     for i in 1..=8u64 {
-        feed_machine_sample_at(
+        feed_machine_sample_psi_at(
             &mut s,
             &mut seq,
             i * 1_000,
@@ -7682,6 +7769,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
             }],
+            OPEN_GATE,
         );
     }
     assert_eq!(s.world.pool_cpus, 16);
@@ -7697,7 +7785,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
             frame: ClientFrame::Done,
         },
     );
-    feed_machine_sample_at(&mut s, &mut seq, 9_000, 4_000, 0, 0, Vec::new());
+    feed_machine_sample_psi_at(&mut s, &mut seq, 9_000, 4_000, 0, 0, Vec::new(), OPEN_GATE);
     assert_eq!(
         s.world.ctl.recent.back().copied(),
         Some(4.0),
@@ -7712,7 +7800,16 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
         WireKind::ConnClosed { conn: ConnId(1) },
     );
     for i in 10..=22u64 {
-        feed_machine_sample_at(&mut s, &mut seq, i * 1_000, 4_000, 0, 0, Vec::new());
+        feed_machine_sample_psi_at(
+            &mut s,
+            &mut seq,
+            i * 1_000,
+            4_000,
+            0,
+            0,
+            Vec::new(),
+            OPEN_GATE,
+        );
     }
     assert!(
         s.world.pool_cpus < 16,
@@ -7745,7 +7842,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
     );
     // busy=10.0c, sampled ours=0.1c + tail=0.5c -> ours=0.6c; unmeasured credit = 4.0 - 0.6 = 3.4c.
     // competing = 10.0 - 0.6 - 3.4 = 6.0c (not 5.5c).
-    feed_machine_sample_at(
+    feed_machine_sample_psi_at(
         &mut s2,
         &mut seq2,
         1_000,
@@ -7759,6 +7856,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
             slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
         }],
+        OPEN_GATE,
     );
     assert!(
         (s2.world.ctl.recent.back().copied().unwrap() - 6.0).abs() < 1e-9,
