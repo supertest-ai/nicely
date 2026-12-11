@@ -402,6 +402,7 @@ proptest! {
                             container_mem_mb: cmem,
                             container_mem_per_worker_mb: 0,
                             unmeasured: false,
+                            arrived_ms: None,
                         })),
                     }, 5);
                 }
@@ -765,6 +766,7 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,
+                arrived_ms: None,
             })),
         },
     );
@@ -1174,6 +1176,7 @@ fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
                             container_mem_mb: 0,
                             container_mem_per_worker_mb: 0,
                             unmeasured: false,
+                            arrived_ms: None,
                         })),
                     },
                 )
@@ -1262,6 +1265,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
             container_mem_mb: 0,
             container_mem_per_worker_mb: 0,
             unmeasured: false,
+            arrived_ms: None,
         }))
     };
 
@@ -1423,6 +1427,7 @@ impl LeaseHarness {
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,
+                arrived_ms: None,
             })),
         });
         let task = self
@@ -1702,6 +1707,7 @@ fn simple_want(cpus: usize, mem_fixed: usize, est_ms: u64, group: &str, task: &s
         container_mem_mb: 0,
         container_mem_per_worker_mb: 0,
         unmeasured: false,
+        arrived_ms: None,
     }))
 }
 

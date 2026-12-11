@@ -604,6 +604,7 @@ pub fn convert_events_jsonl_to_trace(
                         container_mem_mb,
                         container_mem_per_worker_mb,
                         unmeasured: false,
+                        arrived_ms: None,
                     })),
                 },
             ));
@@ -909,6 +910,7 @@ mod tests {
                         container_mem_mb: 0,
                         container_mem_per_worker_mb: 0,
                         unmeasured: false,
+                        arrived_ms: None,
                     })),
                 },
             },

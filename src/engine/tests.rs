@@ -46,6 +46,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         container_mem_mb: 0,
         container_mem_per_worker_mb: 0,
         unmeasured: false,
+        arrived_ms: None,
     }))
 }
 
@@ -8578,5 +8579,80 @@ fn non_backfilled_overrunning_task_sending_done_blocks_on_time_backfill() {
             vec![ConnId(2)],
             "{sched:?}: head must start immediately once O closes"
         );
+    }
+}
+
+#[test]
+fn a_requeued_task_keeps_its_place_only_for_an_arrival_before_the_server_started() {
+    const START: u64 = 1_700_000_000_000;
+    let want = |group: &str, arrived_ms: Option<u64>| {
+        let mut f = want_frame(1, 1, PriorityClass::Gate, None);
+        if let ClientFrame::Want(w) = &mut f {
+            w.group = group.into();
+            w.arrived_ms = arrived_ms;
+        }
+        f
+    };
+    // (the re-asked task's original arrival, whether it goes ahead of a task that asked first)
+    for (arrived, keeps_place) in [
+        (Some(START - 60_000), true),
+        (Some(START - 30 * 24 * 3_600_000), false),
+        (Some(START), false),
+        (Some(START + 5_000), false),
+        (None, false),
+    ] {
+        for (sched, same_group) in [
+            (SchedMode::Fifo, false),
+            (SchedMode::Group, false),
+            (SchedMode::Group, true),
+        ] {
+            let ctx = format!("{arrived:?} {sched:?} same_group={same_group}");
+            let mut cfg = EngineConfig::new(1, 8_000);
+            cfg.reserve = 0;
+            cfg.sched = sched;
+            let mut s = EngineState::new(cfg, START);
+            let mut seq = 0;
+            let (fresh, requeued) = (ConnId(2), ConnId(3));
+            request(&mut s, &mut seq, ConnId(1), None, want("hold", None));
+            let g = |name| if same_group { "g" } else { name };
+            request(&mut s, &mut seq, fresh, None, want(g("a"), None));
+            request(&mut s, &mut seq, requeued, None, want(g("b"), arrived));
+            let done = |s: &mut EngineState, seq: &mut u64, conn| {
+                let mut e = send(
+                    s,
+                    seq,
+                    WireKind::Frame {
+                        conn,
+                        frame: ClientFrame::Done,
+                    },
+                );
+                e.extend(send(s, seq, WireKind::ConnClosed { conn }));
+                e
+            };
+            let first = granted_conns(&done(&mut s, &mut seq, ConnId(1)));
+            let expected = if keeps_place { requeued } else { fresh };
+            assert_eq!(first, [expected], "{ctx}");
+
+            let records = done(&mut s, &mut seq, expected);
+            let rec = records
+                .iter()
+                .find_map(|ef| match ef {
+                    Effect::Record { record } => match record.as_ref() {
+                        EventRecord::Task(t) => Some(t.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("task record");
+            assert_eq!(rec.reattached, keeps_place, "{ctx}");
+            if keeps_place {
+                assert_eq!(Some(rec.arrival_ms), arrived, "{ctx}");
+                assert_eq!(
+                    rec.arrival_ms + rec.wait_ms,
+                    rec.start_ms.unwrap(),
+                    "{ctx}: the wait counts from the original arrival"
+                );
+            }
+        }
     }
 }

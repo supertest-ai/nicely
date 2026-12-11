@@ -372,3 +372,144 @@ fn a_queued_wrapper_requeues_on_the_server_that_replaces_a_stopped_one() {
     );
     ok(&holder.wait_with_output().unwrap());
 }
+
+/// Every `task` record in this env's event log, by task label.
+fn task_records(e: &Env) -> Vec<serde_json::Value> {
+    let state = e.dir.join("nicely");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(state).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("events-") && name.ends_with(".jsonl") {
+            for line in fs::read_to_string(entry.path()).unwrap_or_default().lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+                    && v["kind"] == "task"
+                {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Holds the whole pool from a raw connection until dropped.
+fn hold_pool(e: &Env) -> UnixStream {
+    let mut s = UnixStream::connect(e.sock()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    writeln!(
+        s,
+        "WANT 3 3 0 0 gate 0 hold task=hold run=hold pid=1 enforce=watchdog wait=1 proto=1"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    BufReader::new(s.try_clone().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    assert!(reply.starts_with("GRANT 3 "), "{reply:?}");
+    s
+}
+
+fn release(mut s: UnixStream) {
+    let _ = writeln!(s, "DONE");
+    let _ = writeln!(s, "EXIT 0 1");
+}
+
+fn queued(e: &Env) -> usize {
+    e.status()["queue"].as_array().map_or(0, |q| q.len())
+}
+
+#[test]
+fn queued_tasks_keep_their_arrival_order_across_a_server_restart() {
+    // The second case also hands the queued wrappers off to the replacement's binary, so their
+    // original arrival crosses the exec.
+    for (sched, hand_off) in [("fifo", false), ("group", true)] {
+        let mut e = Env::new(&format!("order-{sched}"), SUPERVISED);
+        let old = e.serve(
+            Path::new(NICELY),
+            &["--supervised", "--pool", "3", "--sched", sched],
+        );
+        let order = e.dir.join("order");
+        let holder = hold_pool(&e);
+        let spawn = |name: &str| {
+            let cmd = format!("echo {name} >> {}", order.display());
+            e.nicely(
+                Path::new(NICELY),
+                &["--cpus", "3", "--key", name, "--", "sh", "-c", &cmd],
+            )
+            .env("NICELY", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+        };
+        let before_first = wall_ms();
+        let first = spawn("first");
+        until("the first task queues", || queued(&e) == 1);
+        let second = spawn("second");
+        until("the second task queues", || queued(&e) == 2);
+
+        // Both wrappers sleep through the restart, so the replacement hears them in reverse.
+        for w in [&first, &second] {
+            unsafe { libc::kill(w.id() as i32, libc::SIGSTOP) };
+        }
+        unsafe { libc::kill(old, libc::SIGTERM) };
+        e.servers.pop().unwrap().wait().unwrap();
+        drop(holder);
+        let exe = if hand_off {
+            e.other()
+        } else {
+            PathBuf::from(NICELY)
+        };
+        let restarted = wall_ms();
+        e.serve(&exe, &["--supervised", "--pool", "3", "--sched", sched]);
+        let holder = hold_pool(&e);
+        unsafe { libc::kill(second.id() as i32, libc::SIGCONT) };
+        until("the second task asks again", || queued(&e) == 1);
+        unsafe { libc::kill(first.id() as i32, libc::SIGCONT) };
+        until("the first task asks again", || queued(&e) == 2);
+        let released = wall_ms();
+        release(holder);
+
+        let out_first = first.wait_with_output().unwrap();
+        let out_second = second.wait_with_output().unwrap();
+        ok(&out_first);
+        ok(&out_second);
+        assert_eq!(
+            fs::read_to_string(&order)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["first", "second"],
+            "{sched}: the replacement server kept the original order"
+        );
+
+        let mut records = Vec::new();
+        until("both tasks are recorded", || {
+            records = task_records(&e)
+                .into_iter()
+                .filter(|r| r["task"] == "first" || r["task"] == "second")
+                .collect();
+            records.len() == 2
+        });
+        for r in &records {
+            let arrival = r["arrival_ms"].as_u64().unwrap();
+            let wait = r["wait_ms"].as_u64().unwrap();
+            assert_eq!(r["reattached"], true, "{sched}: {r}");
+            assert!(
+                (before_first..restarted).contains(&arrival),
+                "{sched}: arrival is the original one: {r}"
+            );
+            assert!(
+                arrival + wait >= released,
+                "{sched}: the wait spans the restart: {r}"
+            );
+        }
+    }
+}

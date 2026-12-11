@@ -553,6 +553,7 @@ mod tests {
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
+                    arrived_ms: None,
                 })),
             }),
             "0.5.0",

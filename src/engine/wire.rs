@@ -188,6 +188,10 @@ pub struct WantFrame {
     /// True when the task ran with `--unmeasured` (`unmeasured=1` additive wire key).
     #[serde(default)]
     pub unmeasured: bool,
+    /// Original arrival (epoch ms) of a queued task re-asking after its server went away
+    /// (`arrived_ms=` additive wire key). The engine honours it only from before its own start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrived_ms: Option<u64>,
 }
 
 impl WantFrame {
@@ -592,6 +596,7 @@ pub fn parse_client_line(
                         container_mem_mb,
                         container_mem_per_worker_mb,
                         unmeasured,
+                        arrived_ms: None,
                     }))
                 }
                 _ => ClientFrame::BadRequest,
