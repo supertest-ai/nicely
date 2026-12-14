@@ -1919,7 +1919,8 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
 
 /// `nicely ARGS` run as this user in a mount namespace where this user's systemd bus is hidden,
 /// as in a container or a headless session without a user manager. `None` when `sudo -n
-/// unshare` is unavailable (required in CI).
+/// unshare --mount` is unavailable (required in CI); once the namespace is up, whatever nicely
+/// does is returned.
 #[cfg(target_os = "linux")]
 fn nicely_without_user_bus(e: &Env, args: &[&str]) -> Option<std::process::Output> {
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -1932,9 +1933,11 @@ fn nicely_without_user_bus(e: &Env, args: &[&str]) -> Option<std::process::Outpu
         ("XDG_STATE_HOME", e.dir.display().to_string()),
         ("NICELY_TEST_MACHINE", MACHINE.into()),
     ];
+    let ns_up = e.dir.join("ns-up");
+    let _ = fs::remove_file(&ns_up);
     let out = Command::new("sudo")
         .args(["-n", "unshare", "--mount", "sh", "-c"])
-        .arg(r#"mount -t tmpfs tmpfs "$0" && exec "$@""#)
+        .arg(r#"mount -t tmpfs tmpfs "$0" && touch ns-up && exec "$@""#)
         .arg(format!("/run/user/{uid}"))
         .args([
             "setpriv",
@@ -1946,17 +1949,16 @@ fn nicely_without_user_bus(e: &Env, args: &[&str]) -> Option<std::process::Outpu
         .arg(NICELY)
         .args(args)
         .current_dir(&e.dir)
-        .output()
-        .unwrap();
-    // `sudo` or `unshare` itself refused: nothing of nicely's ran.
-    if !e.dir.join("ran").exists() {
+        .output();
+    // No `sudo`, or `sudo` or `unshare` refused: the namespace never came up.
+    if !ns_up.exists() {
         assert!(
             std::env::var_os("CI").is_none(),
             "CI must run it: `sudo -n unshare --mount` failed: {out:?}"
         );
         return None;
     }
-    Some(out)
+    Some(out.unwrap())
 }
 
 /// A request's stderr lines.
@@ -2004,6 +2006,7 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     let _ = fs::remove_file(e.dir.join("ran"));
     if let Some(out) = nicely_without_user_bus(&e, &run("no-user-bus")) {
         assert!(out.status.success(), "{out:?}");
+        assert!(e.dir.join("ran").exists(), "the task ran: {out:?}");
         assert_eq!(stderr_lines(&out).len(), 1, "one warning: {out:?}");
         assert_eq!(e.task("no-user-bus")["unscoped"], true);
     } else {
