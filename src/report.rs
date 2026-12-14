@@ -209,6 +209,15 @@ pub fn format_human(report: &FoldReport) -> String {
             );
         }
     }
+    if !report.server_starts.is_empty() {
+        let starts = report
+            .server_starts
+            .iter()
+            .map(|(src, n)| format!("{src} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "[{host}] server starts by args source: {starts}");
+    }
     out
 }
 

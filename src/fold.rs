@@ -93,6 +93,7 @@ pub struct FoldState {
     run_spans: Vec<RunSpan>,
     wait_spans: Vec<WaitSpan>,
     skipped_lines: u64,
+    server_starts: BTreeMap<String, u64>,
 }
 
 impl FoldState {
@@ -103,6 +104,7 @@ impl FoldState {
             run_spans: Vec::new(),
             wait_spans: Vec::new(),
             skipped_lines: 0,
+            server_starts: BTreeMap::new(),
         }
     }
 
@@ -126,12 +128,15 @@ impl FoldState {
         match record {
             EventRecord::Sample(sample) => self.fold_sample(sample),
             EventRecord::Task(task) => self.fold_task(task),
-            // Nested tasks live inside their parent's grant; lifecycle records do not contribute
-            // to utilisation buckets.
-            EventRecord::NestedTask(_)
-            | EventRecord::ServerStart(_)
-            | EventRecord::RunStart(_)
-            | EventRecord::RunFinish(_) => {}
+            EventRecord::ServerStart(s) => {
+                if (self.config.since_ms..self.config.until_ms).contains(&s.t) {
+                    let src = s.args_source.as_deref().unwrap_or("unknown");
+                    *self.server_starts.entry(src.to_string()).or_default() += 1;
+                }
+            }
+            // Nested tasks live inside their parent's grant; run lifecycle records do not
+            // contribute to utilisation buckets.
+            EventRecord::NestedTask(_) | EventRecord::RunStart(_) | EventRecord::RunFinish(_) => {}
         }
     }
 
@@ -454,6 +459,7 @@ impl FoldState {
             window,
             memory_source,
             skipped_lines: self.skipped_lines,
+            server_starts: self.server_starts.clone(),
             queued,
             any_running,
             wait_cause_share,
@@ -571,6 +577,8 @@ pub struct FoldReport {
     pub window: ReportWindow,
     pub memory_source: MemorySource,
     pub skipped_lines: u64,
+    /// `server_start` events in the window by `args_source` (`unknown` for older servers).
+    pub server_starts: BTreeMap<String, u64>,
     pub queued: BucketSummary,
     pub any_running: BucketSummary,
     pub wait_cause_share: Vec<WaitCauseShare>,
