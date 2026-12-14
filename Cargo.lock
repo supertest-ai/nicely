@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "nicely"
-version = "0.9.10"
+version = "0.10.0"
 dependencies = [
  "clap",
  "libc",
