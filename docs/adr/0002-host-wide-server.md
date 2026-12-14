@@ -80,7 +80,15 @@ A new file, `/etc/nicely/config.toml`, is read before the per-user
 The user's config cannot override either key. Every other key keeps its existing precedence.
 Without the file, nothing changes. With it, wrappers and `nicely ensure` never start or retire a
 server, and the existing supervised fallback applies: a wrapper waits up to 30 s, then runs
-ungoverned at its off width.
+ungoverned at its off width. The off width is `--off-cpus` if given, otherwise the top of its
+`--cpus` range, capped at the available CPUs.
+
+In system mode, an unreachable socket is a misconfiguration, not a restart, when the socket file
+exists but `connect()` fails with `EACCES` or `ENOENT` from inside a sandbox. A task that never
+reaches the server is invisible: to status, to the event record, and to the host's load figure.
+The wrapper's stderr warning names the socket path and the system config file, so the agent's log
+says why. The host's configuration (see the interface section) must make the socket reachable
+from every sandbox, and must prove it with a smoke test run inside the sandbox.
 
 ### 2. The server is an unprivileged system user; wrappers keep enforcement
 
@@ -97,7 +105,8 @@ passes to it (section 4). The server never acts with privilege of its own.
   that group is the access list, and the host's configuration management owns it. nicely keeps
   no allowlist of its own.
 - **Identity:** every connection carries the kernel-verified uid from `SO_PEERCRED`, and its host
-  pid, as a typed `UserId` and `ProcKey`, parsed once at the boundary as ADR 0001 requires.
+  pid, as a typed `UserId` and `ProcKey`. ADR 0001 requires every value to be parsed once, at the
+  socket or OS boundary, into a typed value, so nothing past the boundary handles a raw uid.
   Client-reported pids and pgids are never trusted; that rule comes from the pid-namespace stream.
 - **Threat model: cooperative colleagues.**
   - Through nicely, one user can never change, cancel or signal another user's task. Only the
@@ -181,6 +190,11 @@ scheme, so a sweep can tell slices apart.
 
 - The server's event record moves to `StateDirectory=nicely` (`/var/lib/nicely`). Every event
   carries the uid.
+- In system mode, the server deletes monthly event files older than 90 days when it starts. The
+  record ties task keys and timings to a person, and a developer can't delete the service user's
+  files.
+- The uid never leaves the host: the OTel recipe does not ship it. Like `T3CODE_THREAD_ID`, it is
+  kept out of the allowlist, and `tests/otel/check.py` asserts that.
 - Learned durations and width caps are shared by task key across users. Developers on one host
   mostly run the same repositories.
 - Per-task memory history stays wrapper-side, in each user's `$XDG_STATE_HOME`, unchanged.
@@ -203,8 +217,9 @@ remains the source of truth:
 4. **Remaining gaps:**
    - A slice whose wrapper died while the server was down has no kill descriptor. It stays
      charged until it empties, or until its owner's next wrapper sweeps it (section 5).
-   - Tasks without a slice are invisible to the walk until they re-attach. Host-CPU feedback
-     covers that window.
+   - Tasks without a slice are invisible to the walk until they re-attach. In that window, the
+     server's `--feedback` backstop sees their CPU use as outside load and shrinks the governed
+     pool to match.
 
 ### 9. Running without a slice is loud
 
@@ -214,8 +229,13 @@ grant. It prints one warning and is marked `unenforced` in status and in the eve
 
 ### 10. Host load and placement
 
-`--status-http` `/v1/status` is unchanged and, in system mode, becomes the whole host's figure.
-t3-placement already consumes it through `tailscale serve`. Task entries gain the owner's uid.
+In system mode, `--status-http` `/v1/status` reports the whole host instead of one user. Because
+that changes the figure's meaning, `schema_version` is bumped, and t3-placement is checked against
+the new version. t3-placement already consumes the endpoint through `tailscale serve`.
+
+The owner's uid appears only in `nicely status` over the group-restricted socket. It is never in
+`/v1/status`, which leaves the host over the tailnet: placement needs the load, not who owns each
+task.
 
 ### 11. The seam for fairness between users
 
@@ -238,6 +258,24 @@ hold:
 In system mode the identity file is the group-readable one beside the socket; the caller's own
 `server.json` is not used. The host's configuration management upgrades the server.
 
+In system mode, skew is normal: each repository pins its own wrapper version (supertest pins one in
+`.config/mise/conf.d/nicely.toml`), while the host upgrades the server. CONTRIBUTING lets a new wire
+line stand without bumping `identity::PROTOCOL` only if an older hop can safely ignore it. Every
+addition here is designed to be ignorable, so `PROTOCOL` stays at 1:
+
+- **New wrapper, old server.** The server's ancillary data is dropped and the descriptor is closed
+  unread. The old server creates its own FIFO and returns its path. The client always uses the path
+  in `GRANT`, and a new server echoes the client's own path. An unknown re-attach frame gets `ERR`,
+  so the wrapper treats its task as orphaned by the restart and keeps running inside its slice,
+  which still enforces the limits.
+- **Old wrapper, new server.** A task arrives with no `cgroup.kill` descriptor and takes the
+  no-slice kill path. Across uids that path cannot kill, so the capacity stays charged until the
+  processes are gone.
+- **Old-wrapper leases.** In system mode, a lease from an old wrapper cannot open a FIFO the server
+  created. It is refused with `ERR` naming the minimum wrapper version.
+
+Integration tests cover each pairing.
+
 ## Interface for host configuration (network-config)
 
 nicely ships the mechanism. The host's configuration management provides:
@@ -255,8 +293,13 @@ nicely ships the mechanism. The host's configuration management provides:
 - **Tailnet:** `tailscale serve` for `127.0.0.1:9448`, so placement reads the host's
   `/v1/status`.
 - **Agent sandboxes:** bubblewrap and similar sandboxes must allow `/run/nicely/nicely.sock` and
-  the user's own `/run/user/<uid>/bus`. Otherwise tasks run `unenforced`, which is visible in
-  status.
+  the user's own `/run/user/<uid>/bus`. The two failures look different:
+  - a blocked bus makes tasks run `unenforced`, which shows in status;
+  - a blocked socket makes tasks run ungoverned and invisible to the server, with only a stderr
+    warning in the agent's log.
+  
+  The host's configuration must therefore run `nicely status` from inside each sandbox profile as
+  an acceptance check.
 - **Memory:** no per-user `MemoryMax` on developer slices. Equal `CPUWeight` per user may stay as
   a kernel backstop.
 
@@ -274,7 +317,11 @@ Small, independently reviewed PRs. The order is a dependency, not a preference.
    - the socket path and group permissions on the runtime directory;
    - the identity file beside the socket;
    - no autostart;
-   - `UserId` from `SO_PEERCRED` recorded on tasks, events and status.
+   - `UserId` from `SO_PEERCRED` recorded on tasks, events and local status, but not in
+     `/v1/status`;
+   - the status `schema_version` bump;
+   - the uid kept out of the OTel allowlist;
+   - 90-day retention for system-mode event files.
 2. **The ownership rule:** only a task's own connection controls it. Also the README threat-model
    rewrite.
 3. **Jobserver FIFO by descriptor passing,** in both modes.
@@ -305,9 +352,9 @@ job. They cover:
   user handed it.
 - Orphan kills become stronger than today's process-group kill: they reach escaped children and
   containers in the slice.
-- New protocol surface: descriptor passing on `REQ` and `PGID`, plus a re-attach frame. Each
-  addition is checked against the kernel, and none replaces the held-open socket as the liveness
-  signal.
+- New protocol surface: descriptor passing on `REQ` and `PGID`, plus a re-attach frame. An older
+  hop can safely ignore each addition (section 12), so `PROTOCOL` stays at 1. Each addition is
+  checked against the kernel, and none replaces the held-open socket as the liveness signal.
 - nicely becomes a boundary between colleagues, though not a hard security boundary. The README
   says so.
 - Known gaps, each visible in status:
