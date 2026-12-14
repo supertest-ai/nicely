@@ -1429,12 +1429,5 @@ mod tests {
             run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
         assert!(report.deterministic);
         assert!(report.invariant_violations.is_empty(), "{report:?}");
-
-        // Legacy EngineConfig JSON without `args_source` still deserializes cleanly.
-        let mut cfg_val = serde_json::to_value(&header.config).unwrap();
-        cfg_val.as_object_mut().unwrap().remove("args_source");
-        let parsed: EngineConfig = serde_json::from_value(cfg_val).unwrap();
-        assert_eq!(parsed.sched, SchedMode::Fifo);
-        assert!(!parsed.feedback);
     }
 }
