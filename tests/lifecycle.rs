@@ -1120,13 +1120,22 @@ fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
 
 #[test]
 fn a_pgid_read_after_its_client_died_still_stops_the_clients_command() {
-    // A wrapper killed just after it reports PGID is gone, and its command reparented, by the time
-    // the server reads the line. The command is still the task's, and is stopped. Here a helper
-    // holding the client's connection writes the line once the client has exited.
+    // A wrapper killed just after it reports PGID has exited, and its command is reparented, by the
+    // time the server reads the line. The command is still the task's, and is stopped. Here a
+    // helper holding the client's connection writes the line, with the command's start time as a
+    // wrapper sends it, once the client has exited; the client stays an unreaped zombie meanwhile.
     let e = Env::new("pgid-late", &["--pool", "2"]);
     let client_py = r#"
 import os, socket, subprocess, sys, time
 sock, probe, report, ready = sys.argv[1:5]
+def start_time(pid):
+    if sys.platform == "darwin":
+        import ctypes
+        buf = ctypes.create_string_buffer(1024)
+        assert ctypes.CDLL(None).proc_pid_rusage(pid, 4, buf) == 0  # RUSAGE_INFO_V4
+        return int.from_bytes(buf.raw[80:88], "little")  # ri_proc_start_abstime
+    stat = open(f"/proc/{pid}/stat").read()
+    return int(stat[stat.rindex(")") + 2:].split()[19])
 s = socket.socket(socket.AF_UNIX)
 s.connect(sock)
 s.sendall(b"WANT 1 1 0 0 background 0 g task=t proto=1\n")
@@ -1134,16 +1143,17 @@ assert s.makefile("rb").readline().startswith(b"GRANT ")
 child = subprocess.Popen([sys.executable, "-c", probe, report, ready])
 while not os.path.exists(ready):
     time.sleep(0.01)
+line = f"PGID {child.pid} {start_time(child.pid)}\n".encode()
 client = os.getpid()
 if os.fork() == 0:
     while os.getppid() == client:
         time.sleep(0.01)
-    s.sendall(f"PGID {child.pid}\n".encode())
+    s.sendall(line)
     os._exit(0)
 os._exit(0)
 "#;
     let ready = e.dir.join("command");
-    let client = Command::new("python3")
+    let mut client = Command::new("python3")
         .args(["-c", client_py])
         .arg(e.dir.join("s"))
         .args([
@@ -1151,13 +1161,14 @@ os._exit(0)
             e.dir.join("sigterm").to_str().unwrap(),
             ready.to_str().unwrap(),
         ])
-        .status()
+        .spawn()
         .unwrap();
-    assert!(client.success());
-    let command: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
+    until(30, "the client's command starts", || ready.exists());
     until(30, "the server reclaims the grant", || {
         e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
     });
+    assert!(client.wait().unwrap().success()); // reaped only now
+    let command: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
     assert!(
         sigterm_pending(&e, command),
         "the server left the dead client's command running"
