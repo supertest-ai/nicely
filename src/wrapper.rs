@@ -646,6 +646,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     alone: None,
                     asked_client_mb: None,
                     mem_ceiling_mb: None,
+                    host_pid: None,
                 },
             )
         }
@@ -701,7 +702,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let n = grant.cpus.to_string();
     let mem = grant.mem.to_string();
     let mut argv = substitute(cmd, &n, &mem);
-    let unit = format!("nicely-{}", std::process::id());
+    // Named after this wrapper's host pid, from the server: a sandbox's pid namespace gives
+    // another wrapper this one's own pid, and the server finds a task's units by the host pid.
+    let unit_pid = grant_reply
+        .host_pid
+        .unwrap_or_else(|| std::process::id() as i32);
+    let unit = format!("nicely-{unit_pid}");
     // The hard memory limit, MB; 0: none.
     // Never kill a job for exceeding a booking the machine couldn't hold: when an oversize job
     // runs alone and its grant was clamped to the budget, compute its cap from what it ASKED for
@@ -729,7 +735,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // The grant's limits go on a slice of the task's own, with CMD's scope in it, so work CMD hands
     // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
     // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
-    let slice = format!("nicely_{}.slice", std::process::id());
+    let slice = format!("nicely_{unit_pid}.slice");
     let sliced = scoped && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
     let (cap, cap_grant_mb) = if sliced {
         (slice_cap, cap_host_mb)
@@ -826,10 +832,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let over = Arc::new(AtomicBool::new(false));
     let sampler_done = Arc::new(AtomicBool::new(false));
     let twin = Arc::new(Mutex::new(
-        crate::runtime::sampler::RootfulTwinTracker::new(
-            Path::new("/sys/fs/cgroup"),
-            std::process::id() as i32,
-        ),
+        crate::runtime::sampler::RootfulTwinTracker::new(Path::new("/sys/fs/cgroup"), unit_pid),
     ));
     let watch = {
         let (
@@ -853,8 +856,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             sampler_done.clone(),
             twin.clone(),
         );
-        let cg = cgroup(sliced);
-        let scope_cg = sliced.then(scope_cgroup);
+        let cg = cgroup(sliced, unit_pid);
+        let scope_cg = sliced.then(|| scope_cgroup(unit_pid));
         move |child_pid: i32, own_pgrp: bool| {
             // From launch, not from when the sampler first gets a CPU: a startup burst counts.
             let mut window = PeakWindow::new(std::time::Instant::now());
@@ -946,7 +949,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // close (e.g. SIGKILL), the server stops the slice immediately (reap_task_slice), and a
     // starting server also sweeps any leftovers (sweep_stale_slices).
     let (slice_oom, twin_detected, container_left_running) = if sliced {
-        let cg = cgroup(true);
+        let cg = cgroup(true, unit_pid);
         let (ms, mb, thr, detected, leftovers) = {
             let mut t = twin.lock().unwrap_or_else(|e| e.into_inner());
             let (ms, mb, thr) = sample_sliced(Path::new(&cg), &mut t);
@@ -1944,10 +1947,9 @@ fn task_scope_dir(cgroup_root: &Path, uid: u32, pid: i32, sliced: bool) -> PathB
     parent.join(format!("nicely-{pid}.scope"))
 }
 
-/// The cgroup a task's usage is read from: its slice, else its scope.
-fn cgroup(sliced: bool) -> String {
+/// The cgroup a task's usage is read from: its slice, else its scope, named after `pid`.
+fn cgroup(sliced: bool, pid: i32) -> String {
     let uid = unsafe { libc::getuid() };
-    let pid = std::process::id() as i32;
     let dir = if sliced {
         crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, pid)
     } else {
@@ -1957,9 +1959,8 @@ fn cgroup(sliced: bool) -> String {
 }
 
 /// The cgroup of CMD's own scope (excluding sibling container units in a task slice).
-fn scope_cgroup() -> String {
+fn scope_cgroup(pid: i32) -> String {
     let uid = unsafe { libc::getuid() };
-    let pid = std::process::id() as i32;
     task_scope_dir(Path::new("/sys/fs/cgroup"), uid, pid, true)
         .display()
         .to_string()
@@ -2137,8 +2138,9 @@ fn observed_container_peak_mb(
 
 /// Starts the transient slice `name` with the grant's limits (`cpus`, and `cap` MB of memory, 0:
 /// none), which hold for everything in it. (systemd-run can't make a slice, and `systemctl
-/// set-property` on one leaves its drop-ins in /run.) Retried once after stopping a slice of that
-/// name left by a dead wrapper with our pid.
+/// set-property` on one leaves its drop-ins in /run.) A slice of that name that already exists is
+/// never stopped: it isn't this wrapper's (a dead wrapper's is the server's to reap), so the task
+/// runs without one.
 fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
     let mut props: Vec<String> = vec![];
     let mut prop = |k: &str, v: usize| props.extend([k.into(), "t".into(), v.to_string()]);
@@ -2171,7 +2173,7 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     };
-    on_path("busctl") && (start() || (stop_slice(name) && start()))
+    on_path("busctl") && start()
 }
 
 /// Stops a slice and everything in it.
@@ -2337,6 +2339,8 @@ struct GrantReply {
     alone: Option<crate::engine::types::OversizeKind>,
     asked_client_mb: Option<usize>,
     mem_ceiling_mb: Option<usize>,
+    /// This wrapper's pid as the server sees it (absent from an older server).
+    host_pid: Option<i32>,
 }
 
 /// Parses `GRANT <cpus> <mem> [cmem_host=<MB> cmem_vm=<MB> alone=... asked_client=<MB> ceiling=<MB> ...]`.
@@ -2357,6 +2361,7 @@ fn parse_grant_line(line: &str) -> Option<GrantReply> {
     let mut vm_budget: Option<usize> = None;
     let mut asked_client_mb: Option<usize> = None;
     let mut mem_ceiling_mb: Option<usize> = None;
+    let mut host_pid: Option<i32> = None;
 
     for (k, v) in rest.iter().filter_map(|f| f.split_once('=')) {
         match k {
@@ -2377,6 +2382,7 @@ fn parse_grant_line(line: &str) -> Option<GrantReply> {
             "vm_budget" => vm_budget = v.parse().ok(),
             "asked_client" => asked_client_mb = v.parse().ok(),
             "ceiling" => mem_ceiling_mb = v.parse::<usize>().ok().filter(|&c| c > 0),
+            "host_pid" => host_pid = v.parse::<i32>().ok().filter(|&p| p > 0),
             _ => {}
         }
     }
@@ -2406,6 +2412,7 @@ fn parse_grant_line(line: &str) -> Option<GrantReply> {
         alone,
         asked_client_mb,
         mem_ceiling_mb,
+        host_pid,
     })
 }
 

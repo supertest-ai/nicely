@@ -655,11 +655,21 @@ fn client_reader_thread(
         });
         if let ClientFrame::Pgid {
             pgid,
-            ref mut leader_start_time,
+            leader_start_time,
         } = frame
-            && leader_start_time.is_none()
         {
-            *leader_start_time = sampler::proc_key_of(pgid).map(|pk| pk.start_time);
+            // The client's numbers may be another pid namespace's: only a group led by its own
+            // child, found from the kernel, is kept, under its host pid and start time. Any other
+            // is dropped, never signalled.
+            frame = match peer.and_then(|p| sampler::own_child_group_leader(p, pgid)) {
+                Some(leader) if leader_start_time.is_none_or(|st| st == leader.start_time) => {
+                    ClientFrame::Pgid {
+                        pgid: leader.pid,
+                        leader_start_time: Some(leader.start_time),
+                    }
+                }
+                _ => ClientFrame::Unknown,
+            };
         }
         if matches!(frame, ClientFrame::Watch | ClientFrame::ShutdownIfIdle) {
             // Watchers and SHUTDOWN_IF_IDLE callers do not keep an idle server alive.
@@ -689,14 +699,14 @@ fn append_event_record(dir: &Path, record: &EventRecord) {
 }
 
 /// Safely signals `pgid` with `SIGTERM` followed by `SIGCONT` (so stopped processes wake and
-/// handle `SIGTERM`), validating `leader` `ProcKey` when known to prevent killing a recycled PID.
+/// handle `SIGTERM`), validating the `leader` `ProcKey` to prevent killing a recycled PID; refuses
+/// without one.
 fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
-    if pgid <= 0 {
+    // Only a group whose leader's start time is known: a bare number may be another's group.
+    let Some(expected) = leader.filter(|l| pgid > 0 && l.pid == pgid) else {
         return false;
-    }
-    if let Some(expected) = leader
-        && sampler::proc_key_of(expected.pid).map(|k| k.start_time) != Some(expected.start_time)
-    {
+    };
+    if sampler::proc_key_of(expected.pid).map(|k| k.start_time) != Some(expected.start_time) {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -704,11 +714,8 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
         // Linux 6.9+ race-free `pidfd_send_signal(PIDFD_SIGNAL_PROCESS_GROUP)` with fallback.
         let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pgid as libc::c_int, 0u32) };
         if pidfd >= 0 {
-            let mut ok = true;
-            if let Some(expected) = leader {
-                ok = sampler::proc_key_of(expected.pid).map(|k| k.start_time)
-                    == Some(expected.start_time);
-            }
+            let ok = sampler::proc_key_of(expected.pid).map(|k| k.start_time)
+                == Some(expected.start_time);
             let sent = if ok {
                 let rc = unsafe {
                     libc::syscall(

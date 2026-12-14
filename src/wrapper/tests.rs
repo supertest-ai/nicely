@@ -896,6 +896,26 @@ fn scope_peak_helpers_locate_scope_read_peak_with_current_fallback_and_choose_hi
 }
 
 #[test]
+fn a_wrapper_reads_the_host_pid_its_server_grants_it() {
+    // What the server sends is what the wrapper names its slice and scope after.
+    let grant = crate::engine::wire::ServerFrame::GrantTask {
+        cpus: 1,
+        mem_mb: 0,
+        cmem_host_mb: 0,
+        cmem_vm_mb: 0,
+        alone: None,
+        asked_client_mb: None,
+        mem_ceiling_mb: None,
+        host_pid: Some(36780),
+    };
+    let reply = parse_grant_line(&grant.to_wire()).unwrap();
+    assert_eq!(reply.host_pid, Some(36780));
+    // An older server says nothing: the wrapper's own pid is the host's then.
+    let older = parse_grant_line("GRANT 1 0\n").unwrap();
+    assert_eq!(older.host_pid, None);
+}
+
+#[test]
 fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
     let basic = |cpus, mem, cmem_host_mb| GrantReply {
         grant: Grant { cpus, mem },
@@ -904,6 +924,7 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
         alone: None,
         asked_client_mb: None,
         mem_ceiling_mb: None,
+        host_pid: None,
     };
     assert_eq!(parse_grant_line("GRANT 4 1200\n"), Some(basic(4, 1200, 0)));
     assert_eq!(
@@ -938,6 +959,7 @@ fn grant_line_parses_additive_cmem_host_and_hard_cap_follows_booking_path() {
             }),
             asked_client_mb: Some(20_000),
             mem_ceiling_mb: Some(24_000),
+            host_pid: None,
         })
     );
     assert_eq!(parse_grant_line("ERR bad\n"), None);
@@ -1199,6 +1221,7 @@ fn oversize_sliced_history_uses_unclamped_container_mem_when_client_fills_budget
         }),
         asked_client_mb: Some(16_000),
         mem_ceiling_mb: Some(24_000),
+        host_pid: None,
     };
     let (mb, client_only) = history_for_run(true, &reply, 4_000, 5_000, 1_200, false, 24_000);
     assert_eq!(mb, 1_200);
@@ -1220,6 +1243,7 @@ fn oversize_per_worker_container_mem_uses_unclamped_cmem_for_caps_and_history() 
         }),
         asked_client_mb: Some(500),
         mem_ceiling_mb: Some(8_000),
+        host_pid: None,
     };
     let declared_cmem = container_mem_at(1_000, 1_000, reply.grant.cpus);
     let (cap_client, cap_cmem) = effective_grant_mem(&reply, declared_cmem);
@@ -3011,6 +3035,7 @@ fn rootful_twin_detection_sum_then_max_memory_cpu_recreation_and_exit_warning() 
         alone: None,
         asked_client_mb: None,
         mem_ceiling_mb: None,
+        host_pid: None,
     };
     let (hist_mb, client_only) =
         history_for_run(true, &reply, 1024, max_mb, scope_peak_mb, false, 0);

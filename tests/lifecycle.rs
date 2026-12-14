@@ -504,12 +504,11 @@ fn a_request_in_another_protocol_is_refused_loudly() {
         reply.contains("99") && reply.contains(env!("CARGO_PKG_VERSION")),
         "{reply}"
     );
-    // Our own protocol, and an old client that doesn't say (protocol 1), are served.
-    assert_eq!(
-        e.ask("WANT 1 1 0 0 background 0 g task=t proto=1"),
-        "GRANT 1 0"
-    );
-    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t"), "GRANT 1 0");
+    // Our own protocol, and an old client that doesn't say (protocol 1), are served, each told
+    // its pid as the server sees it.
+    let granted = format!("GRANT 1 0 host_pid={}", std::process::id());
+    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t proto=1"), granted);
+    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t"), granted);
 }
 
 #[test]

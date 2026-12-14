@@ -286,6 +286,46 @@ pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
     }
 }
 
+/// The host `ProcKey` of the process group a client named in `PGID <reported>`, which must be led
+/// by the client's own child. The client may run in another pid namespace than the server (a
+/// sandbox), where `reported` is that child's pid in the client's namespace and names some other
+/// process here, so it is matched against the pid each of the client's children has in its own
+/// namespace (the last `NSpid` entry on Linux), never used as is. `None` when `peer` is gone or no
+/// such child leads a group.
+pub fn own_child_group_leader(peer: ProcKey, reported: i32) -> Option<ProcKey> {
+    if reported <= 0 {
+        return None;
+    }
+    let table = full_proc_table();
+    if !table.contains_key(&peer) {
+        return None;
+    }
+    table
+        .values()
+        .filter(|e| e.ppid == peer.pid && e.pgid == e.key.pid)
+        .find(|e| pid_in_own_namespace(e.key.pid) == Some(reported))
+        .map(|e| e.key)
+}
+
+/// `pid`'s number in its own (innermost) pid namespace.
+fn pid_in_own_namespace(pid: i32) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("NSpid:"))?
+            .split_whitespace()
+            .last()?
+            .parse()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(pid) // no pid namespaces
+    }
+}
+
 /// Reads the peer `ProcKey` from a connected `UnixStream`.
 pub fn peer_proc_key(stream: &UnixStream) -> Option<ProcKey> {
     peer_pid(stream).and_then(proc_key_of)
