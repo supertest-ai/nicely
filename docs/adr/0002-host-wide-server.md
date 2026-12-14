@@ -384,12 +384,11 @@ nicely ships the mechanism. The host's configuration management provides:
   - the `/run/nicely` directory itself, not just the socket, so that it survives a restart;
   - `/etc/nicely`;
   - the stable parent directory that holds every versioned binary, not just the current one;
-  - the user's own `/run/user/<uid>`, for the bus and the slice locks. The two failures look different:
-  - a blocked bus makes tasks run `unscoped`, which shows in status;
-  - a blocked socket makes tasks run ungoverned and invisible to the server, with only a stderr
-    warning in the agent's log.
+  - the user's own `/run/user/<uid>`, for the bus and the slice locks.
   
-  The host's configuration must therefore run an acceptance check from inside each sandbox profile:
+  A blocked bus makes tasks run `unscoped`, which shows in status. A blocked socket is worse: tasks
+  run ungoverned and invisible to the server, with only a stderr warning in the agent's log. The
+  host's configuration must therefore run an acceptance check from inside each sandbox profile:
   run a governed task, and have it re-attach across a service restart that also changes the
   server's version.
 - **Switch-over:** enable system mode on a host only after Delivery steps 1–8 have shipped and the
