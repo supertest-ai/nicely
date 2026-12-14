@@ -639,6 +639,8 @@ fn client_reader_thread(
     live: Live,
 ) {
     let mut live = Some(live);
+    // Read while the client surely lives, for its PGID report.
+    let peer_depth = peer.and_then(|p| sampler::pid_ns_depth(p.pid));
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
@@ -661,7 +663,7 @@ fn client_reader_thread(
             // The client's numbers may be another pid namespace's: only a group led by its own
             // child, found from the kernel, is kept, under its host pid and start time. Any other
             // is dropped, never signalled.
-            frame = match peer.and_then(|p| sampler::own_child_group_leader(p, pgid)) {
+            frame = match peer.and_then(|p| sampler::own_child_group_leader(p, peer_depth, pgid)) {
                 Some(leader) if leader_start_time.is_none_or(|st| st == leader.start_time) => {
                     ClientFrame::Pgid {
                         pgid: leader.pid,

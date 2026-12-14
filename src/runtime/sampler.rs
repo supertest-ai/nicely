@@ -288,19 +288,42 @@ pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
 
 /// The host `ProcKey` of the process group a client named in `PGID <reported>`, which must be led
 /// by the client's own child. The client may run in another pid namespace than the server (a
-/// sandbox), where `reported` is that child's pid in the client's namespace and names some other
-/// process here, so it is matched against the pid each of the client's children has in its own
-/// namespace (the last `NSpid` entry on Linux), never used as is. `None` when `peer` is gone or no
-/// such child leads a group. Reads only the peer's children: it runs on a connection's reader.
-pub fn own_child_group_leader(peer: ProcKey, reported: i32) -> Option<ProcKey> {
-    if reported <= 0 || proc_key_of(peer.pid) != Some(peer) {
+/// sandbox), where `reported` is the child's pid as the client sees it and names some other
+/// process here, so it is matched against the pid each of the client's children has in the
+/// client's namespace (`NSpid` at `peer_depth`, the client's depth below this server's), never used
+/// as is. A client that is already gone (killed just after it wrote `PGID`) can't be asked for its
+/// children: in this server's own namespace its numbers are host numbers, so a group leader that
+/// started after it is taken as its child's; in another namespace the group is dropped (a sliced
+/// task's slice is still reaped). `None` when no such group is found. Reads only the client's
+/// children while it lives: it runs on a connection's reader.
+pub fn own_child_group_leader(
+    peer: ProcKey,
+    peer_depth: Option<usize>,
+    reported: i32,
+) -> Option<ProcKey> {
+    if reported <= 0 {
         return None;
     }
-    child_candidates(peer.pid, reported)
-        .into_iter()
-        .filter(|&c| parent_and_group(c) == Some((peer.pid, c)))
-        .find(|&c| pid_in_own_namespace(c) == Some(reported))
-        .and_then(proc_key_of)
+    if proc_key_of(peer.pid) == Some(peer) {
+        let depth = peer_depth?;
+        return child_candidates(peer.pid, reported)
+            .into_iter()
+            .filter(|&c| parent_and_group(c) == Some((peer.pid, c)))
+            .find(|&c| ns_pids(c).get(depth - 1) == Some(&reported))
+            .and_then(proc_key_of);
+    }
+    (peer_depth == Some(1))
+        .then(|| proc_key_of(reported))
+        .flatten()
+        .filter(|k| {
+            k.start_time >= peer.start_time
+                && parent_and_group(reported).is_some_and(|(_, pgid)| pgid == reported)
+        })
+}
+
+/// How deep `pid` sits below the pid namespace of this server's `/proc` (1: the same namespace).
+pub fn pid_ns_depth(pid: i32) -> Option<usize> {
+    Some(ns_pids(pid).len()).filter(|&d| d > 0)
 }
 
 /// Host pids that may be `parent`'s child known in its namespace as `reported`.
@@ -356,22 +379,30 @@ fn parent_and_group(pid: i32) -> Option<(i32, i32)> {
     }
 }
 
-/// `pid`'s number in its own (innermost) pid namespace.
-fn pid_in_own_namespace(pid: i32) -> Option<i32> {
+/// `pid`'s number in each pid namespace it is in, from this server's (its `/proc`'s) inward.
+fn ns_pids(pid: i32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("NSpid:"))?
-            .split_whitespace()
-            .last()?
-            .parse()
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
             .ok()
+            .and_then(|status| {
+                let line = status.lines().find_map(|l| l.strip_prefix("NSpid:"))?;
+                Some(
+                    line.split_whitespace()
+                        .filter_map(|n| n.parse().ok())
+                        .collect(),
+                )
+            })
+            .unwrap_or_default()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Some(pid) // no pid namespaces
+        // No pid namespaces: a live process's pid is the only one.
+        if proc_key_of(pid).is_some() {
+            vec![pid]
+        } else {
+            Vec::new()
+        }
     }
 }
 
