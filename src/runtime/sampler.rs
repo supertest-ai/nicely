@@ -2210,6 +2210,30 @@ mod tests {
     use super::*;
     use crate::engine::types::default_mem_budget_mb;
 
+    #[test]
+    fn live_child_group_requires_the_reported_start_time_to_match() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let peer = proc_key_of(std::process::id() as i32).unwrap();
+        let mut child = Command::new("cat")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let depth = pid_ns_depth(peer.pid);
+        let leader = proc_key_of(pid).unwrap();
+        let matched = own_child_group_leader(peer, depth, true, pid, Some(leader.start_time));
+        let mismatched =
+            own_child_group_leader(peer, depth, true, pid, Some(leader.start_time ^ 1));
+        assert!(child.wait().unwrap().success());
+
+        assert_eq!(matched, Some(leader));
+        assert_eq!(mismatched, None);
+    }
+
     fn proc_entry(pid: i32, ppid: i32, own_cpu: f64, reaped_cpu: f64) -> (ProcKey, ProcEntry) {
         let key = ProcKey {
             pid,
