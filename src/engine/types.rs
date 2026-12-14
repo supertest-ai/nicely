@@ -383,7 +383,8 @@ impl EngineConfig {
             status_http_error: None,
             governed_share_floor: (cpus_nominal / 2).max(1),
             shrink_dwell: 5,
-            grow_dwell: crate::engine::world::DEFAULT_GROW_DWELL,
+            // 15, not 5: 5 cost Orchestra 6% more wait in replay (four-host table in the PR #148 body).
+            grow_dwell: 15,
             band: 2,
             ema_alpha: 0.095,
         }
