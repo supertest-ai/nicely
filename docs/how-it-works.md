@@ -405,9 +405,7 @@ must neither starve forever nor silently block the whole queue from the moment i
 
 - **Runs (`--sched group`):** Every `moon run` (or shared `NICELY_GROUP`) forms a run. Runs finish
   in arrival order (oldest run first) so a second agent's small lint jobs do not stretch the first
-  agent's check. Within a run, tasks start in arrival order. Earlier releases started the longest
-  expected task first (Graham's LPT); a replay of the build hosts' logs showed arrival order cut
-  queue waiting by about a fifth with no change to run completion p50, p90 or max.
+  agent's check. Within a run, tasks start in arrival order.
 - **Arrival order:** Within a class, the queue (and, under `--sched group`, each run) is ordered by
   arrival time, ties broken by arrival sequence. A task that queued on a server this one replaced
   keeps its original arrival (see [Server restarts](#server-restarts)), which precedes every task

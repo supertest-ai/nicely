@@ -2085,7 +2085,6 @@ proptest! {
         );
 
         let now = o1_est.max(o2_est) + 1_000;
-        // `head` arrives before `cand`, so it stays ahead in every mode.
         let head_est = horizon + 120_000;
         send(&mut s, now, WireKind::ConnOpened { conn: ConnId(3), peer: None });
         let e_head = send(
