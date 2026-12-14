@@ -291,20 +291,69 @@ pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
 /// sandbox), where `reported` is that child's pid in the client's namespace and names some other
 /// process here, so it is matched against the pid each of the client's children has in its own
 /// namespace (the last `NSpid` entry on Linux), never used as is. `None` when `peer` is gone or no
-/// such child leads a group.
+/// such child leads a group. Reads only the peer's children: it runs on a connection's reader.
 pub fn own_child_group_leader(peer: ProcKey, reported: i32) -> Option<ProcKey> {
-    if reported <= 0 {
+    if reported <= 0 || proc_key_of(peer.pid) != Some(peer) {
         return None;
     }
-    let table = full_proc_table();
-    if !table.contains_key(&peer) {
-        return None;
+    child_candidates(peer.pid, reported)
+        .into_iter()
+        .filter(|&c| parent_and_group(c) == Some((peer.pid, c)))
+        .find(|&c| pid_in_own_namespace(c) == Some(reported))
+        .and_then(proc_key_of)
+}
+
+/// Host pids that may be `parent`'s child known in its namespace as `reported`.
+fn child_candidates(parent: i32, reported: i32) -> Vec<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = reported;
+        // Each thread's children (CONFIG_PROC_CHILDREN), else a scan of the process table.
+        let mut found = None;
+        for t in std::fs::read_dir(format!("/proc/{parent}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(list) = std::fs::read_to_string(t.path().join("children")) {
+                found.get_or_insert_with(Vec::new).extend(
+                    list.split_whitespace()
+                        .filter_map(|c| c.parse::<i32>().ok()),
+                );
+            }
+        }
+        found.unwrap_or_else(|| {
+            full_proc_table()
+                .values()
+                .filter(|e| e.ppid == parent)
+                .map(|e| e.key.pid)
+                .collect()
+        })
     }
-    table
-        .values()
-        .filter(|e| e.ppid == peer.pid && e.pgid == e.key.pid)
-        .find(|e| pid_in_own_namespace(e.key.pid) == Some(reported))
-        .map(|e| e.key)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = parent;
+        vec![reported] // no pid namespaces
+    }
+}
+
+/// `(ppid, pgid)` of a live process.
+fn parent_and_group(pid: i32) -> Option<(i32, i32)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        (unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), bsz) }
+            == bsz)
+            .then_some((bi.pbi_ppid as i32, bi.pbi_pgid as i32))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // After ')': 0=state, 1=ppid, 2=pgrp.
+        let mut f = stat[stat.rfind(')')? + 2..].split(' ').skip(1);
+        Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+    }
 }
 
 /// `pid`'s number in its own (innermost) pid namespace.
