@@ -261,7 +261,8 @@ the cgroup limits:
    - the host and container memory reservations.
    
    Later writes add the slice name, when the kill-handle frame is accepted, and the host
-   `ProcKey` of the command's process-group leader. The server deletes the entry when it releases
+   `ProcKey` of the command's process-group leader. A lease that grows journals its larger root
+   reservation before the server issues the extra tokens. The server deletes the entry when it releases
    the capacity.
 2. **Restore before admitting.** On start, before admitting anything, the server restores each
    journal entry whose work is still alive, and drops the rest. Work counts as alive if either of
@@ -277,8 +278,9 @@ the cgroup limits:
    server matches `ATTACH` to a journal entry by task id, `UserId` and `ProcKey`, verifies the
    descriptor as in section 4, and adopts the task. Adoption is idempotent. A held-open socket then
    covers the task again.
-4. **Grant replay.** A wrapper keeps its request id across hand-off and requeue. A `WANT` whose id
-   matches a restored entry gets that grant replayed; it doesn't queue behind its own reservation.
+4. **Grant replay.** A wrapper keeps its request id across hand-off and requeue. A `WANT` gets a
+   restored entry's grant replayed, rather than queueing behind its own reservation, only when it
+   matches that entry on request id, `UserId` and `ProcKey`: the same ownership check as `ATTACH`.
    A wrapper that received `GRANT`, but never the registration acknowledgement, re-sends its
    kill-handle frame on reconnect before it spawns.
 5. **`ATTACH` is a frozen cross-version contract.** It covers every frame exchanged after `GRANT`,
@@ -295,6 +297,10 @@ the cgroup limits:
    - **Leases.** Leases are not re-attached; today's docs already say they aren't preserved.
      A lease's root charge stays journaled while its client or the client's process group
      lives. Borrowed slots carry no charge of their own. The client unlinks its own FIFO.
+   - **Work without a slice is tracked only through process-group leaders.** That covers leases
+     and tasks with no slice. If both the wrapper and the command's process-group leader exit
+     while the server is down, workers left in other groups go untracked. The same holds when
+     terminal job control shares the group. Only slices give exact recovery.
 
 ### 9. Running without a slice is loud
 
@@ -377,14 +383,15 @@ nicely ships the mechanism. The host's configuration management provides:
 - **Agent sandboxes:** bubblewrap and similar sandboxes must expose all of these:
   - the `/run/nicely` directory itself, not just the socket, so that it survives a restart;
   - `/etc/nicely`;
-  - the versioned binary path;
+  - the stable parent directory that holds every versioned binary, not just the current one;
   - the user's own `/run/user/<uid>`, for the bus and the slice locks. The two failures look different:
   - a blocked bus makes tasks run `unscoped`, which shows in status;
   - a blocked socket makes tasks run ungoverned and invisible to the server, with only a stderr
     warning in the agent's log.
   
   The host's configuration must therefore run an acceptance check from inside each sandbox profile:
-  run a governed task, and have it re-attach across a service restart.
+  run a governed task, and have it re-attach across a service restart that also changes the
+  server's version.
 - **Switch-over:** enable system mode on a host only after Delivery steps 1–8 have shipped and the
   two-user restart test passes. Before switching, check that repositories pin at least the
   minimum wrapper version, and drain any per-user work.
