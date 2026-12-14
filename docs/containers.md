@@ -98,7 +98,8 @@ separate from `CMD`'s learned client memory:
 
 On Linux, when `systemd-run` and `busctl` are on `PATH`, `NICELY_CGROUP` is not `0`, and the
 wrapper is top-level (not nested), `nicely` creates a transient systemd user slice
-`nicely_<wrapper_pid>.slice` and launches `CMD` in `nicely-<wrapper_pid>.scope` inside that slice.
+`nicely_<wrapper_pid>.slice` and launches `CMD` in `nicely-<wrapper_pid>.scope` inside that slice
+(`<wrapper_pid>` is the wrapper's pid on the host, even when it runs in a sandbox's pid namespace).
 The slice limits and teardown below apply to `CMD` and—under **rootless Docker with the systemd
 cgroup driver**—to containers placed in it via `$NICELY_CONTAINER_ARGS` / `NICELY_CGROUP_PARENT`.
 Under **rootful Docker** (`≥ 0.9.3`), containers run in a root-level system slice of the same name

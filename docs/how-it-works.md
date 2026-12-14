@@ -129,6 +129,15 @@ until it exits:
   task's process group (when one was reported, using race-free `pidfd_send_signal` on Linux 6.9+,
   or `ProcKey` start-time revalidation before `killpg` elsewhere), and on Linux kills and stops the
   task's slice (`nicely_<pid>.slice`) after validating the wrapper's `ProcKey` start time.
+- **Pid namespaces (sandboxes):** A wrapper may run in a pid namespace of its own (bubblewrap, a
+  pid namespace per shell) while the server runs on the host, so its own pid and its `PGID` report
+  are another namespace's numbers. The server never uses them as given: it reads the wrapper's
+  host pid from the socket (`SO_PEERCRED`), keeps a reported process group only when the kernel
+  shows it led by the wrapper's own child (matched on `/proc/<pid>/status` `NSpid`), under that
+  child's host pid and start time, and signals no group without a verified leader. It sends the
+  wrapper its host pid in the grant (`host_pid=`), which names the task's `nicely_<pid>.slice` and
+  `nicely-<pid>.scope`, so two wrappers with the same pid in different namespaces never share a
+  slice. `<pid>` in these names and `pid` in `nicely status --json` are always the host pid.
 
 ## 2. History, learned limits, and peak charging
 
