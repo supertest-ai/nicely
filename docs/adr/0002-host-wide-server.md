@@ -83,11 +83,11 @@ server, and the existing supervised fallback applies: a wrapper waits up to 30 s
 ungoverned at its off width. The off width is `--off-cpus` if given, otherwise the top of its
 `--cpus` range, capped at the available CPUs.
 
-In system mode, an unreachable socket is a misconfiguration, not a restart, when the socket file
-exists but `connect()` fails with `EACCES` or `ENOENT` from inside a sandbox. A task that never
-reaches the server is invisible: to status, to the event record, and to the host's load figure.
-The wrapper's stderr warning names the socket path and the system config file, so the agent's log
-says why. The host's configuration (see the interface section) must make the socket reachable
+A sandbox can hide the socket from a wrapper, so that `connect()` fails with `EACCES` or `ENOENT`.
+The wrapper then can't tell that from a server restart. It waits, then runs ungoverned. Such a task
+never reaches the server, so status, the event record and the host's load figure can't see it. The
+wrapper's stderr warning names the socket path and the system config file, so the agent's log says
+why. The host's configuration (see the interface section) must make the socket reachable
 from every sandbox, and must prove it with a smoke test run inside the sandbox.
 
 ### 2. The server is an unprivileged system user; wrappers keep enforcement
@@ -193,8 +193,9 @@ scheme, so a sweep can tell slices apart.
 - In system mode, the server deletes monthly event files older than 90 days when it starts. The
   record ties task keys and timings to a person, and a developer can't delete the service user's
   files.
-- The uid never leaves the host: the OTel recipe does not ship it. Like `T3CODE_THREAD_ID`, it is
-  kept out of the allowlist, and `tests/otel/check.py` asserts that.
+- The uid never leaves the host. The OpenTelemetry recipe (`docs/otel`) exports only an allowlist
+  of event fields. The uid is not on it, just as the T3 thread id isn't, and the recipe's check
+  (`tests/otel/check.py`) asserts that.
 - Learned durations and width caps are shared by task key across users. Developers on one host
   mostly run the same repositories.
 - Per-task memory history stays wrapper-side, in each user's `$XDG_STATE_HOME`, unchanged.
@@ -217,9 +218,9 @@ remains the source of truth:
 4. **Remaining gaps:**
    - A slice whose wrapper died while the server was down has no kill descriptor. It stays
      charged until it empties, or until its owner's next wrapper sweeps it (section 5).
-   - Tasks without a slice are invisible to the walk until they re-attach. In that window, the
-     server's `--feedback` backstop sees their CPU use as outside load and shrinks the governed
-     pool to match.
+   - Tasks without a slice are invisible to the walk until they re-attach. In that window, they still show up
+     as CPU load the server didn't grant. With `--feedback`, the server shrinks the CPU pool it
+     hands out to make room for that load.
 
 ### 9. Running without a slice is loud
 
@@ -230,8 +231,9 @@ grant. It prints one warning and is marked `unenforced` in status and in the eve
 ### 10. Host load and placement
 
 In system mode, `--status-http` `/v1/status` reports the whole host instead of one user. Because
-that changes the figure's meaning, `schema_version` is bumped, and t3-placement is checked against
-the new version. t3-placement already consumes the endpoint through `tailscale serve`.
+that changes the figure's meaning, its `schema_version` is bumped, and t3-placement is checked
+against the new version. `nicely status --json` gains the owner's uid, so its own `schema` field is
+bumped too. t3-placement already consumes the endpoint through `tailscale serve`.
 
 The owner's uid appears only in `nicely status` over the group-restricted socket. It is never in
 `/v1/status`, which leaves the host over the tailnet: placement needs the load, not who owns each
@@ -249,32 +251,26 @@ change. Until then, a lone user can use the whole host.
 ### 12. Binaries and version skew
 
 The service runs a binary at a system path that every user can read. The existing hand-off rules
-hold:
+(CONTRIBUTING, "Versions on one machine") make skew a non-issue on the wire:
 
-- a wrapper runs the server's binary for compatible requests;
-- a wrapper refuses, with exit 76, a request that uses a flag the server predates;
-- wrappers never retire a supervised server.
+- **A wrapper of any version runs the server's own binary for every compatible request.** It finds
+  that binary through the identity file beside the socket, which is group-readable in system mode.
+  Server and client code therefore always match.
+- **A wire change needs only a `PROTOCOL` bump, never compatibility code.** The descriptor passing
+  on `REQ` and `PGID`, the client-created FIFO, and the re-attach frame bump `identity::PROTOCOL`
+  to 2. Both modes take the same path, with no legacy server-created FIFO left behind.
+- **Wrapper-to-wrapper lines don't change.** Nested wrappers don't hand off, but a nested wrapper
+  and its parent are the same user, and their private FIFO path is untouched.
+- **A flag the server predates ends in exit 76.** A wrapper that needs such a flag can't replace a
+  supervised server, so it exits [`76`](../reference.md#exit-codes), as supervised mode already
+  does. Hosts upgrade the server before repositories adopt new flags.
+- **Old wrappers miss the shared server.** Wrappers older than the release that reads
+  `/etc/nicely/config.toml` never see the system socket. They start a per-user server outside
+  the shared queue. System mode therefore has a minimum wrapper version, and repositories used on
+  shared hosts must pin at least that version (supertest pins its version in
+  `.config/mise/conf.d/nicely.toml`).
 
-In system mode the identity file is the group-readable one beside the socket; the caller's own
-`server.json` is not used. The host's configuration management upgrades the server.
-
-In system mode, skew is normal: each repository pins its own wrapper version (supertest pins one in
-`.config/mise/conf.d/nicely.toml`), while the host upgrades the server. CONTRIBUTING lets a new wire
-line stand without bumping `identity::PROTOCOL` only if an older hop can safely ignore it. Every
-addition here is designed to be ignorable, so `PROTOCOL` stays at 1:
-
-- **New wrapper, old server.** The server's ancillary data is dropped and the descriptor is closed
-  unread. The old server creates its own FIFO and returns its path. The client always uses the path
-  in `GRANT`, and a new server echoes the client's own path. An unknown re-attach frame gets `ERR`,
-  so the wrapper treats its task as orphaned by the restart and keeps running inside its slice,
-  which still enforces the limits.
-- **Old wrapper, new server.** A task arrives with no `cgroup.kill` descriptor and takes the
-  no-slice kill path. Across uids that path cannot kill, so the capacity stays charged until the
-  processes are gone.
-- **Old-wrapper leases.** In system mode, a lease from an old wrapper cannot open a FIFO the server
-  created. It is refused with `ERR` naming the minimum wrapper version.
-
-Integration tests cover each pairing.
+The host's configuration management upgrades the server.
 
 ## Interface for host configuration (network-config)
 
@@ -319,7 +315,8 @@ Small, independently reviewed PRs. The order is a dependency, not a preference.
    - no autostart;
    - `UserId` from `SO_PEERCRED` recorded on tasks, events and local status, but not in
      `/v1/status`;
-   - the status `schema_version` bump;
+   - a `schema` bump for `nicely status --json` and a `schema_version` bump for `/v1/status`;
+   - the `PROTOCOL` bump to 2, carried by the first PR that changes a frame;
    - the uid kept out of the OTel allowlist;
    - 90-day retention for system-mode event files.
 2. **The ownership rule:** only a task's own connection controls it. Also the README threat-model
@@ -352,12 +349,16 @@ job. They cover:
   user handed it.
 - Orphan kills become stronger than today's process-group kill: they reach escaped children and
   containers in the slice.
-- New protocol surface: descriptor passing on `REQ` and `PGID`, plus a re-attach frame. An older
-  hop can safely ignore each addition (section 12), so `PROTOCOL` stays at 1. Each addition is
-  checked against the kernel, and none replaces the held-open socket as the liveness signal.
+- New protocol surface: descriptor passing on `REQ` and `PGID`, plus a re-attach frame, under
+  `PROTOCOL` 2. Because wrappers hand off to the server's binary, this needs no compatibility code.
+  Each addition is checked against the kernel, and none replaces the held-open socket as the
+  liveness signal.
 - nicely becomes a boundary between colleagues, though not a hard security boundary. The README
   says so.
-- Known gaps, each visible in status:
+- Known gaps not visible in status, each mitigated outside nicely:
+  - tasks whose sandbox hides the socket; the mitigation is the sandbox acceptance check;
+  - wrappers older than the system-mode release; the mitigation is the minimum pinned version.
+- Known gaps visible in status:
   - work restarted by a process manager outside nicely's view;
   - orphans whose wrapper died during server downtime;
   - tasks without a slice.
