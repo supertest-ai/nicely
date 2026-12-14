@@ -442,6 +442,15 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
     assert_eq!(s["idle_exit_s"], exp_idle, "{path:?}/{case:?}: {s}");
     assert_eq!(s["args_source"], exp_src, "{path:?}/{case:?}: {s}");
 
+    // The new server names its args and their source in one stderr line (serve.log).
+    let log = fs::read_to_string(h.dir.join("state/nicely/serve.log")).unwrap_or_default();
+    let serving = log.lines().rfind(|l| l.starts_with("nicely: serving"));
+    assert!(
+        serving.is_some_and(|l| l.contains(&format!("sched {exp_sched},"))
+            && l.ends_with(&format!(" from {exp_src})"))),
+        "{path:?}/{case:?}: {log}"
+    );
+
     // Assert live status --json agrees on sched and args_source.
     let snap = h.status_json();
     assert_eq!(snap["sched"], exp_sched, "{path:?}/{case:?}: {snap}");

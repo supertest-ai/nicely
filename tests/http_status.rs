@@ -487,7 +487,10 @@ fn an_unsupervised_server_on_a_taken_status_port_warns_and_still_governs() {
         "the task wasn't governed by the server: {log}"
     );
     assert_eq!(
-        stderr.matches(&addr).count(),
+        stderr
+            .lines()
+            .filter(|l| l.starts_with("nicely: warning:") && l.contains(&addr))
+            .count(),
         1,
         "expected one warning naming {addr}: {stderr}"
     );

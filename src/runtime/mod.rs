@@ -265,10 +265,18 @@ pub(crate) fn serve(
         .as_ref()
         .map(|s| format!(", status http http://{}/v1/status", s.bound_addr()))
         .unwrap_or_default();
+    // The process's own `serve` argv: what the operator or autostart actually passed.
+    let argv = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
+    let args_source = state
+        .world
+        .config
+        .args_source
+        .map_or("unknown", |s| s.as_str());
     eprintln!(
-        "nicely: serving {} tokens on {} (reserve {}, feedback {}, governed share >= {}, baseline {}{http_note})",
+        "nicely: serving {} tokens on {} (sched {}, reserve {}, feedback {}, governed share >= {}, baseline {}{http_note}; args \"{argv}\" from {args_source})",
         state.world.config.cpus_nominal,
         sock.display(),
+        state.world.config.sched.as_str(),
         state.world.config.reserve,
         state.world.config.feedback,
         governed_floor,
