@@ -522,9 +522,20 @@ pub(super) fn plan_easy_walk(
                     });
                 }
             }
+            #[cfg(test)]
+            NO_RESERVATION_HOLDS.with(|n| n.set(n.get() + 1));
+            #[cfg(test)]
+            let mut same_run_spare = same_run_spare_now(w, head, *room);
             for &later in tail {
                 if let QueueId::Task(ltid) = later {
                     if oversize_block(w, ltid, PolicyBounds::EasyOrGroup, *room, plan) {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    if let Some(spare) = same_run_spare.as_mut()
+                        && queue_class_and_run(w, later) == queue_class_and_run(w, head)
+                        && backfill_now_within(w, ltid, head, spare, room, plan)
+                    {
                         continue;
                     }
                     let lt = &w.tasks[&ltid];
@@ -902,4 +913,91 @@ pub(super) fn plan_easy_walk(
         *grow_cap_mc = Some(rem_unused_mc);
         return;
     }
+}
+
+/// Order-replay variant (c): while a task head waits with no reservation, the free capacity left
+/// after setting aside the head's minimum, or `None` when the variant is off or memory is scarce.
+#[cfg(test)]
+fn same_run_spare_now(w: &WorldState, head: QueueId, room: SimRoom) -> Option<(u64, usize)> {
+    use super::{WithinRunOrder, within_run_order};
+    let QueueId::Task(tid) = head else {
+        return None;
+    };
+    if within_run_order() != WithinRunOrder::LongestBackfill || w.machine.mem_pressure {
+        return None;
+    }
+    let t = &w.tasks[&tid];
+    let inp = task_decide_input(w, t, PolicyBounds::EasyOrGroup, room, 0, None);
+    let (lo, _, _) = pool::easy_widths(&inp);
+    let (min_g, min_cmem_host) = pool::easy_grant_at(&inp, lo);
+    let min_mc = pool::charge_mc(lo, t.want.hist_peak_mc, w.config.charge_rule);
+    let free_mc = u64::try_from(room.free_mc).unwrap_or(0);
+    Some((
+        free_mc.saturating_sub(min_mc),
+        room.free_mem
+            .saturating_sub(min_g.mem.saturating_add(min_cmem_host)),
+    ))
+}
+
+/// Admits same-run `tid` now if it fits inside `spare`, so the head still finds its minimum free
+/// when whatever it waits on clears. Returns whether it was admitted.
+#[cfg(test)]
+fn backfill_now_within(
+    w: &WorldState,
+    tid: TaskId,
+    head: QueueId,
+    spare: &mut (u64, usize),
+    room: &mut SimRoom,
+    plan: &mut SchedulePlan,
+) -> bool {
+    let t = &w.tasks[&tid];
+    if !container_vm_ready(w, t) || spare.0 == 0 {
+        return false;
+    }
+    let inp = task_decide_input(
+        w,
+        t,
+        PolicyBounds::EasyOrGroup,
+        *room,
+        0,
+        Some((spare.0, spare.1, None)),
+    );
+    let Some(out) = pool::decide_mc(&inp) else {
+        return false;
+    };
+    if out.charge_mc > spare.0 || out.host_mem_mb() > spare.1 || out.cmem_vm_mb > 0 {
+        return false;
+    }
+    spare.0 -= out.charge_mc;
+    spare.1 -= out.host_mem_mb();
+    let ctx = build_grant_ctx(
+        w,
+        t,
+        &out,
+        GrantMeta {
+            decision: inp,
+            backfill_kind: Some(BackfillKind::Spare),
+            head_reserved_mono_ms: None,
+        },
+    );
+    room.admit_task(w, out.charge_mc, out.host_mem_mb(), out.cmem_vm_mb);
+    plan.task_admits.push(PlannedTaskAdmit {
+        task: tid,
+        grant: out.grant,
+        cmem_host_mb: out.cmem_host_mb,
+        cmem_vm_mb: out.cmem_vm_mb,
+        charge_mc: out.charge_mc,
+        ctx,
+        ahead_of: Some(head),
+        past_head: Some(head),
+        alone: None,
+        asked_client_mb: None,
+    });
+    true
+}
+
+// Order-replay study: walks that held the whole tail behind a head with no reservation.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NO_RESERVATION_HOLDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

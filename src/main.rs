@@ -16,6 +16,8 @@ mod events;
 mod fold;
 mod identity;
 mod machine;
+#[cfg(test)]
+mod order_replay;
 mod pool;
 mod probe;
 mod report;

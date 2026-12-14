@@ -566,6 +566,40 @@ fn queue_class_and_run(w: &WorldState, q: QueueId) -> (u8, (u64, u64)) {
     }
 }
 
+/// Within-run order variant for the order-replay study (`src/order_replay.rs`); test builds only.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WithinRunOrder {
+    /// (a) Longest expected task first (today).
+    Longest,
+    /// (b) `Reverse(est_ms)` dropped: arrival order within the run.
+    Arrival,
+    /// (c) Longest first, plus same-run backfill while the head holds no reservation.
+    LongestBackfill,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WITHIN_RUN_ORDER: std::cell::Cell<WithinRunOrder> =
+        const { std::cell::Cell::new(WithinRunOrder::Longest) };
+}
+
+#[cfg(test)]
+pub(crate) fn within_run_order() -> WithinRunOrder {
+    WITHIN_RUN_ORDER.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) use self::policies::NO_RESERVATION_HOLDS;
+
+fn within_run_est_key(est: u64) -> Reverse<u64> {
+    #[cfg(test)]
+    if within_run_order() == WithinRunOrder::Arrival {
+        return Reverse(0);
+    }
+    Reverse(est)
+}
+
 /// Builds the unified priority queue of waiting tasks and top-level waiting leases.
 pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
     let mut items: Vec<QueueId> = Vec::new();
@@ -592,7 +626,7 @@ pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
                     (
                         t.want.class.rank(),
                         task_run_arrival(w, t),
-                        Reverse(est),
+                        within_run_est_key(est),
                         task_arrival(w, t),
                     )
                 }
