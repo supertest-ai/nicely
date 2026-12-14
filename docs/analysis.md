@@ -116,8 +116,10 @@ Records the server's frozen configuration: `version`, `protocol`, `pid`, `sched`
 as `nicely serve --supervised` (it then never idle-exits, whatever `idle_exit_s` says; the OTel
 recipe doesn't ship it), `status_http_error` when an unsupervised server asked for `--status-http`
 and binding failed so it keeps governing without HTTP status (omitted otherwise; not shipped by the
-OTel recipe), and on Linux `mem_ceiling_cgroup` and `mem_ceiling_mb` when an ancestor
-cgroup v2 sets `memory.max` (not shipped by the OTel recipe). Container VM fields
+OTel recipe), `args_source` (`config`, `env_fallback`, `built_in`, or `explicit_argv`; not shipped
+by the OTel recipe) records where the server got its arguments, and on Linux `mem_ceiling_cgroup`
+and `mem_ceiling_mb` when an ancestor cgroup v2 sets `memory.max` (not shipped by the OTel recipe).
+Container VM fields
 (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`) are omitted at server start
 because `docker info` is probed lazily on the first `--container-mem` task.
 

@@ -140,7 +140,7 @@ fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, trace: bool) -> 
         .open(dir.join("server.stderr"))
         .unwrap();
     command
-        .arg("serve")
+        .args(["serve", "--no-feedback"])
         .args(serve_args)
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", dir)

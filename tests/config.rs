@@ -163,26 +163,47 @@ fn a_malformed_file_warns_once_and_runs_ungoverned() {
 
         let (width, err) = d.width(d.cmd(&[]).env("NICELY", "0"));
         assert_eq!((width.as_str(), err.as_str()), ("8", ""));
-        // The environment decides every setting, so the file isn't read.
+        // With config.toml taking precedence for `serve =`, starting a server reads the file,
+        // warns once about the syntax error, and falls back to NICELY_SERVE_ARGS.
         let (width, err) = d.width(
             d.cmd(&[])
                 .env("NICELY", "1")
                 .env("NICELY_SERVE_ARGS", "--pool 2")
                 .env("NICELY_SUPERVISED", "0"),
         );
-        assert_eq!((width.as_str(), err.as_str()), ("2", ""));
+        assert_eq!(width.as_str(), "2", "{err}");
+        assert_eq!(err.lines().count(), 1, "one warning: {err}");
+        assert!(err.contains(&d.config()), "names the file: {err}");
+        assert!(err.contains(line), "says where: {err}");
     }
 }
 
 #[test]
-fn nicely_serve_args_when_set_beats_serve() {
-    for (args, width) in [("--pool 2", "2"), ("", "8")] {
-        let d = Dir::new("serve-env", "govern = true\nserve = \"--pool 3\"\n");
+fn config_serve_beats_nicely_serve_args_and_warns_once_when_different() {
+    for args in ["--pool 2", ""] {
+        let d = Dir::new("serve-cfg", "govern = true\nserve = \"--pool 3\"\n");
         let (granted, err) = d.width(d.cmd(&[]).env("NICELY_SERVE_ARGS", args));
-        assert_eq!(granted, width, "{err}");
-        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            granted, "3",
+            "config.toml serve = wins over {args:?}: {err}"
+        );
+        assert_eq!(err.lines().count(), 1, "one warning on start: {err}");
+        assert!(err.contains("NICELY_SERVE_ARGS"), "{err}");
+        assert!(err.contains(&d.config()), "names the file: {err}");
         assert!(d.server_pid().is_some(), "the wrapper was governed");
+
+        // Second wrapper call against the already-running server stays silent.
+        // Use a distinct key so default `--sched group` does not apply call #1's learned CPU cap.
+        let (granted2, err2) = d.width(d.cmd(&["--key", "second"]).env("NICELY_SERVE_ARGS", args));
+        assert_eq!(granted2, "3", "{err2}");
+        assert!(err2.is_empty(), "no warning after start: {err2}");
     }
+
+    // Identical after whitespace splitting: silent even on start.
+    let d = Dir::new("serve-eq", "govern = true\nserve = \"--pool 3\"\n");
+    let (granted, err) = d.width(d.cmd(&[]).env("NICELY_SERVE_ARGS", "  --pool\t3  "));
+    assert_eq!(granted, "3", "{err}");
+    assert!(err.is_empty(), "equal args must not warn: {err}");
 }
 
 /// End to end, from the file alone: no NICELY, no NICELY_SERVE_ARGS. The wrapper starts a server

@@ -32,11 +32,13 @@ pub(crate) struct ServeOptions {
     pub sched: Option<SchedMode>,
     #[arg(long, value_parser = charge_rule)]
     pub charge_rule: Option<ChargeRule>,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_feedback")]
     pub feedback: bool,
+    #[arg(long, overrides_with = "feedback")]
+    pub no_feedback: bool,
     #[arg(long)]
     pub status_http: Option<SocketAddr>,
-    #[arg(long, requires = "feedback")]
+    #[arg(long)]
     pub queue_aware_growth: bool,
     /// A supervisor owns this server: it never idle-exits, refuses `SHUTDOWN_IF_IDLE`, and takes
     /// over from an idle unsupervised server at start.

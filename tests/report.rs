@@ -361,9 +361,17 @@ fn tolerates_older_event_record_shapes() {
         "peak_mb": 1000
     });
 
+    // 4. A pre-0.10 server_start without args_source, and a current one with it.
+    let legacy_start = serde_json::json!({"t": t0, "kind": "server_start", "sched": "fifo"});
+    let current_start = serde_json::json!({
+        "t": t0 + 1_000, "kind": "server_start", "sched": "group", "args_source": "config"
+    });
+
     fs::write(
         &log_path,
-        format!("{legacy_sample_v04}\n{legacy_task_minimal}\n{legacy_task_wait}\n"),
+        format!(
+            "{legacy_start}\n{current_start}\n{legacy_sample_v04}\n{legacy_task_minimal}\n{legacy_task_wait}\n"
+        ),
     )
     .unwrap();
 
@@ -392,6 +400,20 @@ fn tolerates_older_event_record_shapes() {
     // Wait cause from legacy_task_wait (missing arrival_ms) must be attributed to "mem".
     assert_eq!(doc["wait_cause_share"][0]["cause"], "mem");
     assert!((doc["wait_cause_share"][0]["share"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    // Server starts fold by args_source; one without it counts as unknown.
+    assert_eq!(
+        doc["server_starts"],
+        serde_json::json!({"config": 1, "unknown": 1})
+    );
+    let human = run_report(&[log_path.to_str().unwrap()], tmp.path());
+    assert!(human.status.success());
+    let human = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        human
+            .lines()
+            .any(|l| l.contains("config 1") && l.contains("unknown 1")),
+        "{human}"
+    );
 }
 
 #[test]

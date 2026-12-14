@@ -30,7 +30,7 @@ impl Env {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let server = Command::new(NICELY)
-            .arg("serve")
+            .args(["serve", "--no-feedback"])
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
