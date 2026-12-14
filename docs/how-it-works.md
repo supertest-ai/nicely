@@ -134,10 +134,12 @@ until it exits:
   are another namespace's numbers. The server never uses them as given: it reads the wrapper's
   host pid from the socket (`SO_PEERCRED`), keeps a reported process group only when the kernel
   shows it led by the wrapper's own child (matched on `/proc/<pid>/status` `NSpid`), under that
-  child's host pid and start time, and signals no group without a verified leader. (A wrapper
-  that died before the server read its `PGID` can't be asked for its children: in the server's own
-  namespace the group is kept if its leader has the start time the wrapper reported with it.) It sends the
-  wrapper its host pid in the grant (`host_pid=`), which names the task's `nicely_<pid>.slice` and
+  child's host pid and start time, and signals no group without a verified leader. When a wrapper
+  exits before its `PGID` is read, the server can match the leader in its own namespace by the
+  reported start time. Older clients can send a bare `PGID`; for those reports the server reads
+  the leader's start time itself only after confirming that the peer shares its PID namespace.
+  The server sends the wrapper its host pid in the grant (`host_pid=`), which names the
+  task's `nicely_<pid>.slice` and
   `nicely-<pid>.scope`, so two wrappers with the same pid in different namespaces never share a
   slice. `<pid>` in these names and `pid` in `nicely status --json` are always the host pid.
 

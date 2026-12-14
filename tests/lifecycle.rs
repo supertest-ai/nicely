@@ -1053,7 +1053,7 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
 /// a SIGTERM is pending (`pending` or `none`).
 const SIGTERM_PROBE_PY: &str = r#"
 import os, signal, sys, time
-os.setsid()
+os.setpgrp()
 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 def report(*_):
     with open(sys.argv[1] + ".tmp", "w") as f:

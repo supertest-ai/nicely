@@ -919,7 +919,7 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(parsed.snapshot.schema, 1);
+        assert_eq!(parsed.snapshot.schema, 2);
         assert_eq!(parsed.snapshot.sched, "group");
         assert_eq!(parsed.snapshot.cpus_nominal, 4);
         assert_eq!(parsed.snapshot.cpus_pool, 4);

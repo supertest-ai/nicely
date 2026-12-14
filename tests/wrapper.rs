@@ -4375,7 +4375,7 @@ fn wrapper_in_pid_namespace(e: &Env, tag: &str) -> Child {
         .args([format!("--reuid={uid}"), format!("--regid={gid}")])
         .args(["--clear-groups", "--", "env", "-i"])
         .args(env.iter().map(|(k, v)| format!("{k}={v}")))
-        .args(["sh", "-c", &script])
+        .args(["setsid", "sh", "-c", &script])
         .current_dir(&e.dir)
         .stdin(Stdio::null())
         .spawn()
