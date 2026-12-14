@@ -7992,7 +7992,6 @@ fn overrunning_tasks_do_not_coalesce_to_invent_phantom_spare_capacity() {
         if let ClientFrame::Want(w) = &mut head {
             w.task = "head".into();
             w.group = "g-head".into();
-            // Longer than `long_same_run` so `head` stays ahead under Group mode's LPT order.
             w.est_ms = OVERRUN_SHADOW_HORIZON_MS * 10;
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), head)).is_empty());

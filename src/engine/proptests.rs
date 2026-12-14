@@ -2085,13 +2085,8 @@ proptest! {
         );
 
         let now = o1_est.max(o2_est) + 1_000;
-        // Keep `head` ahead of `cand` under Group mode's LPT order (unknown duration sorts before
-        // known duration within the same group, tie-broken by arrival seq).
-        let head_est = if sched == SchedMode::Group && same_group && cand_unknown {
-            0
-        } else {
-            horizon + 120_000
-        };
+        // `head` arrives before `cand`, so it stays ahead in every mode.
+        let head_est = horizon + 120_000;
         send(&mut s, now, WireKind::ConnOpened { conn: ConnId(3), peer: None });
         let e_head = send(
             &mut s,
