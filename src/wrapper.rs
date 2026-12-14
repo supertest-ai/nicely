@@ -474,12 +474,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             return 70;
         }
     }
-    // The hand-off and serve-args-source markers are internal, never for the command. (No threads yet.)
+    // The hand-off markers are for this wrapper alone, not for the command. (No threads yet.)
     let handed = std::env::var_os("NICELY_HANDOFF").is_some();
-    unsafe {
-        std::env::remove_var("NICELY_HANDOFF");
-        std::env::remove_var(crate::config::SERVE_ARGS_SOURCE_ENV);
-    }
+    unsafe { std::env::remove_var("NICELY_HANDOFF") };
     // A queued wrapper that handed off passes on its original arrival, for this one to re-ask with.
     let handed_arrival_ms = std::env::var("NICELY_REQUEUE")
         .ok()
