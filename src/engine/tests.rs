@@ -7363,7 +7363,7 @@ fn feed_machine_sample_psi_at(
                 ours_mc,
                 yielding_mc,
                 per_root,
-                mem_avail_mb: 16_000,
+                mem_avail_mb: s.world.config.mem_budget_mb,
                 mem_ceiling_mb: None,
                 container_vm_mem_mb: None,
                 daemon_mem_mb: None,
@@ -9026,50 +9026,6 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
     s.world.check_invariants().unwrap();
 }
 
-fn push_machine_sample(
-    s: &mut EngineState,
-    seq: &mut u64,
-    mono_ms: u64,
-    (busy_mc, ours_mc, yielding_mc): (u64, u64, u64),
-    psi_cpu_pct: Option<f64>,
-    per_root: Vec<crate::engine::wire::RootUsage>,
-) -> Vec<Effect> {
-    let op = s.world.alloc_op();
-    s.world.pending_ops.insert(
-        op,
-        crate::engine::world::PendingOp::SampleMachine { roots: Vec::new() },
-    );
-    *seq += 1;
-    let pkt = WirePacket {
-        seq: *seq,
-        batch_id: *seq,
-        mono_ms,
-        wall_ms: 1_700_000_000_000 + mono_ms,
-        kind: WireKind::Sampled {
-            op,
-            sample: crate::engine::wire::MachineSample {
-                dt_ms: 1_000,
-                busy_mc,
-                ours_mc,
-                yielding_mc,
-                per_root,
-                mem_avail_mb: s.world.config.mem_budget_mb,
-                mem_ceiling_mb: None,
-                container_vm_mem_mb: None,
-                daemon_mem_mb: None,
-                daemon_anon_mb: None,
-                mem_pressure: false,
-                pressure_label: "normal".into(),
-                load1: busy_mc as f64 / 1000.0,
-                psi_cpu_pct,
-                run_liveness: Vec::new(),
-                slice_mem_supported: false,
-            },
-        },
-    };
-    super::step_batch(s, &[pkt])
-}
-
 #[test]
 fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturation() {
     let mut cfg = EngineConfig::new(32, 32_000);
@@ -9083,7 +9039,7 @@ fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturati
     for i in 0..40 {
         t += 1_000;
         let psi = if i < 20 { None } else { Some(2.0) };
-        push_machine_sample(&mut s, &mut seq, t, (12_000, 0, 0), psi, Vec::new());
+        feed_machine_sample_psi_at(&mut s, &mut seq, t, 12_000, 0, 0, Vec::new(), psi);
         assert_eq!(
             s.world.pool_cpus, 32,
             "idle-ish host shrunk pool on sample {i}"
@@ -9093,12 +9049,12 @@ fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturati
     // Once total non-yielding busy cores saturate the host, feedback must not react on the first
     // sample, then must shrink the pool once sustained past dwell.
     t += 1_000;
-    push_machine_sample(&mut s, &mut seq, t, (28_000, 16_000, 0), None, Vec::new());
+    feed_machine_sample_psi_at(&mut s, &mut seq, t, 28_000, 16_000, 0, Vec::new(), None);
     assert_eq!(s.world.pool_cpus, 32, "must respect shrink dwell");
     let mut shrunk_at = None;
     for i in 2..=30 {
         t += 1_000;
-        push_machine_sample(&mut s, &mut seq, t, (28_000, 16_000, 0), None, Vec::new());
+        feed_machine_sample_psi_at(&mut s, &mut seq, t, 28_000, 16_000, 0, Vec::new(), None);
         if s.world.pool_cpus < 32 {
             shrunk_at = Some(i);
             break;
@@ -9114,12 +9070,12 @@ fn feedback_ignores_competing_load_while_underutilized_and_reacts_under_saturati
     // Once host utilization drops back to idle-ish, the pool must respect grow dwell and then
     // recover back to nominal.
     t += 1_000;
-    push_machine_sample(&mut s, &mut seq, t, (4_000, 0, 0), None, Vec::new());
+    feed_machine_sample_psi_at(&mut s, &mut seq, t, 4_000, 0, 0, Vec::new(), None);
     assert_eq!(s.world.pool_cpus, shrunk_pool, "must respect grow dwell");
     let mut recovered = false;
     for _ in 2..=60 {
         t += 1_000;
-        push_machine_sample(&mut s, &mut seq, t, (4_000, 0, 0), None, Vec::new());
+        feed_machine_sample_psi_at(&mut s, &mut seq, t, 4_000, 0, 0, Vec::new(), None);
         if s.world.pool_cpus == 32 {
             recovered = true;
             break;
@@ -9144,7 +9100,7 @@ fn feedback_reacts_to_high_cpu_psi_even_when_busy_cores_are_low() {
     // Only 10/32 cores busy (low utilization), but high Linux CPU PSI indicates real contention.
     for _ in 0..30 {
         t += 1_000;
-        push_machine_sample(&mut s, &mut seq, t, (10_000, 0, 0), Some(25.0), Vec::new());
+        feed_machine_sample_psi_at(&mut s, &mut seq, t, 10_000, 0, 0, Vec::new(), Some(25.0));
     }
     assert!(
         s.world.pool_cpus < 32,
@@ -9164,14 +9120,7 @@ fn feedback_yielding_background_cpu_does_not_trip_saturation_gate() {
     // 16/16 cores busy total, but 10 cores are yielding background QoS (only 6 non-yielding).
     for _ in 0..40 {
         t += 1_000;
-        push_machine_sample(
-            &mut s,
-            &mut seq,
-            t,
-            (16_000, 2_000, 10_000),
-            None,
-            Vec::new(),
-        );
+        feed_machine_sample_psi_at(&mut s, &mut seq, t, 16_000, 2_000, 10_000, Vec::new(), None);
     }
     assert_eq!(
         s.world.pool_cpus, 16,
@@ -9217,12 +9166,13 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
     );
 
     let quiet_sample = |s: &mut EngineState, seq: &mut u64, t_ms: u64, tid: TaskId| {
-        push_machine_sample(
+        feed_machine_sample_psi_at(
             s,
             seq,
             t_ms,
-            (50, 50, 0),
-            None,
+            50,
+            50,
+            0,
             vec![crate::engine::wire::RootUsage {
                 id: OwnerId::Task(tid),
                 cpu_ms: 50,
@@ -9230,6 +9180,7 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
             }],
+            None,
         )
     };
 
@@ -9312,12 +9263,13 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
     let (t_zero, t_tiny, t_steady) = (TaskId(1), TaskId(2), TaskId(3));
 
     for sec in 1..=40 {
-        push_machine_sample(
+        feed_machine_sample_psi_at(
             &mut s,
             &mut seq,
             sec * 1_000,
-            (850, 850, 0),
-            None,
+            850,
+            850,
+            0,
             vec![
                 crate::engine::wire::RootUsage {
                     id: OwnerId::Task(t_zero),
@@ -9341,6 +9293,7 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
                     slice_nonreclaimable_kb: None,
                 },
             ],
+            None,
         );
     }
     let zero_charge = s.world.tasks[&t_zero].charge_mc;
@@ -9357,12 +9310,13 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
     );
 
     // Oversized burst sample must remain capped at the 2-core grant (2000 mc).
-    push_machine_sample(
+    feed_machine_sample_psi_at(
         &mut s,
         &mut seq,
         41_000,
-        (10_000, 10_000, 0),
-        None,
+        10_000,
+        10_000,
+        0,
         vec![crate::engine::wire::RootUsage {
             id: OwnerId::Task(t_zero),
             cpu_ms: 10_000,
@@ -9370,6 +9324,7 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
             overlaps_surviving_root: false,
             slice_nonreclaimable_kb: None,
         }],
+        None,
     );
     assert_eq!(s.world.tasks[&t_zero].charge_mc, 2_000);
     s.world.check_invariants().unwrap();
@@ -9391,12 +9346,13 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
         vec![ConnId(1)]
     );
     for sec in 1..=45 {
-        push_machine_sample(
+        feed_machine_sample_psi_at(
             &mut sw,
             &mut seq_w,
             sec * 1_000,
-            (0, 0, 0),
-            None,
+            0,
+            0,
+            0,
             vec![crate::engine::wire::RootUsage {
                 id: OwnerId::Task(TaskId(1)),
                 cpu_ms: 0,
@@ -9404,6 +9360,7 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
             }],
+            None,
         );
     }
     assert_eq!(sw.world.tasks[&TaskId(1)].charge_mc, 2_000);
@@ -9430,12 +9387,13 @@ fn v1_peak_upward_burst_after_decay_ratchets_immediately_and_holds_across_window
     let tid = TaskId(1);
 
     let sample_cpu = |s: &mut EngineState, seq: &mut u64, t_ms: u64, cpu_ms: u64| {
-        push_machine_sample(
+        feed_machine_sample_psi_at(
             s,
             seq,
             t_ms,
-            (cpu_ms, cpu_ms, 0),
-            None,
+            cpu_ms,
+            cpu_ms,
+            0,
             vec![crate::engine::wire::RootUsage {
                 id: OwnerId::Task(tid),
                 cpu_ms,
@@ -9443,6 +9401,7 @@ fn v1_peak_upward_burst_after_decay_ratchets_immediately_and_holds_across_window
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
             }],
+            None,
         )
     };
 
@@ -9503,12 +9462,13 @@ fn v1_peak_charge_decay_skips_unmeasured_tasks() {
     // Thin CLI wrapper emits near-zero CPU samples while external daemon does the real work.
     // Charge must stay pinned to the full stand-in booking past warmup.
     for sec in 1..=45 {
-        push_machine_sample(
+        feed_machine_sample_psi_at(
             &mut s,
             &mut seq,
             sec * 1_000,
-            (10, 10, 0),
-            None,
+            10,
+            10,
+            0,
             vec![crate::engine::wire::RootUsage {
                 id: OwnerId::Task(tid),
                 cpu_ms: 10,
@@ -9516,6 +9476,7 @@ fn v1_peak_charge_decay_skips_unmeasured_tasks() {
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
             }],
+            None,
         );
     }
     assert_eq!(
@@ -9600,12 +9561,13 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
     // Send >30s of quiet samples for the parent task: charge may decay from 4000 mc down to the
     // 2000 mc backing the 2 lent slots, but must never undercut legacy_lent_total() * 1000.
     for sec in 1..=45 {
-        push_machine_sample(
+        feed_machine_sample_psi_at(
             &mut s,
             &mut seq,
             sec * 1_000,
-            (0, 0, 0),
-            None,
+            0,
+            0,
+            0,
             vec![crate::engine::wire::RootUsage {
                 id: OwnerId::Task(TaskId(1)),
                 cpu_ms: 0,
@@ -9613,6 +9575,7 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
             }],
+            None,
         );
     }
     assert_eq!(
