@@ -4431,7 +4431,13 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
     assert_eq!(e.read("wrapper-a"), e.read("wrapper-b"));
     let local: i64 = e.read("wrapper-a").parse().unwrap();
 
-    let task = |tag: &str| until_listed(&e, "running", &format!("pidns-{tag}"));
+    // Running, with its PGID report taken.
+    let task = |tag: &str| {
+        until(&format!("pidns-{tag} with a pgid"), || {
+            let t = until_listed(&e, "running", &format!("pidns-{tag}"));
+            t["pgid"].is_i64().then_some(t)
+        })
+    };
     let ids = |t: &serde_json::Value| (t["pid"].as_i64().unwrap(), t["pgid"].as_i64().unwrap());
     let (pid_a, pgid_a) = ids(&task("a"));
     let (pid_b, pgid_b) = ids(&task("b"));
