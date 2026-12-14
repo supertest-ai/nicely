@@ -48,7 +48,9 @@ Today's code assumes that the server and every wrapper share one uid in these pl
 6. Sampling builds cgroup paths from the server's uid. The memory budget comes from the server's
    own cgroup ancestors.
 7. Wrapper autostart lets the first user who runs a task own the "shared" server.
-8. `server.json` identity is read from the caller's own state directory.
+8. Hand-off finds the running server through identity files beside the socket and in the caller's
+   own state directory, and it judges the server alive with `kill(pid, 0)`. That check fails from
+   inside another pid namespace.
 
 A spike on the target host (Ubuntu 24.04, cgroup v2) also found pid-namespace hazards that bite
 whenever a wrapper runs in a pid namespace other than the server's. Agent sandboxes do exactly
@@ -90,6 +92,13 @@ wrapper's stderr warning names the socket path and the system config file, so th
 why. The host's configuration (see the interface section) must make the socket reachable
 from every sandbox, and must prove it with a smoke test run inside the sandbox.
 
+**Environment variables.** In system mode, `NICELY_SOCK` and `NICELY_SUPERVISED` are ignored, with
+a one-line warning. Without this, a stale `NICELY_SOCK` would quietly take a user out of the shared
+queue.
+
+**Liveness.** In system mode, a wrapper judges the server alive only by connecting to its socket,
+never with `kill(pid, 0)` on a recorded pid.
+
 ### 2. The server is an unprivileged system user; wrappers keep enforcement
 
 The server runs as a systemd system service under a dedicated `nicely` user, with no
@@ -112,6 +121,9 @@ passes to it (section 4). The server never acts with privilege of its own.
   - Through nicely, one user can never change, cancel or signal another user's task. Only the
     task's own connection controls it.
   - Any group member may read status and `WATCH`. Status shows every user's tasks and keys.
+  - Run ids from `NICELY_GROUP`, and nested-lease owner matching, are scoped by `UserId`. Two
+    users who pick the same group name don't share a run, and a lease never borrows from
+    another user's task.
   - `SHUTDOWN_IF_IDLE` already gets `SUPERVISED` in reply.
   - A user over-asking for their own resources is not defended against.
   - The README's threat-model text is rewritten to say exactly this.
@@ -130,16 +142,23 @@ have opened itself. The server can reach only what each user handed it.
 - The server puts and takes tokens through that descriptor, and the ledger is unchanged.
 - Only the developer can open the file by path.
 - There is one code path for both modes, so per-user mode changes too.
+- The client unlinks its own FIFO; the server can't reach the client's directory.
 - Leases are kept even though no supertest task uses them today. Elastic pytest workers, which
   start at width 1 and grow from jobserver tokens, are the motivating future use.
 
 **Orphan kill.**
 
-- After creating its slice, the wrapper opens that slice's `cgroup.kill` with O_WRONLY and sends
-  the descriptor with its `PGID` frame.
-- If the socket closes without `DONE`, the server writes `1`, and the kernel SIGKILLs everything
-  in the slice. That includes children that escaped the process group, and rootless Docker
-  containers started with `--cgroup-parent` set to that slice.
+- **Registering the kill handle:**
+  - After creating its slice, the wrapper opens that slice's `cgroup.kill` with O_WRONLY.
+  - It sends the descriptor in a frame of its own, naming the slice. The frame doesn't ride on
+    `PGID`, because `PGID` isn't sent when the command shares the terminal's process group.
+  - The wrapper waits for the server to acknowledge the frame before it spawns the command, so no
+    command ever runs without a registered kill handle.
+  - A wrapper that dies before the acknowledgement leaves an empty slice, which the sweep removes
+    (section 5).
+- **Killing:** if the socket closes without `DONE`, the server writes `1`, and the kernel SIGKILLs
+  everything in the slice. That includes children that escaped the process group, and rootless
+  Docker containers started with `--cgroup-parent` set to that slice.
 - A prototype on Ubuntu 24.04 (kernel 6.8.0-64) confirmed each of these:
   - a capability-less server uid writing through alice's passed descriptor emptied her slice,
     including a double-forked `setsid` child, after the wrapper had been SIGKILLed;
@@ -148,17 +167,21 @@ have opened itself. The server can reach only what each user handed it.
 - In kernel source, `cgroup_kill_write` performs no credential check beyond the open.
   `cgroup.procs` writes are different: they re-check using the opener's credentials, so they are
   not a cross-user lever.
-- **The server checks a descriptor before keeping it:**
+- **The server checks a descriptor before keeping it,** using only the descriptor itself:
   - `fstatfs` reports `CGROUP2_SUPER_MAGIC`;
   - `fstat` owner equals the peer's uid;
-  - the resolved path is the cgroup the task actually runs in, read from
-    `/proc/<host pid>/cgroup` and under that uid's `user@<uid>.service`.
+  - its resolved path (`/proc/self/fd/<n>`) is `user.slice/user-<uid>.slice/user@<uid>.service/`
+    followed by the slice name the wrapper registered.
   
-  A rejected descriptor is closed and logged, and the task falls back to the no-slice path.
-- **Capacity release:** a kill completes only when the slice's `cgroup.events` shows
-  `populated 0`, or a write returns `ENODEV` because the slice is already gone. This replaces
-  "`KillDone` releases capacity whether or not the signal worked", which would let orphans run
-  unaccounted.
+  The check never uses `/proc/<pid>/cgroup`: the wrapper is never in its own slice, and the
+  command may not have joined it yet. A rejected descriptor is closed and logged, and the task
+  falls back to the no-slice path.
+- **The validated path is the task's cgroup from then on.** Sampling and `cgroup.events` read it
+  (section 6).
+- **Capacity release, on every close path, including after `DONE`:** the server holds a sliced
+  task's charge until its validated slice shows `populated 0` or is gone (`ENODEV`). `DONE` can
+  arrive before the wrapper has torn down leftover containers. This replaces "`KillDone` releases
+  capacity whether or not the signal worked", which would let orphans run unaccounted.
 - **Tasks without a slice** use today's start-time-checked pidfd group kill. That succeeds for
   the same uid. When it fails cross-uid, the capacity stays charged until sampling shows the
   processes gone.
@@ -166,21 +189,26 @@ have opened itself. The server can reach only what each user handed it.
   example a container with `--restart=always`. The next sample shows the slice populated again;
   the server keeps charging it and reports it in status. Restarted work is the owner's to stop.
 
-Unchanged: one held-open connection per task, EOF as death, the frames on the wire apart from
-the additions above, the single-server `flock`, the token ledger, and the scheduling engine.
+Unchanged: one held-open connection per task, EOF as death, the single-server `flock`, the token
+ledger, and the scheduling policy. The lease lifecycle in the engine does change: the server no
+longer creates FIFOs.
 
 ### 5. Slice cleanup belongs to the owning user
 
-The server never stops another user's slice, because it has no route to their bus. After a
-cgroup kill, the slice is empty, and an empty slice costs nothing. Each wrapper, at start, sweeps
-its own uid's stale `nicely` slices: slices that are empty, or whose owning wrapper is gone. It
-stops them over its own bus. Slice names come from the pid-namespace stream's collision-free
-scheme, so a sweep can tell slices apart.
+The server never stops another user's slice, because it has no route to their bus. After a cgroup
+kill, the slice is empty, and an empty slice costs nothing.
+
+Each wrapper, at start, stops its own uid's `nicely` slices that show `populated 0` and are older
+than a grace period of 10 minutes, using its own bus. It never judges a slice by whether its
+wrapper's pid is alive: from inside one pid namespace, a sibling namespace's live wrapper is
+invisible. It never stops a populated slice; those belong to the server's kill handle or the grant
+journal (section 8). The grace period covers a fresh slice that is still empty because its command
+hasn't spawned yet.
 
 ### 6. Sampling and memory
 
-- **Per-task cgroup:** taken from `/proc/<host pid>/cgroup`, the kernel's own record, not from a
-  path built from any uid. Any user can read cgroup v2 statistics files.
+- **Per-task cgroup:** the validated slice path from section 4, not a path built from any uid. Any
+  user can read cgroup v2 statistics files.
 - **Memory budget:** in system mode, the budget is the host's, from `MemTotal` less a reserve, or
   `--mem-budget` when set, instead of the server's own cgroup ancestors. A lone user may be
   granted all of it. There is no per-user cap in this phase. The per-user slice `MemoryMax` that
@@ -196,31 +224,54 @@ scheme, so a sweep can tell slices apart.
 - The uid never leaves the host. The OpenTelemetry recipe (`docs/otel`) exports only an allowlist
   of event fields. The uid is not on it, just as the T3 thread id isn't, and the recipe's check
   (`tests/otel/check.py`) asserts that.
-- Learned durations and width caps are shared by task key across users. Developers on one host
-  mostly run the same repositories.
-- Per-task memory history stays wrapper-side, in each user's `$XDG_STATE_HOME`, unchanged.
+- **Learned durations and width caps are shared by task key across users,** because developers on
+  one host mostly run the same repositories. Today they live only in each wrapper's per-user ring
+  under `$XDG_STATE_HOME/nicely/mem/<key>` and travel in `WANT`. Two changes make them shared:
+  - the wrapper sends its stable history key in `WANT`, separately from the display label, which
+    can differ;
+  - the server folds `task` events by that key into its own ring in `/var/lib/nicely`. It uses that
+    ring when it holds runs for the key, and the `WANT`'s own history otherwise.
+- **Shared history ships after system mode works.** Queuing doesn't depend on it.
 
 ### 8. Restart recovery is in the first version
 
-A restarted shared server hurts every developer at once, so recovery ships with it. The kernel
-remains the source of truth:
+A restarted shared server hurts every developer at once, so recovery ships with it. Restart
+recovery rests on the grant the server committed, and the kernel verifies it. It does not rely on
+the cgroup limits:
+- `cpu.max` is `max` under `NICELY_CPU_LIMIT=none`;
+- `memory.max` is a cap above the grant, or unset when memory wasn't declared.
 
-1. **Charge live work first.** On start, before admitting anything, the server walks the
-   `user@*.service` subtrees under `/sys/fs/cgroup/user.slice` for live `nicely` slices. It
-   charges each one at its own `cpu.max` and `memory.max`, which are its grant.
-2. **Running wrappers re-attach.** A running wrapper whose send fails reconnects and re-attaches
-   with a new frame. The frame names its slice and grant and re-sends its `cgroup.kill`
-   descriptor. The server verifies all of it against the kernel, as in section 4, before adopting
-   the slice. A held-open socket then covers the task again.
-3. **Queued wrappers re-ask.** Queued wrappers re-send `WANT` (today's requeue path) with their
+1. **Grant journal.** Before sending `GRANT`, the server writes the committed charge to a journal in
+   `/var/lib/nicely`: task id, `UserId`, the wrapper's `ProcKey`, the slice name, the CPU
+   millicores and the memory. It deletes the entry when it releases the capacity.
+2. **Restore before admitting.** On start, before admitting anything, the server restores each
+   journal entry whose work is still alive, and drops the rest. Work counts as alive if either of
+   these holds:
+   - its slice exists under that user's `user@<uid>.service` and is populated;
+   - its wrapper's `ProcKey` is alive. The server runs in the host pid namespace, so this check is
+     sound there.
+   
+   This covers grants whose command hasn't started yet, and tasks without a slice.
+3. **Running wrappers re-attach.** Each running wrapper watches its upward socket with a reader
+   thread, so it sees the server's EOF at once, even when the task is quiet. It reconnects and
+   sends `ATTACH`, carrying its task id and slice, and its `cgroup.kill` descriptor again. The
+   server matches `ATTACH` to a journal entry by task id, `UserId` and `ProcKey`, verifies the
+   descriptor as in section 4, and adopts the task. Adoption is idempotent. A held-open socket then
+   covers the task again.
+4. **`ATTACH` is a frozen cross-version contract.** It covers `ATTACH` and the frames that follow
+   it: `CPU`, `EXIT` and `DONE`. A running wrapper can't hand off mid-run, and upgrades are the
+   usual reason the server restarts, so an old wrapper must be able to re-attach to a new server.
+   Tests cover old-wrapper to new-server. If a server refuses `ATTACH`, the journal still holds
+   the charge until the work is gone.
+5. **Queued wrappers re-ask.** Queued wrappers re-send `WANT` (today's requeue path) with their
    original arrival time. The server takes arrivals in order after a settle window of about 2 s.
    The window affects ordering only; queued work holds no capacity.
-4. **Remaining gaps:**
-   - A slice whose wrapper died while the server was down has no kill descriptor. It stays
-     charged until it empties, or until its owner's next wrapper sweeps it (section 5).
-   - Tasks without a slice are invisible to the walk until they re-attach. In that window, they still show up
-     as CPU load the server didn't grant. With `--feedback`, the server shrinks the CPU pool it
-     hands out to make room for that load.
+6. **Remaining gaps, each shown in status:**
+   - **Lost kill handle.** A task whose wrapper died while the server was down has no kill
+     handle. It stays charged and is shown as `orphaned` until its slice empties.
+   - **Leases.** Leases are not re-attached; today's docs already say they aren't preserved.
+     Their journal charge holds until the lease client's `ProcKey` exits, and the client unlinks
+     its own FIFO.
 
 ### 9. Running without a slice is loud
 
@@ -251,15 +302,20 @@ change. Until then, a lone user can use the whole host.
 ### 12. Binaries and version skew
 
 The service runs a binary at a system path that every user can read. The existing hand-off rules
-(CONTRIBUTING, "Versions on one machine") make skew a non-issue on the wire:
+(CONTRIBUTING, "Versions on one machine") keep server and client code matched:
 
 - **Every wrapper that reads the system config runs the server's own binary for every compatible
-  request.** It finds that binary through the server's identity file (`server.json`'s fields, kept
-  as `<socket>.identity.json` beside the socket), which is group-readable in system mode.
-  Server and client code therefore always match.
-- **A wire change needs only a `PROTOCOL` bump, never compatibility code.** The descriptor passing
-  on `REQ` and `PGID`, the client-created FIFO, and the re-attach frame bump `identity::PROTOCOL`
-  to 2. Both modes take the same path, with no legacy server-created FIFO left behind.
+  request.** It finds that binary through the server's identity file (`<socket>.identity.json`,
+  beside the socket, group-readable in system mode). `nicely run` gets the same hand-off. Today it
+  connects directly and sends `REQ` without a protocol field.
+- **Each release bumps `PROTOCOL` if it changes frames,** rather than bumping once for the whole
+  design: the descriptor passing, the kill-handle frame and the client-created FIFO each bump it.
+  `ATTACH` is the one exception, frozen across versions (section 8). Both modes take the same path,
+  with no legacy server-created FIFO left behind.
+- **Each version gets its own path.** Hand-off checks the binary's device and inode and exits 70 on
+  a mismatch, so replacing the binary in place would fail every wrapper until the service
+  restarts. Each version is installed at a path of its own, and `ExecStart` names it. The old
+  binary stays until the old server exits.
 - **Wrapper-to-wrapper lines don't change.** Nested wrappers don't hand off, but a nested wrapper
   and its parent are the same user, and their private FIFO path is untouched.
 - **A flag the server predates ends in exit 76.** A wrapper that needs such a flag can't replace a
@@ -271,8 +327,6 @@ The service runs a binary at a system path that every user can read. The existin
   shared hosts must pin at least that version (supertest pins its version in
   `.config/mise/conf.d/nicely.toml`).
 
-The host's configuration management upgrades the server.
-
 ## Interface for host configuration (network-config)
 
 nicely ships the mechanism. The host's configuration management provides:
@@ -282,8 +336,10 @@ nicely ships the mechanism. The host's configuration management provides:
 - **Service:** `nicely.service`, a system unit:
   - `User=nicely` and `Group=nicely`, with no capabilities;
   - `RuntimeDirectory=nicely` with `RuntimeDirectoryMode=0750`;
-  - `StateDirectory=nicely`;
-  - `ExecStart=<path>/nicely serve --supervised --status-http 127.0.0.1:9448 <serve args>`;
+  - `StateDirectory=nicely` with `StateDirectoryMode=0750`, so event files tied to people stay
+    private;
+  - `ExecStart=<versioned path>/nicely serve --supervised --status-http 127.0.0.1:9448 <serve args>`,
+    with each version at its own path (section 12);
   - `Restart=always`.
 - **System config:** `/etc/nicely/config.toml`, readable by every user, containing
   `socket = "/run/nicely/nicely.sock"` and `supervised = true`.
@@ -297,6 +353,9 @@ nicely ships the mechanism. The host's configuration management provides:
   
   The host's configuration must therefore run `nicely status` from inside each sandbox profile as
   an acceptance check.
+- **Switch-over:** enable system mode on a host only after Delivery steps 1–8 have shipped and the
+  two-user restart test passes. Before switching, check that repositories pin at least the
+  minimum wrapper version, and drain any per-user work.
 - **Memory:** no per-user `MemoryMax` on developer slices. Equal `CPUWeight` per user may stay as
   a kernel backstop.
 
@@ -310,29 +369,36 @@ Small, independently reviewed PRs. The order is a dependency, not a preference.
    - start-time checks on every kill;
    - loud `unenforced` runs.
 1. **System mode plumbing:**
-   - `/etc/nicely/config.toml` precedence;
+   - `/etc/nicely/config.toml` precedence, including over `NICELY_SOCK` and `NICELY_SUPERVISED`;
    - the socket path and group permissions on the runtime directory;
    - the identity file beside the socket;
+   - liveness by connecting to the socket;
    - no autostart;
    - `UserId` from `SO_PEERCRED` recorded on tasks, events and local status, but not in
      `/v1/status`;
+   - run ids scoped by `UserId`;
    - a `schema` bump for `nicely status --json` and a `schema_version` bump for `/v1/status`;
-   - the `PROTOCOL` bump to 2, carried by the first PR that changes a frame;
    - the uid kept out of the OTel allowlist;
    - 90-day retention for system-mode event files.
-2. **The ownership rule:** only a task's own connection controls it. Also the README threat-model
-   rewrite.
-3. **Jobserver FIFO by descriptor passing,** in both modes.
-4. **Orphan kill:** the `cgroup.kill` descriptor with its validation, and capacity held until the
-   slice is empty.
-5. **System-mode sampling and the host memory budget.**
-6. **Wrapper sweep** of the user's own stale slices.
-7. **Restart recovery:** the cgroup walk, the re-attach frame, and arrival-ordered requeue.
-   Depends on 4 and 6.
-8. **Docs:** a system deployment guide with an example unit, and how-it-works updated for two
-   modes.
+2. **`nicely run` hand-off,** the same as task wrappers, before any `REQ` change.
+3. **The ownership rule:** only a task's own connection controls it, and lease owners are matched
+   by `UserId`. Also the README threat-model rewrite.
+4. **Jobserver FIFO by descriptor passing,** in both modes.
+5. **Kill handle:**
+   - the kill-handle frame, acknowledged before spawn;
+   - descriptor-only validation;
+   - sampling from the validated path;
+   - capacity held until the slice is empty, on every close path.
+6. **The host memory budget.**
+7. **Wrapper sweep** of the user's own empty slices, after the grace period.
+8. **Restart recovery:** the grant journal, the wrapper's EOF watcher, `ATTACH`, and
+   arrival-ordered requeue.
+9. **Shared learned history.**
+10. **Docs:** a system deployment guide with an example unit, and how-it-works updated for two
+    modes.
 
-PRs 3, 4 and 5 can proceed in parallel after 2.
+PRs 4, 5 and 6 can proceed in parallel after 3; 7 after 5; 8 after 5 and 7. Hosts switch to system
+mode only after 1–8 (see the interface section).
 
 Linux integration tests run in CI's ubuntu-24.04 job, using two throwaway users created in the
 job. They cover:
@@ -350,8 +416,9 @@ job. They cover:
   user handed it.
 - Orphan kills become stronger than today's process-group kill: they reach escaped children and
   containers in the slice.
-- New protocol surface: descriptor passing on `REQ` and `PGID`, plus a re-attach frame, under
-  `PROTOCOL` 2. Because wrappers hand off to the server's binary, this needs no compatibility code.
+- New protocol surface: descriptor passing on `REQ`, the kill-handle frame and `ATTACH`. Hand-off
+  keeps the first two free of compatibility code. `ATTACH` is the one deliberately frozen
+  cross-version contract.
   Each addition is checked against the kernel, and none replaces the held-open socket as the
   liveness signal.
 - nicely becomes a boundary between colleagues, though not a hard security boundary. The README
@@ -359,7 +426,7 @@ job. They cover:
 - Known gaps not visible in status, each mitigated outside nicely:
   - tasks whose sandbox hides the socket; the mitigation is the sandbox acceptance check;
   - wrappers older than the system-mode release; the mitigation is the minimum pinned version.
-- Known gaps visible in status:
+- Known gaps visible in status (see also section 8):
   - work restarted by a process manager outside nicely's view;
   - orphans whose wrapper died during server downtime;
   - tasks without a slice.
