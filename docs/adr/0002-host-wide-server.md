@@ -295,12 +295,13 @@ the cgroup limits:
    - **Lost kill handle.** A task whose wrapper died while the server was down has no kill
      handle. It stays charged and is shown as `orphaned` until its slice empties.
    - **Leases.** Leases are not re-attached; today's docs already say they aren't preserved.
-     A lease's root charge stays journaled while its client or the client's process group
-     lives. Borrowed slots carry no charge of their own. The client unlinks its own FIFO.
+     A lease's root charge follows the restore rule in step 2: it stays journaled while the
+     client or its process-group leader is alive. Borrowed slots carry no charge of their own. The client unlinks its own FIFO.
    - **Work without a slice is tracked only through process-group leaders.** That covers leases
-     and tasks with no slice. If both the wrapper and the command's process-group leader exit
-     while the server is down, workers left in other groups go untracked. The same holds when
-     terminal job control shares the group. Only slices give exact recovery.
+     and tasks with no slice. Suppose the wrapper and the command's process-group leader both exit
+     while the server is down. Any workers still running then go untracked, whether they are in the
+     original process group or another one. The same holds when terminal job control shares the
+     group. Only slices give exact recovery.
 
 ### 9. Running without a slice is loud
 
@@ -390,7 +391,8 @@ nicely ships the mechanism. The host's configuration management provides:
   run ungoverned and invisible to the server, with only a stderr warning in the agent's log. The
   host's configuration must therefore run an acceptance check from inside each sandbox profile:
   run a governed task, and have it re-attach across a service restart that also changes the
-  server's version.
+  server's version. Then start a fresh governed task from the same sandbox, and check that it hands
+  off to the new binary.
 - **Switch-over:** enable system mode on a host only after Delivery steps 1–8 have shipped and the
   two-user restart test passes. Before switching, check that repositories pin at least the
   minimum wrapper version, and drain any per-user work.
