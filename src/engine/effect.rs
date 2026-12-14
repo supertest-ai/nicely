@@ -305,6 +305,10 @@ pub struct SampleRecord {
     pub cores_yielding: f64,
     #[serde(default)]
     pub cores_competing_ema: f64,
+    /// Cores that active `--unmeasured` bookings subtracted from `cores_outside` before it fed
+    /// the feedback controller (#164). Telemetry only; absent from older servers' logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured_credit: Option<f64>,
     #[serde(default)]
     pub mem_budget_mb: usize,
     /// Unadjusted base host memory budget (`config.mem_budget_mb`), emitted only when a container
@@ -722,6 +726,7 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         cores_outside: (w.machine.busy_cores - w.machine.ours_cores).max(0.0),
         cores_yielding: w.machine.yielding_cores,
         cores_competing_ema: w.machine.competing_ema,
+        unmeasured_credit: Some(w.machine.unmeasured_credit_cores),
         mem_budget_mb: w.host_mem_budget_mb(),
         mem_budget_base_mb: w
             .machine
@@ -1668,6 +1673,18 @@ mod tests {
     use crate::engine::world::{RunState, WaitSplitMs};
     use crate::pool::Want;
     use std::collections::VecDeque;
+
+    #[test]
+    fn sample_line_from_an_older_server_parses_without_unmeasured_credit() {
+        let line = r#"{"t":1700000000000,"kind":"sample","cpus_nominal":8,"cpus_pool":8,"cores_busy":2.0,"cores_ours":1.0,"cores_outside":1.0,"cores_competing_ema":0.5,"mem_budget_mb":8000,"mem_avail_mb":6000,"mem_backstop":false,"load1":1.0,"pressure":"normal"}"#;
+        let EventRecord::Sample(sr) = serde_json::from_str::<EventRecord>(line).unwrap() else {
+            panic!("expected a sample record");
+        };
+        assert_eq!(sr.unmeasured_credit, None);
+        assert_eq!(sr.cores_competing_ema, 0.5);
+        let back = serde_json::to_value(EventRecord::Sample(sr)).unwrap();
+        assert!(back.get("unmeasured_credit").is_none(), "{back}");
+    }
 
     #[test]
     fn build_http_status_summarizes_running_queued_wait_and_deduped_threads() {
