@@ -303,7 +303,7 @@ one unified priority queue and one conserved millicore pool.
 
 | Mode | Recommended for | Behavior |
 |---|---|---|
-| `--sched group` | **Default** (recommended for multi-agent / multi-run machines) | Priority classes + oldest run first + longest expected task first within a run (Graham's LPT) + EASY backfilling + learned width caps. |
+| `--sched group` | **Default** (recommended for multi-agent / multi-run machines) | Priority classes + oldest run first + arrival order within a run + EASY backfilling + learned width caps. |
 | `--sched easy` | Single-stream workloads without run grouping | Priority classes + arrival order + EASY backfilling + learned width caps. |
 | `--sched fifo` | Simplest strict-FIFO behavior (opt-in) | Priority classes + strict arrival order; stops at the first task that cannot fit; shares free capacity across queued tasks behind it. |
 
@@ -405,7 +405,7 @@ must neither starve forever nor silently block the whole queue from the moment i
 
 - **Runs (`--sched group`):** Every `moon run` (or shared `NICELY_GROUP`) forms a run. Runs finish
   in arrival order (oldest run first) so a second agent's small lint jobs do not stretch the first
-  agent's check, and within a run the longest expected task starts first (LPT) to avoid a long tail.
+  agent's check. Within a run, tasks start in arrival order.
 - **Arrival order:** Within a class, the queue (and, under `--sched group`, each run) is ordered by
   arrival time, ties broken by arrival sequence. A task that queued on a server this one replaced
   keeps its original arrival (see [Server restarts](#server-restarts)), which precedes every task

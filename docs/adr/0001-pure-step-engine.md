@@ -163,6 +163,9 @@ Tasks and top-level leases share one priority queue:
 - **`group` sort key:** `(class_rank, run_arrival_seq, longest_expected_desc, arrival_seq)`. A
   top-level lease acts as its own run arriving at `REQ` (with `longest_expected = None`), preserving
   longest-expected-first ordering among tasks within an older run.
+  - *Amended 2026-12-14:* `longest_expected_desc` was dropped. The key is now
+    `(class_rank, run_arrival_seq, arrival_seq)`, so tasks within a run go in arrival order. See
+    `docs/how-it-works.md` (Runs and priority classes).
 
 #### Ownership tree for nested requests
 

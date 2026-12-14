@@ -10,7 +10,6 @@ mod policies;
 #[cfg(test)]
 pub(crate) use self::policies::OVERRUN_SHADOW_HORIZON_MS;
 use self::policies::{plan_easy_walk, plan_fifo_walk};
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::types::{
@@ -582,24 +581,19 @@ pub fn unified_queue(w: &WorldState) -> Vec<QueueId> {
     match w.config.sched {
         SchedMode::Group => {
             items.sort_by_key(|&q| match q {
+                // Oldest run first, then arrival order within a run.
                 QueueId::Task(tid) => {
                     let t = &w.tasks[&tid];
-                    let est = if t.want.est_ms == 0 {
-                        u64::MAX
-                    } else {
-                        t.want.est_ms
-                    };
                     (
                         t.want.class.rank(),
                         task_run_arrival(w, t),
-                        Reverse(est),
                         task_arrival(w, t),
                     )
                 }
                 QueueId::Lease(lid) => {
                     let l = &w.leases[&lid];
                     let arrival = lease_arrival(w, l);
-                    (l.class.rank(), arrival, Reverse(u64::MAX), arrival)
+                    (l.class.rank(), arrival, arrival)
                 }
             });
         }

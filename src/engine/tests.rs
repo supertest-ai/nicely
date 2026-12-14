@@ -7992,7 +7992,6 @@ fn overrunning_tasks_do_not_coalesce_to_invent_phantom_spare_capacity() {
         if let ClientFrame::Want(w) = &mut head {
             w.task = "head".into();
             w.group = "g-head".into();
-            // Longer than `long_same_run` so `head` stays ahead under Group mode's LPT order.
             w.est_ms = OVERRUN_SHADOW_HORIZON_MS * 10;
         }
         assert!(granted_conns(&request_at(&mut s, &mut seq, now, ConnId(3), head)).is_empty());
@@ -9690,4 +9689,66 @@ fn sample_record_carries_the_unmeasured_credit_applied_and_the_status_competing_
         .expect("sample record after the booking ends");
     assert_eq!(sr.unmeasured_credit, Some(0.0));
     s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn group_mode_starts_tasks_of_one_run_in_arrival_order() {
+    // A short task that arrived first in a run starts before a longer task from the same run
+    // that arrived after it, once the blocker frees the pool.
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.sched = SchedMode::Group;
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let mut blocker = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+    if let ClientFrame::Want(w) = &mut blocker {
+        w.task = "blocker".into();
+        w.group = "g-blocker".into();
+        w.est_ms = 10_000;
+    }
+    assert_eq!(
+        granted_conns(&request_at(&mut s, &mut seq, 0, ConnId(1), blocker)),
+        vec![ConnId(1)]
+    );
+
+    let mut short = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+    if let ClientFrame::Want(w) = &mut short {
+        w.task = "short".into();
+        w.group = "g-run".into();
+        w.est_ms = 1_000;
+    }
+    assert!(granted_conns(&request_at(&mut s, &mut seq, 1_000, ConnId(2), short)).is_empty());
+
+    let mut long = want_frame_mem(2, 2, PriorityClass::Gate, 0);
+    if let ClientFrame::Want(w) = &mut long {
+        w.task = "long".into();
+        w.group = "g-run".into();
+        w.est_ms = 60_000;
+    }
+    assert!(granted_conns(&request_at(&mut s, &mut seq, 2_000, ConnId(3), long)).is_empty());
+
+    let freed = send_at(
+        &mut s,
+        &mut seq,
+        10_000,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    );
+    assert_eq!(
+        granted_conns(&freed),
+        vec![ConnId(2)],
+        "the short task arrived first in its run, so it starts first"
+    );
+
+    let freed = send_at(
+        &mut s,
+        &mut seq,
+        11_000,
+        WireKind::ConnClosed { conn: ConnId(2) },
+    );
+    assert_eq!(
+        granted_conns(&freed),
+        vec![ConnId(3)],
+        "the long task starts once the short one ends"
+    );
 }
