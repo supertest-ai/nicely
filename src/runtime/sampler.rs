@@ -291,7 +291,8 @@ pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
 /// server (a sandbox), where `reported` is the child's pid as the client sees it and names some
 /// other process here, so it is matched against the pid each of the client's children has in the
 /// client's namespace (`NSpid` at `peer_depth`, the client's depth below this server's), never used
-/// as is. A client that has exited (killed just after it wrote `PGID`; gone, or a zombie whose
+/// as is. A reported start time must match the live child's identity. A client that has exited
+/// (killed just after it wrote `PGID`; gone, or a zombie whose
 /// children were reparented) can't be asked for its children: in this server's own namespace its
 /// numbers are host numbers, so the group leader with that pid and the start time it reported is
 /// taken as its child's. A legacy report without a start time needs explicit confirmation that the
@@ -312,9 +313,15 @@ pub fn own_child_group_leader(
         && proc_key_of(peer.pid) == Some(peer)
         && let Some(child) = child_candidates(peer.pid, reported)
             .into_iter()
-            .filter(|&c| parent_and_group(c) == Some((peer.pid, c)))
-            .find(|&c| ns_pids(c).get(depth - 1) == Some(&reported))
-            .and_then(proc_key_of)
+            .find_map(|pid| {
+                let child = proc_key_of(pid)?;
+                (reported_start.is_none_or(|start| child.start_time == start)
+                    && parent_and_group(pid) == Some((peer.pid, pid))
+                    && ns_pids(pid).get(depth - 1) == Some(&reported)
+                    // Reject a PID recycled while reading ownership or namespace membership.
+                    && proc_key_of(pid) == Some(child))
+                .then_some(child)
+            })
     {
         return Some(child);
     }
