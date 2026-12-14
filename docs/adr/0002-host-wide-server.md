@@ -253,8 +253,9 @@ change. Until then, a lone user can use the whole host.
 The service runs a binary at a system path that every user can read. The existing hand-off rules
 (CONTRIBUTING, "Versions on one machine") make skew a non-issue on the wire:
 
-- **A wrapper of any version runs the server's own binary for every compatible request.** It finds
-  that binary through the identity file beside the socket, which is group-readable in system mode.
+- **Every wrapper that reads the system config runs the server's own binary for every compatible
+  request.** It finds that binary through the server's identity file (`server.json`'s fields, kept
+  as `<socket>.identity.json` beside the socket), which is group-readable in system mode.
   Server and client code therefore always match.
 - **A wire change needs only a `PROTOCOL` bump, never compatibility code.** The descriptor passing
   on `REQ` and `PGID`, the client-created FIFO, and the re-attach frame bump `identity::PROTOCOL`
