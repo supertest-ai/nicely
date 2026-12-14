@@ -1408,7 +1408,7 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
     ] {
         assert!(snap.get(k).is_some(), "no {k:?} in {snap}");
     }
-    assert_eq!(snap["schema"], 1);
+    assert_eq!(snap["schema"], 2);
     assert_eq!(snap["sched"], "group");
     assert_eq!(
         (snap["cpus_nominal"].as_u64(), snap["cpus_used"].as_u64()),

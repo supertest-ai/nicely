@@ -1120,14 +1120,63 @@ fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
 
 #[test]
 fn a_pgid_read_after_its_client_died_still_stops_the_clients_command() {
-    // A wrapper killed just after it reports PGID has exited, and its command is reparented, by the
-    // time the server reads the line. The command is still the task's, and is stopped. Here a
-    // helper holding the client's connection writes the line, with the command's start time as a
-    // wrapper sends it, once the client has exited; the client stays an unreaped zombie meanwhile.
     let e = Env::new("pgid-late", &["--pool", "2"]);
+    assert!(late_pgid_signals_group(&e, true, None));
+}
+
+#[test]
+fn a_legacy_pgid_read_after_its_client_died_still_stops_the_clients_command() {
+    let e = Env::new("pgid-legacy", &["--pool", "2"]);
+    assert!(late_pgid_signals_group(&e, false, None));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_legacy_pgid_from_a_dead_pid_namespace_client_does_not_signal_a_host_group() {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let namespace = || {
+        let mut cmd = Command::new("sudo");
+        cmd.args([
+            "-n",
+            "unshare",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "setpriv",
+        ])
+        .args([format!("--reuid={uid}"), format!("--regid={gid}")])
+        .args(["--clear-groups", "--"]);
+        cmd
+    };
+    let available = namespace()
+        .arg("true")
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !available {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI requires PID namespaces"
+        );
+        eprintln!("SKIPPED legacy PGID namespace test: `sudo -n unshare --pid` is unavailable");
+        return;
+    }
+    let e = Env::new("pgid-legacy-ns", &["--pool", "2"]);
+    assert!(!late_pgid_signals_group(&e, false, Some(namespace())));
+}
+
+fn late_pgid_signals_group(e: &Env, with_start: bool, namespace: Option<Command>) -> bool {
+    // A wrapper killed just after it reports PGID has exited, and its command is reparented, by the
+    // time the server reads the line. A helper holding the connection writes it once the client
+    // has exited, and the client stays an unreaped zombie meanwhile. The namespace case supplies
+    // a host bystander's number, to catch an accidental lookup of the number on the host.
     let client_py = r#"
 import os, socket, subprocess, sys, time
-sock, probe, report, ready = sys.argv[1:5]
+sock, probe, report, ready, with_start, foreign = sys.argv[1:]
+if foreign == "1" and (client := os.fork()) != 0:
+    os.waitid(os.P_PID, client, os.WEXITED | os.WNOWAIT)
+    os.read(0, 1)  # Keep the namespace init alive until the test checks the signal.
+    os._exit(0)
 def start_time(pid):
     if sys.platform == "darwin":
         import ctypes
@@ -1140,20 +1189,32 @@ s = socket.socket(socket.AF_UNIX)
 s.connect(sock)
 s.sendall(b"WANT 1 1 0 0 background 0 g task=t proto=1\n")
 assert s.makefile("rb").readline().startswith(b"GRANT ")
-child = subprocess.Popen([sys.executable, "-c", probe, report, ready])
-while not os.path.exists(ready):
-    time.sleep(0.01)
-line = f"PGID {child.pid} {start_time(child.pid)}\n".encode()
+if foreign == "1":
+    open(ready + "-grant", "w").close()
+    pgid = int(sys.stdin.readline())
+else:
+    pgid = subprocess.Popen([sys.executable, "-c", probe, report, ready]).pid
+    while not os.path.exists(ready):
+        time.sleep(0.01)
+start = f" {start_time(pgid)}" if with_start == "1" else ""
 client = os.getpid()
 if os.fork() == 0:
     while os.getppid() == client:
         time.sleep(0.01)
-    s.sendall(line)
+    s.sendall(f"PGID {pgid}{start}\n".encode())
+    open(ready + "-sent", "w").close()
     os._exit(0)
 os._exit(0)
 "#;
     let ready = e.dir.join("command");
-    let mut client = Command::new("python3")
+    let foreign = namespace.is_some();
+    let mut cmd = if let Some(mut namespace) = namespace {
+        namespace.arg("python3");
+        namespace
+    } else {
+        Command::new("python3")
+    };
+    let mut client = cmd
         .args(["-c", client_py])
         .arg(e.dir.join("s"))
         .args([
@@ -1161,16 +1222,36 @@ os._exit(0)
             e.dir.join("sigterm").to_str().unwrap(),
             ready.to_str().unwrap(),
         ])
+        .arg(if with_start { "1" } else { "0" })
+        .arg(if foreign { "1" } else { "0" })
+        .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    until(30, "the client's command starts", || ready.exists());
+    let mut bystander = foreign.then(|| {
+        until(10, "the foreign client has its grant", || {
+            e.dir.join("command-grant").exists()
+        });
+        let child = Command::new("python3")
+            .args(["-c", SIGTERM_PROBE_PY])
+            .arg(e.dir.join("sigterm"))
+            .arg(&ready)
+            .spawn()
+            .unwrap();
+        until(10, "the bystander is ready", || ready.exists());
+        writeln!(client.stdin.as_mut().unwrap(), "{}", child.id()).unwrap();
+        child
+    });
+    until(30, "the helper sends the PGID", || {
+        e.dir.join("command-sent").exists()
+    });
     until(30, "the server reclaims the grant", || {
         e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
     });
-    assert!(client.wait().unwrap().success()); // reaped only now
     let command: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
-    assert!(
-        sigterm_pending(&e, command),
-        "the server left the dead client's command running"
-    );
+    let signalled = sigterm_pending(e, command);
+    if let Some(child) = &mut bystander {
+        child.wait().unwrap();
+    }
+    assert!(client.wait().unwrap().success()); // reaped only now
+    signalled
 }
