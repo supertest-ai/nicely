@@ -374,13 +374,17 @@ one-line error (exiting `76`) if the server speaks another protocol.
     macOS background/maintenance QoS and active `--unmeasured` booked cores), both minus `--baseline`.
     Older servers omit `cpus_competing`; read `cpus_outside` as a fallback.
   - `cores_busy_peak`: the host's highest busy-core reading since the server started.
-  - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ceiling_cgroup`, `mem_ceiling_mb`,
+  - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb`,
+    `mem_ceiling_cgroup`, `mem_ceiling_mb`,
     `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`, `daemon_anon_mb`,
     `mem_pressure`, `mem_backstop`: host memory budget (on macOS, stays at the full default while no
     container-memory task is booked and switches to `⌊75% × (physical RAM − container_vm_mem_mb)⌋`
     while one is booked unless `--mem-budget` was explicit), host reservations (client plus
     host-booked container memory on Linux; client-only on macOS), available RAM (capped by any Linux
-    ancestor cgroup v2 `memory.max`), optional Linux ceiling cgroup path and live limit in MB,
+    ancestor cgroup v2 `memory.max`), optional Linux sum of running tasks' non-reclaimable slice
+    memory in MB (`memory.stat`, also in `/v1/status` and `sample` events; `0` when idle with the
+    memory controller delegated; omitted on macOS, without delegation, or while any running task
+    is unsliced), optional Linux ceiling cgroup path and live limit in MB,
     optional macOS Docker VM budget, VM reserved memory, and VM total RAM in MB (omitted until a
     `--container-mem` task activates the probe and while Docker is off; also included in
     `nicely status` text and `/v1/status`), optional Linux non-reclaimable daemon anonymous memory
@@ -396,7 +400,10 @@ one-line error (exiting `76`) if the server speaks another protocol.
   - Per running task, from the server's existing samples: `cores` (mean cores so far),
     `cores_now` (cores between the last two samples), `cores_peak` (highest sample-to-sample rate
     this run, at the sampling interval, so it can read below the 1 s `peak_mc` in events),
-    `current_mb` (memory now, beside `peak_mb`), `unmeasured` (an `--unmeasured` stand-in whose
+    `current_mb` (memory now, beside `peak_mb`), optional Linux cgroup slice non-reclaimable memory
+    `slice_nonreclaimable_current_mb` and `slice_nonreclaimable_peak_mb` (`memory.stat`, excluding
+    reclaimable page cache and `slab_reclaimable`; excludes embedded BuildKit build steps, which run
+    outside the slice; omitted on macOS, unsliced runs, or when unavailable), `unmeasured` (an `--unmeasured` stand-in whose
     real work is in the Docker daemon), and, on Linux when daemon cgroups are observed,
     `daemon_current_mb` / `daemon_peak_mb` (`memory.current` growth since the task started) and
     `daemon_anon_current_mb` / `daemon_anon_peak_mb` (non-reclaimable `memory.stat` `anon` growth
@@ -668,10 +675,11 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
   minute had `queued > 0`; `any running` if mean `running > 0` or any non-nested `task` overlapped
   the minute). Nested tasks (`"parent"` set) are excluded so they are not double-counted against
   their parent's grant.
-- **In-slice and real memory:** when `sample` records carry measured `mem_ours_mb` (optional, not
-  yet emitted by `nicely serve`) or `daemon_anon_mb` (emitted on Linux when a daemon cgroup is
+- **In-slice and real memory:** when `sample` records carry measured `mem_ours_nonreclaimable_mb`
+  (emitted on Linux when the memory controller is delegated, `0` when idle; falling back to
+  optional `mem_ours_mb` when present) or `daemon_anon_mb` (emitted on Linux when a daemon cgroup is
   readable; falling back to optional `daemon_mem_mb` when present), `nicely report` uses them;
-  when `mem_ours_mb` is absent, in-slice memory falls back to the sum of overlapping tasks'
+  when both in-slice fields are absent, in-slice memory falls back to the sum of overlapping tasks'
   `peak_mb` (an upper bound, marked `"memory_source": "peak_sum_fallback"` in `--json`).
 - **Unreadable lines:** malformed or truncated JSON lines (for example after a crash) are skipped
   rather than aborting the report; a nonzero count is reported on stderr and in `--json`
