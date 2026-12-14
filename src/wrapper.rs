@@ -458,10 +458,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // A nested task stays in its parent's scope: a scope of its own would be a sibling, and its
     // memory would escape the parent's measurement and MemoryMax. Its own cap is then the watchdog's.
     let nested = std::env::var_os("NICELY_PARENT").is_some();
-    let scoped = cfg!(target_os = "linux")
-        && !nested
-        && std::env::var("NICELY_CGROUP").as_deref() != Ok("0")
-        && on_path("systemd-run");
+    let top_level_linux = cfg!(target_os = "linux") && !nested;
+    // Why a top-level Linux task can't have a scope though nothing turned scopes off.
+    let no_scope = (top_level_linux && !cgroup_off())
+        .then(no_user_manager)
+        .flatten();
+    let scoped = top_level_linux && !cgroup_off() && no_scope.is_none();
+    // No cgroup of its own or its parent's: the kernel doesn't hold it to its grant.
+    let unscoped = top_level_linux && !scoped;
 
     // Nested: ask the wrapper we run under; otherwise the server.
     let target = std::env::var_os("NICELY_PARENT").map_or_else(sock_path, PathBuf::from);
@@ -526,7 +530,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{} task_id={task_id}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -554,6 +558,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     String::new()
                 },
                 if unmeasured { " unmeasured=1" } else { "" },
+                if unscoped { " unscoped=1" } else { "" },
                 std::env::var("T3CODE_THREAD_ID")
                     .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
             );
@@ -907,6 +912,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             });
         }
     };
+    if let Some(why) = &no_scope {
+        eprintln!(
+            "nicely: {why}: running without a systemd scope, so the kernel won't hold this task to \
+             its grant (NICELY_CGROUP=0 runs so without this warning)"
+        );
+    }
     let reaped_before = reaped_peak_mb();
     let reaped_cpu_before = reaped_cpu_ms();
     let run_start_wall_ms = now_ms() as u64;
@@ -2532,10 +2543,23 @@ fn oom_killed(unit: &str) -> bool {
 /// Start the server in a systemd user scope: Linux with a user manager (its bus is there), unless
 /// NICELY_CGROUP=0 turns systemd off.
 fn server_scope() -> bool {
-    cfg!(target_os = "linux")
-        && std::env::var("NICELY_CGROUP").as_deref() != Ok("0")
-        && on_path("systemd-run")
-        && Path::new(user_bus().trim_start_matches("unix:path=")).exists()
+    cfg!(target_os = "linux") && !cgroup_off() && no_user_manager().is_none()
+}
+
+/// NICELY_CGROUP=0: systemd scopes turned off on purpose.
+fn cgroup_off() -> bool {
+    std::env::var("NICELY_CGROUP").as_deref() == Ok("0")
+}
+
+/// Why systemd can't give this user a scope, `None` when it can: `systemd-run` on PATH and the
+/// user bus at its standard place.
+fn no_user_manager() -> Option<String> {
+    if !on_path("systemd-run") {
+        return Some("systemd-run is not on PATH".into());
+    }
+    let bus = user_bus();
+    let path = bus.trim_start_matches("unix:path=");
+    (!Path::new(path).exists()).then(|| format!("no systemd user bus at {path}"))
 }
 
 /// systemd-run / systemctl need the user bus at its standard place, whatever the caller's

@@ -188,6 +188,10 @@ pub struct WantFrame {
     /// True when the task ran with `--unmeasured` (`unmeasured=1` additive wire key).
     #[serde(default)]
     pub unmeasured: bool,
+    /// True when a top-level Linux task runs without a systemd scope, so no cgroup holds it to its
+    /// grant (`unscoped=1` additive wire key).
+    #[serde(default)]
+    pub unscoped: bool,
     /// Original arrival (epoch ms) of a queued task re-asking after its server went away
     /// (`arrived_ms=` additive wire key). The engine honours it only from before its own start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,6 +551,7 @@ pub fn parse_client_line(
             let mut container_mem_mb = 0usize;
             let mut container_mem_per_worker_mb = 0usize;
             let mut unmeasured = false;
+            let mut unscoped = false;
             let mut arrived_ms = None;
 
             for (k, v) in rest.iter().skip(2).filter_map(|f| f.split_once('=')) {
@@ -567,6 +572,7 @@ pub fn parse_client_line(
                     "cmem" => container_mem_mb = v.parse().unwrap_or(0),
                     "cmem_pw" => container_mem_per_worker_mb = v.parse().unwrap_or(0),
                     "unmeasured" => unmeasured = v == "1",
+                    "unscoped" => unscoped = v == "1",
                     "arrived_ms" => arrived_ms = v.parse().ok(),
                     _ => {}
                 }
@@ -616,6 +622,7 @@ pub fn parse_client_line(
                         container_mem_mb,
                         container_mem_per_worker_mb,
                         unmeasured,
+                        unscoped,
                         arrived_ms,
                     }))
                 }

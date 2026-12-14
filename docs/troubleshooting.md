@@ -308,7 +308,9 @@ saturated or under CPU pressure (gate in [how-it-works](how-it-works.md#4-machin
 `nicely` uses `systemd-run --user --scope` on Linux when `systemd-run` is on `PATH` and the user bus
 at `/run/user/<uid>/bus` exists.
 
-- In containers or headless sessions without a systemd user manager, set `NICELY_CGROUP=0` (tasks
-  fall back to the 200 ms memory watchdog, and auto-started servers run directly).
+- In containers or headless sessions without a systemd user manager, tasks run without a scope
+  (the 200 ms memory watchdog still applies when memory is declared) and each prints one warning
+  naming what's missing; auto-started servers run directly. Set `NICELY_CGROUP=0` to run so
+  without the warning. `nicely status --json` marks such tasks `unscoped`.
 - If you want worker counts governed without a hard kernel `CPUQuota` ceiling, set
   `NICELY_CPU_LIMIT=none`.

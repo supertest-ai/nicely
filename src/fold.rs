@@ -930,6 +930,7 @@ mod tests {
             est_ms: 0,
             est_mem_mb: None,
             enforce: None,
+            unscoped: false,
             ran: true,
             width: Some(4),
             mem_mb: Some(4096),
