@@ -1916,3 +1916,158 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
         "{rep_in}"
     );
 }
+
+/// `nicely ARGS` run as this user in a mount namespace where this user's systemd bus is hidden,
+/// as in a container or a headless session without a user manager. `None` when `sudo -n
+/// unshare` is unavailable (required in CI).
+#[cfg(target_os = "linux")]
+fn nicely_without_user_bus(e: &Env, args: &[&str]) -> Option<std::process::Output> {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let env = [
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("NICELY", "1".into()),
+        ("XDG_CONFIG_HOME", "/nonexistent".into()),
+        ("NICELY_SOCK", e.dir.join("s").display().to_string()),
+        ("XDG_RUNTIME_DIR", e.dir.display().to_string()),
+        ("XDG_STATE_HOME", e.dir.display().to_string()),
+        ("NICELY_TEST_MACHINE", MACHINE.into()),
+    ];
+    let out = Command::new("sudo")
+        .args(["-n", "unshare", "--mount", "sh", "-c"])
+        .arg(r#"mount -t tmpfs tmpfs "$0" && exec "$@""#)
+        .arg(format!("/run/user/{uid}"))
+        .args([
+            "setpriv",
+            &format!("--reuid={uid}"),
+            &format!("--regid={gid}"),
+        ])
+        .args(["--clear-groups", "--", "env", "-i"])
+        .args(env.iter().map(|(k, v)| format!("{k}={v}")))
+        .arg(NICELY)
+        .args(args)
+        .current_dir(&e.dir)
+        .output()
+        .unwrap();
+    // `sudo` or `unshare` itself refused: nothing of nicely's ran.
+    if !e.dir.join("ran").exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must run it: `sudo -n unshare --mount` failed: {out:?}"
+        );
+        return None;
+    }
+    Some(out)
+}
+
+/// A request's stderr lines.
+#[cfg(target_os = "linux")]
+fn stderr_lines(out: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
+    // Without a systemd user manager the kernel can't hold a task to its grant. The task still
+    // asks the server and runs at its grant, warns once (unless NICELY_CGROUP=0 asked for this),
+    // and shows as unscoped while it runs and in its record.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let e = Env::new("unscoped", &["--pool", "4", "--status-http", &addr]);
+    fn run(key: &str) -> [&str; 8] {
+        ["--cpus", "1", "--key", key, "--", "sh", "-c", "touch ran"]
+    }
+
+    // 1. No systemd-run on PATH.
+    let bin = e.dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/touch", bin.join("touch")).unwrap();
+    let out = e
+        .nicely(&run("no-systemd-run"))
+        .env("NICELY_CGROUP", "1")
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stderr_lines(&out).len(), 1, "one warning: {out:?}");
+    assert_eq!(e.task("no-systemd-run")["unscoped"], true);
+
+    // 2. systemd-run, but no user bus.
+    let _ = fs::remove_file(e.dir.join("ran"));
+    if let Some(out) = nicely_without_user_bus(&e, &run("no-user-bus")) {
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(stderr_lines(&out).len(), 1, "one warning: {out:?}");
+        assert_eq!(e.task("no-user-bus")["unscoped"], true);
+    } else {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED the no-user-bus case: `sudo -n unshare --mount` is unavailable"
+        );
+    }
+
+    // 3. NICELY_CGROUP=0 asks for it: no warning, still marked, here while it runs too.
+    let go = e.dir.join("go");
+    let held = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            "cgroup-off",
+            "--",
+            "sh",
+            "-c",
+            "while [ ! -e go ]; do sleep 0.02; done",
+        ])
+        .env("NICELY_CGROUP", "0")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    until(20, "cgroup-off runs", || {
+        e.status()["running"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|t| t["task"] == "cgroup-off"))
+    });
+    let running = e.status()["running"].as_array().unwrap().clone();
+    let t = running.iter().find(|t| t["task"] == "cgroup-off").unwrap();
+    assert_eq!(t["unscoped"], true, "{t}");
+    let http = http_status(&addr);
+    assert_eq!(http["running_unscoped"], 1, "{http}");
+    fs::write(&go, "").unwrap();
+    let out = held.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(stderr_lines(&out).is_empty(), "no warning: {out:?}");
+    assert_eq!(e.task("cgroup-off")["unscoped"], true);
+
+    // 4. With a user manager the task has its scope and isn't marked.
+    let uid = unsafe { libc::getuid() };
+    if std::path::Path::new(&format!("/run/user/{uid}/bus")).exists() {
+        let out = e
+            .nicely(&run("scoped"))
+            .env("NICELY_CGROUP", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(e.task("scoped").get("unscoped").is_none());
+    }
+}
+
+/// `GET /v1/status` from a server's `--status-http` listener.
+#[cfg(target_os = "linux")]
+fn http_status(addr: &str) -> serde_json::Value {
+    use std::io::Read;
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /v1/status HTTP/1.0\r\n\r\n").unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let body = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    serde_json::from_str(body).unwrap_or_default()
+}
