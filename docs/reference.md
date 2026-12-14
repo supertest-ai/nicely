@@ -374,7 +374,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
     queued #1 api:test 4 cpu / 1.2G waited 12s, blocked by cpu: needs 4 CPUs, 2 free; starts ~1m15s
   ```
 
-- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 1`). Key fields:
+- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 2`). Key fields:
   - `governing`: `{"on": true|false, "from": "env"|"config"|"default"}` — computed by the caller
     (not the server) for the current shell.
   - `args_source`: where `nicely serve` got its arguments (`"config"`, `"env_fallback"`,
@@ -410,7 +410,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
   - `head`, `runs`, `running`, `queue`: current queue head reservation, per-run summaries, running
     tasks (carrying `task_id` when sent by the wrapper), and queued tasks with `task_id`, `blocked`
     (`cpu`, `cpu_feedback`, `mem`, `container_mem`, `reservation`, `backstop`, `priority`), `why`,
-    `start_in_s`, and `start_at_least`.
+    `start_in_s`, and `start_at_least`. Task `pid` and `pgid` use host IDs as seen by the server.
   - Per running task, from the server's existing samples: `cores` (mean cores so far),
     `cores_now` (cores between the last two samples), `cores_peak` (highest sample-to-sample rate
     this run, at the sampling interval, so it can read below the 1 s `peak_mc` in events),

@@ -294,12 +294,14 @@ pub fn proc_key_of(pid: i32) -> Option<ProcKey> {
 /// as is. A client that has exited (killed just after it wrote `PGID`; gone, or a zombie whose
 /// children were reparented) can't be asked for its children: in this server's own namespace its
 /// numbers are host numbers, so the group leader with that pid and the start time it reported is
-/// taken as its child's; in another namespace the group is dropped (a sliced task's slice is still
-/// reaped). `None` when no such group is found. Reads only the client's children while it lives:
-/// it runs on a connection's reader.
+/// taken as its child's. A legacy report without a start time needs explicit confirmation that the
+/// peer shares the server's pid namespace. In another namespace the group is dropped (a sliced
+/// task's slice is still reaped). `None` when no such group is found. Reads only the client's
+/// children while it lives: it runs on a connection's reader.
 pub fn own_child_group_leader(
     peer: ProcKey,
     peer_depth: Option<usize>,
+    peer_in_server_pid_ns: bool,
     reported: i32,
     reported_start: Option<u64>,
 ) -> Option<ProcKey> {
@@ -317,13 +319,15 @@ pub fn own_child_group_leader(
         return Some(child);
     }
     // Checked after the children: it may have died while they were read.
-    if !exited(peer) || peer_depth != Some(1) {
+    if !exited(peer)
+        || peer_depth != Some(1)
+        || (reported_start.is_none() && !peer_in_server_pid_ns)
+    {
         return None;
     }
-    let start = reported_start?;
     proc_key_of(reported).filter(|k| {
-        k.start_time == start
-            && start >= peer.start_time
+        reported_start.is_none_or(|start| k.start_time == start)
+            && k.start_time >= peer.start_time
             && parent_and_group(reported).is_some_and(|(_, pgid)| pgid == reported)
     })
 }
@@ -361,6 +365,24 @@ fn exited(key: ProcKey) -> bool {
 /// How deep `pid` sits below the pid namespace of this server's `/proc` (1: the same namespace).
 pub fn pid_ns_depth(pid: i32) -> Option<usize> {
     Some(ns_pids(pid).len()).filter(|&d| d > 0)
+}
+
+pub fn in_server_pid_namespace(peer: ProcKey) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::fs::metadata;
+        use std::os::unix::fs::MetadataExt;
+        metadata(format!("/proc/{}/ns/pid", peer.pid))
+            .ok()
+            .zip(metadata("/proc/self/ns/pid").ok())
+            .is_some_and(|(peer_ns, own_ns)| peer_ns.ino() == own_ns.ino())
+            && proc_key_of(peer.pid) == Some(peer)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = peer;
+        true
+    }
 }
 
 /// Host pids that may be `parent`'s child known in its namespace as `reported`.

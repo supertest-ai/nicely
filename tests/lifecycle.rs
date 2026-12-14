@@ -1053,7 +1053,7 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
 /// a SIGTERM is pending (`pending` or `none`).
 const SIGTERM_PROBE_PY: &str = r#"
 import os, signal, sys, time
-os.setpgrp()
+os.setsid()
 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
 def report(*_):
     with open(sys.argv[1] + ".tmp", "w") as f:
@@ -1136,16 +1136,9 @@ fn a_legacy_pgid_from_a_dead_pid_namespace_client_does_not_signal_a_host_group()
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let namespace = || {
         let mut cmd = Command::new("sudo");
-        cmd.args([
-            "-n",
-            "unshare",
-            "--pid",
-            "--fork",
-            "--mount-proc",
-            "setpriv",
-        ])
-        .args([format!("--reuid={uid}"), format!("--regid={gid}")])
-        .args(["--clear-groups", "--"]);
+        cmd.args(["-n", "unshare", "--pid", "--fork", "setpriv"])
+            .args([format!("--reuid={uid}"), format!("--regid={gid}")])
+            .args(["--clear-groups", "--"]);
         cmd
     };
     let available = namespace()
