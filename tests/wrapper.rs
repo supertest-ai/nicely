@@ -4417,12 +4417,20 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
     if !pid_namespaces_available(test) {
         return;
     }
+    let uid = unsafe { libc::getuid() };
+    if !Path::new(&format!("/run/user/{uid}/bus")).exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{test}: CI requires a systemd user bus"
+        );
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "SKIPPED {test}: no systemd user bus");
+        return;
+    }
     let e = Env::new(
         "pidns",
         &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
     );
-    let uid = unsafe { libc::getuid() };
-    let user_manager = Path::new(&format!("/run/user/{uid}/bus")).exists();
     let a = wrapper_in_pid_namespace(&e, "a");
     wait_for(&e.dir.join("slice-a"));
     let b = wrapper_in_pid_namespace(&e, "b");
@@ -4451,12 +4459,10 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
             Some(pid),
             "task {tag}'s pgid"
         );
-        if user_manager {
-            assert_eq!(
-                e.read(&format!("slice-{tag}")),
-                format!("nicely_{pid}.slice")
-            );
-        }
+        assert_eq!(
+            e.read(&format!("slice-{tag}")),
+            format!("nicely_{pid}.slice")
+        );
     }
     // B starting left A's task alone.
     task("a");
