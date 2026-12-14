@@ -1038,45 +1038,21 @@ pub(crate) fn parse_cgroup_nonreclaimable_bytes(stat_text: &str) -> Option<u64> 
     let mut sock: u64 = 0;
 
     for line in stat_text.lines() {
-        let Some((key, rest)) = line.trim().split_once(|c: char| c.is_ascii_whitespace()) else {
+        let mut parts = line.split_whitespace();
+        let (Some(key), Some(val), None) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
-        let val = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if val.bytes().any(|b| b.is_ascii_whitespace()) {
+        let Ok(b) = val.parse::<u64>() else {
             continue;
-        }
+        };
         match key {
-            "anon" => {
-                if let Ok(b) = val.parse::<u64>() {
-                    anon = Some(b);
-                }
-            }
-            "shmem" => {
-                if let Ok(b) = val.parse::<u64>() {
-                    shmem = b;
-                }
-            }
-            "kernel" => {
-                if let Ok(b) = val.parse::<u64>() {
-                    kernel = Some(b);
-                }
-            }
-            "slab_reclaimable" => {
-                if let Ok(b) = val.parse::<u64>() {
-                    slab_reclaimable = b;
-                }
-            }
+            "anon" => anon = Some(b),
+            "shmem" => shmem = b,
+            "kernel" => kernel = Some(b),
+            "slab_reclaimable" => slab_reclaimable = b,
             "slab_unreclaimable" | "kernel_stack" | "pagetables" | "sec_pagetables" | "percpu"
-            | "vmalloc" => {
-                if let Ok(b) = val.parse::<u64>() {
-                    kernel_explicit = kernel_explicit.saturating_add(b);
-                }
-            }
-            "sock" => {
-                if let Ok(b) = val.parse::<u64>() {
-                    sock = b;
-                }
-            }
+            | "vmalloc" => kernel_explicit = kernel_explicit.saturating_add(b),
+            "sock" => sock = b,
             _ => {}
         }
     }
@@ -1106,9 +1082,6 @@ fn read_cgroup_nonreclaimable_bytes(dir: &Path) -> Option<u64> {
 /// memory controller not delegated), returns `None` cleanly.
 #[cfg(any(target_os = "linux", test))]
 fn read_task_own_nonreclaimable_bytes(slice_dir: &Path, wrapper_pid: i32) -> Option<u64> {
-    if wrapper_pid <= 0 {
-        return None;
-    }
     if let Some(bytes) = read_cgroup_nonreclaimable_bytes(slice_dir) {
         return Some(bytes);
     }
