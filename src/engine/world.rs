@@ -593,6 +593,10 @@ pub struct MachineFacts {
     pub yielding_cores: f64,
     pub outside_ema: f64,
     pub competing_ema: f64,
+    /// Cores that active `--unmeasured` bookings subtracted from outside load on the last
+    /// accepted sample (#164). Telemetry only: feedback uses its own local value.
+    #[serde(default)]
+    pub unmeasured_credit_cores: f64,
     pub mem_avail_mb: usize,
     /// Sum of running tasks' non-reclaimable Linux cgroup slice memory (MB, from `memory.stat`),
     /// when at least one running task reported a readable slice. Telemetry only.
@@ -622,6 +626,7 @@ impl MachineFacts {
             yielding_cores: 0.0,
             outside_ema: 0.0,
             competing_ema: 0.0,
+            unmeasured_credit_cores: 0.0,
             mem_avail_mb: mem_budget_mb,
             mem_ours_nonreclaimable_mb: None,
             mem_ceiling_mb: None,
@@ -1810,6 +1815,7 @@ impl WorldState {
         );
         self.machine.ours_cores = ours;
         self.machine.yielding_cores = yielding;
+        self.machine.unmeasured_credit_cores = unmeasured_credit;
         self.machine.outside_ema += self.ctl.ema_alpha
             * ((outside - self.ctl.baseline).max(0.0) - self.machine.outside_ema);
         let prev_host_budget = self.host_mem_budget_mb();

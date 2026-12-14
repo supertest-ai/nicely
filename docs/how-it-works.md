@@ -432,7 +432,8 @@ must neither starve forever nor silently block the whole queue from the moment i
     booked CPUs (minus the thin wrapper's own measured CPU already included in `cores_ours`) from
     `competing`. Daemon CPU within booked cores leaves `cpus_pool` unchanged, while daemon bursts
     above booked cores still feed `competing` and shrink `cpus_pool`; raw `cores_outside` and
-    `cpus_outside` telemetry remain unchanged.
+    `cpus_outside` telemetry remain unchanged. Each `sample` event logs the credit as
+    `unmeasured_credit`.
     The utilization/PSI gate above reads busy cores before this credit, so daemon work inside
     booked cores still counts toward opening the gate; the credit only lowers what is fed once
     the gate is open.

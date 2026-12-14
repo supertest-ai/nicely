@@ -305,6 +305,10 @@ pub struct SampleRecord {
     pub cores_yielding: f64,
     #[serde(default)]
     pub cores_competing_ema: f64,
+    /// Cores that active `--unmeasured` bookings subtracted from `cores_outside` before it fed
+    /// the feedback controller (#164). Telemetry only; absent from older servers' logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured_credit: Option<f64>,
     #[serde(default)]
     pub mem_budget_mb: usize,
     /// Unadjusted base host memory budget (`config.mem_budget_mb`), emitted only when a container
@@ -722,6 +726,7 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         cores_outside: (w.machine.busy_cores - w.machine.ours_cores).max(0.0),
         cores_yielding: w.machine.yielding_cores,
         cores_competing_ema: w.machine.competing_ema,
+        unmeasured_credit: Some(w.machine.unmeasured_credit_cores),
         mem_budget_mb: w.host_mem_budget_mb(),
         mem_budget_base_mb: w
             .machine
