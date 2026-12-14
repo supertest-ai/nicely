@@ -24,8 +24,9 @@ pub struct Snapshot {
     #[serde(rename = "cpus_outside", default)]
     pub outside: f64,
     /// The part of `cpus_outside` that competes for CPU (smoothed): on macOS, less the outside
-    /// work at background or maintenance QoS. The feedback loop sizes the pool by it. Read it
-    /// with `competing()`: absent from an older server, whose pool was sized by all outside load.
+    /// work at background or maintenance QoS, gated by host saturation or CPU PSI (see
+    /// docs/how-it-works.md). The feedback loop sizes the pool by it. Read it with `competing()`: absent from an older server, whose pool was sized by all
+    /// outside load.
     #[serde(
         rename = "cpus_competing",
         default,
