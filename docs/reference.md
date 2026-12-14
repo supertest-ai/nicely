@@ -55,6 +55,10 @@ daemon_cgroups = ["system.slice/docker.service", "system.slice/containerd.servic
    whitespace and used as a fallback.
 3. Otherwise, `nicely serve` starts with its built-in defaults (`--sched group --feedback --idle-exit 600`).
 
+Each server start records the winner as `args_source` (`config`, `env_fallback`, `built_in`, or
+`explicit_argv` for a `nicely serve` run by hand) and ends its `nicely: serving ...` stderr line
+(in `serve.log` for an auto-started server) with `args "<argv>" from <args_source>`.
+
 **Oversize run-alone grace (`alone_grace_s`):**
 
 1. `--alone-grace SECS` on `nicely serve`, if passed.
@@ -285,7 +289,7 @@ nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-
 |---|---|---|
 | `--pool N` | Available CPUs | Nominal CPU pool size (must be `>= 1`). |
 | `--reserve R` | `max(pool / 8, 1)` | Extra credit CPUs that `interactive` tasks can borrow above the pool. |
-| `--feedback` | On | Dynamically shrink the governed CPU pool when outside processes compete for CPU (never below half the nominal pool). Accepted explicitly for compatibility and to override an earlier `--no-feedback`. |
+| `--feedback` | On | Dynamically shrink the governed CPU pool when outside processes compete for CPU while the host is saturated or under CPU pressure (never below half the nominal pool; gate in [how-it-works](how-it-works.md#4-machine-backstops)). Accepted explicitly for compatibility and to override an earlier `--no-feedback`. |
 | `--no-feedback` | Off | Disable CPU feedback pool shrinking. Cannot be combined with `--queue-aware-growth` or `--baseline` (exits `64`). |
 | `--queue-aware-growth` | Off | With feedback on (rejected with `--no-feedback`), add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
 | `--baseline B` | `0.0` | Competing outside cores ignored by CPU feedback as idle machine noise (rejected with `--no-feedback`). Measure with `nicely sample`. |
@@ -699,6 +703,9 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
   plus `mem_avail` GiB and sampled `daemon mem` GiB), queue wait-cause share over queued
   task-minutes, the share of queued minutes with both `cpu_busy < 0.75` and `mem_real < 0.75`, and
   the ten worst UTC hours ranked by `sum(queued * min(1 - cpu_busy, 1 - mem_real))`.
+- **Server starts:** `server_start` records in the window are counted by `args_source`
+  (`unknown` for servers older than 0.10.0), printed as one `server starts by args source` line
+  and in `--json` as `"server_starts"`.
 
 ## Exit codes
 

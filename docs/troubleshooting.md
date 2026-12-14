@@ -287,7 +287,8 @@ configuration and how the session is launched if the profile has no effect.
 ### The CPU pool shrank unexpectedly (`competing load`)
 
 CPU feedback is enabled by default (`--no-feedback` disables it) and shrinks the governed pool to
-share the machine with outside work (never below half the nominal cores).
+share the machine with outside work (never below half the nominal cores), only while the host is
+saturated or under CPU pressure (gate in [how-it-works](how-it-works.md#4-machine-backstops)).
 
 1. Check `nicely status --brief` or `nicely status --json` (`cpus_pool`, `cpus_nominal`,
    `cpus_outside`, `cpus_competing`).
