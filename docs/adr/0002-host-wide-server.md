@@ -204,8 +204,8 @@ longer creates FIFOs.
 The server never stops another user's slice, because it has no route to their bus. After a cgroup
 kill, the slice is empty, and an empty slice costs nothing.
 
-Each wrapper holds an `flock` on `$XDG_RUNTIME_DIR/nicely/<slice>.lock` from creating its slice
-until tearing it down. The lock is file-based, so it works across pid namespaces.
+Each wrapper takes an `flock` on `$XDG_RUNTIME_DIR/nicely/<slice>.lock` before it creates its
+slice, and holds it until it has torn the slice down. The lock is file-based, so it works across pid namespaces.
 
 At start, each wrapper sweeps its own uid's `nicely` slices. For each slice, it:
 1. tries the slice's lock without blocking;
@@ -300,7 +300,7 @@ the cgroup limits:
 
 This is delivered by the pid-namespace stream. When cgroup enforcement is unavailable (no
 `systemd-run`, no reachable bus, or `NICELY_CGROUP=0`), the wrapper still asks and honours its
-grant. It prints one warning and is marked `unenforced` in status and in the event record.
+grant. It prints one warning and is marked `unscoped` in status and in the event record.
 
 ### 10. Host load and placement
 
@@ -335,7 +335,9 @@ The service runs a binary at a system path that every user can read. The existin
   server before retrying. Both modes have a minimum `nicely run` client version.
 - **Each release bumps `PROTOCOL` if it changes frames,** rather than bumping once for the whole
   design: the descriptor passing, the kill-handle frame and the client-created FIFO each bump it.
-  `ATTACH` is the one exception, frozen across versions (section 8). Both modes take the same path,
+  The frames after `GRANT`, including `ATTACH` and the kill-handle frame, are the exception
+  (section 8). The kill-handle frame bumps `PROTOCOL` once, when it is introduced, and is frozen
+  from then on. Both modes take the same path,
   with no legacy server-created FIFO left behind.
 - **Each version gets its own path.** Hand-off checks the binary's device and inode and exits 70 on
   a mismatch, so replacing the binary in place would fail every wrapper until the service
@@ -377,7 +379,7 @@ nicely ships the mechanism. The host's configuration management provides:
   - `/etc/nicely`;
   - the versioned binary path;
   - the user's own `/run/user/<uid>`, for the bus and the slice locks. The two failures look different:
-  - a blocked bus makes tasks run `unenforced`, which shows in status;
+  - a blocked bus makes tasks run `unscoped`, which shows in status;
   - a blocked socket makes tasks run ungoverned and invisible to the server, with only a stderr
     warning in the agent's log.
   
@@ -397,7 +399,7 @@ Small, independently reviewed PRs. The order is a dependency, not a preference.
    - host pids and pgids from the kernel;
    - collision-free slice names;
    - start-time checks on every kill;
-   - loud `unenforced` runs.
+   - loud `unscoped` runs.
 1. **System mode plumbing:**
    - `/etc/nicely/config.toml` precedence, including over `NICELY_SOCK` and `NICELY_SUPERVISED`;
    - the socket path and group permissions on the runtime directory;
@@ -449,8 +451,8 @@ job. They cover:
 - Orphan kills become stronger than today's process-group kill: they reach escaped children and
   containers in the slice.
 - New protocol surface: descriptor passing on `REQ`, the kill-handle frame and `ATTACH`. Hand-off
-  keeps the first two free of compatibility code. `ATTACH` is the one deliberately frozen
-  cross-version contract.
+  keeps descriptor passing on `REQ` free of compatibility code. `ATTACH` and the other frames after
+  `GRANT` are the deliberately frozen cross-version contract.
   Each addition is checked against the kernel, and none replaces the held-open socket as the
   liveness signal.
 - nicely becomes a boundary between colleagues, though not a hard security boundary. The README
