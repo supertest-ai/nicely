@@ -9599,3 +9599,95 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
     assert_eq!(s.world.total_root_charge_mc(), 2_000);
     s.world.check_invariants().unwrap();
 }
+
+#[test]
+fn sample_record_carries_the_unmeasured_credit_applied_and_the_status_competing_value() {
+    // PSI holds the feedback gate open, so the value fed to the controller is
+    // `outside - yielding - credit` and the logged credit must be exactly what was subtracted.
+    use crate::engine::effect::build_http_status;
+    let mut cfg = EngineConfig::new(16, 16_000);
+    cfg.feedback = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let mut frame = want_frame(4, 4, PriorityClass::Gate, None);
+    if let ClientFrame::Want(w) = &mut frame {
+        w.unmeasured = true;
+    }
+    assert_eq!(
+        granted_conns(&request_at(&mut s, &mut seq, 100, ConnId(1), frame)),
+        vec![ConnId(1)]
+    );
+    let tid = *s.world.tasks.keys().next().unwrap();
+
+    let mut samples = 0;
+    for i in 1..=25u64 {
+        let effects = feed_machine_sample_psi_at(
+            &mut s,
+            &mut seq,
+            i * 1_000,
+            10_000,
+            100,
+            300,
+            vec![crate::engine::wire::RootUsage {
+                id: OwnerId::Task(tid),
+                cpu_ms: 100,
+                rss_kb: 0,
+                slice_nonreclaimable_kb: None,
+                overlaps_surviving_root: false,
+            }],
+            OPEN_GATE,
+        );
+        let fed = s.world.ctl.recent.back().copied().unwrap();
+        let status = build_http_status(&s.world, "h");
+        for ef in &effects {
+            if let Effect::Record { record } = ef
+                && let EventRecord::Sample(sr) = record.as_ref()
+            {
+                samples += 1;
+                let credit = sr
+                    .unmeasured_credit
+                    .expect("unmeasured_credit on every sample");
+                assert!(credit > 0.0, "an --unmeasured booking must earn credit");
+                assert!(
+                    (sr.cores_outside - sr.cores_yielding - credit - fed).abs() < 1e-9,
+                    "credit {credit} must be what was subtracted from outside {} to feed {fed}",
+                    sr.cores_outside
+                );
+                assert_eq!(
+                    sr.cores_competing_ema.to_bits(),
+                    status.cpus_competing.to_bits(),
+                    "sample cores_competing_ema must be /v1/status cpus_competing on the same tick"
+                );
+            }
+        }
+    }
+    assert!(
+        samples >= 2,
+        "expected periodic sample records, got {samples}"
+    );
+
+    // Once the booking ends, samples report no credit.
+    finish_task_at(&mut s, &mut seq, 26_000, ConnId(1));
+    let effects = feed_machine_sample_psi_at(
+        &mut s,
+        &mut seq,
+        40_000,
+        10_000,
+        0,
+        300,
+        Vec::new(),
+        OPEN_GATE,
+    );
+    let sr = effects
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Record { record } => match record.as_ref() {
+                EventRecord::Sample(sr) => Some(sr.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("sample record after the booking ends");
+    assert_eq!(sr.unmeasured_credit, Some(0.0));
+    s.world.check_invariants().unwrap();
+}

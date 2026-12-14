@@ -1670,6 +1670,18 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
+    fn sample_line_from_an_older_server_parses_without_unmeasured_credit() {
+        let line = r#"{"t":1700000000000,"kind":"sample","cpus_nominal":8,"cpus_pool":8,"cores_busy":2.0,"cores_ours":1.0,"cores_outside":1.0,"cores_competing_ema":0.5,"mem_budget_mb":8000,"mem_avail_mb":6000,"mem_backstop":false,"load1":1.0,"pressure":"normal"}"#;
+        let EventRecord::Sample(sr) = serde_json::from_str::<EventRecord>(line).unwrap() else {
+            panic!("expected a sample record");
+        };
+        assert_eq!(sr.unmeasured_credit, None);
+        assert_eq!(sr.cores_competing_ema, 0.5);
+        let back = serde_json::to_value(EventRecord::Sample(sr)).unwrap();
+        assert!(back.get("unmeasured_credit").is_none(), "{back}");
+    }
+
+    #[test]
     fn build_http_status_summarizes_running_queued_wait_and_deduped_threads() {
         let mut cfg = EngineConfig::new(16, 24_000);
         cfg.pid = 4242;
