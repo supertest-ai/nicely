@@ -663,14 +663,15 @@ fn client_reader_thread(
             // The client's numbers may be another pid namespace's: only a group led by its own
             // child, found from the kernel, is kept, under its host pid and start time. Any other
             // is dropped, never signalled.
-            frame = match peer.and_then(|p| sampler::own_child_group_leader(p, peer_depth, pgid)) {
-                Some(leader) if leader_start_time.is_none_or(|st| st == leader.start_time) => {
-                    ClientFrame::Pgid {
-                        pgid: leader.pid,
-                        leader_start_time: Some(leader.start_time),
-                    }
-                }
-                _ => ClientFrame::Unknown,
+            let leader = peer.and_then(|p| {
+                sampler::own_child_group_leader(p, peer_depth, pgid, leader_start_time)
+            });
+            frame = match leader {
+                Some(leader) => ClientFrame::Pgid {
+                    pgid: leader.pid,
+                    leader_start_time: Some(leader.start_time),
+                },
+                None => ClientFrame::Unknown,
             };
         }
         if matches!(frame, ClientFrame::Watch | ClientFrame::ShutdownIfIdle) {
