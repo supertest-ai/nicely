@@ -1317,6 +1317,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                             rss_kb: 0,
                             slice_nonreclaimable_kb: None,
                             overlaps_surviving_root: false,
+                            scope: None,
                         },
                         RootUsage {
                             id: OwnerId::Task(TaskId(2)),
@@ -1324,6 +1325,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                             rss_kb: 0,
                             slice_nonreclaimable_kb: None,
                             overlaps_surviving_root: false,
+                            scope: None,
                         },
                     ],
                     mem_avail_mb: 16_000,

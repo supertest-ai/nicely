@@ -196,6 +196,9 @@ pub struct ServerStartRecord {
     /// `Some(true)` for `nicely serve --supervised`, which never idle-exits whatever `idle_exit_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervised: Option<bool>,
+    /// The effective `require_scope` (`false` from an older server).
+    #[serde(default)]
+    pub require_scope: bool,
     /// Error from binding `--status-http` when an unsupervised server kept governing without HTTP
     /// status (absent when `--status-http` wasn't requested or bound cleanly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -431,6 +434,12 @@ pub struct TaskRecord {
     /// local (not shipped by OTel).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unscoped: bool,
+    /// `require_scope`: it ran and ended without a sample seeing it in its scope.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_unconfirmed: bool,
+    /// `require_scope`: why the server killed it for running outside its scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_violation: Option<String>,
     #[serde(default)]
     pub ran: bool,
     #[serde(default)]
@@ -682,6 +691,10 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
         unscoped: t.want.unscoped,
+        scope_unconfirmed: w.config.require_scope
+            && t.start_mono_ms.is_some()
+            && !t.scope_confirmed,
+        scope_violation: t.scope_violation.clone(),
         ran: t.grant.is_some(),
         width: t.grant.map(|g| g.cpus),
         mem_mb: t.grant.map(|g| g.mem),
@@ -1059,6 +1072,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         mem_backstop: w.machine.mem_pressure,
         supervised: w.config.supervised,
         unscoped_total: w.unscoped_total,
+        require_scope: w.config.require_scope,
+        scope_unconfirmed_total: w.scope_unconfirmed_total,
         args_source: w.config.args_source.map(|s| s.as_str().to_string()),
         head,
         runs,
@@ -1137,6 +1152,8 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
             .filter(|t| t.grant.is_some() && t.want.unscoped)
             .count(),
         unscoped_total: w.unscoped_total,
+        require_scope: w.config.require_scope,
+        scope_unconfirmed_total: w.scope_unconfirmed_total,
         queued,
         queue_oldest_age_s: oldest_wait_ms as f64 / 1000.0,
         load1: finite(w.machine.load1),
@@ -1215,6 +1232,7 @@ pub fn project_effects(
                 feedback: w.config.feedback,
                 queue_aware_growth: w.config.queue_aware_growth.then_some(true),
                 supervised: w.config.supervised.then_some(true),
+                require_scope: w.config.require_scope,
                 status_http_error: w.config.status_http_error.clone(),
                 args_source: w.config.args_source.map(|s| s.as_str().to_string()),
                 reserve: w.config.reserve,
@@ -1470,8 +1488,12 @@ pub fn project_effects(
         });
     }
     for t in &delta.sealed_tasks {
+        let rec = build_task_record(w, t);
+        if rec.scope_unconfirmed {
+            w.scope_unconfirmed_total += 1;
+        }
         effects.push(Effect::Record {
-            record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
+            record: Box::new(EventRecord::Task(Box::new(rec))),
         });
         if let Some(g) = t.grant {
             let mut ev = serde_json::json!({
@@ -1844,6 +1866,8 @@ mod tests {
             legacy_children: BTreeMap::new(),
             local_queue: VecDeque::new(),
             orig_arrival_ms: None,
+            scope_confirmed: false,
+            scope_violation: None,
         };
 
         // Two running tasks (one with explicit thread, one inheriting from RunState).
@@ -2420,6 +2444,7 @@ mod tests {
                         rss_kb: 1_500 * 1024,
                         slice_nonreclaimable_kb: None,
                         overlaps_surviving_root: false,
+                        scope: None,
                     }],
                     mem_avail_mb: 12_000,
                     mem_ceiling_mb: None,
@@ -2467,6 +2492,7 @@ mod tests {
                         rss_kb: 420 * 1024,
                         slice_nonreclaimable_kb: None,
                         overlaps_surviving_root: false,
+                        scope: None,
                     }],
                     mem_avail_mb: 14_000,
                     mem_ceiling_mb: None,
@@ -2625,6 +2651,7 @@ mod tests {
                                 rss_kb: 12 * 1024,
                                 slice_nonreclaimable_kb: None,
                                 overlaps_surviving_root: false,
+                                scope: None,
                             },
                             RootUsage {
                                 id: OwnerId::Task(TaskId(2)),
@@ -2632,6 +2659,7 @@ mod tests {
                                 rss_kb: 200 * 1024,
                                 slice_nonreclaimable_kb: None,
                                 overlaps_surviving_root: false,
+                                scope: None,
                             },
                         ],
                         mem_avail_mb: 14_000,

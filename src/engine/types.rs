@@ -291,6 +291,12 @@ pub const fn default_alone_grace_s() -> u64 {
     DEFAULT_ALONE_GRACE_S
 }
 
+/// How long after its grant a `require_scope` task may run with a child outside its scope
+/// (systemd-run making the scope) before the server kills that child's group.
+pub const fn default_scope_grace_ms() -> u64 {
+    10_000
+}
+
 /// Which budget(s) an oversize task exceeds at its lowest width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -425,6 +431,9 @@ pub struct EngineConfig {
     /// Refuse a task that has no systemd scope (`unscoped`) instead of granting it.
     #[serde(default)]
     pub require_scope: bool,
+    /// See [`default_scope_grace_ms`].
+    #[serde(default = "default_scope_grace_ms")]
+    pub scope_grace_ms: u64,
     /// Error from binding `--status-http` when an unsupervised server kept governing without HTTP
     /// status (absent when `--status-http` wasn't requested or bound cleanly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +473,7 @@ impl EngineConfig {
             alone_grace_s: DEFAULT_ALONE_GRACE_S,
             supervised: false,
             require_scope: false,
+            scope_grace_ms: default_scope_grace_ms(),
             status_http_error: None,
             args_source: None,
             governed_share_floor: (cpus_nominal / 2).max(1),

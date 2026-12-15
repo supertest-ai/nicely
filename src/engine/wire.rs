@@ -251,6 +251,24 @@ pub struct SampleRoot {
     pub id: OwnerId,
     pub pgid: Option<i32>,
     pub root_proc: Option<ProcKey>,
+    /// `require_scope`: look at where this task's wrapper runs its command ([`ScopeObs`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_scope: bool,
+}
+
+/// What a `require_scope` server saw of a task's scope: the cgroups of its wrapper's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeObs {
+    /// A child of the wrapper runs in `nicely-<wrapper pid>.scope`.
+    Confirmed,
+    /// The wrapper has no child: it hasn't started its command yet, or the command is done.
+    NoChildren,
+    /// Children, none of them in that scope. `leader` leads the group to kill, when that group
+    /// holds only the task's processes.
+    Outside { leader: Option<ProcKey> },
+    /// The wrapper's process, or a child's cgroup, could not be read.
+    Unreadable,
 }
 
 /// Per-root CPU/RSS measured over a coherent `[t_start, t_end]` interval.
@@ -268,6 +286,9 @@ pub struct RootUsage {
     pub slice_nonreclaimable_kb: Option<u64>,
     /// Whether this root's wrapper/leader is inside another surviving governed root's sampled union.
     pub overlaps_surviving_root: bool,
+    /// Asked for by [`SampleRoot::check_scope`] (Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeObs>,
 }
 
 /// Self-contained machine sample delivered by the thin sampler handler.

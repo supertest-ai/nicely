@@ -1071,6 +1071,21 @@ fn held_reason(w: &WorldState, head: QueueId, task: TaskId, why: String) -> (Blo
     }
 }
 
+/// Why a `require_scope` server refuses `t` before granting it, if it does: the task says it has
+/// no scope, or doesn't say it will have one (a wrapper that thinks it is nested, a hand-written
+/// WANT), or the server can't see its process to check after the grant.
+fn scope_refusal(t: &TaskState) -> Option<&'static str> {
+    if t.want.unscoped {
+        Some("this task has none")
+    } else if t.want.enforce.as_deref() != Some("cgroup") {
+        Some("this task did not ask for one (enforce is not cgroup)")
+    } else if t.peer.is_none() {
+        Some("the server cannot see this task's process to check its scope")
+    } else {
+        None
+    }
+}
+
 /// Pure Layer 3 projection: computes a fresh `SchedulePlan` from immutable `&WorldState`.
 pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     let mut plan = SchedulePlan::default();
@@ -1090,12 +1105,11 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     for q in raw_queue {
         if let QueueId::Task(tid) = q
             && w.config.require_scope
-            && w.tasks[&tid].want.unscoped
+            && let Some(why) = scope_refusal(&w.tasks[&tid])
         {
             plan.task_refusals.push((
                 tid,
-                "this host requires a systemd scope for every task (require_scope), and this one has none"
-                    .into(),
+                format!("this host requires a systemd scope for every task (require_scope): {why}"),
             ));
             continue;
         }

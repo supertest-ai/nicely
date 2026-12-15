@@ -923,6 +923,8 @@ mod tests {
             est_mem_mb: None,
             enforce: None,
             unscoped: false,
+            scope_unconfirmed: false,
+            scope_violation: None,
             ran: true,
             width: Some(4),
             mem_mb: Some(4096),

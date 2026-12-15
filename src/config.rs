@@ -544,14 +544,36 @@ pub fn supervised() -> bool {
 }
 
 /// Whether the server refuses a task it can't hold to its grant (no systemd scope):
-/// NICELY_REQUIRE_SCOPE when set (only `1` is on), else the file's `require_scope`, else off.
-/// The server's setting, not the wrapper's: every wrapper hands off to the server's binary.
-pub fn require_scope() -> bool {
-    setting(
-        std::env::var_os("NICELY_REQUIRE_SCOPE").map(|v| v == "1"),
-        || load().require_scope,
+/// NICELY_REQUIRE_SCOPE when set, else the file's `require_scope`, else off. The server's
+/// setting, not the wrapper's: every wrapper hands off to the server's binary. A safety setting
+/// fails closed: a value that isn't clearly on or off is an error, never "off".
+pub fn require_scope() -> Result<bool, String> {
+    require_scope_from(
+        std::env::var_os("NICELY_REQUIRE_SCOPE"),
+        load().require_scope,
     )
-    .0
+}
+
+fn require_scope_from(env: Option<OsString>, file: Option<bool>) -> Result<bool, String> {
+    let Some(raw) = env else {
+        return Ok(file.unwrap_or(false));
+    };
+    match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(format!(
+            "NICELY_REQUIRE_SCOPE={raw:?}: expected 1, true or yes (on), or 0, false or no (off)"
+        )),
+    }
+}
+
+/// The config file, for a supervised server: one it can't read or parse is an error naming it,
+/// not a warning and defaults, since its settings may be safety settings like `require_scope`.
+pub fn check_strict() -> Result<(), String> {
+    let p = path();
+    read(&p)
+        .map(drop)
+        .map_err(|e| format!("{}: {e}", p.display()))
 }
 
 fn alone_grace_s_from(env: Option<OsString>, file: Option<u64>) -> Result<u64, String> {
@@ -825,6 +847,27 @@ mod tests {
         assert_eq!(setting(None, || Some(true)), (true, Source::Config));
         assert_eq!(setting(None, || Some(false)), (false, Source::Config));
         assert_eq!(setting(None, || None), (false, Source::Default));
+    }
+
+    #[test]
+    fn require_scope_takes_clear_env_values_over_the_file_and_rejects_the_rest() {
+        let env = |v: &str| Some(OsString::from(v));
+        for on in ["1", "true", "YES", " yes "] {
+            assert_eq!(require_scope_from(env(on), Some(false)), Ok(true), "{on:?}");
+        }
+        for off in ["0", "false", "No"] {
+            assert_eq!(
+                require_scope_from(env(off), Some(true)),
+                Ok(false),
+                "{off:?}"
+            );
+        }
+        for bad in ["", "on", "enabled", "2", "truee"] {
+            let e = require_scope_from(env(bad), Some(true)).unwrap_err();
+            assert!(e.contains("NICELY_REQUIRE_SCOPE"), "{bad:?}: {e}");
+        }
+        assert_eq!(require_scope_from(None, Some(true)), Ok(true));
+        assert_eq!(require_scope_from(None, None), Ok(false));
     }
 
     #[test]

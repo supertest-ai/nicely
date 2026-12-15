@@ -12,7 +12,7 @@ use crate::config::DaemonCgroups;
 #[cfg(any(target_os = "linux", test))]
 use crate::config::{CgroupSegment, DaemonCgroupEntry};
 use crate::engine::types::{ProcKey, RunId, UserId};
-use crate::engine::wire::{MachineSample, RootUsage, SampleRoot};
+use crate::engine::wire::{MachineSample, RootUsage, SampleRoot, ScopeObs};
 use crate::machine;
 
 /// Linux PSI `memory` `some avg10` threshold (%) for tripping the memory-pressure backstop.
@@ -663,6 +663,15 @@ impl Sampler {
         let legacy_table = process_usage(&cur_table);
         let cur_yielding = crate::yield_counters(&legacy_table, &skip_pids);
 
+        // `require_scope`: where each asked-for task's wrapper runs its command.
+        let scope_for = |r: &SampleRoot| -> Option<ScopeObs> {
+            (r.check_scope && cfg!(target_os = "linux")).then(|| match r.root_proc {
+                Some(root) => scope_obs(&cur_table, root, |pid| {
+                    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                }),
+                None => ScopeObs::Unreadable,
+            })
+        };
         let slice_nonreclaimable_kb_for = |r: &SampleRoot| -> Option<u64> {
             matches!(r.id, crate::engine::types::OwnerId::Task(_))
                 .then_some(r.root_proc)
@@ -685,6 +694,7 @@ impl Sampler {
                             .sum(),
                         slice_nonreclaimable_kb: slice_nonreclaimable_kb_for(r),
                         overlaps_surviving_root: false,
+                        scope: scope_for(r),
                     })
                     .collect();
                 (1_000, 0, 0, 0, per_root)
@@ -728,6 +738,7 @@ impl Sampler {
                         rss_kb,
                         slice_nonreclaimable_kb: slice_nonreclaimable_kb_for(r),
                         overlaps_surviving_root: overlaps,
+                        scope: scope_for(r),
                     });
                 }
                 let slice_ms = add_slice_cpu(roots, &mut per_root, &prev.slices, &cur_slice_cpu);
@@ -1308,6 +1319,57 @@ fn read_task_own_nonreclaimable_bytes(slice_dir: &Path, wrapper_pid: i32) -> Opt
 /// The CPU half of [`task_slice_stats`], as [`add_slice_cpu`] takes it.
 fn slice_cpu(stats: &HashMap<ProcKey, SliceStats>) -> HashMap<ProcKey, SliceCpu> {
     stats.iter().map(|(&k, s)| (k, s.cpu)).collect()
+}
+
+/// What a `require_scope` server can see of a task's scope: whether a child of its wrapper
+/// (`root`) runs in the unit the wrapper names for it, `nicely-<root pid>.scope` (under
+/// `nicely_<root pid>.slice` or not). A wrapper with no child yet, or no more, is
+/// [`ScopeObs::NoChildren`], never a violation by itself. `cgroup_of` reads `/proc/<pid>/cgroup`.
+pub(crate) fn scope_obs(
+    table: &HashMap<ProcKey, ProcEntry>,
+    root: ProcKey,
+    cgroup_of: impl Fn(i32) -> std::io::Result<String>,
+) -> ScopeObs {
+    let Some(wrapper) = table.get(&root) else {
+        // The connection is open, so the wrapper lives: the server just can't see it.
+        return ScopeObs::Unreadable;
+    };
+    let unit = format!("nicely-{}.scope", root.pid);
+    let mut outside: Option<&ProcEntry> = None;
+    // Started after the wrapper, so a reused pid isn't taken for its child.
+    for e in table
+        .values()
+        .filter(|e| e.ppid == root.pid && e.key.start_time >= root.start_time)
+    {
+        match cgroup_of(e.key.pid) {
+            Ok(text) => {
+                let rel = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("0::"))
+                    .unwrap_or("");
+                if rel.trim_end().rsplit('/').next() == Some(unit.as_str()) {
+                    return ScopeObs::Confirmed;
+                }
+                outside.get_or_insert(e);
+            }
+            // Gone since the table was read.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return ScopeObs::Unreadable,
+        }
+    }
+    let Some(child) = outside else {
+        return ScopeObs::NoChildren;
+    };
+    // Its own group, or the wrapper's when the wrapper leads it; never a group led by something
+    // outside the task (a CI shell), which a kill would take down with it.
+    let leader = if child.pgid == child.key.pid {
+        Some(child.key)
+    } else if child.pgid == root.pid && wrapper.pgid == root.pid {
+        Some(root)
+    } else {
+        None
+    };
+    ScopeObs::Outside { leader }
 }
 
 /// Adds two cgroup CPU contributions to each task root and returns the total added (ms):
@@ -2238,6 +2300,129 @@ fn os_mem_pressure_and_label(
 }
 
 #[cfg(test)]
+mod scope_obs_tests {
+    use super::*;
+
+    fn entry(pid: i32, start_time: u64, ppid: i32, pgid: i32) -> (ProcKey, ProcEntry) {
+        let key = ProcKey { pid, start_time };
+        (
+            key,
+            ProcEntry {
+                key,
+                ppid,
+                pgid,
+                own_cpu: 0.0,
+                reaped_cpu: 0.0,
+                rss_kb: 0,
+            },
+        )
+    }
+
+    const ROOT: ProcKey = ProcKey {
+        pid: 100,
+        start_time: 50,
+    };
+    const IN_SCOPE: &str =
+        "0::/user.slice/user-1000.slice/user@1000.service/nicely_100.slice/nicely-100.scope\n";
+    const ELSEWHERE: &str = "0::/user.slice/user-1000.slice/session-3.scope\n";
+
+    fn obs(rows: &[(i32, u64, i32, i32)], cgroups: &[(i32, std::io::Result<&str>)]) -> ScopeObs {
+        let table: HashMap<ProcKey, ProcEntry> = rows
+            .iter()
+            .map(|&(p, st, pp, pg)| entry(p, st, pp, pg))
+            .collect();
+        scope_obs(&table, ROOT, |pid| {
+            match cgroups.iter().find(|(p, _)| *p == pid).map(|(_, r)| r) {
+                Some(Ok(t)) => Ok(t.to_string()),
+                Some(Err(e)) => Err(std::io::Error::from(e.kind())),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            }
+        })
+    }
+
+    #[test]
+    fn a_child_in_the_wrappers_unit_confirms_and_any_other_child_does_not() {
+        let wrapper = (100, 50, 1, 7);
+        assert_eq!(
+            obs(&[wrapper, (101, 60, 100, 101)], &[(101, Ok(IN_SCOPE))]),
+            ScopeObs::Confirmed
+        );
+        // The same scope name for another wrapper's pid is not this task's.
+        assert_eq!(
+            obs(
+                &[wrapper, (101, 60, 100, 101)],
+                &[(101, Ok("0::/app.slice/nicely-1000.scope\n"))]
+            ),
+            ScopeObs::Outside {
+                leader: Some(ProcKey {
+                    pid: 101,
+                    start_time: 60
+                })
+            }
+        );
+    }
+
+    #[test]
+    fn a_wrapper_with_no_child_or_only_vanished_or_older_ones_has_no_children() {
+        let wrapper = (100, 50, 1, 7);
+        assert_eq!(obs(&[wrapper], &[]), ScopeObs::NoChildren);
+        // Gone since the table was read.
+        assert_eq!(
+            obs(&[wrapper, (101, 60, 100, 101)], &[]),
+            ScopeObs::NoChildren
+        );
+        // A pid the wrapper's pid once had, started before it.
+        assert_eq!(
+            obs(&[wrapper, (101, 10, 100, 101)], &[(101, Ok(ELSEWHERE))]),
+            ScopeObs::NoChildren
+        );
+    }
+
+    #[test]
+    fn only_a_group_of_the_tasks_own_is_offered_to_kill() {
+        // The child leads its own group.
+        let own = obs(
+            &[(100, 50, 1, 7), (101, 60, 100, 101)],
+            &[(101, Ok(ELSEWHERE))],
+        );
+        assert_eq!(
+            own,
+            ScopeObs::Outside {
+                leader: Some(ProcKey {
+                    pid: 101,
+                    start_time: 60
+                })
+            }
+        );
+        // In the wrapper's group, which the wrapper leads.
+        let wrappers = obs(
+            &[(100, 50, 1, 100), (101, 60, 100, 100)],
+            &[(101, Ok(ELSEWHERE))],
+        );
+        assert_eq!(wrappers, ScopeObs::Outside { leader: Some(ROOT) });
+        // In a group led by something else (the shell that ran the wrapper): nothing to kill.
+        let shells = obs(
+            &[(100, 50, 1, 7), (101, 60, 100, 7)],
+            &[(101, Ok(ELSEWHERE))],
+        );
+        assert_eq!(shells, ScopeObs::Outside { leader: None });
+    }
+
+    #[test]
+    fn what_the_server_cannot_read_is_unreadable() {
+        // The wrapper itself isn't visible (hidepid, another pid namespace).
+        assert_eq!(obs(&[], &[]), ScopeObs::Unreadable);
+        assert_eq!(
+            obs(
+                &[(100, 50, 1, 7), (101, 60, 100, 101)],
+                &[(101, Err(std::io::ErrorKind::PermissionDenied.into()))]
+            ),
+            ScopeObs::Unreadable
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::types::default_mem_budget_mb;
@@ -2543,6 +2728,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             id,
             pgid: None,
             root_proc: Some(key(pid)),
+            check_scope: false,
         };
         // Task 1 hands work to a container in its slice; task 2's slice holds only its tree; task 3
         // has no slice (cgroups turned off); a lease's wrapper pid has a stray slice, never counted.
@@ -2577,6 +2763,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             rss_kb: 0,
             slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
+            scope: None,
         };
         let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 300)).collect();
         let added = add_slice_cpu(&roots, &mut per_root, &prev, &cur);
@@ -2641,6 +2828,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                     pid: 1001,
                     start_time: 1,
                 }),
+                check_scope: false,
             },
             SampleRoot {
                 id: OwnerId::Lease(LeaseId(1)),
@@ -2649,6 +2837,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                     pid: 1002,
                     start_time: 2,
                 }),
+                check_scope: false,
             },
         ];
         assert_eq!(
@@ -2686,6 +2875,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                     pid: 1010,
                     start_time: 10,
                 }),
+                check_scope: false,
             },
             SampleRoot {
                 id: OwnerId::Task(TaskId(11)),
@@ -2694,6 +2884,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                     pid: 1011,
                     start_time: 11,
                 }),
+                check_scope: false,
             },
             SampleRoot {
                 id: OwnerId::Task(TaskId(12)),
@@ -2702,6 +2893,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                     pid: 1012,
                     start_time: 12,
                 }),
+                check_scope: false,
             },
         ];
         assert_eq!(
@@ -2724,6 +2916,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 pid: 1013,
                 start_time: 13,
             }),
+            check_scope: false,
         }];
         assert_eq!(
             max_active_nicely_scope_psi(&sliced, &proc_root, &cg_root, uid),
@@ -3428,18 +3621,21 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 id: OwnerId::Task(TaskId(1)),
                 pgid: None,
                 root_proc: Some(key(201)),
+                check_scope: false,
             },
             // Task 2 (PID 202): root-level slice already exists at grant (recycled PID).
             SampleRoot {
                 id: OwnerId::Task(TaskId(2)),
                 pgid: None,
                 root_proc: Some(key(202)),
+                check_scope: false,
             },
             // Lease (PID 204): never counted.
             SampleRoot {
                 id: OwnerId::Lease(LeaseId(1)),
                 pgid: None,
                 root_proc: Some(key(204)),
+                check_scope: false,
             },
         ];
 
@@ -3465,6 +3661,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             rss_kb: 0,
             slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
+            scope: None,
         };
         let empty = HashMap::new();
         let t1 = slice_cpu(&task_slice_stats(&roots, cg_root, uid, &mut trackers));
@@ -4224,31 +4421,37 @@ anon_thp 2097152
                 id: OwnerId::Task(TaskId(1)),
                 pgid: None,
                 root_proc: Some(key(301)),
+                check_scope: false,
             },
             SampleRoot {
                 id: OwnerId::Task(TaskId(2)),
                 pgid: None,
                 root_proc: Some(key(302)),
+                check_scope: false,
             },
             SampleRoot {
                 id: OwnerId::Task(TaskId(3)),
                 pgid: None,
                 root_proc: Some(key(303)),
+                check_scope: false,
             },
             SampleRoot {
                 id: OwnerId::Task(TaskId(4)),
                 pgid: None,
                 root_proc: Some(key(304)),
+                check_scope: false,
             },
             SampleRoot {
                 id: OwnerId::Task(TaskId(5)),
                 pgid: None,
                 root_proc: Some(key(305)),
+                check_scope: false,
             },
             SampleRoot {
                 id: OwnerId::Lease(LeaseId(1)),
                 pgid: None,
                 root_proc: Some(key(301)),
+                check_scope: false,
             },
         ];
 

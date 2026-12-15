@@ -282,6 +282,12 @@ pub struct TaskState {
     /// Maximum number of concurrent running `--unmeasured` tasks seen during this task's window.
     #[serde(default)]
     pub daemon_shared_max: usize,
+    /// `require_scope`: a sample saw its command in its scope. Never checked again once set.
+    #[serde(default)]
+    pub scope_confirmed: bool,
+    /// `require_scope`: why the server killed it for running outside its scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_violation: Option<String>,
     pub wait: WaitSplitMs,
     pub last_blocked: Option<(BlockReason, String)>,
     /// Historical fact: admitted as a spare-using backfill while this queue entry was head.
@@ -754,6 +760,9 @@ pub struct WorldState {
     /// Tasks granted without a systemd scope since the server started.
     #[serde(default)]
     pub unscoped_total: u64,
+    /// `require_scope` tasks that ran and ended without a sample seeing them in their scope.
+    #[serde(default)]
+    pub scope_unconfirmed_total: u64,
 }
 
 impl WorldState {
@@ -801,6 +810,7 @@ impl WorldState {
             emitted_server_start: false,
             explicit_budget_vm_warned: false,
             unscoped_total: 0,
+            scope_unconfirmed_total: 0,
         }
     }
 
@@ -1226,6 +1236,9 @@ impl WorldState {
                     id: OwnerId::Task(t.id),
                     pgid: t.pgid,
                     root_proc: t.peer,
+                    check_scope: self.config.require_scope
+                        && !t.scope_confirmed
+                        && t.scope_violation.is_none(),
                 });
             }
         }
@@ -1235,6 +1248,7 @@ impl WorldState {
                     id: OwnerId::Lease(l.id),
                     pgid: l.pgid,
                     root_proc: l.peer,
+                    check_scope: false,
                 });
             }
         }
@@ -1368,6 +1382,8 @@ impl WorldState {
                         past_head: None,
                         legacy_children: BTreeMap::new(),
                         local_queue: VecDeque::new(),
+                        scope_confirmed: false,
+                        scope_violation: None,
                     },
                 );
                 if has_cmem && !self.container_vm_probed && self.container_vm_probe_op.is_none() {
@@ -1688,6 +1704,75 @@ impl WorldState {
         }
     }
 
+    /// `require_scope`: what a sample saw of each unconfirmed task's scope. A child in the scope
+    /// confirms the task for good. A wrapper with no child is never a violation (it hasn't started
+    /// CMD, or CMD is done). Past the grace, a child outside the scope, or processes the server
+    /// can't read, get the child's group (else the task's own) killed, once.
+    fn apply_scope_obs(&mut self, sample: &MachineSample, delta: &mut WorldDelta) {
+        use crate::engine::wire::ScopeObs;
+        let mut kills = Vec::new();
+        for u in &sample.per_root {
+            let (OwnerId::Task(tid), Some(obs)) = (u.id, u.scope) else {
+                continue;
+            };
+            let Some(t) = self.tasks.get_mut(&tid) else {
+                continue;
+            };
+            if t.scope_confirmed || t.scope_violation.is_some() {
+                continue;
+            }
+            let past_grace = t.start_mono_ms.is_some_and(|st| {
+                self.now_mono_ms.saturating_sub(st) >= self.config.scope_grace_ms
+            });
+            let (why, leader) = match obs {
+                ScopeObs::Confirmed => {
+                    t.scope_confirmed = true;
+                    continue;
+                }
+                ScopeObs::NoChildren => continue,
+                _ if !past_grace => continue,
+                ScopeObs::Outside { leader } => (
+                    format!(
+                        "a child of its wrapper ran outside nicely-{}.scope",
+                        t.peer.map_or(0, |p| p.pid)
+                    ),
+                    leader,
+                ),
+                ScopeObs::Unreadable => (
+                    "the server could not read its processes or their cgroups".to_string(),
+                    None,
+                ),
+            };
+            let leader = leader.or_else(|| {
+                t.pgid
+                    .zip(t.leader_start_time)
+                    .map(|(pid, start_time)| ProcKey { pid, start_time })
+            });
+            t.scope_violation = Some(why);
+            if let Some(l) = leader {
+                kills.push((tid, l));
+            }
+        }
+        for (tid, l) in kills {
+            let op = self.alloc_op();
+            self.pending_ops.insert(
+                op,
+                PendingOp::Kill {
+                    target: OwnerId::Task(tid),
+                    pgid: l.pid,
+                    charge_mc: 0,
+                    mem_mb: 0,
+                    releasable_mem_mb: 0,
+                    container_mem_mb: 0,
+                    run_alone: false,
+                },
+            );
+            delta
+                .immediate_kills
+                .push((op, OwnerId::Task(tid), l.pid, Some(l)));
+        }
+    }
+
     fn apply_sample(&mut self, op: OpId, sample: MachineSample, delta: &mut WorldDelta) {
         if self.pending_ops.remove(&op).is_none() {
             self.dropped_results += 1;
@@ -1728,6 +1813,7 @@ impl WorldState {
             }
         }
         self.machine.mem_ours_nonreclaimable_mb = slice_nonreclaimable_kb_sum.map(|kb| kb >> 10);
+        self.apply_scope_obs(&sample, delta);
         let now = self.now_mono_ms;
         let mut charge_decayed = false;
         for (&tid, t) in self.tasks.iter_mut() {

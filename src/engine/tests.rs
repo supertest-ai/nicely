@@ -3639,6 +3639,7 @@ fn undeclared_running_task_with_high_sampled_rss_keeps_head_helpable_and_blockin
                 rss_kb: 5_000 * 1024,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             }],
         );
 
@@ -3866,6 +3867,7 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_through_ki
                 rss_kb: 5_000 * 1024,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             }],
         );
 
@@ -3967,6 +3969,7 @@ fn unclean_disconnect_kill_op_failed_keeps_head_helpable_until_post_exit_sample(
                 rss_kb: 5_000 * 1024,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             }],
         );
 
@@ -7579,6 +7582,7 @@ fn unmeasured_credit_zero_preserves_measured_feedback_trace_bit_for_bit() {
             rss_kb: 0,
             slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
+            scope: None,
         }]
     };
 
@@ -7653,6 +7657,7 @@ fn unmeasured_daemon_cpu_within_booked_cores_does_not_shrink_pool() {
                 rss_kb: 0,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             }],
         );
         assert_eq!(
@@ -7718,6 +7723,7 @@ fn booked_unmeasured_daemon_cpu_counts_toward_the_feedback_gate() {
                 rss_kb: 0,
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
+                scope: None,
             }],
         );
         let fed = s.world.ctl.recent.back().copied().unwrap();
@@ -7784,6 +7790,7 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
                 rss_kb: 0,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             }],
             OPEN_GATE,
         );
@@ -7810,6 +7817,7 @@ fn unmeasured_daemon_cpu_above_booked_cores_shrinks_pool_by_excess_only() {
                 rss_kb: 0,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             }],
             OPEN_GATE,
         );
@@ -7898,6 +7906,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
                 rss_kb: 0,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             }],
             OPEN_GATE,
         );
@@ -7985,6 +7994,7 @@ fn unmeasured_credit_returns_to_zero_on_done_and_close_and_avoids_tail_double_cr
             rss_kb: 0,
             slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
+            scope: None,
         }],
         OPEN_GATE,
     );
@@ -9005,6 +9015,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
                 rss_kb: 50 * 1024,
                 slice_nonreclaimable_kb: Some(300 * 1024 + 512),
                 overlaps_surviving_root: false,
+                scope: None,
             },
             RootUsage {
                 id: OwnerId::Task(TaskId(2)),
@@ -9012,6 +9023,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
                 rss_kb: 100 * 1024,
                 slice_nonreclaimable_kb: Some(100 * 1024 + 512),
                 overlaps_surviving_root: false,
+                scope: None,
             },
         ],
     );
@@ -9057,6 +9069,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
                 rss_kb: 40 * 1024,
                 slice_nonreclaimable_kb: Some(120 * 1024),
                 overlaps_surviving_root: false,
+                scope: None,
             },
             RootUsage {
                 id: OwnerId::Task(TaskId(2)),
@@ -9064,6 +9077,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
                 rss_kb: 0,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             },
         ],
     );
@@ -9122,6 +9136,7 @@ fn slice_nonreclaimable_flows_to_samples_snapshots_and_task_peaks_without_changi
             rss_kb: 80 * 1024,
             slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
+            scope: None,
         }],
     );
     let sr3 = effs3
@@ -9308,6 +9323,7 @@ fn v1_peak_charge_decays_after_warmup_frees_room_and_repays_debt() {
                 rss_kb: 0,
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
+                scope: None,
             }],
             None,
         )
@@ -9406,6 +9422,7 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
                     rss_kb: 0,
                     overlaps_surviving_root: false,
                     slice_nonreclaimable_kb: None,
+                    scope: None,
                 },
                 crate::engine::wire::RootUsage {
                     id: OwnerId::Task(t_tiny),
@@ -9413,6 +9430,7 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
                     rss_kb: 0,
                     overlaps_surviving_root: false,
                     slice_nonreclaimable_kb: None,
+                    scope: None,
                 },
                 crate::engine::wire::RootUsage {
                     id: OwnerId::Task(t_steady),
@@ -9420,6 +9438,7 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
                     rss_kb: 0,
                     overlaps_surviving_root: false,
                     slice_nonreclaimable_kb: None,
+                    scope: None,
                 },
             ],
             None,
@@ -9452,6 +9471,7 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
             rss_kb: 0,
             overlaps_surviving_root: false,
             slice_nonreclaimable_kb: None,
+            scope: None,
         }],
         None,
     );
@@ -9488,6 +9508,7 @@ fn v1_peak_charge_decay_respects_floor_grant_cap_and_whole_rule() {
                 rss_kb: 0,
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
+                scope: None,
             }],
             None,
         );
@@ -9529,6 +9550,7 @@ fn v1_peak_upward_burst_after_decay_ratchets_immediately_and_holds_across_window
                 rss_kb: 0,
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
+                scope: None,
             }],
             None,
         )
@@ -9604,6 +9626,7 @@ fn v1_peak_charge_decay_skips_unmeasured_tasks() {
                 rss_kb: 0,
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
+                scope: None,
             }],
             None,
         );
@@ -9705,6 +9728,7 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
                 rss_kb: 0,
                 overlaps_surviving_root: false,
                 slice_nonreclaimable_kb: None,
+                scope: None,
             }],
             None,
         );
@@ -9765,6 +9789,7 @@ fn sample_record_carries_the_unmeasured_credit_applied_and_the_status_competing_
                 rss_kb: 0,
                 slice_nonreclaimable_kb: None,
                 overlaps_surviving_root: false,
+                scope: None,
             }],
             OPEN_GATE,
         );
@@ -9927,7 +9952,13 @@ fn require_scope_refuses_an_unscoped_task_before_it_runs_and_counts_nothing() {
     assert_eq!(build_http_status(&s.world, "h").unscoped_total, 0);
 
     // A task that says it will be scoped, from a process the server can see, is granted.
-    let e = request(&mut s, &mut seq, ConnId(2), Some(WRAPPER), cgroup_want_frame());
+    let e = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(WRAPPER),
+        cgroup_want_frame(),
+    );
     assert_eq!(granted_conns(&e), vec![ConnId(2)]);
     assert_eq!(
         build_snapshot(&s.world, &SchedulePlan::default()).unscoped_total,
@@ -10116,7 +10147,11 @@ fn require_scope_refuses_what_it_cannot_observe_or_that_says_it_has_no_scope() {
                 _ => unreachable!(),
             },
         ),
-        ("no enforce", Some(WRAPPER), want_frame(1, 1, PriorityClass::Gate, None)),
+        (
+            "no enforce",
+            Some(WRAPPER),
+            want_frame(1, 1, PriorityClass::Gate, None),
+        ),
         // The server can't see the asker's process (another pid namespace, hidepid).
         ("unobservable peer", None, cgroup_want_frame()),
     ];
@@ -10158,9 +10193,17 @@ fn a_task_seen_in_its_scope_is_confirmed_and_checked_no_more() {
         Some(crate::engine::wire::ScopeObs::Outside { leader: None }),
     );
     assert!(!asked && kills(&e).is_empty());
-    let rec = task_record(&at(&mut s, &mut seq, 31_000, WireKind::ConnClosed { conn: ConnId(1) }))
-        .expect("record");
-    assert!(!rec.scope_unconfirmed && rec.scope_violation.is_none(), "{rec:?}");
+    let rec = task_record(&at(
+        &mut s,
+        &mut seq,
+        31_000,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    ))
+    .expect("record");
+    assert!(
+        !rec.scope_unconfirmed && rec.scope_violation.is_none(),
+        "{rec:?}"
+    );
     assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }
 
@@ -10239,7 +10282,12 @@ fn unreadable_after_the_grace_kills_the_tasks_own_group_and_names_why() {
         WireKind::ConnClosed { conn: ConnId(1) },
     ))
     .expect("record");
-    assert!(rec.scope_violation.is_some_and(|w| w.contains("read")), "{rec:?}");
+    assert!(
+        rec.scope_violation
+            .as_deref()
+            .is_some_and(|w| w.contains("read")),
+        "{rec:?}"
+    );
 }
 
 #[test]
@@ -10264,7 +10312,10 @@ fn a_wrapper_with_no_children_is_never_shot_but_ends_unconfirmed() {
         WireKind::ConnClosed { conn: ConnId(1) },
     ))
     .expect("record");
-    assert!(rec.scope_unconfirmed && rec.scope_violation.is_none(), "{rec:?}");
+    assert!(
+        rec.scope_unconfirmed && rec.scope_violation.is_none(),
+        "{rec:?}"
+    );
     assert_eq!(scope_unconfirmed_totals(&s), (1, 1));
 }
 
@@ -10274,8 +10325,13 @@ fn a_task_that_ends_before_any_sample_is_recorded_unconfirmed_and_counted() {
     let mut seq = 0;
     assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
     granted_cgroup_task(&mut s, &mut seq);
-    let rec = task_record(&at(&mut s, &mut seq, 200, WireKind::ConnClosed { conn: ConnId(1) }))
-        .expect("record");
+    let rec = task_record(&at(
+        &mut s,
+        &mut seq,
+        200,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    ))
+    .expect("record");
     assert!(rec.scope_unconfirmed, "{rec:?}");
     assert_eq!(scope_unconfirmed_totals(&s), (1, 1));
 }
@@ -10287,8 +10343,13 @@ fn without_require_scope_nothing_is_checked_and_nothing_is_marked() {
     granted_cgroup_task(&mut s, &mut seq);
     let (asked, e) = tick_and_sample(&mut s, &mut seq, 30_000, None);
     assert!(!asked && kills(&e).is_empty());
-    let rec = task_record(&at(&mut s, &mut seq, 31_000, WireKind::ConnClosed { conn: ConnId(1) }))
-        .expect("record");
+    let rec = task_record(&at(
+        &mut s,
+        &mut seq,
+        31_000,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    ))
+    .expect("record");
     assert!(!rec.scope_unconfirmed && rec.scope_violation.is_none());
     assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }

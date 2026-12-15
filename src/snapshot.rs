@@ -83,6 +83,12 @@ pub struct Snapshot {
     /// Tasks granted without a systemd scope since the server started (0 from an older server).
     #[serde(default)]
     pub unscoped_total: u64,
+    /// The effective `require_scope` (`false` from an older server).
+    #[serde(default)]
+    pub require_scope: bool,
+    /// `require_scope` tasks that ran and ended unconfirmed in their scope since the server started.
+    #[serde(default)]
+    pub scope_unconfirmed_total: u64,
     /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
     /// Absent from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,6 +316,12 @@ pub struct HttpStatus {
     /// Tasks granted without a systemd scope since the server started (0 from an older server).
     #[serde(default)]
     pub unscoped_total: u64,
+    /// The effective `require_scope` (`false` from an older server).
+    #[serde(default)]
+    pub require_scope: bool,
+    /// `require_scope` tasks that ran and ended unconfirmed in their scope since the server started.
+    #[serde(default)]
+    pub scope_unconfirmed_total: u64,
     /// A supervisor owns the server (`nicely serve --supervised`).
     #[serde(default)]
     pub supervised: bool,
