@@ -3601,10 +3601,12 @@ pub(crate) mod history {
     /// runs that finished and the kills no finished run has settled since (a measured peak beats a
     /// killed run's guess, but only one that ran after it, at no more workers), with failed runs'
     /// peaks as a floor; with only failed runs, only above what it declared. Per worker when it
-    /// declared memory per worker (`per`), beside its fixed memory (`fixed`, which stays): one run
-    /// can't tell its fixed part from its workers', so taking its real fixed part to be anywhere up
-    /// to the declared one, what each worker may need at any width up to its widest (`hi`):
-    /// peak/workers less fixed/max(hi, workers). None without history. The max, not a p90: over 10
+    /// declared memory per worker (`per`), beside its fixed memory (`fixed`, which stays). One run
+    /// can't tell its fixed part from its workers', so each worker's share takes the declared fixed
+    /// part as the run's own, booking the run's peak plus a quarter at its own width:
+    /// (peak × 1.25 − fixed)/workers. It never exceeds what each worker may need at any width up to
+    /// its widest (`hi`) whatever its real fixed part up to the declared one:
+    /// (peak/workers − fixed/max(hi, workers)) × 1.25. None without history. The max, not a p90: over 10
     /// runs a p90 is the 9th value, so one spike in ten would be ignored and then OOM-killed the
     /// next time it happens.
     pub fn estimate(
@@ -3631,17 +3633,19 @@ pub(crate) mod history {
             .filter(|&(i, r)| !r.killed || !settled(i))
             .map(|(_, r)| {
                 if per_worker {
-                    // Its real fixed part is somewhere up to the declared one: the most each
-                    // worker may then need at any width up to `hi`.
                     let w = r.workers.max(1);
-                    // (Below the width it ran at, its fixed part may be all that's declared.)
-                    (r.mb as f64 / w as f64 - fixed as f64 / hi.max(w) as f64).max(0.0)
+                    let (mb, fixed) = (r.mb as f64, fixed as f64);
+                    // Fixed memory counted once, not again in each worker's share (#168).
+                    let own = (mb * HEADROOM - fixed) / w as f64;
+                    // Safe for any real fixed part up to the declared one, at any width up to `hi`.
+                    let any_fixed = (mb / w as f64 - fixed / hi.max(w) as f64) * HEADROOM;
+                    own.min(any_fixed).max(0.0)
                 } else {
-                    r.mb as f64
+                    r.mb as f64 * HEADROOM
                 }
             })
             .max_by(f64::total_cmp)
-            .map(|m| (m * HEADROOM).ceil() as usize)
+            .map(|m| m.ceil() as usize)
             .filter(|&m| !floor_only || m > declared)
     }
 

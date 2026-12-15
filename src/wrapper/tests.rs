@@ -161,12 +161,11 @@ fn a_tasks_fixed_memory_is_not_counted_again_per_worker() {
         history::estimate(&[run(2, 2500, true)], 3000, 100, 2, false),
         None
     );
-    // Its fixed part may be less than declared: 1500 MB at 2 may all be its workers', so at
-    // its widest (16) it may need 750 each, not 0. What's safe at every width it may get:
-    // 1500/2 less the declared 3000 spread over 16 (562.5), plus the quarter.
+    // A peak within the declared fixed part, quarter included, leaves its workers nothing more
+    // to ask for: the declared 3000 plus 250 each stands at every width.
     assert_eq!(
         history::estimate(&[run(2, 1500, false)], 3000, 250, 16, false),
-        Some(704)
+        Some(0)
     );
     // Measured wider than it may now run (its range cut to 2..4): at 4, its fixed part may be
     // all 3000 declared, so each worker may need 12000/16 less 3000/16, not less 3000/4.

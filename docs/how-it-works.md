@@ -180,8 +180,11 @@ without its containers, a **marked** entry is a history line carrying the `clien
   - **Declared fixed-only (`--mem` without `--mem-per-worker`):** always uses the conservative flat
     estimate `max(peak) × 1.25` (floored at `--mem`).
   - **Declared `--mem-per-worker`:** with **one** distinct clean evidence width, uses the
-    conservative single-width per-worker estimate `max(peak / w − fixed / max(hi, w)) × 1.25`
-    because one width cannot separate fixed memory from per-worker memory. With **two or more**
+    single-width per-worker estimate `max(min(peak × 1.25 − fixed, (peak − fixed·w / max(hi, w)) ×
+    1.25) / w, 0)`. One width cannot separate fixed memory from per-worker memory, so the share
+    takes the declared `--mem` as the run's fixed part (booking `1.25 × peak` at the run's own
+    width rather than counting `--mem` again in every worker), capped at the worst case for any
+    real fixed part up to `--mem` at widths up to `hi`. With **two or more**
     distinct clean evidence widths, `nicely` fits the smallest non-decreasing line
     `mem(w) = F + p·w` (`F ≥ 0`, `p ≥ 0`, minimizing area across the observed width span) lying on
     or above every point on the upper envelope, applies 25% headroom (`1.25×`), and combines it with
