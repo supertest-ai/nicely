@@ -54,6 +54,17 @@ pub fn current_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// The binary `nicely bench` runs for each width: this one, or in debug builds
+/// `NICELY_TEST_BENCH_EXE`, so a test can stand in a wrapper whose runs take the time it sets and
+/// a verdict that depends on durations never depends on the machine's load.
+pub fn bench_exe() -> std::io::Result<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var_os("NICELY_TEST_BENCH_EXE") {
+        return Ok(p.into());
+    }
+    std::env::current_exe()
+}
+
 /// Captures the `(st_dev, st_ino)` of process `pid`'s loaded main executable image without
 /// reopening its pathname.
 pub fn loaded_image_id(pid: i32) -> Option<(u64, u64)> {

@@ -1466,13 +1466,7 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
         }
     };
 
-    // A test stands in a wrapper that records runs whose durations it sets, so a verdict that
-    // depends on durations never depends on the machine's load (debug builds only).
-    #[cfg(debug_assertions)]
-    let test_exe = std::env::var_os("NICELY_TEST_BENCH_EXE").map(PathBuf::from);
-    #[cfg(not(debug_assertions))]
-    let test_exe: Option<PathBuf> = None;
-    let exe = match test_exe.map_or_else(std::env::current_exe, Ok) {
+    let exe = match crate::identity::bench_exe() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("nicely bench: cannot locate current executable: {e}");
