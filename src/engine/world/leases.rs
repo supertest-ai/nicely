@@ -328,7 +328,6 @@ impl WorldState {
 
         // Build exact ClosingState per the 6 terminal rules.
         let mut cs = ClosingState {
-            fifo_path: None,
             awaiting_make_fifo: None,
             awaiting_puts,
             awaiting_remove_fifo: None,
@@ -352,19 +351,13 @@ impl WorldState {
                 // Rule 2: unresolved MakeFifo -> wait for OpFailed rollback or FifoMade -> RemoveFifo.
                 cs.awaiting_make_fifo = Some(op);
             }
-            LeasePhase::SetupPut { path, .. } | LeasePhase::Active { path } => {
-                // Rule 3/4/5/6: FIFO exists -> enqueue RemoveFifo (serialized behind any in-flight Put).
-                cs.fifo_path = Some(path.clone());
+            LeasePhase::SetupPut { .. } | LeasePhase::Active => {
+                // Rule 3/4/5/6: FIFO held -> enqueue RemoveFifo (serialized behind any in-flight Put).
                 let rm_op = self.alloc_op();
-                self.pending_ops.insert(
-                    rm_op,
-                    PendingOp::RemoveFifo {
-                        lease,
-                        path: path.clone(),
-                    },
-                );
+                self.pending_ops
+                    .insert(rm_op, PendingOp::RemoveFifo { lease });
                 cs.awaiting_remove_fifo = Some(rm_op);
-                delta.immediate_remove_fifos.push((rm_op, lease, path));
+                delta.immediate_remove_fifos.push((rm_op, lease));
             }
             LeasePhase::Waiting | LeasePhase::Closing(_) => unreachable!(),
         }

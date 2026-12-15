@@ -182,9 +182,7 @@ fn done_immediately_revokes_owner_eligibility_and_pid1_is_matched_by_prockey() {
             user: None,
             pgid: Some(1),
             leader_start_time: Some(10),
-            phase: LeasePhase::Active {
-                path: "/tmp/f1".into(),
-            },
+            phase: LeasePhase::Active,
             owner: None,
             implicit: ImplicitSlot::SelfHeld,
             issued_explicit: 0,

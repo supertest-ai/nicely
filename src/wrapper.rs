@@ -53,7 +53,6 @@ use clap::Parser;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -712,10 +711,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
 
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
-    // The directory is private: no other user's process may reach this grant (in system mode no
-    // server of ours makes it so).
-    let _ = std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)));
+    let _ = crate::private_runtime_dir();
     let _ = std::fs::remove_file(&sub);
     sweep_private_fifos(&sub);
     let nested_cmem_mb = cmem_host_mb.max(cmem_vm_mb);
@@ -959,7 +955,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let run_start_wall_ms = now_ms() as u64;
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
-    let outcome = supervise(c, watch, |line| up.send(line));
+    let Some(outcome) = supervise(c, watch, |line| up.send(line)) else {
+        std::process::exit(127)
+    };
     let mut rc = outcome.rc;
     let stopped = outcome.cancelled;
     let stopped_sig = outcome.stopped_sig;

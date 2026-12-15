@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The wire protocol. Bump it on any change a client or server of another version can't handle;
-/// a mismatch is refused loudly. 2: `REQ` says its protocol (`nicely run` hands off).
-pub const PROTOCOL: u32 = 2;
+/// a mismatch is refused loudly. 2: `REQ` says its protocol (`nicely run` hands off). 3: `REQ`
+/// carries the client's own jobserver FIFO by descriptor, and a lease's `GRANT` names no path.
+pub const PROTOCOL: u32 = 3;
 
 /// The first release whose `nicely run` hands off to the server's binary and says its protocol on
 /// `REQ`. A server refuses a `REQ` from an older one (ADR 0002 §12).

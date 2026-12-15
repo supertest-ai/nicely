@@ -10,6 +10,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+#[path = "support/lease.rs"]
+mod lease;
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 /// A task asking for 1..8 CPUs: the pool (3) when governed, the machine (8) when not.
@@ -388,30 +391,25 @@ fn names(dir: &Path) -> Vec<String> {
 
 /// Asks the server on `sock` for one CPU and returns its grant's jobserver FIFO, keeping the
 /// connection (and so the grant) open.
-fn req(sock: &Path) -> (UnixStream, PathBuf) {
-    use std::io::{BufRead, BufReader, Write};
-    let mut s = UnixStream::connect(sock).unwrap();
+/// A one-token lease on `sock`, held while the returned connection is open.
+fn req(sock: &Path) -> UnixStream {
+    use std::os::fd::AsRawFd;
     let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
-    let proto = serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"].clone();
-    writeln!(s, "REQ 1 background proto={proto}").unwrap();
-    let mut line = String::new();
-    BufReader::new(s.try_clone().unwrap())
-        .read_line(&mut line)
+    let proto = serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"]
+        .as_u64()
         .unwrap();
-    let fifo = line
-        .trim_end()
-        .strip_prefix("GRANT ")
-        .and_then(|r| r.split_once(' '))
-        .unwrap_or_else(|| panic!("no grant: {line:?}"))
-        .1;
-    (s, PathBuf::from(fifo))
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = lease::own_fifo(&dir.path().join("own.fifo"));
+    let (s, line) = lease::ask(sock, 1, proto, Some(fifo.as_raw_fd()));
+    assert_eq!(line, "GRANT 1");
+    s
 }
 
 #[test]
 fn a_system_server_keeps_its_state_in_the_units_state_directory_and_nothing_under_xdg() {
     let mut e = Env::new("statedir", true);
     e.serve(&e.sock());
-    let (_conn, _) = req(&e.sock());
+    let _conn = req(&e.sock());
     let state = e.state_directory();
     until("the event record and the replay input log", || {
         let n = names(&state);
@@ -433,7 +431,7 @@ fn a_system_server_keeps_its_state_in_the_units_state_directory_and_nothing_unde
 fn a_per_user_server_ignores_the_units_state_directory() {
     let mut e = Env::new("statedu", false);
     e.serve(&e.env_sock());
-    let (_conn, _) = req(&e.env_sock());
+    let _conn = req(&e.env_sock());
     until("the event record under XDG", || {
         names(&e.xdg_state())
             .iter()
@@ -443,23 +441,32 @@ fn a_per_user_server_ignores_the_units_state_directory() {
 }
 
 #[test]
-fn a_system_server_makes_its_jobserver_fifos_in_the_units_runtime_directory() {
-    let mut e = Env::new("rundir", true);
-    let rt = e.dir.join("rt/nicely");
-    fs::set_permissions(e.dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
-    let list = format!("{}:{}", e.dir.join("rt/other").display(), rt.display());
-    let mut c = e.nicely(Path::new(NICELY), &["serve", "--supervised", "--pool", "3"]);
-    c.env("RUNTIME_DIRECTORY", list);
-    e.servers.push(c.stderr(Stdio::null()).spawn().unwrap());
-    until("the server answers", || {
-        UnixStream::connect(e.sock()).is_ok()
-    });
-    let (_conn, fifo) = req(&e.sock());
-    assert_eq!(fifo.parent(), Some(rt.as_path()), "{}", fifo.display());
+fn in_system_mode_nicely_run_leases_through_a_private_fifo_in_its_users_own_runtime_directory() {
+    let mut e = Env::new("runfifo", true);
+    e.serve(&e.sock());
+    let own = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    // The command reports its jobserver FIFO's path and mode, as `stat` gives them.
+    let script = r#"p=${MAKEFLAGS##*fifo:}; p=${p%% *}; [ -p "$p" ] && ls -ld "$p" | cut -c1-10 && echo "$p""#;
+    let out = e
+        .nicely(
+            Path::new(NICELY),
+            &["run", "-n", "2", "--", "sh", "-c", script],
+        )
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ok(&out)).into_owned();
+    let mut lines = said.lines();
+    assert_eq!(lines.next(), Some("prw-------"), "{said}");
+    let fifo = PathBuf::from(lines.next().expect(&said));
+    assert_eq!(fifo.parent(), Some(own.as_path()), "{said}");
+    assert!(!fifo.exists(), "the client unlinks its own FIFO");
     assert_eq!(
-        mode(&e.dir.join("run")),
-        0o750,
-        "the socket's directory is the group's"
+        names(&e.dir.join("run"))
+            .iter()
+            .filter(|n| n.ends_with(".fifo"))
+            .count(),
+        0,
+        "the server makes no FIFO"
     );
 }
 
@@ -467,7 +474,7 @@ fn a_system_server_makes_its_jobserver_fifos_in_the_units_runtime_directory() {
 fn a_system_servers_state_is_readable_by_its_group_alone_whatever_the_umask() {
     let mut e = Env::new("stategrp", true);
     e.serve(&e.sock());
-    let (_conn, _) = req(&e.sock());
+    let _conn = req(&e.sock());
     let state = e.state_directory();
     let record = |prefix: &str| {
         names(&state)

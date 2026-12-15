@@ -112,12 +112,8 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
     // orphan FIFO cleanups (if any) and do not mutate scheduling state or emit unrelated effects.
     if !had_live_fact {
         let mut cleanup = Vec::new();
-        for (op, lease, path) in &delta.immediate_remove_fifos {
-            cleanup.push(Effect::RemoveFifo {
-                op: *op,
-                lease: *lease,
-                path: path.clone(),
-            });
+        for &(op, lease) in &delta.immediate_remove_fifos {
+            cleanup.push(Effect::RemoveFifo { op, lease });
         }
         span.record("effects", tracing::field::display(cleanup.len()));
         return cleanup;

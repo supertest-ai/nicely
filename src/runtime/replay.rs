@@ -22,7 +22,7 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 const SEGMENT_MS: u64 = 3_600_000;
 const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 const ROTATION_RETRY_MS: u64 = 60_000;
-const CHECKPOINT_SCHEMA_VERSION: u32 = 2;
+const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -82,11 +82,7 @@ impl Harness {
                 match eff {
                     Effect::MakeFifo { op, lease, .. } => {
                         self.fifo_tokens.insert(lease, 0);
-                        next.extend(self.step(WireKind::FifoMade {
-                            op,
-                            lease,
-                            path: format!("/tmp/l{}.fifo", lease.0),
-                        }));
+                        next.extend(self.step(WireKind::FifoMade { op, lease }));
                     }
                     Effect::PutTokens { op, lease, n } => {
                         *self.fifo_tokens.entry(lease).or_default() += n;
@@ -1204,6 +1200,7 @@ fn a_signal_as_the_command_starts_is_passed_on() {
         },
         |_| {},
     );
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (128 + libc::SIGTERM, true));
     assert!(t.elapsed() < Duration::from_secs(20));
 }
@@ -1221,6 +1218,7 @@ fn a_signal_after_the_command_exits_does_not_mark_it_stopped() {
             }
         },
     );
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (0, false));
 }
 
@@ -1389,13 +1387,10 @@ fn water_fill_matches_fair_shares() {
 // ---------------- #41 client unit tests ----------------
 
 #[test]
-fn a_grant_names_its_fifo_with_the_rest_of_the_line() {
-    assert_eq!(
-        parse_grant_line("GRANT 4 /tmp/my runtime dir/l1.fifo\n"),
-        Some((4, "/tmp/my runtime dir/l1.fifo".into()))
-    );
-    assert_eq!(parse_grant_line("GRANT x /run/l1.fifo\n"), None);
-    assert_eq!(parse_grant_line("GRANT 0 /run/l1.fifo\n"), None);
+fn a_lease_grant_is_its_tokens_alone() {
+    assert_eq!(parse_grant_line("GRANT 4\n"), Some(4));
+    assert_eq!(parse_grant_line("GRANT x\n"), None);
+    assert_eq!(parse_grant_line("GRANT 0\n"), None);
     assert_eq!(parse_grant_line("ERR bad request\n"), None);
 }
 
@@ -1476,6 +1471,7 @@ fn done_is_said_only_once_the_command_has_really_exited() {
     );
     assert_eq!(calls, 2);
     assert!(saw_done);
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (7, false));
 }
 
@@ -1516,6 +1512,7 @@ fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
         },
     );
     let _ = std::fs::remove_file(&flag);
+    let res = res.expect("CMD starts");
     assert_eq!(res.rc, 128 + libc::SIGKILL);
     assert!(res.cancelled);
     assert!(
