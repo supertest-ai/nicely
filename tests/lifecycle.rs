@@ -40,20 +40,48 @@ impl Env {
         fs::create_dir_all(&dir).unwrap();
         let server = spawn_server(&dir, serve_args, machine, trace);
         let e = Env { dir, server };
-        e.listening();
+        e.listening(0);
         e
     }
 
     /// Starts a replacement server on the same socket, as a waiting wrapper would.
     fn respawn(&mut self, serve_args: &[&str]) {
+        let before = self.serving_lines().len();
         self.server = spawn_server(&self.dir, serve_args, MACHINE, false);
-        self.listening();
+        self.listening(before);
     }
 
-    fn listening(&self) {
-        until(30, "the server listens with an identity", || {
-            self.identity().is_some() && self.dir.join("s").exists()
+    /// The server's `nicely: serving` lines so far. It prints one once its socket listens, after
+    /// it has written its identity. The socket file exists before then, and a connection to it
+    /// is refused, so its existence is no sign of a listening server. A probe connection would
+    /// count as a client and delay an idle exit, so the line is the sign. Stderr is unbuffered,
+    /// so only a line with its newline is complete.
+    fn serving_lines(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("server.stderr"))
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .filter(|l| l.starts_with("nicely: serving ") && l.ends_with('\n'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Waits for the server started after `before` serving lines to listen.
+    fn listening(&self, before: usize) {
+        until(30, "the server listens", || {
+            self.serving_lines().len() > before
         });
+    }
+
+    /// Asks the server to shut down once it's idle. The server counts a client until it has read
+    /// the end of its connection, which may come after the client has exited, so it answers BUSY
+    /// until then.
+    fn retire(&self) {
+        let mut reply = String::new();
+        until(30, "the server sees its last client go", || {
+            reply = self.ask("SHUTDOWN_IF_IDLE");
+            reply != "BUSY"
+        });
+        assert_eq!(reply, "BYE");
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
@@ -262,30 +290,28 @@ fn start_lock_implies_server_lock_free(sock: &Path) {
 
 fn retire_and_replace(tag: &str, status_http: bool) {
     for round in 0..5 {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
+        // The server binds its own status port: one picked here and released could be taken
+        // before the server binds it.
         let mut args = vec!["--pool", "2"];
         if status_http {
-            args.extend(["--status-http", addr.as_str()]);
+            args.extend(["--status-http", "127.0.0.1:0"]);
         }
         let mut e = Env::new(&format!("{tag}{round}"), &args);
-        assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+        e.retire();
         start_lock_implies_server_lock_free(&e.dir.join("s"));
         assert!(e.exited(30).success());
 
-        // The replacement a waiting wrapper spawns comes up governing, on the same address.
+        // The replacement a waiting wrapper spawns comes up governing. (That a retiring server
+        // frees its status address for it is `shutdown_if_idle_releases_status_http_port_before_bye`
+        // in tests/http_status.rs.)
         e.respawn(&args);
         if status_http {
-            until(30, "replacement status http", || {
-                std::net::TcpStream::connect(&addr).is_ok()
-            });
+            let serving = e.serving_lines().pop().unwrap();
+            assert!(serving.contains("status http http://"), "{serving}");
         }
         let ran = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
         assert!(ran.status.success(), "{ran:?}");
-        assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+        e.retire();
         assert!(e.exited(30).success());
     }
 }
@@ -496,10 +522,8 @@ fn shutdown_if_idle_is_honoured_only_when_nothing_is_granted_or_waiting() {
 
     fs::write(e.dir.join("go"), "").unwrap();
     assert!(hold.wait_with_output().unwrap().status.success());
-    // The grant is returned when the wrapper's socket closes; ask until the server sees it.
-    until(30, "the server is idle", || {
-        e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
-    });
+    // The grant is returned when the wrapper's socket closes.
+    e.retire();
     assert!(e.exited(30).success());
     e.cleaned_up();
 }
@@ -1031,7 +1055,7 @@ fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
 fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() {
     let mut e = Env::new("queue-growth", &["--feedback", "--queue-aware-growth"]);
     assert!(!e.ask("STATUS").is_empty());
-    assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+    e.retire();
     assert!(e.exited(10).success());
     let files: Vec<_> = fs::read_dir(e.dir.join("nicely"))
         .unwrap()
