@@ -35,6 +35,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # ADR 0002: a host-wide server and two throwaway users, each with their own user manager.
+      - name: Two users on one server
+        if: runner.os == 'Linux'
+        run: sudo tests/two_users.sh target/debug/nicely
       # A check of the host, not of nicely, so outside the default suite: the runner is a
       # controlled host. An overloaded runner makes it inconclusive: a warning annotation, not a
       # failure (--nocapture lets the annotation through).

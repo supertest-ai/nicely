@@ -39,6 +39,7 @@
 //! NICELY_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
 //! exports it to CMD, so everything under one run shares it.
 mod handoff;
+mod slice;
 use handoff::hand_off;
 pub use handoff::{
     exec_server_binary, exec_server_binary_for_run, other_server, server_to_hand_to,
