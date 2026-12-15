@@ -271,6 +271,15 @@ pub fn project_wire(
                         ),
                     });
                 }
+                ClientFrame::RunClientTooOld => {
+                    out.push(DomainFact::ProtocolError {
+                        conn: *conn,
+                        message: format!(
+                            "protocol not given: nicely run before {min} is not supported by this server, nicely {server_version} (protocol {server_protocol}); use nicely {min} or later",
+                            min = crate::identity::RUN_MIN_CLIENT_VERSION
+                        ),
+                    });
+                }
                 ClientFrame::BadRequest => {
                     out.push(DomainFact::ProtocolError {
                         conn: *conn,

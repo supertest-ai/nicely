@@ -33,8 +33,10 @@ whether another live executable is serving the socket:
 3. **Different executable (same/older wrapper, or busy older server):**
    - **Compatible request:** When the request uses no flag newer than the running server's version,
      the client **hands off** to the server's executable with the exact same arguments and
-     `NICELY_HANDOFF=1` (stripped before `CMD` runs), so client and server always speak the exact
-     same wire protocol.
+     `NICELY_HANDOFF` set to the server's version (stripped before `CMD` runs), so client and
+     server always speak the exact same wire protocol. If that server has been replaced by another
+     version by the time the handed-off binary connects, it hands off again to the new one.
+     `nicely run` hands off the same way.
    - **Flag newer than the older server:** Some task-wrapper flags require a minimum server version:
      `--off-cpus` needs `0.8.6`, `--unmeasured` needs `0.8.9`, `--container-mem` needs `0.8.14`,
      `--container-mem-per-worker` needs `0.8.21`, `--provisional` needs `0.8.24`, and
@@ -97,7 +99,7 @@ flowchart TD
     flagSkew -- "Yes, safe to wait" --> waitIdle["Print notice (every 60 s), wait for idle, retire"]
     waitIdle --> lock
     flagSkew -- "Yes, unsafe (supervised / self-deadlock)" --> refuse["Print refusing and exit 76"]
-    verify -- "OK" --> handoff["Hand off with NICELY_HANDOFF=1"]
+    verify -- "OK" --> handoff["Hand off with NICELY_HANDOFF=<server version>"]
     verify -- "Missing or changed" --> fail["Exit 70 (never run ungoverned)"]
 ```
 

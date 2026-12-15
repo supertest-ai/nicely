@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The wire protocol. Bump it on any change a client or server of another version can't handle;
-/// a mismatch is refused loudly.
-pub const PROTOCOL: u32 = 1;
+/// a mismatch is refused loudly. 2: `REQ` says its protocol (`nicely run` hands off).
+pub const PROTOCOL: u32 = 2;
+
+/// The first release whose `nicely run` hands off to the server's binary and says its protocol on
+/// `REQ`. A server refuses a `REQ` from an older one (ADR 0002 §12).
+pub const RUN_MIN_CLIENT_VERSION: &str = "0.10.1";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Identity {

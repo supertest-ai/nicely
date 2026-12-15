@@ -295,7 +295,8 @@ When governing is on:
    parent wrapper's socket (`NICELY_PARENT`) and subdivide the parent's grant instead of waiting on
    the machine pool, so nesting cannot deadlock.
 3. **Jobserver leases** (`nicely run -n N -- CMD`) share the same unified server queue and millicore
-   pool when run at top level, or create a private jobserver FIFO inside a live governed task.
+   pool when run at top level, handing off to the server's executable like a wrapper, or create a
+   private jobserver FIFO inside a live governed task.
 4. **Enforcement.** With a systemd user manager, each top-level Linux task runs in its own slice
    with `CPUQuota` and, for declared memory, `MemoryMax` with swap off. When the user manager is
    unavailable, the task still runs and prints a warning. The server marks the task `unscoped`

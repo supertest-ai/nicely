@@ -150,10 +150,13 @@ pub enum ClientFrame {
     Watch,
     Status,
     ShutdownIfIdle,
-    /// Protocol mismatch detected on `WANT proto=...`.
+    /// Protocol mismatch detected on `WANT proto=...` or `REQ ... proto=...`.
     ProtocolMismatch {
         client_proto: String,
     },
+    /// `REQ` without `proto=`: a `nicely run` older than [`crate::identity::RUN_MIN_CLIENT_VERSION`],
+    /// which connects to any server directly instead of handing off to its binary.
+    RunClientTooOld,
     /// Syntactically invalid `WANT` or `REQ` that warrants an `ERR bad request` reply.
     BadRequest,
     /// Unknown line from a newer or older client: ignored per CONTRIBUTING.md.
@@ -572,9 +575,18 @@ pub fn parse_client_line(
 
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     match parts.as_slice() {
-        ["REQ", n, c] => match (n.parse::<usize>(), PriorityClass::parse(c)) {
-            (Ok(want), Some(class)) if want >= 1 => ClientFrame::Req(req_obs(want, class)),
-            _ => ClientFrame::BadRequest,
+        ["REQ", n, c, rest @ ..] => match rest.iter().find_map(|f| f.strip_prefix("proto=")) {
+            // Every `nicely run` that says its protocol hands off to the server's binary first.
+            None => ClientFrame::RunClientTooOld,
+            Some(p) if p.parse::<u32>().ok() != Some(expected_proto) => {
+                ClientFrame::ProtocolMismatch {
+                    client_proto: p.to_string(),
+                }
+            }
+            Some(_) => match (n.parse::<usize>(), PriorityClass::parse(c)) {
+                (Ok(want), Some(class)) if want >= 1 => ClientFrame::Req(req_obs(want, class)),
+                _ => ClientFrame::BadRequest,
+            },
         },
         ["REQ", ..] => ClientFrame::BadRequest,
         ["PGID", p] => match p.parse::<i32>() {
@@ -788,6 +800,47 @@ mod tests {
                 client_proto: "99".into()
             }
         );
+    }
+
+    #[test]
+    fn req_says_its_protocol_and_one_that_does_not_is_an_old_nicely_run() {
+        let granted = ClientFrame::Req(dummy_obs(3, PriorityClass::Gate));
+        assert_eq!(
+            parse_client_line("REQ 3 gate proto=7", 7, dummy_obs),
+            granted
+        );
+        assert_eq!(
+            parse_client_line("REQ 3 gate proto=7 from_a_newer_version=1", 7, dummy_obs),
+            granted,
+            "later fields are additive"
+        );
+        assert_eq!(
+            parse_client_line("REQ 3 gate", 7, dummy_obs),
+            ClientFrame::RunClientTooOld
+        );
+        assert_eq!(
+            parse_client_line("REQ 0 gate", 7, dummy_obs),
+            ClientFrame::RunClientTooOld,
+            "an old client is told so before anything else"
+        );
+        assert_eq!(
+            parse_client_line("REQ 3 gate proto=6", 7, dummy_obs),
+            ClientFrame::ProtocolMismatch {
+                client_proto: "6".into()
+            }
+        );
+        for bad in [
+            "REQ 0 gate proto=7",
+            "REQ 3 nope proto=7",
+            "REQ x gate proto=7",
+            "REQ",
+        ] {
+            assert_eq!(
+                parse_client_line(bad, 7, dummy_obs),
+                ClientFrame::BadRequest,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

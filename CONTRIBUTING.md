@@ -52,8 +52,9 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   find the server's binary;
 - `SHUTDOWN_IF_IDLE` is honoured only with nothing granted or waiting and no other client
   connected or connecting (a `WATCH`er doesn't count);
-- for compatible requests, a wrapper hands off with its arguments unchanged and never runs
-  ungoverned when it can't;
+- for compatible requests, a wrapper or `nicely run` hands off with its arguments unchanged and
+  never runs ungoverned when it can't; a request already handed off hands off again only when the
+  server has changed version since (`NICELY_HANDOFF` carries the version it was handed to);
 - every new task-wrapper flag added to `TaskOptions` in `src/wrapper.rs` must be mapped in
   `TaskOptions::required_server_version` with the release version that introduces it, so an older
   busy server is never handed a flag it cannot parse;

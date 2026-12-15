@@ -327,6 +327,22 @@ fn in_system_mode_a_server_is_alive_when_its_socket_answers_whatever_its_recorde
 }
 
 #[test]
+fn in_system_mode_nicely_run_hands_off_to_the_live_servers_binary() {
+    let mut e = Env::new("liverun", true);
+    e.serve(&e.sock());
+    pretend_dead_pid_and_other_binary(&e, &e.sock());
+    let out = e
+        .nicely(Path::new(NICELY), &["run", "-n", "1", "--", "echo", "own"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ok(&out)).trim(),
+        "handed-off",
+        "handed to the live server's binary"
+    );
+}
+
+#[test]
 fn a_per_user_server_with_a_dead_recorded_pid_is_not_handed_off_to() {
     let mut e = Env::new("liveu", false);
     e.serve(&e.env_sock());
@@ -375,7 +391,9 @@ fn names(dir: &Path) -> Vec<String> {
 fn req(sock: &Path) -> (UnixStream, PathBuf) {
     use std::io::{BufRead, BufReader, Write};
     let mut s = UnixStream::connect(sock).unwrap();
-    writeln!(s, "REQ 1 background").unwrap();
+    let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
+    let proto = serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"].clone();
+    writeln!(s, "REQ 1 background proto={proto}").unwrap();
     let mut line = String::new();
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut line)

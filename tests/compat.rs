@@ -21,6 +21,14 @@ enum Expected {
 
 use Expected::{Exit, Stdout};
 
+/// The wire protocol the server on `sock` says it speaks, from its identity beside the socket.
+fn proto(sock: &Path) -> u64 {
+    let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
+    serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"]
+        .as_u64()
+        .unwrap()
+}
+
 /// (flags before `--`, the command after it, expected outcome when off).
 const CORPUS: &[(&[&str], &[&str], Expected)] = &[
     (
@@ -882,10 +890,16 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
     };
 
     // 1. Old client sending a minimal legacy WANT (no task_id=, no unmeasured=, no cmem=) gets GRANT.
+    // It says the server's protocol: a client of another one hands off to the server's binary.
     {
         let mut s = UnixStream::connect(&sock).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        writeln!(s, "WANT 1 2 0 0 gate 1000 g-old r-old old:task").unwrap();
+        writeln!(
+            s,
+            "WANT 1 2 0 0 gate 1000 g-old r-old old:task proto={}",
+            proto(&sock)
+        )
+        .unwrap();
         let mut reader = BufReader::new(s.try_clone().unwrap());
         let mut grant = String::new();
         reader.read_line(&mut grant).unwrap();
@@ -1004,7 +1018,8 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         let mut s = UnixStream::connect(&sock).unwrap();
         writeln!(
             s,
-            "WANT 1 1 0 0 background 0 g task=wire-stopped run=compat pid=1 enforce=watchdog wait=1 proto=1"
+            "WANT 1 1 0 0 background 0 g task=wire-stopped run=compat pid=1 enforce=watchdog wait=1 proto={}",
+            proto(&sock)
         )
         .unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
@@ -1023,7 +1038,8 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         let mut s = UnixStream::connect(&sock).unwrap();
         writeln!(
             s,
-            "WANT 1 1 0 0 background 0 g task=wire-unknown run=compat pid=1 enforce=watchdog wait=1 proto=1"
+            "WANT 1 1 0 0 background 0 g task=wire-unknown run=compat pid=1 enforce=watchdog wait=1 proto={}",
+            proto(&sock)
         )
         .unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
@@ -1036,7 +1052,10 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
     }
 
     // 3. Also run the new wrapper binary directly against this server (NICELY_HANDOFF=1) in a
-    //    background pgrp on a PTY so it emits real `DONE` + `STOPPED SIGTTOU` + `EXIT 150`.
+    //    background pgrp on a PTY so it emits real `DONE` + `STOPPED SIGTTOU` + `EXIT 150`. Only
+    //    against this build's server: a wrapper never speaks to another version's server, it
+    //    hands off to that server's binary (ADR 0002 §12).
+    let current = server_bin == Path::new(NICELY);
     let py_script = r#"
 import fcntl, os, pty, select, subprocess, sys, termios, time
 
@@ -1105,17 +1124,19 @@ finally:
     if s >= 0:
         os.close(s)
 "#;
-    let e2e_st = Command::new("python3")
-        .args(["-c", py_script, NICELY])
-        .arg(&sock)
-        .arg(&dir)
-        .status()
-        .unwrap();
-    assert_eq!(
-        e2e_st.code(),
-        Some(128 + libc::SIGTTOU),
-        "{tag}: new wrapper against server exited {e2e_st:?}"
-    );
+    if current {
+        let e2e_st = Command::new("python3")
+            .args(["-c", py_script, NICELY])
+            .arg(&sock)
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert_eq!(
+            e2e_st.code(),
+            Some(128 + libc::SIGTTOU),
+            "{tag}: new wrapper against server exited {e2e_st:?}"
+        );
+    }
 
     // Wait for all three tasks to be recorded and grants released.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1143,7 +1164,7 @@ finally:
                 }
             }
         }
-        if stopped_ev.is_some() && unknown_ev.is_some() && e2e_ev.is_some() {
+        if stopped_ev.is_some() && unknown_ev.is_some() && (e2e_ev.is_some() || !current) {
             break;
         }
         sleep(Duration::from_millis(20));
@@ -1181,16 +1202,15 @@ finally:
     assert_eq!(uev["clean"], true, "{tag}: {uev}");
     assert!(uev.get("stopped_sig").is_none(), "{tag}: {uev}");
 
+    if !current {
+        return;
+    }
     let eev = e2e_ev.unwrap_or_else(|| panic!("{tag}: e2e-stopped task event missing"));
     assert_eq!(eev["ran"], true, "{tag}: {eev}");
     assert_eq!(eev["exit"], 128 + libc::SIGTTOU, "{tag}: {eev}");
     assert_eq!(eev["clean"], true, "{tag}: {eev}");
     assert_eq!(eev["reclaimed"], false, "{tag}: {eev}");
-    if expect_stopped_sig {
-        assert_eq!(eev["stopped_sig"], "SIGTTOU", "{tag}: {eev}");
-    } else {
-        assert!(eev.get("stopped_sig").is_none(), "{tag}: {eev}");
-    }
+    assert_eq!(eev["stopped_sig"], "SIGTTOU", "{tag}: {eev}");
 }
 
 #[test]
@@ -1281,7 +1301,8 @@ fn first_granted_after_a_requeue(server_bin: &Path, tag: &str) -> &'static str {
         let mut s = UnixStream::connect(&sock).unwrap();
         writeln!(
             s,
-            "WANT 1 1 0 0 gate 0 {name} task={name} run=compat pid=1 enforce=watchdog wait=1 proto=1{extra}"
+            "WANT 1 1 0 0 gate 0 {name} task={name} run=compat pid=1 enforce=watchdog wait=1 proto={}{extra}",
+            proto(&sock)
         )
         .unwrap();
         s

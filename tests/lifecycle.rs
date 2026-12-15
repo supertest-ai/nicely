@@ -55,6 +55,11 @@ impl Env {
         serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
     }
 
+    /// The wire protocol the server says it speaks.
+    fn proto(&self) -> u64 {
+        self.identity().unwrap()["protocol"].as_u64().unwrap()
+    }
+
     fn nicely(&self, args: &[&str]) -> Command {
         let mut c = Command::new(NICELY);
         c.args(args)
@@ -172,7 +177,6 @@ fn the_server_records_its_identity() {
     let id = e.identity().unwrap();
     assert_eq!(id["pid"], e.server.id());
     assert_eq!(id["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(id["protocol"], 1);
     assert_eq!(id["exe"], canonical(NICELY));
     assert_eq!(id["sock"], e.dir.join("s").display().to_string());
 }
@@ -504,11 +508,24 @@ fn a_request_in_another_protocol_is_refused_loudly() {
         reply.contains("99") && reply.contains(env!("CARGO_PKG_VERSION")),
         "{reply}"
     );
-    // Our own protocol, and an old client that doesn't say (protocol 1), are served, each told
-    // its pid as the server sees it.
+    // Our own protocol is served, told its pid as the server sees it.
     let granted = format!("GRANT 1 0 host_pid={}", std::process::id());
-    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t proto=1"), granted);
-    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t"), granted);
+    let own = format!("WANT 1 1 0 0 background 0 g task=t proto={}", e.proto());
+    assert_eq!(e.ask(&own), granted);
+}
+
+#[test]
+fn a_nicely_run_that_does_not_say_its_protocol_is_refused_loudly() {
+    let e = Env::new("req-proto", &["--pool", "2"]);
+    // A `nicely run` from before it handed off to the server's binary and said its protocol.
+    let reply = e.ask("REQ 1 gate");
+    assert!(reply.starts_with("ERR protocol"), "{reply}");
+    assert!(reply.contains(env!("CARGO_PKG_VERSION")), "{reply}");
+    let reply = e.ask("REQ 1 gate proto=99");
+    assert!(reply.starts_with("ERR protocol"), "{reply}");
+    assert!(reply.contains("99"), "{reply}");
+    let reply = e.ask(&format!("REQ 1 gate proto={}", e.proto()));
+    assert!(reply.starts_with("GRANT 1 "), "{reply}");
 }
 
 #[test]
@@ -568,7 +585,7 @@ fn the_wrapper_says_which_protocol_it_speaks() {
     );
     let line = seen.join().unwrap();
     assert!(
-        line.starts_with("WANT ") && line.contains(" proto=1"),
+        line.starts_with("WANT ") && line.contains(&format!(" proto={} ", e.proto())),
         "{line}"
     );
 }
@@ -587,7 +604,7 @@ fn nested_records_keep_the_servers_kind_and_timestamp() {
         r#"NESTED {{"task":"inner","parent":"outer","width":1,"wait_by":{{"parent":5}},"t":0,"kind":"sample"}}"#
     )
     .unwrap();
-    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto=1").unwrap();
+    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto={}", e.proto()).unwrap();
     let mut reply = String::new();
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut reply)
@@ -790,7 +807,7 @@ fn a_failed_fifo_request_ends_and_the_next_lease_gets_the_pool() {
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        writeln!(stream, "REQ 2 gate").unwrap();
+        writeln!(stream, "REQ 2 gate proto={}", e.proto()).unwrap();
         BufReader::new(stream)
     };
     let mut failed = request();
@@ -833,7 +850,7 @@ fn servers_sharing_a_runtime_directory_keep_their_fifos_separate() {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        writeln!(stream, "REQ 2 gate").unwrap();
+        writeln!(stream, "REQ 2 gate proto={}", e.proto()).unwrap();
         let mut reply = String::new();
         BufReader::new(&stream).read_line(&mut reply).unwrap();
         let path = reply.trim().strip_prefix("GRANT 2 ").expect(&reply);
@@ -917,7 +934,12 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     };
 
     let mut holder = BufReader::new(connect());
-    writeln!(holder.get_mut(), "WANT 1 1 0 0 gate").unwrap();
+    writeln!(
+        holder.get_mut(),
+        "WANT 1 1 0 0 gate 0 g proto={}",
+        e.proto()
+    )
+    .unwrap();
     let mut reply = String::new();
     holder.read_line(&mut reply).unwrap();
     assert!(reply.starts_with("GRANT "));
@@ -925,7 +947,12 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     let mut slow = connect();
     // The wait update includes the head's task label. Make it larger than a socket buffer.
     let label = "x".repeat(1024 * 1024);
-    writeln!(slow, "WANT 1 1 0 0 gate 0 g task={label} wait=1").unwrap();
+    writeln!(
+        slow,
+        "WANT 1 1 0 0 gate 0 g task={label} wait=1 proto={}",
+        e.proto()
+    )
+    .unwrap();
     slow.read_exact(&mut [0])
         .expect("server started sending the wait update");
 
@@ -1100,7 +1127,7 @@ fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
     let bystander: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
 
     let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
-    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto=1").unwrap();
+    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto={}", e.proto()).unwrap();
     let mut reply = String::new();
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut reply)
@@ -1150,7 +1177,7 @@ def start_time(pid):
     return int(stat[stat.rindex(")") + 2:].split()[19])
 s = socket.socket(socket.AF_UNIX)
 s.connect(sock)
-s.sendall(b"WANT 1 1 0 0 background 0 g task=t proto=1\n")
+s.sendall(f"WANT 1 1 0 0 background 0 g task=t proto={os.environ['WIRE_PROTO']}\n".encode())
 assert s.makefile("rb").readline().startswith(b"GRANT ")
 pgid = subprocess.Popen([sys.executable, "-c", probe, report, ready]).pid
 while not os.path.exists(ready):
@@ -1168,6 +1195,7 @@ os._exit(0)
     let ready = e.dir.join("command");
     let mut client = Command::new("python3")
         .args(["-c", client_py])
+        .env("WIRE_PROTO", e.proto().to_string())
         .arg(e.dir.join("s"))
         .args([
             SIGTERM_PROBE_PY,

@@ -311,6 +311,30 @@ pub(super) fn hand_off(
     }
 }
 
+/// The `NICELY_HANDOFF` value a hand-off leaves for the binary it runs: the version of the server
+/// it handed off to, so that binary can tell whether the server has changed since. Binaries before
+/// ADR 0002 step 2 leave `1`, and so does a server whose version doesn't parse; `1` never hands on,
+/// and stays understood for as long as any older binary may hand off to this one (CONTRIBUTING,
+/// "Versions on one machine").
+fn handoff_marker(id: &crate::identity::Identity) -> &str {
+    if crate::identity::parse_version(&id.version).is_some() {
+        &id.version
+    } else {
+        "1"
+    }
+}
+
+/// The server whose binary should take this request: another executable serving `sock`. A
+/// request already handed off (`handed`, its `NICELY_HANDOFF` value) goes on only when the server
+/// has changed version since (ADR 0002 §12); a marker naming no version never hands on.
+pub fn server_to_hand_to(sock: &Path, handed: Option<&str>) -> Option<crate::identity::Identity> {
+    let id = other_server(sock)?;
+    match handed {
+        None => Some(id),
+        Some(v) => (crate::identity::parse_version(v).is_some() && v != id.version).then_some(id),
+    }
+}
+
 /// The live server on `sock`, if it runs another executable than this one.
 pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     if !sock.exists() {
@@ -323,7 +347,19 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     (Path::new(&id.exe) != me).then_some(id)
 }
 
-/// Runs the current request using the server's binary, with `NICELY_HANDOFF=1` set.
+/// Runs the current `nicely run` request using the server's binary, as [`exec_server_binary`]
+/// does. A `run` older than [`crate::identity::RUN_MIN_CLIENT_VERSION`] never hands off and leaves
+/// `NICELY_HANDOFF` in its command's environment, where a wrapper would take it for its own: such
+/// a binary gets no marker.
+pub fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
+    let min = crate::identity::parse_version(crate::identity::RUN_MIN_CLIENT_VERSION)
+        .expect("RUN_MIN_CLIENT_VERSION must be valid semver");
+    let strips = crate::identity::parse_version(&id.version).is_some_and(|v| v >= min);
+    hand_to(id, strips.then(|| handoff_marker(id)))
+}
+
+/// Runs the current request using the server's binary, with `NICELY_HANDOFF` set to the server's
+/// version (see `handoff_marker`).
 ///
 /// When `id` includes the server's loaded executable `(exe_dev, exe_ino)` from the per-socket
 /// identity file, the binary is verified before any of its code runs. On Linux, the wrapper opens
@@ -335,8 +371,13 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
 /// deadlock on `raise(SIGSTOP)` when the outer wrapper omits `WUNTRACED`, and restores the terminal
 /// when the child stops or exits.
 pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
+    hand_to(id, Some(handoff_marker(id)))
+}
+
+/// [`exec_server_binary`] with `marker` as `NICELY_HANDOFF`, or none.
+fn hand_to(id: &crate::identity::Identity, marker: Option<&str>) -> i32 {
     if let (Some(exp_dev), Some(exp_ino)) = (id.exe_dev, id.exe_ino) {
-        match verified_handoff(id, exp_dev, exp_ino) {
+        match verified_handoff(id, exp_dev, exp_ino, marker) {
             Ok(rc) => return rc,
             Err(msg) => {
                 eprintln!(
@@ -350,7 +391,10 @@ pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
     }
     let mut c = Command::new(&id.exe);
     c.args(std::env::args_os().skip(1))
-        .env("NICELY_HANDOFF", "1");
+        .env_remove("NICELY_HANDOFF");
+    if let Some(m) = marker {
+        c.env("NICELY_HANDOFF", m);
+    }
     if let Some((k, v)) = requeue_env() {
         c.env(k, v);
     }
@@ -368,6 +412,7 @@ fn verified_handoff(
     id: &crate::identity::Identity,
     exp_dev: u64,
     exp_ino: u64,
+    marker: Option<&str>,
 ) -> Result<i32, String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -402,7 +447,9 @@ fn verified_handoff(
             env_c.push(cs);
         }
     }
-    env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    if let Some(m) = marker {
+        env_c.push(CString::new(format!("NICELY_HANDOFF={m}")).map_err(|e| e.to_string())?);
+    }
     if let Some((k, v)) = requeue_env() {
         env_c.push(CString::new(format!("{k}={v}")).unwrap());
     }
@@ -420,6 +467,7 @@ fn verified_handoff(
     id: &crate::identity::Identity,
     exp_dev: u64,
     exp_ino: u64,
+    marker: Option<&str>,
 ) -> Result<i32, String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -456,7 +504,9 @@ fn verified_handoff(
             env_c.push(cs);
         }
     }
-    env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    if let Some(m) = marker {
+        env_c.push(CString::new(format!("NICELY_HANDOFF={m}")).map_err(|e| e.to_string())?);
+    }
     if let Some((k, v)) = requeue_env() {
         env_c.push(CString::new(format!("{k}={v}")).unwrap());
     }

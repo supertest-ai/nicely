@@ -1045,7 +1045,9 @@ fn a_server_records_its_version_and_settings_once_when_it_starts() {
     assert_eq!(starts.len(), 1, "{starts:?}");
     let s = &starts[0];
     assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(s["protocol"], 1);
+    let id: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(e.dir.join("s.identity.json")).unwrap()).unwrap();
+    assert_eq!(s["protocol"], id["protocol"], "the protocol it serves");
     assert_eq!(s["sched"], "group");
     assert_eq!(s["cpus_nominal"], 4);
     assert_eq!(s["cpus_pool"], 4);

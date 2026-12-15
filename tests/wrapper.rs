@@ -6,6 +6,14 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+/// The wire protocol the server on `sock` says it speaks, from its identity beside the socket.
+fn proto(sock: &Path) -> u64 {
+    let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
+    serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"]
+        .as_u64()
+        .unwrap()
+}
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
@@ -1329,6 +1337,9 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
         .env("NICELY_CGROUP", "0")
         .env("XDG_STATE_HOME", &e.dir)
         .env("NICELY_TEST_MACHINE", MACHINE)
+        // A real moon is no nicely: this one must stay itself, not hand `run` off to the server's
+        // binary (on Linux the hand-off replaces this process, and its name, in place).
+        .env("NICELY_HANDOFF", "1")
         .env_remove("NICELY_PARENT")
         .env_remove("NICELY_GROUP")
         .current_dir(&e.dir)
@@ -2353,7 +2364,8 @@ fn task_id_wire_compat_with_older_wrapper_and_older_server() {
     let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
     writeln!(
         s,
-        "WANT 1 1 0 0 background 0 g-old task=old-wrapper run=ci pid=99999 enforce=watchdog wait=1 proto=1"
+        "WANT 1 1 0 0 background 0 g-old task=old-wrapper run=ci pid=99999 enforce=watchdog wait=1 proto={}",
+        proto(&e.dir.join("s"))
     )
     .unwrap();
     let mut r = BufReader::new(s.try_clone().unwrap());

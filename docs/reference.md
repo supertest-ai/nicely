@@ -465,10 +465,13 @@ both `--jobserver-fds=R,W` and `--jobserver-auth=fifo:<path>`, `MFLAGS` removed,
 
 Key behavioral details:
 
-- **Top-level:** Connects directly to `nicely serve` (`REQ N CLASS`), enters the unified scheduling
+- **Top-level:** If another `nicely` binary serves the socket, hands the request off to that
+  server's executable, as task wrappers do (exits `70` if that binary fails verification).
+  Otherwise connects to `nicely serve` (`REQ N CLASS proto=P`), enters the unified scheduling
   queue alongside leaf tasks, and receives a server-managed token FIFO that can grow or reclaim idle
   tokens dynamically. `nicely run` does **not** check `NICELY`/`config.toml` and does **not**
-  auto-start the server (exits `70` if no server is listening).
+  auto-start the server (exits `70` if no server is listening). A server refuses a `nicely run`
+  older than `0.10.1`, which neither hands off nor says its protocol; that client exits `70`.
 - **Inside a live governed task:** If `NICELY_PARENT` points to a live enclosing task wrapper,
   `nicely run` creates a private jobserver FIFO pre-filled with `min(N, NICELY_CPUS) - 1` explicit
   tokens (the task's implicit slot makes `min(N, NICELY_CPUS)` total) and runs in the task's process
@@ -738,7 +741,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `69` | Host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
-| `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
+| `70` | Cannot reach server (`nicely status`/`run`), server refused the request (including a `nicely run` older than `0.10.1`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call), or `nicely top --once` saw a protocol mismatch. |
 | `127` | Wrapped command could not be executed or spawned. |
@@ -768,7 +771,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_PROBE_JSON` | Wrapper | Set to `1` to emit the one-run advisory sizing probe on stderr as a single compact JSON line instead of text (equivalent to `--probe-json`). |
 | `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |
 | `NICELY_OTEL_TRACES_FILE` | Server | Opt-in path (`0600`) for writing OTLP-JSON lines for `engine.step` and `runtime.effect` spans. |
-| `NICELY_HANDOFF` | Wrapper, `status`, `top` | Internal marker set during binary handoff so the target binary does not hand off again; stripped before running `CMD`. |
+| `NICELY_HANDOFF` | Wrapper, `run`, `status`, `top` | Internal marker set during binary handoff to the version of the server handed off to. A handed-off wrapper or `run` hands off again only if that server has since been replaced by another version; a handed-off `status` or `top` never hands off again. Stripped before running `CMD`. |
 | `NICELY_REQUEUE` | Wrapper | Internal: the original arrival (epoch ms) a queued wrapper passes on when it hands off to a replacement server's binary, so the handed-off wrapper re-asks with `arrived_ms=` and keeps its place in the queue; stripped before running `CMD`. |
 | `NICELY_NO_JOB_CONTROL` | Wrapper | Internal marker set during macOS verified binary handoff when the outer wrapper lacks a job-control parent (for example, a session-leader PTY), so the handed-off wrapper does not mistake the outer handoff process for a job-control shell and deadlock on `raise(SIGSTOP)` (instead tearing down stopped children); stripped before running `CMD`. |
 | `NICELY_SERVE_ARGS_SOURCE` | Wrapper (autostart), `ensure`, `serve` | Internal marker naming where an auto-started server got its arguments (`config`, `env_fallback`, or `built_in`); set only in the server's environment. |
