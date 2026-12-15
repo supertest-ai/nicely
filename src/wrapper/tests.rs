@@ -3450,3 +3450,73 @@ fn one_width_history_does_not_count_declared_fixed_memory_again_per_worker() {
     assert!(pool::mem_for(&got, 10) >= 6810);
     assert!(pool::mem_for(&got, 6) >= w6.mb as usize);
 }
+
+/// Real one-width cases where `(peak − F)/w × 1.25` would have under-booked (#168): the declared
+/// `--mem` is above the task's real fixed part. Each is the declaration, the ring's recorded
+/// (workers, peak MB, ms) runs, and the next run's (width, real peak MB).
+#[test]
+fn a_one_width_per_worker_estimate_covers_the_next_runs_real_peak() {
+    type Case = (
+        &'static str,
+        Want,
+        &'static [(usize, u64, u64)],
+        (usize, usize),
+    );
+    let cases: [Case; 2] = [
+        (
+            // build-01, `--cpus 2..32 --mem 300M --mem-per-worker 60M`.
+            "review-workflow:test-unit-core",
+            Want {
+                cpu_min: 2,
+                cpu_max: 32,
+                mem_per_worker: 60,
+                mem_fixed: 300,
+                mem_cap: None,
+            },
+            &[(2, 405, 34_207)],
+            (5, 712),
+        ),
+        (
+            // build-02, `--cpus 1..3 --mem 1800M`; its declared per-worker part was never logged,
+            // so the least possible (1 MB) stands in.
+            "events:ci-e2e-contract",
+            Want {
+                cpu_min: 1,
+                cpu_max: 3,
+                mem_per_worker: 1,
+                mem_fixed: 1800,
+                mem_cap: None,
+            },
+            &[
+                (2, 1896, 47_659),
+                (2, 2190, 95_334),
+                (2, 2326, 95_820),
+                (2, 1808, 72_637),
+                (2, 1998, 62_669),
+                (2, 1905, 68_224),
+                (2, 2317, 65_777),
+                (2, 2233, 98_126),
+                (2, 2333, 91_503),
+                (2, 2350, 50_650),
+            ],
+            (3, 3013),
+        ),
+    ];
+    for (task, declared, ring, (width, peak)) in cases {
+        let h: Vec<history::Run> = ring
+            .iter()
+            .map(|&(workers, mb, dur_ms)| history::Run {
+                workers,
+                mb,
+                dur_ms,
+                ..Default::default()
+            })
+            .collect();
+        let (got, _) = sized(declared, &h, false);
+        let booked = pool::mem_for(&got, width);
+        assert!(
+            booked >= peak,
+            "{task}: w{width} booked {booked} < real peak {peak}"
+        );
+    }
+}
