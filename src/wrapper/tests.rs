@@ -3422,3 +3422,32 @@ fn a_wider_kept_fit_wins_over_a_narrower_ring_fit() {
         assert!(pool::mem_for(&want, r.workers) >= need, "{r:?}: {want:?}");
     }
 }
+
+#[test]
+fn one_width_history_does_not_count_declared_fixed_memory_again_per_worker() {
+    // platform-frontend:integration-container on build-02 (#168): `--cpus 6..all --mem 3G
+    // --mem-per-worker 700M`, one run at w6 peaking at 5361 MB. Run 48709030005 then booked
+    // 13,042 MB at w10 for a 6,810 MB peak: the declared 3G was counted again in each worker's
+    // share.
+    let declared = Want {
+        cpu_min: 6,
+        cpu_max: 32,
+        mem_per_worker: 700,
+        mem_fixed: 3072,
+        mem_cap: None,
+    };
+    let w6 = history::Run {
+        workers: 6,
+        mb: 5361,
+        dur_ms: 427_018,
+        ..Default::default()
+    };
+    let (got, _) = sized(declared, &[w6], false);
+    // What the w6 run leaves to each worker beyond the declared fixed part, with headroom, is
+    // under the declared 700, so the declaration stands at every width.
+    for w in 1..=32 {
+        assert_eq!(pool::mem_for(&got, w), pool::mem_for(&declared, w), "w{w}");
+    }
+    assert!(pool::mem_for(&got, 10) >= 6810);
+    assert!(pool::mem_for(&got, 6) >= w6.mb as usize);
+}
