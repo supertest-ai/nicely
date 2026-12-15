@@ -344,4 +344,60 @@ mod tests {
         assert_eq!(report.batches, 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn closed_input_segments_are_gzipped_replayed_and_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EngineConfig::new(4, 4000);
+        let header = ServerStartHeader {
+            trace_schema_version: 1,
+            scheduler_version: "0.5.0".into(),
+            charge_rule: cfg.charge_rule,
+            start_wall_ms: 1_700_000_000_000,
+            config: cfg,
+        };
+        let opened = WirePacket {
+            seq: 1,
+            batch_id: 1,
+            mono_ms: 0,
+            wall_ms: header.start_wall_ms,
+            kind: WireKind::ConnOpened {
+                conn: ConnId(1),
+                peer: None,
+                user: None,
+            },
+        };
+        let mut writer = InputLogWriter::new(dir.path(), 0o600, "test-gz".into());
+        writer.record_batch(&EngineState::from_header(&header), &[opened]);
+        let closed = writer.active.take().unwrap().1;
+        drop(writer);
+        let age = |p: &Path, secs: u64| {
+            let f = File::options().append(true).open(p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
+        age(&closed, 2 * 3600);
+        let fresh = dir.path().join("inputs-fresh.jsonl");
+        std::fs::write(&fresh, "{}\n").unwrap();
+        let ancient = dir.path().join("inputs-ancient.jsonl.gz");
+        std::fs::write(&ancient, "").unwrap();
+        age(&ancient, (INPUT_RETENTION_DAYS + 1) * 86_400);
+
+        gzip_segments(&prune_old_inputs(dir.path(), None));
+        assert!(
+            !ancient.exists(),
+            "gzipped segments past retention are pruned"
+        );
+        let gz = PathBuf::from(format!("{}.gz", closed.display()));
+        assert!(
+            gz.exists() && !closed.exists(),
+            "a segment closed over an hour ago is gzipped"
+        );
+        assert!(
+            fresh.exists(),
+            "a segment closed within the hour stays plain"
+        );
+        let report = replay_inputs_file(&gz).unwrap();
+        assert!(report.deterministic && report.invariant_violations.is_empty());
+    }
 }
