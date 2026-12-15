@@ -29,6 +29,7 @@ govern = true                                     # wrappers ask the server when
 serve = "--idle-exit 0"                           # host flags for auto-started servers (beats NICELY_SERVE_ARGS)
 supervised = true                                 # a supervisor runs `nicely serve --supervised`
 alone_grace_s = 600                               # seconds an oversize job waits before draining
+require_scope = true                              # server: refuse tasks with no systemd scope (Linux)
 daemon_cgroups = ["system.slice/docker.service", "system.slice/containerd.service"]  # Linux daemon cgroups summed for telemetry
 ```
 
@@ -398,6 +399,8 @@ one-line error (exiting `76`) if the server speaks another protocol.
   - `args_source`: where `nicely serve` got its arguments (`"config"`, `"env_fallback"`,
     `"built_in"`, or `"explicit_argv"`; omitted by older servers, also shown in `nicely top`'s
     title bar and `/v1/status`).
+  - `unscoped_total`: tasks granted without a systemd scope since the server started (always
+    present, `0` when none; also in `/v1/status`). See `NICELY_CGROUP` and `NICELY_REQUIRE_SCOPE`.
   - `cpus_nominal`, `cpus_pool`, `cpus_used`: nominal cores, current governed share, and rounded
     committed CPU charge across active tasks and top-level leases.
   - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset fed to
@@ -756,7 +759,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
 | `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). Ignored in system mode, where `/etc/nicely/config.toml` names the socket. |
-| `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped`, and recorded with `unscoped: true` in its `task` event. |
+| `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped` and in `unscoped_total` (`/v1/status` and `nicely status --json`: every such task granted since the server started, `0` when none), and recorded with `unscoped: true` in its `task` event. A server with `NICELY_REQUIRE_SCOPE` refuses such a task instead. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
 | `NICELY_TASK_ID` | Wrapper (nested), exported to `CMD` | The task's ID, as in `--label=nicely.task=<id>` (see `NICELY_CONTAINER_ARGS` above); inherited by nested tasks, unset when ungoverned. |
@@ -769,6 +772,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |
 | `NICELY_OTEL_TRACES_FILE` | Server | Opt-in path (`0600`) for writing OTLP-JSON lines for `engine.step` and `runtime.effect` spans. |
 | `NICELY_HANDOFF` | Wrapper, `status`, `top` | Internal marker set during binary handoff so the target binary does not hand off again; stripped before running `CMD`. |
+| `NICELY_REQUIRE_SCOPE` | Server (Linux) | Set to `1` to refuse every task that has no systemd scope (see `NICELY_CGROUP`) instead of running it unscoped; `0` turns it off. Overrides `require_scope` in the server's `config.toml`; off by default. The task never starts: the wrapper prints why it has no scope and the server's refusal, and exits `69`; its `task` event has `ran: false` and `unscoped: true`. Set it on the server, not on clients: every wrapper hands off to the server's binary and the server decides. A task whose `systemd-run` fails to create its scope already exits non-zero without running, with or without it. |
 | `NICELY_REQUEUE` | Wrapper | Internal: the original arrival (epoch ms) a queued wrapper passes on when it hands off to a replacement server's binary, so the handed-off wrapper re-asks with `arrived_ms=` and keeps its place in the queue; stripped before running `CMD`. |
 | `NICELY_NO_JOB_CONTROL` | Wrapper | Internal marker set during macOS verified binary handoff when the outer wrapper lacks a job-control parent (for example, a session-leader PTY), so the handed-off wrapper does not mistake the outer handoff process for a job-control shell and deadlock on `raise(SIGSTOP)` (instead tearing down stopped children); stripped before running `CMD`. |
 | `NICELY_SERVE_ARGS_SOURCE` | Wrapper (autostart), `ensure`, `serve` | Internal marker naming where an auto-started server got its arguments (`config`, `env_fallback`, or `built_in`); set only in the server's environment. |
@@ -780,7 +784,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 
 | Location | Contents |
 |---|---|
-| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve`, `supervised`, `alone_grace_s`, and Linux `daemon_cgroups` defaults (default `~/.config/nicely/config.toml`). |
+| `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve`, `supervised`, `alone_grace_s`, `require_scope` (read by the server), and Linux `daemon_cgroups` defaults (default `~/.config/nicely/config.toml`). |
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
 | `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay` (pruned after 14 days). |

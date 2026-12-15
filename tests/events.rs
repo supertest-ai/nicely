@@ -2099,7 +2099,11 @@ fn a_server_that_requires_a_scope_refuses_a_task_it_cannot_scope_and_nothing_run
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(why), "{key}: names why ({why}): {err}");
         let t = e.task(key);
-        assert_eq!((t["ran"].clone(), t["unscoped"].clone()), (false.into(), true.into()), "{t}");
+        assert_eq!(
+            (t["ran"].clone(), t["unscoped"].clone()),
+            (false.into(), true.into()),
+            "{t}"
+        );
     };
 
     // 1. Scopes turned off in the task's environment.
@@ -2121,7 +2125,14 @@ fn a_server_that_requires_a_scope_refuses_a_task_it_cannot_scope_and_nothing_run
 
     // 3. A wrapper from another executable, as another version would be, hands off and is refused.
     let other = e.dir.join("other-nicely");
-    assert!(Command::new("cp").arg(NICELY).arg(&other).status().unwrap().success());
+    assert!(
+        Command::new("cp")
+            .arg(NICELY)
+            .arg(&other)
+            .status()
+            .unwrap()
+            .success()
+    );
     // The same arguments and environment, from another binary.
     let c = e.nicely(&run("handed-off"));
     let out = Command::new(&other)
