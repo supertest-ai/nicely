@@ -2151,3 +2151,66 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn a_sliced_tasks_slots_lent_to_its_leases_stay_held_until_its_slice_is_empty() {
+    // T1 (3 CPUs) lends 2 to lease L, run inside T1's slice. T1's wrapper dies: L dies in the
+    // slice kill and settles first, but the slice may still hold processes until it reports
+    // empty, so none of T1's 3 CPUs may go before then (ADR 0002 §4).
+    let mut h = LeaseHarness::new(4);
+    let (t1_pk, l_pk) = (proc_key(501, 1), proc_key(502, 2));
+    let (t1_conn, t1) = h.open_task(t1_pk, 3, 3);
+    h.run(WireKind::Frame {
+        conn: t1_conn,
+        frame: ClientFrame::KillHandle {
+            slice: "nicely_501.slice".into(),
+            cgroup: Some("/sys/fs/cgroup/nicely_501.slice".into()),
+            refused: None,
+        },
+    });
+    let (l_conn, _l) = h.open_lease(l_pk, 2, &[t1_pk]);
+    assert_eq!(h.state.world.total_root_charge_mc(), 3_000);
+
+    let closed = h.run(WireKind::ConnClosed { conn: t1_conn });
+    let slice_op = closed
+        .iter()
+        .find_map(|e| match e {
+            Effect::KillSlice { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("a slice kill");
+    // Everything but the slice kill settles: the lease's kill, its FIFO, its tokens.
+    let mut effects = closed;
+    effects.extend(h.run(WireKind::ConnClosed { conn: l_conn }));
+    while !effects.is_empty() {
+        let mut next = Vec::new();
+        for ef in effects {
+            next.extend(match ef {
+                Effect::Kill { op, target, .. } => h.run(WireKind::KillDone {
+                    op,
+                    target,
+                    killed: true,
+                }),
+                Effect::RemoveFifo { op, lease } => h.run(WireKind::FifoRemoved { op, lease }),
+                Effect::TakeTokens { op, lease, max } => {
+                    h.run(WireKind::TokensTaken { op, lease, n: max })
+                }
+                Effect::PutTokens { op, lease, n } => h.run(WireKind::TokensPut { op, lease, n }),
+                _ => Vec::new(),
+            });
+        }
+        effects = next;
+    }
+    assert_eq!(
+        h.state.world.total_root_charge_mc(),
+        3_000,
+        "the lease's slots went before its slice was empty"
+    );
+
+    h.run(WireKind::KillDone {
+        op: slice_op,
+        target: OwnerId::Task(t1),
+        killed: true,
+    });
+    assert_eq!(h.state.world.total_root_charge_mc(), 0);
+}
