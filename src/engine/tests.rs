@@ -170,16 +170,8 @@ fn a_lease_never_borrows_from_another_users_lease() {
     let req = req_frame(1, PriorityClass::Gate, alices, vec![outer]);
     let effects = request_as(&mut s, &mut seq, ConnId(3), Some(alices), alice, req);
     let effects = drive_fifo_effects(&mut s, &mut seq, effects);
-    assert!(
-        effects.iter().any(|e| matches!(
-            e,
-            Effect::TakeTokens {
-                lease: LeaseId(1),
-                ..
-            }
-        )),
-        "alice's own outer lease lends to her inner one: {effects:?}"
-    );
+    // The pool is full: only borrowing from her own outer lease can grant alice's inner one.
+    assert!(lease_granted(&effects, ConnId(3)), "{effects:?}");
 }
 
 #[test]
