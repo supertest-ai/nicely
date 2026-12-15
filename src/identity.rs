@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 /// The wire protocol. Bump it on any change a client or server of another version can't handle;
 /// a mismatch is refused loudly. 2: `REQ` says its protocol (`nicely run` hands off). 3: `REQ`
 /// carries the client's own jobserver FIFO by descriptor, and a lease's `GRANT` names no path.
-pub const PROTOCOL: u32 = 3;
+/// 4: the `KILL_HANDLE` frame and its reply, frozen from here on (ADR 0002 §8, §12).
+pub const PROTOCOL: u32 = 4;
 
 /// The first release whose `nicely run` hands off to the server's binary and says its protocol on
 /// `REQ`. A server refuses a `REQ` from an older one (ADR 0002 §12).

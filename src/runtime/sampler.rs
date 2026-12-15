@@ -631,6 +631,7 @@ impl Sampler {
         roots: &[SampleRoot],
         run_pids: &[RunId],
         sample_daemon_mem: bool,
+        task_cgroups: &[(crate::engine::types::OwnerId, String)],
     ) -> MachineSample {
         let now = Instant::now();
         let run_liveness: Vec<(RunId, bool)> = run_pids
@@ -646,9 +647,13 @@ impl Sampler {
             Path::new("/sys/fs/cgroup"),
             unsafe { libc::getuid() },
             &mut self.twin_trackers,
+            task_cgroups,
         );
         #[cfg(not(target_os = "linux"))]
-        let cur_slices: HashMap<ProcKey, SliceStats> = HashMap::new();
+        let cur_slices: HashMap<ProcKey, SliceStats> = {
+            let _ = task_cgroups;
+            HashMap::new()
+        };
         let cur_slice_cpu = slice_cpu(&cur_slices);
         let mut union_cur: HashSet<ProcKey> = HashSet::new();
         let mut per_root_cur: Vec<(SampleRoot, HashSet<ProcKey>)> = Vec::new();
@@ -1184,7 +1189,8 @@ impl RootfulTwinTracker {
 }
 
 /// CPU time (µs) and instantaneous non-reclaimable memory (bytes, from `memory.stat`) of each
-/// task's user-systemd slice (`nicely_<wrapper_pid>.slice`, falling back to
+/// task's user-systemd slice: the validated one from its kill handle in `task_cgroups` (ADR 0002
+/// §6), else the server's own user's `nicely_<wrapper_pid>.slice`, falling back to
 /// `app.slice/nicely-<wrapper_pid>.scope` only when the slice directory itself does not exist)
 /// and, via `twin_trackers`, any containers placed by rootful Docker in the root-level slice of
 /// the same name.
@@ -1194,6 +1200,7 @@ fn task_slice_stats(
     cgroup_root: &Path,
     uid: u32,
     twin_trackers: &mut HashMap<ProcKey, RootfulTwinTracker>,
+    task_cgroups: &[(crate::engine::types::OwnerId, String)],
 ) -> HashMap<ProcKey, SliceStats> {
     let active_keys: HashSet<ProcKey> = roots
         .iter()
@@ -1207,7 +1214,10 @@ fn task_slice_stats(
         .filter(|r| matches!(r.id, crate::engine::types::OwnerId::Task(_)))
         .filter_map(|r| {
             let k = r.root_proc?;
-            let own_dir = task_slice_dir(cgroup_root, uid, k.pid);
+            let own_dir = task_cgroups.iter().find(|(id, _)| *id == r.id).map_or_else(
+                || task_slice_dir(cgroup_root, uid, k.pid),
+                |(_, d)| d.into(),
+            );
             let own_usec = read_cpu_stat_usec(&own_dir);
             let own_mem = read_task_own_nonreclaimable_bytes(&own_dir, k.pid);
             let tracker = twin_trackers
@@ -2528,6 +2538,35 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
     }
 
     #[test]
+    fn a_task_with_a_validated_slice_is_sampled_there_not_under_the_servers_uid() {
+        use crate::engine::types::{OwnerId, TaskId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Another user's slice, the one the task's kill handle resolved to.
+        let theirs = tmp
+            .path()
+            .join("user.slice/user-2000.slice/user@2000.service/nicely_101.slice");
+        // A decoy at the path built from the server's own uid.
+        let ours = task_slice_dir(tmp.path(), 1000, 101);
+        for (d, usec) in [(&theirs, 4_000_000), (&ours, 9_000_000)] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("cpu.stat"), format!("usage_usec {usec}\n")).unwrap();
+        }
+        let key = ProcKey {
+            pid: 101,
+            start_time: 1,
+        };
+        let roots = [SampleRoot {
+            id: OwnerId::Task(TaskId(1)),
+            pgid: None,
+            root_proc: Some(key),
+        }];
+        let validated = [(OwnerId::Task(TaskId(1)), theirs.display().to_string())];
+        let stats = task_slice_stats(&roots, tmp.path(), 1000, &mut HashMap::new(), &validated);
+        assert_eq!(stats[&key].cpu.own_usec, Some(4_000_000));
+    }
+
+    #[test]
     fn cpu_in_a_tasks_slice_beyond_its_tree_counts_for_the_task() {
         use crate::engine::types::{LeaseId, OwnerId, TaskId};
 
@@ -2565,11 +2604,23 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         stat(102, 1_000_000);
         stat(104, 1_000_000);
         let mut trackers = HashMap::new();
-        let prev = slice_cpu(&task_slice_stats(&roots, tmp.path(), 1000, &mut trackers));
+        let prev = slice_cpu(&task_slice_stats(
+            &roots,
+            tmp.path(),
+            1000,
+            &mut trackers,
+            &[],
+        ));
         stat(101, 3_500_000);
         stat(102, 1_200_000);
         stat(104, 9_000_000);
-        let cur = slice_cpu(&task_slice_stats(&roots, tmp.path(), 1000, &mut trackers));
+        let cur = slice_cpu(&task_slice_stats(
+            &roots,
+            tmp.path(),
+            1000,
+            &mut trackers,
+            &[],
+        ));
 
         let usage = |id, cpu_ms| RootUsage {
             id,
@@ -2595,7 +2646,13 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
         // A slice that appeared since the last sample counts from zero.
         stat(103, 700_000);
-        let cur = slice_cpu(&task_slice_stats(&roots, tmp.path(), 1000, &mut trackers));
+        let cur = slice_cpu(&task_slice_stats(
+            &roots,
+            tmp.path(),
+            1000,
+            &mut trackers,
+            &[],
+        ));
         let mut per_root: Vec<RootUsage> = roots.iter().map(|r| usage(r.id, 0)).collect();
         add_slice_cpu(&roots, &mut per_root, &prev, &cur);
         assert_eq!(per_root[2].cpu_ms, 700);
@@ -3467,7 +3524,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             overlaps_surviving_root: false,
         };
         let empty = HashMap::new();
-        let t1 = slice_cpu(&task_slice_stats(&roots, cg_root, uid, &mut trackers));
+        let t1 = slice_cpu(&task_slice_stats(&roots, cg_root, uid, &mut trackers, &[]));
         assert_eq!(t1[&key(201)].twin_usec, Some(2_000_000));
         assert_eq!(t1[&key(202)].twin_usec, None);
 
@@ -3493,7 +3550,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         write_stat(&stale_a, 65_000_000);
         write_stat(&task2_new, 1_400_000);
 
-        let t2 = slice_cpu(&task_slice_stats(&roots, cg_root, uid, &mut trackers));
+        let t2 = slice_cpu(&task_slice_stats(&roots, cg_root, uid, &mut trackers, &[]));
         assert_eq!(t2[&key(201)].twin_usec, Some(2_900_000));
         assert_eq!(t2[&key(202)].twin_usec, Some(1_400_000));
 
@@ -4252,7 +4309,7 @@ anon_thp 2097152
             },
         ];
 
-        let stats = task_slice_stats(&roots, cg, uid, &mut trackers);
+        let stats = task_slice_stats(&roots, cg, uid, &mut trackers, &[]);
         assert_eq!(stats[&key(301)].nonreclaimable_bytes, Some(150 * mib));
         assert_eq!(
             stats[&key(302)].nonreclaimable_bytes,

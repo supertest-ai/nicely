@@ -113,6 +113,16 @@ pub enum ClientFrame {
         pgid: i32,
         leader_start_time: Option<u64>,
     },
+    /// `KILL_HANDLE <slice>`, with the slice's `cgroup.kill` descriptor passed over `SCM_RIGHTS`
+    /// (ADR 0002 §4). The socket edge checks the descriptor and keeps it; this carries only the
+    /// outcome: the validated slice directory, else why the descriptor was refused.
+    KillHandle {
+        slice: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cgroup: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+    },
     Done,
     Cpu {
         ms: u64,
@@ -378,6 +388,11 @@ pub enum ServerFrame {
     Err {
         message: String,
     },
+    /// The reply to `KILL_HANDLE`: whether the server keeps the slice's kill handle. The wrapper
+    /// spawns its command only after it (ADR 0002 §4). Frozen with the frame (ADR 0002 §8).
+    KillHandle {
+        accepted: bool,
+    },
 }
 
 impl ServerFrame {
@@ -460,6 +475,8 @@ impl ServerFrame {
             Self::Supervised => "SUPERVISED\n".into(),
             Self::RefuseUnavailable { message } => format!("ERR unavailable {message}\n"),
             Self::Err { message } => format!("ERR {message}\n"),
+            Self::KillHandle { accepted: true } => "KILL_HANDLE ok\n".into(),
+            Self::KillHandle { accepted: false } => "KILL_HANDLE refused\n".into(),
         }
     }
 }
@@ -607,6 +624,11 @@ pub fn parse_client_line(
                 leader_start_time: Some(start),
             },
             _ => ClientFrame::Unknown,
+        },
+        ["KILL_HANDLE", slice] => ClientFrame::KillHandle {
+            slice: (*slice).to_string(),
+            cgroup: None,
+            refused: Some("no descriptor".into()),
         },
         ["WANT", lo, hi, per, fixed, c, rest @ ..] => {
             let est_ms = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -805,6 +827,29 @@ mod tests {
                 client_proto: "99".into()
             }
         );
+    }
+
+    #[test]
+    fn a_kill_handle_line_alone_carries_no_descriptor_and_is_refused() {
+        let f = parse_client_line("KILL_HANDLE nicely_5.slice\n", 3, |_, _| unreachable!());
+        let ClientFrame::KillHandle {
+            slice,
+            cgroup,
+            refused,
+        } = f
+        else {
+            panic!("{f:?}");
+        };
+        assert_eq!(slice, "nicely_5.slice");
+        assert_eq!(cgroup, None);
+        assert!(refused.is_some());
+        // Anything else is a line this server doesn't know, ignored.
+        for line in ["KILL_HANDLE\n", "KILL_HANDLE a b\n"] {
+            assert_eq!(
+                parse_client_line(line, 3, |_, _| unreachable!()),
+                ClientFrame::Unknown
+            );
+        }
     }
 
     #[test]

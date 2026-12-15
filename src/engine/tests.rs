@@ -10045,3 +10045,241 @@ fn group_mode_starts_tasks_of_one_run_in_arrival_order() {
         "the long task starts once the short one ends"
     );
 }
+
+fn task_granted(effects: &[Effect], to: ConnId) -> bool {
+    effects.iter().any(
+        |e| matches!(e, Effect::Send { conn, frame: ServerFrame::GrantTask { .. } } if *conn == to),
+    )
+}
+
+fn kill_handle_reply(effects: &[Effect], to: ConnId) -> Option<bool> {
+    effects.iter().find_map(|e| match e {
+        Effect::Send {
+            conn,
+            frame: ServerFrame::KillHandle { accepted },
+        } if *conn == to => Some(*accepted),
+        _ => None,
+    })
+}
+
+fn kill_handle(
+    s: &mut EngineState,
+    seq: &mut u64,
+    conn: ConnId,
+    cgroup: Option<&str>,
+) -> Vec<Effect> {
+    send(
+        s,
+        seq,
+        WireKind::Frame {
+            conn,
+            frame: ClientFrame::KillHandle {
+                slice: "nicely_1001.slice".into(),
+                cgroup: cgroup.map(str::to_string),
+                refused: cgroup
+                    .is_none()
+                    .then(|| "not on a cgroup v2 file system".into()),
+            },
+        },
+    )
+}
+
+fn slice_kills(effects: &[Effect]) -> Vec<(crate::engine::types::OpId, OwnerId, ConnId)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::KillSlice { op, target, conn } => Some((*op, *target, *conn)),
+            _ => None,
+        })
+        .collect()
+}
+
+const SLICE_DIR: &str =
+    "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/nicely_1001.slice";
+
+#[test]
+fn a_running_tasks_kill_handle_is_acknowledged_and_any_other_is_refused_and_closed() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let peer = |pid| ProcKey { pid, start_time: 7 };
+    let granted = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some(peer(1001)),
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    assert!(task_granted(&granted, ConnId(1)));
+    // A task still queued behind it has no slice yet.
+    let queued = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(peer(1002)),
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    assert!(!task_granted(&queued, ConnId(2)));
+
+    let eff = kill_handle(&mut s, &mut seq, ConnId(2), Some(SLICE_DIR));
+    assert_eq!(kill_handle_reply(&eff, ConnId(2)), Some(false));
+    assert!(eff.contains(&Effect::DropKillHandle { conn: ConnId(2) }));
+
+    // A descriptor the edge refused is refused here too; nothing was kept to close.
+    let eff = kill_handle(&mut s, &mut seq, ConnId(1), None);
+    assert_eq!(kill_handle_reply(&eff, ConnId(1)), Some(false));
+    assert!(
+        !eff.iter()
+            .any(|e| matches!(e, Effect::DropKillHandle { .. }))
+    );
+
+    let eff = kill_handle(&mut s, &mut seq, ConnId(1), Some(SLICE_DIR));
+    assert_eq!(kill_handle_reply(&eff, ConnId(1)), Some(true));
+    assert!(
+        !eff.iter()
+            .any(|e| matches!(e, Effect::DropKillHandle { .. }))
+    );
+
+    // Sampling reads the validated slice, not one built from a uid.
+    let tick = send(&mut s, &mut seq, WireKind::Tick);
+    let cgroups = tick.iter().find_map(|e| match e {
+        Effect::SampleMachine { task_cgroups, .. } => Some(task_cgroups.clone()),
+        _ => None,
+    });
+    let task = s
+        .world
+        .tasks
+        .values()
+        .find(|t| t.conn == ConnId(1))
+        .unwrap()
+        .id;
+    assert_eq!(
+        cgroups,
+        Some(vec![(OwnerId::Task(task), SLICE_DIR.to_string())])
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn closing_a_task_with_a_kill_handle_kills_its_slice_and_holds_capacity_until_it_is_empty() {
+    // Clean (DONE first, leftover containers) and unclean closes alike.
+    for done_first in [true, false] {
+        let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+        let mut seq = 0;
+        let a = ProcKey {
+            pid: 1001,
+            start_time: 7,
+        };
+        request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            Some(a),
+            want_frame(2, 2, PriorityClass::Gate, None),
+        );
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Pgid {
+                    pgid: 1005,
+                    leader_start_time: Some(9),
+                },
+            },
+        );
+        kill_handle(&mut s, &mut seq, ConnId(1), Some(SLICE_DIR));
+        let queued = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            Some(ProcKey {
+                pid: 1002,
+                start_time: 7,
+            }),
+            want_frame(2, 2, PriorityClass::Gate, None),
+        );
+        assert!(!task_granted(&queued, ConnId(2)));
+        if done_first {
+            send(
+                &mut s,
+                &mut seq,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: ClientFrame::Done,
+                },
+            );
+        }
+
+        let closed = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        let kills = slice_kills(&closed);
+        assert_eq!(kills.len(), 1, "done_first={done_first}: {closed:?}");
+        let (op, target, conn) = kills[0];
+        assert_eq!(conn, ConnId(1));
+        // The slice kill replaces the process-group kill.
+        assert!(
+            !closed.iter().any(|e| matches!(e, Effect::Kill { .. })),
+            "done_first={done_first}: {closed:?}"
+        );
+        assert!(
+            !task_granted(&closed, ConnId(2)),
+            "charge held while populated"
+        );
+        let tick = send(&mut s, &mut seq, WireKind::Tick);
+        assert!(
+            !task_granted(&tick, ConnId(2)),
+            "charge held while populated"
+        );
+
+        let empty = send(
+            &mut s,
+            &mut seq,
+            WireKind::KillDone {
+                op,
+                target,
+                killed: true,
+            },
+        );
+        assert!(
+            task_granted(&empty, ConnId(2)),
+            "done_first={done_first}: the charge goes once the slice is empty: {empty:?}"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn a_task_without_a_kill_handle_closes_as_before() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some(ProcKey {
+            pid: 1001,
+            start_time: 7,
+        }),
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(ProcKey {
+            pid: 1002,
+            start_time: 7,
+        }),
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    let closed = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    assert!(slice_kills(&closed).is_empty());
+    assert!(task_granted(&closed, ConnId(2)));
+}

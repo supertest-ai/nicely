@@ -5,6 +5,7 @@
 //! `events-YYYY-MM.jsonl` persistence, and signal handling. Contains zero scheduling logic.
 pub mod fifo;
 pub mod http_status;
+mod kill_handle;
 pub mod replay;
 pub mod sampler;
 mod trace_file;
@@ -87,7 +88,11 @@ struct SampleJob {
     roots: Vec<SampleRoot>,
     run_pids: Vec<RunId>,
     sample_daemon_mem: bool,
+    task_cgroups: Vec<(crate::engine::types::OwnerId, String)>,
 }
+
+/// Validated kill handles, by the task connection that passed them (ADR 0002 §4).
+type KillHandles = Arc<Mutex<HashMap<ConnId, kill_handle::KillHandle>>>;
 
 fn now_wall_ms() -> u64 {
     SystemTime::now()
@@ -171,6 +176,7 @@ pub(crate) fn serve(
 
     // Wire-only bridge for handlers (FIFO, sampler, kill) that only emit `WireKind`.
     let (wire_tx, wire_rx) = mpsc::channel::<WireKind>();
+    let kill_handles: KillHandles = Arc::default();
     {
         let tx = tx.clone();
         thread::spawn(move || {
@@ -214,8 +220,10 @@ pub(crate) fn serve(
                         roots,
                         run_pids,
                         sample_daemon_mem,
+                        task_cgroups,
                     }) => {
-                        let sample = sampler.sample(&roots, &run_pids, sample_daemon_mem);
+                        let sample =
+                            sampler.sample(&roots, &run_pids, sample_daemon_mem, &task_cgroups);
                         WireKind::Sampled { op, sample }
                     }
                     SamplerMsg::ProbeContainerVm(op) => {
@@ -321,6 +329,7 @@ pub(crate) fn serve(
         let tx = tx.clone();
         let door = door.clone();
         let wire_tx = wire_tx.clone();
+        let kill_handles = kill_handles.clone();
         thread::spawn(move || {
             let mut next_conn = 0u64;
             loop {
@@ -346,6 +355,7 @@ pub(crate) fn serve(
                         }
                         let wtx = wire_tx.clone();
                         let fifos = received_fifos.clone();
+                        let handles = kill_handles.clone();
                         thread::spawn(move || {
                             client_reader_thread(
                                 conn,
@@ -355,6 +365,7 @@ pub(crate) fn serve(
                                 wtx,
                                 &fifos,
                                 live,
+                                handles,
                             );
                         });
                     }
@@ -480,6 +491,25 @@ pub(crate) fn serve(
                         let _ = wtx.send(WireKind::KillDone { op, target, killed });
                     });
                 }
+                Effect::KillSlice { op, target, conn } => {
+                    let handle = kill_handles.lock().unwrap().remove(&conn);
+                    let wtx = wire_tx.clone();
+                    thread::spawn(move || {
+                        let killed = handle.is_some();
+                        if let Some(h) = handle {
+                            kill_handle::kill_and_wait(h, |e| {
+                                eprintln!(
+                                    "nicely: warning: cannot read a closed task's slice ({e}); \
+                                     holding its charge and trying again"
+                                )
+                            });
+                        }
+                        let _ = wtx.send(WireKind::KillDone { op, target, killed });
+                    });
+                }
+                Effect::DropKillHandle { conn } => {
+                    kill_handles.lock().unwrap().remove(&conn);
+                }
                 Effect::StopSlice { peer } => {
                     if cfg!(target_os = "linux") && peer.pid > 0 {
                         let uid = unsafe { libc::getuid() };
@@ -512,12 +542,14 @@ pub(crate) fn serve(
                     snapshot_roots,
                     run_pids,
                     sample_daemon_mem,
+                    task_cgroups,
                 } => {
                     let _ = sample_tx.send(SamplerMsg::Sample(SampleJob {
                         op,
                         roots: snapshot_roots,
                         run_pids,
                         sample_daemon_mem,
+                        task_cgroups,
                     }));
                 }
                 Effect::ProbeContainerVm { op } => {
@@ -673,6 +705,8 @@ fn effect_name(eff: &Effect) -> &'static str {
         Effect::Close { .. } => "close",
         Effect::Kill { .. } => "kill",
         Effect::StopSlice { .. } => "stop_slice",
+        Effect::KillSlice { .. } => "kill_slice",
+        Effect::DropKillHandle { .. } => "drop_kill_handle",
         Effect::MakeFifo { .. } => "make_fifo",
         Effect::PutTokens { .. } => "put_tokens",
         Effect::TakeTokens { .. } => "take_tokens",
@@ -689,6 +723,7 @@ fn effect_name(eff: &Effect) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn client_reader_thread(
     conn: ConnId,
     stream: UnixStream,
@@ -697,6 +732,7 @@ fn client_reader_thread(
     wire_tx: mpsc::Sender<WireKind>,
     received_fifos: &fifo::ReceivedFifos,
     live: Live,
+    kill_handles: KillHandles,
 ) {
     let mut live = Some(live);
     // Read while the client surely lives, for its PGID report.
@@ -733,7 +769,8 @@ fn client_reader_thread(
                 None => ClientFrame::Unknown,
             };
         }
-        // A descriptor is kept only as a REQ's jobserver FIFO; any other is closed here.
+        // A descriptor is kept only as a REQ's jobserver FIFO or a KILL_HANDLE's slice kill
+        // file; any other is closed here.
         let fds = reader.take_fds();
         if matches!(frame, ClientFrame::Req(_)) {
             let checked = match fds.as_slice() {
@@ -750,6 +787,33 @@ fn client_reader_thread(
                     frame = ClientFrame::FifoRefused { reason };
                 }
             }
+        } else if let ClientFrame::KillHandle { slice, .. } = &frame {
+            // Checked from the descriptor alone, and kept here: only the outcome is a frame.
+            let checked = match <[_; 1]>::try_from(fds) {
+                Ok([fd]) => kill_handle::validate(fd, user, peer.map(|p| p.pid), slice),
+                Err(fds) => Err(format!(
+                    "KILL_HANDLE came with {} descriptors, not 1",
+                    fds.len()
+                )),
+            };
+            let (cgroup, refused) = match checked {
+                Ok(handle) => match kill_handles.lock().unwrap().entry(conn) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        (None, Some("a second kill handle".into()))
+                    }
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let dir = handle.dir.display().to_string();
+                        v.insert(handle);
+                        (Some(dir), None)
+                    }
+                },
+                Err(why) => (None, Some(why)),
+            };
+            frame = ClientFrame::KillHandle {
+                slice: slice.clone(),
+                cgroup,
+                refused,
+            };
         }
         if matches!(frame, ClientFrame::Watch | ClientFrame::ShutdownIfIdle) {
             // Watchers and SHUTDOWN_IF_IDLE callers do not keep an idle server alive.

@@ -290,6 +290,11 @@ pub struct TaskState {
     pub legacy_children: BTreeMap<LeaseId, usize>,
     /// Owner-local FIFO queue for legacy nested leases waiting when task width is fully lent.
     pub local_queue: VecDeque<LeaseId>,
+    /// The task's slice directory, once its `cgroup.kill` handle was validated and kept (ADR 0002
+    /// §4): the runtime holds the descriptor under the task's connection. Sampling reads this
+    /// directory, and closing the connection kills the slice through the handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_cgroup: Option<String>,
 }
 
 impl TaskState {
@@ -676,6 +681,12 @@ pub struct WorldDelta {
     pub leave_requests: Vec<Option<ConnId>>,
     pub immediate_kills: Vec<(OpId, OwnerId, i32, Option<ProcKey>)>,
     pub immediate_slice_stops: Vec<ProcKey>,
+    /// `(op, target, conn)`: kill a closed task's slice through the handle kept under `conn`.
+    pub immediate_slice_kills: Vec<(OpId, OwnerId, ConnId)>,
+    /// The reply to each `KILL_HANDLE` frame: kept, else refused and why.
+    pub kill_handle_replies: Vec<(ConnId, Result<(), String>)>,
+    /// Connections whose edge-kept kill handle the engine refused, to be closed.
+    pub dropped_kill_handles: Vec<ConnId>,
     pub immediate_remove_fifos: Vec<(OpId, LeaseId)>,
     pub immediate_cancel_takers: Vec<LeaseId>,
     pub immediate_puts: Vec<(OpId, LeaseId, usize)>,
@@ -1363,6 +1374,7 @@ impl WorldState {
                         past_head: None,
                         legacy_children: BTreeMap::new(),
                         local_queue: VecDeque::new(),
+                        kill_cgroup: None,
                     },
                 );
                 if has_cmem && !self.container_vm_probed && self.container_vm_probe_op.is_none() {
@@ -1384,6 +1396,34 @@ impl WorldState {
                 } else {
                     self.dropped_results += 1;
                 }
+            }
+            DomainFact::KillHandle {
+                conn,
+                task,
+                slice,
+                cgroup,
+                refused,
+            } => {
+                // Kept only for a running task's first handle; the frame comes once, after GRANT.
+                let t = task.and_then(|task| self.tasks.get_mut(&task)).filter(|t| {
+                    t.conn == conn && t.grant.is_some() && !t.done && t.kill_cgroup.is_none()
+                });
+                let reply = match (t, cgroup, refused) {
+                    (Some(t), Some(dir), _) => {
+                        t.kill_cgroup = Some(dir);
+                        Ok(())
+                    }
+                    (_, Some(_), _) => {
+                        // Validated and kept at the edge, but not this connection's to keep.
+                        delta.dropped_kill_handles.push(conn);
+                        Err(format!("{slice}: not a running task's first"))
+                    }
+                    (_, None, why) => Err(format!(
+                        "{slice}: {}",
+                        why.unwrap_or_else(|| "no descriptor".into())
+                    )),
+                };
+                delta.kill_handle_replies.push((conn, reply));
             }
             DomainFact::TaskDone { task } => {
                 // DONE immediately revokes owner eligibility while keeping capacity until EOF
@@ -1945,12 +1985,23 @@ impl WorldState {
                 other.past_head = None;
             }
         }
+        // A task with a kill handle: whenever its connection closes, even after DONE (leftover
+        // containers), its slice is killed through the handle, and its charge is held until the
+        // slice is empty (ADR 0002 §4).
+        let mut pending_cancel = t.kill_cgroup.is_some().then(|| {
+            let op = self.alloc_op();
+            delta
+                .immediate_slice_kills
+                .push((op, OwnerId::Task(task), t.conn));
+            (op, t.pgid.unwrap_or(0))
+        });
         // If task was running and disconnected without DONE, cancel its pgid and stop its slice.
-        let mut pending_cancel = None;
         let unclean = t.grant.is_some() && !t.done && !t.cancelled;
         if unclean {
             t.cancelled = true;
-            if let Some(pgid) = t.pgid {
+            if pending_cancel.is_none()
+                && let Some(pgid) = t.pgid
+            {
                 let leader = t.leader_start_time.map(|st| ProcKey {
                     pid: pgid,
                     start_time: st,
@@ -1973,10 +2024,17 @@ impl WorldState {
             }
         }
         // Promote any surviving legacy child leases to root leases, transferring the task's
-        // already-backed integer charge (exact conservation: sum_after <= sum_before!).
+        // already-backed integer charge (exact conservation: sum_after <= sum_before!). A task
+        // with a kill handle transfers none: its leases run in its slice, so the slice kill holds
+        // all of its charge until the slice is empty (ADR 0002 §4).
+        let sliced = t.kill_cgroup.is_some();
         let mut remaining_task_charge = t.charge_mc;
         for (&clid, &borrowed) in &t.legacy_children {
-            let transfer_mc = ((borrowed as u64) * 1000).min(remaining_task_charge);
+            let transfer_mc = if sliced {
+                0
+            } else {
+                ((borrowed as u64) * 1000).min(remaining_task_charge)
+            };
             remaining_task_charge = remaining_task_charge.saturating_sub(transfer_mc);
             if let Some(cl) = self.leases.get_mut(&clid) {
                 cl.owner = None;

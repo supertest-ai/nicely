@@ -36,6 +36,17 @@ pub enum Effect {
     StopSlice {
         peer: ProcKey,
     },
+    /// Kill a closed task's slice through the `cgroup.kill` handle kept under `conn`, then answer
+    /// `KillDone` once the slice is empty or gone (ADR 0002 §4).
+    KillSlice {
+        op: OpId,
+        target: OwnerId,
+        conn: ConnId,
+    },
+    /// Close any kill handle kept under `conn`: the engine refused it.
+    DropKillHandle {
+        conn: ConnId,
+    },
     MakeFifo {
         op: OpId,
         lease: LeaseId,
@@ -66,6 +77,10 @@ pub enum Effect {
         run_pids: Vec<RunId>,
         #[serde(default)]
         sample_daemon_mem: bool,
+        /// Each task's validated slice directory, read instead of one built from a uid (ADR 0002
+        /// §6).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        task_cgroups: Vec<(OwnerId, String)>,
     },
     ProbeContainerVm {
         op: OpId,
@@ -1280,8 +1295,27 @@ pub fn project_effects(
             leader: *leader,
         });
     }
+    for &(op, target, conn) in &delta.immediate_slice_kills {
+        effects.push(Effect::KillSlice { op, target, conn });
+    }
     for &peer in &delta.immediate_slice_stops {
         effects.push(Effect::StopSlice { peer });
+    }
+    for &conn in &delta.dropped_kill_handles {
+        effects.push(Effect::DropKillHandle { conn });
+    }
+    for (conn, reply) in &delta.kill_handle_replies {
+        if let Err(why) = reply {
+            effects.push(Effect::Warn {
+                line: format!("nicely: refused a kill handle for {why}"),
+            });
+        }
+        effects.push(Effect::Send {
+            conn: *conn,
+            frame: ServerFrame::KillHandle {
+                accepted: reply.is_ok(),
+            },
+        });
     }
     for &(op, lease) in &delta.immediate_remove_fifos {
         effects.push(Effect::RemoveFifo { op, lease });
@@ -1560,6 +1594,12 @@ pub fn project_effects(
             let root_ids: Vec<OwnerId> = roots.iter().map(|r| r.id).collect();
             let run_pids: Vec<RunId> = w.runs.values().map(|r| r.id.clone()).collect();
             let sample_daemon_mem = w.has_running_unmeasured_task();
+            let task_cgroups = w
+                .tasks
+                .values()
+                .filter(|t| t.grant.is_some())
+                .filter_map(|t| Some((OwnerId::Task(t.id), t.kill_cgroup.clone()?)))
+                .collect();
             let op = w.alloc_op();
             w.last_sample_op = Some(op);
             w.pending_ops
@@ -1569,6 +1609,7 @@ pub fn project_effects(
                 snapshot_roots: roots,
                 run_pids,
                 sample_daemon_mem,
+                task_cgroups,
             });
         }
 
@@ -1830,6 +1871,7 @@ mod tests {
             past_head: None,
             legacy_children: BTreeMap::new(),
             local_queue: VecDeque::new(),
+            kill_cgroup: None,
             orig_arrival_ms: None,
         };
 
