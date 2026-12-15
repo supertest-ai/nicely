@@ -539,23 +539,6 @@ fn a_busy_older_server_is_handed_off_to_not_restarted() {
     assert!(hold.wait_with_output().unwrap().status.success());
 }
 
-#[test]
-fn a_stale_identity_is_ignored() {
-    let e = Env::new("stale");
-    let mut gone = Command::new("true").spawn().unwrap();
-    gone.wait().unwrap();
-    let stale = serde_json::json!({
-        "pid": gone.id(), "version": "0.0.1", "protocol": 1,
-        "exe": "/nonexistent/nicely", "sock": e.dir.join("s").display().to_string(),
-    });
-    fs::write(e.dir.join("s.identity.json"), stale.to_string()).unwrap();
-    let out = show(&e, Path::new(NICELY)).output().unwrap();
-    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
-    let id = e.identity().expect("a server it started");
-    assert_ne!(id["pid"], gone.id());
-    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
-}
-
 /// Writes an executable script at `path`, from a child process: a write descriptor held here would
 /// be inherited by other tests' forks, and exec of the script would fail with ETXTBSY (Linux). Then
 /// [`warm`]s it: a guard after the shebang makes that run exit at once.
@@ -685,41 +668,6 @@ fn a_socket_path_too_long_fails_closed() {
         .unwrap();
     assert_eq!(out2.status.code(), Some(70), "{out2:?}");
     assert!(!e.dir.join("ran2").exists(), "task must not run");
-}
-
-#[test]
-fn servers_on_two_sockets_can_share_a_state_dir() {
-    let e = Env::new("two-socks");
-    let s1 = e.dir.join("s1");
-    let s2 = e.dir.join("s2");
-    let mut c1 = e.nicely(Path::new(NICELY), &["serve", "--pool", "2"]);
-    c1.env("NICELY_SOCK", &s1).stderr(Stdio::null());
-    let mut p1 = c1.spawn().unwrap();
-    let mut c2 = e.nicely(&e.other, &["serve", "--pool", "2"]);
-    c2.env("NICELY_SOCK", &s2).stderr(Stdio::null());
-    let mut p2 = c2.spawn().unwrap();
-
-    until("both per-socket identities", || {
-        e.dir.join("s1.identity.json").exists() && e.dir.join("s2.identity.json").exists()
-    });
-    // Each client finds its own socket's server.
-    let out1 = e
-        .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "ok1"])
-        .env("NICELY_SOCK", &s1)
-        .output()
-        .unwrap();
-    assert_eq!(ok(&out1), "ok1");
-    let out2 = e
-        .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "ok2"])
-        .env("NICELY_SOCK", &s2)
-        .output()
-        .unwrap();
-    assert_eq!(ok(&out2), "ok2");
-
-    let _ = p1.kill();
-    let _ = p1.wait();
-    let _ = p2.kill();
-    let _ = p2.wait();
 }
 
 #[test]

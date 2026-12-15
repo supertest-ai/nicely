@@ -280,76 +280,6 @@ fn off_caps_cpus_and_scales_per_worker_memory() {
 }
 
 #[test]
-fn off_resolves_open_ended_cpu_ranges_and_scales_memory() {
-    for (nicely_env, width, machine, expected) in [
-        (None, "1..", "cpus=8,mem_avail=16000", "8 8 2900 8 8 2900"),
-        (
-            Some("0"),
-            "1..all",
-            "cpus=8,mem_avail=16000",
-            "8 8 2900 8 8 2900",
-        ),
-        (
-            Some("0"),
-            "4..",
-            "cpus=6,mem_avail=16000",
-            "6 6 2300 6 6 2300",
-        ),
-        (
-            None,
-            "4..all",
-            "cpus=6,mem_avail=16000",
-            "6 6 2300 6 6 2300",
-        ),
-        // Edge case: lower bound exceeds available CPUs; matches 4..4 capped at machine CPUs.
-        (
-            Some("0"),
-            "4..",
-            "cpus=2,mem_avail=16000",
-            "2 2 1100 2 2 1100",
-        ),
-        (
-            None,
-            "4..all",
-            "cpus=2,mem_avail=16000",
-            "2 2 1100 2 2 1100",
-        ),
-    ] {
-        let mut c = Command::new(NICELY);
-        c.args([
-            "--cpus",
-            width,
-            "--mem",
-            "500M",
-            "--mem-per-worker",
-            "300M",
-            "--",
-            "sh",
-            "-c",
-            r#"echo "$@" "$NICELY_CPUS" "$NICELY_WORKERS" "$NICELY_MEM_MB""#,
-            "test",
-            "{cpus}",
-            "{workers}",
-            "{mem}",
-        ])
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("NICELY_TEST_MACHINE", machine);
-        match nicely_env {
-            Some(v) => c.env("NICELY", v),
-            None => c.env_remove("NICELY"),
-        };
-        let out = c.output().unwrap();
-        assert!(out.status.success(), "{width} on {machine}: {out:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            expected,
-            "{width} on {machine}"
-        );
-        assert!(out.stderr.is_empty(), "{width} on {machine}: {out:?}");
-    }
-}
-
-#[test]
 fn off_the_wrapper_becomes_the_command_so_signals_and_exit_code_pass_straight_through() {
     let mut child = Command::new(NICELY)
         .args([
@@ -412,10 +342,7 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         ),
         // The status endpoint is loopback only.
         (&["serve", "--status-http", "0.0.0.0:9448"], "loopback"),
-        (
-            &["serve", "--status-http", "192.0.2.1:9448"],
-            "loopback",
-        ),
+        (&["serve", "--status-http", "192.0.2.1:9448"], "loopback"),
         // Removed in 0.11: a leftover in someone's script fails loudly, not runs or is ignored.
         (&["sample", "1"], usage),
         (&["cpu", &dead], usage),

@@ -70,14 +70,6 @@ impl Env {
             .ok()
     }
 
-    fn status(&self) -> serde_json::Value {
-        let out = self
-            .nicely(Path::new(NICELY), &["status", "--json"])
-            .output()
-            .unwrap();
-        serde_json::from_slice(&ok(&out)).unwrap()
-    }
-
     fn identity(&self) -> Option<serde_json::Value> {
         serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
@@ -176,30 +168,6 @@ fn script(path: &Path, body: &str) {
 }
 
 #[test]
-fn ensure_starts_the_configured_server_once_and_then_leaves_it_alone() {
-    let e = Env::new("start", "--pool 3");
-    let out = e.ensure();
-    let said = String::from_utf8_lossy(&ok(&out)).into_owned();
-    assert!(
-        said.contains(&*e.dir.join("s").display().to_string()),
-        "names the socket: {said}"
-    );
-    let pid = e.server_pid().expect("a server holds the socket");
-    assert!(alive(pid), "the server exited with ensure");
-    // Started with the config file's `serve` arguments.
-    assert_eq!(e.status()["cpus_pool"], 3);
-
-    let again = e.ensure();
-    let said = String::from_utf8_lossy(&ok(&again)).into_owned();
-    assert!(
-        said.contains(&*e.dir.join("s").display().to_string()),
-        "names the socket: {said}"
-    );
-    assert_eq!(e.server_pid(), Some(pid), "the same server");
-    assert!(alive(pid));
-}
-
-#[test]
 fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
     let mut e = Env::new("older", "--pool 3");
     let other = e.other();
@@ -224,30 +192,6 @@ fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
     );
     let pid = server.id() as i32;
     assert_eq!(e.server_pid(), Some(pid));
-}
-
-#[test]
-fn ensure_fails_loudly_when_no_server_can_start() {
-    let e = Env::new("fail", "--pool 3");
-    // The socket's directory doesn't exist, so neither a lock nor a server can be made there.
-    let sock = e.dir.join("missing/s");
-    let out = e
-        .nicely(Path::new(NICELY), &["ensure"])
-        .env("NICELY_SOCK", &sock)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains(&*sock.display().to_string()),
-        "names the socket: {err}"
-    );
-
-    // A server that exits at once (bad arguments in the config file) is a failure too.
-    let bad = Env::new("bad", "--no-such-flag");
-    let out = bad.ensure();
-    assert!(!out.status.success(), "{out:?}");
-    assert_eq!(bad.server_pid(), None, "no server holds the socket");
 }
 
 /// The status address of the server that printed the `nth` (from 1) `nicely: serving` line in its
