@@ -142,7 +142,6 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// Writes an executable script at `path`, from a child process (see `Env::other`).
 /// Runs a fixture executable once, untimed. macOS assesses every new executable on its first exec
 /// (XProtect), one at a time across the host: with fresh copies and scripts under load, that
 /// one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines a test gives
