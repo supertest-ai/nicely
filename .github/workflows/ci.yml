@@ -37,6 +37,8 @@ jobs:
       # Size limits and baseline: see CONTRIBUTING.md.
       - name: Size ratchet
         run: python3 tests/lint_ratchet_test.py && tools/lint-ratchet
+      - name: find-tasks script
+        run: python3 tests/find_tasks_test.py
       - run: cargo test
         env:
           PROPTEST_CASES: 200

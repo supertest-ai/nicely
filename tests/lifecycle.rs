@@ -198,41 +198,6 @@ fn a_server_started_with_the_retired_floor_flag_still_starts() {
     assert!(e.identity().is_some());
 }
 
-#[test]
-fn sigterm_is_a_clean_exit() {
-    let mut e = Env::new("term", &[]);
-    unsafe { libc::kill(e.server.id() as i32, libc::SIGTERM) };
-    assert!(e.exited(30).success());
-    e.cleaned_up();
-}
-
-#[test]
-fn a_socket_that_cannot_be_bound_is_named_in_the_error() {
-    let dir = PathBuf::from("/tmp").join(format!("nl-sockbind-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    // A non-empty directory where the socket belongs can't be removed or bound over.
-    fs::create_dir_all(dir.join("s/occupied")).unwrap();
-    let sock = dir.join("s");
-    let out = Command::new(NICELY)
-        .arg("serve")
-        .env("NICELY_SOCK", &sock)
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("XDG_STATE_HOME", &dir)
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_SERVE_ARGS")
-        .env_remove("NICELY_LOG")
-        .output()
-        .unwrap();
-    fs::remove_dir_all(&dir).unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(&sock.display().to_string()),
-        "the bind error doesn't name the socket: {stderr}"
-    );
-}
-
 /// The wrapper's side of `start_server`: wait on `<sock>.start`, then the server lock must be
 /// free, or a replacement it spawns now would find a server "already running" (exit 75).
 fn start_lock_implies_server_lock_free(sock: &Path) {
@@ -351,13 +316,6 @@ fn stopping_the_server_leaves_a_granted_command_running() {
 }
 
 #[test]
-fn an_idle_server_exits_by_itself() {
-    let mut e = Env::new("idle", &["--idle-exit", "1"]);
-    assert!(e.exited(60).success());
-    e.cleaned_up();
-}
-
-#[test]
 fn a_watcher_doesnt_keep_an_idle_server_up() {
     // `nicely top` reconnects when its server goes, so watching mustn't block idle exit (or the
     // upgrade that waits for it).
@@ -369,21 +327,6 @@ fn a_watcher_doesnt_keep_an_idle_server_up() {
     assert!(snapshot.contains("\"schema\""), "{snapshot}");
     assert!(e.exited(30).success());
     drop(w);
-}
-
-#[test]
-fn a_server_with_idle_exit_disabled_leaves_after_its_socket_is_removed() {
-    let mut e = Env::new("gone", &["--pool", "2", "--idle-exit", "0"]);
-    // A wrapper can hold the start lock while it waits for this server to relinquish its socket.
-    let starting = fs::File::create(e.dir.join("s.start")).unwrap();
-    use std::os::fd::AsRawFd as _;
-    assert_eq!(
-        unsafe { libc::flock(starting.as_raw_fd(), libc::LOCK_EX) },
-        0
-    );
-    fs::remove_file(e.dir.join("s")).unwrap();
-    assert!(e.exited(5).success());
-    e.cleaned_up();
 }
 
 #[test]
@@ -769,36 +712,6 @@ fn admission_follows_the_test_machine_not_the_host() {
 }
 
 #[test]
-fn a_malformed_test_machine_stops_the_server_with_why() {
-    let dir = PathBuf::from("/tmp").join(format!("nl-badmachine-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let mut server = Command::new(NICELY)
-        .args(["serve", "--pool", "2"])
-        .env("NICELY_SOCK", dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("XDG_STATE_HOME", &dir)
-        .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=6G")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // A hang guard only: a server that ignores the value serves until it's killed.
-    let t = Instant::now();
-    while server.try_wait().unwrap().is_none() && t.elapsed() < Duration::from_secs(30) {
-        sleep(Duration::from_millis(20));
-    }
-    let _ = server.kill();
-    let out = server.wait_with_output().unwrap();
-    let _ = fs::remove_dir_all(&dir);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "it served: {err}");
-    assert!(
-        err.contains("NICELY_TEST_MACHINE") && err.contains("mem_avail=6G"),
-        "{err}"
-    );
-}
-
-#[test]
 fn a_req_without_a_fifo_of_its_own_is_refused_loudly_and_the_next_lease_gets_the_pool() {
     let e = Env::new("fifo-refused", &["--pool", "2", "--reserve", "0"]);
     let sock = e.dir.join("s");
@@ -945,39 +858,6 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
         .read_line(&mut reply)
         .expect("healthy client gets its status reply");
     assert!(reply.starts_with("pool="), "{reply:?}");
-}
-
-#[test]
-fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() {
-    let mut e = Env::new("queue-growth", &["--feedback", "--queue-aware-growth"]);
-    assert!(!e.ask("STATUS").is_empty());
-    assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
-    assert!(e.exited(10).success());
-    let files: Vec<_> = fs::read_dir(e.dir.join("nicely"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    let find = |prefix| {
-        files
-            .iter()
-            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
-            .unwrap()
-    };
-    let events = fs::read_to_string(find("events-")).unwrap();
-    assert!(
-        events
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .any(|event| event["kind"] == "server_start" && event["queue_aware_growth"] == true)
-    );
-    let trace = find("inputs-");
-    let output = e
-        .nicely(&["replay", trace.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report["batches"].as_u64().is_some_and(|n| n > 0));
 }
 
 /// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays

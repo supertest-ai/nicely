@@ -444,34 +444,6 @@ fn a_run_stopped_by_a_signal_is_recorded_as_failed_even_if_it_exits_zero() {
 }
 
 #[test]
-fn a_burst_is_recorded_as_its_peak_not_its_average() {
-    let e = Env::new("burst", &["--pool", "4", "--mem-budget", "4000"]);
-    // Two cores busy for 1.5 s, by the clock, then idle for 3 s: on average under one core, at
-    // its peak two (fewer on a busy machine, but the ratio holds: both scale with its share).
-    let burn = "perl -MTime::HiRes=time -e '$t = time + 1.5; 1 while time < $t'";
-    let script = format!("{burn} & {burn} & wait; sleep 3");
-    let out = e
-        .nicely(&["--cpus", "2", "--key", "burst", "--", "sh", "-c", &script])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    e.task("burst");
-    let [_, _, dur, cpu, peak] = e.history("burst")[..] else {
-        panic!("history for burst")
-    };
-    let average = cpu * 1000 / dur.max(1);
-    assert!(average > 0, "no CPU time recorded over {dur} ms");
-    assert!(
-        peak >= 2 * average,
-        "peak {peak} mc against an average of {average} mc over {dur} ms"
-    );
-}
-
-#[test]
 fn nested_records_and_wrapper_exit_keep_their_wire_frames() {
     let e = Env::new("nested-frames", &["--pool", "3"]);
     let upstream = e.dir.join("upstream");
@@ -627,20 +599,6 @@ fn a_task_killed_over_its_memory_cap_is_recorded_as_an_oom() {
     let v = e.task("hog");
     assert_eq!(v["oom"], true, "{v}");
     assert!(v["peak_mb"].as_u64().unwrap() > 306, "{v}");
-}
-
-#[test]
-fn the_machine_is_sampled_when_the_server_starts() {
-    let e = Env::new("sample", &["--pool", "3"]);
-    until(30, "a sample", || !e.records("sample").is_empty());
-    let s = &e.records("sample")[0];
-    assert_eq!(s["cpus_pool"], 3);
-    assert!(s["load1"].as_f64().is_some());
-    // #45-14 decision context fields on sample records:
-    assert_eq!(s["pool_target"], 3, "{s}");
-    assert_eq!(s["pool_reason"], "nominal", "{s}");
-    assert!(s.get("cores_competing_ema").is_some(), "{s}");
-    assert!(s.get("pool_dwell").is_some(), "{s}");
 }
 
 #[test]

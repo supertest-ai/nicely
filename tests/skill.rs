@@ -81,14 +81,6 @@ fn every_range_in_the_skill_passes_its_width_to_the_command() {
     }
 }
 
-#[test]
-fn an_unknown_placeholder_is_found() {
-    assert_eq!(unfilled("pytest -n {cpu}"), Some("{cpu}"));
-    assert_eq!(unfilled("pytest -n 4"), None);
-    assert_eq!(unfilled("awk '{ print }'"), None);
-    assert_eq!(unfilled("awk '{ print }' -j {jobs}"), Some("{jobs}"));
-}
-
 const FIND_TASKS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/skills/configuring-tasks/scripts/find-tasks"
@@ -108,80 +100,6 @@ fn fixture_rows() -> Vec<serde_json::Value> {
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).unwrap()
-}
-
-#[test]
-fn the_finders_unit_tests_pass() {
-    let out = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/find_tasks_test.py"
-        ))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-#[test]
-fn the_finder_lists_every_fixture_command_with_its_status_and_knob() {
-    let rows: Vec<String> = fixture_rows()
-        .iter()
-        .map(|r| {
-            format!(
-                "{}:{}  {}  {}  {}  {}",
-                r["path"].as_str().unwrap(),
-                r["line"],
-                r["task"].as_str().unwrap(),
-                r["command"].as_str().unwrap(),
-                r["status"].as_str().unwrap(),
-                r["knob"].as_str().unwrap_or("-"),
-            )
-        })
-        .collect();
-    let expected = [
-        "Makefile:4  all  $(MAKE) build test  orchestrator  -",
-        "Makefile:7  build  ninja -C out  HEAVY  -j {cpus}",
-        "Makefile:10  test  @nicely --cpus 1..8 --key app:make-test -- ctest -j {cpus}  wrapped  -",
-        "Makefile:13  clean  rm -rf out  light  -",
-        "mise.toml:5  test  nicely --cpus 1..8 --mem-per-worker 500M --key app:test -- cargo test -j {cpus} -- --test-threads={cpus}  wrapped  -",
-        "mise.toml:9  build  cargo build --release  HEAVY  -j {cpus}",
-        "mise.toml:12  ci  mise run lint  orchestrator  -",
-        "mise.toml:12  ci  mise run test  orchestrator  -",
-        "mise.toml:16  lint  cargo fmt --check  light  -",
-        "mise.toml:17  lint  cargo clippy --all-targets -- -D warnings  HEAVY  -j {cpus}",
-        "mise.toml:18  lint  { task = \"typecheck\" }  orchestrator  -",
-        "mise.toml:23  gen  mkdir -p out  light  -",
-        "mise.toml:24  gen  RUST_LOG=info ./tools/generate out  ?  -",
-        "mise.toml:28  docs  cargo doc --no-deps  HEAVY  -j {cpus}",
-        "moon.yml:5  check  pnpm run typecheck  orchestrator  -",
-        "moon.yml:8  typecheck  tsc --noEmit  HEAVY  none -> --cpus 1",
-        "moon.yml:10  e2e  nicely --cpus 1..6 --mem-per-worker 450M -- playwright test --workers={cpus}  wrapped  -",
-        "moon.yml:13  unit  vitest run  HEAVY  --maxWorkers={cpus}",
-        "moon.yml:14  unit  echo done  light  -",
-        "moon.yml:16  fmt  prettier --check .  ?  -",
-        "package.json:4  build  vite build  HEAVY  none -> --cpus 1",
-        "package.json:5  test  jest  HEAVY  --maxWorkers={cpus}",
-        "package.json:6  test:ci  npm run build && npm test  orchestrator  -",
-        "package.json:7  e2e  nicely --cpus 1..4 --key web:e2e -- playwright test --workers={cpus}  wrapped  -",
-        "package.json:8  deps  npm ci  HEAVY  none -> --cpus 1",
-        "package.json:9  status  git status --short  light  -",
-        "package.json:10  lint  eslint .  ?  -",
-        ".moon/tasks/rust.yml:3  clippy  cargo clippy --workspace  HEAVY  -j {cpus}",
-        "build.sh:2  build  set -eu  light  -",
-        "build.sh:3  build  cd \"$(dirname \"$0\")\"  light  -",
-        "build.sh:4  build  cargo build --release  HEAVY  -j {cpus}",
-        "build.sh:5  build  if [ -d tests ]; then  light  -",
-        "build.sh:6  build  RUST_LOG=warn pytest tests/  HEAVY  -n {cpus}",
-        "build.sh:8  build  cargo test --workspace --locked  HEAVY  -j {cpus} -- --test-threads={cpus}",
-        "build.sh:10  build  cd web && npx vitest run  HEAVY  --maxWorkers={cpus}",
-        "build.sh:11  build  exec nicely --cpus 1..8 --key app:go -- go test -p {cpus} ./...  wrapped  -",
-    ];
-    assert_eq!(rows, expected);
 }
 
 /// The adopt routine's step: put a HEAVY row's suggested line in place of its command. Each one

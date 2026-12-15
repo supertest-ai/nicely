@@ -48,6 +48,7 @@ if (
   cargo fmt --check &&
   cargo clippy --all-targets -- -D warnings &&
   python3 tests/lint_ratchet_test.py &&
+  python3 tests/find_tasks_test.py &&
   tools/lint-ratchet &&
   cargo test
 ) 9>&- >"$log" 2>&1; then

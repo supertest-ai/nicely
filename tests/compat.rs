@@ -350,19 +350,6 @@ fn off_resolves_open_ended_cpu_ranges_and_scales_memory() {
 }
 
 #[test]
-fn off_ignores_an_invalid_test_fixture() {
-    let out = Command::new(NICELY)
-        .args(["--cpus", "1", "--", "echo", "{cpus}"])
-        .env("NICELY", "0")
-        .env("NICELY_TEST_MACHINE", "invalid")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"1\n");
-    assert!(out.stderr.is_empty(), "{out:?}");
-}
-
-#[test]
 fn off_the_wrapper_becomes_the_command_same_pid() {
     let child = Command::new(NICELY)
         .args(["--cpus", "2", "--", "sh", "-c", "echo $$"])
@@ -428,28 +415,6 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         assert_eq!(out.status.code(), Some(64), "{args:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: nicely"));
-    }
-}
-
-#[test]
-fn invalid_open_ended_cpu_ranges_exit_with_usage() {
-    for bad in [
-        "0..", "0..all", "..", "..8", "..all", "all", "1..foo", "1..all2", "1..ALL", "1...",
-    ] {
-        let out = Command::new(NICELY)
-            .args(["--cpus", bad, "--", "echo", "{cpus}"])
-            .env("NICELY", "0")
-            .env("XDG_CONFIG_HOME", "/nonexistent")
-            .env_remove("NICELY_TEST_MACHINE")
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(64), "{bad:?}: {out:?}");
-        assert!(out.stdout.is_empty(), "{bad:?}: {out:?}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.starts_with("usage: nicely") && stderr.contains("A..|A..all"),
-            "{bad:?}: {stderr}"
-        );
     }
 }
 

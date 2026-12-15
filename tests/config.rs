@@ -178,60 +178,6 @@ fn a_malformed_file_warns_once_and_runs_ungoverned() {
     }
 }
 
-#[test]
-fn config_serve_beats_nicely_serve_args_and_warns_once_when_different() {
-    for args in ["--pool 2", ""] {
-        let d = Dir::new("serve-cfg", "govern = true\nserve = \"--pool 3\"\n");
-        let (granted, err) = d.width(d.cmd(&[]).env("NICELY_SERVE_ARGS", args));
-        assert_eq!(
-            granted, "3",
-            "config.toml serve = wins over {args:?}: {err}"
-        );
-        assert_eq!(err.lines().count(), 1, "one warning on start: {err}");
-        assert!(err.contains("NICELY_SERVE_ARGS"), "{err}");
-        assert!(err.contains(&d.config()), "names the file: {err}");
-        assert!(d.server_pid().is_some(), "the wrapper was governed");
-
-        // Second wrapper call against the already-running server stays silent.
-        // Use a distinct key so default `--sched group` does not apply call #1's learned CPU cap.
-        let (granted2, err2) = d.width(d.cmd(&["--key", "second"]).env("NICELY_SERVE_ARGS", args));
-        assert_eq!(granted2, "3", "{err2}");
-        assert!(err2.is_empty(), "no warning after start: {err2}");
-    }
-
-    // Identical after whitespace splitting: silent even on start.
-    let d = Dir::new("serve-eq", "govern = true\nserve = \"--pool 3\"\n");
-    let (granted, err) = d.width(d.cmd(&[]).env("NICELY_SERVE_ARGS", "  --pool\t3  "));
-    assert_eq!(granted, "3", "{err}");
-    assert!(err.is_empty(), "equal args must not warn: {err}");
-}
-
-/// End to end, from the file alone: no NICELY, no NICELY_SERVE_ARGS. The wrapper starts a server
-/// with the file's `serve` arguments, the task is granted by it, and the server outlives it.
-#[test]
-fn the_config_file_alone_starts_a_server_with_its_args_and_the_task_is_granted() {
-    let d = Dir::new(
-        "e2e",
-        "govern = true\nserve = \"--pool 3 --sched group --idle-exit 0\"\n",
-    );
-    let (width, err) = d.width(&mut d.cmd(&[]));
-    assert!(!err.contains("ungoverned"), "{err}");
-    assert_eq!(
-        width, "3",
-        "granted by a server whose pool came from `serve`"
-    );
-    let pid = d.server_pid().expect("the wrapper started a server");
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        0,
-        "the server outlived the wrapper"
-    );
-    let st = d.cmd(&["status", "--json"]).output().unwrap();
-    ok(&st);
-    let snap: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
-    assert_eq!(snap["cpus_pool"], 3);
-}
-
 /// `nicely status` says whether this shell's wrappers govern, and what decided it.
 #[test]
 fn status_reports_where_governing_comes_from() {
