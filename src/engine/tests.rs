@@ -10512,3 +10512,74 @@ fn a_task_confirmed_before_cmd_ended_is_recorded_confirmed() {
     assert!(!rec.scope_unconfirmed && !rec.scope_violation, "{rec:?}");
     assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }
+
+/// What a jobserver lease (`nicely run -n N`) from `peer`, with `ancestors` above it, gets.
+/// Returns (whether it was refused for its scope, whether it was granted).
+fn lease_outcome(
+    s: &mut EngineState,
+    seq: &mut u64,
+    peer: ProcKey,
+    ancestors: Vec<ProcKey>,
+) -> (bool, bool) {
+    let effects = request(
+        s,
+        seq,
+        ConnId(9),
+        Some(peer),
+        req_frame(1, PriorityClass::Gate, peer, ancestors),
+    );
+    let effects = drive_fifo_effects(s, seq, effects);
+    let refused = effects.iter().any(|e| {
+        matches!(e, Effect::Send { conn: ConnId(9), frame }
+            if frame.to_wire().starts_with(&format!("ERR unavailable {}", crate::engine::wire::SCOPE_REQUIRED)))
+    }) && effects
+        .iter()
+        .any(|e| matches!(e, Effect::Close { conn: ConnId(9) }));
+    let granted = effects.iter().any(|e| {
+        matches!(
+            e,
+            Effect::Send {
+                conn: ConnId(9),
+                frame: ServerFrame::GrantLease { .. }
+            }
+        )
+    });
+    (refused, granted)
+}
+
+const LEASE_PEER: ProcKey = ProcKey {
+    pid: 5000,
+    start_time: 9,
+};
+
+#[test]
+fn a_server_requiring_a_scope_refuses_a_top_level_lease_and_forgets_it() {
+    let mut s = require_scope_state();
+    let mut seq = 0;
+    assert_eq!(
+        lease_outcome(&mut s, &mut seq, LEASE_PEER, vec![]),
+        (true, false)
+    );
+    assert!(s.world.leases.is_empty());
+}
+
+#[test]
+fn a_lease_inside_a_granted_scoped_task_runs_in_that_tasks_scope() {
+    let mut s = require_scope_state();
+    let mut seq = 0;
+    granted_cgroup_task(&mut s, &mut seq);
+    assert_eq!(
+        lease_outcome(&mut s, &mut seq, LEASE_PEER, vec![WRAPPER]),
+        (false, true)
+    );
+}
+
+#[test]
+fn without_require_scope_a_top_level_lease_is_granted() {
+    let mut s = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
+    let mut seq = 0;
+    assert_eq!(
+        lease_outcome(&mut s, &mut seq, LEASE_PEER, vec![]),
+        (false, true)
+    );
+}

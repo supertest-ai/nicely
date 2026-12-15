@@ -2090,6 +2090,23 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     }
 }
 
+#[test]
+fn a_server_that_requires_a_scope_refuses_a_top_level_jobserver_lease() {
+    let e = Env::new_with_env(
+        "reqscope-lease",
+        &["--pool", "4"],
+        &[("NICELY_REQUIRE_SCOPE", "1")],
+    );
+    let out = e
+        .nicely(&["run", "-n", "1", "--", "sh", "-c", "touch ran"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(69), "{out:?}");
+    assert!(!e.dir.join("ran").exists(), "nothing ran: {out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("require_scope"), "names the setting: {err}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_server_that_requires_a_scope_refuses_a_task_it_cannot_scope_and_nothing_runs() {
@@ -2409,13 +2426,18 @@ fn with_a_user_manager_a_scoped_task_and_its_nested_task_run_confirmed() {
             "--",
             "sh",
             "-c",
-            &format!("sleep 3; {NICELY} --cpus 1 --key scoped-inner -- touch ran"),
+            &format!(
+                "sleep 3; {NICELY} --cpus 1 --key scoped-inner -- touch ran; \
+                 {NICELY} run -n 1 -- touch leased"
+            ),
         ])
         .env("NICELY_CGROUP", "1")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(e.dir.join("ran").exists());
+    // A lease inside the scoped task lives in its scope.
+    assert!(e.dir.join("leased").exists());
     let outer = e.task("scoped-outer");
     assert!(outer.get("scope_unconfirmed").is_none(), "{outer}");
     assert!(outer.get("unscoped").is_none(), "{outer}");
