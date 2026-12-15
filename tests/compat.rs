@@ -826,7 +826,7 @@ fn compat_new_client_against_old_server_without_daemon_anon_fields() {
 #[test]
 fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -835,14 +835,11 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("s");
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let addr_s = addr.to_string();
 
     // Start the REAL new server (without NICELY_TEST_MACHINE on Linux, or with a real config)
-    // using an isolated socket, state dir, and config dir.
+    // using an isolated socket, state dir, and config dir. It binds the HTTP port itself: a port
+    // picked here and released could be taken before the server binds it, and the server would
+    // then serve without HTTP while the test talked to whatever took the port.
     let mut server = Command::new(NICELY)
         .args([
             "serve",
@@ -851,25 +848,38 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
             "--sched",
             "group",
             "--status-http",
-            &addr_s,
+            "127.0.0.1:0",
         ])
         .env("NICELY_SOCK", &sock)
         .env("XDG_RUNTIME_DIR", &dir)
         .env("XDG_STATE_HOME", &dir)
         .env("XDG_CONFIG_HOME", "/nonexistent")
         .env("NICELY_TEST_MACHINE", "cpus=4,mem_avail=8000")
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while UnixStream::connect(&sock).is_err() || TcpStream::connect(addr).is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for new server"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // The server announces its listeners once both accept connections. The thread keeps
+    // draining stderr so the server never blocks on a full pipe.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stderr = BufReader::new(server.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let addr: std::net::SocketAddr = loop {
+        let line = rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("new server never announced it was serving");
+        if line.starts_with("nicely: serving ") {
+            let url = line
+                .split_once("status http http://")
+                .unwrap_or_else(|| panic!("server is serving without HTTP status: {line}"))
+                .1;
+            break url.split_once('/').unwrap().0.parse().unwrap();
+        }
+    };
 
     // 1. Old client sending a minimal legacy WANT (no task_id=, no unmeasured=, no cmem=) gets GRANT.
     {
