@@ -312,6 +312,19 @@ fn a_wrapper_and_nicely_run_hand_their_request_to_the_servers_own_binary() {
 }
 
 #[test]
+fn a_wrapper_already_handed_off_never_hands_off_again() {
+    let mut e = Env::new("loop");
+    let other = e.other.clone();
+    e.serve(&other);
+    e.pretend("exe", "/nonexistent/nicely");
+    let out = show(&e, Path::new(NICELY))
+        .env("NICELY_HANDOFF", "1")
+        .output()
+        .unwrap();
+    assert!(ok(&out).starts_with("a b||2|unset|"));
+}
+
+#[test]
 fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
     let mut e = Env::new("rehand");
     let other = e.other.clone();

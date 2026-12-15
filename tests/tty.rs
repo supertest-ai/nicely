@@ -414,6 +414,43 @@ fn wait_bounded(
 }
 
 #[test]
+fn foreground_pty_cmd_touching_tty_completes_without_hanging() {
+    let e = Env::new("fg-read");
+    let (mut master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let mut c = e.nicely(&[
+        "--cpus",
+        "1",
+        "--",
+        "sh",
+        "-c",
+        "read x; stty -echo; stty echo; echo got:$x",
+    ]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    master.write_all(b"hello\n").unwrap();
+    master.flush().unwrap();
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        HANG_TIMEOUT,
+        "foreground cmd reading pty",
+    );
+    drop(master);
+    let output = drain.finish();
+
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert!(
+        output.contains("got:hello"),
+        "expected cmd to read input from pty, got:\n{output}"
+    );
+}
+
+#[test]
 fn foreground_is_restored_on_normal_exit_and_when_wrapper_is_signalled() {
     let e = Env::new("fg-restore");
     let (mut master, slave) = open_pty();
@@ -689,6 +726,80 @@ finally:
         output.contains("resumed:after-stop"),
         "expected resumed cmd to read pty input, got:\n{output}"
     );
+}
+
+#[test]
+fn background_wrapper_never_takes_controlling_terminal() {
+    let e = Env::new("bg-no-steal");
+    let (master, slave) = open_pty();
+    let drain = PtyDrain::start(master.try_clone().unwrap());
+
+    let result_path = e.dir.join("bg.txt");
+    let script = r#"
+import os, signal, subprocess, sys, time
+
+nicely, work, result_path = sys.argv[1:4]
+fg_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == fg_pgrp
+
+ready = os.path.join(work, "bg-ready")
+go = os.path.join(work, "bg-go")
+proc = None
+try:
+    # Run nicely in a background process group inside the same session (same controlling tty).
+    proc = subprocess.Popen(
+        [
+            nicely, "--cpus", "1", "--", "sh", "-c",
+            f"touch '{ready}'; exec sh '{os.path.join(work, 'hold')}' bg-go"
+        ],
+        preexec_fn=lambda: os.setpgid(0, 0),
+    )
+    assert proc.pid != fg_pgrp
+
+    while not os.path.exists(ready):
+        assert proc.poll() is None, f"background wrapper exited early: {proc.returncode}"
+        time.sleep(0.02)
+
+    # The terminal's foreground group must remain untouched while the background task runs.
+    assert os.tcgetpgrp(0) == fg_pgrp, f"background wrapper stole foreground: {os.tcgetpgrp(0)} != {fg_pgrp}"
+
+    open(go, "w").close()
+    rc = proc.wait()
+    proc = None
+    assert rc == 0, f"background run failed: rc={rc}"
+    assert os.tcgetpgrp(0) == fg_pgrp, f"foreground changed on exit: {os.tcgetpgrp(0)} != {fg_pgrp}"
+
+    with open(result_path, "w") as f:
+        f.write("ok\n")
+finally:
+    if proc is not None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+"#;
+
+    let mut c = e.python_controller(script, &[&result_path]);
+    attach_as_pty_session_leader(&mut c, &slave);
+    let mut child = c.spawn().unwrap();
+    drop(slave);
+
+    let status = wait_bounded(
+        &mut child,
+        Some(&master),
+        HANG_TIMEOUT,
+        "background wrapper test",
+    );
+    drop(master);
+    let output = drain.finish();
+
+    assert!(status.success(), "status={status:?}\noutput:\n{output}");
+    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
 }
 
 #[test]
