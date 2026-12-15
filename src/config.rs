@@ -8,6 +8,7 @@
 //! serve = "--idle-exit 0"                           # wins over NICELY_SERVE_ARGS (env is fallback only)
 //! supervised = true                                 # NICELY_SUPERVISED, when set, wins
 //! alone_grace_s = 600                               # NICELY_ALONE_GRACE_S, when set, wins
+//! require_scope = true                              # server: NICELY_REQUIRE_SCOPE, when set, wins
 //! daemon_cgroups = ["system.slice/docker.service"]  # Linux daemon cgroups summed for telemetry
 //! ```
 //!
@@ -296,6 +297,8 @@ pub struct Config {
     pub supervised: Option<bool>,
     /// Seconds an oversize task lets other work run before draining the machine to run alone.
     pub alone_grace_s: Option<u64>,
+    /// The server refuses a task that has no systemd scope instead of running it unscoped.
+    pub require_scope: Option<bool>,
     /// Linux cgroup v2 paths (relative to `/sys/fs/cgroup`) summed as the daemon for telemetry.
     pub daemon_cgroups: Option<Vec<String>>,
 }
@@ -540,6 +543,17 @@ pub fn supervised() -> bool {
         .0
 }
 
+/// Whether the server refuses a task it can't hold to its grant (no systemd scope):
+/// NICELY_REQUIRE_SCOPE when set (only `1` is on), else the file's `require_scope`, else off.
+/// The server's setting, not the wrapper's: every wrapper hands off to the server's binary.
+pub fn require_scope() -> bool {
+    setting(
+        std::env::var_os("NICELY_REQUIRE_SCOPE").map(|v| v == "1"),
+        || load().require_scope,
+    )
+    .0
+}
+
 fn alone_grace_s_from(env: Option<OsString>, file: Option<u64>) -> Result<u64, String> {
     if let Some(raw) = env {
         let s = raw.to_string_lossy();
@@ -711,13 +725,14 @@ mod tests {
         assert_eq!(parse(""), Ok(Config::default()));
         assert_eq!(
             parse(
-                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\ndaemon_cgroups = [\"system.slice/docker.service\", \"/system.slice/containerd.service\"]\nlater = 3\n[table]\nk = 1\n"
+                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\nrequire_scope = true\ndaemon_cgroups = [\"system.slice/docker.service\", \"/system.slice/containerd.service\"]\nlater = 3\n[table]\nk = 1\n"
             ),
             Ok(Config {
                 govern: Some(true),
                 serve: Some("--sched group --idle-exit 0".into()),
                 supervised: Some(true),
                 alone_grace_s: Some(120),
+                require_scope: Some(true),
                 daemon_cgroups: Some(vec![
                     "system.slice/docker.service".into(),
                     "/system.slice/containerd.service".into(),

@@ -1058,6 +1058,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         supervised: w.config.supervised,
+        unscoped_total: w.unscoped_total,
         args_source: w.config.args_source.map(|s| s.as_str().to_string()),
         head,
         runs,
@@ -1135,6 +1136,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
             .values()
             .filter(|t| t.grant.is_some() && t.want.unscoped)
             .count(),
+        unscoped_total: w.unscoped_total,
         queued,
         queue_oldest_age_s: oldest_wait_ms as f64 / 1000.0,
         load1: finite(w.machine.load1),

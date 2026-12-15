@@ -9898,6 +9898,7 @@ fn unscoped_want_frame() -> ClientFrame {
 #[test]
 fn require_scope_refuses_an_unscoped_task_before_it_runs_and_counts_nothing() {
     use crate::engine::effect::{build_http_status, build_snapshot};
+    use crate::engine::schedule::SchedulePlan;
     let mut cfg = EngineConfig::new(8, 16_000);
     cfg.require_scope = true;
     let mut s = EngineState::new(cfg, 1_700_000_000_000);
@@ -9913,10 +9914,15 @@ fn require_scope_refuses_an_unscoped_task_before_it_runs_and_counts_nothing() {
         _ => None,
     });
     assert!(
-        refusal.as_deref().is_some_and(|w| w.starts_with("ERR unavailable ")),
+        refusal
+            .as_deref()
+            .is_some_and(|w| w.starts_with("ERR unavailable ")),
         "refused as unavailable: {e:?}"
     );
-    assert!(e.iter().any(|ef| matches!(ef, Effect::Close { conn: ConnId(1) })));
+    assert!(
+        e.iter()
+            .any(|ef| matches!(ef, Effect::Close { conn: ConnId(1) }))
+    );
     assert!(s.world.tasks.is_empty(), "nothing left queued");
     assert_eq!(build_http_status(&s.world, "h").unscoped_total, 0);
 
@@ -9938,6 +9944,7 @@ fn require_scope_refuses_an_unscoped_task_before_it_runs_and_counts_nothing() {
 #[test]
 fn without_require_scope_an_unscoped_task_runs_and_unscoped_total_counts_it_for_good() {
     use crate::engine::effect::{build_http_status, build_snapshot};
+    use crate::engine::schedule::SchedulePlan;
     let mut s = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
     let mut seq = 0u64;
     let total = |s: &EngineState| {

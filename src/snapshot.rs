@@ -80,6 +80,9 @@ pub struct Snapshot {
     /// A supervisor owns the server (`nicely serve --supervised`). Absent from an older server.
     #[serde(default)]
     pub supervised: bool,
+    /// Tasks granted without a systemd scope since the server started (0 from an older server).
+    #[serde(default)]
+    pub unscoped_total: u64,
     /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
     /// Absent from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,6 +307,9 @@ pub struct HttpStatus {
     /// Running tasks marked `unscoped` (omitted when none).
     #[serde(default, skip_serializing_if = "crate::pool::is_zero_usize")]
     pub running_unscoped: usize,
+    /// Tasks granted without a systemd scope since the server started (0 from an older server).
+    #[serde(default)]
+    pub unscoped_total: u64,
     /// A supervisor owns the server (`nicely serve --supervised`).
     #[serde(default)]
     pub supervised: bool,

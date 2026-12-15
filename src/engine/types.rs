@@ -422,6 +422,9 @@ pub struct EngineConfig {
     /// A supervisor owns this server: it never idle-exits and refuses `SHUTDOWN_IF_IDLE`.
     #[serde(default)]
     pub supervised: bool,
+    /// Refuse a task that has no systemd scope (`unscoped`) instead of granting it.
+    #[serde(default)]
+    pub require_scope: bool,
     /// Error from binding `--status-http` when an unsupervised server kept governing without HTTP
     /// status (absent when `--status-http` wasn't requested or bound cleanly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +463,7 @@ impl EngineConfig {
             idle_exit_s: 300,
             alone_grace_s: DEFAULT_ALONE_GRACE_S,
             supervised: false,
+            require_scope: false,
             status_http_error: None,
             args_source: None,
             governed_share_floor: (cpus_nominal / 2).max(1),

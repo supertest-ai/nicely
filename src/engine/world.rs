@@ -751,6 +751,9 @@ pub struct WorldState {
     /// than the discovered Docker VM `MemTotal`.
     #[serde(default)]
     pub explicit_budget_vm_warned: bool,
+    /// Tasks granted without a systemd scope since the server started.
+    #[serde(default)]
+    pub unscoped_total: u64,
 }
 
 impl WorldState {
@@ -797,6 +800,7 @@ impl WorldState {
             dropped_results: 0,
             emitted_server_start: false,
             explicit_budget_vm_warned: false,
+            unscoped_total: 0,
         }
     }
 

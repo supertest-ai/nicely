@@ -894,6 +894,7 @@ fn main() {
                 },
             };
             cfg.supervised = options.supervised;
+            cfg.require_scope = config::require_scope();
 
             if let Some(addr) = options.status_http
                 && !addr.ip().is_loopback()

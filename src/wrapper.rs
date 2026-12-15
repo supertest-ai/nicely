@@ -711,7 +711,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                             }
                             None => return refused(&line),
                         },
-                        ["ERR", "unavailable", ..] => return unavailable(&line),
+                        ["ERR", "unavailable", ..] => {
+                            if unscoped {
+                                eprintln!(
+                                    "nicely: this task has no systemd scope: {}",
+                                    no_scope
+                                        .as_deref()
+                                        .unwrap_or("NICELY_CGROUP=0 turns scopes off")
+                                );
+                            }
+                            return unavailable(&line);
+                        }
                         _ => return refused(&line),
                     }
                 }
