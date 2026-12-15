@@ -352,13 +352,26 @@ flowchart LR
   get the API right (listed under **Breaking** in the release notes with the first enforcing
   version). After stabilisation, the syntax is additive-only. See
   [CONTRIBUTING.md](CONTRIBUTING.md#the-compatibility-rule).
-- **Per-user threat model.** `nicely` governs one user's own tasks; it is not a security boundary
-  against that user. Its safety focus is accident paths (killed wrappers, version mismatches, loaded
-  machines, crashed servers) and isolating per-user runtime resources (the `0700` runtime directory
-  for sockets and FIFOs, plus `0600` input traces and OTLP span files). Other state files under
-  `$XDG_STATE_HOME/nicely/` (such as `events-*.jsonl` and `mem/`) inherit your umask; `chmod 700`
-  that directory on multi-user hosts if you want task and branch labels private from other local
-  users.
+- **Per-user threat model.** A per-user server governs one user's own tasks; it is not a security
+  boundary against that user. Its safety focus is accident paths (killed wrappers, version
+  mismatches, loaded machines, crashed servers) and isolating per-user runtime resources (the `0700`
+  runtime directory for sockets and FIFOs, plus `0600` input traces and OTLP span files). Other
+  state files under `$XDG_STATE_HOME/nicely/` (such as `events-*.jsonl` and `mem/`) inherit your
+  umask; `chmod 700` that directory on multi-user hosts if you want task and branch labels private
+  from other local users.
+- **Host-wide threat model: cooperative colleagues.** A host-wide server (system mode,
+  [ADR 0002](docs/adr/0002-host-wide-server.md)) is shared by developers who cooperate. It is a
+  boundary between colleagues, not a hard security boundary.
+  - Membership of the `nicely` group is the access list. The socket is `0660`, group `nicely`, and
+    the host's configuration management owns the group; nicely keeps no allowlist of its own.
+  - Each connection carries its kernel-verified uid (`SO_PEERCRED`). Through nicely, one user can
+    never change, cancel or signal another user's task: only the task's own connection controls
+    it.
+  - `NICELY_GROUP` runs and nested leases are scoped by user. Two users who pick the same group
+    name don't share a run, and a `nicely run` never borrows from another user's task or lease.
+  - Any group member may read status and `WATCH`. Status shows every user's tasks and keys.
+  - `SHUTDOWN_IF_IDLE` gets `SUPERVISED` in reply: no user can stop the shared server.
+  - A user over-asking for their own resources is not defended against.
 
 ## Reviewing a change
 
