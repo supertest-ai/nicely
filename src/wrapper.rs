@@ -798,9 +798,24 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         );
         return 70;
     }
-    let gate = (registered == slice::Registration::Kept)
-        .then(|| slice::Gate::new().ok())
-        .flatten();
+    // Without a gate, a wrapper that dies before CMD enters the slice could leave it starting
+    // after the server has seen the slice empty and released its charge.
+    let gate = match registered {
+        slice::Registration::Kept => match slice::Gate::new() {
+            Ok(gate) => Some(gate),
+            Err(err) => {
+                stop_slice(&slice);
+                drop(slice_lock);
+                eprintln!(
+                    "nicely: cannot make the launch gate for {} ({err}), so nothing would keep it \
+                     from starting after this wrapper is gone; not starting it",
+                    argv[0]
+                );
+                return 70;
+            }
+        },
+        _ => None,
+    };
     let (cap, cap_grant_mb) = if sliced {
         (slice_cap, cap_host_mb)
     } else {
