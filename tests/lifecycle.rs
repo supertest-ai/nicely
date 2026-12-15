@@ -306,8 +306,18 @@ fn retire_and_replace(tag: &str, status_http: bool) {
         // in tests/http_status.rs.)
         e.respawn(&args);
         if status_http {
+            // It serves status over HTTP, at the address its serving line gives.
             let serving = e.serving_lines().pop().unwrap();
-            assert!(serving.contains("status http http://"), "{serving}");
+            let addr = serving
+                .split_once("status http http://")
+                .and_then(|(_, url)| url.split_once('/'))
+                .unwrap_or_else(|| panic!("serving without HTTP status: {serving}"))
+                .0;
+            let mut http = std::net::TcpStream::connect(addr).unwrap();
+            write!(http, "GET /v1/status HTTP/1.0\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            http.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
         }
         let ran = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
         assert!(ran.status.success(), "{ran:?}");
