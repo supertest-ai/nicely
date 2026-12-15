@@ -862,7 +862,7 @@ fn main() {
             }
             let (phys_mb, host_avail_mb) = mem_mb();
             let (ceiling, ceiling_limit_mb, avail_mb) =
-                if let Some(limit_mb) = machine::fixed().and_then(|m| m.mem_ceiling) {
+                if let Some(limit_mb) = runtime::sampler::fixed_mem_ceiling() {
                     (None, Some(limit_mb), host_avail_mb.min(limit_mb))
                 } else {
                     match runtime::sampler::discover_mem_ceiling() {
