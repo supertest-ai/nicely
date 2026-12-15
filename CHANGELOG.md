@@ -34,3 +34,11 @@ This file collects what the next release changes, so its notes are complete when
   and a released 0.10.x wrapper treats its server as newer. Run such a build only with its own
   state directory and socket, or it replaces the machine's server.
 - A removed command or flag exits `64` and prints the usage, rather than running or being ignored.
+
+### Fixes
+
+- **A wrapper arriving while a server stops on a signal no longer runs ungoverned (#259).** Since
+  0.2.0, a server stopped by `SIGTERM`, `SIGINT` or `SIGHUP` removed its socket before freeing
+  `<sock>.lock`. The replacement a wrapper started then found the lock held and exited, and the
+  wrapper ran its command ungoverned after 30 s. A stopping server now waits for `<sock>.start` first,
+  as an idle exit does.

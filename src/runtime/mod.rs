@@ -363,7 +363,7 @@ pub(crate) fn serve(
         let first = match rx.recv() {
             Ok(msg) => msg,
             Err(_) => {
-                leave_cleanup(&sock);
+                exit_cleanup(&sock, lock, None, false);
                 return Ok(());
             }
         };
@@ -621,16 +621,10 @@ pub(crate) fn serve(
         }
 
         if state.world.lifecycle == ServerLifecycle::Exited {
-            if left_via_effect {
-                left_identity(&sock);
-            } else {
-                leave_cleanup(&sock);
-            }
             // A wrapper waiting on `<sock>.start` spawns a replacement as soon as it gets it, so
-            // the port and `<sock>.lock` must already be free by then (#124).
+            // the port must already be free by then (#124).
             drop(status_http_server);
-            drop(lock);
-            drop(_held_start_lock);
+            exit_cleanup(&sock, lock, _held_start_lock, left_via_effect);
             return Ok(());
         }
     }
@@ -844,14 +838,24 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
     ok
 }
 
-fn leave_cleanup(sock: &Path) {
-    let _ = std::fs::remove_file(sock);
-    left_identity(sock);
-}
-
-fn left_identity(sock: &Path) {
+/// Every exit's last step: gives up the socket (unless a `Leave` already did), the identity file,
+/// then `<sock>.lock` and last `start`, so a wrapper that gets `<sock>.start` finds the lock free.
+/// An exit that didn't `Leave` waits for `<sock>.start` first, as `Leave` does (#259). Dropping the
+/// lock before the socket instead would let a replacement bind, then lose its socket to us.
+pub(crate) fn exit_cleanup(sock: &Path, lock: File, mut start: Option<File>, left: bool) {
+    // With the socket already gone, a wrapper holding `<sock>.start` may be waiting on us.
+    if start.is_none() && !left && !socket_missing(sock) {
+        start = File::create(sock.with_extension("start"))
+            .ok()
+            .filter(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0);
+    }
+    if !left {
+        let _ = std::fs::remove_file(sock);
+    }
     identity::remove_if_mine(sock);
     eprintln!("nicely: server exiting");
+    drop(lock);
+    drop(start);
 }
 
 /// The server's socket and who is on it. Connections are accepted only under `gate`, so a check
