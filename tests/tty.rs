@@ -1610,7 +1610,8 @@ with open(result_path, "w") as f:
     let cmd_pid_path = e.dir.join("term-stopped.pid");
     let ready = e.dir.join("term-stopped.ready");
     let stop_script = format!(
-        "echo $$ > '{}'; touch '{}'; exec '{}' term-stopped-go",
+        // No `exec` once ready: macOS can drop a SIGSTOP that lands while CMD is in execve.
+        "echo $$ > '{}'; touch '{}'; '{}' term-stopped-go",
         cmd_pid_path.display(),
         ready.display(),
         e.dir.join("hold").display()
@@ -2102,7 +2103,8 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
         let ready = e.dir.join("grace-exp.ready");
         let err_path = e.dir.join("grace-exp.err");
         let script = format!(
-            "echo $$ > '{}'; touch '{}'; exec '{}' grace-exp-go",
+            // No `exec` once ready: macOS can drop a SIGSTOP that lands while CMD is in execve.
+            "echo $$ > '{}'; touch '{}'; '{}' grace-exp-go",
             cmd_pid_path.display(),
             ready.display(),
             e.dir.join("hold").display()
