@@ -347,14 +347,22 @@ pub(crate) fn state_dir() -> PathBuf {
         .join("nicely")
 }
 
-/// Where the server keeps its persistent state (event record, replay input log). System mode: the
-/// unit's `StateDirectory=` from `$STATE_DIRECTORY`, else FHS `/var/lib/nicely`, never XDG.
-/// Per-user: `state_dir()`.
-pub(crate) fn server_state_dir() -> PathBuf {
+/// Where a client finds the server's record: per-user `state_dir()`; in system mode the FHS
+/// `/var/lib/nicely` (`StateDirectory=nicely`), never XDG. `$STATE_DIRECTORY` is the service's own,
+/// so a client never reads it: in another unit it names that unit's directory.
+pub(crate) fn record_dir() -> PathBuf {
     if config::system().is_none() {
         return state_dir();
     }
-    systemd_dir("STATE_DIRECTORY").unwrap_or_else(|| PathBuf::from("/var/lib/nicely"))
+    PathBuf::from("/var/lib/nicely")
+}
+
+/// Where `nicely serve` keeps its persistent state (event record, replay input log): in system
+/// mode its unit's `$STATE_DIRECTORY`, else `record_dir()`.
+fn server_state_dir() -> PathBuf {
+    config::system()
+        .and_then(|_| systemd_dir("STATE_DIRECTORY"))
+        .unwrap_or_else(record_dir)
 }
 
 /// A directory systemd.exec(5) passes in `$var`: a colon-separated list, one entry per directory
