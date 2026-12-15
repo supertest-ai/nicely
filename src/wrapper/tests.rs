@@ -579,7 +579,7 @@ fn checkout(d: &std::path::Path, name: &str, config: &str) -> std::path::PathBuf
     repo
 }
 
-fn origin(url: &str) -> String {
+fn config_with_origin(url: &str) -> String {
     format!(
         "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n"
     )
@@ -596,12 +596,13 @@ fn repo_is_the_origin_remotes_owner_and_name_lowercased_and_never_the_url() {
         "https://x-access-token:ghs_SECRET@github.com/Supertest-AI/Supertest",
         "ssh://git@github.com:22/Supertest-AI/Supertest.git",
         "git@github.com:Supertest-AI/Supertest.git",
+        "https://github.com/Supertest-AI/Supertest.GIT",
         "git@git.internal.example:Supertest-AI/Supertest/",
     ]
     .iter()
     .enumerate()
     {
-        let r = checkout(&d, &format!("r{i}"), &origin(url));
+        let r = checkout(&d, &format!("r{i}"), &config_with_origin(url));
         assert_eq!(
             repo(&r.join("apps/web")).as_deref(),
             Some("supertest-ai/supertest"),
@@ -629,7 +630,7 @@ fn repo_is_the_origin_remotes_owner_and_name_lowercased_and_never_the_url() {
     .iter()
     .enumerate()
     {
-        let r = checkout(&d, &format!("bad{i}"), &origin(url));
+        let r = checkout(&d, &format!("bad{i}"), &config_with_origin(url));
         assert_eq!(repo(&r), None, "{url}");
     }
     // No origin: the only remote, else nothing.
@@ -648,7 +649,11 @@ fn repo_is_the_origin_remotes_owner_and_name_lowercased_and_never_the_url() {
     let none = checkout(&d, "none", "[core]\n\tbare = false\n");
     assert_eq!(repo(&none), None);
     // A worktree reads its main checkout's config through `commondir`.
-    let main = checkout(&d, "main", &origin("https://github.com/acme/app.git"));
+    let main = checkout(
+        &d,
+        "main",
+        &config_with_origin("https://github.com/acme/app.git"),
+    );
     let gd = main.join(".git/worktrees/w2");
     std::fs::create_dir_all(&gd).unwrap();
     std::fs::write(gd.join("HEAD"), "ref: refs/heads/feat-x\n").unwrap();
@@ -658,11 +663,19 @@ fn repo_is_the_origin_remotes_owner_and_name_lowercased_and_never_the_url() {
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
     assert_eq!(repo(&wt).as_deref(), Some("acme/app"));
     // A submodule records its own origin, from the superproject's `.git/modules/<sub>/config`.
-    let sup = checkout(&d, "sup", &origin("https://github.com/acme/app.git"));
+    let sup = checkout(
+        &d,
+        "sup",
+        &config_with_origin("https://github.com/acme/app.git"),
+    );
     let md = sup.join(".git/modules/vendor/lib");
     std::fs::create_dir_all(&md).unwrap();
     std::fs::write(md.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-    std::fs::write(md.join("config"), origin("git@github.com:Acme/Lib.git")).unwrap();
+    std::fs::write(
+        md.join("config"),
+        config_with_origin("git@github.com:Acme/Lib.git"),
+    )
+    .unwrap();
     let sub = sup.join("vendor/lib");
     std::fs::create_dir_all(sub.join("src")).unwrap();
     std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/vendor/lib\n").unwrap();
