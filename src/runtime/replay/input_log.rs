@@ -37,7 +37,7 @@ pub struct InputLogWriter {
 
 impl InputLogWriter {
     pub fn new(dir: &Path, file_mode: u32, instance_id: String) -> Self {
-        prune_old_inputs(dir, None);
+        prune_old_inputs(dir, None, &instance_id);
         Self {
             dir: dir.to_path_buf(),
             file_mode,
@@ -73,8 +73,9 @@ impl InputLogWriter {
             let closed = prune_old_inputs(
                 &self.dir,
                 self.active.as_ref().map(|(_, path)| path.as_path()),
+                &self.instance_id,
             );
-            std::thread::spawn(move || gzip_segments(&closed));
+            let _ = std::thread::Builder::new().spawn(move || gzip_segments(&closed));
         }
         for pkt in batch {
             self.record_packet(pkt);
@@ -156,8 +157,9 @@ impl InputLogWriter {
     }
 }
 
-/// Deletes segments past retention and returns the plain ones closed over an hour ago.
-fn prune_old_inputs(dir: &Path, active_path: Option<&Path>) -> Vec<PathBuf> {
+/// Deletes segments past retention and returns this instance's plain ones closed over an hour
+/// ago: another live server sharing `dir` may still be writing its own.
+fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> Vec<PathBuf> {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(INPUT_RETENTION_DAYS * 86_400))
         .unwrap_or(UNIX_EPOCH);
@@ -174,7 +176,10 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>) -> Vec<PathBuf> {
         {
             if modified < cutoff {
                 let _ = std::fs::remove_file(entry.path());
-            } else if modified < hour_ago && s.ends_with(".jsonl") {
+            } else if modified < hour_ago
+                && s.ends_with(".jsonl")
+                && s.contains(&format!("-{instance}-"))
+            {
                 closed.push(entry.path());
             }
         }
@@ -188,6 +193,7 @@ fn gzip_segments(paths: &[PathBuf]) {
         let _ = std::process::Command::new("nice")
             .args(["-n", "19", "gzip", "-q"])
             .args(paths)
+            .stdin(std::process::Stdio::null())
             .status();
     }
 }
