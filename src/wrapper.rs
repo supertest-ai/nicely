@@ -54,7 +54,7 @@ use crate::{
 use clap::Parser;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -783,8 +783,23 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let sliced = slice_lock.is_some() && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
     // No command runs before the server holds the slice's kill handle, and CMD starts through a
     // launch gate, so a wrapper that dies first leaves nothing to start late (ADR 0002 §4).
-    let gate = (sliced && governed && up.register_kill_handle(&slice, unit_pid))
-        .then(|| Some((slice::Gate::new().ok()?, std::env::current_exe().ok()?)))
+    let registered = if sliced && governed {
+        up.register_kill_handle(&slice, unit_pid)
+    } else {
+        slice::Registration::Refused
+    };
+    if registered == slice::Registration::Lost {
+        stop_slice(&slice);
+        drop(slice_lock);
+        eprintln!(
+            "nicely: the server went away before {} started, so nothing would stop what it leaves \
+             behind; not starting it",
+            argv[0]
+        );
+        return 70;
+    }
+    let gate = (registered == slice::Registration::Kept)
+        .then(|| slice::Gate::new().ok())
         .flatten();
     let (cap, cap_grant_mb) = if sliced {
         (slice_cap, cap_host_mb)
@@ -815,8 +830,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             }
         }
         pre.push("--".into());
-        if let Some((gate, exe)) = &gate {
-            pre.extend(gate.launcher(exe));
+        if let Some(gate) = &gate {
+            pre.extend(gate.launcher());
         }
         // Chromium moves itself into a scope of its own over the session bus, escaping the limits;
         // without a bus it stays. (systemd-run itself needs the bus, so this goes on CMD only.)
@@ -824,7 +839,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         argv.splice(0..0, pre);
     }
     let mut c = Command::new(&argv[0]);
-    if let Some((gate, _)) = &gate {
+    if let Some(gate) = &gate {
         gate.pass_to(&mut c);
     }
     c.args(&argv[1..])
@@ -970,7 +985,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let Some(outcome) = supervise(
         c,
         move |pid, own_pgrp| {
-            if let Some((gate, _)) = gate {
+            if let Some(gate) = gate {
                 gate.open();
             }
             watch(pid, own_pgrp)
@@ -2748,46 +2763,27 @@ impl Up {
 
     /// Passes the server the kill handle of this task's slice (named after `unit_pid`) and waits
     /// for its answer. True only once the server holds it.
-    fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> bool {
+    fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> slice::Registration {
         use std::os::unix::fs::OpenOptionsExt;
         let Ok(kill) = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_CLOEXEC)
             .open(Path::new(&cgroup(true, unit_pid)).join("cgroup.kill"))
         else {
-            return false;
+            return slice::Registration::Refused;
         };
         let guard = self.stream.lock().unwrap();
         let Some(s) = guard.as_ref() else {
-            return false;
+            return slice::Registration::Lost;
         };
-        let line = format!("KILL_HANDLE {slice}\n");
-        if crate::fdpass::send_with_fd(s, line.as_bytes(), std::os::fd::AsFd::as_fd(&kill)).is_err()
-        {
-            return false;
+        let got = slice::register(s, slice, std::os::fd::AsFd::as_fd(&kill));
+        if got == slice::Registration::Refused {
+            eprintln!(
+                "nicely: warning: the server refused {slice}'s kill handle, so it can't stop work \
+                 this task leaves behind if this wrapper dies"
+            );
         }
-        let _ = s.set_read_timeout(None);
-        // Byte by byte: what follows the answer is read elsewhere.
-        let mut reply = Vec::new();
-        let mut b = [0u8];
-        while (&*s).read(&mut b).ok() == Some(1) {
-            if b[0] != b'\n' {
-                reply.push(b[0]);
-                continue;
-            }
-            match reply.as_slice() {
-                b"KILL_HANDLE ok" => return true,
-                b"KILL_HANDLE refused" => {
-                    eprintln!(
-                        "nicely: warning: the server refused {slice}'s kill handle, so it can't \
-                         stop work this task leaves behind if this wrapper dies"
-                    );
-                    return false;
-                }
-                _ => reply.clear(),
-            }
-        }
-        false
+        got
     }
 
     /// Half-closes the upward socket after `EXIT` so the server can flush any final `DAEMON`

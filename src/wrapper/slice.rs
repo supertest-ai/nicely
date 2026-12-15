@@ -1,7 +1,7 @@
 //! A task slice's lifetime lock and launch gate (ADR 0002 §4, §5).
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -39,17 +39,23 @@ impl SliceLock {
                 .truncate(false)
                 .mode(0o600)
                 .open(path)?;
-            file.lock()?;
-            // A holder removes the file before it unlocks: a lock on a removed file guards nothing.
-            let held = file.metadata()?;
-            if std::fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino()))
-            {
-                return Ok(SliceLock {
-                    file,
-                    path: path.to_path_buf(),
-                });
+            if let Some(lock) = Self::lock_if_current(file, path)? {
+                return Ok(lock);
             }
         }
+    }
+
+    /// Locks `file`, waiting for any holder, and keeps the lock only if `file` is still the one at
+    /// `path`. A holder removes the file before it unlocks: a lock on a removed file guards nothing.
+    fn lock_if_current(file: File, path: &Path) -> io::Result<Option<SliceLock>> {
+        file.lock()?;
+        let held = file.metadata()?;
+        let current =
+            std::fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino()));
+        Ok(current.then(|| SliceLock {
+            file,
+            path: path.to_path_buf(),
+        }))
     }
 }
 
@@ -64,9 +70,9 @@ impl Drop for SliceLock {
 pub(crate) const GATE_ARG: &str = "__gate";
 
 /// The launch gate between the wrapper and CMD (ADR 0002 §4). CMD starts through a launcher that
-/// says it is running (so inside its scope, in the slice) and waits for the wrapper's go. A
-/// wrapper that dies before saying go closes the gate's socket, and the launcher exits without
-/// running CMD, so no command starts late in a slice the server has already killed.
+/// waits for the wrapper's go. A wrapper that dies before saying go closes the gate's socket, and
+/// the launcher exits without running CMD, so no command starts late in a slice the server has
+/// already killed.
 pub(super) struct Gate {
     ours: UnixStream,
     theirs: UnixStream,
@@ -78,10 +84,11 @@ impl Gate {
         Ok(Gate { ours, theirs })
     }
 
-    /// The launcher's argv, to put before CMD's.
-    pub(super) fn launcher(&self, exe: &Path) -> Vec<String> {
+    /// The launcher's argv, to put before CMD's: this wrapper's own loaded image, by
+    /// `/proc/<pid>/exe`, so an upgrade that replaces nicely while the task waits doesn't matter.
+    pub(super) fn launcher(&self) -> Vec<String> {
         vec![
-            exe.display().to_string(),
+            format!("/proc/{}/exe", std::process::id()),
             GATE_ARG.to_string(),
             self.theirs.as_raw_fd().to_string(),
         ]
@@ -101,15 +108,48 @@ impl Gate {
         }
     }
 
-    /// Once CMD's launcher is spawned: waits for it to say it runs, then says go. Returns at once
-    /// if it never runs (its end closes).
+    /// Once CMD's launcher is spawned: says go and closes the gate. One byte into an empty socket
+    /// buffer never waits, so the wrapper's signal and stop handling starts at once.
     pub(super) fn open(self) {
         drop(self.theirs);
-        let mut b = [0u8];
-        if (&self.ours).read(&mut b).ok() == Some(1) && b[0] == b'r' {
-            let _ = (&self.ours).write_all(b"g");
+        let _ = (&self.ours).write_all(b"g");
+    }
+}
+
+/// What became of a kill handle sent to the server.
+#[derive(Debug, PartialEq)]
+pub(super) enum Registration {
+    /// The server holds it: CMD may start.
+    Kept,
+    /// The server refused it (or it couldn't be opened): the task runs without one, as a task
+    /// without a slice does (ADR 0002 §4).
+    Refused,
+    /// The server went away before it answered: nothing holds this task, so CMD mustn't start.
+    Lost,
+}
+
+/// Sends `slice`'s kill handle `kill` up `server` and reads the server's answer (ADR 0002 §4).
+pub(super) fn register(server: &UnixStream, slice: &str, kill: BorrowedFd) -> Registration {
+    let line = format!("KILL_HANDLE {slice}\n");
+    if crate::fdpass::send_with_fd(server, line.as_bytes(), kill).is_err() {
+        return Registration::Lost;
+    }
+    let _ = server.set_read_timeout(None);
+    // Byte by byte: what follows the answer is read elsewhere.
+    let mut reply = Vec::new();
+    let mut b = [0u8];
+    while (&*server).read(&mut b).ok() == Some(1) {
+        if b[0] != b'\n' {
+            reply.push(b[0]);
+            continue;
+        }
+        match reply.as_slice() {
+            b"KILL_HANDLE ok" => return Registration::Kept,
+            b"KILL_HANDLE refused" => return Registration::Refused,
+            _ => reply.clear(),
         }
     }
+    Registration::Lost
 }
 
 /// `nicely __gate <fd> CMD...`: runs CMD once the wrapper at the other end of `<fd>` says go;
@@ -124,8 +164,7 @@ pub(crate) fn launch(args: &[String]) -> ! {
     };
     let gate = unsafe { UnixStream::from_raw_fd(fd) };
     let mut b = [0u8];
-    let go =
-        (&gate).write_all(b"r").is_ok() && (&gate).read(&mut b).ok() == Some(1) && b[0] == b'g';
+    let go = (&gate).read(&mut b).ok() == Some(1) && b[0] == b'g';
     drop(gate);
     if !go {
         eprintln!("nicely: the task's wrapper is gone; not starting {cmd}");

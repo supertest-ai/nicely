@@ -15,6 +15,9 @@ set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "two_users.sh: run as root on a throwaway host" >&2; exit 64; }
 bin=$1
+# One run at a time: runs share the users, the installed binary and $T.
+exec 9>/tmp/nicely-2u.lock
+flock 9
 T=/tmp/nicely-2u
 N=/usr/local/bin/nicely-2u
 
