@@ -3307,6 +3307,8 @@ fn ceiling_refusal_wrapper_exits_69_with_message() {
         stderr.contains("26000") && stderr.contains("24000"),
         "ceiling refusal message must name asked (26000) and ceiling (24000): {stderr:?}"
     );
+    // Not a scope refusal: an unscoped wrapper doesn't blame its scope for it.
+    assert!(!stderr.contains("systemd scope"), "{stderr:?}");
 }
 
 #[test]

@@ -711,7 +711,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                             }
                             None => return refused(&line),
                         },
-                        ["ERR", "unavailable", ..] => return unavailable(&line),
+                        ["ERR", "unavailable", ..] => {
+                            if unscoped && line.contains(crate::engine::wire::SCOPE_REQUIRED) {
+                                eprintln!(
+                                    "nicely: this task has no systemd scope: {}",
+                                    no_scope
+                                        .as_deref()
+                                        .unwrap_or("NICELY_CGROUP=0 turns scopes off")
+                                );
+                            }
+                            return unavailable(&line);
+                        }
                         _ => return refused(&line),
                     }
                 }
@@ -1020,6 +1030,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
     let outcome = supervise(c, watch, |line| up.send(line));
+    // Say the command ended before running any helper of our own (systemctl, below), so a server
+    // that requires a scope stops checking this task and never takes the helper for the command.
+    up.send("CMD_ENDED");
     let mut rc = outcome.rc;
     let stopped = outcome.cancelled;
     let stopped_sig = outcome.stopped_sig;

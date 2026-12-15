@@ -442,7 +442,11 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
         return (s, g, path);
     }
     eprintln!("nicely: server refused: {}", line.trim());
-    exit(70)
+    exit(if line.starts_with("ERR unavailable ") {
+        69
+    } else {
+        70
+    })
 }
 
 /// Creates a private jobserver FIFO at `path`, pre-filled with `tokens` bytes.
@@ -894,7 +898,17 @@ fn main() {
                 },
             };
             cfg.supervised = options.supervised;
-
+            cfg.require_scope = config::require_scope().unwrap_or_else(|e| {
+                eprintln!("nicely serve: {e}");
+                exit(64);
+            });
+            #[cfg(debug_assertions)]
+            if let Some(ms) = std::env::var("NICELY_TEST_SCOPE_GRACE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+            {
+                cfg.scope_grace_ms = ms;
+            }
             if let Some(addr) = options.status_http
                 && !addr.ip().is_loopback()
             {

@@ -109,6 +109,10 @@ pub enum DomainFact {
     TaskContainerLeftRunning {
         task: TaskId,
     },
+    /// The wrapper said its command has ended.
+    TaskCmdEnded {
+        task: TaskId,
+    },
     /// Wrapper terminated a stopped child (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
     TaskStopped {
         task: TaskId,
@@ -389,6 +393,10 @@ pub fn project_wire(
                 },
                 ClientFrame::ContainerLeftRunning => match entry.role {
                     ConnRole::Task(task) => out.push(DomainFact::TaskContainerLeftRunning { task }),
+                    _ => sessions.rejected_frames += 1,
+                },
+                ClientFrame::CmdEnded => match entry.role {
+                    ConnRole::Task(task) => out.push(DomainFact::TaskCmdEnded { task }),
                     _ => sessions.rejected_frames += 1,
                 },
                 ClientFrame::Stopped { sig } => match entry.role {

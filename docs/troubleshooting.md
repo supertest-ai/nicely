@@ -311,6 +311,7 @@ at `/run/user/<uid>/bus` exists.
 - In containers or headless sessions without a systemd user manager, tasks run without a scope
   (the 200 ms memory watchdog still applies when memory is declared) and each prints one warning
   naming what's missing; auto-started servers run directly. Set `NICELY_CGROUP=0` to run so
-  without the warning. `nicely status --json` marks such tasks `unscoped`.
+  without the warning. `nicely status --json` marks such tasks `unscoped`. A server with
+  `require_scope` refuses them instead (exit `69`, naming why).
 - If you want worker counts governed without a hard kernel `CPUQuota` ceiling, set
   `NICELY_CPU_LIMIT=none`.

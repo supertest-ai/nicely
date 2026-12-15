@@ -744,10 +744,18 @@ fn append_event_record(dir: &Path, record: &EventRecord) {
     });
 }
 
+/// This server's own process group, or its own pid: never a kill target.
+fn is_own_group(pgid: i32) -> bool {
+    pgid == unsafe { libc::getpgrp() } || pgid == std::process::id() as i32
+}
+
 /// Safely signals `pgid` with `SIGTERM` followed by `SIGCONT` (so stopped processes wake and
 /// handle `SIGTERM`), validating the `leader` `ProcKey` to prevent killing a recycled PID; refuses
-/// without one.
+/// without one, and never signals this server's own group.
 fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
+    if is_own_group(pgid) {
+        return false;
+    }
     // Only a group whose leader's start time is known: a bare number may be another's group.
     let Some(expected) = leader.filter(|l| pgid > 0 && l.pid == pgid) else {
         return false;
@@ -930,5 +938,25 @@ pub(crate) fn try_leave_atomic(sock: &Path, door: &Door) -> LeaveAttempt {
             }
         }
         Err(_) => LeaveAttempt::Busy,
+    }
+}
+
+#[cfg(test)]
+mod kill_guard_tests {
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn the_server_never_signals_its_own_process_group() {
+        let own = unsafe { libc::getpgrp() };
+        assert!(super::is_own_group(own));
+        assert!(super::is_own_group(std::process::id() as i32));
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert!(!super::is_own_group(child.id() as i32));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

@@ -8,6 +8,7 @@
 //! serve = "--idle-exit 0"                           # wins over NICELY_SERVE_ARGS (env is fallback only)
 //! supervised = true                                 # NICELY_SUPERVISED, when set, wins
 //! alone_grace_s = 600                               # NICELY_ALONE_GRACE_S, when set, wins
+//! require_scope = true                              # server: NICELY_REQUIRE_SCOPE, when set, wins
 //! daemon_cgroups = ["system.slice/docker.service"]  # Linux daemon cgroups summed for telemetry
 //! ```
 //!
@@ -16,7 +17,8 @@
 //! waits for the supervisor to bring it back, then runs ungoverned.
 //!
 //! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
-//! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
+//! breaks a build; only `require_scope` fails closed (see [`require_scope`]). Unknown keys are
+//! ignored, so an older nicely reads a newer file.
 //!
 //! The system config, `/etc/nicely/config.toml`, puts a host in system mode (ADR 0002 §1): its
 //! `socket` names the host-wide server, and nothing a user sets can change that. Every wrapper is
@@ -376,6 +378,18 @@ struct SystemFile {
     supervised: Option<bool>,
 }
 
+/// A config file's `require_scope`, which must be a boolean if it is there.
+fn require_scope_value(v: Option<&toml::Value>) -> Result<Option<bool>, String> {
+    match v {
+        None => Ok(None),
+        Some(toml::Value::Boolean(b)) => Ok(Some(*b)),
+        Some(v) => Err(format!(
+            "`require_scope` must be true or false, not {}",
+            v.type_str()
+        )),
+    }
+}
+
 /// System mode: the system config names the host-wide server's socket.
 #[derive(Debug, Clone, PartialEq)]
 pub struct System {
@@ -538,6 +552,49 @@ pub fn supervised() -> bool {
             || load().supervised,
         )
         .0
+}
+
+/// Whether the server holds every task to a systemd scope, refusing a task that won't run in
+/// one: NICELY_REQUIRE_SCOPE when set, else the server's own `config.toml`, else off. It is the
+/// server's setting, not the wrapper's, since every wrapper hands off to the server's binary. A
+/// value that isn't clearly on or off is an error, never "off"; a `config.toml` the server
+/// can't read at all leaves it off, with the warning every other key gets.
+pub fn require_scope() -> Result<bool, String> {
+    require_scope_from(std::env::var_os("NICELY_REQUIRE_SCOPE"), || {
+        file_require_scope(&path())
+    })
+}
+
+fn require_scope_from(
+    env: Option<OsString>,
+    file: impl FnOnce() -> Result<Option<bool>, String>,
+) -> Result<bool, String> {
+    let Some(raw) = env else {
+        return Ok(file()?.unwrap_or(false));
+    };
+    match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(format!(
+            "NICELY_REQUIRE_SCOPE={raw:?}: expected 1, true or yes (on), or 0, false or no (off)"
+        )),
+    }
+}
+
+/// The file's `require_scope`. Read apart from the rest of the file, which is warned about and
+/// ignored when malformed: only this key is fatal, when it isn't a boolean or the file that
+/// names it doesn't parse.
+fn file_require_scope(p: &Path) -> Result<Option<bool>, String> {
+    let named = |e: String| format!("{}: {e}", p.display());
+    match read_toml::<toml::Table>(p) {
+        Ok(t) => require_scope_value(t.get("require_scope")).map_err(named),
+        Err(e) if std::fs::read_to_string(p).is_ok_and(|s| s.contains("require_scope")) => {
+            Err(named(format!(
+                "names require_scope but doesn't parse, so it can't be read: {e}"
+            )))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 fn alone_grace_s_from(env: Option<OsString>, file: Option<u64>) -> Result<u64, String> {
@@ -711,7 +768,7 @@ mod tests {
         assert_eq!(parse(""), Ok(Config::default()));
         assert_eq!(
             parse(
-                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\ndaemon_cgroups = [\"system.slice/docker.service\", \"/system.slice/containerd.service\"]\nlater = 3\n[table]\nk = 1\n"
+                "govern = true\nserve = \"--sched group --idle-exit 0\"\nsupervised = true\nalone_grace_s = 120\nrequire_scope = true\ndaemon_cgroups = [\"system.slice/docker.service\", \"/system.slice/containerd.service\"]\nlater = 3\n[table]\nk = 1\n"
             ),
             Ok(Config {
                 govern: Some(true),
@@ -810,6 +867,65 @@ mod tests {
         assert_eq!(setting(None, || Some(true)), (true, Source::Config));
         assert_eq!(setting(None, || Some(false)), (false, Source::Config));
         assert_eq!(setting(None, || None), (false, Source::Default));
+    }
+
+    #[test]
+    fn require_scope_takes_clear_env_values_over_the_file_and_rejects_the_rest() {
+        let env = |v: &str| Some(OsString::from(v));
+        let file = |v: Option<bool>| move || Ok(v);
+        for on in ["1", "true", "YES", " yes "] {
+            assert_eq!(
+                require_scope_from(env(on), file(Some(false))),
+                Ok(true),
+                "{on:?}"
+            );
+        }
+        for off in ["0", "false", "No"] {
+            assert_eq!(
+                require_scope_from(env(off), file(Some(true))),
+                Ok(false),
+                "{off:?}"
+            );
+        }
+        for bad in ["", "on", "enabled", "2", "truee"] {
+            let e = require_scope_from(env(bad), file(Some(true))).unwrap_err();
+            assert!(e.contains("NICELY_REQUIRE_SCOPE"), "{bad:?}: {e}");
+        }
+        assert_eq!(require_scope_from(None, file(Some(true))), Ok(true));
+        assert_eq!(require_scope_from(None, file(None)), Ok(false));
+        // A set environment wins over a file that can't say.
+        let broken = || Err("broken".to_string());
+        assert_eq!(require_scope_from(env("0"), broken), Ok(false));
+        assert!(require_scope_from(None, broken).is_err());
+    }
+
+    #[test]
+    fn only_a_require_scope_that_isnt_clearly_a_boolean_is_fatal_in_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        assert_eq!(file_require_scope(&p), Ok(None), "no file");
+        for (text, want) in [
+            ("require_scope = true\n", Some(true)),
+            ("require_scope = false\n", Some(false)),
+            ("govern = true\n", None),
+            // The rest of a malformed file is warned about elsewhere, not fatal here.
+            ("govern = 3\n", None),
+            ("govern = tru\n", None),
+        ] {
+            std::fs::write(&p, text).unwrap();
+            assert_eq!(file_require_scope(&p), Ok(want), "{text}");
+        }
+        for bad in [
+            "require_scope = \"yes\"\n",
+            "require_scope = 1\n",
+            "require_scope = tru\n",
+            "govern = tru\nrequire_scope = true\n",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            let e = file_require_scope(&p).unwrap_err();
+            assert!(e.contains("config.toml"), "{bad}: {e}");
+            assert!(e.contains("require_scope"), "{bad}: {e}");
+        }
     }
 
     #[test]

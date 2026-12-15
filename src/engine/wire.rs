@@ -131,6 +131,9 @@ pub enum ClientFrame {
     RootfulTwin,
     /// Task's containers in rootful Docker's root-level slice were still running at command exit.
     ContainerLeftRunning,
+    /// The wrapper's command (the `CMD` after `--`) has ended. Processes the wrapper starts after
+    /// this, such as `systemctl` stopping the scope, are the wrapper's own teardown.
+    CmdEnded,
     /// Wrapper terminated a stopped child to avoid holding a grant (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
     Stopped {
         sig: String,
@@ -251,6 +254,25 @@ pub struct SampleRoot {
     pub id: OwnerId,
     pub pgid: Option<i32>,
     pub root_proc: Option<ProcKey>,
+    /// The server requires every task to run in a systemd scope (`require_scope`): find out
+    /// whether this task's wrapper runs its command in one ([`ScopeObs`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_scope: bool,
+}
+
+/// What a `require_scope` server saw of a task's scope: the cgroups of its wrapper's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeObs {
+    /// A child of the wrapper runs in `nicely-<wrapper pid>.scope`.
+    Confirmed,
+    /// The wrapper has no child: it hasn't started its command yet, or the command is done.
+    NoChildren,
+    /// Children, none of them in that scope. `leader` leads the group to kill, when that group
+    /// holds only the task's processes.
+    Outside { leader: Option<ProcKey> },
+    /// The wrapper's process, or a child's cgroup, could not be read.
+    Unreadable,
 }
 
 /// Per-root CPU/RSS measured over a coherent `[t_start, t_end]` interval.
@@ -268,6 +290,9 @@ pub struct RootUsage {
     pub slice_nonreclaimable_kb: Option<u64>,
     /// Whether this root's wrapper/leader is inside another surviving governed root's sampled union.
     pub overlaps_surviving_root: bool,
+    /// Asked for by [`SampleRoot::check_scope`] (Linux).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeObs>,
 }
 
 /// Self-contained machine sample delivered by the thin sampler handler.
@@ -486,6 +511,10 @@ pub fn is_valid_task_id(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+
+/// How a refusal for `require_scope` begins, so a wrapper can tell it from other refusals.
+pub const SCOPE_REQUIRED: &str =
+    "this host requires a systemd scope for every task (require_scope)";
 
 /// A `repo` value a wrapper can have derived: lowercase `owner/name`, two plain segments.
 pub fn is_valid_repo(s: &str) -> bool {
@@ -727,6 +756,7 @@ pub fn parse_client_line(
         }
         ["CONTAINER_CGROUP", "rootful-twin"] => ClientFrame::RootfulTwin,
         ["CONTAINER_LEFT_RUNNING", "1"] => ClientFrame::ContainerLeftRunning,
+        ["CMD_ENDED"] => ClientFrame::CmdEnded,
         ["STOPPED", sig] if matches!(*sig, "SIGTTIN" | "SIGTTOU" | "SIGSTOP" | "SIGTSTP") => {
             ClientFrame::Stopped {
                 sig: (*sig).to_string(),
@@ -1153,6 +1183,18 @@ mod tests {
         );
         assert_eq!(
             parse_client_line("CONTAINER_LEFT_RUNNING 0", 1, dummy_obs),
+            ClientFrame::Unknown
+        );
+    }
+
+    #[test]
+    fn cmd_ended_parses_as_an_additive_frame() {
+        assert_eq!(
+            parse_client_line("CMD_ENDED", 1, dummy_obs),
+            ClientFrame::CmdEnded
+        );
+        assert_eq!(
+            parse_client_line("CMD_ENDED 1", 1, dummy_obs),
             ClientFrame::Unknown
         );
     }

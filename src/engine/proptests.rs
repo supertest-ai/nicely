@@ -480,7 +480,7 @@ proptest! {
                                     op: *op,
                                     lease: *lease,
                                 },
-                                PendingOp::Kill { target, .. } => WireKind::KillDone {
+                                PendingOp::Kill { target, .. } | PendingOp::ScopeKill { target } => WireKind::KillDone {
                                     op: *op,
                                     target: *target,
                                     killed: true,

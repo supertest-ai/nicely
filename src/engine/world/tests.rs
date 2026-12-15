@@ -119,6 +119,10 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             legacy_children: BTreeMap::new(),
             local_queue: VecDeque::new(),
             orig_arrival_ms: None,
+            scope_confirmed: false,
+            scope_violation: false,
+            scope_outside_once: false,
+            cmd_ended: false,
         },
     );
     let op = w.alloc_op();
@@ -137,6 +141,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             rss_kb: 0,
             slice_nonreclaimable_kb: None,
             overlaps_surviving_root: false,
+            scope: None,
         }],
         mem_avail_mb: 16_000,
         mem_ceiling_mb: None,
