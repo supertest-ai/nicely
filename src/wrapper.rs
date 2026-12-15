@@ -900,7 +900,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     } else {
                         let (kb, cpu, pids) = task_usage(child_pid, own_pgrp);
                         cpu_ms.fetch_max((cpu * 1000.0) as u64, Relaxed);
-                        let own_peak = largest_peak_kb(&pids);
+                        let own_peak = crate::runtime::sampler::largest_peak_kb(&pids);
                         if cap > 0 && (kb >> 10) as usize > cap && !over.swap(true, Relaxed) {
                             if own_pgrp {
                                 unsafe { libc::killpg(child_pid, libc::SIGKILL) };
@@ -1904,27 +1904,6 @@ fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
         .exec();
     eprintln!("nicely: {}: {e}", argv[0]);
     127
-}
-
-/// macOS: the largest phys_footprint high-water mark (KB) of any of `pids`, so a peak between two
-/// samples still counts. One process's peak is a floor under the tree's, so it never over-reports.
-/// (A process that lives less than a sample interval is still missed, unless it is CMD itself:
-/// `supervise` reads that one as it exits.)
-#[cfg(target_os = "macos")]
-pub(crate) fn largest_peak_kb(pids: &[i32]) -> u64 {
-    pids.iter()
-        .filter_map(|&p| {
-            let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-            (unsafe { libc::proc_pid_rusage(p, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) } == 0)
-                .then_some(ru.ri_lifetime_max_phys_footprint >> 10)
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn largest_peak_kb(_: &[i32]) -> u64 {
-    0
 }
 
 /// The largest resident size, MB, of any descendant this process has reaped (directly, or through

@@ -717,7 +717,7 @@ fn supervise_inner(
         }
     });
     // Before it's reaped, so its pid is still its own: the sampler may have missed its peak.
-    let leader_peak_kb = crate::wrapper::largest_peak_kb(&[child_pid]);
+    let leader_peak_kb = crate::runtime::sampler::largest_peak_kb(&[child_pid]);
     let status = match waited {
         Ok(WaitNoWait::Stopped(stop_sig)) => {
             stopped_sig = Some(stop_sig);
