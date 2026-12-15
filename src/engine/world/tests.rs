@@ -60,6 +60,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
                 run: String::new(),
                 thread: None,
                 task_id: None,
+                tags: Default::default(),
                 pid: None,
                 enforce: None,
                 hist_mb: None,

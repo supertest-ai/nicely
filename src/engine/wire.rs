@@ -1,6 +1,8 @@
 //! Layer 0 — Edge / Wire packets.
 //! Every external byte or OS observation is parsed once into strongly typed `WirePacket`s.
 //! Only `WirePacket` crosses the dispatcher FIFO and gets logged to `inputs-*.jsonl`.
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::engine::types::{
@@ -172,6 +174,10 @@ pub struct WantFrame {
     /// and `--label=nicely.task=<id>`), `None` when omitted by an older wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// Opaque `NICELY_TAGS` pairs from the additive `tags=` wire key (empty when absent or
+    /// invalid). Recorded on the task event only: nothing schedules, sizes or learns from them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
     pub pid: Option<i32>,
     pub enforce: Option<String>,
     pub hist_mb: Option<usize>,
@@ -477,6 +483,56 @@ pub fn is_valid_task_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Parses `NICELY_TAGS` (`k1=v1,k2=v2`): unique keys of 1-32 `[a-z0-9_.-]`, values of 0-128
+/// printable ASCII without a comma, at most 16 pairs and 1 KiB in all. Empty means no tags.
+pub fn parse_tags(s: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut tags = BTreeMap::new();
+    if s.is_empty() {
+        return Ok(tags);
+    }
+    if s.len() > 1024 {
+        return Err(format!("{} bytes is over 1024", s.len()));
+    }
+    for pair in s.split(',') {
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("{pair:?} is not k=v"))?;
+        if k.is_empty()
+            || k.len() > 32
+            || !k
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+        {
+            return Err(format!("key {k:?} is not 1-32 of [a-z0-9_.-]"));
+        }
+        if v.len() > 128 || !v.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return Err(format!("value of {k:?} is not 0-128 printable ASCII"));
+        }
+        if tags.insert(k.to_string(), v.to_string()).is_some() {
+            return Err(format!("key {k:?} repeats"));
+        }
+    }
+    if tags.len() > 16 {
+        return Err(format!("{} pairs is over 16", tags.len()));
+    }
+    Ok(tags)
+}
+
+/// Tags read back from a record (a nested line or the event log), kept only if `parse_tags`
+/// would have accepted them.
+pub fn tags_from_json(v: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    let Some(map) =
+        v.and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+    else {
+        return BTreeMap::new();
+    };
+    let joined: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    parse_tags(&joined.join(","))
+        .ok()
+        .filter(|t| *t == map)
+        .unwrap_or_default()
+}
+
 /// Decodes `%XX`-encoded values used on `WANT` lines.
 pub fn dec_wire(s: &str) -> String {
     let b = s.as_bytes();
@@ -542,6 +598,7 @@ pub fn parse_client_line(
             let mut run = String::new();
             let mut thread = None;
             let mut task_id = None;
+            let mut tags = BTreeMap::new();
             let mut pid = None;
             let mut enforce = None;
             let mut hist_mb = None;
@@ -563,6 +620,7 @@ pub fn parse_client_line(
                     "run" => run = dec_wire(v),
                     "thread" => thread = Some(dec_wire(v)),
                     "task_id" => task_id = is_valid_task_id(v).then(|| v.to_string()),
+                    "tags" => tags = parse_tags(&dec_wire(v)).unwrap_or_default(),
                     "pid" => pid = v.parse().ok(),
                     "enforce" => enforce = Some(dec_wire(v)),
                     "hist" => hist_mb = v.parse().ok(),
@@ -614,6 +672,7 @@ pub fn parse_client_line(
                         run,
                         thread,
                         task_id,
+                        tags,
                         pid,
                         enforce,
                         hist_mb,

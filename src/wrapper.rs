@@ -527,11 +527,22 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         }
     };
     let task_id = resolve_task_id(nested, std::env::var("NICELY_TASK_ID").ok().as_deref());
+    // Tags only label the record: bad ones are dropped with one warning, never failing the task.
+    let tags = std::env::var("NICELY_TAGS").map_or_else(
+        |_| String::new(),
+        |raw| match crate::engine::wire::parse_tags(&raw) {
+            Ok(_) => raw,
+            Err(why) => {
+                eprintln!("nicely: ignoring NICELY_TAGS: {why}");
+                String::new()
+            }
+        },
+    );
     let (stream, grant_reply) = match conn {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -561,7 +572,12 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 if unmeasured { " unmeasured=1" } else { "" },
                 if unscoped { " unscoped=1" } else { "" },
                 std::env::var("T3CODE_THREAD_ID")
-                    .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t)))
+                    .map_or_else(|_| String::new(), |t| format!(" thread={}", enc(&t))),
+                if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" tags={}", enc(&tags))
+                }
             );
             // While it waits, the server says where it stands once a second; say so on stderr every
             // NICELY_WAIT_EVERY seconds (15), so whoever reads the output knows it's queued, not hung.
@@ -3038,6 +3054,12 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
     }
     if let Some(tid) = raw_kv("task_id").filter(|s| crate::engine::wire::is_valid_task_id(s)) {
         obj["task_id"] = tid.into();
+    }
+    if let Some(tags) = kv("tags")
+        .and_then(|t| crate::engine::wire::parse_tags(&t).ok())
+        .filter(|t| !t.is_empty())
+    {
+        obj["tags"] = serde_json::json!(tags);
     }
     if let Some(cmb) = d.container_peak_mb {
         obj["container_peak_mb"] = cmb.into();

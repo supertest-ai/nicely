@@ -550,6 +550,7 @@ mod tests {
                     run: String::new(),
                     thread: None,
                     task_id: None,
+                    tags: Default::default(),
                     pid: None,
                     enforce: None,
                     hist_mb: None,

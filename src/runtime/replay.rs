@@ -600,6 +600,7 @@ pub fn convert_events_jsonl_to_trace(
                             .and_then(|x| x.as_str())
                             .filter(|s| crate::engine::wire::is_valid_task_id(s))
                             .map(str::to_string),
+                        tags: crate::engine::wire::tags_from_json(ev.v.get("tags")),
                         pid: None,
                         enforce: ev
                             .v
@@ -917,6 +918,7 @@ mod tests {
                         run: "r1".into(),
                         thread: None,
                         task_id: None,
+                        tags: Default::default(),
                         pid: None,
                         enforce: None,
                         hist_mb: None,

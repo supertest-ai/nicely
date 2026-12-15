@@ -905,6 +905,7 @@ mod tests {
             run: "r".into(),
             task: "k".into(),
             task_id: None,
+            tags: Default::default(),
             thread: None,
             group: "g".into(),
             class: "background".into(),
