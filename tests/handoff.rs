@@ -33,6 +33,7 @@ impl Env {
                 .unwrap()
                 .success()
         );
+        warm(Command::new(&other).arg("--version"));
         Env {
             dir,
             other,
@@ -119,6 +120,14 @@ impl Drop for Env {
     }
 }
 
+/// Runs a fixture executable once, untimed. macOS assesses every new executable on its first exec
+/// (XProtect), one at a time across the host: with this suite's fresh copies and scripts under
+/// load, that one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines
+/// a test gives nicely.
+fn warm(c: &mut Command) {
+    assert!(c.stdout(Stdio::null()).status().unwrap().success());
+}
+
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
     while !f() {
@@ -194,8 +203,15 @@ fn killing_the_handoff_supervisor_stops_the_granted_command() {
         .spawn()
         .unwrap();
     let active = e.dir.join("active");
-    until("the handed-off command starts", || active.exists());
-    let pid: i32 = fs::read_to_string(&active).unwrap().trim().parse().unwrap();
+    // The shell creates `active` before it writes the pid into it.
+    let mut pid = 0;
+    until("the handed-off command writes its pid", || {
+        fs::read_to_string(&active)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .map(|p| pid = p)
+            .is_some()
+    });
     wrapper.kill().unwrap();
     wrapper.wait().unwrap();
     let start = Instant::now();
@@ -358,8 +374,11 @@ fn a_stale_identity_is_ignored() {
 }
 
 /// Writes an executable script at `path`, from a child process: a write descriptor held here would
-/// be inherited by other tests' forks, and exec of the script would fail with ETXTBSY (Linux).
+/// be inherited by other tests' forks, and exec of the script would fail with ETXTBSY (Linux). Then
+/// [`warm`]s it: a guard after the shebang makes that run exit at once.
 fn script(path: &Path, body: &str) {
+    let (shebang, rest) = body.split_once('\n').unwrap();
+    let body = format!("{shebang}\n[ -n \"$HANDOFF_TEST_WARM\" ] && exit 0\n{rest}");
     let mut c = Command::new("sh")
         .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
         .arg(path)
@@ -368,6 +387,7 @@ fn script(path: &Path, body: &str) {
         .unwrap();
     std::io::Write::write_all(&mut c.stdin.take().unwrap(), body.as_bytes()).unwrap();
     assert!(c.wait().unwrap().success());
+    warm(Command::new(path).env("HANDOFF_TEST_WARM", "1"));
 }
 
 #[test]
