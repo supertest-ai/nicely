@@ -139,10 +139,10 @@ until it exits:
   child's host pid and start time, and signals no group without a verified leader. When a wrapper
   exits before its `PGID` is read, the server requires the leader's reported start time and can
   match the leader only in its own PID namespace.
-  The server sends the wrapper its host pid in the grant (`host_pid=`), which names the
-  task's `nicely_<pid>.slice` and
-  `nicely-<pid>.scope`, so two wrappers with the same pid in different namespaces never share a
-  slice. `<pid>` in these names and `pid` in `nicely status --json` are always the host pid.
+  The server sends the wrapper its host PID in the grant (`host_pid=`). The wrapper uses it to
+  name `nicely_<pid>.slice` and `nicely-<pid>.scope`, so server-granted tasks in different PID
+  namespaces get separate slices. Without a host PID in the grant, the wrapper uses its local PID.
+  The task `pid` in `nicely status --json` comes from the server's socket peer.
 
 ## 2. History, learned limits, and peak charging
 
