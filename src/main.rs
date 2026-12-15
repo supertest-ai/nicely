@@ -821,6 +821,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
     match args.first().map(String::as_str) {
+        Some(wrapper::GATE_ARG) => wrapper::launch_gate(&args[1..]),
         Some("agent") => {
             let result = match args[1..]
                 .iter()

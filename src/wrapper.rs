@@ -39,10 +39,12 @@
 //! NICELY_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
 //! exports it to CMD, so everything under one run shares it.
 mod handoff;
+mod slice;
 use handoff::hand_off;
 pub use handoff::{
     exec_server_binary, exec_server_binary_for_run, other_server, server_to_hand_to,
 };
+pub(crate) use slice::{GATE_ARG, launch as launch_gate};
 
 use crate::pool::{self, Grant, Want};
 use crate::{
@@ -773,7 +775,32 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
     // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
     let slice = format!("nicely_{unit_pid}.slice");
-    let sliced = scoped && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
+    // Held from before the slice is made until it is torn down: the user's sweep stops only a slice
+    // whose lock it can take (ADR 0002 §5).
+    let slice_lock = scoped
+        .then(|| slice::SliceLock::take(&slice::lock_path(&slice)).ok())
+        .flatten();
+    let sliced = slice_lock.is_some() && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
+    // No command runs before the server holds the slice's kill handle, and CMD starts through a
+    // launch gate, so a wrapper that dies first leaves nothing to start late (ADR 0002 §4).
+    let registered = if sliced && governed {
+        up.register_kill_handle(&slice, unit_pid)
+    } else {
+        slice::Registration::Refused
+    };
+    if registered == slice::Registration::Lost {
+        stop_slice(&slice);
+        drop(slice_lock);
+        eprintln!(
+            "nicely: the server went away before {} started, so nothing would stop what it leaves \
+             behind; not starting it",
+            argv[0]
+        );
+        return 70;
+    }
+    let gate = (registered == slice::Registration::Kept)
+        .then(|| slice::Gate::new().ok())
+        .flatten();
     let (cap, cap_grant_mb) = if sliced {
         (slice_cap, cap_host_mb)
     } else {
@@ -802,19 +829,19 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 pre.extend(["-p".to_string(), p]);
             }
         }
+        pre.push("--".into());
+        if let Some(gate) = &gate {
+            pre.extend(gate.launcher());
+        }
         // Chromium moves itself into a scope of its own over the session bus, escaping the limits;
         // without a bus it stays. (systemd-run itself needs the bus, so this goes on CMD only.)
-        pre.extend(
-            [
-                "--",
-                "env",
-                "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent",
-            ]
-            .map(String::from),
-        );
+        pre.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
         argv.splice(0..0, pre);
     }
     let mut c = Command::new(&argv[0]);
+    if let Some(gate) = &gate {
+        gate.pass_to(&mut c);
+    }
     c.args(&argv[1..])
         .env("NICELY_CPUS", &n)
         .env("NICELY_WORKERS", &n)
@@ -955,7 +982,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let run_start_wall_ms = now_ms() as u64;
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
-    let Some(outcome) = supervise(c, watch, |line| up.send(line)) else {
+    let Some(outcome) = supervise(
+        c,
+        move |pid, own_pgrp| {
+            if let Some(gate) = gate {
+                gate.open();
+            }
+            watch(pid, own_pgrp)
+        },
+        |line| up.send(line),
+    ) else {
         std::process::exit(127)
     };
     let mut rc = outcome.rc;
@@ -1023,6 +1059,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         (false, false, false)
     };
+    drop(slice_lock);
     let peak = peak
         .load(Relaxed)
         .max(reaped)
@@ -2205,7 +2242,16 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     };
-    on_path("busctl") && start()
+    // The start job, not just its queueing: until it ends the slice may have no cgroup.
+    let started = || {
+        systemctl()
+            .args(["start", name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    on_path("busctl") && start() && started()
 }
 
 /// Stops a slice and everything in it.
@@ -2713,6 +2759,31 @@ impl Up {
             // Drop stalled/broken upward connection so a paused peer can never hold up reaping.
             *guard = None;
         }
+    }
+
+    /// Passes the server the kill handle of this task's slice (named after `unit_pid`) and waits
+    /// for its answer. True only once the server holds it.
+    fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> slice::Registration {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(kill) = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(Path::new(&cgroup(true, unit_pid)).join("cgroup.kill"))
+        else {
+            return slice::Registration::Refused;
+        };
+        let guard = self.stream.lock().unwrap();
+        let Some(s) = guard.as_ref() else {
+            return slice::Registration::Lost;
+        };
+        let got = slice::register(s, slice, std::os::fd::AsFd::as_fd(&kill));
+        if got == slice::Registration::Refused {
+            eprintln!(
+                "nicely: warning: the server refused {slice}'s kill handle, so it can't stop work \
+                 this task leaves behind if this wrapper dies"
+            );
+        }
+        got
     }
 
     /// Half-closes the upward socket after `EXIT` so the server can flush any final `DAEMON`
