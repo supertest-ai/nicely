@@ -143,51 +143,7 @@ fn usage() -> i32 {
 }
 
 /// Human-readable labels for `nicely top` and the server's log.
-pub mod labels {
-    use std::path::Path;
-
-    /// The task: MOON_TARGET (`web:e2e`), else --key, else the command's basename.
-    pub fn task_label(moon_target: Option<&str>, key: Option<&str>, cmd: &[String]) -> String {
-        match moon_target.filter(|t| !t.is_empty()).or(key) {
-            Some(l) => l.to_string(),
-            None => cmd.first().map_or_else(String::new, |c| name(Path::new(c))),
-        }
-    }
-
-    /// The run: NICELY_LABEL, else the git branch at `cwd`, else the worktree's (or cwd's) name.
-    /// Reads .git directly: no git process per task.
-    pub fn run_label(over: Option<&str>, cwd: &Path) -> String {
-        if let Some(l) = over.filter(|l| !l.is_empty()) {
-            return l.to_string();
-        }
-        for dir in cwd.ancestors() {
-            let dot = dir.join(".git");
-            let git_dir = if dot.is_dir() {
-                dot
-            } else if let Some(p) = std::fs::read_to_string(&dot)
-                .ok()
-                .and_then(|f| Some(f.trim().strip_prefix("gitdir:")?.trim().to_string()))
-            {
-                dir.join(p) // a worktree; an absolute path replaces `dir`
-            } else {
-                continue;
-            };
-            let head = std::fs::read_to_string(git_dir.join("HEAD")).unwrap_or_default();
-            return match head.trim().strip_prefix("ref: refs/heads/") {
-                Some(branch) => branch.to_string(),
-                None => name(dir), // detached
-            };
-        }
-        name(cwd)
-    }
-
-    fn name(p: &Path) -> String {
-        p.file_name().map_or_else(
-            || p.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        )
-    }
-}
+pub mod labels;
 
 /// `nicely: waiting for 6 cpu / 2.7G: position 2, blocked by reservation for fix-login… ›
 /// web:e2e, expected start ~1m40s`, from a WAIT line's fields.
@@ -316,6 +272,13 @@ impl TaskOptions {
     }
 }
 
+fn wait_every() -> Duration {
+    std::env::var("NICELY_WAIT_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(15), Duration::from_secs_f64)
+}
+
 const REPEATED_SIZING_FLAGS: &[&str] = &[
     "--cpus",
     "--mem",
@@ -386,10 +349,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     unsafe { std::env::set_var("NICELY", "1") };
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
-    let run_label = labels::run_label(
-        std::env::var("NICELY_LABEL").ok().as_deref(),
-        &std::env::current_dir().unwrap_or_default(),
-    );
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let run_label = labels::run_label(std::env::var("NICELY_LABEL").ok().as_deref(), &cwd);
+    let repo = labels::repo(&cwd);
 
     // Memory: what it declared, raised to what this task measured on its recent runs.
     let key = key.or(moon_target).unwrap_or_else(|| cmd.join(" "));
@@ -505,7 +467,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -540,14 +502,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     String::new()
                 } else {
                     format!(" tags={}", enc(&tags))
-                }
+                },
+                repo.as_deref()
+                    .map_or_else(String::new, |r| format!(" repo={r}"))
             );
             // While it waits, the server says where it stands once a second; say so on stderr every
             // NICELY_WAIT_EVERY seconds (15), so whoever reads the output knows it's queued, not hung.
-            let every = std::env::var("NICELY_WAIT_EVERY")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map_or(Duration::from_secs(15), Duration::from_secs_f64);
+            let every = wait_every();
             let asked = std::time::Instant::now();
             let mut said: Option<std::time::Instant> = None;
             // How often the server went away while this task waited.
@@ -3048,6 +3009,9 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
     }
     if let Some(tid) = raw_kv("task_id").filter(|s| crate::engine::wire::is_valid_task_id(s)) {
         obj["task_id"] = tid.into();
+    }
+    if let Some(repo) = raw_kv("repo").filter(|r| crate::engine::wire::is_valid_repo(r)) {
+        obj["repo"] = repo.into();
     }
     if let Some(tags) = kv("tags")
         .and_then(|t| crate::engine::wire::parse_tags(&t).ok())

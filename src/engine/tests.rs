@@ -37,6 +37,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         thread: None,
         task_id: None,
         tags: Default::default(),
+        repo: None,
         pid: None,
         enforce: None,
         hist_mb: None,

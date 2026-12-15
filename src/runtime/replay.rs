@@ -450,6 +450,12 @@ pub fn convert_events_jsonl_to_trace(
                             .filter(|s| crate::engine::wire::is_valid_task_id(s))
                             .map(str::to_string),
                         tags: crate::engine::wire::tags_from_json(ev.v.get("tags")),
+                        repo: ev
+                            .v
+                            .get("repo")
+                            .and_then(|r| r.as_str())
+                            .filter(|r| crate::engine::wire::is_valid_repo(r))
+                            .map(String::from),
                         pid: None,
                         enforce: ev
                             .v
@@ -580,15 +586,22 @@ pub fn convert_events_jsonl_to_trace(
         }
     }
 
-    // Normalize earliest timestamp after arrival reconstruction so mono_ms starts at 0.
+    let (header, packets) = number_packets(header, timeline, base_wall);
+    Ok((header, packets, recorded_task_truth))
+}
+
+/// Sorts the reconstructed timeline and numbers it, normalizing so `mono_ms` starts at 0.
+fn number_packets(
+    mut header: ServerStartHeader,
+    mut timeline: Vec<(u64, u8, WireKind)>,
+    base_wall: u64,
+) -> (ServerStartHeader, Vec<WirePacket>) {
     let min_wall = timeline
         .iter()
         .map(|(w, _, _)| *w)
         .min()
         .unwrap_or(base_wall);
     timeline.sort_by_key(|(w, order, _)| (*w, *order));
-
-    let mut header = header;
     header.start_wall_ms = min_wall;
 
     let mut packets = Vec::with_capacity(timeline.len());
@@ -602,8 +615,7 @@ pub fn convert_events_jsonl_to_trace(
             kind,
         });
     }
-
-    Ok((header, packets, recorded_task_truth))
+    (header, packets)
 }
 
 /// Replays a historical `events-*.jsonl` file through the pure engine (approximate converter).
@@ -1188,8 +1200,10 @@ mod tests {
         let old = base("old", 1_700_000_005_000);
         let mut tagged = base("tagged", 1_700_000_007_000);
         tagged["tags"] = serde_json::json!({"job": "7", "pr": "12"});
+        tagged["repo"] = "acme/app".into();
         let mut bad = base("bad", 1_700_000_009_000);
         bad["tags"] = serde_json::json!({"BAD KEY": "x"});
+        bad["repo"] = "https://github.com/acme/app".into();
         std::fs::write(
             &ev_path,
             [old, tagged, bad]
@@ -1213,6 +1227,17 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let repos: Vec<Option<String>> = packets
+            .iter()
+            .filter_map(|p| match &p.kind {
+                WireKind::Frame {
+                    frame: ClientFrame::Want(w),
+                    ..
+                } => Some(w.repo.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(repos, vec![None, Some("acme/app".into()), None]);
         let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
         assert_eq!(
             tags,
