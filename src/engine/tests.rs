@@ -9884,3 +9884,77 @@ fn group_mode_starts_tasks_of_one_run_in_arrival_order() {
         "the long task starts once the short one ends"
     );
 }
+
+fn unscoped_want_frame() -> ClientFrame {
+    match want_frame(1, 1, PriorityClass::Gate, None) {
+        ClientFrame::Want(mut f) => {
+            f.unscoped = true;
+            ClientFrame::Want(f)
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn require_scope_refuses_an_unscoped_task_before_it_runs_and_counts_nothing() {
+    use crate::engine::effect::{build_http_status, build_snapshot};
+    let mut cfg = EngineConfig::new(8, 16_000);
+    cfg.require_scope = true;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+
+    let e = request(&mut s, &mut seq, ConnId(1), None, unscoped_want_frame());
+    assert!(granted_conns(&e).is_empty(), "never granted: {e:?}");
+    let refusal = e.iter().find_map(|ef| match ef {
+        Effect::Send {
+            conn: ConnId(1),
+            frame,
+        } => Some(frame.to_wire()),
+        _ => None,
+    });
+    assert!(
+        refusal.as_deref().is_some_and(|w| w.starts_with("ERR unavailable ")),
+        "refused as unavailable: {e:?}"
+    );
+    assert!(e.iter().any(|ef| matches!(ef, Effect::Close { conn: ConnId(1) })));
+    assert!(s.world.tasks.is_empty(), "nothing left queued");
+    assert_eq!(build_http_status(&s.world, "h").unscoped_total, 0);
+
+    // A scoped task is untouched by the setting.
+    let e = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        None,
+        want_frame(1, 1, PriorityClass::Gate, None),
+    );
+    assert_eq!(granted_conns(&e), vec![ConnId(2)]);
+    assert_eq!(
+        build_snapshot(&s.world, &SchedulePlan::default()).unscoped_total,
+        0
+    );
+}
+
+#[test]
+fn without_require_scope_an_unscoped_task_runs_and_unscoped_total_counts_it_for_good() {
+    use crate::engine::effect::{build_http_status, build_snapshot};
+    let mut s = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
+    let mut seq = 0u64;
+    let total = |s: &EngineState| {
+        let http = build_http_status(&s.world, "h").unscoped_total;
+        let snap = build_snapshot(&s.world, &SchedulePlan::default()).unscoped_total;
+        assert_eq!(http, snap, "both views agree");
+        http
+    };
+    assert_eq!(total(&s), 0);
+    let e = request(&mut s, &mut seq, ConnId(1), None, unscoped_want_frame());
+    assert_eq!(granted_conns(&e), vec![ConnId(1)]);
+    assert_eq!(total(&s), 1);
+    // Still counted once it has gone: the count is since the server started, not running now.
+    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    assert!(s.world.tasks.is_empty());
+    assert_eq!(total(&s), 1);
+    let e = request(&mut s, &mut seq, ConnId(2), None, unscoped_want_frame());
+    assert_eq!(granted_conns(&e), vec![ConnId(2)]);
+    assert_eq!(total(&s), 2);
+}
