@@ -1071,14 +1071,18 @@ fn held_reason(w: &WorldState, head: QueueId, task: TaskId, why: String) -> (Blo
     }
 }
 
-/// Why a `require_scope` server refuses `t` before granting it, if it does: the task says it has
-/// no scope, or doesn't say it will have one (a wrapper that thinks it is nested, a hand-written
-/// WANT), or the server can't see its process to check after the grant.
+/// Why a server with `require_scope` (hold every task to a systemd scope) refuses `t` before
+/// granting it, if it does: the task says it has no scope; or its request doesn't ask for one
+/// (macOS, `NICELY_CGROUP=0`, a wrapper that thinks it runs inside another, a hand-written
+/// request); or the server can't see its process to check after the grant.
 fn scope_refusal(t: &TaskState) -> Option<&'static str> {
     if t.want.unscoped {
         Some("this task has none")
     } else if t.want.enforce.as_deref() != Some("cgroup") {
-        Some("this task did not ask for one (enforce is not cgroup)")
+        Some(
+            "this task will not run in one (macOS, NICELY_CGROUP=0, or a wrapper that believes \
+             it is nested); on a host that cannot make systemd scopes every task is refused",
+        )
     } else if t.peer.is_none() {
         Some("the server cannot see this task's process to check its scope")
     } else {

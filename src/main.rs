@@ -911,6 +911,13 @@ fn main() {
             {
                 cfg.scope_grace_ms = ms;
             }
+            if options.check_config {
+                println!(
+                    "nicely serve: config ok (supervised {}, require_scope {})",
+                    options.supervised, cfg.require_scope
+                );
+                exit(0);
+            }
 
             if let Some(addr) = options.status_http
                 && !addr.ip().is_loopback()

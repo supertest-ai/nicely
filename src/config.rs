@@ -377,7 +377,20 @@ struct SystemFile {
     /// Accepted for clarity: system mode is always supervised.
     #[allow(dead_code)]
     supervised: Option<bool>,
-    require_scope: Option<bool>,
+    /// Read on its own so a wrong type costs the host only this setting, not system mode.
+    require_scope: Option<toml::Value>,
+}
+
+/// A config file's `require_scope`, which must be a boolean if it is there.
+fn require_scope_value(v: Option<&toml::Value>) -> Result<Option<bool>, String> {
+    match v {
+        None => Ok(None),
+        Some(toml::Value::Boolean(b)) => Ok(Some(*b)),
+        Some(v) => Err(format!(
+            "`require_scope` must be true or false, not {}",
+            v.type_str()
+        )),
+    }
 }
 
 /// System mode: the system config names the host-wide server's socket.
@@ -388,6 +401,8 @@ pub struct System {
     pub file: PathBuf,
     /// The host-wide server's `require_scope`, over the user config's.
     pub require_scope: Option<bool>,
+    /// Why the file's `require_scope` was ignored, if it was: warned about once.
+    pub require_scope_error: Option<String>,
 }
 
 /// The system config at `p`: `None` when there is no file, an error when it has no absolute
@@ -401,11 +416,16 @@ fn system_at(p: &Path) -> Result<Option<System>, String> {
         Err(e) => return Err(e.to_string()),
     };
     let f: SystemFile = parse_toml(&text)?;
+    let (require_scope, require_scope_error) = match require_scope_value(f.require_scope.as_ref()) {
+        Ok(v) => (v, None),
+        Err(e) => (None, Some(e)),
+    };
     match f.socket {
         Some(socket) if socket.is_absolute() => Ok(Some(System {
             socket,
             file: p.to_path_buf(),
-            require_scope: f.require_scope,
+            require_scope,
+            require_scope_error,
         })),
         Some(_) => Err("`socket` must be an absolute path".into()),
         None => Err("no `socket`".into()),
@@ -440,6 +460,9 @@ pub fn system() -> Option<&'static System> {
                 eprintln!("nicely: ignoring {}: {e}", p.display());
                 None
             })?;
+            if let Some(e) = &sys.require_scope_error {
+                eprintln!("nicely: ignoring require_scope in {}: {e}", p.display());
+            }
             if std::env::var_os("NICELY_HANDOFF").is_none()
                 && let Some(w) = ignored_env_warning(&sys, |n| std::env::var_os(n).is_some())
             {
@@ -580,12 +603,15 @@ pub fn check_strict() -> Result<(), String> {
     check_strict_at(&path(), &system_path())
 }
 
+/// The user config must read and parse whole. The system config is narrower: a supervised
+/// server insists only that it reads, parses, and has a boolean `require_scope` if any. Its
+/// `socket` and `supervised` keep the warn-and-run handling every other command gives them.
 fn check_strict_at(user: &Path, system: &Path) -> Result<(), String> {
     read(user)
         .map(drop)
         .map_err(|e| format!("{}: {e}", user.display()))?;
-    system_at(system)
-        .map(drop)
+    read_toml::<toml::Table>(system)
+        .and_then(|t| require_scope_value(t.get("require_scope")).map(drop))
         .map_err(|e| format!("{}: {e}", system.display()))
 }
 

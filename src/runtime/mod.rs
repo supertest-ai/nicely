@@ -747,7 +747,15 @@ fn append_event_record(dir: &Path, record: &EventRecord) {
 /// Safely signals `pgid` with `SIGTERM` followed by `SIGCONT` (so stopped processes wake and
 /// handle `SIGTERM`), validating the `leader` `ProcKey` to prevent killing a recycled PID; refuses
 /// without one.
+/// This server's own process group, or its own pid: never a kill target.
+fn is_own_group(pgid: i32) -> bool {
+    pgid == unsafe { libc::getpgrp() } || pgid == std::process::id() as i32
+}
+
 fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
+    if is_own_group(pgid) {
+        return false;
+    }
     // Only a group whose leader's start time is known: a bare number may be another's group.
     let Some(expected) = leader.filter(|l| pgid > 0 && l.pid == pgid) else {
         return false;

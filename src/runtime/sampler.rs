@@ -664,9 +664,10 @@ impl Sampler {
         let cur_yielding = crate::yield_counters(&legacy_table, &skip_pids);
 
         // `require_scope`: where each asked-for task's wrapper runs its command.
+        let own = (std::process::id() as i32, unsafe { libc::getpgrp() });
         let scope_for = |r: &SampleRoot| -> Option<ScopeObs> {
             (r.check_scope && cfg!(target_os = "linux")).then(|| match r.root_proc {
-                Some(root) => scope_obs(&cur_table, root, |pid| {
+                Some(root) => scope_obs(&cur_table, root, own, |pid| {
                     std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
                 }),
                 None => ScopeObs::Unreadable,
@@ -1324,10 +1325,13 @@ fn slice_cpu(stats: &HashMap<ProcKey, SliceStats>) -> HashMap<ProcKey, SliceCpu>
 /// What a `require_scope` server can see of a task's scope: whether a child of its wrapper
 /// (`root`) runs in the unit the wrapper names for it, `nicely-<root pid>.scope` (under
 /// `nicely_<root pid>.slice` or not). A wrapper with no child yet, or no more, is
-/// [`ScopeObs::NoChildren`], never a violation by itself. `cgroup_of` reads `/proc/<pid>/cgroup`.
+/// [`ScopeObs::NoChildren`], never a violation by itself. `server` is this server's pid and
+/// process group: a wrapper that started the server keeps it as a child, and it is never the
+/// task's. `cgroup_of` reads `/proc/<pid>/cgroup`.
 pub(crate) fn scope_obs(
     table: &HashMap<ProcKey, ProcEntry>,
     root: ProcKey,
+    server: (i32, i32),
     cgroup_of: impl Fn(i32) -> std::io::Result<String>,
 ) -> ScopeObs {
     let Some(wrapper) = table.get(&root) else {
@@ -1340,6 +1344,7 @@ pub(crate) fn scope_obs(
     for e in table
         .values()
         .filter(|e| e.ppid == root.pid && e.key.start_time >= root.start_time)
+        .filter(|e| e.key.pid != server.0 && e.pgid != server.1)
     {
         match cgroup_of(e.key.pid) {
             Ok(text) => {
