@@ -3,8 +3,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -31,14 +30,10 @@ impl Env {
 
     /// A server on the fixed machine `machine` (NICELY_TEST_MACHINE).
     fn on_machine(tag: &str, serve_args: &[&str], machine: &str) -> Env {
-        Self::start(tag, serve_args, machine, false)
-    }
-
-    fn start(tag: &str, serve_args: &[&str], machine: &str, trace: bool) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = spawn_server(&dir, serve_args, machine, trace);
+        let server = spawn_server(&dir, serve_args, machine);
         let e = Env { dir, server };
         e.listening();
         e
@@ -46,7 +41,7 @@ impl Env {
 
     /// Starts a replacement server on the same socket, as a waiting wrapper would.
     fn respawn(&mut self, serve_args: &[&str]) {
-        self.server = spawn_server(&self.dir, serve_args, MACHINE, false);
+        self.server = spawn_server(&self.dir, serve_args, MACHINE);
         self.listening();
     }
 
@@ -57,7 +52,7 @@ impl Env {
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+        serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
     /// The wire protocol the server says it speaks.
@@ -117,7 +112,7 @@ impl Env {
 
     fn cleaned_up(&self) {
         assert!(
-            !self.dir.join("nicely/server.json").exists(),
+            !self.dir.join("s.identity.json").exists(),
             "identity left behind"
         );
         assert!(!self.dir.join("s").exists(), "socket left behind");
@@ -137,13 +132,8 @@ impl Drop for Env {
     }
 }
 
-fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, trace: bool) -> Child {
+fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str) -> Child {
     let mut command = Command::new(NICELY);
-    if trace {
-        command.env("NICELY_OTEL_TRACES_FILE", dir.join("spans.jsonl"));
-    } else {
-        command.env_remove("NICELY_OTEL_TRACES_FILE");
-    }
     let stderr = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -184,6 +174,10 @@ fn the_server_records_its_identity() {
     assert_eq!(id["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(id["exe"], canonical(NICELY));
     assert_eq!(id["sock"], e.dir.join("s").display().to_string());
+    assert!(
+        !e.dir.join("nicely/server.json").exists(),
+        "the per-user identity for pre-0.6 clients is gone"
+    );
 }
 
 #[test]
@@ -285,7 +279,10 @@ fn retire_and_replace(tag: &str, status_http: bool) {
         }
         let ran = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
         assert!(ran.status.success(), "{ran:?}");
-        assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+        // The wrapper's connection may still be closing: BUSY until the server sees it gone.
+        until(30, "the replacement retires once idle", || {
+            e.ask("SHUTDOWN_IF_IDLE") == "BYE"
+        });
         assert!(e.exited(30).success());
     }
 }
@@ -675,7 +672,7 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         String::from_utf8_lossy(&out.stderr)
     );
     let id: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("nicely/server.json")).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(dir.join("s.identity.json")).unwrap()).unwrap();
     let pid = id["pid"].as_i64().unwrap() as i32;
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
     // Stopping the caller's unit (if it's still there) kills what's in its cgroup.
@@ -951,83 +948,6 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
 }
 
 #[test]
-fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
-    let e = Env::start("trace-file", &[], MACHINE, true);
-    assert!(e.ask("STATUS").starts_with("pool="));
-    let path = e.dir.join("spans.jsonl");
-    let mut lines = Vec::new();
-    until(5, "step and effect spans in the local file", || {
-        let Ok(trace) = fs::read_to_string(&path) else {
-            return false;
-        };
-        let Some((complete, _)) = trace.rsplit_once('\n') else {
-            return false;
-        };
-        lines = complete
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        ["engine.step", "runtime.effect"].into_iter().all(|name| {
-            lines.iter().any(|line: &serde_json::Value| {
-                line["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] == name
-            })
-        })
-    });
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    for entry in lines {
-        let resource = &entry["resourceSpans"][0];
-        assert!(
-            resource["resource"]["attributes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|attr| {
-                    attr["key"] == "service.name" && attr["value"]["stringValue"] == "nicely"
-                })
-        );
-        let scope = &resource["scopeSpans"][0];
-        assert_eq!(scope["scope"]["name"], "nicely.engine");
-        for span in scope["spans"].as_array().unwrap() {
-            let start = span["startTimeUnixNano"]
-                .as_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            let end = span["endTimeUnixNano"]
-                .as_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            assert!(start > 0 && end >= start, "{span}");
-            let attrs = span["attributes"].as_array().unwrap();
-            let names: &[&str] = if span["name"] == "engine.step" {
-                &["batch_id", "packets", "effects"]
-            } else {
-                &["batch_id"]
-            };
-            for key in names {
-                let value = attrs.iter().find(|attr| attr["key"] == *key).unwrap();
-                let count = value["value"]["stringValue"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap();
-                assert!(count > 0 || *key == "effects", "{span}");
-            }
-            for (key, len) in [("traceId", 32), ("spanId", 16)] {
-                let id = span[key].as_str().unwrap();
-                assert_eq!(id.len(), len, "{span}");
-                assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{span}");
-                assert!(id.bytes().any(|b| b != b'0'), "{span}");
-            }
-        }
-    }
-}
-
-#[test]
 fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() {
     let mut e = Env::new("queue-growth", &["--feedback", "--queue-aware-growth"]);
     assert!(!e.ask("STATUS").is_empty());
@@ -1063,6 +983,24 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
 /// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays
 /// pending. It writes its pid to `argv[2]` once ready, and on SIGUSR1 writes to `argv[1]` whether
 /// a SIGTERM is pending (`pending` or `none`).
+#[test]
+fn a_per_user_server_keeps_its_runtime_directory_private() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-perm-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let rt = dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o755)).unwrap();
+    let e = Env {
+        server: spawn_server(&dir, &[], MACHINE),
+        dir,
+    };
+    e.listening();
+    assert_eq!(
+        fs::metadata(&rt).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
 const SIGTERM_PROBE_PY: &str = r#"
 import os, signal, sys, time
 os.setpgrp()

@@ -34,10 +34,15 @@ impl Env {
     }
 
     fn with_machine(tag: &str, serve_args: &[&str], machine: &'static str) -> Env {
+        Self::serving_from(Path::new(NICELY), tag, serve_args, machine)
+    }
+
+    /// A server run from the executable at `exe`.
+    fn serving_from(exe: &Path, tag: &str, serve_args: &[&str], machine: &'static str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("lw-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(NICELY)
+        let server = Command::new(exe)
             .args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
@@ -1558,9 +1563,10 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
     let (tb, b) = waiter("app:b", "1");
     until_listed(&e, "queue", "app:b");
     // Both have said where they stand before the holder ends, and `a` has waited long enough
-    // (8 s, 4 intervals) for throttling to show: the server tells it where it stands each second.
+    // (6 s, 3 intervals: at most 4 lines throttled, about 6 not) for throttling to show: the
+    // server tells it where it stands each second.
     until("a wait line from each", || {
-        (ta.elapsed() >= Duration::from_secs(8)
+        (ta.elapsed() >= Duration::from_secs(6)
             && !lines("app:a", "nicely: waiting").is_empty()
             && lines("app:b", "nicely: waiting")
                 .iter()
@@ -1715,6 +1721,31 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n2\n");
+}
+
+#[test]
+fn nicely_run_whose_parent_gives_no_start_time_is_not_nested() {
+    // Wrappers older than 0.6.0 export no NICELY_PARENT_START; such a parent is not trusted.
+    let e = Env::new("no-start", &["--pool", "2", "--mem-budget", "4000"]);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            r#"unset NICELY_PARENT_START; "$1" run -n 1 -- true"#,
+            "sh",
+            NICELY,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no task serves NICELY_PARENT="),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -4554,6 +4585,67 @@ fn nicely_tags_land_on_the_task_record_and_nested_tasks_inherit_them() {
 }
 
 #[test]
+fn a_task_in_a_git_checkout_records_its_repo_and_never_the_remote_url() {
+    let e = Env::new("repo", &["--pool", "4", "--mem-budget", "4000"]);
+    let url = "https://x-access-token:ghs_SECRET@git.internal.example/Acme-Co/Widget.git";
+    let checkout = e.dir.join("widget");
+    fs::create_dir_all(checkout.join(".git")).unwrap();
+    fs::create_dir_all(checkout.join("pkg")).unwrap();
+    fs::write(checkout.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        checkout.join(".git/config"),
+        format!("[remote \"origin\"]\n\turl = {url}\n"),
+    )
+    .unwrap();
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--key",
+            "repo-outer",
+            "--",
+            "sh",
+            "-c",
+            &format!("{NICELY} --cpus 1 --key repo-inner -- true"),
+        ])
+        .current_dir(checkout.join("pkg"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = e
+        .nicely(&["--cpus", "1", "--key", "repo-outside", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let ev = |task: &str| {
+        until(&format!("task event for {task}"), || {
+            task_events(&e.dir).into_iter().find(|v| v["task"] == task)
+        })
+    };
+    for task in ["repo-outer", "repo-inner"] {
+        assert_eq!(ev(task)["repo"], "acme-co/widget", "{task}");
+    }
+    let outside = ev("repo-outside");
+    assert!(outside.get("repo").is_none(), "outside git: {outside}");
+    // Neither the credential nor the host is written anywhere the server keeps.
+    for f in fs::read_dir(e.dir.join("nicely")).unwrap().flatten() {
+        if f.path().is_file() {
+            let text = String::from_utf8_lossy(&fs::read(f.path()).unwrap()).into_owned();
+            assert!(
+                !text.contains("ghs_SECRET") && !text.contains("git.internal.example"),
+                "{} leaks the remote",
+                f.path().display()
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_nicely_tags_warn_once_are_dropped_and_the_task_still_runs() {
     let e = Env::new("badtags", &["--pool", "4", "--mem-budget", "4000"]);
     for (i, bad) in ["Job=1", "a=1,a=2", "novalue", "k=x\u{1}y", "=v"]
@@ -4583,4 +4675,192 @@ fn invalid_nicely_tags_warn_once_are_dropped_and_the_task_still_runs() {
             "{bad:?} must record no tags: {ev}"
         );
     }
+}
+
+/// `nicely __gate <fd> sh -c SCRIPT(fd)` with the launcher's end of a fresh socket pair, and ours.
+fn gated(dir: &Path, script: impl Fn(i32) -> String) -> (Child, std::os::unix::net::UnixStream) {
+    use std::os::fd::AsRawFd;
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let fd = theirs.as_raw_fd();
+    let mut c = Command::new(NICELY);
+    c.args(["__gate", &fd.to_string(), "sh", "-c", &script(fd)])
+        .current_dir(dir);
+    unsafe {
+        c.pre_exec(move || {
+            libc::fcntl(fd, libc::F_SETFD, 0);
+            Ok(())
+        });
+    }
+    let child = c.spawn().unwrap();
+    drop(theirs);
+    (child, ours)
+}
+
+#[test]
+fn a_launch_gate_whose_wrapper_goes_away_never_starts_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let (child, gate) = gated(dir.path(), |_| "touch ran".into());
+    // The wrapper dies here: no go.
+    drop(gate);
+    assert!(!finish(child).success());
+    assert!(!dir.path().join("ran").exists());
+}
+
+#[test]
+fn a_launch_gate_starts_the_command_on_go_without_passing_it_the_gate() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    // The command is the launcher's own process (exec), and the gate's descriptor is closed.
+    let (child, mut gate) = gated(dir.path(), |fd| {
+        format!("echo $$ > pid; if [ -e /dev/fd/{fd} ]; then touch leaked; fi; touch ran; exit 7")
+    });
+    let launcher = child.id();
+    gate.write_all(b"g").unwrap();
+    assert_eq!(finish(child).code(), Some(7));
+    assert!(dir.path().join("ran").exists());
+    let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
+    assert_eq!(pid.trim(), launcher.to_string());
+    assert!(
+        !dir.path().join("leaked").exists(),
+        "the command got the gate"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_wrappers_escaped_orphan_dies_with_its_slice_before_its_charge_goes() {
+    let e = Env::new(
+        "kh-orphan",
+        &["--pool", "2", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let uid = unsafe { libc::getuid() };
+    // A leftover that leaves CMD's process group and ignores SIGTERM, as a daemon would: only a
+    // kill of the whole slice reaches it.
+    let a_cmd = format!(
+        concat!(
+            "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice.tmp && mv slice.tmp slice; ",
+            "setsid sh -c 'trap \"\" TERM; echo $$ > orphan.tmp && mv orphan.tmp orphan.pid; ",
+            "exec sleep 300' </dev/null >/dev/null 2>&1 & exec {} a"
+        ),
+        e.hold()
+    );
+    let mut a = e
+        .nicely(&["--cpus", "2", "--key", "kh-a", "--", "sh", "-c", &a_cmd])
+        .env("NICELY_CGROUP", "1")
+        .current_dir(&e.dir)
+        .spawn()
+        .unwrap();
+    let orphan = e.pid("orphan.pid");
+    wait_for(&e.dir.join("slice"));
+    let slice_dir = format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{}",
+        e.read("slice")
+    );
+    // B needs the whole pool. Once granted, it records whether A's slice still held anything.
+    let b_cmd = format!("cat {slice_dir}/cgroup.events > seen 2>/dev/null || echo gone > seen");
+    let b = e
+        .nicely(&["--cpus", "2", "--key", "kh-b", "--", "sh", "-c", &b_cmd])
+        .env("NICELY_CGROUP", "1")
+        .current_dir(&e.dir)
+        .spawn()
+        .unwrap();
+    until_listed(&e, "queue", "kh-b");
+
+    a.kill().unwrap();
+    a.wait().unwrap();
+    assert!(finish(b).success());
+    let seen = e.read("seen");
+    assert!(
+        seen == "gone" || seen.lines().any(|l| l == "populated 0"),
+        "A's charge went while its slice still ran: {seen}"
+    );
+    until("the orphan killed with its slice", || {
+        (unsafe { libc::kill(orphan, 0) } != 0).then_some(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wrapper_that_cannot_make_its_launch_gate_never_starts_the_command() {
+    let e = Env::new("kh-gate", &["--pool", "2", "--mem-budget", "4000"]);
+    let out = e
+        .nicely(&["--cpus", "2", "--key", "kh-gate", "--", "touch", "ran"])
+        .env("NICELY_CGROUP", "1")
+        .env("NICELY_TEST_GATE_FAIL", "1")
+        .current_dir(&e.dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{err}");
+    assert!(!e.dir.join("ran").exists(), "the command started: {err}");
+    // Its stopped slice gives its charge back: the whole pool is granted again.
+    let next = e
+        .nicely(&["--cpus", "2", "--key", "kh-next", "--", "touch", "next"])
+        .env("NICELY_CGROUP", "1")
+        .current_dir(&e.dir)
+        .output()
+        .unwrap();
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert!(e.dir.join("next").exists());
+}
+
+/// Copies this build's binary in a child process: a write descriptor the test process held could
+/// be inherited by another test thread's fork, and exec of the copy would then fail ETXTBSY.
+#[cfg(target_os = "linux")]
+fn copy_exe(to: &Path) {
+    assert!(
+        Command::new("cp")
+            .arg(NICELY)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
+    // The server and B run from an installed nicely that an upgrade replaces while B waits.
+    let bin = tempfile::tempdir().unwrap();
+    let exe = bin.path().join("nicely");
+    copy_exe(&exe);
+    let e = Env::serving_from(
+        &exe,
+        "kh-upgrade",
+        &["--pool", "1", "--mem-budget", "4000", "--reserve", "0"],
+        MACHINE,
+    );
+    let a = e
+        .nicely(&["--cpus", "1", "--key", "kh-a", "--", &e.hold()])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "kh-a");
+    let like = e.nicely(&["--cpus", "1", "--key", "kh-b", "--", "touch", "ran"]);
+    let mut b = Command::new(&exe);
+    b.args(like.get_args()).current_dir(&e.dir);
+    for (k, v) in like.get_envs() {
+        match v {
+            Some(v) => b.env(k, v),
+            None => b.env_remove(k),
+        };
+    }
+    let b = b
+        .env("NICELY_CGROUP", "1")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until_listed(&e, "queue", "kh-b");
+    // As an installer does: the new binary goes in beside the old, then over it.
+    copy_exe(&bin.path().join("nicely.new"));
+    fs::rename(bin.path().join("nicely.new"), &exe).unwrap();
+    e.go("go");
+    assert!(finish(a).success());
+    let out = b.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(e.dir.join("ran").exists());
 }

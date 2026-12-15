@@ -5,7 +5,7 @@
 The task-side syntax:
 
 ```
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
 ```
 
 and the placeholders `{cpus}`, `{workers}` and `{mem}` in CMD are **not yet frozen**. Until a
@@ -65,10 +65,17 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
 
 ## Workflow
 
+- A feature pull request names its first real user and the change that turns it on. With no
+  adopter in the same rollout, it stays on a branch: unadopted code only gathers dust.
 - Tests first, then the code that makes them pass. Small conventional commits (`feat:`, `fix:`,
   `test:`, `docs:`, `ci:`, `chore:`).
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass. CI
   runs them on macOS arm64 and Linux x86_64.
+- `tools/lint-ratchet` must pass too. In production code, a function over 100 lines or cognitive
+  complexity 25 (`clippy.toml`), or a file over 800 lines, fails it unless
+  `tools/lint-baseline.json` lists it at exactly its size. So a listed one may only shrink, and
+  then its entry is lowered with `tools/lint-ratchet --update`. Functions are checked on Linux
+  only (CI, or `mise run verify` on Linux).
 - Tests must not wait a fixed time to get an ordering. Wait for a condition (a file, the server's
   status, a process exiting), and inject the clock for time logic. The suite must pass on a loaded
   machine.
@@ -77,9 +84,6 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   wrapper starts, runs on a fixed machine: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` (test-only,
   read by `nicely serve`) gives it its cores and available memory, and no memory pressure. The off
   path uses the same setting for the CPU count.
-- The suite assumes the host has no `/etc/nicely/config.toml` (system mode). Debug builds read the
-  system config from `NICELY_TEST_SYSTEM_CONFIG` instead when it is set, and system-mode tests
-  (`tests/system_mode.rs`) point it at a file of their own.
 - `nicely top` is checked at several sizes: unit tests draw it with ratatui's `TestBackend`, and
   `NICELY_TEST_TOP=WxH` (test-only) makes `nicely top` print one frame at that size as text, for
   e2e tests against a real server.

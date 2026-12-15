@@ -60,14 +60,6 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
     if batch.is_empty() || state.world.lifecycle == ServerLifecycle::Exited {
         return Vec::new();
     }
-    let span = tracing::info_span!(
-        "engine.step",
-        batch_id = %batch[0].batch_id,
-        packets = %batch.len(),
-        effects = tracing::field::Empty,
-    );
-    let _enter = span.enter();
-
     let mut delta = WorldDelta::default();
     let version = state.world.config.version.clone();
     let protocol = state.world.config.protocol;
@@ -88,7 +80,6 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
         for fact in facts {
             if matches!(fact, DomainFact::Signal) {
                 state.world.apply_fact(fact, &mut delta);
-                span.record("effects", tracing::field::display(0));
                 return Vec::new();
             }
             let d0 = state.world.dropped_results;
@@ -115,7 +106,6 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
         for &(op, lease) in &delta.immediate_remove_fifos {
             cleanup.push(Effect::RemoveFifo { op, lease });
         }
-        span.record("effects", tracing::field::display(cleanup.len()));
         return cleanup;
     }
 
@@ -126,10 +116,7 @@ pub fn step_batch(state: &mut EngineState, batch: &[WirePacket]) -> Vec<Effect> 
     let commit = schedule::commit_plan(&mut state.world, &plan);
 
     // Outputs (Layer 4): project canonical `Vec<Effect>`.
-    let effects =
-        effect::project_effects(&mut state.world, &state.sessions, &delta, &plan, &commit);
-    span.record("effects", tracing::field::display(effects.len()));
-    effects
+    effect::project_effects(&mut state.world, &state.sessions, &delta, &plan, &commit)
 }
 
 /// Deterministic replay: rebuilds `EngineState` from `header`, groups consecutive packets by

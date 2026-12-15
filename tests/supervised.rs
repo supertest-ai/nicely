@@ -184,10 +184,6 @@ fn a_supervised_server_refuses_to_shut_down_and_says_it_is_supervised() {
     assert_eq!(e.server_pid(), Some(pid));
     assert_eq!(e.status()["supervised"], true);
     assert_eq!(e.identity()["supervised"], true);
-    let legacy: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(e.dir.join("nicely/server.json")).unwrap())
-            .unwrap();
-    assert_eq!(legacy["supervised"], true);
     let text = ok(&e.nicely(Path::new(NICELY), &["status"]).output().unwrap());
     assert!(
         String::from_utf8_lossy(&text).contains("supervised"),

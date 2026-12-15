@@ -2,7 +2,7 @@
 //! started exactly as a wrapper starts one, and a running server is left alone.
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
@@ -79,14 +79,22 @@ impl Env {
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+        serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
-    /// Rewrites one field of the running server's identity, as another version's would read.
+    /// Rewrites one field of the running server's identity, as another version's would read,
+    /// without the loaded image's id, so the binary it names is run unverified.
     fn pretend(&self, field: &str, value: &str) {
         let mut id = self.identity().unwrap();
         id[field] = value.into();
-        fs::write(self.dir.join("nicely/server.json"), id.to_string()).unwrap();
+        let id = id.as_object_mut().unwrap();
+        id.remove("exe_dev");
+        id.remove("exe_ino");
+        fs::write(
+            self.dir.join("s.identity.json"),
+            serde_json::to_string(id).unwrap(),
+        )
+        .unwrap();
     }
 
     /// Another copy of nicely: a different executable, as another version would be.
@@ -102,6 +110,7 @@ impl Env {
                 .unwrap()
                 .success()
         );
+        warm(Command::new(&other).arg("--version"));
         other
     }
 }
@@ -142,7 +151,20 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 /// Writes an executable script at `path`, from a child process (see `Env::other`).
+/// Runs a fixture executable once, untimed. macOS assesses every new executable on its first exec
+/// (XProtect), one at a time across the host: with fresh copies and scripts under load, that
+/// one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines a test gives
+/// nicely.
+fn warm(c: &mut Command) {
+    assert!(c.stdout(Stdio::null()).status().unwrap().success());
+}
+
+/// Writes an executable script through `sh`, so this process never holds a write descriptor that
+/// another test's fork could inherit (an exec of the script would fail with ETXTBSY, Linux), and
+/// [`warm`]s it: a guard after the shebang makes that run exit at once.
 fn script(path: &Path, body: &str) {
+    let (shebang, rest) = body.split_once('\n').unwrap();
+    let body = format!("{shebang}\n[ -n \"$ENSURE_TEST_WARM\" ] && exit 0\n{rest}");
     let mut c = Command::new("sh")
         .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
         .arg(path)
@@ -151,6 +173,7 @@ fn script(path: &Path, body: &str) {
         .unwrap();
     c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
     assert!(c.wait().unwrap().success());
+    warm(Command::new(path).env("ENSURE_TEST_WARM", "1"));
 }
 
 #[test]
@@ -262,11 +285,27 @@ fn ensure_fails_loudly_when_no_server_can_start() {
     assert_eq!(bad.server_pid(), None, "no server holds the socket");
 }
 
-fn free_loopback_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+/// The status address of the server that printed the `nth` (from 1) `nicely: serving` line in its
+/// log. The server binds `127.0.0.1:0` itself: a port picked by the test and released could be
+/// taken before the server binds it. Stderr is unbuffered, so only a line with its newline is
+/// complete.
+fn served_status_addr(e: &Env, nth: usize) -> SocketAddr {
+    let mut lines = vec![];
+    until("the server serves", || {
+        lines = fs::read_to_string(e.dir.join("nicely/serve.log"))
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .filter(|l| l.starts_with("nicely: serving ") && l.ends_with('\n'))
+            .map(str::to_string)
+            .collect();
+        lines.len() >= nth
+    });
+    let line = &lines[nth - 1];
+    let url = line
+        .split_once("status http http://")
+        .unwrap_or_else(|| panic!("the server serves without HTTP status: {line}"))
+        .1;
+    url.split_once('/').unwrap().0.parse().unwrap()
 }
 
 /// `GET /v1/status`: its status line and body.
@@ -283,15 +322,11 @@ fn get_status(addr: SocketAddr) -> (String, String) {
 
 #[test]
 fn a_supervisor_running_ensure_keeps_the_status_endpoint_up_across_a_crash() {
-    let addr = free_loopback_addr();
-    let e = Env::new(
-        "e2e",
-        &format!("--pool 2 --idle-exit 0 --status-http {addr}"),
-    );
+    let e = Env::new("e2e", "--pool 2 --idle-exit 0 --status-http 127.0.0.1:0");
 
     ok(&e.ensure());
     let first = e.server_pid().unwrap();
-    until("status http ready", || TcpStream::connect(addr).is_ok());
+    let addr = served_status_addr(&e, 1);
     let (line, body) = get_status(addr);
     assert!(line.contains(" 200 "), "{line}");
     let snap: serde_json::Value = serde_json::from_str(&body).expect("status json");
@@ -303,9 +338,7 @@ fn a_supervisor_running_ensure_keeps_the_status_endpoint_up_across_a_crash() {
     ok(&e.ensure());
     let second = e.server_pid().unwrap();
     assert_ne!(second, first);
-    until("status http ready again", || {
-        TcpStream::connect(addr).is_ok()
-    });
+    let addr = served_status_addr(&e, 2);
     let (line, body) = get_status(addr);
     assert!(line.contains(" 200 "), "{line}");
     serde_json::from_str::<serde_json::Value>(&body).expect("status json");

@@ -18,7 +18,6 @@ mod fold;
 mod identity;
 mod machine;
 mod pool;
-mod probe;
 mod report;
 mod runtime;
 #[cfg(test)]
@@ -34,14 +33,14 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -104,14 +103,6 @@ pub(crate) fn mem_mb() -> (usize, usize) {
     }
 }
 
-/// CPU seconds since boot: the whole machine's busy time, and per root its live process tree's CPU
-/// time (each process's own plus that of the children it has reaped) and resident memory (KB).
-struct CpuSample {
-    busy: f64,
-    trees: HashMap<i32, (f64, u64)>,
-    yielding: Yields,
-}
-
 /// (pid, start time in mach ticks) -> cumulative CPU seconds the process ran at background or maintenance QoS.
 /// Keyed by start time too, so a reused pid can't look like a jump.
 pub(crate) type Yields = HashMap<(i32, u64), f64>;
@@ -151,23 +142,6 @@ fn yields_of(reads: impl IntoIterator<Item = ((i32, u64), u64)>, tick: f64) -> Y
         .into_iter()
         .map(|(k, ticks)| (k, ticks as f64 * tick))
         .collect()
-}
-
-fn rates(prev: &CpuSample, cur: &CpuSample, dt: f64) -> (f64, f64, f64) {
-    let ours: f64 = cur
-        .trees
-        .iter()
-        .filter_map(|(r, c)| Some((c.0 - prev.trees.get(r)?.0).max(0.0)))
-        .sum();
-    (
-        (cur.busy - prev.busy) / dt,
-        ours / dt,
-        yielding_rate(&prev.yielding, &cur.yielding, dt),
-    )
-}
-
-fn competing(busy: f64, ours: f64, yielding: f64) -> f64 {
-    (busy - ours - yielding).max(0.0)
 }
 
 fn yielding_rate(prev: &Yields, cur: &Yields, dt: f64) -> f64 {
@@ -289,35 +263,6 @@ pub(crate) fn task_usage(root: i32, own_pgrp: bool) -> (u64, f64, Vec<i32>) {
     (kb, cpu, seen.into_iter().collect())
 }
 
-fn cpu_sample(roots: &[i32]) -> CpuSample {
-    let table = proc_table();
-    let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
-    for (&pid, &(ppid, ..)) in &table {
-        kids.entry(ppid).or_default().push(pid);
-    }
-    let mut ours = HashSet::new();
-    let trees = roots
-        .iter()
-        .map(|&root| {
-            let (mut cpu, mut kb, mut stack) = (0.0, 0, vec![root]);
-            while let Some(p) = stack.pop() {
-                ours.insert(p);
-                if let Some(e) = table.get(&p) {
-                    cpu += e.1;
-                    kb += e.2;
-                }
-                stack.extend(kids.get(&p).into_iter().flatten());
-            }
-            (root, (cpu, kb))
-        })
-        .collect();
-    CpuSample {
-        busy: machine_busy(),
-        yielding: yield_counters(&table, &ours),
-        trees,
-    }
-}
-
 /// Linux PSI `cpu some avg10` (percent), logged next to the count. None elsewhere.
 fn psi_some10() -> Option<f64> {
     let s = std::fs::read_to_string("/proc/pressure/cpu").ok()?;
@@ -348,46 +293,9 @@ pub(crate) fn state_dir() -> PathBuf {
         .join("nicely")
 }
 
-/// Where a client finds the server's record: per-user `state_dir()`; in system mode the FHS
-/// `/var/lib/nicely` (`StateDirectory=nicely`), never XDG. `$STATE_DIRECTORY` is the service's own,
-/// so a client never reads it: in another unit it names that unit's directory.
-pub(crate) fn record_dir() -> PathBuf {
-    if config::system().is_none() {
-        return state_dir();
-    }
-    PathBuf::from("/var/lib/nicely")
-}
-
-/// Where `nicely serve` keeps its persistent state (event record, replay input log): in system
-/// mode its unit's `$STATE_DIRECTORY`, else `record_dir()`.
-fn server_state_dir() -> PathBuf {
-    config::system()
-        .and_then(|_| systemd_dir("STATE_DIRECTORY"))
-        .unwrap_or_else(record_dir)
-}
-
-/// A directory systemd.exec(5) passes in `$var`: a colon-separated list, one entry per directory
-/// the unit names. Ours is the one named `nicely`, else the first.
-fn systemd_dir(var: &str) -> Option<PathBuf> {
-    let list = std::env::var_os(var)?;
-    let dirs: Vec<PathBuf> = std::env::split_paths(&list)
-        .filter(|p| p.is_absolute())
-        .collect();
-    let ours = dirs
-        .iter()
-        .position(|p| p.file_name() == Some("nicely".as_ref()));
-    dirs.into_iter().nth(ours.unwrap_or(0))
-}
-
-/// The server's socket: the system config's, else NICELY_SOCK, else the per-user default.
+/// The server's socket: NICELY_SOCK, else the per-user default.
 pub(crate) fn sock_path() -> PathBuf {
-    config::system().map_or_else(
-        || {
-            std::env::var_os("NICELY_SOCK")
-                .map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
-        },
-        |sys| sys.socket.clone(),
-    )
+    std::env::var_os("NICELY_SOCK").map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
 }
 
 /// (admission rank, weight) of a priority class.
@@ -443,7 +351,7 @@ fn request(s: &UnixStream, n: usize, class: &str, fifo: &File) -> Result<usize, 
 }
 
 /// This user's private runtime directory (`0700`), made if missing: no other user's process may
-/// reach what is in it (in system mode no server of ours makes it so).
+/// reach what is in it.
 pub(crate) fn private_runtime_dir() -> io::Result<PathBuf> {
     let dir = runtime_dir();
     std::fs::create_dir_all(&dir)?;
@@ -555,7 +463,7 @@ pub(crate) fn is_served_by_parent(
 }
 
 /// Validates whether `NICELY_PARENT` names a live enclosing task wrapper (non-blocking, safe
-/// against PID reuse via `NICELY_PARENT_START` or socket lstat/uid/age checks for older wrappers).
+/// against PID reuse via `NICELY_PARENT_START`; a parent without it is not trusted).
 fn parent_is_live(path: &Path, expected_start: Option<u64>) -> bool {
     let Some(parent_pid) = parent_socket_pid(path) else {
         return false;
@@ -572,40 +480,7 @@ fn parent_is_live(path: &Path, expected_start: Option<u64>) -> bool {
     let Some(actual_key) = runtime::sampler::proc_key_of(parent_pid) else {
         return false;
     };
-    if let Some(exp) = expected_start {
-        return actual_key.start_time == exp;
-    }
-    // Legacy wrapper without `NICELY_PARENT_START`: non-blocking socket file check (lstat + uid).
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    use std::os::unix::fs::FileTypeExt;
-    if !meta.file_type().is_socket() || meta.uid() != uid() {
-        return false;
-    }
-    // Verify parent predates the socket file where possible (ADR §3).
-    #[cfg(target_os = "macos")]
-    {
-        let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        if unsafe {
-            libc::proc_pidinfo(
-                parent_pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&raw mut bi).cast(),
-                bsz,
-            )
-        } == bsz
-        {
-            let proc_start_sec = bi.pbi_start_tvsec as i64;
-            let ctime_sec = meta.ctime();
-            if proc_start_sec > ctime_sec + 1 {
-                return false;
-            }
-        }
-    }
-    true
+    expected_start == Some(actual_key.start_time)
 }
 
 struct UnlinkOnDrop(PathBuf);
@@ -762,14 +637,9 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
     rc
 }
 
-fn pct(v: &mut [f64], p: f64) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    v[((v.len() as f64 - 1.0) * p).round() as usize]
-}
-
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
 }
@@ -821,6 +691,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let nproc = thread::available_parallelism().map_or(1, |n| n.get());
     match args.first().map(String::as_str) {
+        Some(wrapper::GATE_ARG) => wrapper::launch_gate(&args[1..]),
         Some("agent") => {
             let result = match args[1..]
                 .iter()
@@ -829,8 +700,6 @@ fn main() {
                 .as_slice()
             {
                 ["print"] => io::stdout().write_all(agent::GUIDANCE.as_bytes()),
-                ["install", "codex"] => agent::install(agent::Harness::Codex),
-                ["install", "claude"] => agent::install(agent::Harness::Claude),
                 _ => usage(),
             };
             if let Err(err) = result {
@@ -861,7 +730,7 @@ fn main() {
             }
             let (phys_mb, host_avail_mb) = mem_mb();
             let (ceiling, ceiling_limit_mb, avail_mb) =
-                if let Some(limit_mb) = machine::fixed().and_then(|m| m.mem_ceiling) {
+                if let Some(limit_mb) = runtime::sampler::fixed_mem_ceiling() {
                     (None, Some(limit_mb), host_avail_mb.min(limit_mb))
                 } else {
                     match runtime::sampler::discover_mem_ceiling() {
@@ -895,16 +764,7 @@ fn main() {
                 );
                 exit(64);
             }
-            if !cfg.feedback && options.baseline.is_some() {
-                eprintln!("nicely serve: --baseline requires feedback (remove --no-feedback)");
-                exit(64);
-            }
             cfg.queue_aware_growth = options.queue_aware_growth;
-            cfg.baseline = options.baseline.unwrap_or(0.0);
-            if !cfg.baseline.is_finite() {
-                eprintln!("nicely serve: --baseline must be finite");
-                exit(64);
-            }
             cfg.args_source = Some(
                 std::env::var(config::SERVE_ARGS_SOURCE_ENV)
                     .ok()
@@ -944,21 +804,13 @@ fn main() {
 
             let daemon_cgroups = config::daemon_cgroups();
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
-            // System mode: the socket's directory, shared with the group. The server makes no
-            // FIFO there: each `nicely run` makes its own (ADR 0002 §4).
-            let system = config::system().is_some();
             let sock = sock_path();
-            let run_dir = system
-                .then(|| sock.parent().map(Path::to_path_buf))
-                .flatten()
-                .unwrap_or_else(runtime_dir);
             let serve = |cfg| {
                 runtime::serve(
                     cfg,
                     sock.clone(),
-                    run_dir.clone(),
-                    system,
-                    server_state_dir(),
+                    runtime_dir(),
+                    state_dir(),
                     log_path.clone(),
                     options.status_http,
                     ceiling.clone(),
@@ -1128,55 +980,6 @@ fn main() {
             println!("nicely {}", identity::current_version());
         }
         Some(a) if a.starts_with("--") => exit(wrapper::main(&args, nproc)),
-        Some("cpu") => {
-            let roots: Vec<i32> = args[1..].iter().filter_map(|a| a.parse().ok()).collect();
-            let mut prev = (Instant::now(), cpu_sample(&roots));
-            loop {
-                thread::sleep(Duration::from_secs(5));
-                let cur = (Instant::now(), cpu_sample(&roots));
-                if cur.1.trees.values().all(|t| t.0 == 0.0) {
-                    break;
-                }
-                let dt = cur.0.duration_since(prev.0).as_secs_f64();
-                let busy = (cur.1.busy - prev.1.busy) / dt;
-                let ours: f64 = cur
-                    .1
-                    .trees
-                    .iter()
-                    .map(|(r, c)| (c.0 - prev.1.trees.get(r).map_or(0.0, |p| p.0)).max(0.0))
-                    .sum::<f64>()
-                    / dt;
-                println!("{busy:.2} {ours:.2} {:.2}", (busy - ours).max(0.0));
-                prev = cur;
-            }
-        }
-        Some("sample") => {
-            let secs: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30);
-            if secs == 0 {
-                usage();
-            }
-            let mut v = Vec::with_capacity(secs);
-            let mut prev = (Instant::now(), cpu_sample(&[]));
-            for _ in 0..secs {
-                thread::sleep(Duration::from_secs(1));
-                let cur = (Instant::now(), cpu_sample(&[]));
-                let dt = cur.0.duration_since(prev.0).as_secs_f64();
-                let (busy, ours, yielding) = rates(&prev.1, &cur.1, dt);
-                let r = competing(busy, ours, yielding);
-                println!(
-                    "competing_cores {r:.2} busy_cores {busy:.2} yielding_cores {yielding:.2} psi_some10 {:?}",
-                    psi_some10()
-                );
-                v.push(r);
-                prev = cur;
-            }
-            println!(
-                "median {} p90 {} max {}",
-                pct(&mut v, 0.5),
-                pct(&mut v, 0.9),
-                pct(&mut v, 1.0)
-            );
-        }
         Some("bench") => exit(bench::main(&args[1..], nproc)),
         Some("report") => exit(report::main(&args[1..])),
         _ => usage(),

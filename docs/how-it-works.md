@@ -6,7 +6,7 @@ memory limits, handles nested tasks, and uses its pure-step engine.
 - Looking for flags, config, or environment variables? See [CLI, Config & Environment Reference](reference.md).
 - Picking and refining task flags in a client repository? See [Sizing Tasks](sizing.md).
 - Troubleshooting a running server or multiple versions? See [Versions, Handoff & Troubleshooting](troubleshooting.md).
-- Querying event logs or running offline replay? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+- Querying event logs or running offline replay? See [Telemetry & Replay](analysis.md).
 
 ## 1. Enforcement and crash recovery
 
@@ -319,18 +319,6 @@ grants whole worker counts (`{cpus}`):
 - Under **`--charge-rule whole`** (`v0_whole`), every granted worker always charges `1000 mc`,
   matching v0.5.0 accounting.
 
-### Provisional declarations and one-run advisory probe
-
-On a governed host (unless `--unmeasured` is set), `--provisional` keeps any explicit sizing flags
-and has the wrapper apply conservative defaults for omitted dimensions: `--cpus 1..2` whenever
-`--cpus` is omitted (regardless of whether history exists), and `512 MB` uncapped fixed memory when
-neither `--mem` nor `--mem-per-worker` is declared and no history estimate applies. At exit,
-governed `--provisional` runs and undeclared history-less named keys print one advisory sizing line
-(or JSON with `--probe-json` / `NICELY_PROBE_JSON=1`) to stderr unless `NICELY_PROBE=0` is set. See
-[Sizing Tasks — Using `--provisional` and reading the probe](sizing.md#using---provisional-and-reading-the-probe)
-for workflow guidance and [One-run advisory probe](reference.md#one-run-advisory-probe) for trigger
-rules, formulas, and schemas.
-
 ## 3. Scheduling policies
 
 Leaf tasks (`nicely [flags] -- CMD`) and top-level jobserver leases (`nicely run -n N -- CMD`) share
@@ -478,7 +466,6 @@ must neither starve forever nor silently block the whole queue from the moment i
     as competing.
   - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share), minus any
     active `--unmeasured` offset above.
-  - **`--baseline B`:** Subtracts `B` cores of steady idle noise measured with `nicely sample`.
 - **Linux cgroup memory ceiling:** On Linux, `nicely serve` walks `/proc/self/cgroup` once at start
   to find the tightest ancestor cgroup v2 `memory.max` (for example `MemoryMax` on `user-<uid>.slice`
   or a container's root cgroup; ties keep the outer ancestor). On every sample it re-reads that

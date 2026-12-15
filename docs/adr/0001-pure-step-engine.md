@@ -184,7 +184,8 @@ Every pool-charged grant is a root (`OwnerId = Task(TaskId) | Lease(LeaseId)`):
    - Under a live `NICELY_PARENT`, `nicely run -n N` creates a private jobserver FIFO holding
      `min(N, NICELY_CPUS) - 1` tokens (using the task's implicit token), sends nothing to the
      server, stays in its caller's process group, and runs in the task's single process tree.
-   - **Non-blocking validation for older wrappers (preserving 41-6):** When `NICELY_PARENT_START`
+   - **Non-blocking validation for older wrappers (preserving 41-6; removed in 0.11.0, where a
+     parent without `NICELY_PARENT_START` is not trusted):** When `NICELY_PARENT_START`
      is absent, the client never calls `connect()` (which could block on a saturated listener). It
      performs a bounded non-connecting check: `lstat` confirms `n<pid>.sock` is a Unix socket
      (`S_ISSOCK`) owned by the current uid, the OS process table confirms `<pid>` is an ancestor
@@ -518,6 +519,7 @@ when `Ctl` consumes `competing_mc` (never stalling feedback for a late wrapper f
   focused on `events-YYYY-MM.jsonl`. Engine step/effect `tracing` spans are zero-cost when off;
   opt-in export (`NICELY_OTEL_TRACES_FILE`, `0600`, bounded payload) writes OTLP-JSON trace lines to
   a separate file (shipping spans requires adding an OTLP-JSON trace receiver to the Collector).
+  *Removed in 0.11 (#253): the Collector recipe, its check and the span export had no user.*
 - **Replaying v0.4.x / v0.5.0 `events` traces:** Converter builds an approximate `WirePacket`
   stream tagged as approximate. Lease holdings are missing, arrivals are reconstructed, samples are
   ten seconds apart, and task finishes stay fixed at their historical timestamps. Use these traces
@@ -530,7 +532,8 @@ when `Ctl` consumes `competing_mc` (never stalling feedback for a late wrapper f
 - **#43 (autostart default `nicely`):** Ported with five hardening fixes:
   1. **Per-socket authoritative identity:** `<sock>.identity.json` written atomically under the
      start lock and removed under the lock on clean exit, eliminating the two-socket read-then-unlink
-     race while keeping legacy `server.json` updated for older clients.
+     race while keeping legacy `server.json` updated for older clients (`server.json` removed in
+     0.11.0).
   2. **Handoff to the actual winner:** If `start(candidate)` hits exit 75 and connects to an
      incumbent, select the handoff binary from the incumbent's per-socket identity (not blindly
      `candidate`), preserving the one-hop rule.
