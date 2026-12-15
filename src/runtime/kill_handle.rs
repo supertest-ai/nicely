@@ -1,48 +1,167 @@
 //! Kill handles (ADR 0002 §4): a wrapper passes its slice's `cgroup.kill` descriptor over
 //! `SCM_RIGHTS`; the server checks it using only the descriptor, keeps it, and writes `1` through
 //! it when the task's connection closes while the slice is populated.
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use crate::engine::types::UserId;
+
+/// A validated kill handle: the slice's `cgroup.kill`, opened by its owner, and the slice's
+/// directory as the descriptor resolved.
+pub(crate) struct KillHandle {
+    kill: OwnedFd,
+    pub(crate) dir: PathBuf,
+}
+
+/// True for a task slice's name as a wrapper makes it: `nicely_<host pid>.slice`.
+fn is_task_slice_name(slice: &str) -> bool {
+    slice
+        .strip_prefix("nicely_")
+        .and_then(|s| s.strip_suffix(".slice"))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The one path a kill handle for `slice` may resolve to, under the cgroup v2 mount `root`: the
+/// slice of that name under the user's own systemd manager.
+fn expected_kill_path(root: &Path, user: UserId, slice: &str) -> PathBuf {
+    let uid = user.0;
+    root.join("user.slice")
+        .join(format!("user-{uid}.slice"))
+        .join(format!("user@{uid}.service"))
+        .join(slice)
+        .join("cgroup.kill")
+}
+
+/// What the descriptor says of itself, read from the kernel.
+#[derive(Debug)]
+struct FdFacts {
+    cgroup2: bool,
+    owner: u32,
+    writable: bool,
+    resolved: PathBuf,
+}
+
+/// Checks a descriptor's own facts against the peer that sent it and the slice it named.
+fn check(
+    facts: &FdFacts,
+    root: &Path,
+    user: UserId,
+    peer_pid: i32,
+    slice: &str,
+) -> Result<PathBuf, String> {
+    if !is_task_slice_name(slice) || slice != format!("nicely_{peer_pid}.slice") {
+        return Err(format!("not this wrapper's slice name (pid {peer_pid})"));
+    }
+    if !facts.cgroup2 {
+        return Err("not on a cgroup v2 file system".into());
+    }
+    if facts.owner != user.0 {
+        return Err(format!(
+            "owned by uid {}, not the peer's {}",
+            facts.owner, user.0
+        ));
+    }
+    if !facts.writable {
+        return Err("not open for writing".into());
+    }
+    let expected = expected_kill_path(root, user, slice);
+    if facts.resolved != expected {
+        return Err(format!("resolves to {}", facts.resolved.display()));
+    }
+    Ok(expected.parent().map(Path::to_path_buf).unwrap_or_default())
+}
+
+#[cfg(target_os = "linux")]
+fn fd_facts(fd: &OwnedFd) -> io::Result<FdFacts> {
+    const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+    let raw = fd.as_raw_fd();
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(raw, &mut fs) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(raw, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mode = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if mode < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let acc = mode & libc::O_ACCMODE;
+    Ok(FdFacts {
+        cgroup2: fs.f_type as i64 == CGROUP2_SUPER_MAGIC,
+        owner: st.st_uid,
+        writable: acc == libc::O_WRONLY || acc == libc::O_RDWR,
+        resolved: std::fs::read_link(format!("/proc/self/fd/{raw}"))?,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fd_facts(_fd: &OwnedFd) -> io::Result<FdFacts> {
+    Err(io::Error::other("kill handles need Linux cgroup v2"))
+}
+
+/// Validates `fd` as `slice`'s kill handle for the peer `user`/`peer_pid`, from the descriptor
+/// alone: never `/proc/<pid>/cgroup`, since neither the wrapper nor yet its command is in the
+/// slice. A refused descriptor is closed.
+pub(crate) fn validate(
+    fd: OwnedFd,
+    user: Option<UserId>,
+    peer_pid: Option<i32>,
+    slice: &str,
+) -> Result<KillHandle, String> {
+    let (Some(user), Some(peer_pid)) = (user, peer_pid) else {
+        return Err("the peer's credentials are unknown".into());
+    };
+    let facts = fd_facts(&fd).map_err(|e| e.to_string())?;
+    let dir = check(&facts, Path::new("/sys/fs/cgroup"), user, peer_pid, slice)?;
+    Ok(KillHandle { kill: fd, dir })
+}
+
+/// Whether the cgroup at `dir` still has processes: `Some(false)` once empty, `None` once gone.
+fn populated(dir: &Path) -> Option<bool> {
+    let events = std::fs::read_to_string(dir.join("cgroup.events")).ok()?;
+    Some(events.lines().any(|l| l == "populated 1"))
+}
+
+/// Kills everything in the handle's slice (`cgroup.kill`, SIGKILL to every process in it) when it
+/// is populated, then returns once it is empty or gone (`ENODEV`): only then may its charge go.
+pub(crate) fn kill_and_wait(handle: KillHandle) {
+    if populated(&handle.dir) != Some(true) {
+        return;
+    }
+    let rc = unsafe { libc::write(handle.kill.as_raw_fd(), b"1".as_ptr().cast(), 1) };
+    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENODEV) {
+        return;
+    }
+    wait_empty(&handle.dir);
+}
+
+/// Blocks until the cgroup at `dir` is empty or removed, woken by the kernel's notification on
+/// `cgroup.events` (a modified event), with a bounded poll so a missed one costs a second.
+fn wait_empty(dir: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(events) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(dir.join("cgroup.events"))
+    else {
+        return;
+    };
+    while populated(dir) == Some(true) {
+        let mut pfd = libc::pollfd {
+            fd: events.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        unsafe { libc::poll(&mut pfd, 1, 1000) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Seek, Write};
-
-    #[test]
-    fn a_descriptor_sent_with_a_line_arrives_with_that_line() {
-        let (client, server) = UnixStream::pair().unwrap();
-        let mut file = tempfile::tempfile().unwrap();
-        (&client).write_all(b"WANT 1\n").unwrap();
-        send_with_fd(&client, "KILL_HANDLE nicely_7.slice\n", file.as_raw_fd()).unwrap();
-        drop(client);
-
-        let mut r = FdLineReader::new(server);
-        assert_eq!(r.next_line().as_deref(), Some("WANT 1\n"));
-        assert_eq!(
-            r.next_line().as_deref(),
-            Some("KILL_HANDLE nicely_7.slice\n")
-        );
-        let fd = r.take_fd().expect("the descriptor");
-        // The received descriptor is the same open file: what's written through it is there.
-        std::fs::File::from(fd)
-            .write_all(b"through the handle")
-            .unwrap();
-        let mut got = String::new();
-        file.rewind().unwrap();
-        file.read_to_string(&mut got).unwrap();
-        assert_eq!(got, "through the handle");
-        assert!(r.take_fd().is_none());
-        assert!(r.next_line().is_none());
-    }
-
-    #[test]
-    fn lines_without_descriptors_read_as_lines_and_a_last_partial_line_is_kept() {
-        let (client, server) = UnixStream::pair().unwrap();
-        (&client).write_all(b"A\nB\nC").unwrap();
-        drop(client);
-        let mut r = FdLineReader::new(server);
-        let lines: Vec<String> = std::iter::from_fn(|| r.next_line()).collect();
-        assert_eq!(lines, ["A\n", "B\n", "C"]);
-        assert!(r.take_fd().is_none());
-    }
 
     fn facts(resolved: &Path, owner: u32) -> FdFacts {
         FdFacts {

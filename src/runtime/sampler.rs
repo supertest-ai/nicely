@@ -631,6 +631,7 @@ impl Sampler {
         roots: &[SampleRoot],
         run_pids: &[RunId],
         sample_daemon_mem: bool,
+        task_cgroups: &[(crate::engine::types::OwnerId, String)],
     ) -> MachineSample {
         let now = Instant::now();
         let run_liveness: Vec<(RunId, bool)> = run_pids
@@ -646,9 +647,13 @@ impl Sampler {
             Path::new("/sys/fs/cgroup"),
             unsafe { libc::getuid() },
             &mut self.twin_trackers,
+            task_cgroups,
         );
         #[cfg(not(target_os = "linux"))]
-        let cur_slices: HashMap<ProcKey, SliceStats> = HashMap::new();
+        let cur_slices: HashMap<ProcKey, SliceStats> = {
+            let _ = task_cgroups;
+            HashMap::new()
+        };
         let cur_slice_cpu = slice_cpu(&cur_slices);
         let mut union_cur: HashSet<ProcKey> = HashSet::new();
         let mut per_root_cur: Vec<(SampleRoot, HashSet<ProcKey>)> = Vec::new();
@@ -1184,7 +1189,8 @@ impl RootfulTwinTracker {
 }
 
 /// CPU time (µs) and instantaneous non-reclaimable memory (bytes, from `memory.stat`) of each
-/// task's user-systemd slice (`nicely_<wrapper_pid>.slice`, falling back to
+/// task's user-systemd slice: the validated one from its kill handle in `task_cgroups` (ADR 0002
+/// §6), else the server's own user's `nicely_<wrapper_pid>.slice`, falling back to
 /// `app.slice/nicely-<wrapper_pid>.scope` only when the slice directory itself does not exist)
 /// and, via `twin_trackers`, any containers placed by rootful Docker in the root-level slice of
 /// the same name.
@@ -1194,6 +1200,7 @@ fn task_slice_stats(
     cgroup_root: &Path,
     uid: u32,
     twin_trackers: &mut HashMap<ProcKey, RootfulTwinTracker>,
+    task_cgroups: &[(crate::engine::types::OwnerId, String)],
 ) -> HashMap<ProcKey, SliceStats> {
     let active_keys: HashSet<ProcKey> = roots
         .iter()
@@ -1207,7 +1214,10 @@ fn task_slice_stats(
         .filter(|r| matches!(r.id, crate::engine::types::OwnerId::Task(_)))
         .filter_map(|r| {
             let k = r.root_proc?;
-            let own_dir = task_slice_dir(cgroup_root, uid, k.pid);
+            let own_dir = task_cgroups.iter().find(|(id, _)| *id == r.id).map_or_else(
+                || task_slice_dir(cgroup_root, uid, k.pid),
+                |(_, d)| d.into(),
+            );
             let own_usec = read_cpu_stat_usec(&own_dir);
             let own_mem = read_task_own_nonreclaimable_bytes(&own_dir, k.pid);
             let tracker = twin_trackers

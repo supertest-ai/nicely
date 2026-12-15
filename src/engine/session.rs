@@ -204,6 +204,14 @@ pub enum DomainFact {
         target: OwnerId,
         killed: bool,
     },
+    /// A `KILL_HANDLE` frame, on a task's connection (`task`) or any other (`None`: refused).
+    KillHandle {
+        conn: ConnId,
+        task: Option<TaskId>,
+        slice: String,
+        cgroup: Option<String>,
+        refused: Option<String>,
+    },
     LeaveResult {
         op: OpId,
         outcome: LeaveOutcome,
@@ -374,6 +382,20 @@ pub fn project_wire(
                     }),
                     _ => sessions.rejected_frames += 1,
                 },
+                ClientFrame::KillHandle {
+                    slice,
+                    cgroup,
+                    refused,
+                } => out.push(DomainFact::KillHandle {
+                    conn: *conn,
+                    task: match entry.role {
+                        ConnRole::Task(task) => Some(task),
+                        _ => None,
+                    },
+                    slice: slice.clone(),
+                    cgroup: cgroup.clone(),
+                    refused: refused.clone(),
+                }),
                 ClientFrame::Done => match entry.role {
                     ConnRole::Task(task) => out.push(DomainFact::TaskDone { task }),
                     ConnRole::Lease(lease) => out.push(DomainFact::LeaseDone { lease }),
