@@ -487,8 +487,6 @@ pub fn is_valid_task_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Parses `NICELY_TAGS` (`k1=v1,k2=v2`): unique keys of 1-32 `[a-z0-9_.-]`, values of 0-128
-/// printable ASCII without a comma, at most 16 pairs and 1 KiB in all. Empty means no tags.
 /// A `repo` value a wrapper can have derived: lowercase `owner/name`, two plain segments.
 pub fn is_valid_repo(s: &str) -> bool {
     let plain = |p: &str| {
@@ -499,6 +497,8 @@ pub fn is_valid_repo(s: &str) -> bool {
     s.len() <= 200 && s.split_once('/').is_some_and(|(o, n)| plain(o) && plain(n))
 }
 
+/// Parses `NICELY_TAGS` (`k1=v1,k2=v2`): unique keys of 1-32 `[a-z0-9_.-]`, values of 0-128
+/// printable ASCII without a comma, at most 16 pairs and 1 KiB in all. Empty means no tags.
 pub fn parse_tags(s: &str) -> Result<BTreeMap<String, String>, String> {
     let mut tags = BTreeMap::new();
     if s.is_empty() {

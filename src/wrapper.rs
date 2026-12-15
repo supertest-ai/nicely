@@ -234,26 +234,29 @@ pub mod labels {
     }
 
     /// `owner/name` from the path after a URL's host (`scheme://[cred@]host[:port]/` or scp-like
-    /// `[user@]host:`), lowercased, if it is exactly two plain segments.
+    /// `[user@]host:`), lowercased, if it is a valid repo (`wire::is_valid_repo`). A remote that
+    /// names no host (`file:`, an empty host, a bare path) is local and records nothing.
     fn owner_name(url: &str) -> Option<String> {
-        let path = match url.split_once("://") {
-            Some((_, rest)) => rest.split_once('/')?.1,
+        let (host, path) = match url.split_once("://") {
+            Some((scheme, rest)) if !scheme.eq_ignore_ascii_case("file") => rest.split_once('/')?,
+            Some(_) => return None,
             None => {
                 let (host, path) = url.split_once(':')?;
-                if host.contains('/') {
+                if host.contains('/') || host.eq_ignore_ascii_case("file") {
                     return None; // a local path, not a host
                 }
-                path
+                (host, path)
             }
         };
+        if host.rsplit('@').next().is_none_or(str::is_empty) {
+            return None;
+        }
         let path = path.trim_matches('/');
-        let (owner, name) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
-        let plain = |s: &str| {
-            !matches!(s, "" | "." | "..")
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-        };
-        (plain(owner) && plain(name)).then(|| format!("{owner}/{name}").to_ascii_lowercase())
+        let repo = path
+            .strip_suffix(".git")
+            .unwrap_or(path)
+            .to_ascii_lowercase();
+        crate::engine::wire::is_valid_repo(&repo).then_some(repo)
     }
 
     fn name(p: &Path) -> String {
