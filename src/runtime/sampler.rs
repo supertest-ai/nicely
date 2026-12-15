@@ -1324,12 +1324,12 @@ fn slice_cpu(stats: &HashMap<ProcKey, SliceStats>) -> HashMap<ProcKey, SliceCpu>
 }
 
 /// What a server holding every task to a systemd scope (config `require_scope`) can see of a
-/// task's scope: whether a child of its wrapper (`root`) runs in the unit the wrapper names for
-/// it, `nicely-<root pid>.scope` (under `nicely_<root pid>.slice` or not). A wrapper with no
-/// child, before its command starts or after it ends, is [`ScopeObs::NoChildren`], never a
-/// violation by itself. `server` is this server's pid and
-/// process group: a wrapper that started the server keeps it as a child, and it is never the
-/// task's. `cgroup_of` reads `/proc/<pid>/cgroup`.
+/// task's scope: whether a child of its wrapper (`root`) runs in or under the unit the wrapper
+/// names for it, `nicely-<root pid>.scope` (under `nicely_<root pid>.slice` or not). A wrapper
+/// with no child, before its command starts or after it ends, is [`ScopeObs::NoChildren`],
+/// never a violation by itself. `server` is this server's pid and process group: a wrapper that
+/// started the server keeps it as a child, and it is never the task's. `cgroup_of` reads
+/// `/proc/<pid>/cgroup`.
 pub(crate) fn scope_obs(
     table: &HashMap<ProcKey, ProcEntry>,
     root: ProcKey,
@@ -1350,11 +1350,12 @@ pub(crate) fn scope_obs(
     {
         match cgroup_of(e.key.pid) {
             Ok(text) => {
-                let rel = text
-                    .lines()
-                    .find_map(|l| l.strip_prefix("0::"))
-                    .unwrap_or("");
-                if rel.trim_end().rsplit('/').next() == Some(unit.as_str()) {
+                // cgroup v1 only: no unified path says which scope it is in.
+                let Some(rel) = cgroup_v2_path(&text) else {
+                    return ScopeObs::Unreadable;
+                };
+                // A command may make cgroups of its own under its scope.
+                if rel.split('/').any(|seg| seg == unit) {
                     return ScopeObs::Confirmed;
                 }
                 outside.get_or_insert(e);
@@ -1421,15 +1422,22 @@ fn add_slice_cpu(
     added
 }
 
+/// The unified (cgroup v2) path in a `/proc/<pid>/cgroup`, from its `0::` line; `None` on a
+/// cgroup v1-only host.
+fn cgroup_v2_path(cgroup_text: &str) -> Option<&str> {
+    cgroup_text
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim_end)
+}
+
 /// Extracts a task's cgroup directory from `/proc/<pid>/cgroup` (cgroup v2 `0::` line), anchored at
 /// `cgroup_root`: its `nicely_<pid>.slice`, else its `nicely-<pid>.scope`. Returns `None` if the
 /// process is not inside a `nicely` task cgroup so sibling cgroups (e.g. `app-t3code.slice`) are
 /// never read.
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> Option<PathBuf> {
-    let rel = cgroup_text
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))?;
+    let rel = cgroup_v2_path(cgroup_text)?;
     let mut path = cgroup_root.to_path_buf();
     for comp in rel.split('/') {
         if comp.is_empty() {
