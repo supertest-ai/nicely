@@ -1724,6 +1724,31 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
 }
 
 #[test]
+fn nicely_run_whose_parent_gives_no_start_time_is_not_nested() {
+    // Wrappers older than 0.6.0 export no NICELY_PARENT_START; such a parent is not trusted.
+    let e = Env::new("no-start", &["--pool", "2", "--mem-budget", "4000"]);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            r#"unset NICELY_PARENT_START; "$1" run -n 1 -- true"#,
+            "sh",
+            NICELY,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no task serves NICELY_PARENT="),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn a_top_level_nicely_run_unlinks_its_fifo_when_its_command_cannot_start() {
     let e = Env::new("run-miss", &["--pool", "4", "--mem-budget", "4000"]);
     let out = Command::new(NICELY)

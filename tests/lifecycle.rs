@@ -174,6 +174,10 @@ fn the_server_records_its_identity() {
     assert_eq!(id["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(id["exe"], canonical(NICELY));
     assert_eq!(id["sock"], e.dir.join("s").display().to_string());
+    assert!(
+        !e.dir.join("nicely/server.json").exists(),
+        "the per-user identity for pre-0.6 clients is gone"
+    );
 }
 
 #[test]
