@@ -227,8 +227,10 @@ server's kill handle or the grant journal (section 8).
 
 ### 7. History
 
-- The server's event record moves to `StateDirectory=nicely` (`/var/lib/nicely`). Every event
-  carries the uid.
+- The server's event record, and every other file it persists (the replay input log, and the
+  journal and shared history below), moves to `StateDirectory=nicely`. The server takes the
+  directory from `$STATE_DIRECTORY` (systemd.exec(5)), else the FHS `/var/lib/nicely`, and never
+  uses an XDG path in system mode. Every event carries the uid.
 - In system mode, the server deletes monthly event files older than 90 days when it starts. The
   record ties task keys and timings to a person, and a developer can't delete the service user's
   files.

@@ -1,7 +1,8 @@
 # Telemetry, Replay, and OpenTelemetry
 
 `nicely serve` writes two complementary local JSONL logs under `$XDG_STATE_HOME/nicely/` (default
-`~/.local/state/nicely/`):
+`~/.local/state/nicely/`), or in system mode under the unit's state directory (`$STATE_DIRECTORY`,
+else `/var/lib/nicely/`); read the paths below from there on such a host:
 
 - **Monthly event record (`events-YYYY-MM.jsonl`, UTC):** append-only summary of every server
   start, run start/finish, completed task (including nested tasks), and 10-second machine sample.
@@ -345,7 +346,8 @@ exact case `--feedback` is built for.
 
 [`docs/otel/collector.yaml`](otel/collector.yaml) is an OpenTelemetry Collector configuration
 (tested with `otelcol-contrib` 0.166.0) that tails `$XDG_STATE_HOME/nicely/events-*.jsonl` (default
-`~/.local/state/nicely/events-*.jsonl`) and ships each line as an OTLP log record with timestamp `t`
+`~/.local/state/nicely/events-*.jsonl`; on a system-mode host, point `include` at
+`/var/lib/nicely/events-*.jsonl` and grant the collector access) and ships each line as an OTLP log record with timestamp `t`
 and no changes to `nicely`. CI verifies it against the pinned `otelcol-contrib` binary via
 `tests/otel/check.py`. Refusing to start without a salt relies on how 0.166.0 treats an empty value,
 so pin that version and run `tests/otel/check.py` before upgrading.
