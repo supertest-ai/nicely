@@ -64,8 +64,20 @@ pub struct ReplayReport {
 
 /// Replays an `inputs-*.jsonl` file through the pure engine, checking determinism and invariants.
 pub fn replay_inputs_file(path: &Path) -> io::Result<ReplayReport> {
-    let f = File::open(path)?;
-    let reader = BufReader::new(f);
+    let reader: BufReader<Box<dyn io::Read>> = if path.extension().is_some_and(|e| e == "gz") {
+        let out = std::process::Command::new("gzip")
+            .arg("-dc")
+            .arg(path)
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        BufReader::new(Box::new(io::Cursor::new(out.stdout)))
+    } else {
+        BufReader::new(Box::new(File::open(path)?))
+    };
     let mut lines = reader.lines();
     let first = lines
         .next()

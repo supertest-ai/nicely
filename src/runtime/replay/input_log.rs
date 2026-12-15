@@ -70,10 +70,11 @@ impl InputLogWriter {
         }
         if now.saturating_sub(self.last_prune_ms) >= SEGMENT_MS {
             self.last_prune_ms = now;
-            prune_old_inputs(
+            let closed = prune_old_inputs(
                 &self.dir,
                 self.active.as_ref().map(|(_, path)| path.as_path()),
             );
+            std::thread::spawn(move || gzip_segments(&closed));
         }
         for pkt in batch {
             self.record_packet(pkt);
@@ -155,22 +156,39 @@ impl InputLogWriter {
     }
 }
 
-fn prune_old_inputs(dir: &Path, active_path: Option<&Path>) {
+/// Deletes segments past retention and returns the plain ones closed over an hour ago.
+fn prune_old_inputs(dir: &Path, active_path: Option<&Path>) -> Vec<PathBuf> {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(INPUT_RETENTION_DAYS * 86_400))
         .unwrap_or(UNIX_EPOCH);
+    let hour_ago = SystemTime::now() - Duration::from_millis(SEGMENT_MS);
+    let mut closed = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
         if s.starts_with("inputs-")
-            && s.ends_with(".jsonl")
+            && (s.ends_with(".jsonl") || s.ends_with(".jsonl.gz"))
             && active_path != Some(entry.path().as_path())
             && let Ok(meta) = entry.metadata()
             && let Ok(modified) = meta.modified()
-            && modified < cutoff
         {
-            let _ = std::fs::remove_file(entry.path());
+            if modified < cutoff {
+                let _ = std::fs::remove_file(entry.path());
+            } else if modified < hour_ago && s.ends_with(".jsonl") {
+                closed.push(entry.path());
+            }
         }
+    }
+    closed
+}
+
+/// Gzips closed segments with the system `gzip`, under `nice`; if that fails they stay plain.
+fn gzip_segments(paths: &[PathBuf]) {
+    if !paths.is_empty() {
+        let _ = std::process::Command::new("nice")
+            .args(["-n", "19", "gzip", "-q"])
+            .args(paths)
+            .status();
     }
 }
 

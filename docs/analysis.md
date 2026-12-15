@@ -145,6 +145,9 @@ The server rotates between batches after one hour or 64 MiB of packet data. Ever
 line is a `WirePacket` stamped with `seq`, `batch_id`, `mono_ms`, and `wall_ms`. Packets larger
 than 64 KiB get an explicit `{"input_log_gap": "oversized_packet", ...}` marker. The server prunes
 input files older than 14 days at startup and hourly while running, preserving its active segment.
+In the same pass it gzips segments closed over an hour ago (`inputs-*.jsonl.gz`) with the system
+`gzip`, under `nice`; if `gzip` is missing or fails, the segment stays plain. `nicely replay` reads
+a `.gz` segment directly.
 
 Replay a native trace:
 
