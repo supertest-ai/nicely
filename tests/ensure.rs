@@ -70,6 +70,14 @@ impl Env {
             .ok()
     }
 
+    fn status(&self) -> serde_json::Value {
+        let out = self
+            .nicely(Path::new(NICELY), &["status", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&ok(&out)).unwrap()
+    }
+
     fn identity(&self) -> Option<serde_json::Value> {
         serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
@@ -165,6 +173,30 @@ fn script(path: &Path, body: &str) {
     c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
     assert!(c.wait().unwrap().success());
     warm(Command::new(path).env("ENSURE_TEST_WARM", "1"));
+}
+
+#[test]
+fn ensure_starts_the_configured_server_once_and_then_leaves_it_alone() {
+    let e = Env::new("start", "--pool 3");
+    let out = e.ensure();
+    let said = String::from_utf8_lossy(&ok(&out)).into_owned();
+    assert!(
+        said.contains(&*e.dir.join("s").display().to_string()),
+        "names the socket: {said}"
+    );
+    let pid = e.server_pid().expect("a server holds the socket");
+    assert!(alive(pid), "the server exited with ensure");
+    // Started with the config file's `serve` arguments.
+    assert_eq!(e.status()["cpus_pool"], 3);
+
+    let again = e.ensure();
+    let said = String::from_utf8_lossy(&ok(&again)).into_owned();
+    assert!(
+        said.contains(&*e.dir.join("s").display().to_string()),
+        "names the socket: {said}"
+    );
+    assert_eq!(e.server_pid(), Some(pid), "the same server");
+    assert!(alive(pid));
 }
 
 #[test]

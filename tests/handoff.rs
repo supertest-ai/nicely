@@ -557,6 +557,23 @@ fn script(path: &Path, body: &str) {
 }
 
 #[test]
+fn a_stale_identity_is_ignored() {
+    let e = Env::new("stale");
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let stale = serde_json::json!({
+        "pid": gone.id(), "version": "0.0.1", "protocol": 1,
+        "exe": "/nonexistent/nicely", "sock": e.dir.join("s").display().to_string(),
+    });
+    fs::write(e.dir.join("s.identity.json"), stale.to_string()).unwrap();
+    let out = show(&e, Path::new(NICELY)).output().unwrap();
+    assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
+    let id = e.identity().expect("a server it started");
+    assert_ne!(id["pid"], gone.id());
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
+}
+
+#[test]
 fn status_and_top_handoff_respect_version_and_protocol() {
     let mut e = Env::new("status");
     let other = e.other.clone();
@@ -813,6 +830,41 @@ fn hold(e: &Env, exe: &Path) -> Child {
 // version (such as `--container-mem`, added in 0.8.14, or `--unmeasured`, added in 0.8.9).
 
 #[test]
+fn servers_on_two_sockets_can_share_a_state_dir() {
+    let e = Env::new("two-socks");
+    let s1 = e.dir.join("s1");
+    let s2 = e.dir.join("s2");
+    let mut c1 = e.nicely(Path::new(NICELY), &["serve", "--pool", "2"]);
+    c1.env("NICELY_SOCK", &s1).stderr(Stdio::null());
+    let mut p1 = c1.spawn().unwrap();
+    let mut c2 = e.nicely(&e.other, &["serve", "--pool", "2"]);
+    c2.env("NICELY_SOCK", &s2).stderr(Stdio::null());
+    let mut p2 = c2.spawn().unwrap();
+
+    until("both per-socket identities", || {
+        e.dir.join("s1.identity.json").exists() && e.dir.join("s2.identity.json").exists()
+    });
+    // Each client finds its own socket's server.
+    let out1 = e
+        .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "ok1"])
+        .env("NICELY_SOCK", &s1)
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out1), "ok1");
+    let out2 = e
+        .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "ok2"])
+        .env("NICELY_SOCK", &s2)
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out2), "ok2");
+
+    let _ = p1.kill();
+    let _ = p1.wait();
+    let _ = p2.kill();
+    let _ = p2.wait();
+}
+
+#[test]
 fn a_busy_older_server_waits_for_idle_instead_of_handing_off_a_flag_it_predates() {
     use std::io::{BufRead, BufReader, Read};
 
@@ -996,6 +1048,129 @@ fn a_wrapper_inside_a_busy_old_servers_task_or_lease_refuses_a_flag_it_predates(
             "{row}"
         );
     }
+}
+
+/// Reads `CONTAINER_MEM_PER_WORKER_MIN_VERSION` from `src/wrapper.rs` and returns `(min, prev)`
+/// where `prev` is the immediately preceding version so tests never duplicate the release literal.
+fn container_mem_per_worker_versions() -> (&'static str, String) {
+    let min = include_str!("../src/wrapper.rs")
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = \"")?
+                .strip_suffix("\";")
+        })
+        .expect("CONTAINER_MEM_PER_WORKER_MIN_VERSION in src/wrapper.rs");
+    let parts: Vec<u64> = min.split('.').map(|p| p.parse().unwrap()).collect();
+    let prev = if parts[2] > 0 {
+        format!("{}.{}.{}", parts[0], parts[1], parts[2] - 1)
+    } else if parts[1] > 0 {
+        format!("{}.{}.99", parts[0], parts[1] - 1)
+    } else {
+        format!("{}.99.99", parts[0] - 1)
+    };
+    (min, prev)
+}
+
+#[test]
+fn supervised_older_server_exits_76_for_container_mem_per_worker() {
+    let (min_ver, older_ver) = container_mem_per_worker_versions();
+    let mut e = Env::new("skew-sup-cmempw");
+    let other = e.other.clone();
+    let old_pid = serve_version(&mut e, &other, &older_ver, &["--supervised"]);
+
+    let handoff_log = spy_exe(&e);
+
+    let out = e
+        .nicely(
+            Path::new(NICELY),
+            &[
+                "--cpus",
+                "1..4",
+                "--container-mem-per-worker",
+                "600M",
+                "--",
+                "touch",
+                "ran",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(76), "{out:?}");
+    assert!(!e.dir.join("ran").exists(), "command must not run");
+    assert!(!handoff_log.exists(), "old binary must never receive argv");
+    assert!(alive(old_pid), "supervised server must stay running");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        format!(
+            "nicely: server {old_pid} is {older_ver}, older than this request needs (--container-mem-per-worker ≥ {min_ver}); refusing"
+        )
+    );
+}
+
+#[test]
+fn busy_older_server_waits_for_idle_for_container_mem_per_worker() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let (min_ver, older_ver) = container_mem_per_worker_versions();
+    let mut e = Env::new("skew-wait-cmempw");
+    let other = e.other.clone();
+    let old_pid = serve_version(&mut e, &other, &older_ver, &[]);
+
+    let holder = hold(&e, &other);
+    let handoff_log = spy_exe(&e);
+
+    let old = e.server.take().unwrap();
+    std::thread::spawn(move || {
+        let mut old = old;
+        old.wait()
+    });
+
+    let mut waiter = e
+        .nicely(
+            Path::new(NICELY),
+            &[
+                "--cpus",
+                "1..2",
+                "--container-mem-per-worker",
+                "500M",
+                "--",
+                "echo",
+                "ran-cmempw",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut err_reader = BufReader::new(waiter.stderr.take().unwrap());
+    let mut first_line = String::new();
+    err_reader.read_line(&mut first_line).unwrap();
+    assert_eq!(
+        first_line.trim(),
+        format!(
+            "nicely: server {old_pid} is {older_ver}, older than this request needs (--container-mem-per-worker ≥ {min_ver}); waiting for it to go idle to replace it"
+        ),
+        "unexpected waiting line: {first_line:?}"
+    );
+    assert!(!handoff_log.exists(), "old binary must never receive argv");
+    assert!(alive(old_pid), "busy old server must still be running");
+
+    fs::remove_file(e.dir.join("running")).unwrap();
+    assert!(holder.wait_with_output().unwrap().status.success());
+
+    let mut rest_err = String::new();
+    err_reader.read_to_string(&mut rest_err).unwrap();
+    let out = waiter.wait_with_output().unwrap();
+    assert!(out.status.success(), "rest stderr: {rest_err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ran-cmempw");
+    assert!(rest_err.trim().is_empty(), "extra stderr: {rest_err:?}");
+    assert!(!handoff_log.exists());
+    until("the old server is gone", || !alive(old_pid));
+    let id = e.identity().expect("replacement server");
+    assert_ne!(id["pid"], old_pid);
+    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
 }
 
 #[test]

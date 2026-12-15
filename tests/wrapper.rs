@@ -216,6 +216,37 @@ fn blocks_until_its_minimum_fits_and_substitutes_the_grant() {
 }
 
 #[test]
+fn a_minimum_wider_than_the_pool_runs_at_the_pools_width_instead_of_waiting_forever() {
+    let e = Env::new("wide", &["--pool", "2", "--mem-budget", "4000"]);
+    let c = e
+        .nicely(&["--cpus", "4..6", "--", "sh", "-c", "echo {cpus} > w"])
+        .spawn()
+        .unwrap();
+    assert!(finish(c).success());
+    assert_eq!(e.read("w"), "2");
+}
+
+#[test]
+fn memory_bounds_workers() {
+    let e = Env::new("mem", &["--pool", "8", "--mem-budget", "1000"]);
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "1..8",
+            "--mem-per-worker",
+            "300M",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} {workers} {mem} > m",
+        ])
+        .spawn()
+        .unwrap();
+    assert!(finish(c).success());
+    assert_eq!(e.read("m"), "3 3 900");
+}
+
+#[test]
 fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     let e = Env::new(
         "crash",
@@ -609,6 +640,79 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
     }
 }
 
+/// Runs `nicely --cpus 1 --mem-per-worker DECLARED --key KEY -- sh -c 'echo {mem} >> m-KEY; <hog MB>'`
+/// RUNS times; returns each run's grant and whether it succeeded. The hog holds its memory until
+/// the file go-KEY exists (or it's killed). With `release`, each run is let go once the server
+/// shows its peak; without, it holds until the watchdog kills it.
+fn history_runs(
+    e: &Env,
+    key: &str,
+    declared: &str,
+    mb: u32,
+    runs: usize,
+    release: bool,
+) -> Vec<(u64, bool)> {
+    let script = format!(
+        "echo {{mem}} >> m-{key}; python3 -c \"import os, time; b = bytearray({mb} << 20); b[::4096] = b'x' * len(b[::4096])\nwhile not os.path.exists('go-{key}') and os.path.exists('hold'): time.sleep(0.02)\""
+    );
+    let mut ok = vec![];
+    for _ in 0..runs {
+        let c = e
+            .nicely(&[
+                "--cpus",
+                "1",
+                "--mem-per-worker",
+                declared,
+                "--key",
+                key,
+                "--",
+                "sh",
+                "-c",
+                &script,
+            ])
+            .env("XDG_STATE_HOME", &e.dir)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        if release {
+            // A process that exits between two samples isn't measured on macOS (the footprint
+            // peak is read from live processes), so wait until the server shows the peak.
+            until(&format!("{key}'s peak in status"), || {
+                let t = until_listed(e, "running", key);
+                (t["peak_mb"].as_u64()? >= u64::from(mb) * 9 / 10).then_some(())
+            });
+            e.go(&format!("go-{key}"));
+        }
+        ok.push(finish(c).success());
+        let _ = fs::remove_file(e.dir.join(format!("go-{key}")));
+    }
+    let m: Vec<u64> = e
+        .read(&format!("m-{key}"))
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    m[m.len() - runs..].iter().copied().zip(ok).collect()
+}
+
+#[test]
+fn memory_history_raises_the_declaration_but_never_lowers_it() {
+    let e = Env::new("hist", &["--pool", "4", "--mem-budget", "8000"]);
+    // Over-declared (1 GB per worker, really ~200 MB): the declaration stands, run after run.
+    let r = history_runs(&e, "over", "1G", 200, 3, true);
+    assert!(r.iter().all(|x| x.1), "{r:?}");
+    assert!(r.iter().all(|x| x.0 == 1024), "{r:?}");
+    // Under-declared (50 MB, really ~600 MB, over the 306 MB cap): killed once (it holds its
+    // memory until the watchdog sees it), then it fits and converges on the measured peak.
+    let mut r = history_runs(&e, "under", "50M", 600, 1, false);
+    r.extend(history_runs(&e, "under", "50M", 600, 3, true));
+    assert_eq!((r[0].0, r[0].1), (50, false), "{r:?}");
+    assert!(r[1..].iter().all(|x| x.1), "fits after one kill: {r:?}");
+    assert!(
+        r[3].0.abs_diff(r[2].0) * 5 <= r[2].0 && (600..=1000).contains(&r[3].0),
+        "converged on the measured peak: {r:?}"
+    );
+}
+
 #[test]
 fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_it() {
     // A `docker build` measures only the client: its history may say a few MB while the build it
@@ -910,6 +1014,40 @@ fn history_in_a_scope_never_counts_file_pages_charged_elsewhere() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn history_in_a_scope_records_the_scopes_cpu_time() {
+    let e = Env::new("cpu-scope", &["--pool", "2", "--mem-budget", "4000"]);
+    let burn = "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done";
+    let script = format!("({burn}) & ({burn}) & wait; times > times");
+    let c = e
+        .nicely(&["--cpus", "2", "--key", "burn", "--", "sh", "-c", &script])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    assert!(finish(c).success());
+    // `times`: the shell's and its children's user and system time, "XmY.ZZs" each.
+    let shell: f64 = e
+        .read("times")
+        .split_whitespace()
+        .filter_map(|t| {
+            let (m, s) = t.strip_suffix('s')?.split_once('m')?;
+            Some(m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?)
+        })
+        .sum();
+    let shell = (shell * 1000.0).round() as u64;
+    let line = history(&e, "burn").pop().unwrap();
+    let cpu: u64 = line
+        .split_whitespace()
+        .nth(3)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no CPU time in {line:?}"));
+    assert!(
+        cpu + 30 >= shell && cpu <= shell + 200,
+        "recorded {cpu} ms, the shell counted {shell} ms"
+    );
+}
+
 #[test]
 fn requests_carry_the_expected_duration_from_history() {
     let e = Env::new("dur", &["--pool", "2", "--mem-budget", "4000"]);
@@ -951,6 +1089,144 @@ fn requests_carry_the_expected_duration_from_history() {
         "recorded {recorded} ms, first run {} ms",
         walls[0]
     );
+}
+
+#[test]
+fn easy_mode_waits_for_a_minimum_that_does_not_fit_and_still_reclaims_after_a_crash() {
+    let e = Env::new(
+        "easy",
+        &[
+            "--pool",
+            "4",
+            "--mem-budget",
+            "4000",
+            "--reserve",
+            "0",
+            "--sched",
+            "easy",
+        ],
+    );
+    let mut a = e
+        .nicely(&[
+            "--cpus",
+            "3",
+            "--",
+            "sh",
+            "-c",
+            "echo $$ > pid; exec sleep 300",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("pid"));
+    // 2..4 can't start on the 1 free CPU: it waits for its minimum, reserved for all 4 when `a`
+    // gives its 3 back.
+    let b = e
+        .nicely(&[
+            "--cpus",
+            "2..4",
+            "--key",
+            "b",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} > b",
+        ])
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "b");
+    assert_eq!(q["need_cpus"], 2, "{q}");
+    assert!(!e.dir.join("b").exists(), "started below its minimum");
+    a.kill().unwrap();
+    a.wait().unwrap();
+    assert!(finish(b).success());
+    assert_eq!(e.read("b"), "4");
+}
+
+#[test]
+fn group_mode_starts_a_range_at_what_is_free_and_a_single_width_waits_for_all_of_it() {
+    let e = Env::new(
+        "group",
+        &[
+            "--pool",
+            "4",
+            "--mem-budget",
+            "4000",
+            "--reserve",
+            "0",
+            "--sched",
+            "group",
+        ],
+    );
+    let a = e
+        .nicely(&["--cpus", "2", "--key", "a", "--", &e.hold()])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "a");
+    // 2 of the 4 are free: a range from 2 starts on them rather than wait for its top.
+    let b = e
+        .nicely(&[
+            "--cpus",
+            "2..4",
+            "--key",
+            "b",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} > b",
+        ])
+        .spawn()
+        .unwrap();
+    assert!(finish(b).success());
+    assert_eq!(e.read("b"), "2");
+    // A single width waits for all of it.
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "3",
+            "--key",
+            "c",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} > c",
+        ])
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "c");
+    assert_eq!(q["need_cpus"], 3, "{q}");
+    e.go("go");
+    assert!(finish(a).success());
+    assert!(finish(c).success());
+    assert_eq!(e.read("c"), "3");
+}
+
+#[test]
+fn a_grant_is_capped_at_the_cores_the_task_has_used() {
+    let e = Env::new(
+        "cap",
+        &["--pool", "8", "--mem-budget", "4000", "--sched", "group"],
+    );
+    let run = |f: &str| {
+        let c = e
+            .nicely(&[
+                "--cpus",
+                "2..8",
+                "--key",
+                "idle",
+                "--",
+                "sh",
+                "-c",
+                &format!("echo {{cpus}} > {f}; sleep 0.3"),
+            ])
+            .spawn()
+            .unwrap();
+        assert!(finish(c).success());
+        e.read(f)
+    };
+    // The first run gets the whole range; it sleeps, using next to no CPU, so the next run is
+    // capped at the bottom of its range.
+    assert_eq!(run("first"), "8");
+    assert_eq!(run("second"), "2");
 }
 
 #[cfg(target_os = "linux")]
@@ -1186,6 +1462,45 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
     for c in [a, b] {
         assert!(finish(c).success());
     }
+}
+
+#[test]
+fn the_watch_stream_reports_an_oom_kill_with_its_grant_and_peak() {
+    use std::io::{BufRead, BufReader, Write};
+    let e = Env::new("wo", &["--pool", "2", "--mem-budget", "4000"]);
+    let mut w = std::os::unix::net::UnixStream::connect(e.dir.join("s")).unwrap();
+    writeln!(w, "WATCH").unwrap();
+    w.set_read_timeout(Some(GUARD)).unwrap();
+    let mut r = BufReader::new(w);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--",
+            "python3",
+            "-c",
+            &hog(600, 10.0),
+        ])
+        .env("MOON_TARGET", "app:hog")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let mut line = String::new();
+    let t = Instant::now();
+    let oom = loop {
+        line.clear();
+        assert!(r.read_line(&mut line).unwrap() > 0, "stream closed");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if v["event"]["ev"] == "oom" {
+            break v["event"].clone();
+        }
+        assert!(t.elapsed() < GUARD, "hang guard: no oom event");
+    };
+    assert_eq!(oom["task"], "app:hog");
+    assert_eq!(oom["grant_mb"], 100);
+    assert!(oom["peak_mb"].as_u64().is_some_and(|p| p >= 356), "{oom}");
 }
 
 #[test]
@@ -1501,6 +1816,124 @@ fn nicely_run_with_an_untrusted_parent_leases_from_the_server_and_says_so() {
 }
 
 #[test]
+fn nicely_run_under_a_runtime_dir_with_a_space_publishes_descriptor_jobserver() {
+    let base = PathBuf::from("/tmp").join(format!("nw space-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let e = Env::new("space-js", &["--pool", "2", "--mem-budget", "4000"]);
+    let probe = descriptor_probe(&e.dir);
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            r#""$1" run -n 2 -- python3 "$2""#,
+            "sh",
+            NICELY,
+            probe.to_str().unwrap(),
+        ])
+        .env("XDG_RUNTIME_DIR", &base)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
+    for mode in ["easy", "group"] {
+        let e = Env::new(
+            &format!("i34-{mode}"),
+            &["--pool", "4", "--reserve", "0", "--sched", mode],
+        );
+        let holder = e
+            .nicely(&["--cpus", "4", "--", &e.hold()])
+            .env("MOON_TARGET", "app:holder")
+            .spawn()
+            .unwrap();
+        until_listed(&e, "running", "app:holder");
+
+        let head = e
+            .nicely(&[
+                "--cpus",
+                "4",
+                "--",
+                "sh",
+                "-c",
+                "touch head_started; while [ ! -e head_go ]; do sleep 0.02; done",
+            ])
+            .env("MOON_TARGET", "app:head")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        until_listed(&e, "queue", "app:head");
+
+        let lease = Command::new(NICELY)
+            .args([
+                "run",
+                "-n",
+                "1",
+                "--class",
+                "background",
+                "--",
+                "sh",
+                "-c",
+                "touch lease_started",
+            ])
+            .env("NICELY_SOCK", e.dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &e.dir)
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_PARENT_START")
+            .current_dir(&e.dir)
+            .spawn()
+            .unwrap();
+
+        until("the server receives the younger lease", || {
+            fs::read_dir(e.dir.join("nicely"))
+                .ok()?
+                .flatten()
+                .find_map(|entry| {
+                    if !entry.file_name().to_string_lossy().starts_with("inputs-") {
+                        return None;
+                    }
+                    let trace = fs::read_to_string(entry.path()).ok()?;
+                    trace
+                        .lines()
+                        .any(|line| {
+                            let Ok(packet) = serde_json::from_str::<serde_json::Value>(line) else {
+                                return false;
+                            };
+                            packet["kind"]["frame"]["cmd"] == "req"
+                                && packet["kind"]["frame"]["class"] == "background"
+                        })
+                        .then_some(())
+                })
+        });
+        assert!(
+            !e.dir.join("lease_started").exists(),
+            "{mode}: younger lease started while 4-CPU holder ran"
+        );
+        // Release holder: 4-CPU head MUST start ahead of the younger lease!
+        e.go("go");
+        assert!(finish(holder).success());
+        until("head started", || {
+            e.dir.join("head_started").exists().then_some(())
+        });
+        assert!(
+            !e.dir.join("lease_started").exists(),
+            "{mode}: younger lease overtook 4-CPU head!"
+        );
+        e.go("head_go");
+        assert!(finish(head).success());
+        assert!(finish(lease).success());
+        assert!(e.dir.join("lease_started").exists());
+    }
+}
+
+#[test]
 fn a_task_killed_by_sigkill_stops_its_group_while_sigpipe_leaves_helpers() {
     let e = Env::new("sig-cancel", &["--pool", "2", "--mem-budget", "4000"]);
     // 1. SIGKILL to command leader -> wrapper cancels the rest of the process group.
@@ -1533,6 +1966,168 @@ fn a_task_killed_by_sigkill_stops_its_group_while_sigpipe_leaves_helpers() {
         "SIGPIPE must not cancel helper"
     );
     unsafe { libc::kill(phpid, libc::SIGKILL) };
+}
+
+#[test]
+fn open_ended_cpu_ranges_scale_to_machine_and_govern_cleanly() {
+    // 1. Idle 8-core machine: both 1.. and 1..all get all 8 CPUs, and share room under contention.
+    let e = Env::new("open-idle", &["--mem-budget", "16000", "--reserve", "0"]);
+    for (i, spec) in ["1..", "1..all"].into_iter().enumerate() {
+        let key = format!("open-idle-{i}");
+        let out = e
+            .nicely(&[
+                "--cpus",
+                spec,
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                "echo {cpus} {workers} {mem}",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{spec}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "8 8 0",
+            "{spec}"
+        );
+    }
+
+    let holder = e
+        .nicely(&["--cpus", "5", "--", "sh", "-c", "touch held; exec ./hold"])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("held"));
+    for (i, spec) in ["1..", "1..all"].into_iter().enumerate() {
+        let key = format!("open-contention-{i}");
+        let out = e
+            .nicely(&[
+                "--cpus",
+                spec,
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                "echo {cpus}",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{spec} under contention: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3", "{spec}");
+    }
+    e.go("go");
+    assert!(finish(holder).success());
+
+    // 2. Memory bounds workers with --mem-per-worker (and fixed --mem).
+    let em = Env::new("open-mem", &["--pool", "8", "--mem-budget", "1000"]);
+    let out = em
+        .nicely(&[
+            "--cpus",
+            "1..",
+            "--mem-per-worker",
+            "300M",
+            "--key",
+            "open-mem-per-worker",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} {workers} {mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3 3 900");
+
+    let out = em
+        .nicely(&[
+            "--cpus",
+            "1..all",
+            "--mem",
+            "100M",
+            "--mem-per-worker",
+            "300M",
+            "--key",
+            "open-mem-fixed-and-per-worker",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus} {workers} {mem}",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3 3 1000");
+
+    // 3. Edge case: A > machine_cpus (4.. and 4..all on a 2-core machine match 4..4).
+    let small = Env::with_machine(
+        "open-small",
+        &["--mem-budget", "4000", "--reserve", "0"],
+        "cpus=2,mem_avail=4000",
+    );
+    for (i, spec) in ["4..", "4..all", "4..4"].into_iter().enumerate() {
+        let key = format!("open-small-{i}");
+        let out = small
+            .nicely(&[
+                "--cpus",
+                spec,
+                "--mem-per-worker",
+                "250M",
+                "--key",
+                &key,
+                "--",
+                "sh",
+                "-c",
+                "echo {cpus} {workers} {mem}",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{spec} on 2-core: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "2 2 500",
+            "{spec} on 2-core"
+        );
+    }
+
+    // 4. Nested wrappers with open-ended ranges subdivide the parent's grant without deadlocking.
+    // Put the inner invocations in a script so the outer wrapper does not substitute their `{cpus}`/`{mem}`.
+    fs::write(
+        e.dir.join("open-inner.sh"),
+        "nicely --cpus 1.. --mem-per-worker 200M --key open-nested-1 -- sh -c 'echo {cpus} {mem}'\n\
+         nicely --cpus 1..all --mem-per-worker 200M --key open-nested-2 -- sh -c 'echo {cpus} {mem}'\n\
+         nicely --cpus 4.. --key open-nested-3 -- sh -c 'echo {cpus}'\n",
+    )
+    .unwrap();
+    let nested = e
+        .nicely(&[
+            "--cpus",
+            "3",
+            "--mem",
+            "900M",
+            "--key",
+            "open-nested-outer",
+            "--",
+            "sh",
+            "open-inner.sh",
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                Path::new(NICELY).parent().unwrap().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(nested.status.success(), "{nested:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&nested.stdout).trim(),
+        "3 600\n3 600\n3"
+    );
 }
 
 #[test]
@@ -2221,6 +2816,178 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
     });
 }
 
+#[test]
+fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_cmem_container_args()
+{
+    // Test machine without fake docker -> container budget is off.
+    let e = Env::new(
+        "cmem-fold",
+        &["--pool", "4", "--mem-budget", "1000", "--reserve", "0"],
+    );
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--container-mem",
+            "300M",
+            "--key",
+            "cmem-fold-1",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s\\n' '{mem}' \"$NICELY_MEM_MB\" \"$NICELY_CONTAINER_ARGS\" > out.tmp && mv out.tmp out; exec ./hold",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("out"));
+
+    // Client sees only its own memory share (100 MB), while non-slice NICELY_CONTAINER_ARGS
+    // (Env::nicely sets NICELY_CGROUP=0) carries cap_mb(300) = max(450, 300 + 256) = 556m.
+    let line = e.read("out");
+    let parts: Vec<&str> = line.split('|').collect();
+    assert_eq!(parts.len(), 3, "unexpected output: {line:?}");
+    assert_eq!(parts[0], "100", "{line}");
+    assert_eq!(parts[1], "100", "{line}");
+    extract_task_id(
+        parts[2],
+        "--memory=556m --memory-swap=556m --label=nicely.task=",
+    );
+
+    // Server shows the combined host reservation (100 + 300 = 400 MB) and no VM container budget.
+    let snap = status_json(&e);
+    assert!(snap.get("container_budget_mb").is_none(), "{snap}");
+    assert_eq!(snap["mem_reserved_mb"], 400, "{snap}");
+
+    // A second task needing 400M + 300M = 700M exceeds the remaining 600M host budget and queues
+    // on `mem` until the first finishes.
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "400M",
+            "--container-mem",
+            "300M",
+            "--key",
+            "cmem-fold-2",
+            "--",
+            "true",
+        ])
+        .spawn()
+        .unwrap();
+    let q = until_listed(&e, "queue", "cmem-fold-2");
+    assert_eq!(q["blocked"], "mem", "{q}");
+
+    e.go("go");
+    assert!(finish(first).success());
+    assert!(finish(second).success());
+
+    // Non-sliced watchdog caps only the client's own process tree (containers get their own cap via
+    // NICELY_CONTAINER_ARGS): `--mem 100M --container-mem 500M` enforces cap_mb(100) = 356 MB on
+    // the client (not cap_mb(600) = 900 MB).
+    let oom_out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "100M",
+            "--container-mem",
+            "500M",
+            "--key",
+            "cmem-client-cap-oom",
+            "--",
+            "python3",
+            "-c",
+            &hog(450, 10.0),
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&oom_out.stderr);
+    assert!(!oom_out.status.success(), "{err}");
+    assert!(
+        err.contains("nicely: killed, exceeded memory grant 100 MB (cap 356 MB"),
+        "{err}"
+    );
+}
+
+#[test]
+fn non_sliced_run_with_folded_container_mem_keeps_full_client_peak_in_history() {
+    // Non-sliced run (NICELY_CGROUP=0) without a VM container budget: the process-tree peak is
+    // client-only, so history keeps it in full and never subtracts --container-mem.
+    let e = Env::new(
+        "cmem-hist",
+        &["--pool", "4", "--mem-budget", "2000", "--reserve", "0"],
+    );
+    let client_mb = 80u32;
+    // Allocates and exits at once, between two of the wrapper's samples: the recorded peak must
+    // not depend on a sample landing while the client holds its memory.
+    let script = format!(
+        "exec python3 -c \"b = bytearray({client_mb} << 20); b[::4096] = b'x' * len(b[::4096])\""
+    );
+    let first = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "200M",
+            "--key",
+            "cmem-client-peak",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ])
+        .spawn()
+        .unwrap();
+    assert!(finish(first).success());
+
+    let line = history(&e, "cmem-client-peak").pop().unwrap();
+    let recorded_mb: u64 = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no peak MB in {line:?}"));
+    assert!(
+        recorded_mb >= u64::from(client_mb) * 8 / 10,
+        "expected full client peak (~{client_mb} MB) in history, got {recorded_mb} MB ({line:?})"
+    );
+
+    // Next run with the same key and only --container-mem 200M must ask for ~client_mb * 1.25
+    // for the client (not 0 from subtracting 200M), and reserve client + 200M on the host.
+    let second = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--container-mem",
+            "200M",
+            "--key",
+            "cmem-client-peak",
+            "--",
+            "sh",
+            "-c",
+            "echo '{mem}' > mem2.tmp && mv mem2.tmp mem2; exec ./hold go-2",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("mem2"));
+    let granted_client_mb: u64 = e.read("mem2").parse().unwrap();
+    let expected_min = (u64::from(client_mb) * 8 / 10) * 125 / 100;
+    assert!(
+        granted_client_mb >= expected_min,
+        "next run must charge ~{client_mb}*1.25 MB for the client, got {granted_client_mb} MB"
+    );
+    let snap = status_json(&e);
+    assert_eq!(
+        snap["mem_reserved_mb"].as_u64(),
+        Some(granted_client_mb + 200),
+        "host reservation must be client ({granted_client_mb}) + container (200): {snap}"
+    );
+    e.go("go-2");
+    assert!(finish(second).success());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_peak_in_events() {
@@ -2330,6 +3097,163 @@ fn sliced_run_with_folded_container_mem_records_scope_peak_in_history_and_slice_
     assert!(
         cmb_mb >= 50,
         "expected positive observed container peak for 160 MB sibling, got {cmb_mb} MB ({line:?})"
+    );
+}
+
+#[test]
+fn container_mem_relearns_client_only_history_without_double_counting_prior_runs() {
+    let e = Env::with_machine(
+        "cmem-relearn",
+        &["--pool", "4", "--mem-budget", "20000", "--reserve", "0"],
+        "cpus=8,mem_avail=24000",
+    );
+    let key = "cmem-relearn";
+
+    // Each history line is `workers peak_mb dur_ms cpu_ms peak_mc` plus optional trailing tokens.
+    // A line without `client_only` records the whole task's peak (containers included). A line
+    // ending in `client_only` records only the wrapped command's own memory without its containers.
+    // Create the history file for `key`, then seed it with a 5354 MB line without `client_only`.
+    assert!(
+        e.nicely(&["--cpus", "1", "--key", key, "--", "true"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let hist_path = history_file(&e, key);
+    let prior_line = "1 5354 12000 18000 2400";
+    fs::write(&hist_path, format!("{prior_line}\n")).unwrap();
+
+    // First `--container-mem` run on this key ignores the 5354 MB entry (which has no
+    // `client_only` token). The declared 300 MB sets the command's memory instead of
+    // ceil(5354 * 1.25) = 6693 MB, and the server adds 8704 MB on top. Duration learning still
+    // uses the prior run.
+    let first_cmem = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "300M",
+            "--container-mem",
+            "8704M",
+            "--key",
+            key,
+            "--",
+            "sh",
+            "-c",
+            "echo '{mem}' > mem-first.tmp && mv mem-first.tmp mem-first; exec ./hold go-first",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("mem-first"));
+    let first_client_mb: u64 = e.read("mem-first").parse().unwrap();
+    assert_eq!(
+        first_client_mb, 300,
+        "first --container-mem run must use declared memory, not a prior line without client_only"
+    );
+    let snap = status_json(&e);
+    assert_eq!(
+        snap["mem_reserved_mb"].as_u64(),
+        Some(300 + 8704),
+        "host reservation must be declared memory (300) + container memory (8704): {snap}"
+    );
+    let want_est_ms: u64 = e
+        .read("server.jsonl")
+        .lines()
+        .rfind(|l| l.contains("\"ev\":\"want\""))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v["est_ms"].as_u64())
+        .unwrap_or(0);
+    assert_eq!(
+        want_est_ms, 12000,
+        "duration learning must still use prior runs without client_only"
+    );
+    e.go("go-first");
+    assert!(finish(first_cmem).success());
+
+    // The completed `--container-mem` run must append a history line ending in `client_only`.
+    let lines = history(&e, key);
+    assert_eq!(lines.len(), 2, "history: {lines:?}");
+    assert!(
+        lines[1]
+            .split_whitespace()
+            .skip(5)
+            .any(|t| t == "client_only"),
+        "expected `client_only` token on --container-mem history line, got {:?}",
+        lines[1]
+    );
+
+    // Seed both a 5354 MB entry without `client_only` and a 420 MB entry ending in `client_only`.
+    fs::write(
+        &hist_path,
+        format!("{prior_line}\n1 420 12000 18000 2400 client_only\n"),
+    )
+    .unwrap();
+
+    // Next `--container-mem` run sizes only from the 420 MB `client_only` entry:
+    // ceil(420 * 1.25) = 525 MB.
+    let second_cmem = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "300M",
+            "--container-mem",
+            "8704M",
+            "--key",
+            key,
+            "--",
+            "sh",
+            "-c",
+            "echo '{mem}' > mem-second.tmp && mv mem-second.tmp mem-second; exec ./hold go-second",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("mem-second"));
+    let second_client_mb: u64 = e.read("mem-second").parse().unwrap();
+    assert_eq!(
+        second_client_mb, 525,
+        "subsequent --container-mem run must size from client_only history"
+    );
+    let snap = status_json(&e);
+    assert_eq!(
+        snap["mem_reserved_mb"].as_u64(),
+        Some(525 + 8704),
+        "host reservation must be learned memory (525) + container memory (8704): {snap}"
+    );
+    e.go("go-second");
+    assert!(finish(second_cmem).success());
+
+    // A non-`--container-mem` run on the same key ignores `client_only` entries and uses the
+    // 5354 MB entry (ceil(5354 * 1.25) = 6693 MB) so containers are not under-booked.
+    let no_cmem = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "300M",
+            "--key",
+            key,
+            "--",
+            "sh",
+            "-c",
+            "echo '{mem}' > mem-nocmem.tmp && mv mem-nocmem.tmp mem-nocmem; exec ./hold go-nocmem",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("mem-nocmem"));
+    let nocmem_mb: u64 = e.read("mem-nocmem").parse().unwrap();
+    assert_eq!(
+        nocmem_mb, 6693,
+        "non-`--container-mem` run must ignore client_only entries and use container-inclusive history"
+    );
+    e.go("go-nocmem");
+    assert!(finish(no_cmem).success());
+    let lines = history(&e, key);
+    assert!(
+        lines
+            .last()
+            .is_some_and(|l| !l.split_whitespace().skip(5).any(|t| t == "client_only")),
+        "expected non-`--container-mem` history line to omit `client_only`, got {lines:?}"
     );
 }
 
@@ -2525,6 +3449,42 @@ fn oversize_grace_env_var_drains_and_reports_draining_in_status() {
 }
 
 #[test]
+fn non_scoped_wrapper_bounds_client_cap_and_container_args_by_ceiling() {
+    // Ceiling 2000 MB, budget 1500 MB. Asking 1800 MB gives cap_mb(1800) = 2700 MB (> 2000 MB).
+    // Even without systemd-run scoping (NICELY_CGROUP=0), the client cap and NICELY_CONTAINER_ARGS
+    // must be bounded by the 2000 MB ceiling, never 2700 MB.
+    let e = Env::with_machine(
+        "ceil-unscoped",
+        &["--pool", "4", "--mem-budget", "1500", "--reserve", "0"],
+        "cpus=4,mem_avail=1000,mem_ceiling=2000",
+    );
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--mem",
+            "1800M",
+            "--",
+            "sh",
+            "-c",
+            "printf 'CARGS=%s\\n' \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .env("NICELY_CGROUP", "0")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected task between budget and ceiling to run alone; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("--memory=2000m --memory-swap=2000m"),
+        "unscoped NICELY_CONTAINER_ARGS must bound cap_mb(1800)=2700m by ceiling 2000m: {stdout:?}"
+    );
+}
+
+#[test]
 fn non_sliced_wrapper_bounds_container_mem_cap_by_ceiling() {
     // Ceiling 8000 MB, budget 6000 MB. Asking --container-mem 6500M gives cap_mb(6500) = 9750 MB
     // (> 8000 MB ceiling). Without a slice (NICELY_CGROUP=0), NICELY_CONTAINER_ARGS --memory must
@@ -2558,6 +3518,102 @@ fn non_sliced_wrapper_bounds_container_mem_cap_by_ceiling() {
         stdout.contains("--memory=8000m --memory-swap=8000m"),
         "non-sliced NICELY_CONTAINER_ARGS must bound cap_mb(6500)=9750m by ceiling 8000m: {stdout:?}"
     );
+}
+
+#[test]
+fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_container_args() {
+    let e = Env::with_machine(
+        "cmempw-widths",
+        &["--pool", "8", "--mem-budget", "20000", "--reserve", "0"],
+        "cpus=8,mem_avail=24000",
+    );
+
+    // Idle 8-CPU pool: granted w=8 -> client 200M, C(8) = 400 + 500*8 = 4400M, host = 4600M.
+    // Non-sliced NICELY_CONTAINER_ARGS cap is cap_mb(4400) = 6600m.
+    let wide = e
+        .nicely(&[
+            "--cpus",
+            "1..8",
+            "--mem",
+            "200M",
+            "--container-mem",
+            "400M",
+            "--container-mem-per-worker",
+            "500M",
+            "--key",
+            "cmempw-w8",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > out8.tmp && mv out8.tmp out8; exec ./hold go8",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("out8"));
+    let out8 = e.read("out8");
+    let parts8: Vec<&str> = out8.split('|').collect();
+    assert_eq!(parts8[0], "8", "{out8}");
+    assert_eq!(parts8[1], "200", "{out8}");
+    let wide_id = extract_task_id(
+        parts8[2],
+        "--memory=6600m --memory-swap=6600m --label=nicely.task=",
+    );
+    let snap8 = status_json(&e);
+    assert_eq!(snap8["mem_reserved_mb"], 4600, "{snap8}");
+    e.go("go8");
+    assert!(finish(wide).success());
+
+    // Hold 4 CPUs with another task (no mem) so the same command is granted w=4:
+    // client 200M, C(4) = 400 + 500*4 = 2400M, host = 2600M, cap_mb(2400) = 3600m.
+    let blocker = e
+        .nicely(&[
+            "--cpus",
+            "4",
+            "--key",
+            "cmempw-blk",
+            "--",
+            "./hold",
+            "goblk",
+        ])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "cmempw-blk");
+
+    let narrow = e
+        .nicely(&[
+            "--cpus",
+            "1..8",
+            "--mem",
+            "200M",
+            "--container-mem",
+            "400M",
+            "--container-mem-per-worker",
+            "500M",
+            "--key",
+            "cmempw-w4",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > out4.tmp && mv out4.tmp out4; exec ./hold go4",
+        ])
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("out4"));
+    let out4 = e.read("out4");
+    let parts4: Vec<&str> = out4.split('|').collect();
+    assert_eq!(parts4[0], "4", "{out4}");
+    assert_eq!(parts4[1], "200", "{out4}");
+    let narrow_id = extract_task_id(
+        parts4[2],
+        "--memory=3600m --memory-swap=3600m --label=nicely.task=",
+    );
+    assert_ne!(narrow_id, wide_id);
+    let snap4 = status_json(&e);
+    assert_eq!(snap4["mem_reserved_mb"], 2600, "{snap4}");
+    e.go("go4");
+    e.go("goblk");
+    assert!(finish(narrow).success());
+    assert!(finish(blocker).success());
 }
 
 #[test]
