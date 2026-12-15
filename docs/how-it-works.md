@@ -192,17 +192,22 @@ without its containers, a **marked** entry is a history line carrying the `clien
   - **Undeclared memory (neither `--mem` nor `--mem-per-worker`, `≥ 0.9.2`):** for **ranged** tasks
     (`lo < hi`), runs the same per-width upper-envelope fit (`F + p·w`, `F ≥ 0`, `p ≥ 0`, times
     `1.25`) once clean evidence runs span at least **2×** in width (`widest ≥ 2 × narrowest`, which
-    also requires at least two distinct widths). Fixed-width undeclared tasks (`--cpus N`,
-    `lo == hi`), rings with fewer than two distinct clean widths, and spans under `2×` all fall back
-    to flat `max(peak) × 1.25`. Because the wire protocol and server evaluate a single integer line
-    `F + p·w`, the undeclared fit anchors at `(W, max(flat, ceil(fit(W))))` (where `W` is the widest
-    clean evidence width) with the steepest integer slope `p ≤ floor(p_fit)` that clears every
+    also requires at least two distinct widths). The history file keeps the last such fit (a `fit`
+    line), so once the narrow run ages out of the 10-run ring the task keeps that fit until a run
+    in the ring peaks above it at its own width. A ring that spans `2×` again refits only from
+    runs at least as wide: while the kept fit holds, a kept fit built from wider runs beats a
+    narrower ring fit (a w29 fit outlasts a ring of w1 and w3 runs). Fixed-width undeclared tasks (`--cpus N`,
+    `lo == hi`), rings with fewer than two distinct clean widths, and spans under `2×` with no kept
+    fit all fall back to flat `max(peak) × 1.25`. Because the wire protocol and server evaluate a single integer line
+    `F + p·w`, the undeclared fit anchors at `(W, max(flat, ceil(fit(W))))` (where `W` is the wider of
+    the kept fit's widest width and the ring's widest clean width) with the steepest integer slope `p ≤ floor(p_fit)` that clears every
     active floor run at `w_r < W` (`w_r ≤ hi`). That honours per-run floors, keeps bookings at
     `w ≥ W` at or above the flat figure, and caps extrapolation past `W` at
     `max(flat, fit(W)) + p_fit·(w − W)`. When `p > 0` and `2·W < hi`, the wrapper also sends an
     additive booking ceiling (`mem_cap_mb = F + p·(2·W)`) so the slope continues only up to `2·W`
     and holds flat beyond `2·W`: the fit is trusted only when evidence spans `≥ 2×`, so it is
-    extended by one more doubling, and beyond that the next wider run updates `W`. Auto-fitting a
+    extended by one more doubling, and beyond that the next wider run updates `W` (the kept fit's
+    widest width counts even after its run leaves the ring). Auto-fitting a
     per-worker term (or sending `mem_cap_mb`) never turns on a hard memory cap
     (`client_mem_declared` is computed from the user's flags before sizing).
 - **Hard invariant and extrapolation:** At every width `w` up to the declared ceiling (`1..=hi`),
