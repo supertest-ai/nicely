@@ -1563,9 +1563,10 @@ fn a_waiting_wrapper_says_where_it_is_in_line_and_when_it_expects_to_start() {
     let (tb, b) = waiter("app:b", "1");
     until_listed(&e, "queue", "app:b");
     // Both have said where they stand before the holder ends, and `a` has waited long enough
-    // (8 s, 4 intervals) for throttling to show: the server tells it where it stands each second.
+    // (6 s, 3 intervals: at most 4 lines throttled, about 6 not) for throttling to show: the
+    // server tells it where it stands each second.
     until("a wait line from each", || {
-        (ta.elapsed() >= Duration::from_secs(8)
+        (ta.elapsed() >= Duration::from_secs(6)
             && !lines("app:a", "nicely: waiting").is_empty()
             && lines("app:b", "nicely: waiting")
                 .iter()
