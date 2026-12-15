@@ -157,8 +157,10 @@ width**:
   flat `ceil(max(peak_mb) × 1.25)`.
 - **Kept fit:** The history file keeps the last `2×`-span fit, so the slope survives the narrow run
   ageing out of the window. It is dropped once a run in the window peaks above it at its own width.
+  While it holds, a kept fit built from wider runs beats the window's own `2×` fit from narrower
+  runs (a w29 fit outlasts a window of w1 and w3 runs).
 - **Upper-envelope fit:** Fits `F + p·w` (`F ≥ 0`, `p ≥ 0`) with `1.25×` headroom, anchored at
-  `(W, max(flat, ceil(fit(W))))` where `W` is the widest clean evidence width, using the steepest
+  `(W, max(flat, ceil(fit(W))))` where `W` is the wider of the kept fit's widest width and the window's widest clean width, using the steepest
   integer slope `p ≤ floor(p_fit)` that still clears every active floor run at `w_r < W`
   (`w_r ≤ hi`).
 - **Extrapolation cap (`2·W`):** When `p > 0` and `2·W < hi`, the wrapper sends

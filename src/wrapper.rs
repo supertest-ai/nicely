@@ -3768,9 +3768,8 @@ pub(crate) mod history {
         )
     }
 
-    /// Appends `run`, keeps the last [`KEEP`] runs, and keeps the ring's 2x-span fit, or the fit
-    /// kept before while no run in the ring peaks above it and it was built from wider runs (or the
-    /// ring has no such fit).
+    /// Appends `run`, keeps the last [`KEEP`] runs, and writes the fit chosen by [`wider_fit`] as a
+    /// `fit` line.
     pub fn record_to(path: &std::path::Path, run: Run) {
         let mut h = load_from(path);
         h.push(run);
