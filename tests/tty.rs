@@ -2293,7 +2293,11 @@ fn stopped_teardown_does_not_feed_memory_fit_or_duration_history() {
     let hist_path = hist_files[0].clone();
     let hist_before = fs::read_to_string(&hist_path).unwrap();
     assert_eq!(
-        hist_before.lines().count(),
+        // Run lines only: the w1..w2 span also keeps a `fit` line.
+        hist_before
+            .lines()
+            .filter(|l| !l.starts_with("fit "))
+            .count(),
         2,
         "expected 2 recorded runs before stopped run:\n{hist_before}"
     );
