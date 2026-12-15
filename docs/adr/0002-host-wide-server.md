@@ -231,6 +231,11 @@ server's kill handle or the grant journal (section 8).
   journal and shared history below), moves to `StateDirectory=nicely`. The server takes the
   directory from `$STATE_DIRECTORY` (systemd.exec(5)), else the FHS `/var/lib/nicely`, and never
   uses an XDG path in system mode. Every event carries the uid.
+- **Members of group `nicely` may read the record.** The directory is `0750` and the server
+  writes the event and input files `0640`, whatever the service's umask. Nothing in it is
+  group- or world-writable. The threat model is cooperative colleagues (section 3), and status
+  already shows every user's tasks to the group; developers' `nicely report`, `nicely bench` and
+  the wrapper's load probe need to read the record.
 - In system mode, the server deletes monthly event files older than 90 days when it starts. The
   record ties task keys and timings to a person, and a developer can't delete the service user's
   files.
@@ -376,9 +381,8 @@ nicely ships the mechanism. The host's configuration management provides:
 - **Service:** `nicely.service`, a system unit:
   - `User=nicely` and `Group=nicely`, with no capabilities;
   - `RuntimeDirectory=nicely` with `RuntimeDirectoryMode=0750`;
-  - `StateDirectory=nicely` with `StateDirectoryMode=0700`. Developers are in group `nicely`, and
-    the event files and journal are tied to people. Grant a local collector access explicitly if
-    one needs it;
+  - `StateDirectory=nicely` with `StateDirectoryMode=0750`. Members of group `nicely` may read
+    the event record (section 7);
   - `RuntimeDirectoryPreserve=restart`;
   - `ExecStart=<versioned path>/nicely serve --supervised --status-http 127.0.0.1:9448 <serve args>`,
     with each version at its own path (section 12);

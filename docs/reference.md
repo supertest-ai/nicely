@@ -88,8 +88,9 @@ event record and replay input log go to the unit's `StateDirectory=` (`$STATE_DI
 `/var/lib/nicely`), and its jobserver FIFOs to
 its `RuntimeDirectory=` (`$RUNTIME_DIRECTORY`, else the socket's directory). It writes no legacy
 `server.json`. Clients (`nicely report`, `nicely bench`, a wrapper's load probe) look for the record
-in `/var/lib/nicely`, so the unit should name `StateDirectory=nicely`. They can read it only if the
-host grants them access: the documented unit keeps it `0700`. A system config without an
+in `/var/lib/nicely`, so the unit should name `StateDirectory=nicely`. Members of the group can
+read it: the documented unit makes the directory `0750`, and the server writes the event and input
+files `0640` whatever its umask. A system config without an
 absolute `socket`, or one that can't be read, is warned about and ignored.
 
 **Daemon telemetry cgroups (`daemon_cgroups`, Linux only):**
@@ -786,7 +787,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients by a per-user server; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
 | `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and jobserver FIFOs. Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
-| `$STATE_DIRECTORY`, else `/var/lib/nicely/` | System mode: the server's `events-YYYY-MM.jsonl` (deleted after 90 days) and `inputs-*.jsonl`, in place of `$XDG_STATE_HOME/nicely/`. Clients look in `/var/lib/nicely/`. |
+| `$STATE_DIRECTORY`, else `/var/lib/nicely/` (`0750`, files `0640`) | System mode: the server's `events-YYYY-MM.jsonl` (deleted after 90 days) and `inputs-*.jsonl`, in place of `$XDG_STATE_HOME/nicely/`. Clients look in `/var/lib/nicely/`. |
 | `$RUNTIME_DIRECTORY`, else the socket's directory (`0750`) | System mode: the server's jobserver FIFOs; the socket, its identity and its lock are where `/etc/nicely/config.toml` puts the socket. |
 
 For optional telemetry-only history tokens and all local-only `task` event fields, see
