@@ -525,10 +525,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             }
             Ok(s) => break Ok(s),
             Err(e) if nested || supervised => break Err(e),
-            Err(_) => match autostart(&target, handed.is_some(), required_ver) {
+            Err(_) => match autostart(&target, handed.as_deref(), required_ver) {
                 AutostartOutcome::Connected(s) => break Ok(s),
                 AutostartOutcome::HandOff(rc) => return rc,
-                AutostartOutcome::Retry => continue,
+                AutostartOutcome::Retry => {
+                    handed = None;
+                    continue;
+                }
                 AutostartOutcome::Failed(e) => break Err(e),
             },
         }
@@ -616,7 +619,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                         eprintln!(
                             "nicely: the server went away while this task waited; asking again"
                         );
-                        s = match reconnect(&target, supervised, handed.is_some(), required_ver) {
+                        s = match reconnect(&target, supervised, handed.as_deref(), required_ver) {
                             Ok(s) => s,
                             Err(rc) => return rc,
                         };
@@ -1737,20 +1740,22 @@ fn spawn_and_wait(
 /// Starts a server via [`start_server`] when none is listening.
 ///
 /// If another binary won the race and now serves the socket, this wrapper normally hands off to
-/// it. Two cases skip hand-off: if `handed` is true, we already handed off once and connect
-/// directly to avoid a loop; if the winning server is older than `required_ver`, we return
-/// [`AutostartOutcome::Retry`] so the caller goes back through [`hand_off`] to wait, replace, or
-/// refuse.
+/// it. A request already handed off (`handed`, its `NICELY_HANDOFF` value) connects as it is
+/// unless that server has changed version since ([`server_to_hand_to`]). When it has, or when
+/// the winning server is older than `required_ver`, we return [`AutostartOutcome::Retry`] so the
+/// caller goes back through [`hand_off`] to hand off, wait, replace, or refuse.
 fn autostart(
     sock: &Path,
-    handed: bool,
+    handed: Option<&str>,
     required_ver: Option<handoff::MinServerVersion>,
 ) -> AutostartOutcome {
-    match start_server(sock, !handed) {
+    match start_server(sock, handed.is_none()) {
         Ok(s) => {
-            if !handed && let Some(id) = other_server(sock) {
+            if let Some(id) = server_to_hand_to(sock, handed) {
                 drop(s);
-                if handoff::incompatible_flag(required_ver, &id.version).is_some() {
+                if handed.is_some()
+                    || handoff::incompatible_flag(required_ver, &id.version).is_some()
+                {
                     return AutostartOutcome::Retry;
                 }
                 return AutostartOutcome::HandOff(exec_server_binary(&id));
@@ -2600,7 +2605,7 @@ const REQUEUES: usize = 3;
 fn reconnect(
     sock: &Path,
     supervised: bool,
-    handed: bool,
+    handed: Option<&str>,
     required_ver: Option<handoff::MinServerVersion>,
 ) -> Result<UnixStream, i32> {
     let mut wait_first = true;
