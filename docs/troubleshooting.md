@@ -39,8 +39,7 @@ whether another live executable is serving the socket:
      `nicely run` hands off the same way.
    - **Flag newer than the older server:** Some task-wrapper flags require a minimum server version:
      `--off-cpus` needs `0.8.6`, `--unmeasured` needs `0.8.9`, `--container-mem` needs `0.8.14`,
-     `--container-mem-per-worker` needs `0.8.21`, `--provisional` needs `0.8.24`, and
-     `--probe-json` needs `0.8.24`.
+     and `--container-mem-per-worker` needs `0.8.21`.
      If the running server is older than that version (or its version cannot be parsed), the wrapper
      **never hands off**, because the old binary would reject the flag with exit `64`. Instead, it
      prints a waiting notice to stderr:

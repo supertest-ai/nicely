@@ -319,18 +319,6 @@ grants whole worker counts (`{cpus}`):
 - Under **`--charge-rule whole`** (`v0_whole`), every granted worker always charges `1000 mc`,
   matching v0.5.0 accounting.
 
-### Provisional declarations and one-run advisory probe
-
-On a governed host (unless `--unmeasured` is set), `--provisional` keeps any explicit sizing flags
-and has the wrapper apply conservative defaults for omitted dimensions: `--cpus 1..2` whenever
-`--cpus` is omitted (regardless of whether history exists), and `512 MB` uncapped fixed memory when
-neither `--mem` nor `--mem-per-worker` is declared and no history estimate applies. At exit,
-governed `--provisional` runs and undeclared history-less named keys print one advisory sizing line
-(or JSON with `--probe-json` / `NICELY_PROBE_JSON=1`) to stderr unless `NICELY_PROBE=0` is set. See
-[Sizing Tasks — Using `--provisional` and reading the probe](sizing.md#using---provisional-and-reading-the-probe)
-for workflow guidance and [One-run advisory probe](reference.md#one-run-advisory-probe) for trigger
-rules, formulas, and schemas.
-
 ## 3. Scheduling policies
 
 Leaf tasks (`nicely [flags] -- CMD`) and top-level jobserver leases (`nicely run -n N -- CMD`) share

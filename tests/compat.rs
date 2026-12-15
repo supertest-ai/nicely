@@ -196,28 +196,6 @@ const CORPUS: &[(&[&str], &[&str], Expected)] = &[
         &["echo", "{cpus}", "{mem}"],
         Stdout("3 600"),
     ),
-    (
-        &["--provisional"],
-        &["echo", "{cpus}", "{workers}", "{mem}"],
-        Stdout("1 1 0"),
-    ),
-    (
-        &[
-            "--provisional",
-            "--provisional",
-            "--cpus",
-            "1..4",
-            "--mem",
-            "1G",
-        ],
-        &["echo", "{cpus}", "{workers}", "{mem}"],
-        Stdout("4 4 1024"),
-    ),
-    (
-        &["--provisional", "--probe-json", "--probe-json"],
-        &["echo", "{cpus}", "{workers}", "{mem}"],
-        Stdout("1 1 0"),
-    ),
 ];
 
 #[test]
@@ -434,6 +412,8 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         &["run", "-n", "0", "--", "echo"],
         &["run", "-n", "2", "echo"],
         &["serve", "--pool", "bogus"],
+        &["--provisional", "--", "echo"],
+        &["--probe-json", "--", "echo"],
         &["replay", "/unused", "--charge-rule", "bogus"],
         &["--container-mem", "bogus", "--", "echo"],
         &["--container-mem-per-worker", "bogus", "--", "echo"],

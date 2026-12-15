@@ -18,7 +18,6 @@ mod fold;
 mod identity;
 mod machine;
 mod pool;
-mod probe;
 mod report;
 mod runtime;
 #[cfg(test)]

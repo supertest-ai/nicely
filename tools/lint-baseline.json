@@ -10,7 +10,7 @@
   "src/engine/world/leases.rs::begin_close_lease": [68],
   "src/main.rs::main": [42],
   "src/runtime/mod.rs::serve": [34],
-  "src/wrapper.rs::main": [72]
+  "src/wrapper.rs::main": [65]
  },
  "files": {
   "src/bench.rs": [1424],
@@ -18,12 +18,12 @@
   "src/engine/schedule.rs": [1605],
   "src/engine/schedule/policies.rs": [847],
   "src/engine/world.rs": [2076],
-  "src/main.rs": [1051],
+  "src/main.rs": [1050],
   "src/runtime/mod.rs": [919],
   "src/runtime/replay.rs": [802],
   "src/runtime/sampler.rs": [1902],
   "src/top.rs": [1940],
-  "src/wrapper.rs": [3160]
+  "src/wrapper.rs": [3076]
  },
  "too_many_lines": {
   "src/bench.rs::analyze": [223],
@@ -48,7 +48,6 @@
   "src/main.rs::main": [352],
   "src/main.rs::run": [114],
   "src/pool.rs::decide_fifo": [127],
-  "src/probe.rs::evaluate": [153],
   "src/runtime/mod.rs::serve": [512],
   "src/runtime/replay.rs::convert_events_jsonl_to_trace": [421],
   "src/runtime/sampler.rs::sample": [143, 105],
@@ -58,7 +57,7 @@
   "src/top.rs::running_table": [220],
   "src/top.rs::section": [109],
   "src/top.rs::title_line": [117],
-  "src/wrapper.rs::main": [763],
+  "src/wrapper.rs::main": [693],
   "src/wrapper.rs::nested": [201],
   "src/wrapper.rs::size_memory": [124]
  }

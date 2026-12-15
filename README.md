@@ -333,7 +333,7 @@ flowchart LR
 
 | Guide | What you will find |
 |---|---|
-| [Sizing Tasks](docs/sizing.md) | Ordered workflow for task authors: day-one leaf wrapping and `--provisional`, letting history size tasks, when to declare memory, when to run `nicely bench`, picking CPU knees, refining from telemetry, and container/build caveats. |
+| [Sizing Tasks](docs/sizing.md) | Ordered workflow for task authors: day-one leaf wrapping, letting history size tasks, when to declare memory, when to run `nicely bench`, picking CPU knees, refining from telemetry, and container/build caveats. |
 | [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely bench`/`top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
 | [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
 | [Governing Containers](docs/containers.md) | Client integration guide for container workloads: Linux task slices, `NICELY_CONTAINER_ARGS` and `NICELY_CGROUP_PARENT`, `--container-mem` / `--container-mem-per-worker`, macOS Docker VM budgets, platform enforcement, known gaps, and sizing. |
@@ -347,7 +347,7 @@ flowchart LR
 
 - **Task syntax compatibility.** The task-side syntax (`--cpus`, `--off-cpus`,
   `--mem-per-worker`, `--mem`, `--container-mem`, `--container-mem-per-worker`, `--class`, `--key`,
-  `--unmeasured`, `--provisional`, `--probe-json`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
+  `--unmeasured`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
   not yet frozen: until a declared stabilisation point, a release may break a line when needed to
   get the API right (listed under **Breaking** in the release notes with the first enforcing
   version). After stabilisation, the syntax is additive-only. See
