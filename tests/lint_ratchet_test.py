@@ -70,10 +70,17 @@ class ProductionLines(unittest.TestCase):
         self.assertEqual(test_mods, set())
 
     def test_test_only_module_files_are_named(self):
-        src = "mod engine;\n#[cfg(test)]\nmod sim;\n#[cfg(test)]\nmod tests;\n"
+        src = "\n".join([
+            "mod engine;",
+            "#[cfg(test)]",
+            "mod sim;",
+            "#[cfg(test)]",
+            "#[path = \"main_tests.rs\"]",
+            "pub(crate) mod tests;",
+        ])
         lines, test_mods = lr.count(src)
         self.assertEqual(lines, 1)
-        self.assertEqual(test_mods, {"sim", "tests"})
+        self.assertEqual(test_mods, {"sim", "main_tests.rs"})
 
 
 class Offenders(unittest.TestCase):

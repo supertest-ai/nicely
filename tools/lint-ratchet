@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Fail if production code gets a new oversized function or file, or a listed one changes size.
+
+  tools/lint-ratchet           check against tools/lint-baseline.json
+  tools/lint-ratchet --update  record the current sizes there
+
+Functions: clippy's too_many_lines and cognitive_complexity, thresholds in clippy.toml.
+`cargo clippy --bins` compiles neither #[cfg(test)] code nor tests/, so tests are exempt.
+clippy sees only the code built for its OS, so functions are checked on Linux only.
+Files: production lines (not blank, not comments, not #[cfg(test)] items) over FILE_LIMIT.
+Every entry must match exactly: a new or grown offender fails, and so does one that shrank
+or went away until its entry is lowered, so the list only ever shrinks.
+Stdlib only, and runs on Python 3.9 (macOS's /usr/bin/python3).
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+FILE_LIMIT = 800
+LINTS = ("too_many_lines", "cognitive_complexity")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASELINE = os.path.join(ROOT, "tools", "lint-baseline.json")
+
+
+def count(text):
+    """Production lines in a Rust file, and the files of the test-only modules it declares."""
+    lines, test_mods = 0, set()
+    test_attr, path, skip_indent, in_block = False, None, None, False
+    for ln in text.split("\n"):
+        s = ln.strip()
+        indent = len(ln) - len(ln.lstrip())
+        if in_block:
+            in_block = "*/" not in s
+        elif not s or s.startswith("//"):
+            pass
+        elif s.startswith("/*"):
+            in_block = "*/" not in s
+        elif skip_indent is not None:
+            if indent == skip_indent and (s.startswith("}") or (s.startswith(")") and s.endswith(";"))):
+                skip_indent = None
+        elif s == "#[cfg(test)]":
+            test_attr = True
+        elif test_attr and s.startswith("#["):
+            m = re.match(r'#\[path = "(.+)"\]$', s)
+            path = m.group(1) if m else path
+        elif test_attr:
+            m = re.match(r"(pub(\(.*\))? )?mod (\w+);$", s)
+            if m:
+                test_mods.add(path or m.group(3))
+            elif not s.endswith((";", ",", "}")):
+                skip_indent = indent
+            test_attr, path = False, None
+        else:
+            lines += 1
+    return lines, test_mods
+
+
+def offenders(clippy_json_lines):
+    """{lint: {"file::fn": [sizes, largest first]}} from clippy's JSON messages."""
+    found = {lint: {} for lint in LINTS}
+    for line in clippy_json_lines:
+        msg = json.loads(line).get("message") or {}
+        lint = ((msg.get("code") or {}).get("code") or "").replace("clippy::", "")
+        if lint not in found:
+            continue
+        span = next(s for s in msg["spans"] if s["is_primary"])
+        name = re.search(r"\bfn\s+(\w+)", span["text"][0]["text"]).group(1)
+        value = int(re.search(r"\((\d+)/\d+\)", msg["message"]).group(1))
+        found[lint].setdefault(span["file_name"] + "::" + name, []).append(value)
+    for sizes in found.values():
+        for values in sizes.values():
+            values.sort(reverse=True)
+    return found
+
+
+def compare(what, base, now):
+    """One message per entry whose sizes differ from the baseline."""
+    problems = []
+    for key in sorted(set(base) | set(now)):
+        b, n = base.get(key, []), now.get(key, [])
+        if b == n:
+            continue
+        # shortcut: two same-named functions in one file are matched by size order, so one
+        # growing while the other goes away reads as a shrink; key by impl if that bites.
+        if len(n) > len(b) or any(x > y for x, y in zip(n, b)):
+            problems.append("%s %s is %s, baseline %s: new or grown, split it" % (what, key, n, b))
+        else:
+            problems.append("%s %s is %s, baseline %s: smaller, lower its entry with --update" % (what, key, n, b))
+    return problems
+
+
+def file_sizes():
+    sizes, test_files = {}, set()
+    for d, _, names in os.walk(os.path.join(ROOT, "src")):
+        for f in names:
+            if f.endswith(".rs"):
+                p = os.path.join(d, f)
+                rel = os.path.relpath(p, ROOT)
+                with open(p, encoding="utf-8") as fh:
+                    sizes[rel], mods = count(fh.read())
+                # A module declared in main.rs or mod.rs lives beside it, else under its stem.
+                here = os.path.dirname(rel) if f in ("main.rs", "mod.rs") else rel[:-3]
+                test_files |= {os.path.join(here, m if m.endswith(".rs") else m + ".rs") for m in mods}
+                test_files |= {os.path.join(here, m) + os.sep for m in mods}
+    return {
+        f: [n] for f, n in sizes.items()
+        if n > FILE_LIMIT and f not in test_files and not any(f.startswith(t) for t in test_files)
+    }
+
+
+def main(update):
+    now = {"files": file_sizes()}
+    if sys.platform == "linux":
+        clippy = ["cargo", "clippy", "--bins", "--message-format=json", "--", "-A", "clippy::all"]
+        out = subprocess.run(clippy + [a for lint in LINTS for a in ("-W", "clippy::" + lint)], cwd=ROOT,
+                             stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout
+        now.update(offenders(out.splitlines()))
+    with open(BASELINE, encoding="utf-8") as fh:
+        base = json.load(fh)
+    if update:
+        base.update(now)
+        text = json.dumps(base, indent=1, sort_keys=True)
+        with open(BASELINE, "w", encoding="utf-8") as fh:
+            fh.write(re.sub(r"\[\s+([\d,\s]+?)\s+\]", lambda m: "[" + " ".join(m.group(1).split()) + "]", text) + "\n")
+        return 0
+    problems = []
+    for what in now:
+        problems += compare(what, base.get(what, {}), now[what])
+    for p in problems:
+        print("lint-ratchet: " + p, file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main("--update" in sys.argv[1:]))
