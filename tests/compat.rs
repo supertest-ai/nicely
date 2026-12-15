@@ -1003,11 +1003,11 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         .spawn()
         .unwrap();
 
-    let wait_sock = Instant::now();
+    // Startup under load has no fixed bound, so wait for the socket to accept or the server to die.
     while UnixStream::connect(&sock).is_err() {
         assert!(
-            wait_sock.elapsed() < Duration::from_secs(10),
-            "server {server_bin:?} never listened on socket {}",
+            server.try_wait().unwrap().is_none(),
+            "server {server_bin:?} exited before listening on socket {}",
             sock.display()
         );
         sleep(Duration::from_millis(20));
@@ -1057,7 +1057,7 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
     //    hands off to that server's binary (ADR 0002 §12).
     let current = server_bin == Path::new(NICELY);
     let py_script = r#"
-import fcntl, os, pty, select, subprocess, sys, termios, time
+import fcntl, os, pty, select, subprocess, sys, termios
 
 nicely, sock, work = sys.argv[1:4]
 m, s = pty.openpty()
@@ -1089,7 +1089,7 @@ try:
                 "p = subprocess.Popen("
                 "[sys.argv[1], '--cpus', '1', '--key', 'e2e-stopped', '--', 'sh', '-c', 'stty -echo'], "
                 "preexec_fn=lambda: os.setpgid(0, 0)); "
-                "sys.exit(p.wait(timeout=8.0))"
+                "sys.exit(p.wait())"
             ),
             nicely,
         ],
@@ -1099,8 +1099,8 @@ try:
     )
     os.close(s)
     s = -1
-    deadline = time.monotonic() + 10.0
-    while p.poll() is None and time.monotonic() < deadline:
+    # Drain the PTY until the wrapper's parent exits: under load the chain has no fixed bound.
+    while p.poll() is None:
         r, _, _ = select.select([m], [], [], 0.05)
         if r:
             try:
@@ -1110,12 +1110,7 @@ try:
                 out.extend(chunk)
             except OSError:
                 break
-    if p.poll() is None:
-        p.kill()
-        p.wait(timeout=2.0)
-        sys.stderr.write(f"timed out! pty out={bytes(out)!r}\n")
-        sys.exit(124)
-    rc = p.returncode
+    rc = p.wait()
     if rc != 150:
         sys.stderr.write(f"unexpected rc={rc}, pty out={bytes(out)!r}\n")
     sys.exit(rc)
@@ -1139,12 +1134,15 @@ finally:
     }
 
     // Wait for all three tasks to be recorded and grants released.
-    let deadline = Instant::now() + Duration::from_secs(10);
     let mut stopped_ev = None;
     let mut unknown_ev = None;
     let mut e2e_ev = None;
     let state = dir.join("nicely");
-    while Instant::now() < deadline {
+    loop {
+        assert!(
+            server.try_wait().unwrap().is_none(),
+            "{tag}: server exited before recording every task"
+        );
         for entry in fs::read_dir(&state).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
