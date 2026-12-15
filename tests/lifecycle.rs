@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -839,13 +840,15 @@ fn a_lease_gets_its_tokens_through_the_fifo_its_client_made_and_unlinked() {
     BufReader::new(&s).read_line(&mut reply).unwrap();
     assert_eq!(reply.trim_end(), "GRANT 3");
     assert_eq!(lease::tokens_in(&mut fifo), 2);
-    assert!(
-        fs::read_dir(&e.dir)
-            .unwrap()
-            .flatten()
-            .all(|f| !f.file_name().to_string_lossy().ends_with(".fifo")),
-        "the server makes no FIFO of its own"
-    );
+    // While the lease is live: nothing under the runtime directory, the server's own included.
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    let fifos: Vec<_> = [&e.dir, &rt]
+        .iter()
+        .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_fifo()))
+        .map(|f| f.path())
+        .collect();
+    assert!(fifos.is_empty(), "the server makes no FIFO: {fifos:?}");
 }
 
 #[test]

@@ -1718,6 +1718,27 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
 }
 
 #[test]
+fn a_top_level_nicely_run_unlinks_its_fifo_when_its_command_cannot_start() {
+    let e = Env::new("run-miss", &["--pool", "4", "--mem-budget", "4000"]);
+    let out = Command::new(NICELY)
+        .args(["run", "-n", "2", "--", "./missing"])
+        .env("NICELY_SOCK", e.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &e.dir)
+        .env_remove("NICELY_PARENT")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    let leftover: Vec<_> = fs::read_dir(&rt)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|ent| ent.file_name().to_string_lossy().ends_with(".fifo"))
+        .collect();
+    assert!(leftover.is_empty(), "leftover fifos: {leftover:?}");
+}
+
+#[test]
 fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
     let e = Env::new("priv-miss", &["--pool", "4", "--mem-budget", "4000"]);
     let out = e
