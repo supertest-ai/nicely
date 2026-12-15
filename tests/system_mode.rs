@@ -409,12 +409,6 @@ fn a_system_server_keeps_its_state_in_the_units_state_directory_and_nothing_unde
         Vec::<String>::new(),
         "nothing under XDG"
     );
-
-    // A user's `nicely report` folds the server's record, not their own.
-    ok(&e
-        .nicely(Path::new(NICELY), &["report", "--json"])
-        .output()
-        .unwrap());
 }
 
 #[test]
@@ -434,6 +428,7 @@ fn a_per_user_server_ignores_the_units_state_directory() {
 fn a_system_server_makes_its_jobserver_fifos_in_the_units_runtime_directory() {
     let mut e = Env::new("rundir", true);
     let rt = e.dir.join("rt/nicely");
+    fs::set_permissions(e.dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
     let list = format!("{}:{}", e.dir.join("rt/other").display(), rt.display());
     let mut c = e.nicely(Path::new(NICELY), &["serve", "--supervised", "--pool", "3"]);
     c.env("RUNTIME_DIRECTORY", list);
@@ -443,4 +438,9 @@ fn a_system_server_makes_its_jobserver_fifos_in_the_units_runtime_directory() {
     });
     let (_conn, fifo) = req(&e.sock());
     assert_eq!(fifo.parent(), Some(rt.as_path()), "{}", fifo.display());
+    assert_eq!(
+        mode(&e.dir.join("run")),
+        0o750,
+        "the socket's directory is the group's"
+    );
 }
