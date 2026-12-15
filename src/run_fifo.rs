@@ -26,7 +26,8 @@ fn lock_of(fifo: &Path) -> PathBuf {
 
 /// Removes the FIFOs (`r<pid>.fifo`) in `dir` of runs that are gone, and every lock file no one
 /// holds. A FIFO goes only while the sweep holds its lock, and only if nothing has it open to read:
-/// a make the run left running, or an older run that takes no lock, could still use it.
+/// a make the run left running could still use it. One with no lock file is an older run's, which
+/// may be between its `mkfifo` and its `open`: it stays.
 fn sweep(dir: &Path) {
     let fifos: std::collections::BTreeSet<String> = std::fs::read_dir(dir)
         .into_iter()
@@ -42,15 +43,7 @@ fn sweep(dir: &Path) {
         .collect();
     for name in fifos {
         let fifo = dir.join(name);
-        let lock = lock_of(&fifo);
-        // An older run makes no lock file: hold one of our own while we decide.
-        let _ = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock);
-        let Ok(Some(_held)) = SliceLock::try_take(&lock) else {
+        let Ok(Some(_held)) = SliceLock::try_take(&lock_of(&fifo)) else {
             continue;
         };
         let unread = OpenOptions::new()
