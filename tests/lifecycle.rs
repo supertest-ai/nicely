@@ -275,7 +275,10 @@ fn retire_and_replace(tag: &str, status_http: bool) {
         }
         let ran = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
         assert!(ran.status.success(), "{ran:?}");
-        assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+        // The wrapper's connection may still be closing: BUSY until the server sees it gone.
+        until(30, "the replacement retires once idle", || {
+            e.ask("SHUTDOWN_IF_IDLE") == "BYE"
+        });
         assert!(e.exited(30).success());
     }
 }
