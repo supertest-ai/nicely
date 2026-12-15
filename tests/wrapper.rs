@@ -2949,8 +2949,12 @@ fn a_wrapper_stops_its_users_empty_slices_no_wrapper_holds_and_no_other() {
         "the busy slice's work was killed"
     );
     assert!(lock(&held).exists() && lock(&making).exists());
+    // Another test's sweep may hold one of these for a moment, its file with it: once it lets go,
+    // none is left.
     for gone in [&dead, &older, &busy, &stopped] {
-        assert!(!lock(gone).exists(), "{gone}'s lock file is left");
+        until(&format!("{gone}'s lock file gone"), || {
+            (!lock(gone).exists()).then_some(())
+        });
     }
     let _ = occupant.kill();
     let _ = occupant.wait();
