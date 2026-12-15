@@ -1291,13 +1291,16 @@ fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server
         let f = File::create(sock.with_extension(ext)).unwrap();
         (unsafe { libc::flock(f.as_raw_fd(), how) } == 0).then_some(f)
     };
-    let exit = |start: Option<File>| {
+    let exit = |gone: bool| {
         let door = Door::bind(&sock).unwrap();
+        if gone {
+            std::fs::remove_file(&sock).unwrap();
+        }
         let lock = locked("lock", libc::LOCK_EX).unwrap();
         let s = sock.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let t = thread::spawn(move || {
-            exit_cleanup(&s, lock, start, false);
+            exit_cleanup(&s, lock, None, false);
             drop(door);
             let _ = tx.send(());
         });
@@ -1306,7 +1309,7 @@ fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server
 
     // Stopped by a signal: a starter already holds the start lock.
     let starter = locked("start", libc::LOCK_EX).unwrap();
-    let (t, done) = exit(None);
+    let (t, done) = exit(false);
     assert!(
         done.recv_timeout(Duration::from_millis(500)).is_err(),
         "the server gave up its socket while a starter held the start lock"
@@ -1315,19 +1318,16 @@ fn a_starter_that_gets_the_start_lock_never_finds_the_socket_gone_and_the_server
     drop(starter);
     t.join().unwrap();
 
-    // Holding the start lock already (an atomic `Leave` took it): released last.
-    for _ in 0..2 {
-        let start = locked("start", libc::LOCK_EX).unwrap();
-        let (t, _done) = exit(Some(start));
-        let starter = locked("start", libc::LOCK_EX).unwrap();
-        assert!(!sock.exists(), "socket left behind");
-        assert!(
-            locked("lock", libc::LOCK_EX | libc::LOCK_NB).is_some(),
-            "the start lock is free while the server lock is held"
-        );
-        drop(starter);
-        t.join().unwrap();
-    }
+    // Its socket already gone: a starter holding the start lock may be waiting on this server.
+    let starter = locked("start", libc::LOCK_EX).unwrap();
+    let (t, done) = exit(true);
+    assert!(
+        done.recv_timeout(Duration::from_secs(30)).is_ok(),
+        "a server without a socket waited on the start lock"
+    );
+    drop(starter);
+    t.join().unwrap();
+
     let _ = std::fs::remove_dir_all(&d);
 }
 

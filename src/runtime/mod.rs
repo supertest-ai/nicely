@@ -840,7 +840,15 @@ fn safe_kill_pgid(pgid: i32, leader: Option<ProcKey>) -> bool {
 
 /// Every exit's last step: gives up the socket (unless a `Leave` already did), the identity file,
 /// then `<sock>.lock` and last `start`, so a wrapper that gets `<sock>.start` finds the lock free.
-pub(crate) fn exit_cleanup(sock: &Path, lock: File, start: Option<File>, left: bool) {
+/// An exit that didn't `Leave` waits for `<sock>.start` first, as `Leave` does (#259). Dropping the
+/// lock before the socket instead would let a replacement bind, then lose its socket to us.
+pub(crate) fn exit_cleanup(sock: &Path, lock: File, mut start: Option<File>, left: bool) {
+    // With the socket already gone, a wrapper holding `<sock>.start` may be waiting on us.
+    if start.is_none() && !left && !socket_missing(sock) {
+        start = File::create(sock.with_extension("start"))
+            .ok()
+            .filter(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0);
+    }
     if !left {
         let _ = std::fs::remove_file(sock);
     }
