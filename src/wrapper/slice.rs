@@ -1,4 +1,5 @@
-//! A task slice's lifetime lock and launch gate (ADR 0002 §4, §5).
+//! Lifetime locks for task slices and `nicely run` FIFOs, and a slice's launch gate (ADR 0002 §4,
+//! §5).
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, RawFd};
@@ -11,20 +12,43 @@ use std::process::{Command, exit};
 /// Where `slice`'s lifetime lock lives: the user's own runtime directory, beside the bus, so the
 /// user's sweep finds it from any pid namespace and whatever a caller's `XDG_RUNTIME_DIR` says.
 pub(super) fn lock_path(slice: &str) -> PathBuf {
-    PathBuf::from(format!("/run/user/{}/nicely", unsafe { libc::getuid() }))
-        .join(format!("{slice}.lock"))
+    lock_for(&lock_dir().join(slice))
 }
 
-/// An exclusive `flock` on a slice's lock file, held from before the slice is made until it is
-/// torn down. The user's sweep stops only slices whose lock it can take.
-pub(super) struct SliceLock {
+/// The directory of every slice's lifetime lock.
+pub(super) fn lock_dir() -> PathBuf {
+    PathBuf::from(format!("/run/user/{}/nicely", unsafe { libc::getuid() }))
+}
+
+/// The lifetime lock of the thing at `path`, beside it.
+pub(crate) fn lock_for(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    lock.into()
+}
+
+/// An exclusive `flock` held for a thing's whole life: a task slice, from before it is made until
+/// it is torn down, or a `nicely run` FIFO. A sweep removes only what no one holds the lock of.
+pub(crate) struct LifetimeLock {
     file: File,
     path: PathBuf,
 }
 
-impl SliceLock {
+impl LifetimeLock {
     /// Takes the lock at `path`, waiting for any holder.
-    pub(super) fn take(path: &Path) -> io::Result<SliceLock> {
+    pub(crate) fn take(path: &Path) -> io::Result<LifetimeLock> {
+        Self::acquire(path, true)
+    }
+
+    /// Takes the lock at `path` only if no one holds it: `None` while someone does.
+    pub(crate) fn try_take(path: &Path) -> io::Result<Option<LifetimeLock>> {
+        match Self::acquire(path, false) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            taken => taken.map(Some),
+        }
+    }
+
+    fn acquire(path: &Path, wait: bool) -> io::Result<LifetimeLock> {
         if let Some(dir) = path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -39,27 +63,32 @@ impl SliceLock {
                 .truncate(false)
                 .mode(0o600)
                 .open(path)?;
-            if let Some(lock) = Self::lock_if_current(file, path)? {
+            if let Some(lock) = Self::lock_if_current(file, path, wait)? {
                 return Ok(lock);
             }
         }
     }
 
-    /// Locks `file`, waiting for any holder, and keeps the lock only if `file` is still the one at
-    /// `path`. A holder removes the file before it unlocks: a lock on a removed file guards nothing.
-    fn lock_if_current(file: File, path: &Path) -> io::Result<Option<SliceLock>> {
-        file.lock()?;
+    /// Locks `file`, waiting for any holder if `wait` (else failing with `WouldBlock`), and keeps
+    /// the lock only if `file` is still the one at `path`. A holder removes the file before it
+    /// unlocks: a lock on a removed file guards nothing.
+    fn lock_if_current(file: File, path: &Path, wait: bool) -> io::Result<Option<LifetimeLock>> {
+        if wait {
+            file.lock()?;
+        } else {
+            file.try_lock()?;
+        }
         let held = file.metadata()?;
         let current =
             std::fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino()));
-        Ok(current.then(|| SliceLock {
+        Ok(current.then(|| LifetimeLock {
             file,
             path: path.to_path_buf(),
         }))
     }
 }
 
-impl Drop for SliceLock {
+impl Drop for LifetimeLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
         let _ = self.file.unlock();
@@ -188,7 +217,7 @@ mod tests {
     fn a_held_slice_lock_excludes_others_and_its_file_goes_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nicely/nicely_1.slice.lock");
-        let lock = SliceLock::take(&path).unwrap();
+        let lock = LifetimeLock::take(&path).unwrap();
         let other = File::open(&path).unwrap();
         assert!(matches!(
             other.try_lock(),
@@ -205,12 +234,20 @@ mod tests {
         // A waiter opened this file, then its holder released: removed it and unlocked.
         let stale = File::create(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert!(SliceLock::lock_if_current(stale, &path).unwrap().is_none());
+        assert!(
+            LifetimeLock::lock_if_current(stale, &path, true)
+                .unwrap()
+                .is_none()
+        );
         // Another holder since made a fresh file there: still not the file this waiter has.
         let stale = File::create(dir.path().join("old")).unwrap();
         std::fs::rename(dir.path().join("old"), dir.path().join("moved")).unwrap();
-        let _fresh = SliceLock::take(&path).unwrap();
-        assert!(SliceLock::lock_if_current(stale, &path).unwrap().is_none());
+        let _fresh = LifetimeLock::take(&path).unwrap();
+        assert!(
+            LifetimeLock::lock_if_current(stale, &path, true)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -218,7 +255,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nicely_1.slice.lock");
         let file = File::create(&path).unwrap();
-        let lock = SliceLock::lock_if_current(file, &path).unwrap().unwrap();
+        let lock = LifetimeLock::lock_if_current(file, &path, true)
+            .unwrap()
+            .unwrap();
         assert!(matches!(
             File::open(&path).unwrap().try_lock(),
             Err(std::fs::TryLockError::WouldBlock)

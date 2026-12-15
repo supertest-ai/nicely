@@ -39,7 +39,7 @@
 //! NICELY_GROUP, else the pid of the nearest `moon` ancestor, else the wrapper's own pid; the wrapper
 //! exports it to CMD, so everything under one run shares it.
 mod handoff;
-mod slice;
+pub(crate) mod slice;
 use handoff::hand_off;
 pub use handoff::{
     exec_server_binary, exec_server_binary_for_run, other_server, server_to_hand_to,
@@ -775,10 +775,13 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
     // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
     let slice = format!("nicely_{unit_pid}.slice");
+    if scoped {
+        sweep_stale_slices();
+    }
     // Held from before the slice is made until it is torn down: the user's sweep stops only a slice
     // whose lock it can take (ADR 0002 §5).
     let slice_lock = scoped
-        .then(|| slice::SliceLock::take(&slice::lock_path(&slice)).ok())
+        .then(|| slice::LifetimeLock::take(&slice::lock_path(&slice)).ok())
         .flatten();
     let sliced = slice_lock.is_some() && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
     // No command runs before the server holds the slice's kill handle, and CMD starts through a
@@ -1042,8 +1045,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     sampler_done.store(true, Relaxed);
     // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
     // container still running would go on using a grant that's been given back). On an unclean
-    // close (e.g. SIGKILL), the server stops the slice immediately (reap_task_slice), and a
-    // starting server also sweeps any leftovers (sweep_stale_slices).
+    // close (e.g. SIGKILL), the server kills what is in the slice through its kill handle; a
+    // server of the slice's own user also stops it (reap_task_slice), and otherwise the user's
+    // next wrapper stops it once empty (sweep_stale_slices).
     let (slice_oom, twin_detected, container_left_running) = if sliced {
         let cg = cgroup(true, unit_pid);
         let (ms, mb, thr, detected, leftovers) = {
@@ -2287,7 +2291,7 @@ fn slice_reap_locks() -> &'static (Mutex<std::collections::HashSet<i32>>, Condva
     LOCKS.get_or_init(|| (Mutex::new(std::collections::HashSet::new()), Condvar::new()))
 }
 
-/// Serializes in-process slice reaps (`sweep_stale_slices` and `reap_task_slice`) per wrapper PID
+/// Serializes in-process slice reaps (`reap_task_slice`) per wrapper PID
 /// without blocking unrelated slices.
 fn lock_slice_reap(pid: i32) -> SliceReapGuard {
     let (lock, cv) = slice_reap_locks();
@@ -2379,48 +2383,54 @@ fn parse_slice_pid(name: &str) -> Option<i32> {
         .filter(|&pid| pid > 0)
 }
 
-/// At server start: stops this user's task slices whose wrapper is gone (a SIGKILLed wrapper can't
-/// stop its own), and everything still running in them, as the wrapper would have.
+/// At a wrapper's start: stops this user's empty task slices that no wrapper holds, over the
+/// user's own bus (ADR 0002 §5). A killed wrapper can't stop its own; the server's kill handle has
+/// emptied it.
 pub(crate) fn sweep_stale_slices() {
     let uid = unsafe { libc::getuid() };
     let slice = crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, 0);
-    let Some(dir) = slice.parent() else {
-        return;
-    };
-    let names: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    // Any nicely process will do: a slice is created and stopped by its own wrapper.
-    let wrapper = |pid| crate::parent_and_name(pid).is_some_and(|(_, n)| n.starts_with("nicely"));
-    for name in stale_slices(names.iter().map(String::as_str), wrapper) {
-        let Some(pid) = parse_slice_pid(name) else {
-            continue;
-        };
-        let _guard = lock_slice_reap(pid);
-        reap_slice_if(
-            &dir.join(name),
-            name,
-            || !wrapper(pid),
-            |n| {
-                stop_slice(n);
-            },
-        );
+    if let Some(dir) = slice.parent() {
+        sweep_slices(dir, &slice::lock_dir(), |n| {
+            stop_slice(n);
+        });
     }
 }
 
-/// The task slices among `names` (`nicely_<pid>.slice`) whose wrapper, by `wrapper(pid)`, is not
-/// running: no process has its pid, or one that isn't a nicely wrapper (the pid reused).
-fn stale_slices<'a>(
-    names: impl IntoIterator<Item = &'a str>,
-    wrapper: impl Fn(i32) -> bool,
-) -> Vec<&'a str> {
-    names
+/// Calls `stop` on each task slice under `user_cg` whose lifetime lock in `lock_dir` it can take
+/// without waiting and which is then empty, and removes every lock file no one holds. Never judges
+/// a slice by pid, and never stops a populated one: that is the server's kill handle's to empty.
+/// A wrapper about to make its slice holds its lock, so neither its lock nor its slice goes.
+fn sweep_slices(user_cg: &Path, lock_dir: &Path, mut stop: impl FnMut(&str)) {
+    let names = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
+    };
+    let slices: std::collections::BTreeSet<String> = names(user_cg)
         .into_iter()
-        .filter(|n| parse_slice_pid(n).is_some_and(|pid| !wrapper(pid)))
-        .collect()
+        .chain(
+            names(lock_dir)
+                .into_iter()
+                .filter_map(|n| n.strip_suffix(".lock").map(str::to_string)),
+        )
+        .filter(|n| parse_slice_pid(n).is_some())
+        .collect();
+    for name in slices {
+        let Ok(Some(_lock)) =
+            slice::LifetimeLock::try_take(&slice::lock_for(&lock_dir.join(&name)))
+        else {
+            continue;
+        };
+        // Read under the lock: no wrapper can make this slice or start work in it now.
+        let empty = std::fs::read_to_string(user_cg.join(&name).join("cgroup.events"))
+            .is_ok_and(|v| v.lines().any(|l| l == "populated 0"));
+        if empty {
+            stop(&name);
+        }
+    }
 }
 
 /// Parsed `GRANT <cpus> <mem> [key=value ...]` response from the server.

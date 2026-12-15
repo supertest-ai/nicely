@@ -472,7 +472,9 @@ Key behavioral details:
   Otherwise connects to `nicely serve` (`REQ N CLASS proto=P`), enters the unified scheduling
   queue alongside leaf tasks. It makes the jobserver FIFO itself (`0600`, `r<pid>.fifo` in its own
   runtime directory), sends the server its descriptor with `REQ` over `SCM_RIGHTS`, and unlinks it
-  when `CMD` exits. The server keeps the token ledger and grows or reclaims idle tokens through
+  when `CMD` exits. It holds a lock on the FIFO (`r<pid>.fifo.lock`) meanwhile. A `nicely run`
+  killed before it unlinks its FIFO leaves both; the next `nicely run` removes a FIFO whose lock no
+  run holds and that nothing has open. The server keeps the token ledger and grows or reclaims idle tokens through
   that descriptor; it refuses, with `ERR`, a `REQ` whose descriptor is missing, isn't a FIFO, or
   isn't owned by the caller. `nicely run` does **not** check `NICELY`/`config.toml` and does **not**
   auto-start the server (exits `70` if no server is listening). A server refuses a `nicely run`
@@ -795,7 +797,8 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
 | `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients by a per-user server; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
-| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`, in system mode too). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
+| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`, in system mode too), each with its lock (`r<pid>.fifo.lock`). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
+| `/run/user/<uid>/nicely/` (`0700`) | Linux: each task slice's lock (`<slice>.lock`), held by its wrapper from before it makes the slice until it has stopped it. |
 | `$STATE_DIRECTORY`, else `/var/lib/nicely/` (`0750`, files `0640`) | System mode: the server's `events-YYYY-MM.jsonl` (deleted after 90 days) and `inputs-*.jsonl`, in place of `$XDG_STATE_HOME/nicely/`. Clients look in `/var/lib/nicely/`. |
 | The socket's directory (`0750`) | System mode: the socket, its identity and its lock, where `/etc/nicely/config.toml` puts the socket. |
 

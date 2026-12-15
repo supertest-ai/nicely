@@ -135,8 +135,12 @@ Teardown behavior for processes and containers:
   immediately runs `reap_task_slice`: after validating the wrapper's `ProcKey` start time and the
   slice directory's `(dev, ino)` against PID reuse, it writes `1` to `cgroup.kill` and runs
   `systemctl --user stop nicely_<pid>.slice`.
-- **Server restart:** On Linux startup, `nicely serve` spawns `sweep_stale_slices()` to kill and
-  stop any `nicely_<pid>.slice` whose wrapper process is gone. Tasks that were queued when the
+- **Leftover slices:** Each wrapper holds a lock on its slice (`/run/user/<uid>/nicely/<slice>.lock`)
+  from before it makes it until it has stopped it. When a wrapper starts, `sweep_stale_slices()`
+  stops each of its user's `nicely_<pid>.slice` that is empty and whose lock it can take without
+  waiting, over the user's own bus. It never stops a populated slice: the server's kill handle
+  empties those.
+- **Server restart:** Tasks that were queued when the
   server stopped retry against the replacement server up to 3 times. Tasks already running continue
   uncounted until they exit, and their wrappers tear down their slices on exit.
 
@@ -333,8 +337,8 @@ What `nicely` cleans up automatically:
 
 - **Linux with rootless Docker + systemd cgroup driver (sliced):** Everything placed in
   `nicely_<pid>.slice` is killed (`cgroup.kill`) and stopped (`systemctl --user stop`) when `CMD`
-  exits, immediately when the wrapper dies (`SIGKILL`, via server `reap_task_slice`), and at server
-  startup (`sweep_stale_slices`) if both wrapper and server died.
+  exits, and immediately when the wrapper dies (`SIGKILL`, via the server's kill handle and
+  `reap_task_slice`). The user's next wrapper stops a slice left empty (`sweep_stale_slices`).
 
 What `nicely` does **not** clean up:
 

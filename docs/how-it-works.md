@@ -44,8 +44,10 @@ until it exits:
   reads the slice's `memory.peak` and `cpu.stat`, and the server counts the slice's CPU as the task's. When `CMD`
   exits the wrapper stops the user slice (and everything in it). If the wrapper disconnects
   uncleanly (for example `SIGKILL`), the server kills and stops that task's user slice immediately
-  without waiting for a server restart; `nicely serve` also sweeps any stale slices whose wrapper is
-  gone at server start. Without `busctl` the limits
+  without waiting for a server restart. Each wrapper holds a lock on its slice
+  (`/run/user/<uid>/nicely/<slice>.lock`) from before it makes the slice until it has stopped it,
+  and when it starts it stops its user's slices that are empty and whose lock no wrapper holds. It
+  never judges a slice by pid and never stops a populated one. Without `busctl` the limits
   go on the scope (covering only the client's own declared memory, while `$NICELY_CONTAINER_ARGS`
   caps containers separately). `nicely` also hides the user D-Bus session bus from the
   command (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`) so tools like Chromium cannot move

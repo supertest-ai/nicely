@@ -156,9 +156,6 @@ pub(crate) fn serve(
             crate::events::SYSTEM_RETENTION_DAYS,
         );
     }
-    if cfg!(target_os = "linux") {
-        thread::spawn(crate::wrapper::sweep_stale_slices);
-    }
 
     let _ = std::fs::remove_file(&sock);
 

@@ -307,8 +307,8 @@ When governing is on:
    [reference](docs/reference.md) describes what it limits on each OS. If a wrapper dies
    unexpectedly, the server reclaims its grant when the socket closes and stops the task's process
    group (except when the task shares its caller's terminal foreground group). On Linux the
-   server also kills and stops any task slice immediately, and `nicely serve` sweeps stale slices
-   at start. See [how it works](docs/how-it-works.md#1-enforcement-and-crash-recovery). When
+   server also kills everything in the task's slice immediately, and each wrapper stops its user's
+   empty slices that no wrapper holds when it starts. See [how it works](docs/how-it-works.md#1-enforcement-and-crash-recovery). When
    the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),
    `nicely` derives its default memory budget from that ceiling and caps available memory by the
    ceiling's non-reclaimable headroom. Tasks declaring `--container-mem` /

@@ -608,6 +608,40 @@ fn parent_is_live(path: &Path, expected_start: Option<u64>) -> bool {
     true
 }
 
+/// Removes the FIFOs (`r<pid>.fifo`) of `nicely run`s in `dir` that are gone: no run holds the
+/// FIFO's lock, and nothing has it open to read (an older run, which takes no lock, or a make the
+/// run left running, could still use it), with every lock file no one holds.
+fn sweep_run_fifos(dir: &Path) {
+    let fifos: std::collections::BTreeSet<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|n| n.strip_suffix(".lock").map(str::to_string).or(Some(n)))
+        .filter(|n| {
+            n.strip_prefix('r')
+                .and_then(|n| n.strip_suffix(".fifo"))
+                .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    for name in fifos {
+        let fifo = dir.join(name);
+        let Ok(Some(_lock)) =
+            wrapper::slice::LifetimeLock::try_take(&wrapper::slice::lock_for(&fifo))
+        else {
+            continue;
+        };
+        let unread = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ENXIO));
+        if unread {
+            let _ = std::fs::remove_file(&fifo);
+        }
+    }
+}
+
 struct UnlinkOnDrop(PathBuf);
 impl Drop for UnlinkOnDrop {
     fn drop(&mut self) {
@@ -709,20 +743,21 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
     let t0 = Instant::now();
     let s = connect();
     // The lease's FIFO is ours, in our own runtime directory: the server gets only its
-    // descriptor, and we unlink it (ADR 0002 §4).
+    // descriptor, and we unlink it (ADR 0002 §4). Its lock, held until then, tells the next run's
+    // sweep that it is in use; a run killed while it waits leaves both, for that sweep.
     let made = private_runtime_dir().and_then(|dir| {
+        sweep_run_fifos(&dir);
         let path = dir.join(format!("r{}.fifo", std::process::id()));
-        token_fifo(&path, 0).map(|f| (path, f))
+        let lock = wrapper::slice::LifetimeLock::take(&wrapper::slice::lock_for(&path))?;
+        token_fifo(&path, 0).map(|f| (path, f, lock))
     });
-    let (fifo_path, fifo) = match made {
+    let (fifo_path, fifo, _lock) = match made {
         Ok(made) => made,
         Err(e) => {
             eprintln!("nicely: cannot create jobserver fifo: {e}");
             return 70;
         }
     };
-    // shortcut: a `nicely run` killed while it waits leaves this FIFO behind, in its own
-    // runtime directory (tmpfs, cleared at logout); sweep `r<pid>.fifo` if they pile up.
     let _unlink = UnlinkOnDrop(fifo_path.clone());
     let granted = match request(&s, n, class, &fifo) {
         Ok(granted) => granted,
