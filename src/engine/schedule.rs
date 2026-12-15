@@ -1319,7 +1319,8 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         }
     }
 
-    // Legacy v0.4.1 `nicely run` inside a governed task owner: back integer commitment at lend time.
+    // A nested `nicely run` whose env was scrubbed (lost `NICELY_PARENT`) borrows the enclosing
+    // task's slots, found by process ancestry: back integer commitment at lend time.
     for (&ptid, pt) in &w.tasks {
         let Some(grant) = pt.grant else { continue };
         if !pt.is_eligible_owner() {

@@ -64,29 +64,29 @@ impl Env {
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+        serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
-    /// Rewrites one field of the running server's identity, as another version's would read.
+    /// Rewrites one field of the running server's identity, as another version's would read,
+    /// without the loaded image's id, so the binary it names is run unverified.
     fn pretend(&self, field: &str, value: &str) {
         let mut id = self.identity().unwrap();
         id[field] = value.into();
-        fs::write(self.dir.join("nicely/server.json"), id.to_string()).unwrap();
+        let id = id.as_object_mut().unwrap();
+        id.remove("exe_dev");
+        id.remove("exe_ino");
+        fs::write(
+            self.dir.join("s.identity.json"),
+            serde_json::to_string(id).unwrap(),
+        )
+        .unwrap();
     }
 
-    /// Rewrites a JSON field in both per-socket and legacy identity files.
-    fn pretend_both(&self, field: &str, value: serde_json::Value) {
-        for p in [
-            self.dir.join("s.identity.json"),
-            self.dir.join("nicely/server.json"),
-        ] {
-            if let Ok(raw) = fs::read_to_string(&p)
-                && let Ok(mut id) = serde_json::from_str::<serde_json::Value>(&raw)
-            {
-                id[field] = value.clone();
-                fs::write(&p, id.to_string()).unwrap();
-            }
-        }
+    /// Rewrites one field of the running server's identity, keeping the loaded image's id.
+    fn pretend_verified(&self, field: &str, value: serde_json::Value) {
+        let mut id = self.identity().unwrap();
+        id[field] = value;
+        fs::write(self.dir.join("s.identity.json"), id.to_string()).unwrap();
     }
 
     fn server_pid(&self) -> i32 {
@@ -437,7 +437,7 @@ fn nicely_run_refuses_a_server_binary_that_fails_verification() {
     // Another file where the server's binary was: not the image the server runs.
     let fake = e.dir.join("other/fake");
     script(&fake, "#!/bin/sh\ntouch \"$PWD/fake-ran\"\n");
-    e.pretend_both("exe", fake.display().to_string().into());
+    e.pretend_verified("exe", fake.display().to_string().into());
     let out = e
         .nicely(Path::new(NICELY), &["run", "-n", "1", "--", "touch", "ran"])
         .output()
@@ -543,12 +543,11 @@ fn a_stale_identity_is_ignored() {
     let e = Env::new("stale");
     let mut gone = Command::new("true").spawn().unwrap();
     gone.wait().unwrap();
-    fs::create_dir_all(e.dir.join("nicely")).unwrap();
     let stale = serde_json::json!({
         "pid": gone.id(), "version": "0.0.1", "protocol": 1,
         "exe": "/nonexistent/nicely", "sock": e.dir.join("s").display().to_string(),
     });
-    fs::write(e.dir.join("nicely/server.json"), stale.to_string()).unwrap();
+    fs::write(e.dir.join("s.identity.json"), stale.to_string()).unwrap();
     let out = show(&e, Path::new(NICELY)).output().unwrap();
     assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
     let id = e.identity().expect("a server it started");
@@ -637,7 +636,7 @@ fn status_and_top_handoff_respect_version_and_protocol() {
 
     // When the server speaks another protocol, `top --once` does not hand off and prints a
     // clear one-line error.
-    e.pretend_both("protocol", serde_json::json!(99));
+    e.pretend_verified("protocol", serde_json::json!(99));
     let mismatch = e
         .nicely(Path::new(NICELY), &["top", "--once"])
         .output()
@@ -738,7 +737,7 @@ fn servers_on_two_sockets_can_share_a_state_dir() {
     until("both per-socket identities", || {
         e.dir.join("s1.identity.json").exists() && e.dir.join("s2.identity.json").exists()
     });
-    // Client on s1 connects cleanly without being confused by s2 overwriting server.json!
+    // Each client finds its own socket's server.
     let out1 = e
         .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "ok1"])
         .env("NICELY_SOCK", &s1)
@@ -827,7 +826,7 @@ fn serve_version(e: &mut Env, exe: &Path, ver: &str, extra: &[&str]) -> i32 {
     pid
 }
 
-/// Installs a spy script as the running server's `exe` in `server.json` that logs its arguments
+/// Installs a spy script as the running server's `exe` in its identity that logs its arguments
 /// and exits 64, returning the log path.
 fn spy_exe(e: &Env) -> PathBuf {
     let handoff_log = e.dir.join("handoff.log");
@@ -1340,7 +1339,7 @@ fn a_server_predating_shutdown_if_idle_refuses_without_probing() {
     let sock = e.dir.join("s");
     let listener = UnixListener::bind(&sock).unwrap();
 
-    // Dummy live process whose PID appears in server.json; Env::drop kills and reaps it.
+    // Dummy live process whose PID appears in the identity; Env::drop kills and reaps it.
     let dummy = Command::new("sleep")
         .arg("60")
         .stdout(Stdio::null())
@@ -1350,7 +1349,6 @@ fn a_server_predating_shutdown_if_idle_refuses_without_probing() {
     let old_pid = dummy.id() as i32;
     e.server = Some(dummy);
 
-    fs::create_dir_all(e.dir.join("nicely")).unwrap();
     let id = serde_json::json!({
         "pid": old_pid,
         "version": "0.1.0",
@@ -1358,7 +1356,7 @@ fn a_server_predating_shutdown_if_idle_refuses_without_probing() {
         "exe": e.other.display().to_string(),
         "sock": sock.display().to_string(),
     });
-    fs::write(e.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    fs::write(e.dir.join("s.identity.json"), id.to_string()).unwrap();
     let handoff_log = spy_exe(&e);
 
     let out = e
@@ -1396,7 +1394,7 @@ fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probi
     let sock = e.dir.join("s");
     let listener = UnixListener::bind(&sock).unwrap();
 
-    // Dummy live process whose PID appears in server.json; Env::drop kills and reaps it.
+    // Dummy live process whose PID appears in the identity; Env::drop kills and reaps it.
     let dummy = Command::new("sleep")
         .arg("60")
         .stdout(Stdio::null())
@@ -1416,7 +1414,6 @@ fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probi
         ),
     );
 
-    fs::create_dir_all(e.dir.join("nicely")).unwrap();
     let id = serde_json::json!({
         "pid": old_pid,
         "version": "0.1.0",
@@ -1424,7 +1421,7 @@ fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probi
         "exe": fake_old.display().to_string(),
         "sock": sock.display().to_string(),
     });
-    fs::write(e.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    fs::write(e.dir.join("s.identity.json"), id.to_string()).unwrap();
 
     let out = e
         .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "hi"])
@@ -1454,7 +1451,7 @@ fn a_slow_shutdown_if_idle_reply_keeps_waiting_instead_of_refusing() {
 
     let mut e = Env::new("skew-slow");
     let sock = e.dir.join("s");
-    let id_path = e.dir.join("nicely/server.json");
+    let id_path = e.dir.join("s.identity.json");
     let listener = UnixListener::bind(&sock).unwrap();
 
     let dummy = Command::new("sleep")
@@ -1466,7 +1463,6 @@ fn a_slow_shutdown_if_idle_reply_keeps_waiting_instead_of_refusing() {
     let old_pid = dummy.id() as i32;
     e.server = Some(dummy);
 
-    fs::create_dir_all(e.dir.join("nicely")).unwrap();
     let id = serde_json::json!({
         "pid": old_pid,
         "version": "0.8.13",

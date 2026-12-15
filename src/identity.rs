@@ -1,6 +1,6 @@
-//! Which server is running: authoritative per-socket `<sock>.identity.json` (carrying loaded
-//! main-image `(exe_dev, exe_ino)`) plus, per-user, legacy `$XDG_STATE_HOME/nicely/server.json`
-//! for older clients. Written atomically by `nicely serve` when it starts and removed when it exits cleanly.
+//! Which server is running: per-socket `<sock>.identity.json` (carrying the loaded main image's
+//! `(exe_dev, exe_ino)`). Written atomically by `nicely serve` when it starts and removed when it
+//! exits cleanly.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -33,12 +33,7 @@ pub struct Identity {
     pub supervised: bool,
 }
 
-/// Legacy single-file identity path (kept updated for older clients).
-pub fn path() -> PathBuf {
-    crate::state_dir().join("server.json")
-}
-
-/// Authoritative per-socket identity path (`<sock>.identity.json`).
+/// Per-socket identity path (`<sock>.identity.json`).
 pub fn socket_path(sock: &Path) -> PathBuf {
     PathBuf::from(format!("{}.identity.json", sock.display()))
 }
@@ -194,67 +189,33 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, target)
 }
 
-/// Writes authoritative per-socket `<sock>.identity.json` (with loaded-image dev/ino) first,
-/// then writes legacy `server.json` (without dev/ino for backward compatibility with older
-/// clients) so that once `server.json` is visible, `<sock>.identity.json` is already in place.
+/// Writes `<sock>.identity.json` atomically.
 pub fn write(id: &Identity) -> std::io::Result<()> {
-    let sock_id_path = socket_path(Path::new(&id.sock));
-    write_atomic(&sock_id_path, &serde_json::to_vec_pretty(id)?)?;
-
-    let legacy = Identity {
-        exe_dev: None,
-        exe_ino: None,
-        ..id.clone()
-    };
-    write_atomic(&path(), &serde_json::to_vec_pretty(&legacy)?)
+    write_atomic(
+        &socket_path(Path::new(&id.sock)),
+        &serde_json::to_vec_pretty(id)?,
+    )
 }
 
-/// Removes both `<sock>.identity.json` and legacy `server.json` if owned by this process.
+/// Removes `<sock>.identity.json` if this process owns it.
 pub fn remove_if_mine(sock: &Path) {
-    let me = std::process::id() as i32;
-    for p in [socket_path(sock), path()] {
-        let ours = std::fs::read(&p)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
-            .is_some_and(|id| id.pid == me);
-        if ours {
-            let _ = std::fs::remove_file(p);
-        }
+    let p = socket_path(sock);
+    let ours = std::fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
+        .is_some_and(|id| id.pid == std::process::id() as i32);
+    if ours {
+        let _ = std::fs::remove_file(p);
     }
 }
 
-fn read_live_at(p: &Path, sock: &Path) -> Option<(Identity, Option<std::time::SystemTime>)> {
-    let meta = std::fs::metadata(p).ok();
-    let mtime = meta.and_then(|m| m.modified().ok());
-    let id: Identity = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
+/// The live server on `sock`, from `<sock>.identity.json`.
+pub fn live(sock: &Path) -> Option<Identity> {
+    let id: Identity = serde_json::from_slice(&std::fs::read(socket_path(sock)).ok()?).ok()?;
     let alive = id.pid > 0
         && (unsafe { libc::kill(id.pid, 0) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
-    (alive && Path::new(&id.sock) == sock).then_some((id, mtime))
-}
-
-/// The live server on `sock`: reads authoritative `<sock>.identity.json` first, falling back to
-/// legacy `server.json` (and respecting a more recently rewritten `server.json` for the same live
-/// pid on `sock`, preserving legacy compatibility).
-pub fn live(sock: &Path) -> Option<Identity> {
-    let per_sock = read_live_at(&socket_path(sock), sock);
-    let legacy = read_live_at(&path(), sock);
-    match (per_sock, legacy) {
-        (Some((sid, smt)), Some((lid, lmt))) => {
-            if sid.pid == lid.pid
-                && (lid.version != sid.version || lid.exe != sid.exe)
-                && let (Some(st), Some(lt)) = (smt, lmt)
-                && lt >= st
-            {
-                Some(lid)
-            } else {
-                Some(sid)
-            }
-        }
-        (Some((sid, _)), None) => Some(sid),
-        (None, Some((lid, _))) => Some(lid),
-        (None, None) => None,
-    }
+    (alive && Path::new(&id.sock) == sock).then_some(id)
 }
 
 /// Strictly parses a single-line semver core `MAJOR.MINOR.PATCH` with optional `-pre` / `+build`.
@@ -373,13 +334,11 @@ mod tests {
         assert_eq!(live(&sock), None, "stale");
 
         std::fs::write(socket_path(&sock), "{not json").unwrap();
-        std::fs::write(path(), "{not json").unwrap();
         assert_eq!(live(&sock), None, "unreadable");
 
         write(&me).unwrap();
         remove_if_mine(&sock);
         assert!(!socket_path(&sock).exists());
-        assert!(!path().exists());
         write(&Identity { pid: 1, ..me }).unwrap();
         remove_if_mine(&sock);
         assert!(socket_path(&sock).exists(), "another server's file stays");

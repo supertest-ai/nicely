@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -463,7 +463,7 @@ pub(crate) fn is_served_by_parent(
 }
 
 /// Validates whether `NICELY_PARENT` names a live enclosing task wrapper (non-blocking, safe
-/// against PID reuse via `NICELY_PARENT_START` or socket lstat/uid/age checks for older wrappers).
+/// against PID reuse via `NICELY_PARENT_START`; a parent without it is not trusted).
 fn parent_is_live(path: &Path, expected_start: Option<u64>) -> bool {
     let Some(parent_pid) = parent_socket_pid(path) else {
         return false;
@@ -480,40 +480,7 @@ fn parent_is_live(path: &Path, expected_start: Option<u64>) -> bool {
     let Some(actual_key) = runtime::sampler::proc_key_of(parent_pid) else {
         return false;
     };
-    if let Some(exp) = expected_start {
-        return actual_key.start_time == exp;
-    }
-    // Legacy wrapper without `NICELY_PARENT_START`: non-blocking socket file check (lstat + uid).
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    use std::os::unix::fs::FileTypeExt;
-    if !meta.file_type().is_socket() || meta.uid() != uid() {
-        return false;
-    }
-    // Verify parent predates the socket file where possible (ADR §3).
-    #[cfg(target_os = "macos")]
-    {
-        let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let bsz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        if unsafe {
-            libc::proc_pidinfo(
-                parent_pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&raw mut bi).cast(),
-                bsz,
-            )
-        } == bsz
-        {
-            let proc_start_sec = bi.pbi_start_tvsec as i64;
-            let ctime_sec = meta.ctime();
-            if proc_start_sec > ctime_sec + 1 {
-                return false;
-            }
-        }
-    }
-    true
+    expected_start == Some(actual_key.start_time)
 }
 
 struct UnlinkOnDrop(PathBuf);

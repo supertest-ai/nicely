@@ -8,15 +8,16 @@ startup and binary handoff work, and how to diagnose common issues.
 Different repositories and git branches often pin different `nicely` versions (for example via
 `mise.toml`), while one shared server governs the machine.
 
-When `nicely serve` starts on a socket `SOCK`, it writes two identity files atomically:
+When `nicely serve` starts on a socket `SOCK`, it writes **`<SOCK>.identity.json`** atomically. It
+records `pid`, `version`, `protocol`, canonical `exe`, `sock`, and the server's loaded main
+executable image `(exe_dev, exe_ino)` captured directly from the OS without reopening the path. The
+file is removed when the server exits cleanly.
 
-1. **`<SOCK>.identity.json`** (authoritative): records `pid`, `version`, `protocol`,
-   canonical `exe`, `sock`, and the server's loaded main executable image `(exe_dev, exe_ino)`
-   captured directly from the OS without reopening the path.
-2. **`$XDG_STATE_HOME/nicely/server.json`**: legacy single-file identity kept updated for older
-   clients.
-
-Both files are removed when the server exits cleanly.
+To see which server runs on the default socket, run `nicely status`, or read the file directly:
+`cat "$XDG_RUNTIME_DIR/nicely-$(id -u)/nicely.sock.identity.json"` (the runtime directory falls back
+to `$TMPDIR` or `/tmp`; see [Files and directories](reference.md#files-and-directories)). Releases before 0.11.0 also wrote
+`$XDG_STATE_HOME/nicely/server.json`; it is no longer written or read, and a leftover copy can be
+deleted.
 
 ### How a wrapper handles version differences
 
