@@ -4782,13 +4782,27 @@ fn a_wrapper_that_cannot_make_its_launch_gate_never_starts_the_command() {
     assert!(e.dir.join("next").exists());
 }
 
+/// Copies this build's binary in a child process: a write descriptor the test process held could
+/// be inherited by another test thread's fork, and exec of the copy would then fail ETXTBSY.
+#[cfg(target_os = "linux")]
+fn copy_exe(to: &Path) {
+    assert!(
+        Command::new("cp")
+            .arg(NICELY)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
     // The server and B run from an installed nicely that an upgrade replaces while B waits.
     let bin = tempfile::tempdir().unwrap();
     let exe = bin.path().join("nicely");
-    fs::copy(NICELY, &exe).unwrap();
+    copy_exe(&exe);
     let e = Env::serving_from(
         &exe,
         "kh-upgrade",
@@ -4816,7 +4830,7 @@ fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
         .unwrap();
     until_listed(&e, "queue", "kh-b");
     // As an installer does: the new binary goes in beside the old, then over it.
-    fs::copy(NICELY, bin.path().join("nicely.new")).unwrap();
+    copy_exe(&bin.path().join("nicely.new"));
     fs::rename(bin.path().join("nicely.new"), &exe).unwrap();
     e.go("go");
     assert!(finish(a).success());
