@@ -803,6 +803,58 @@ finally:
 }
 
 #[test]
+fn non_tty_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
+    let e = Env::new("nostop-mirror");
+    let cmd_pid_path = e.dir.join("cmd.pid");
+    let ready = e.dir.join("stop-ready");
+    let go = e.dir.join("stop-go");
+    let script = format!(
+        "echo $$ > '{}'; touch '{}'; sh '{}' stop-go; exit 42",
+        cmd_pid_path.display(),
+        ready.display(),
+        e.dir.join("hold").display()
+    );
+    let mut c = e.nicely(&["--cpus", "1", "--", "sh", "-c", &script]);
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    unsafe {
+        c.pre_exec(|| {
+            // Detach from any controlling terminal so no foreground transfer occurs.
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut wrapper = c.spawn().unwrap();
+    let stderr = Lines::start(wrapper.stderr.take().unwrap());
+    wait_for(&ready);
+    let cmd_pgid: i32 = fs::read_to_string(&cmd_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Externally stop CMD's process group, wait until the wrapper reports it stopped, then resume it.
+    assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGSTOP) }, 0);
+    stderr.wait_for("stopped by SIGSTOP");
+
+    assert_eq!(unsafe { libc::killpg(cmd_pgid, libc::SIGCONT) }, 0);
+    let writer = release(go);
+
+    // Wrapper must NOT have stopped itself when CMD stopped; it must exit with CMD's code (42).
+    let status = wait_bounded(
+        &mut wrapper,
+        None,
+        HANG_TIMEOUT,
+        "non-tty wrapper after SIGSTOP/SIGCONT on CMD",
+    );
+    assert_eq!(status.code(), Some(42), "status={status:?}");
+    writer.join().unwrap().unwrap();
+}
+
+#[test]
 fn pty_session_leader_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
     let e = Env::new("sid-nostop");
     let (mut master, slave) = open_pty();

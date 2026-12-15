@@ -2,7 +2,7 @@
 //! draws one frame as text at that size, without a terminal. The frame is the second snapshot, so
 //! the recent events sent after the first are in it (about a second per frame).
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -198,6 +198,27 @@ fn top_shows_the_live_server() {
     assert!(
         !zoomed.lines().skip(3).any(|l| l.contains("Running")),
         "zoom=queue should omit Running pane:\n{zoomed}"
+    );
+}
+
+#[test]
+fn top_without_a_server_says_so() {
+    let dir = PathBuf::from("/tmp").join(format!("lt-none-{}", std::process::id()));
+    let out = Command::new(NICELY)
+        .arg("top")
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("NICELY_TEST_TOP", "80x24")
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{s}");
+    assert!(
+        s.contains(&format!(
+            "no nicely server at {}",
+            Path::new(&dir).join("s").display()
+        )),
+        "{s}"
     );
 }
 

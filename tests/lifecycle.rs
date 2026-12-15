@@ -286,6 +286,14 @@ fn retire_and_replace(tag: &str, status_http: bool) {
 }
 
 #[test]
+fn sigterm_is_a_clean_exit() {
+    let mut e = Env::new("term", &[]);
+    unsafe { libc::kill(e.server.id() as i32, libc::SIGTERM) };
+    assert!(e.exited(30).success());
+    e.cleaned_up();
+}
+
+#[test]
 fn a_socket_that_cannot_be_bound_is_named_in_the_error() {
     let dir = PathBuf::from("/tmp").join(format!("nl-sockbind-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -376,6 +384,13 @@ fn stopping_the_server_leaves_a_granted_command_running() {
 }
 
 #[test]
+fn an_idle_server_exits_by_itself() {
+    let mut e = Env::new("idle", &["--idle-exit", "1"]);
+    assert!(e.exited(60).success());
+    e.cleaned_up();
+}
+
+#[test]
 fn a_watcher_doesnt_keep_an_idle_server_up() {
     // `nicely top` reconnects when its server goes, so watching mustn't block idle exit (or the
     // upgrade that waits for it).
@@ -387,6 +402,21 @@ fn a_watcher_doesnt_keep_an_idle_server_up() {
     assert!(snapshot.contains("\"schema\""), "{snapshot}");
     assert!(e.exited(30).success());
     drop(w);
+}
+
+#[test]
+fn a_server_with_idle_exit_disabled_leaves_after_its_socket_is_removed() {
+    let mut e = Env::new("gone", &["--pool", "2", "--idle-exit", "0"]);
+    // A wrapper can hold the start lock while it waits for this server to relinquish its socket.
+    let starting = fs::File::create(e.dir.join("s.start")).unwrap();
+    use std::os::fd::AsRawFd as _;
+    assert_eq!(
+        unsafe { libc::flock(starting.as_raw_fd(), libc::LOCK_EX) },
+        0
+    );
+    fs::remove_file(e.dir.join("s")).unwrap();
+    assert!(e.exited(5).success());
+    e.cleaned_up();
 }
 
 #[test]
@@ -955,6 +985,39 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
         .read_line(&mut reply)
         .expect("healthy client gets its status reply");
     assert!(reply.starts_with("pool="), "{reply:?}");
+}
+
+#[test]
+fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() {
+    let mut e = Env::new("queue-growth", &["--feedback", "--queue-aware-growth"]);
+    assert!(!e.ask("STATUS").is_empty());
+    assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+    assert!(e.exited(10).success());
+    let files: Vec<_> = fs::read_dir(e.dir.join("nicely"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let find = |prefix| {
+        files
+            .iter()
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(prefix))
+            .unwrap()
+    };
+    let events = fs::read_to_string(find("events-")).unwrap();
+    assert!(
+        events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|event| event["kind"] == "server_start" && event["queue_aware_growth"] == true)
+    );
+    let trace = find("inputs-");
+    let output = e
+        .nicely(&["replay", trace.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["batches"].as_u64().is_some_and(|n| n > 0));
 }
 
 #[test]
