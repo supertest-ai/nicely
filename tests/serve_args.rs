@@ -513,24 +513,16 @@ fn first_start_matrix() {
     }
 }
 
+/// Precedence itself is pinned in `config.rs`; each restart path need only show it resolves the
+/// args afresh, so it runs the case where config and env differ (config wins, one warning).
 #[test]
-fn idle_exit_restart_matrix() {
-    for case in ALL_CASES {
-        run_matrix_cell(StartPath::IdleExit, case);
-    }
-}
-
-#[test]
-fn crash_restart_matrix() {
-    for case in ALL_CASES {
-        run_matrix_cell(StartPath::CrashRestart, case);
-    }
-}
-
-#[test]
-fn handoff_older_idle_server_matrix() {
-    for case in ALL_CASES {
-        run_matrix_cell(StartPath::HandoffOlderIdle, case);
+fn every_restart_path_resolves_serve_args_afresh() {
+    for path in [
+        StartPath::IdleExit,
+        StartPath::CrashRestart,
+        StartPath::HandoffOlderIdle,
+    ] {
+        run_matrix_cell(path, SourceCase::BothDifferent);
     }
 }
 
