@@ -474,10 +474,10 @@ fn cpu_counts_a_lease_tree_including_reaped_children() {
             .unwrap()
             .success()
     );
-    // The shell blocks on `go` around a fixed amount of work in a child it reaps, so both samples
-    // see the tree at rest and the CPU measured doesn't depend on how loaded the machine is.
+    // The shell blocks on `go` around a child it reaps that burns 0.3 s of its own CPU, so both
+    // samples see the tree at rest and the CPU measured depends on neither load nor machine speed.
     let script = format!(
-        "read _ < {go}; (i=0; while [ $i -lt 500000 ]; do i=$((i+1)); done); times > {out}; read _ < {go}",
+        "read _ < {go}; perl -e '1 while (times)[0] < 0.3'; times > {out}; read _ < {go}",
         go = go.display(),
         out = out.display(),
     );
@@ -515,7 +515,7 @@ fn cpu_counts_a_lease_tree_including_reaped_children() {
         })
         .sum();
     assert!(
-        secs > 0.05 && (ours - secs).abs() < 0.05 + secs * 0.15,
+        secs > 0.25 && (ours - secs).abs() < 0.05 + secs * 0.15,
         "tree {ours} vs times {secs}"
     );
     assert!(
