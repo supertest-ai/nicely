@@ -155,23 +155,72 @@ mod tests {
     }
 
     #[test]
-    fn a_waiter_woken_by_a_release_takes_the_lock_on_a_fresh_file() {
+    fn a_lock_on_a_file_since_replaced_at_its_path_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nicely_1.slice.lock");
-        let first = SliceLock::take(&path).unwrap();
-        let waiter = {
-            let path = path.clone();
-            std::thread::spawn(move || SliceLock::take(&path).unwrap())
-        };
-        drop(first);
-        let second = waiter.join().unwrap();
-        // The second holder's file is the one at the path, so a third party is excluded by it.
-        let other = File::open(&path).unwrap();
+        // A waiter opened this file, then its holder released: removed it and unlocked.
+        let stale = File::create(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(SliceLock::lock_if_current(stale, &path).unwrap().is_none());
+        // Another holder since made a fresh file there: still not the file this waiter has.
+        let stale = File::create(dir.path().join("old")).unwrap();
+        std::fs::rename(dir.path().join("old"), dir.path().join("moved")).unwrap();
+        let _fresh = SliceLock::take(&path).unwrap();
+        assert!(SliceLock::lock_if_current(stale, &path).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_lock_on_the_file_at_its_path_is_kept_and_excludes_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nicely_1.slice.lock");
+        let file = File::create(&path).unwrap();
+        let lock = SliceLock::lock_if_current(file, &path).unwrap().unwrap();
         assert!(matches!(
-            other.try_lock(),
+            File::open(&path).unwrap().try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
-        drop(second);
+        drop(lock);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn opening_the_gate_never_waits_on_the_launcher() {
+        let gate = Gate::new().unwrap();
+        // A launcher that holds its end but never runs on (stopped, say).
+        let mut launcher = gate.theirs.try_clone().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            gate.open();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("opening the gate waited on the launcher");
+        let mut b = [0u8];
+        launcher.read_exact(&mut b).unwrap();
+        // EOF follows the go: the wrapper keeps no end of its own open.
+        assert_eq!(launcher.read(&mut b).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_kill_handle_is_kept_refused_or_lost_as_the_server_answers() {
+        let kill = tempfile::tempfile().unwrap();
+        let ask = |answer: Option<&[u8]>| {
+            let (wrapper, server) = UnixStream::pair().unwrap();
+            match answer {
+                Some(a) => (&server).write_all(a).unwrap(),
+                None => server.shutdown(std::net::Shutdown::Write).unwrap(),
+            }
+            let got = register(&wrapper, "nicely_1.slice", std::os::fd::AsFd::as_fd(&kill));
+            let mut lines = crate::fdpass::FdLines::new(server);
+            let line = lines.next_line();
+            (got, line, lines.take_fds().len())
+        };
+        let (got, line, fds) = ask(Some(b"KILL_HANDLE ok\n"));
+        assert_eq!(got, Registration::Kept);
+        assert_eq!(line.as_deref(), Some("KILL_HANDLE nicely_1.slice\n"));
+        assert_eq!(fds, 1);
+        assert_eq!(ask(Some(b"KILL_HANDLE refused\n")).0, Registration::Refused);
+        // The server went away before it answered: not a refusal, since nothing holds the task.
+        assert_eq!(ask(None).0, Registration::Lost);
     }
 }

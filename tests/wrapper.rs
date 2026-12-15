@@ -34,10 +34,15 @@ impl Env {
     }
 
     fn with_machine(tag: &str, serve_args: &[&str], machine: &'static str) -> Env {
+        Self::serving_from(Path::new(NICELY), tag, serve_args, machine)
+    }
+
+    /// A server run from the executable at `exe`.
+    fn serving_from(exe: &Path, tag: &str, serve_args: &[&str], machine: &'static str) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("lw-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(NICELY)
+        let server = Command::new(exe)
             .args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
@@ -4604,22 +4609,10 @@ fn gated(dir: &Path, script: impl Fn(i32) -> String) -> (Child, std::os::unix::n
     (child, ours)
 }
 
-/// Reads the launcher's "running" from the gate.
-fn launcher_running(gate: &mut std::os::unix::net::UnixStream) {
-    use std::io::Read;
-    let mut b = [0u8];
-    assert_eq!(
-        gate.read(&mut b).unwrap(),
-        1,
-        "the launcher never said it runs"
-    );
-}
-
 #[test]
 fn a_launch_gate_whose_wrapper_goes_away_never_starts_the_command() {
     let dir = tempfile::tempdir().unwrap();
-    let (child, mut gate) = gated(dir.path(), |_| "touch ran".into());
-    launcher_running(&mut gate);
+    let (child, gate) = gated(dir.path(), |_| "touch ran".into());
     // The wrapper dies here: no go.
     drop(gate);
     assert!(!finish(child).success());
@@ -4635,7 +4628,6 @@ fn a_launch_gate_starts_the_command_on_go_without_passing_it_the_gate() {
         format!("echo $$ > pid; if [ -e /dev/fd/{fd} ]; then touch leaked; fi; touch ran; exit 7")
     });
     let launcher = child.id();
-    launcher_running(&mut gate);
     gate.write_all(b"g").unwrap();
     assert_eq!(finish(child).code(), Some(7));
     assert!(dir.path().join("ran").exists());
@@ -4698,4 +4690,47 @@ fn a_killed_wrappers_escaped_orphan_dies_with_its_slice_before_its_charge_goes()
     until("the orphan killed with its slice", || {
         (unsafe { libc::kill(orphan, 0) } != 0).then_some(())
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
+    // The server and B run from an installed nicely that an upgrade replaces while B waits.
+    let bin = tempfile::tempdir().unwrap();
+    let exe = bin.path().join("nicely");
+    fs::copy(NICELY, &exe).unwrap();
+    let e = Env::serving_from(
+        &exe,
+        "kh-upgrade",
+        &["--pool", "1", "--mem-budget", "4000", "--reserve", "0"],
+        MACHINE,
+    );
+    let a = e
+        .nicely(&["--cpus", "1", "--key", "kh-a", "--", &e.hold()])
+        .spawn()
+        .unwrap();
+    until_listed(&e, "running", "kh-a");
+    let like = e.nicely(&["--cpus", "1", "--key", "kh-b", "--", "touch", "ran"]);
+    let mut b = Command::new(&exe);
+    b.args(like.get_args()).current_dir(&e.dir);
+    for (k, v) in like.get_envs() {
+        match v {
+            Some(v) => b.env(k, v),
+            None => b.env_remove(k),
+        };
+    }
+    let b = b
+        .env("NICELY_CGROUP", "1")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until_listed(&e, "queue", "kh-b");
+    // As an installer does: the new binary goes in beside the old, then over it.
+    fs::copy(NICELY, bin.path().join("nicely.new")).unwrap();
+    fs::rename(bin.path().join("nicely.new"), &exe).unwrap();
+    e.go("go");
+    assert!(finish(a).success());
+    let out = b.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(e.dir.join("ran").exists());
 }
