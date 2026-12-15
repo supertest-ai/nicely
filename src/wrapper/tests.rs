@@ -3264,3 +3264,102 @@ fn history_drops_pre_twin_entries_keeps_later_cached_runs_and_preserves_ordinary
         "4 420 10000 2000 250\n"
     );
 }
+
+/// platform-frontend:test-unit on build-02 (#167), in recorded order: (workers, peak MB, ms,
+/// failed). The w4 run ages out of the 10-run ring when the w13 run is recorded.
+const TEST_UNIT_B02: [(usize, u64, u64, bool); 18] = [
+    (4, 825, 34_697, false),
+    (16, 2282, 16_543, false),
+    (16, 2324, 13_079, false),
+    (16, 2456, 13_642, false),
+    (16, 2357, 8_941, false),
+    (16, 2346, 11_076, false),
+    (16, 2286, 16_407, false),
+    (16, 2364, 10_909, false),
+    (6, 337, 14_174, true),
+    (14, 573, 2_856, false),
+    (13, 612, 5_288, false),
+    (30, 1044, 2_157, false),
+    (12, 485, 3_518, false),
+    (15, 598, 3_068, false),
+    (1, 192, 34_270, false),
+    (1, 191, 32_962, false),
+    (1, 191, 36_871, true),
+    (9, 416, 5_883, false),
+];
+
+fn test_unit_run((workers, mb, dur_ms, failed): (usize, u64, u64, bool)) -> history::Run {
+    history::Run {
+        workers,
+        mb,
+        dur_ms,
+        failed,
+        ..Default::default()
+    }
+}
+
+/// Sizes an undeclared `--cpus 1..31` task from what `file` holds, as the wrapper does.
+fn sized_from_file(file: &std::path::Path) -> pool::Want {
+    let declared = pool::Want {
+        cpu_min: 1,
+        cpu_max: 31,
+        mem_per_worker: 0,
+        mem_fixed: 0,
+        mem_cap: None,
+    };
+    let h = history::load_from(file);
+    history::size_memory(&h, history::kept_fit_from(file), declared, false).0
+}
+
+#[test]
+fn undeclared_ranged_fit_survives_the_narrow_run_ageing_out_of_the_ring() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mem/test-unit");
+    let (with_w4, rest) = TEST_UNIT_B02.split_at(10);
+    for &r in with_w4 {
+        history::record_to(&file, test_unit_run(r));
+    }
+    let fitted = sized_from_file(&file);
+    assert!(fitted.mem_per_worker > 0, "{fitted:?}");
+
+    // Recording w13 drops w4: the ring alone now spans 13..16, under 2x.
+    history::record_to(&file, test_unit_run(rest[0]));
+    assert!(history::load_from(&file).iter().all(|r| r.workers > 4));
+    let after = sized_from_file(&file);
+    assert_eq!(after, fitted, "the fit flipped when w4 aged out");
+    // The w30 grant books along the slope, not flat at 1.25 x the widest peak.
+    let flat = history::estimate(&history::load_from(&file), 0, 0, 31, false).unwrap();
+    assert!(pool::mem_for(&after, 30) > flat);
+
+    // Replay the rest of the key's runs through more ring turnover: a fit stays kept (the w30 run
+    // gives the ring its own 2x span, whose fit then replaces it), and every booking covers each
+    // run's own peak with headroom at its width.
+    for &r in &rest[1..] {
+        assert!(
+            history::kept_fit_from(&file).is_some(),
+            "fit lost before {r:?}"
+        );
+        let want = sized_from_file(&file);
+        let run = test_unit_run(r);
+        let need = (run.mb as f64 * history::HEADROOM).ceil() as usize;
+        assert!(pool::mem_for(&want, run.workers) >= need, "{r:?}: {want:?}");
+        history::record_to(&file, run);
+    }
+}
+
+#[test]
+fn a_kept_fit_is_dropped_once_a_run_peaks_above_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mem/test-unit");
+    for &r in &TEST_UNIT_B02[..11] {
+        history::record_to(&file, test_unit_run(r));
+    }
+    let kept = history::kept_fit_from(&file).expect("a fit kept past turnover");
+    // A w10 run well above what the kept fit allows at w10; the ring still spans under 2x.
+    let above = (kept.fixed + kept.per_worker * 10.0) as u64 + 500;
+    history::record_to(&file, test_unit_run((10, above, 5_000, false)));
+    assert_eq!(history::kept_fit_from(&file), None);
+    let want = sized_from_file(&file);
+    let flat = history::estimate(&history::load_from(&file), 0, 0, 31, false).unwrap();
+    assert_eq!((want.mem_fixed, want.mem_per_worker), (flat, 0));
+}
