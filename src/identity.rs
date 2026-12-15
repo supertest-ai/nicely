@@ -12,7 +12,7 @@ pub const PROTOCOL: u32 = 4;
 
 /// The first release whose `nicely run` hands off to the server's binary and says its protocol on
 /// `REQ`. A server refuses a `REQ` from an older one (ADR 0002 §12).
-pub const RUN_MIN_CLIENT_VERSION: &str = "0.10.1";
+pub const RUN_MIN_CLIENT_VERSION: &str = "0.11.0";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Identity {
