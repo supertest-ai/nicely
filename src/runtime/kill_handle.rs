@@ -120,37 +120,67 @@ pub(crate) fn validate(
     Ok(KillHandle { kill: fd, dir })
 }
 
-/// Whether the cgroup at `dir` still has processes: `Some(false)` once empty, `None` once gone.
-fn populated(dir: &Path) -> Option<bool> {
-    let events = std::fs::read_to_string(dir.join("cgroup.events")).ok()?;
-    Some(events.lines().any(|l| l == "populated 1"))
+/// How long to wait before trying a slice again after an error that isn't its removal.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// The cgroup is gone: its directory was removed (`ENOENT` on open, `ENODEV` through an open
+/// descriptor).
+fn gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENODEV)
+}
+
+/// Whether the cgroup still has processes, read through `events`, its open `cgroup.events`.
+/// Reading through the polled descriptor also acknowledges its notification. A removed cgroup
+/// reads as empty; any other error is returned, because it says nothing about the slice.
+fn populated(events: &std::fs::File) -> io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = [0u8; 512];
+    match events.read_at(&mut buf, 0) {
+        Ok(n) => Ok(String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .any(|l| l == "populated 1")),
+        Err(e) if gone(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Kills everything in the handle's slice (`cgroup.kill`, SIGKILL to every process in it) when it
-/// is populated, then returns once it is empty or gone (`ENODEV`): only then may its charge go.
-pub(crate) fn kill_and_wait(handle: KillHandle) {
-    if populated(&handle.dir) != Some(true) {
-        return;
+/// is populated, then returns once it is empty or gone: only then may its charge go. An error
+/// that doesn't show the slice gone is reported to `warn` (the first one only) and the whole
+/// step tried again, so the charge stays held rather than going to a slice nobody checked.
+pub(crate) fn kill_and_wait(handle: KillHandle, mut warn: impl FnMut(&io::Error)) {
+    let mut warned = false;
+    while let Err(e) = kill_until_empty(&handle) {
+        if !warned {
+            warn(&e);
+            warned = true;
+        }
+        std::thread::sleep(RETRY);
     }
-    let rc = unsafe { libc::write(handle.kill.as_raw_fd(), b"1".as_ptr().cast(), 1) };
-    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENODEV) {
-        return;
-    }
-    wait_empty(&handle.dir);
 }
 
-/// Blocks until the cgroup at `dir` is empty or removed, woken by the kernel's notification on
-/// `cgroup.events` (a modified event), with a bounded poll so a missed one costs a second.
-fn wait_empty(dir: &Path) {
+fn kill_until_empty(handle: &KillHandle) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let Ok(events) = std::fs::OpenOptions::new()
+    let events = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC)
-        .open(dir.join("cgroup.events"))
-    else {
-        return;
+        .open(handle.dir.join("cgroup.events"))
+    {
+        Err(e) if gone(&e) => return Ok(()),
+        r => r?,
     };
-    while populated(dir) == Some(true) {
+    if !populated(&events)? {
+        return Ok(());
+    }
+    if unsafe { libc::write(handle.kill.as_raw_fd(), b"1".as_ptr().cast(), 1) } < 0 {
+        let e = io::Error::last_os_error();
+        if gone(&e) {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    // Woken by the kernel's notification on `cgroup.events`; the timeout bounds a missed one.
+    while populated(&events)? {
         let mut pfd = libc::pollfd {
             fd: events.as_raw_fd(),
             events: libc::POLLPRI,
@@ -158,6 +188,7 @@ fn wait_empty(dir: &Path) {
         };
         unsafe { libc::poll(&mut pfd, 1, 1000) };
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -276,7 +307,10 @@ mod tests {
         while !killed(dir.path()) {
             std::thread::yield_now();
         }
-        assert!(!t.is_finished(), "returned while the slice was still populated");
+        assert!(
+            !t.is_finished(),
+            "returned while the slice was still populated"
+        );
         std::fs::write(dir.path().join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
         t.join().unwrap();
     }

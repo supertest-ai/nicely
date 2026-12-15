@@ -497,7 +497,12 @@ pub(crate) fn serve(
                     thread::spawn(move || {
                         let killed = handle.is_some();
                         if let Some(h) = handle {
-                            kill_handle::kill_and_wait(h);
+                            kill_handle::kill_and_wait(h, |e| {
+                                eprintln!(
+                                    "nicely: warning: cannot read a closed task's slice ({e}); \
+                                     holding its charge and trying again"
+                                )
+                            });
                         }
                         let _ = wtx.send(WireKind::KillDone { op, target, killed });
                     });
