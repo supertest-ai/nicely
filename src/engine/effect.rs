@@ -39,6 +39,8 @@ pub enum Effect {
     MakeFifo {
         op: OpId,
         lease: LeaseId,
+        /// The lease's connection, which sent the FIFO's descriptor with its `REQ`.
+        conn: ConnId,
         tokens: usize,
     },
     PutTokens {
@@ -1424,7 +1426,12 @@ pub fn project_effects(
         effects.push(Effect::Publish { line: watch_line });
     }
     for &(op, lease, tokens) in &commit.make_fifos {
-        effects.push(Effect::MakeFifo { op, lease, tokens });
+        effects.push(Effect::MakeFifo {
+            op,
+            lease,
+            conn: ConnId(0),
+            tokens,
+        });
     }
     for &(op, lease, max) in &commit.take_tokens {
         effects.push(Effect::TakeTokens { op, lease, max });

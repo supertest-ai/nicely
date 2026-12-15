@@ -556,6 +556,51 @@ fn a_closing_task_owned_lease_keeps_its_slots_until_fifo_setup_settles() {
     )));
 }
 
+#[test]
+fn a_leases_fifo_is_the_one_its_own_connection_sent_even_when_admitted_later() {
+    let mut s = EngineState::new(EngineConfig::new(3, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let made_for = |effects: &[Effect]| -> Vec<ConnId> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::MakeFifo { conn, .. } => Some(*conn),
+                _ => None,
+            })
+            .collect()
+    };
+    let (a, b) = (
+        ProcKey {
+            pid: 21,
+            start_time: 1,
+        },
+        ProcKey {
+            pid: 22,
+            start_time: 2,
+        },
+    );
+    let first = request(
+        &mut s,
+        &mut seq,
+        ConnId(5),
+        Some(a),
+        req_frame(3, PriorityClass::Gate, a, vec![]),
+    );
+    assert_eq!(made_for(&first), vec![ConnId(5)]);
+    drive_fifo_effects(&mut s, &mut seq, first);
+    let queued = request(
+        &mut s,
+        &mut seq,
+        ConnId(9),
+        Some(b),
+        req_frame(3, PriorityClass::Gate, b, vec![]),
+    );
+    assert_eq!(made_for(&queued), vec![], "the pool is full");
+    let closed = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(5) });
+    let effects = drive_fifo_effects(&mut s, &mut seq, closed);
+    assert_eq!(made_for(&effects), vec![ConnId(9)]);
+}
+
 /// Drives MakeFifo / PutTokens / RemoveFifo effects synchronously in unit tests.
 fn drive_fifo_effects(state: &mut EngineState, seq: &mut u64, effects: Vec<Effect>) -> Vec<Effect> {
     let mut all = effects.clone();

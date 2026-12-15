@@ -13,6 +13,7 @@ mod cli;
 mod config;
 mod engine;
 mod events;
+mod fdpass;
 mod fold;
 mod identity;
 mod machine;

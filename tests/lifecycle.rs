@@ -2,12 +2,16 @@
 //! SHUTDOWN_IF_IDLE, which it honours only with nothing granted or waiting.
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+#[path = "support/lease.rs"]
+mod lease;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
@@ -524,8 +528,9 @@ fn a_nicely_run_that_does_not_say_its_protocol_is_refused_loudly() {
     let reply = e.ask("REQ 1 gate proto=99");
     assert!(reply.starts_with("ERR protocol"), "{reply}");
     assert!(reply.contains("99"), "{reply}");
-    let reply = e.ask(&format!("REQ 1 gate proto={}", e.proto()));
-    assert!(reply.starts_with("GRANT 1 "), "{reply}");
+    let fifo = lease::own_fifo(&e.dir.join("own.fifo"));
+    let (_s, reply) = lease::ask(&e.dir.join("s"), 1, e.proto(), Some(fifo.as_raw_fd()));
+    assert_eq!(reply, "GRANT 1");
 }
 
 #[test]
@@ -796,74 +801,51 @@ fn a_malformed_test_machine_stops_the_server_with_why() {
 }
 
 #[test]
-fn a_failed_fifo_request_ends_and_the_next_lease_gets_the_pool() {
-    let e = Env::new("fifo-fail", &["--pool", "2", "--reserve", "0"]);
-    // A directory at the FIFO path makes creation fail even when running as root.
-    let runtime = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
-    fs::create_dir(runtime.join(format!("l{}-1.fifo", e.server.id()))).unwrap();
-
-    let request = || {
-        let mut stream = UnixStream::connect(e.dir.join("s")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        writeln!(stream, "REQ 2 gate proto={}", e.proto()).unwrap();
-        BufReader::new(stream)
-    };
-    let mut failed = request();
-    let mut reply = String::new();
-    failed
-        .read_line(&mut reply)
-        .expect("FIFO creation failure must reach the client");
-    assert!(reply.starts_with("ERR "), "{reply:?}");
-    reply.clear();
+fn a_req_without_a_fifo_of_its_own_is_refused_loudly_and_the_next_lease_gets_the_pool() {
+    let e = Env::new("fifo-refused", &["--pool", "2", "--reserve", "0"]);
+    let sock = e.dir.join("s");
+    let plain = fs::File::create(e.dir.join("plain")).unwrap();
+    for fd in [None, Some(plain.as_raw_fd())] {
+        let (_s, reply) = lease::ask(&sock, 2, e.proto(), fd);
+        assert!(
+            reply.starts_with("ERR ") && reply.contains("FIFO"),
+            "{reply:?}"
+        );
+    }
+    let mut fifo = lease::own_fifo(&e.dir.join("own.fifo"));
+    let (_s, reply) = lease::ask(&sock, 2, e.proto(), Some(fifo.as_raw_fd()));
+    assert_eq!(reply, "GRANT 2", "the refused leases held nothing");
     assert_eq!(
-        failed.read_line(&mut reply).unwrap(),
-        0,
-        "server closes failed lease"
+        lease::tokens_in(&mut fifo),
+        1,
+        "one token beside the implicit slot"
     );
-
-    let mut next = request();
-    next.read_line(&mut reply).unwrap();
-    assert!(reply.starts_with("GRANT 2 "), "{reply:?}");
 }
 
 #[test]
-fn servers_sharing_a_runtime_directory_keep_their_fifos_separate() {
-    let e = Env::new("fifo-shared", &["--pool", "2"]);
-    let command = e
-        .nicely(&["serve", "--pool", "2"])
-        .env("NICELY_SOCK", e.dir.join("other"))
-        .env_remove("NICELY_LOG")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut other = Env {
-        dir: e.dir.clone(),
-        server: command,
-    };
-    until(5, "the other server's socket", || {
-        e.dir.join("other").exists()
-    });
-    let lease = |socket| {
-        let mut stream = UnixStream::connect(e.dir.join(socket)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        writeln!(stream, "REQ 2 gate proto={}", e.proto()).unwrap();
-        let mut reply = String::new();
-        BufReader::new(&stream).read_line(&mut reply).unwrap();
-        let path = reply.trim().strip_prefix("GRANT 2 ").expect(&reply);
-        (stream, PathBuf::from(path))
-    };
-    let (_a, first) = lease("s");
-    let (b, second) = lease("other");
-    assert_ne!(first, second);
-    writeln!(&b, "DONE").unwrap();
-    until(5, "the second lease's FIFO is removed", || !second.exists());
-    assert!(first.exists(), "the other server's FIFO is still usable");
-    other.server.kill().unwrap();
-    other.server.wait().unwrap();
+fn a_lease_gets_its_tokens_through_the_fifo_its_client_made_and_unlinked() {
+    let e = Env::new("fifo-own", &["--pool", "4", "--reserve", "0"]);
+    let path = e.dir.join("own.fifo");
+    let mut fifo = lease::own_fifo(&path);
+    let s = UnixStream::connect(e.dir.join("s")).unwrap();
+    lease::send(
+        &s,
+        &format!("REQ 3 gate proto={}", e.proto()),
+        Some(fifo.as_raw_fd()),
+    );
+    // The client unlinks its FIFO as soon as it likes: the server holds the descriptor.
+    fs::remove_file(&path).unwrap();
+    let mut reply = String::new();
+    BufReader::new(&s).read_line(&mut reply).unwrap();
+    assert_eq!(reply.trim_end(), "GRANT 3");
+    assert_eq!(lease::tokens_in(&mut fifo), 2);
+    assert!(
+        fs::read_dir(&e.dir)
+            .unwrap()
+            .flatten()
+            .all(|f| !f.file_name().to_string_lossy().ends_with(".fifo")),
+        "the server makes no FIFO of its own"
+    );
 }
 
 #[test]
