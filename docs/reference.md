@@ -590,7 +590,7 @@ copy into its prompt, without writing any files.
 | Command | Purpose |
 |---|---|
 | `nicely sample [SECS]` | Sample competing outside CPU cores once per second for `SECS` seconds (default `30`), printing `competing_cores`, `busy_cores`, `yielding_cores`, `psi_some10`, and final `median`, `p90`, `max`. Run while idle to choose `--baseline`. |
-| `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` (or gzipped `.jsonl.gz`) trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry, Replay & OpenTelemetry](analysis.md#offline-replay). |
+| `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` (or gzipped `.jsonl.gz`) trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry & Replay](analysis.md#offline-replay). |
 | `nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json\|--csv]` | Fold one or more `events-*.jsonl` files offline into per-minute utilisation buckets, `queue>0` and `any running` p10/p50/p90 tables, wait-cause share, idle-while-queued share, and the ten worst hours. See [`nicely report`](#nicely-report). |
 | `nicely cpu ROOT_PID...` | Every 5 s, print `busy ours outside` CPU core rates for one or more root PIDs until their trees stop reporting CPU time. |
 | `nicely bench --key K [flags] -- CMD...` | Sweep task widths, bisect the scaling knee, fit fixed + per-worker memory, and print a JSON sizing report. See [Sizing tasks: `nicely bench`](#sizing-tasks-nicely-bench). |
@@ -675,14 +675,13 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |
 | `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |
-| `NICELY_OTEL_TRACES_FILE` | Server | Opt-in path (`0600`) for writing OTLP-JSON lines for `engine.step` and `runtime.effect` spans. |
 | `NICELY_HANDOFF` | Wrapper, `run`, `status`, `top` | Internal marker set during binary handoff to the version of the server handed off to. A handed-off wrapper or `run` hands off again only if that server has since been replaced by another version; a handed-off `status` or `top` never hands off again. Stripped before running `CMD`. |
 | `NICELY_REQUEUE` | Wrapper | Internal: the original arrival (epoch ms) a queued wrapper passes on when it hands off to a replacement server's binary, so the handed-off wrapper re-asks with `arrived_ms=` and keeps its place in the queue; stripped before running `CMD`. |
 | `NICELY_NO_JOB_CONTROL` | Wrapper | Internal marker set during macOS verified binary handoff when the outer wrapper lacks a job-control parent (for example, a session-leader PTY), so the handed-off wrapper does not mistake the outer handoff process for a job-control shell and deadlock on `raise(SIGSTOP)` (instead tearing down stopped children); stripped before running `CMD`. |
 | `NICELY_SERVE_ARGS_SOURCE` | Wrapper (autostart), `ensure`, `serve` | Internal marker naming where an auto-started server got its arguments (`config`, `env_fallback`, or `built_in`); set only in the server's environment. |
 | `NICELY_PARENT`, `NICELY_PARENT_START` | Wrapper, `run` | Exported by a governed wrapper to `CMD` so nested wrappers and `nicely run` subdivide the parent's grant safely. |
 | `NICELY_CPUS`, `NICELY_WORKERS`, `NICELY_MEM_MB`, `NICELY_GRANTED` | Exported to `CMD` | Granted resources exported to child processes (`NICELY_GRANTED` is set by `nicely run`). |
-| `T3CODE_THREAD_ID` | Wrapper | If set, recorded with the task and run in `top`, `status --json`, and local `events-*.jsonl` (never shipped by the OTel recipe). |
+| `T3CODE_THREAD_ID` | Wrapper | If set, recorded with the task and run in `top`, `status --json`, and local `events-*.jsonl`. |
 
 ## Files and directories
 

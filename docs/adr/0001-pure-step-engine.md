@@ -518,6 +518,7 @@ when `Ctl` consumes `competing_mc` (never stalling feedback for a late wrapper f
   focused on `events-YYYY-MM.jsonl`. Engine step/effect `tracing` spans are zero-cost when off;
   opt-in export (`NICELY_OTEL_TRACES_FILE`, `0600`, bounded payload) writes OTLP-JSON trace lines to
   a separate file (shipping spans requires adding an OTLP-JSON trace receiver to the Collector).
+  *Removed in 0.11 (#253): the Collector recipe, its check and the span export had no user.*
 - **Replaying v0.4.x / v0.5.0 `events` traces:** Converter builds an approximate `WirePacket`
   stream tagged as approximate. Lease holdings are missing, arrivals are reconstructed, samples are
   ten seconds apart, and task finishes stay fixed at their historical timestamps. Use these traces
