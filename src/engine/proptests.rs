@@ -309,8 +309,16 @@ fn action_strategy() -> impl Strategy<Value = Action> {
     ]
 }
 
+/// 64 cases a run, or `PROPTEST_CASES` (CI sets 200).
+fn cases() -> ProptestConfig {
+    let n = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    ProptestConfig::with_cases(n.unwrap_or(64))
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    #![proptest_config(cases())]
 
     #[test]
     fn random_traces_preserve_all_safety_invariants_and_exact_replay(
@@ -1771,7 +1779,7 @@ fn overrun_candidate_strategy() -> impl Strategy<Value = OverrunCandidateSpec> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    #![proptest_config(cases())]
 
     #[test]
     fn overrun_backfill_bounds_head_delay_and_prevents_short_task_starvation(
