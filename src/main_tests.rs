@@ -1200,6 +1200,7 @@ fn a_signal_as_the_command_starts_is_passed_on() {
         },
         |_| {},
     );
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (128 + libc::SIGTERM, true));
     assert!(t.elapsed() < Duration::from_secs(20));
 }
@@ -1217,6 +1218,7 @@ fn a_signal_after_the_command_exits_does_not_mark_it_stopped() {
             }
         },
     );
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (0, false));
 }
 
@@ -1469,6 +1471,7 @@ fn done_is_said_only_once_the_command_has_really_exited() {
     );
     assert_eq!(calls, 2);
     assert!(saw_done);
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (7, false));
 }
 
@@ -1509,6 +1512,7 @@ fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
         },
     );
     let _ = std::fs::remove_file(&flag);
+    let res = res.expect("CMD starts");
     assert_eq!(res.rc, 128 + libc::SIGKILL);
     assert!(res.cancelled);
     assert!(

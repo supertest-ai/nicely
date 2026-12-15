@@ -1,7 +1,7 @@
 //! Supervise a command's process group (or descendant tree in Case 4) and report its lifecycle.
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, exit};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
@@ -619,12 +619,13 @@ fn wait_for_resume_or_grace(child_pid: i32, stop_sig: i32) -> bool {
 }
 
 /// Supervises `c` using [`PendingTtyForeground`] placement and reports `PGID` (when `c` owns its
-/// process group), `DONE`, and optional `STOPPED`.
+/// process group), `DONE`, and optional `STOPPED`. `None` when `c` could not start (said on
+/// stderr; exit 127), so the caller can clean up before it exits.
 pub(crate) fn supervise(
     c: Command,
     on_spawn: impl FnOnce(i32, bool),
     report: impl FnMut(&str),
-) -> SuperviseOutcome {
+) -> Option<SuperviseOutcome> {
     supervise_inner(c, on_spawn, report, os_waitid_nowait)
 }
 
@@ -634,7 +635,7 @@ pub(super) fn supervise_with_waiter(
     on_spawn: impl FnOnce(i32, bool),
     report: impl FnMut(&str),
     wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
-) -> SuperviseOutcome {
+) -> Option<SuperviseOutcome> {
     supervise_inner(c, on_spawn, report, wait_fn)
 }
 
@@ -683,7 +684,7 @@ fn supervise_inner(
     on_spawn: impl FnOnce(i32, bool),
     mut report: impl FnMut(&str),
     wait_fn: impl FnMut(i32) -> Result<WaitNoWait, i32>,
-) -> SuperviseOutcome {
+) -> Option<SuperviseOutcome> {
     let job_control_parent = has_job_control_parent();
     c.env_remove(NO_JOB_CONTROL_ENV);
     let pending_tty = PendingTtyForeground::prepare(&mut c);
@@ -702,7 +703,7 @@ fn supervise_inner(
             drop(pending_tty);
             drop(pending_signals);
             eprintln!("nicely: {:?}: {e}", c.get_program());
-            exit(127)
+            return None;
         }
     };
     let child_pid = child.id() as i32;
@@ -799,12 +800,12 @@ fn supervise_inner(
             _ => 1,
         }
     };
-    SuperviseOutcome {
+    Some(SuperviseOutcome {
         rc,
         cancelled,
         leader_peak_kb,
         stopped_sig: stopped_sig.map(stop_sig_name),
-    }
+    })
 }
 
 #[cfg(test)]

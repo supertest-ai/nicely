@@ -756,7 +756,8 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
             let _ = writeln!(&s, "{line}");
         },
     )
-    .rc;
+    // CMD that can't start still unlinks the FIFO, on return.
+    .map_or(127, |outcome| outcome.rc);
     drop(_fds);
     rc
 }

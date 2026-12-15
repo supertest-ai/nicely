@@ -955,7 +955,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let run_start_wall_ms = now_ms() as u64;
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
-    let outcome = supervise(c, watch, |line| up.send(line));
+    let Some(outcome) = supervise(c, watch, |line| up.send(line)) else {
+        std::process::exit(127)
+    };
     let mut rc = outcome.rc;
     let stopped = outcome.cancelled;
     let stopped_sig = outcome.stopped_sig;
