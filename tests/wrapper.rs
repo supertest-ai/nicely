@@ -1891,11 +1891,8 @@ fn a_task_killed_by_sigkill_stops_its_group_while_sigpipe_leaves_helpers() {
         .nicely(&["--cpus", "1", "--", "sh", "-c", kill_script])
         .spawn()
         .unwrap();
-    until("leader pid", || {
-        e.dir.join("leader.pid").exists().then_some(())
-    });
-    let lpid: i32 = e.read("leader.pid").parse().unwrap();
-    let hpid: i32 = e.read("helper.pid").parse().unwrap();
+    let lpid = e.pid("leader.pid");
+    let hpid = e.pid("helper.pid");
     unsafe { libc::kill(lpid, libc::SIGKILL) };
     let st = finish(child);
     assert_eq!(st.code(), Some(137));
@@ -2790,7 +2787,7 @@ fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_c
             "--",
             "sh",
             "-c",
-            "printf '%s|%s|%s\\n' '{mem}' \"$NICELY_MEM_MB\" \"$NICELY_CONTAINER_ARGS\" > out; exec ./hold",
+            "printf '%s|%s|%s\\n' '{mem}' \"$NICELY_MEM_MB\" \"$NICELY_CONTAINER_ARGS\" > out.tmp && mv out.tmp out; exec ./hold",
         ])
         .spawn()
         .unwrap();
@@ -2927,7 +2924,7 @@ fn non_sliced_run_with_folded_container_mem_keeps_full_client_peak_in_history() 
             "--",
             "sh",
             "-c",
-            "echo '{mem}' > mem2; exec ./hold go-2",
+            "echo '{mem}' > mem2.tmp && mv mem2.tmp mem2; exec ./hold go-2",
         ])
         .spawn()
         .unwrap();
@@ -3100,7 +3097,7 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
             "--",
             "sh",
             "-c",
-            "echo '{mem}' > mem-first; exec ./hold go-first",
+            "echo '{mem}' > mem-first.tmp && mv mem-first.tmp mem-first; exec ./hold go-first",
         ])
         .spawn()
         .unwrap();
@@ -3164,7 +3161,7 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
             "--",
             "sh",
             "-c",
-            "echo '{mem}' > mem-second; exec ./hold go-second",
+            "echo '{mem}' > mem-second.tmp && mv mem-second.tmp mem-second; exec ./hold go-second",
         ])
         .spawn()
         .unwrap();
@@ -3196,7 +3193,7 @@ fn container_mem_relearns_client_only_history_without_double_counting_prior_runs
             "--",
             "sh",
             "-c",
-            "echo '{mem}' > mem-nocmem; exec ./hold go-nocmem",
+            "echo '{mem}' > mem-nocmem.tmp && mv mem-nocmem.tmp mem-nocmem; exec ./hold go-nocmem",
         ])
         .spawn()
         .unwrap();
@@ -3557,7 +3554,7 @@ fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_conta
             "--",
             "sh",
             "-c",
-            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > out8; exec ./hold go8",
+            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > out8.tmp && mv out8.tmp out8; exec ./hold go8",
         ])
         .spawn()
         .unwrap();
@@ -3606,7 +3603,7 @@ fn container_mem_per_worker_books_at_granted_width_for_two_widths_and_sets_conta
             "--",
             "sh",
             "-c",
-            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > out4; exec ./hold go4",
+            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > out4.tmp && mv out4.tmp out4; exec ./hold go4",
         ])
         .spawn()
         .unwrap();
@@ -3651,7 +3648,7 @@ fn container_mem_per_worker_floor_holds_on_nominal_below_lo_nested_clamp_and_off
             "--",
             "sh",
             "-c",
-            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > nom; exec ./hold gonom",
+            "printf '%s|%s|%s\\n' '{cpus}' '{mem}' \"$NICELY_CONTAINER_ARGS\" > nom.tmp && mv nom.tmp nom; exec ./hold gonom",
         ])
         .spawn()
         .unwrap();
@@ -3859,7 +3856,7 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
             "--",
             "sh",
             "-c",
-            "printf '%s|%s' '{cpus}' '{mem}' > r1; exec ./hold gor1",
+            "printf '%s|%s' '{cpus}' '{mem}' > r1.tmp && mv r1.tmp r1; exec ./hold gor1",
         ])
         .spawn()
         .unwrap();
@@ -4007,7 +4004,7 @@ fn sliced_run_with_container_mem_per_worker_caps_slice_at_client_plus_cw() {
             "--",
             "sh",
             "-c",
-            "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice.name; exec ./hold goslice",
+            "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice.name.tmp && mv slice.name.tmp slice.name; exec ./hold goslice",
         ])
         .env("NICELY_CGROUP", "1")
         .spawn()
