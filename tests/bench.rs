@@ -195,24 +195,62 @@ fn bench_exits_nonzero_and_still_prints_json_when_a_run_fails() {
     assert_eq!(v["knee"]["verdict"], "INSUFFICIENT");
 }
 
+/// A stand-in for the `nicely` wrapper that `nicely bench` runs (`NICELY_TEST_BENCH_EXE`). It
+/// records one run of the `--cpus` width it is given, taking 4 s at width 1 and 1.5 s wider, and a
+/// quiet sample after it, as a server would. Real runs take what the machine's load makes them.
+const FAKE_WRAPPER: &str = r#"
+import json, os, sys, time
+args = sys.argv[1:]
+width = int(args[args.index("--cpus") + 1])
+key = args[args.index("--key") + 1]
+duration = 4000 if width == 1 else 1500
+start = int(time.time() * 1000)
+end = start + duration
+task = {"t": end, "kind": "task", "run": os.environ["NICELY_LABEL"], "task": key,
+        "cpus_min": width, "cpus_max": width, "width": width, "start_ms": start,
+        "duration_ms": duration, "wait_ms": 0, "ran": True, "exit": 0,
+        "cpu_ms": duration * width, "peak_mb": 100}
+sample = {"t": end + 1, "kind": "sample", "cores_outside": 0.0, "pressure": "normal",
+          "mem_backstop": False}
+d = os.path.join(os.environ["XDG_STATE_HOME"], "nicely")
+os.makedirs(d, exist_ok=True)
+with open(os.path.join(d, time.strftime("events-%Y-%m.jsonl", time.gmtime(start / 1000))), "a") as f:
+    f.write(json.dumps(task) + "\n" + json.dumps(sample) + "\n")
+"#;
+
 #[test]
 fn bench_adds_width_one_and_bisects_midpoint_between_passing_and_failing_widths() {
-    let e = Env::new("bisect");
-    let out = e
-        .bench(&[
-            "--widths",
-            "2,4",
-            "--repeat",
-            "1",
-            "--key",
-            "bisect-k",
-            "--",
-            "sh",
-            "-c",
-            "if [ \"{cpus}\" -eq 1 ]; then sleep 0.4; else sleep 0.15; fi",
+    let dir = PathBuf::from("/tmp").join(format!("nb-bisect-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("fake-wrapper.py");
+    fs::write(&source, format!("#!/usr/bin/env python3\n{FAKE_WRAPPER}")).unwrap();
+    // Installed by another process: an exec of a file this process wrote could find a write
+    // descriptor that another test's forked child inherited still open (ETXTBSY, Linux).
+    let fake = dir.join("fake-wrapper");
+    assert!(
+        Command::new("install")
+            .args(["-m", "755"])
+            .arg(&source)
+            .arg(&fake)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = Command::new(NICELY)
+        .args([
+            "bench", "--widths", "2,4", "--repeat", "1", "--key", "bisect-k", "--", "true",
         ])
+        .env("NICELY_TEST_BENCH_EXE", &fake)
+        .env("NICELY", "1")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_LABEL")
+        .current_dir(&dir)
         .output()
         .unwrap();
+    let _ = fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -221,30 +259,26 @@ fn bench_adds_width_one_and_bisects_midpoint_between_passing_and_failing_widths(
     );
     let v: serde_json::Value =
         serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("bad json ({err}): {stdout}"));
-    let widths = v["widths"].as_array().expect("widths array");
-    // This host's real load can invalidate a width, and then nothing is bisected. Only load may.
-    if let Some(w) = widths.iter().find(|w| w["valid"] == false) {
-        assert!(
-            matches!(
-                w["invalid_reason"].as_str(),
-                Some("outside_load" | "mem_pressure")
-            ),
-            "{v}"
-        );
-        return;
-    }
-    let measured: Vec<u64> = widths
+    let measured: Vec<(u64, usize)> = v["widths"]
+        .as_array()
+        .expect("widths array")
         .iter()
-        .map(|w| w["width"].as_u64().unwrap())
+        .map(|w| {
+            (
+                w["width"].as_u64().unwrap(),
+                w["runs"].as_array().unwrap().len(),
+            )
+        })
         .collect();
+    // Width 2 scales from width 1 and width 4 doesn't, so bench measures the width between them.
     assert_eq!(
         measured,
-        vec![1, 2, 3, 4],
+        vec![(1, 1), (2, 1), (3, 1), (4, 1)],
         "expected width 1 added and midpoint 3 bisected: {v}"
     );
-    assert_eq!(v["knee"]["verdict"], "FOUND");
-    assert_eq!(v["knee"]["width"], 2);
-    assert_eq!(v["proposed"]["cpus"], "1..2");
+    assert_eq!(v["knee"]["verdict"], "FOUND", "{v}");
+    assert_eq!(v["knee"]["width"], 2, "{v}");
+    assert_eq!(v["proposed"]["cpus"], "1..2", "{v}");
 }
 
 fn find_task_events(state_dir: &Path, label: &str, key: &str) -> Vec<serde_json::Value> {
