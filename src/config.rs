@@ -387,10 +387,14 @@ pub struct System {
 /// The system config at `p`: `None` when there is no file, an error when it has no absolute
 /// `socket` or can't be read.
 fn system_at(p: &Path) -> Result<Option<System>, String> {
-    if !p.exists() {
-        return Ok(None);
-    }
-    let f: SystemFile = read_toml(p)?;
+    let text = match std::fs::read_to_string(p) {
+        Ok(text) => text,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let f: SystemFile = parse_toml(&text)?;
     match f.socket {
         Some(socket) if socket.is_absolute() => Ok(Some(System {
             socket,

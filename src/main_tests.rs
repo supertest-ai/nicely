@@ -1231,7 +1231,7 @@ fn door_dir(tag: &str) -> PathBuf {
 #[test]
 fn the_door_sees_a_client_whether_accepted_or_still_in_the_backlog() {
     let d = door_dir("sees");
-    let door = Door::bind(&d.join("s")).unwrap();
+    let door = Door::bind(&d.join("s"), None).unwrap();
     assert!(door.quiet());
     let c = UnixStream::connect(d.join("s")).unwrap();
     assert!(!door.quiet(), "a client in the backlog");
@@ -1247,7 +1247,7 @@ fn the_door_sees_a_client_whether_accepted_or_still_in_the_backlog() {
 fn leaving_keeps_the_socket_for_a_late_client_and_otherwise_holds_off_new_servers() {
     let d = door_dir("leave");
     let sock = d.join("s");
-    let door = Door::bind(&sock).unwrap();
+    let door = Door::bind(&sock, None).unwrap();
     let starting = File::create(sock.with_extension("start")).unwrap();
     assert_eq!(
         unsafe { libc::flock(starting.as_raw_fd(), libc::LOCK_EX) },
