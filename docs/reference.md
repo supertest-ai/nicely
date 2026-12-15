@@ -33,6 +33,43 @@ require_scope = true                              # server: refuse tasks with no
 daemon_cgroups = ["system.slice/docker.service", "system.slice/containerd.service"]  # Linux daemon cgroups summed for telemetry
 ```
 
+### Requiring a scope
+
+`require_scope = true` in the server's `config.toml`, or `NICELY_REQUIRE_SCOPE=1` in its
+environment (Linux), makes the server hold every task to a systemd scope instead of letting it run
+unscoped (see `NICELY_CGROUP`). The server decides from what it can observe, not from what a client
+says about itself:
+
+- **Before the grant**, it refuses, at queue time, a task that says it has no scope, a task that
+  doesn't ask for one (`enforce` other than `cgroup`: a wrapper that believes it is nested because
+  of a leaked `NICELY_PARENT`, or a hand-written request), and a task whose process the server
+  can't see (another pid namespace, `hidepid`). The command never starts; the wrapper exits `69`
+  naming the reason, and the `task` event has `ran: false`.
+- **After the grant**, every 1 s sample looks at the wrapper's children (from the process table)
+  and their `/proc/<pid>/cgroup`. A child in `nicely-<wrapper pid>.scope` confirms the task for
+  good. A wrapper with no child (it hasn't started its command yet, or the command is done) is
+  never a violation. Once 10 s have passed since the grant, a child outside that scope, or processes
+  the server can't read, get that child's process group killed (else the group the wrapper
+  reported), once, and the `task` event has `scope_violation` saying why.
+- A task that ran and ended without a sample seeing it in its scope (a command shorter than a
+  sample, or one that was killed) has `scope_unconfirmed: true` on its `task` event and is counted
+  in `scope_unconfirmed_total`.
+
+Limits:
+
+- It detects and stops accidents; it isn't a sandbox. A misbehaving client's command can run
+  unscoped for up to 10 s before the kill, and one shorter than a sample is recorded, not stopped.
+- A scope holds a task's processes, CPU and teardown together; it is not a memory cap. A scoped
+  task with no declared memory gets no `MemoryMax`.
+- Only a process group of the task's own is killed: the child's own group, or the wrapper's when
+  the wrapper leads it. A child in a group led by something else (the shell that ran a hand-written
+  client) is recorded, not killed.
+- A wrapper inside a container or another pid namespace usually has no systemd user manager, so its
+  tasks are refused.
+- Tasks granted before a restart by a server without the setting keep running unchecked.
+- With `--supervised`, a `config.toml` the server can't read or parse stops it with exit `64` naming
+  the file, instead of a warning and the defaults.
+
 ### Precedence rules
 
 **Whether a task wrapper governs:**
@@ -401,6 +438,10 @@ one-line error (exiting `76`) if the server speaks another protocol.
     title bar and `/v1/status`).
   - `unscoped_total`: tasks granted without a systemd scope since the server started (always
     present, `0` when none; also in `/v1/status`). See `NICELY_CGROUP` and `NICELY_REQUIRE_SCOPE`.
+  - `require_scope`: whether this server requires a scope (also in `/v1/status` and its
+    `server_start` event). `scope_unconfirmed_total`: tasks under it that ran and ended without the
+    server seeing them in their scope (always present, `0` when none; also in `/v1/status`). See
+    [Requiring a scope](#requiring-a-scope).
   - `cpus_nominal`, `cpus_pool`, `cpus_used`: nominal cores, current governed share, and rounded
     committed CPU charge across active tasks and top-level leases.
   - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset fed to
@@ -772,7 +813,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |
 | `NICELY_OTEL_TRACES_FILE` | Server | Opt-in path (`0600`) for writing OTLP-JSON lines for `engine.step` and `runtime.effect` spans. |
 | `NICELY_HANDOFF` | Wrapper, `status`, `top` | Internal marker set during binary handoff so the target binary does not hand off again; stripped before running `CMD`. |
-| `NICELY_REQUIRE_SCOPE` | Server (Linux) | Set to `1` to refuse every task that has no systemd scope (see `NICELY_CGROUP`) instead of running it unscoped; `0` turns it off. Overrides `require_scope` in the server's `config.toml`; off by default. The task never starts: the wrapper prints why it has no scope and the server's refusal, and exits `69`; its `task` event has `ran: false` and `unscoped: true`. Set it on the server, not on clients: every wrapper hands off to the server's binary and the server decides. A task whose `systemd-run` fails to create its scope already exits non-zero without running, with or without it. |
+| `NICELY_REQUIRE_SCOPE` | Server (Linux) | `1`, `true` or `yes` turns it on; `0`, `false` or `no` turns it off (any case). Any other value stops `nicely serve` with exit `64`. Overrides `require_scope` in the server's `config.toml`; off by default. Set it on the server, not on clients: every wrapper hands off to the server's binary, and the server decides from what it observes. See [Requiring a scope](#requiring-a-scope). |
 | `NICELY_REQUEUE` | Wrapper | Internal: the original arrival (epoch ms) a queued wrapper passes on when it hands off to a replacement server's binary, so the handed-off wrapper re-asks with `arrived_ms=` and keeps its place in the queue; stripped before running `CMD`. |
 | `NICELY_NO_JOB_CONTROL` | Wrapper | Internal marker set during macOS verified binary handoff when the outer wrapper lacks a job-control parent (for example, a session-leader PTY), so the handed-off wrapper does not mistake the outer handoff process for a job-control shell and deadlock on `raise(SIGSTOP)` (instead tearing down stopped children); stripped before running `CMD`. |
 | `NICELY_SERVE_ARGS_SOURCE` | Wrapper (autostart), `ensure`, `serve` | Internal marker naming where an auto-started server got its arguments (`config`, `env_fallback`, or `built_in`); set only in the server's environment. |

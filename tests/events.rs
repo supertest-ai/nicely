@@ -2244,7 +2244,9 @@ fn a_hand_written_cgroup_want_whose_child_runs_outside_its_scope_is_killed_after
         ],
     );
     let mut client = hand_client(&e, "hand-outside", "sleep", "0");
-    until(20, "the client's child runs", || e.dir.join("child.pid").exists());
+    until(20, "the client's child runs", || {
+        e.dir.join("child.pid").exists()
+    });
     let child: i32 = fs::read_to_string(e.dir.join("child.pid"))
         .unwrap()
         .trim()
@@ -2252,11 +2254,16 @@ fn a_hand_written_cgroup_want_whose_child_runs_outside_its_scope_is_killed_after
         .unwrap();
     assert!(alive(child));
     // Killed once the grace is past: well before its own 60 s.
-    until(20, "the child outside the scope is killed", || !alive(child));
+    until(20, "the child outside the scope is killed", || {
+        !alive(child)
+    });
     assert!(client.wait().unwrap().success());
     let t = e.task("hand-outside");
     assert_eq!(t["scope_unconfirmed"], true, "{t}");
-    assert!(t["scope_violation"].as_str().is_some_and(|w| !w.is_empty()), "{t}");
+    assert!(
+        t["scope_violation"].as_str().is_some_and(|w| !w.is_empty()),
+        "{t}"
+    );
     assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 1);
     assert_eq!(e.status()["scope_unconfirmed_total"], 1);
 }
@@ -2288,10 +2295,23 @@ fn a_task_that_ends_before_its_scope_is_seen_is_recorded_unconfirmed_and_counted
 #[cfg(target_os = "linux")]
 #[test]
 fn a_leaked_nicely_parent_naming_the_server_is_refused_and_nothing_runs() {
-    let e = Env::new_with_env("scope-leak", &["--pool", "4"], &[("NICELY_REQUIRE_SCOPE", "1")]);
+    let e = Env::new_with_env(
+        "scope-leak",
+        &["--pool", "4"],
+        &[("NICELY_REQUIRE_SCOPE", "1")],
+    );
     // A wrapper that believes it is nested asks the server directly, without a scope of its own.
     let out = e
-        .nicely(&["--cpus", "1", "--key", "leaked", "--", "sh", "-c", "touch ran"])
+        .nicely(&[
+            "--cpus",
+            "1",
+            "--key",
+            "leaked",
+            "--",
+            "sh",
+            "-c",
+            "touch ran",
+        ])
         .env("NICELY_PARENT", e.dir.join("s"))
         .output()
         .unwrap();
@@ -2413,7 +2433,9 @@ fn a_supervised_server_with_a_malformed_config_does_not_start() {
     assert!(!dir.join("s").exists(), "never listened");
     // An unsupervised server still warns and runs on defaults, as before.
     let mut server = serve(false).spawn().unwrap();
-    until(10, "the unsupervised server listens", || dir.join("s").exists());
+    until(10, "the unsupervised server listens", || {
+        dir.join("s").exists()
+    });
     let _ = server.kill();
     let _ = server.wait();
     let _ = fs::remove_dir_all(&dir);
