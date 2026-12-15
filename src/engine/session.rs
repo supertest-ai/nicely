@@ -132,6 +132,7 @@ pub enum DomainFact {
     LeaseArrived {
         lease: LeaseId,
         conn: ConnId,
+        user: Option<UserId>,
         obs: ReqObservation,
     },
     LeasePgid {
@@ -315,6 +316,7 @@ pub fn project_wire(
                         out.push(DomainFact::LeaseArrived {
                             lease,
                             conn: *conn,
+                            user: entry.user,
                             obs,
                         });
                     } else {

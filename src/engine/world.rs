@@ -470,6 +470,9 @@ pub struct LeaseState {
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
     pub peer: Option<ProcKey>,
+    /// The connection's kernel-verified uid: a lease nests only under its own user's work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<UserId>,
     pub pgid: Option<i32>,
     pub leader_start_time: Option<u64>,
     pub phase: LeasePhase,
@@ -1121,11 +1124,12 @@ impl WorldState {
         }
     }
 
-    /// Resolves the nearest eligible active owner (`!done` & active grant) for a `REQ` observation
-    /// by matching `ProcKey` against `ancestors` (nearest first, including PID 1) or
-    /// `pgrp_leader_parent`.
+    /// Resolves the nearest eligible active owner (`!done` & active grant) of `user`'s own for a
+    /// `REQ` observation by matching `ProcKey` against `ancestors` (nearest first, including PID 1)
+    /// or `pgrp_leader_parent`. Another user's task or lease is never an owner (ADR 0002 §3).
     pub fn resolve_owner(
         &self,
+        user: Option<UserId>,
         ancestors: &[ProcKey],
         pgrp_leader_parent: Option<ProcKey>,
     ) -> Option<OwnerId> {
@@ -1138,13 +1142,13 @@ impl WorldState {
         for key in candidates {
             // Check active tasks whose peer ProcKey matches.
             for t in self.tasks.values() {
-                if t.is_eligible_owner() && t.peer == Some(key) {
+                if t.is_eligible_owner() && t.peer == Some(key) && t.user == user {
                     return Some(OwnerId::Task(t.id));
                 }
             }
             // Check active leases whose peer ProcKey matches.
             for l in self.leases.values() {
-                if l.is_eligible_owner() && l.peer == Some(key) {
+                if l.is_eligible_owner() && l.peer == Some(key) && l.user == user {
                     return Some(OwnerId::Lease(l.id));
                 }
             }
@@ -1479,10 +1483,15 @@ impl WorldState {
             DomainFact::TaskClosed { task, .. } => {
                 self.close_task(task, delta);
             }
-            DomainFact::LeaseArrived { lease, conn, obs } => {
+            DomainFact::LeaseArrived {
+                lease,
+                conn,
+                user,
+                obs,
+            } => {
                 let seq = self.next_arrival_seq;
                 self.next_arrival_seq += 1;
-                let owner = self.resolve_owner(&obs.ancestors, obs.pgrp_leader_parent);
+                let owner = self.resolve_owner(user, &obs.ancestors, obs.pgrp_leader_parent);
                 self.leases.insert(
                     lease,
                     LeaseState {
@@ -1494,6 +1503,7 @@ impl WorldState {
                         arrival_mono_ms: self.now_mono_ms,
                         arrival_wall_ms: self.now_wall_ms,
                         peer: obs.peer,
+                        user,
                         pgid: None,
                         leader_start_time: None,
                         phase: LeasePhase::Waiting,

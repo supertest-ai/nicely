@@ -81,16 +81,142 @@ fn request(
     peer: Option<ProcKey>,
     frame: ClientFrame,
 ) -> Vec<Effect> {
+    request_as(state, seq, conn, peer, None, frame)
+}
+
+fn request_as(
+    state: &mut EngineState,
+    seq: &mut u64,
+    conn: ConnId,
+    peer: Option<ProcKey>,
+    user: Option<UserId>,
+    frame: ClientFrame,
+) -> Vec<Effect> {
+    send(state, seq, WireKind::ConnOpened { conn, peer, user });
+    send(state, seq, WireKind::Frame { conn, frame })
+}
+
+fn lease_granted(effects: &[Effect], to: ConnId) -> bool {
+    effects.iter().any(|e| {
+        matches!(e, Effect::Send { conn, frame: ServerFrame::GrantLease { .. } } if *conn == to)
+    })
+}
+
+#[test]
+fn a_lease_never_borrows_from_another_users_task() {
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let (alice, bob) = (Some(UserId(1001)), Some(UserId(1002)));
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let want = want_frame(2, 2, PriorityClass::Gate, None);
+    request_as(&mut s, &mut seq, ConnId(1), Some(task), alice, want);
+
+    // Bob's process runs under alice's task, but her task's slots aren't his to use: the pool is
+    // full, so his lease waits.
+    let bobs = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let req = req_frame(2, PriorityClass::Gate, bobs, vec![task]);
+    let effects = request_as(&mut s, &mut seq, ConnId(2), Some(bobs), bob, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(!lease_granted(&effects, ConnId(2)), "{effects:?}");
+
+    // Alice's own lease under the same task borrows from it.
+    let alices = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    let req = req_frame(1, PriorityClass::Gate, alices, vec![task]);
+    let effects = request_as(&mut s, &mut seq, ConnId(3), Some(alices), alice, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(3)), "{effects:?}");
+}
+
+#[test]
+fn a_lease_never_borrows_from_another_users_lease() {
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let (alice, bob) = (Some(UserId(1001)), Some(UserId(1002)));
+    let outer = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let req = req_frame(2, PriorityClass::Gate, outer, vec![]);
+    let effects = request_as(&mut s, &mut seq, ConnId(1), Some(outer), alice, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(1)), "{effects:?}");
+
+    let bobs = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let req = req_frame(1, PriorityClass::Gate, bobs, vec![outer]);
+    let effects = request_as(&mut s, &mut seq, ConnId(2), Some(bobs), bob, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(!lease_granted(&effects, ConnId(2)), "{effects:?}");
+
+    let alices = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    let req = req_frame(1, PriorityClass::Gate, alices, vec![outer]);
+    let effects = request_as(&mut s, &mut seq, ConnId(3), Some(alices), alice, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    // The pool is full: only borrowing from her own outer lease can grant alice's inner one.
+    assert!(lease_granted(&effects, ConnId(3)), "{effects:?}");
+}
+
+#[test]
+fn a_crashed_task_never_cancels_another_users_lease_that_runs_under_it() {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let (alice, bob) = (Some(UserId(1001)), Some(UserId(1002)));
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let want = want_frame(2, 2, PriorityClass::Gate, None);
+    request_as(&mut s, &mut seq, ConnId(1), Some(task), alice, want);
+    let bobs = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let req = req_frame(2, PriorityClass::Gate, bobs, vec![task]);
+    let effects = request_as(&mut s, &mut seq, ConnId(2), Some(bobs), bob, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(2)), "{effects:?}");
+    let pgid = ClientFrame::Pgid {
+        pgid: bobs.pid,
+        leader_start_time: Some(bobs.start_time),
+    };
     send(
-        state,
-        seq,
-        WireKind::ConnOpened {
-            conn,
-            peer,
-            user: None,
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: pgid,
         },
     );
-    send(state, seq, WireKind::Frame { conn, frame })
+
+    // Alice's wrapper dies without DONE.
+    let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    let bob_touched = effects.iter().any(|e| match e {
+        Effect::Kill { pgid, .. } => *pgid == bobs.pid,
+        Effect::Send { conn, .. } => *conn == ConnId(2),
+        _ => false,
+    });
+    assert!(!bob_touched, "{effects:?}");
 }
 
 /// A run a batch started, as `(group, uid)`.

@@ -179,6 +179,7 @@ fn done_immediately_revokes_owner_eligibility_and_pid1_is_matched_by_prockey() {
             arrival_mono_ms: 0,
             arrival_wall_ms: 1_000,
             peer: Some(pid1),
+            user: None,
             pgid: Some(1),
             leader_start_time: Some(10),
             phase: LeasePhase::Active {
@@ -199,10 +200,14 @@ fn done_immediately_revokes_owner_eligibility_and_pid1_is_matched_by_prockey() {
         },
     );
     // PID 1 with matching start_time is found!
-    assert_eq!(w.resolve_owner(&[pid1], None), Some(OwnerId::Lease(lid)));
+    assert_eq!(
+        w.resolve_owner(None, &[pid1], None),
+        Some(OwnerId::Lease(lid))
+    );
     // Recycled PID 1 with different start_time is NOT matched!
     assert_eq!(
         w.resolve_owner(
+            None,
             &[ProcKey {
                 pid: 1,
                 start_time: 999
@@ -214,5 +219,5 @@ fn done_immediately_revokes_owner_eligibility_and_pid1_is_matched_by_prockey() {
     // After DONE (even while socket stays open), PID 1 no longer confers nesting!
     let mut d = WorldDelta::default();
     w.apply_fact(DomainFact::LeaseDone { lease: lid }, &mut d);
-    assert_eq!(w.resolve_owner(&[pid1], None), None);
+    assert_eq!(w.resolve_owner(None, &[pid1], None), None);
 }

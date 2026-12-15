@@ -543,6 +543,8 @@ test calling `cargo build` via `nicely run`):
   client) is tracked by the server's token-ownership tree using `(pid, start_time)` process keys so
   the child immediately borrows the parent's implicit slot (1 token, zero extra pool charge) and can
   transfer spare explicit tokens from the parent's FIFO without deadlocking even on a 1-core pool.
+  A parent must belong to the same user (the connections' `SO_PEERCRED` uid): a `nicely run`
+  under another user's task or lease is a top-level lease of its own.
 
 ## 6. The pure-step engine and offline replay
 
