@@ -79,14 +79,22 @@ impl Env {
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+        serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
-    /// Rewrites one field of the running server's identity, as another version's would read.
+    /// Rewrites one field of the running server's identity, as another version's would read,
+    /// without the loaded image's id, so the binary it names is run unverified.
     fn pretend(&self, field: &str, value: &str) {
         let mut id = self.identity().unwrap();
         id[field] = value.into();
-        fs::write(self.dir.join("nicely/server.json"), id.to_string()).unwrap();
+        let id = id.as_object_mut().unwrap();
+        id.remove("exe_dev");
+        id.remove("exe_ino");
+        fs::write(
+            self.dir.join("s.identity.json"),
+            serde_json::to_string(id).unwrap(),
+        )
+        .unwrap();
     }
 
     /// Another copy of nicely: a different executable, as another version would be.

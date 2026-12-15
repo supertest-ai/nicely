@@ -52,7 +52,7 @@ impl Env {
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+        serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
     /// The wire protocol the server says it speaks.
@@ -112,7 +112,7 @@ impl Env {
 
     fn cleaned_up(&self) {
         assert!(
-            !self.dir.join("nicely/server.json").exists(),
+            !self.dir.join("s.identity.json").exists(),
             "identity left behind"
         );
         assert!(!self.dir.join("s").exists(), "socket left behind");
@@ -174,6 +174,10 @@ fn the_server_records_its_identity() {
     assert_eq!(id["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(id["exe"], canonical(NICELY));
     assert_eq!(id["sock"], e.dir.join("s").display().to_string());
+    assert!(
+        !e.dir.join("nicely/server.json").exists(),
+        "the per-user identity for pre-0.6 clients is gone"
+    );
 }
 
 #[test]
@@ -668,7 +672,7 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         String::from_utf8_lossy(&out.stderr)
     );
     let id: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("nicely/server.json")).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(dir.join("s.identity.json")).unwrap()).unwrap();
     let pid = id["pid"].as_i64().unwrap() as i32;
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
     // Stopping the caller's unit (if it's still there) kills what's in its cgroup.

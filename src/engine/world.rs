@@ -286,7 +286,8 @@ pub struct TaskState {
     pub last_blocked: Option<(BlockReason, String)>,
     /// Historical fact: admitted as a spare-using backfill while this queue entry was head.
     pub past_head: Option<QueueId>,
-    /// Legacy v0.4.1 nested leases currently borrowing slots from this task's width.
+    /// Nested leases found by process ancestry (env scrubbed of `NICELY_PARENT`) currently
+    /// borrowing slots from this task's width.
     pub legacy_children: BTreeMap<LeaseId, usize>,
     /// Owner-local FIFO queue for legacy nested leases waiting when task width is fully lent.
     pub local_queue: VecDeque<LeaseId>,

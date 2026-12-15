@@ -23,4 +23,10 @@ This file collects what the next release changes, so its notes are complete when
 - **`nicely sample` and `nicely serve --baseline` are removed.** An unset `--baseline` was `0`, which
   is what every server now uses. For a machine whose steady outside load you want the pool to
   ignore, use `--no-feedback`.
+- **Wrappers and clients older than 0.6.0 are no longer recognised.** A `nicely run` whose
+  `NICELY_PARENT` comes without `NICELY_PARENT_START` is not treated as nested; it says so and asks
+  the server. The per-user `$XDG_STATE_HOME/nicely/server.json` is no longer written or read; the
+  server's identity is `<sock>.identity.json`.
+- A server started with `--baseline` in its args exits `64` after upgrading (wrappers then run
+  ungoverned until the flag is removed from the args).
 - A removed command or flag exits `64` and prints the usage, rather than running or being ignored.

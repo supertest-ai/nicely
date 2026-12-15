@@ -382,7 +382,9 @@ Key behavioral details:
 - **Inside a live governed task:** If `NICELY_PARENT` points to a live enclosing task wrapper,
   `nicely run` creates a private jobserver FIFO pre-filled with `min(N, NICELY_CPUS) - 1` explicit
   tokens (the task's implicit slot makes `min(N, NICELY_CPUS)` total) and runs in the task's process
-  group without contacting the server. If `NICELY_PARENT` is stale, it logs a notice, clears
+  group without contacting the server. A parent is live only when its process start time matches
+  `NICELY_PARENT_START`. If `NICELY_PARENT` is stale or comes without `NICELY_PARENT_START` (a
+  wrapper older than 0.6.0), it logs a notice, clears
   `NICELY_PARENT`/`NICELY_PARENT_START`, and asks the server instead.
 
 ## Sizing tasks: `nicely bench`
@@ -683,9 +685,8 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
 | `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for `nicely replay`. A running server gzips it to `.jsonl.gz` once it is unmodified for over an hour and its writer is this server or has exited; it is deleted after 14 days unmodified. |
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
-| `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients by a per-user server; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
-| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
+| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, the server's identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
 
 For optional telemetry-only history tokens and all local-only `task` event fields, see
 [Memory learning](how-it-works.md#memory-learning) and
