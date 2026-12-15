@@ -270,6 +270,48 @@ WantedBy=timers.target
 A supervisor's `PATH` is usually minimal, so name `nicely` by its full path where it isn't on it
 (the units above use mise's shim; use whatever `command -v nicely` prints).
 
+### One server for several users
+
+On a shared Linux host, one supervised server can govern every developer's work
+([ADR 0003](docs/adr/0003-shared-server-host-config.md)). Create a `nicely` system user and group,
+add each developer to the group, and run `loginctl enable-linger` for each. Install
+`/etc/systemd/system/nicely.service`, then `systemctl enable --now nicely.service`:
+
+```ini
+[Unit]
+Description=nicely shared CPU and memory governor
+
+[Service]
+User=nicely
+Group=nicely
+UMask=0007
+RuntimeDirectory=nicely
+RuntimeDirectoryMode=0750
+StateDirectory=nicely
+StateDirectoryMode=0750
+Environment=NICELY_SOCK=/run/nicely/nicely.sock
+Environment=XDG_STATE_HOME=/var/lib/nicely
+ExecStart=/usr/local/bin/nicely serve --supervised --status-http 127.0.0.1:9448
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Put these three lines in `/etc/environment` and `/etc/environment.d/60-nicely.conf`, and with
+`export` in `/etc/profile.d/nicely.sh`, so that ssh commands, cron, login shells and user units all
+reach the shared server:
+
+```sh
+NICELY_SOCK=/run/nicely/nicely.sock
+NICELY_SUPERVISED=1
+NICELY=1
+```
+
+Everyone in group `nicely` sees every task. The events log is in `/var/lib/nicely/nicely/`; read it
+with `XDG_STATE_HOME=/var/lib/nicely nicely report`.
+
 ## How jobs reach the shared governor
 
 Every wrapped command first checks whether governing is on (`NICELY`, else `config.toml`, else off).
@@ -335,6 +377,7 @@ flowchart LR
 | [Versions, Handoff & Troubleshooting](docs/troubleshooting.md) | Running multiple versions on one machine, verified binary handoff, autostart and idle upgrades, and diagnosing common issues (ungoverned runs, OOM kills, queue waits, server handoff errors). |
 | [Telemetry & Replay](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, and deterministic offline replay (`nicely replay` and `--events`). |
 | [ADR 0001: Pure-step server engine](docs/adr/0001-pure-step-engine.md) | Historical architecture design record for the 0.6.0 engine rewrite and token-ownership model. |
+| [ADR 0003: Shared server through host configuration](docs/adr/0003-shared-server-host-config.md) | How one supervised server governs several users on a shared Linux host, its trust model and its limits. |
 | [Contributing](CONTRIBUTING.md) | Task syntax compatibility rule, cross-version invariants, and test workflow. |
 
 ## Compatibility and threat model
