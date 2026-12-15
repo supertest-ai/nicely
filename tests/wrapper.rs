@@ -4547,7 +4547,11 @@ fn a_task_in_a_git_checkout_records_its_repo_and_never_the_remote_url() {
         .current_dir(checkout.join("pkg"))
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = e
         .nicely(&["--cpus", "1", "--key", "repo-outside", "--", "true"])
         .output()
