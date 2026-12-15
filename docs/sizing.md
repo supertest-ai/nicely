@@ -368,7 +368,8 @@ For live inspection, use:
 
 ### Reading `events-YYYY-MM.jsonl`
 
-The monthly log under `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` records `kind: "task"` and
+The monthly log under `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` (in system mode,
+`/var/lib/nicely/`) records `kind: "task"` and
 10-second `kind: "sample"` lines (DuckDB queries live in [docs/analysis.md](analysis.md#queries-duckdb)):
 
 - **`peak_mb` vs. `mem_mb` (+ `container_mem_host_mb`):** Compare `peak_mb` against total host

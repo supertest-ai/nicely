@@ -434,7 +434,7 @@ so `nicely` sees both `CMD` and its containers in `peak_mb`.
 
 ### 1. Read measured whole-group peaks across widths
 
-From `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` with DuckDB:
+From `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` (in system mode, `/var/lib/nicely/`) with DuckDB:
 
 ```sql
 WITH ev AS (

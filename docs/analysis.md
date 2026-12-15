@@ -1,8 +1,9 @@
 # Telemetry, Replay, and OpenTelemetry
 
 `nicely serve` writes two complementary local JSONL logs under `$XDG_STATE_HOME/nicely/` (default
-`~/.local/state/nicely/`), or in system mode under the unit's state directory (`$STATE_DIRECTORY`,
-else `/var/lib/nicely/`); read the paths below from there on such a host:
+`~/.local/state/nicely/`), or in system mode under the service's state directory
+(`/var/lib/nicely/`, readable only with the access the host grants); read the paths below from
+there on such a host:
 
 - **Monthly event record (`events-YYYY-MM.jsonl`, UTC):** append-only summary of every server
   start, run start/finish, completed task (including nested tasks), and 10-second machine sample.
