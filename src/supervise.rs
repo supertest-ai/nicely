@@ -41,6 +41,8 @@ pub(crate) struct SuperviseOutcome {
     /// Signal name (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`) when nicely terminated a stopped
     /// child to avoid holding a grant indefinitely.
     pub stopped_sig: Option<&'static str>,
+    /// CMD's own memory high-water mark (KB) as it exited, unreaped (macOS; 0 elsewhere).
+    pub leader_peak_kb: u64,
 }
 
 enum StopDecision {
@@ -689,7 +691,7 @@ fn supervise_inner(
     let mut cancelled = false;
     let mut stopped_sig: Option<i32> = None;
 
-    let status = match wait_exited_nowait_with(child_pid, wait_fn, |stop_sig| {
+    let waited = wait_exited_nowait_with(child_pid, wait_fn, |stop_sig| {
         if watch_stops {
             tty.restore();
             // Mirror stop to the parent shell; wait until shell resumes us with SIGCONT.
@@ -713,7 +715,10 @@ fn supervise_inner(
             teardown_stopped_child(child_pid, own_pgrp);
             StopDecision::Terminate(stop_sig)
         }
-    }) {
+    });
+    // Before it's reaped, so its pid is still its own: the sampler may have missed its peak.
+    let leader_peak_kb = crate::wrapper::largest_peak_kb(&[child_pid]);
+    let status = match waited {
         Ok(WaitNoWait::Stopped(stop_sig)) => {
             stopped_sig = Some(stop_sig);
             tty.restore();
@@ -760,6 +765,7 @@ fn supervise_inner(
     SuperviseOutcome {
         rc,
         cancelled,
+        leader_peak_kb,
         stopped_sig: stopped_sig.map(stop_sig_name),
     }
 }

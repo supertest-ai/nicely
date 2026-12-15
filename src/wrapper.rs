@@ -999,7 +999,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         (false, false, false)
     };
-    let peak = peak.load(Relaxed).max(reaped);
+    let peak = peak
+        .load(Relaxed)
+        .max(reaped)
+        .max(outcome.leader_peak_kb >> 10);
     let kernel_oom = (scoped && oom_killed(&unit)) || slice_oom;
     // Without a cap, nothing of nicely's killed it: the machine ran out of memory.
     let killed = over.load(Relaxed) || (cap > 0 && kernel_oom);
@@ -1905,9 +1908,10 @@ fn run_off(want: &Want, width: usize, nproc: usize, cmd: &[String]) -> i32 {
 
 /// macOS: the largest phys_footprint high-water mark (KB) of any of `pids`, so a peak between two
 /// samples still counts. One process's peak is a floor under the tree's, so it never over-reports.
-/// (A process that lives less than a sample interval is still missed.)
+/// (A process that lives less than a sample interval is still missed, unless it is CMD itself:
+/// `supervise` reads that one as it exits.)
 #[cfg(target_os = "macos")]
-fn largest_peak_kb(pids: &[i32]) -> u64 {
+pub(crate) fn largest_peak_kb(pids: &[i32]) -> u64 {
     pids.iter()
         .filter_map(|&p| {
             let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
@@ -1919,7 +1923,7 @@ fn largest_peak_kb(pids: &[i32]) -> u64 {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn largest_peak_kb(_: &[i32]) -> u64 {
+pub(crate) fn largest_peak_kb(_: &[i32]) -> u64 {
     0
 }
 
