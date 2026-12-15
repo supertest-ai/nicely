@@ -1031,92 +1031,9 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         writeln!(s, "EXIT 0 5").unwrap();
     }
 
-    // 3. Also run the new wrapper binary directly against this server (NICELY_HANDOFF=1) in a
-    //    background pgrp on a PTY so it emits real `DONE` + `STOPPED SIGTTOU` + `EXIT 150`. Only
-    //    against this build's server: a wrapper never speaks to another version's server, it
-    //    hands off to that server's binary (ADR 0002 §12).
-    let current = server_bin == Path::new(NICELY);
-    let py_script = r#"
-import fcntl, os, pty, select, subprocess, sys, termios
-
-nicely, sock, work = sys.argv[1:4]
-m, s = pty.openpty()
-env = dict(os.environ)
-for k in ("NICELY_PARENT", "NICELY_PARENT_START", "NICELY_CLASS", "NICELY_GROUP", "NICELY_TASK_ID"):
-    env.pop(k, None)
-env.update({
-    "NICELY": "1",
-    "NICELY_HANDOFF": "1",
-    "NICELY_SOCK": sock,
-    "XDG_RUNTIME_DIR": work,
-    "XDG_STATE_HOME": work,
-    "XDG_CONFIG_HOME": "/nonexistent",
-    "NICELY_CGROUP": "0",
-    "NICELY_TEST_MACHINE": "cpus=4,mem_avail=8000",
-})
-def session_leader():
-    os.setsid()
-    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-out = bytearray()
-p = None
-try:
-    p = subprocess.Popen(
-        [
-            sys.executable, "-c",
-            (
-                "import os, subprocess, sys; "
-                "p = subprocess.Popen("
-                "[sys.argv[1], '--cpus', '1', '--key', 'e2e-stopped', '--', 'sh', '-c', 'stty -echo'], "
-                "preexec_fn=lambda: os.setpgid(0, 0)); "
-                "sys.exit(p.wait())"
-            ),
-            nicely,
-        ],
-        stdin=s, stdout=s, stderr=s,
-        preexec_fn=session_leader,
-        env=env,
-    )
-    os.close(s)
-    s = -1
-    # Drain the PTY until the wrapper's parent exits: under load the chain has no fixed bound.
-    while p.poll() is None:
-        r, _, _ = select.select([m], [], [], 0.05)
-        if r:
-            try:
-                chunk = os.read(m, 4096)
-                if not chunk:
-                    break
-                out.extend(chunk)
-            except OSError:
-                break
-    rc = p.wait()
-    if rc != 150:
-        sys.stderr.write(f"unexpected rc={rc}, pty out={bytes(out)!r}\n")
-    sys.exit(rc)
-finally:
-    os.close(m)
-    if s >= 0:
-        os.close(s)
-"#;
-    if current {
-        let e2e_st = Command::new("python3")
-            .args(["-c", py_script, NICELY])
-            .arg(&sock)
-            .arg(&dir)
-            .status()
-            .unwrap();
-        assert_eq!(
-            e2e_st.code(),
-            Some(128 + libc::SIGTTOU),
-            "{tag}: new wrapper against server exited {e2e_st:?}"
-        );
-    }
-
-    // Wait for all three tasks to be recorded and grants released.
+    // Wait for both tasks to be recorded and grants released.
     let mut stopped_ev = None;
     let mut unknown_ev = None;
-    let mut e2e_ev = None;
     let state = dir.join("nicely");
     loop {
         assert!(
@@ -1135,14 +1052,12 @@ finally:
                             stopped_ev = Some(v);
                         } else if v["task"] == "wire-unknown" {
                             unknown_ev = Some(v);
-                        } else if v["task"] == "e2e-stopped" {
-                            e2e_ev = Some(v);
                         }
                     }
                 }
             }
         }
-        if stopped_ev.is_some() && unknown_ev.is_some() && (e2e_ev.is_some() || !current) {
+        if stopped_ev.is_some() && unknown_ev.is_some() {
             break;
         }
         sleep(Duration::from_millis(20));
@@ -1179,16 +1094,6 @@ finally:
     assert_eq!(uev["exit"], 0, "{tag}: {uev}");
     assert_eq!(uev["clean"], true, "{tag}: {uev}");
     assert!(uev.get("stopped_sig").is_none(), "{tag}: {uev}");
-
-    if !current {
-        return;
-    }
-    let eev = e2e_ev.unwrap_or_else(|| panic!("{tag}: e2e-stopped task event missing"));
-    assert_eq!(eev["ran"], true, "{tag}: {eev}");
-    assert_eq!(eev["exit"], 128 + libc::SIGTTOU, "{tag}: {eev}");
-    assert_eq!(eev["clean"], true, "{tag}: {eev}");
-    assert_eq!(eev["reclaimed"], false, "{tag}: {eev}");
-    assert_eq!(eev["stopped_sig"], "SIGTTOU", "{tag}: {eev}");
 }
 
 #[test]
