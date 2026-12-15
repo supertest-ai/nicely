@@ -80,14 +80,15 @@ pub struct Snapshot {
     /// A supervisor owns the server (`nicely serve --supervised`). Absent from an older server.
     #[serde(default)]
     pub supervised: bool,
-    /// Tasks granted without a systemd scope since the server started (0 from an older server).
+    /// Tasks granted without a systemd scope since the server started (0 when the server doesn't
+    /// send it).
     #[serde(default)]
     pub unscoped_total: u64,
-    /// The effective `require_scope` (`false` from an older server).
+    /// The effective `require_scope` (`false` when the server doesn't send it).
     #[serde(default)]
     pub require_scope: bool,
-    /// Tasks a server requiring a scope (`require_scope`) never saw running in one before they
-    /// ended, since the server started.
+    /// Since the server started, how many tasks ended before any sample saw them in their
+    /// systemd scope, while `require_scope` was on.
     #[serde(default)]
     pub scope_unconfirmed_total: u64,
     /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
@@ -314,14 +315,15 @@ pub struct HttpStatus {
     /// Running tasks marked `unscoped` (omitted when none).
     #[serde(default, skip_serializing_if = "crate::pool::is_zero_usize")]
     pub running_unscoped: usize,
-    /// Tasks granted without a systemd scope since the server started (0 from an older server).
+    /// Tasks granted without a systemd scope since the server started (0 when the server doesn't
+    /// send it).
     #[serde(default)]
     pub unscoped_total: u64,
-    /// The effective `require_scope` (`false` from an older server).
+    /// The effective `require_scope` (`false` when the server doesn't send it).
     #[serde(default)]
     pub require_scope: bool,
-    /// Tasks a server requiring a scope (`require_scope`) never saw running in one before they
-    /// ended, since the server started.
+    /// Since the server started, how many tasks ended before any sample saw them in their
+    /// systemd scope, while `require_scope` was on.
     #[serde(default)]
     pub scope_unconfirmed_total: u64,
     /// A supervisor owns the server (`nicely serve --supervised`).

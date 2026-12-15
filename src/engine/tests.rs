@@ -9977,17 +9977,12 @@ fn cgroup_want_frame() -> ClientFrame {
     }
 }
 
-/// A server requiring a scope. Its grace, `scope_grace_ms` (G in the docs), is how long after
-/// the grant a task may still be outside its scope without it counting.
+/// A server requiring a scope. Its grace, `scope_grace_ms` (G below), is how long after the
+/// grant a task may still be outside its scope without it counting.
 fn require_scope_state() -> EngineState {
     let mut cfg = EngineConfig::new(8, 16_000);
     cfg.require_scope = true;
     EngineState::new(cfg, 1_700_000_000_000)
-}
-
-fn at(s: &mut EngineState, seq: &mut u64, mono_ms: u64, kind: WireKind) -> Vec<Effect> {
-    *seq += 1;
-    step(s, &make_pkt(*seq, mono_ms, kind))
 }
 
 /// A tick at `mono_ms` and the sample it asks for, with `scope` observed for every task root the
@@ -9998,7 +9993,7 @@ fn tick_and_sample(
     mono_ms: u64,
     scope: Option<crate::engine::wire::ScopeObs>,
 ) -> (bool, Vec<Effect>) {
-    let tick = at(s, seq, mono_ms, WireKind::Tick);
+    let tick = send_at(s, seq, mono_ms, WireKind::Tick);
     let (op, roots) = tick
         .iter()
         .find_map(|e| match e {
@@ -10020,7 +10015,7 @@ fn tick_and_sample(
             scope: scope.filter(|_| r.check_scope),
         })
         .collect();
-    let effects = at(
+    let effects = send_at(
         s,
         seq,
         mono_ms + 5,
@@ -10050,7 +10045,7 @@ fn tick_and_sample(
 }
 
 fn granted_cgroup_task(s: &mut EngineState, seq: &mut u64) {
-    at(
+    send_at(
         s,
         seq,
         10,
@@ -10060,7 +10055,7 @@ fn granted_cgroup_task(s: &mut EngineState, seq: &mut u64) {
             user: None,
         },
     );
-    let e = at(
+    let e = send_at(
         s,
         seq,
         20,
@@ -10164,7 +10159,7 @@ fn a_task_seen_in_its_scope_is_confirmed_and_checked_no_more() {
         Some(crate::engine::wire::ScopeObs::Outside { leader: None }),
     );
     assert!(!asked && kills(&e).is_empty());
-    let rec = task_record(&at(
+    let rec = task_record(&send_at(
         &mut s,
         &mut seq,
         31_000,
@@ -10175,8 +10170,8 @@ fn a_task_seen_in_its_scope_is_confirmed_and_checked_no_more() {
     assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }
 
-/// Also a `systemd-run` still waiting on the user bus at G: it is the wrapper's child, outside
-/// any scope, and fails closed.
+/// This covers a `systemd-run` still waiting on the user bus at G, the grace from
+/// `require_scope_state`: it is the wrapper's child, outside any scope, and fails closed.
 #[test]
 fn a_child_outside_the_scope_after_the_grace_is_killed_and_recorded() {
     let mut s = require_scope_state();
@@ -10202,7 +10197,7 @@ fn a_child_outside_the_scope_after_the_grace_is_killed_and_recorded() {
     assert_eq!(unscoped_total(&s), 1, "counted when it happens");
     let (asked, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 3_000, outside);
     assert!(!asked && kills(&e).is_empty());
-    let rec = task_record(&at(
+    let rec = task_record(&send_at(
         &mut s,
         &mut seq,
         20 + grace + 4_000,
@@ -10221,7 +10216,7 @@ fn unreadable_after_the_grace_kills_the_tasks_own_group() {
     let mut seq = 0;
     granted_cgroup_task(&mut s, &mut seq);
     // The wrapper said where its CMD's group is.
-    at(
+    send_at(
         &mut s,
         &mut seq,
         30,
@@ -10248,7 +10243,7 @@ fn unreadable_after_the_grace_kills_the_tasks_own_group() {
             })
         )]
     );
-    let rec = task_record(&at(
+    let rec = task_record(&send_at(
         &mut s,
         &mut seq,
         20 + grace + 3_000,
@@ -10273,7 +10268,7 @@ fn a_wrapper_with_no_children_is_never_shot_but_ends_unconfirmed() {
         );
         assert!(asked && kills(&e).is_empty(), "at {t}: {e:?}");
     }
-    let rec = task_record(&at(
+    let rec = task_record(&send_at(
         &mut s,
         &mut seq,
         20 + grace + 6_000,
@@ -10290,7 +10285,7 @@ fn a_task_that_ends_before_any_sample_is_recorded_unconfirmed_and_counted() {
     let mut seq = 0;
     assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
     granted_cgroup_task(&mut s, &mut seq);
-    let rec = task_record(&at(
+    let rec = task_record(&send_at(
         &mut s,
         &mut seq,
         200,
@@ -10308,7 +10303,7 @@ fn without_require_scope_nothing_is_checked_and_nothing_is_marked() {
     granted_cgroup_task(&mut s, &mut seq);
     let (asked, e) = tick_and_sample(&mut s, &mut seq, 30_000, None);
     assert!(!asked && kills(&e).is_empty());
-    let rec = task_record(&at(
+    let rec = task_record(&send_at(
         &mut s,
         &mut seq,
         31_000,
@@ -10347,7 +10342,7 @@ fn unscoped_total(s: &EngineState) -> u64 {
 }
 
 fn cmd_ended(s: &mut EngineState, seq: &mut u64, mono_ms: u64) {
-    at(
+    send_at(
         s,
         seq,
         mono_ms,
@@ -10377,7 +10372,7 @@ fn once_cmd_has_ended_the_wrappers_own_helpers_are_never_a_violation() {
         let (asked, e) = tick_and_sample(&mut s, &mut seq, t, helper);
         assert!(!asked && kills(&e).is_empty(), "at {t}: {e:?}");
     }
-    let rec = task_record(&at(
+    let rec = task_record(&send_at(
         &mut s,
         &mut seq,
         20 + grace + 4_000,
@@ -10426,7 +10421,7 @@ fn an_outside_sample_then_one_with_no_children_starts_the_count_again() {
 fn a_scope_kill_on_a_task_running_alone_keeps_the_run_alone_invariants() {
     let mut s = require_scope_state();
     let mut seq = 0;
-    at(
+    send_at(
         &mut s,
         &mut seq,
         10,
@@ -10444,7 +10439,7 @@ fn a_scope_kill_on_a_task_running_alone_keeps_the_run_alone_invariants() {
         }
         _ => unreachable!(),
     };
-    let e = at(
+    let e = send_at(
         &mut s,
         &mut seq,
         20,
@@ -10474,7 +10469,7 @@ fn a_scope_kill_on_a_task_running_alone_keeps_the_run_alone_invariants() {
             _ => None,
         })
         .unwrap();
-    at(
+    send_at(
         &mut s,
         &mut seq,
         20 + grace + 2_100,
@@ -10485,7 +10480,7 @@ fn a_scope_kill_on_a_task_running_alone_keeps_the_run_alone_invariants() {
         },
     );
     s.world.check_invariants().unwrap();
-    at(
+    send_at(
         &mut s,
         &mut seq,
         20 + grace + 3_000,
@@ -10507,7 +10502,7 @@ fn a_task_confirmed_before_cmd_ended_is_recorded_confirmed() {
         Some(crate::engine::wire::ScopeObs::Confirmed),
     );
     cmd_ended(&mut s, &mut seq, 1_500);
-    let rec = task_record(&at(
+    let rec = task_record(&send_at(
         &mut s,
         &mut seq,
         2_000,

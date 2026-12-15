@@ -947,7 +947,7 @@ mod tests {
             e.contains("system.toml") && e.contains("require_scope"),
             "{e}"
         );
-        // What the system file says about anything but require_scope keeps v0.10.1's handling.
+        // Only require_scope is strict in the system file: other faults there are warnings.
         for kept in [
             "socket = 1\n",
             "supervised = true\n",

@@ -2093,8 +2093,8 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_server_that_requires_a_scope_refuses_a_task_it_cannot_scope_and_nothing_runs() {
-    // `require_scope` is the server's: its config file here, with nothing in the client's
-    // environment or config, binds a wrapper whatever version it is, since every one hands off.
+    // Only the server's config sets `require_scope`; the client's environment and config don't.
+    // Every wrapper passes its request to the server, so the server's setting binds.
     let cfg = PathBuf::from("/tmp").join(format!("ne-reqscope-cfg-{}", std::process::id()));
     fs::create_dir_all(cfg.join("nicely")).unwrap();
     fs::write(cfg.join("nicely/config.toml"), "require_scope = true\n").unwrap();
@@ -2424,7 +2424,7 @@ fn with_a_user_manager_a_scoped_task_and_its_nested_task_run_confirmed() {
 }
 
 #[test]
-fn require_scope_is_reported_where_ansible_can_read_it() {
+fn require_scope_is_reported_in_the_event_log_status_json_and_http_status() {
     for (tag, value, on) in [("rs-on", "yes", true), ("rs-off", "false", false)] {
         let addr = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -2608,7 +2608,7 @@ fn a_supervised_server_with_a_malformed_config_does_not_start() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("config.toml"), "names the file: {err}");
     assert!(!dir.join("s").exists(), "never listened");
-    // An unsupervised server still warns and runs on defaults, as before.
+    // An unsupervised server warns and runs on defaults.
     let mut server = serve(false).spawn().unwrap();
     until(10, "the unsupervised server listens", || {
         dir.join("s").exists()

@@ -40,7 +40,8 @@ run unscoped (see `NICELY_CGROUP`). Only Linux with a systemd user manager can m
 host that can't (macOS, or Linux without one), every task is refused and the refusal says why.
 Set it in any of these places; earlier ones win:
 1. `NICELY_REQUIRE_SCOPE=1` in the server's environment;
-2. the system config, `/etc/nicely/config.toml`;
+2. the system config, `/etc/nicely/config.toml`, which must also set `socket`: without one the
+   whole file is ignored with a warning, `require_scope` included;
 3. the server's own `config.toml`.
 
 The server decides from what it can observe, not from what a client says about itself.
@@ -63,15 +64,17 @@ reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after 
   ended.
 - When the command ends, the wrapper says so (`CMD_ENDED`) before it runs any helper of its own,
   such as `systemctl` stopping the scope, so its teardown is never a violation. The server stops
-  checking a task once its wrapper reports that the command ended. A client that reports this
-  early keeps its grant and booking until it disconnects, like any connected task, and is no
-  longer checked; it is recorded `scope_unconfirmed` unless it was confirmed first. Any process on
-  the host can already run outside nicely without a scope; this setting does not stop that.
+  checking a task once its wrapper reports that the command ended. A client can send
+  `CMD_ENDED` while its command still runs. It then keeps its grant and booking until it
+  disconnects, like any connected task, but is no longer checked. Its `task` event has
+  `scope_unconfirmed: true` unless a sample confirmed it first. Any process on the host can
+  already run outside nicely without a scope; this setting does not stop that.
 - From 10 s after the grant, two things count as violations: a child outside that scope, and
-  processes the server can't read. One on **two samples in a row** gets a process group killed,
-  once: the child's own group, or failing that the group the wrapper reported. A kill needs two
-  samples in a row, so it can come up to a second after the 10 s. The `task` event then has
-  `unscoped: true` and `scope_violation: true`, and the task is counted in `unscoped_total`.
+  processes the server can't read. A violation seen on **two samples in a row** gets a process
+  group killed, once: the child's own group, or failing that the group the wrapper reported.
+  Because it takes two samples, a kill can come up to a second after the 10 s. The `task` event
+  then has `unscoped: true` and `scope_violation: true`, and the task is counted in
+  `unscoped_total`.
 - Before the scope exists, `systemd-run` itself is the wrapper's child, outside any scope. So a
   `systemd-run` still waiting on the user bus 10 s after the grant is killed: it fails closed.
 - The server never counts itself among a task's processes (a wrapper that started the server
@@ -89,6 +92,8 @@ Limits:
 - Only a process group of the task's own is killed: the child's own group, or the wrapper's when
   the wrapper leads it. A child in a group led by something else (the shell that ran a hand-written
   client) is recorded, not killed.
+- When the wrapper leads its group, that group is the whole shell job. In `nicely -- make | tee
+  log` typed at an interactive shell, killing the wrapper's group kills `tee` too.
 - A wrapper inside a container or another pid namespace usually has no systemd user manager, so its
   tasks are refused.
 - Tasks granted before a restart by a server without the setting keep running unchecked.
@@ -517,7 +522,8 @@ one-line error (exiting `76`) if the server speaks another protocol.
     reclaimable page cache and `slab_reclaimable`; excludes embedded BuildKit build steps, which run
     outside the slice; omitted on macOS, unsliced runs, or when unavailable), `unmeasured` (an `--unmeasured` stand-in whose
     real work is in the Docker daemon), `unscoped` (a top-level Linux task running without a
-    systemd scope, so no cgroup holds it to its grant; see `NICELY_CGROUP`), and, on Linux when daemon cgroups are observed,
+    systemd scope, so no cgroup holds it to its grant, see `NICELY_CGROUP`; or one a `require_scope`
+    server caught outside its scope, which the `task` event marks `scope_violation`), and, on Linux when daemon cgroups are observed,
     `daemon_current_mb` / `daemon_peak_mb` (`memory.current` growth since the task started) and
     `daemon_anon_current_mb` / `daemon_anon_peak_mb` (non-reclaimable `memory.stat` `anon` growth
     since the task started) with `daemon_shared` (the most `--unmeasured` tasks sharing that

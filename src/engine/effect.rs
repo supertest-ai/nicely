@@ -196,7 +196,7 @@ pub struct ServerStartRecord {
     /// `Some(true)` for `nicely serve --supervised`, which never idle-exits whatever `idle_exit_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervised: Option<bool>,
-    /// The effective `require_scope` (`false` from an older server).
+    /// The effective `require_scope` (`false` when the server doesn't send it).
     #[serde(default)]
     pub require_scope: bool,
     /// Error from binding `--status-http` when an unsupervised server kept governing without HTTP

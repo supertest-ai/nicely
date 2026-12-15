@@ -1739,9 +1739,10 @@ impl WorldState {
     }
 
     /// `require_scope`: what a sample saw of each unconfirmed task's scope. A child in the scope
-    /// confirms the task for good. A wrapper with no child is never a violation (it hasn't started
-    /// CMD, or CMD is done). Past the grace, a child outside the scope, or processes the server
-    /// can't read, get the child's group (else the task's own) killed, once.
+    /// confirms the task for good. A wrapper (the `nicely` client process) with no child is never
+    /// a violation: it hasn't started CMD, the command after `--`, or CMD is done. Past the
+    /// grace, a child outside the scope, or processes the server can't read, get the child's
+    /// group (else the task's own) killed, once.
     fn apply_scope_obs(&mut self, sample: &MachineSample, delta: &mut WorldDelta) {
         use crate::engine::wire::ScopeObs;
         let mut kills = Vec::new();
@@ -1770,7 +1771,8 @@ impl WorldState {
                 }
                 _ if !past_grace => continue,
                 // Twice running: a CMD_ENDED written before the wrapper's helpers started can
-                // still reach the engine after a sample that saw them.
+                // still reach the engine after a sample that saw them. Two samples narrow that
+                // race; they don't close it.
                 _ if !t.scope_outside_once => {
                     t.scope_outside_once = true;
                     continue;

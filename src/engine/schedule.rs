@@ -1072,9 +1072,7 @@ fn held_reason(w: &WorldState, head: QueueId, task: TaskId, why: String) -> (Blo
 }
 
 /// Why a server with `require_scope` (hold every task to a systemd scope) refuses `t` before
-/// granting it, if it does: the task says it has no scope; or its request doesn't ask for one
-/// (macOS, `NICELY_CGROUP=0`, a wrapper that thinks it runs inside another, a hand-written
-/// request); or the server can't see its process to check after the grant.
+/// granting it, if it does.
 fn scope_refusal(t: &TaskState) -> Option<&'static str> {
     if t.want.unscoped {
         Some("this task has none")

@@ -1323,11 +1323,11 @@ fn slice_cpu(stats: &HashMap<ProcKey, SliceStats>) -> HashMap<ProcKey, SliceCpu>
     stats.iter().map(|(&k, s)| (k, s.cpu)).collect()
 }
 
-/// What a `require_scope` server can see of a task's scope: whether a child of its wrapper
-/// (`root`) runs in the unit the wrapper names for it, `nicely-<root pid>.scope` (under
-/// `nicely_<root pid>.slice` or not). A wrapper with no child, before its command starts or
-/// after it ends, is
-/// [`ScopeObs::NoChildren`], never a violation by itself. `server` is this server's pid and
+/// What a server holding every task to a systemd scope (config `require_scope`) can see of a
+/// task's scope: whether a child of its wrapper (`root`) runs in the unit the wrapper names for
+/// it, `nicely-<root pid>.scope` (under `nicely_<root pid>.slice` or not). A wrapper with no
+/// child, before its command starts or after it ends, is [`ScopeObs::NoChildren`], never a
+/// violation by itself. `server` is this server's pid and
 /// process group: a wrapper that started the server keeps it as a child, and it is never the
 /// task's. `cgroup_of` reads `/proc/<pid>/cgroup`.
 pub(crate) fn scope_obs(
