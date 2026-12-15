@@ -414,8 +414,11 @@ mod tests {
         age(&closed, 2 * 3600);
         let fresh = dir.path().join("inputs-2026-01-01-test-gz-9.jsonl");
         std::fs::write(&fresh, "{}\n").unwrap();
-        // Another live server sharing the directory may still be writing its segment.
-        let other = dir.path().join("inputs-2026-01-01-other-1.jsonl");
+        // Another live server sharing the directory (this process) may still be writing its segment.
+        let other = dir.path().join(format!(
+            "inputs-2026-01-01-{}-1700-1.jsonl",
+            std::process::id()
+        ));
         std::fs::write(&other, "{}\n").unwrap();
         age(&other, 2 * 3600);
         let ancient = dir.path().join("inputs-ancient.jsonl.gz");
@@ -442,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn a_starting_server_gzips_a_dead_instances_old_segment_and_not_a_live_ones() {
+    fn a_starting_server_gzips_a_dead_instances_old_segment() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let dead_pid = child.id();
@@ -458,18 +461,17 @@ mod tests {
             p
         };
         let dead = segment(dead_pid);
-        let live = segment(std::process::id());
 
         let _writer = InputLogWriter::new(dir.path(), "mine-1".into());
         let gz = PathBuf::from(format!("{}.gz", dead.display()));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !gz.exists() && std::time::Instant::now() < deadline {
+        // gzip removes the plain file only once the .gz is written.
+        while dead.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
             gz.exists() && !dead.exists(),
             "a starting server gzips an exited server's old segment"
         );
-        assert!(live.exists(), "a live server's segment stays plain");
     }
 }

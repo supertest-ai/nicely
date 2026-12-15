@@ -803,6 +803,15 @@ fn a_probe_past_its_deadline_counts_for_nothing() {
 }
 
 #[test]
+fn a_probe_answers_when_its_process_exits_though_a_helper_keeps_stdout_open() {
+    let mut c = Command::new("sh");
+    c.args(["-c", "sleep 30 & echo /bin/true"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let out = run_bounded_probe(c, deadline, PROBE_MAX_BYTES);
+    assert_eq!(out.as_deref().map(str::trim), Some("/bin/true"));
+}
+
+#[test]
 fn a_probe_that_floods_its_output_is_cut_off() {
     let mut c = Command::new("python3");
     c.args(["-c", "import sys; sys.stdout.write('x' * 200000)"]);

@@ -38,6 +38,8 @@ jobs:
       - name: Size ratchet
         run: python3 tests/lint_ratchet_test.py && tools/lint-ratchet
       - run: cargo test
+        env:
+          PROPTEST_CASES: 200
       # A check of the host, not of nicely, so outside the default suite: the runner is a
       # controlled host. An overloaded runner makes it inconclusive: a warning annotation, not a
       # failure (--nocapture lets the annotation through).

@@ -384,6 +384,8 @@ mod tests {
         let unreadable = slice(2_000_000_004, None);
         std::fs::create_dir(unreadable.join("cgroup.procs")).unwrap();
         slice(2_000_000_005, None);
+        // No lock file, but its pid is a live nicely process (this test binary): kept.
+        slice(std::process::id() as i32, Some(""));
         // A lock no one holds: its wrapper is gone, whatever namespace its processes are in.
         slice(2_000_000_006, Some("0\n"));
         std::fs::write(lock(2_000_000_006), "").unwrap();

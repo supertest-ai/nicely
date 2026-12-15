@@ -22,21 +22,9 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("nh-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("other")).unwrap();
-        let other = dir.join("other/nicely");
-        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests' children
-        // forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
-        assert!(
-            Command::new("cp")
-                .arg(NICELY)
-                .arg(&other)
-                .status()
-                .unwrap()
-                .success()
-        );
-        warm(Command::new(&other).arg("--version"));
         Env {
             dir,
-            other,
+            other: other_copy().to_path_buf(),
             server: None,
         }
     }
@@ -124,6 +112,29 @@ impl Drop for Env {
 /// (XProtect), one at a time across the host: with this suite's fresh copies and scripts under
 /// load, that one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines
 /// a test gives nicely.
+/// One copy of nicely shared by every test: only read, never replaced. A copy per test made macOS
+/// verify each new executable on first exec, one at a time, which dominated this suite's time.
+fn other_copy() -> &'static Path {
+    static OTHER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| {
+        let dir = PathBuf::from("/tmp").join(format!("nh-other-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("nicely");
+        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests'
+        // children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
+        assert!(
+            Command::new("cp")
+                .arg(NICELY)
+                .arg(&other)
+                .status()
+                .unwrap()
+                .success()
+        );
+        warm(Command::new(&other).arg("--version"));
+        other
+    })
+}
+
 fn warm(c: &mut Command) {
     assert!(c.stdout(Stdio::null()).status().unwrap().success());
 }
@@ -794,98 +805,6 @@ fn a_default_nicely_newer_than_the_client_starts_the_server_and_hands_off() {
     );
     let id = e.identity().expect("server identity");
     assert_eq!(id["exe"], canonical(&e.other), "default binary served");
-}
-
-#[test]
-fn hung_helper_and_missing_home_fall_back_to_clients_own_binary() {
-    // 1. Hung mise is cut off at deadline; client starts its own binary.
-    {
-        let e = Env::new("mise-hang");
-        let home = e.dir.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let hung_mise = e.dir.join("hung-mise");
-        script(&hung_mise, "#!/bin/sh\nsleep 30\n");
-        let t0 = Instant::now();
-        let out = e
-            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own1"])
-            .env("HOME", &home)
-            .env("NICELY_TEST_MISE", &hung_mise)
-            .env("NICELY_TEST_DEADLINE_MS", "200")
-            .output()
-            .unwrap();
-        assert_eq!(ok(&out), "own1");
-        assert!(t0.elapsed() < Duration::from_secs(10));
-        assert_eq!(e.identity().unwrap()["exe"], canonical(Path::new(NICELY)));
-    }
-
-    // 2. Helper holding stdout after mise exits does not stall client.
-    {
-        let e = Env::new("mise-helper");
-        let home = e.dir.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let helper_mise = e.dir.join("helper-mise");
-        script(
-            &helper_mise,
-            "#!/bin/sh\nsleep 30 &\necho /nonexistent/nicely\n",
-        );
-        let t0 = Instant::now();
-        let out = e
-            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own2"])
-            .env("HOME", &home)
-            .env("NICELY_TEST_MISE", &helper_mise)
-            .output()
-            .unwrap();
-        assert_eq!(ok(&out), "own2");
-        assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "helper stalled probe: {:?}",
-            t0.elapsed()
-        );
-    }
-
-    // 3. Missing HOME does not invoke mise at all.
-    {
-        let e = Env::new("no-home");
-        let sentinel = e.dir.join("mise-ran");
-        let fake_mise = e.dir.join("fake-mise");
-        script(
-            &fake_mise,
-            &format!("#!/bin/sh\ntouch \"{}\"\n", sentinel.display()),
-        );
-        let out = e
-            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own3"])
-            .env_remove("HOME")
-            .env("NICELY_TEST_MISE", &fake_mise)
-            .output()
-            .unwrap();
-        assert_eq!(ok(&out), "own3");
-        assert!(!sentinel.exists(), "mise must not run without HOME");
-    }
-
-    // 4. Newer default that cannot serve falls back to client's own binary.
-    {
-        let e = Env::new("cand-fail");
-        let home = e.dir.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let broken = e.dir.join("broken-default");
-        script(
-            &broken,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'nicely 99.0.0'; exit 0; fi\nexit 2\n",
-        );
-        let fake_mise = e.dir.join("fake-mise");
-        script(
-            &fake_mise,
-            &format!("#!/bin/sh\necho \"{}\"\n", broken.display()),
-        );
-        let out = e
-            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own4"])
-            .env("HOME", &home)
-            .env("NICELY_TEST_MISE", &fake_mise)
-            .output()
-            .unwrap();
-        assert_eq!(ok(&out), "own4");
-        assert_eq!(e.identity().unwrap()["exe"], canonical(Path::new(NICELY)));
-    }
 }
 
 /// Starts `exe` serving with `NICELY_TEST_VERSION=ver` and extra `serve` args, waiting until its

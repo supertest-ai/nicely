@@ -134,7 +134,7 @@ fn len(v: &serde_json::Value) -> usize {
 }
 
 #[test]
-fn top_shows_the_live_server_at_every_size() {
+fn top_shows_the_live_server() {
     let mut e = Env::new(
         "sizes",
         &[
@@ -153,14 +153,13 @@ fn top_shows_the_live_server_at_every_size() {
     e.task("feat/login", "api:test", "2");
     until("api:test queued", || len(&e.status()["queue"]) == 1);
 
-    for (w, h) in [(60, 15), (80, 24), (120, 40), (200, 60), (80, 6), (40, 8)] {
-        let s = e.top(w, h);
-        assert!(s.lines().count() <= h as usize, "{w}x{h}:\n{s}");
-        for want in ["CPU", "3/4", "0.3/4.0G", "web:e2e", "api:test", "cpu"] {
-            assert!(s.contains(want), "{w}x{h}: {want:?} missing from\n{s}");
-        }
-        assert!(!s.contains('?'), "{w}x{h}: an unknown shows as ?\n{s}");
+    // Layout at every size is pinned in src/top.rs; here one size against a live server.
+    let s = e.top(80, 24);
+    assert!(s.lines().count() <= 24, "{s}");
+    for want in ["CPU", "3/4", "0.3/4.0G", "web:e2e", "api:test", "cpu"] {
+        assert!(s.contains(want), "{want:?} missing from\n{s}");
     }
+    assert!(!s.contains('?'), "an unknown shows as ?\n{s}");
     let s = e.top(120, 40);
     for want in [
         "Runs",
