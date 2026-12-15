@@ -413,9 +413,8 @@ fn a_system_server_keeps_its_state_in_the_units_state_directory_and_nothing_unde
     e.serve(&e.sock());
     let _conn = req(&e.sock());
     let state = e.state_directory();
-    until("the event record and the replay input log", || {
-        let n = names(&state);
-        n.iter().any(|n| n.starts_with("events-")) && n.iter().any(|n| n.starts_with("inputs-"))
+    until("the event record", || {
+        names(&state).iter().any(|n| n.starts_with("events-"))
     });
     assert_eq!(
         names(&e.dir.join("lib/other")),
@@ -484,9 +483,7 @@ fn a_system_servers_state_is_readable_by_its_group_alone_whatever_the_umask() {
             .find(|n| n.starts_with(prefix) && n.ends_with(".jsonl"))
             .map(|n| state.join(n))
     };
-    until("the event record and the replay input log", || {
-        record("events-").is_some() && record("inputs-").is_some()
-    });
+    until("the event record", || record("events-").is_some());
     let dir = mode(&state);
     assert_eq!(
         dir & 0o050,
@@ -494,21 +491,20 @@ fn a_system_servers_state_is_readable_by_its_group_alone_whatever_the_umask() {
         "the group can list the state directory: {dir:o}"
     );
     assert_eq!(dir & 0o027, 0, "only its owner may change it: {dir:o}");
-    for path in [record("events-").unwrap(), record("inputs-").unwrap()] {
-        let m = mode(&path);
-        assert_eq!(
-            m & 0o040,
-            0o040,
-            "the group can read {}: {m:o}",
-            path.display()
-        );
-        assert_eq!(
-            m & 0o027,
-            0,
-            "{} is the group's to read alone: {m:o}",
-            path.display()
-        );
-    }
+    let path = record("events-").unwrap();
+    let m = mode(&path);
+    assert_eq!(
+        m & 0o040,
+        0o040,
+        "the group can read {}: {m:o}",
+        path.display()
+    );
+    assert_eq!(
+        m & 0o027,
+        0,
+        "{} is the group's to read alone: {m:o}",
+        path.display()
+    );
 }
 
 /// A host of 16000 MB whose server sits under a cgroup `memory.max` of 4000 MB, as a per-user

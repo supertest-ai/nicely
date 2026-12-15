@@ -1879,25 +1879,12 @@ fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
             .unwrap();
 
         until("the server receives the younger lease", || {
-            fs::read_dir(e.dir.join("nicely"))
+            fs::read_to_string(e.dir.join("server.jsonl"))
                 .ok()?
-                .flatten()
-                .find_map(|entry| {
-                    if !entry.file_name().to_string_lossy().starts_with("inputs-") {
-                        return None;
-                    }
-                    let trace = fs::read_to_string(entry.path()).ok()?;
-                    trace
-                        .lines()
-                        .any(|line| {
-                            let Ok(packet) = serde_json::from_str::<serde_json::Value>(line) else {
-                                return false;
-                            };
-                            packet["kind"]["frame"]["cmd"] == "req"
-                                && packet["kind"]["frame"]["class"] == "background"
-                        })
-                        .then_some(())
-                })
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|ev| ev["ev"] == "state" && ev["leases"].as_u64() >= Some(1))
+                .then_some(())
         });
         assert!(
             !e.dir.join("lease_started").exists(),

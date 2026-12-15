@@ -852,62 +852,6 @@ fn a_lease_gets_its_tokens_through_the_fifo_its_client_made_and_unlinked() {
 }
 
 #[test]
-fn exact_replay_rejects_a_gap_marker_a_missing_first_packet_and_malformed_input() {
-    let e = Env::new("replay-gap", &[]);
-    assert!(!e.ask("STATUS").is_empty());
-    let state = e.dir.join("nicely");
-    let source = fs::read_dir(&state)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("inputs-")
-        })
-        .unwrap();
-    let contents = fs::read_to_string(source).unwrap();
-    let (header, packets) = contents.split_once('\n').unwrap();
-    let checkpoint: serde_json::Value = serde_json::from_str(header).unwrap();
-    let (_, tail) = packets.split_once('\n').unwrap();
-    let tail = tail.lines().collect::<Vec<_>>().join("\n");
-    assert!(!tail.is_empty(), "trace should include the status request");
-
-    let fixture = e.dir.join("fixture.jsonl");
-    let replay = || {
-        e.nicely(&["replay", fixture.to_str().unwrap()])
-            .output()
-            .unwrap()
-    };
-    fs::write(&fixture, &contents).unwrap();
-    let control = replay();
-    assert!(control.status.success(), "{control:?}");
-
-    let mut unsupported = checkpoint;
-    unsupported["checkpoint_schema_version"] = u32::MAX.into();
-    fs::write(&fixture, format!("{unsupported}\n{packets}")).unwrap();
-    let output = replay();
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("unsupported input checkpoint schema"),
-        "{output:?}"
-    );
-
-    for damage in [
-        "{\"input_log_gap\":\"oversized_packet\",\"seq\":1}\n",
-        "",
-        "{broken\n",
-    ] {
-        fs::write(&fixture, format!("{header}\n{damage}{tail}\n")).unwrap();
-        let output = replay();
-        assert!(
-            !output.status.success(),
-            "replay accepted {damage:?}: {output:?}"
-        );
-    }
-}
-
-#[test]
 fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     let e = Env::new("slow-client", &["--pool", "1", "--reserve", "0"]);
     let connect = || {
@@ -1028,7 +972,7 @@ fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
 }
 
 #[test]
-fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() {
+fn queue_aware_growth_is_reported_by_an_opted_in_server() {
     let mut e = Env::new("queue-growth", &["--feedback", "--queue-aware-growth"]);
     assert!(!e.ask("STATUS").is_empty());
     assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
@@ -1050,14 +994,6 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .any(|event| event["kind"] == "server_start" && event["queue_aware_growth"] == true)
     );
-    let trace = find("inputs-");
-    let output = e
-        .nicely(&["replay", trace.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report["batches"].as_u64().is_some_and(|n| n > 0));
 }
 
 /// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays

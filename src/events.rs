@@ -48,6 +48,18 @@ pub fn prune(dir: &Path, now_ms: u64, days: i64) {
     }
 }
 
+/// Deletes the `inputs-*.jsonl` replay logs servers before 0.11 wrote to `dir`: nothing reads
+/// or prunes them any more. shortcut: drop this once no host has run a pre-0.11 server.
+pub fn remove_input_logs(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("inputs-") && name.ends_with(".jsonl") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// `(year, month)` of a month file's name, `events-YYYY-MM.jsonl`.
 fn month_of(name: &str) -> Option<(i64, u32)> {
     let (y, m) = name
@@ -124,7 +136,11 @@ mod tests {
         left.sort();
         assert_eq!(
             left,
-            ["events-2026-12.jsonl", "inputs-notes.txt", "my-inputs-2026.jsonl"]
+            [
+                "events-2026-12.jsonl",
+                "inputs-notes.txt",
+                "my-inputs-2026.jsonl"
+            ]
         );
         remove_input_logs(&d.path().join("missing"));
     }

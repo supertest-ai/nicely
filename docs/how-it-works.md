@@ -6,7 +6,7 @@ memory limits, handles nested tasks, and uses its pure-step engine.
 - Looking for flags, config, or environment variables? See [CLI, Config & Environment Reference](reference.md).
 - Picking and refining task flags in a client repository? See [Sizing Tasks](sizing.md).
 - Troubleshooting a running server or multiple versions? See [Versions, Handoff & Troubleshooting](troubleshooting.md).
-- Querying event logs or running offline replay? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+- Querying event logs? See [Telemetry & OpenTelemetry](analysis.md).
 
 ## 1. Enforcement and crash recovery
 
@@ -547,15 +547,15 @@ test calling `cargo build` via `nicely run`):
   A parent must belong to the same user (the connections' `SO_PEERCRED` uid): a `nicely run`
   under another user's task or lease is a top-level lease of its own.
 
-## 6. The pure-step engine and offline replay
+## 6. The pure-step engine
 
 Starting in 0.6.0, `nicely serve` separates all OS I/O from scheduling logic into a deterministic
 pure-step engine (`src/engine/`) wrapped by a thin imperative runtime (`src/runtime/`):
 
 1. **Observation (Layers 0–2):** Socket frames, 1-second ticks, machine samples, signals, and async
-   FIFO/kill completions arrive on one channel, are stamped with monotonic and wall clocks plus a
-   `batch_id`, and are appended to a checkpointed input segment (`inputs-YYYY-MM-DD-<instance>-<seq>.jsonl`).
-   Layers 0–2 fold each batch passively into `EngineState` without making scheduling decisions.
+   FIFO/kill completions arrive on one channel and are stamped with monotonic and wall clocks plus a
+   `batch_id`. Layers 0–2 fold each batch passively into `EngineState` without making scheduling
+   decisions.
 2. **Action and Commit (Layer 3 / 3b):** `project_schedule` reads immutable `&WorldState` and
    computes a fresh `SchedulePlan` on every batch—no stale head, reservation, or backfill state is
    carried between steps. `commit_plan` applies grants, pending operation IDs (`OpId`), and wait
@@ -563,16 +563,14 @@ pure-step engine (`src/engine/`) wrapped by a thin imperative runtime (`src/runt
 3. **Effects (Layer 4):** `project_effects` emits a canonical `Vec<Effect>` (socket writes, FIFO
    operations, process-group kills, event records, watcher snapshots). Thin runtime handlers execute
    them and feed completion packets back into the channel.
-4. **Offline replay:** `nicely replay PATH` restores the segment’s engine state from its first JSON
-   row, then feeds the recorded batches through the same `step_batch` function, verifying byte-for-byte
-   determinism and world invariants offline. For historical monthly logs, `nicely replay PATH
-   --events` reconstructs an approximate packet stream from `events-YYYY-MM.jsonl`.
+
+Because a step is pure, the engine's tests replay recorded packets and compare the effects byte
+for byte.
 
 ```mermaid
 flowchart LR
     subgraph Live["Live runtime (src/runtime)"]
         sources["Sockets, 1 s tick, OS sampler, FIFO and kill results"]
-        log["Per-instance input log (inputs-*.jsonl)"]
         handlers["Thin effect handlers (sockets, FIFOs, kills, event files)"]
     end
 
@@ -583,20 +581,9 @@ flowchart LR
         obs --> sched --> eff
     end
 
-    subgraph Offline["Offline replay (nicely replay)"]
-        native["Native trace (inputs-*.jsonl)"]
-        approx["Historical log (events-*.jsonl --events)"]
-        report["ReplayReport JSON (determinism and invariants)"]
-    end
-
-    sources --> log
     sources --> obs
     eff --> handlers
     handlers -. "completion packets (OpId)" .-> sources
-    log -. "replayed later" .-> native
-    native --> obs
-    approx --> obs
-    eff -. "checked offline" .-> report
 ```
 
 For the historical design record behind the 0.6.0 rewrite and token-ownership model, see

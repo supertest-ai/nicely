@@ -1,12 +1,11 @@
 //! Thin imperative shell around the pure-step engine (ADR 0001 §2, §5, §6).
 //!
 //! Owns OS sockets, `Door`/`Live`, serialized FIFO workers, dedicated OS sampler thread,
-//! per-instance `inputs-*.jsonl` logging, opt-in OTLP-JSON trace export, monthly
+//! opt-in OTLP-JSON trace export, monthly
 //! `events-YYYY-MM.jsonl` persistence, and signal handling. Contains zero scheduling logic.
 pub mod fifo;
 pub mod http_status;
 mod kill_handle;
-pub mod replay;
 pub mod sampler;
 mod trace_file;
 
@@ -36,7 +35,6 @@ use crate::{events, identity, snapshot};
 
 use self::fifo::FifoManager;
 use self::http_status::StatusHttpServer;
-use self::replay::InputLogWriter;
 use self::sampler::{ContainerVmProbe, MemCeiling, Sampler};
 
 const MAX_BATCH: usize = 64;
@@ -156,6 +154,7 @@ pub(crate) fn serve(
             crate::events::SYSTEM_RETENTION_DAYS,
         );
     }
+    crate::events::remove_input_logs(&state_dir);
     if cfg!(target_os = "linux") {
         thread::spawn(crate::wrapper::sweep_stale_slices);
     }
@@ -168,9 +167,6 @@ pub(crate) fn serve(
 
     let start_mono = Instant::now();
     let start_wall = now_wall_ms();
-    let instance_id = format!("{}-{start_wall}", std::process::id());
-    let mut input_log =
-        InputLogWriter::new(&state_dir, if system { 0o640 } else { 0o600 }, instance_id);
 
     let (tx, rx) = mpsc::channel::<RuntimeMsg>();
 
@@ -444,8 +440,6 @@ pub(crate) fn serve(
                 Err(_) => break,
             }
         }
-
-        input_log.record_batch(&state, &batch);
 
         let effects = engine::step_batch(&mut state, &batch);
         if let Some(http) = status_http_server.as_ref()

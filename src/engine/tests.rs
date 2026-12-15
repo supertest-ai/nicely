@@ -1,8 +1,8 @@
 use super::*;
 use crate::engine::effect::EventRecord;
 use crate::engine::types::{
-    ConnId, LeaseId, OwnerId, PriorityClass, ProcKey, RunId, SchedMode, TRACE_SCHEMA_VERSION,
-    TaskId, UserId,
+    ConnId, LeaseId, OwnerId, PriorityClass, ProcKey, SchedMode, TRACE_SCHEMA_VERSION, TaskId,
+    UserId,
 };
 use crate::engine::wire::{
     ClientFrame, RawNested, ReqObservation, ServerFrame, WantFrame, WireKind,
@@ -279,15 +279,6 @@ fn users_who_pick_the_same_group_get_runs_of_their_own_and_tasks_record_their_ui
         &make_pkt(seq, seq * 10, WireKind::ConnClosed { conn: ConnId(2) }),
     );
     assert_eq!(run_starts_and_task_uids(&closed).1, [bob]);
-}
-
-#[test]
-fn a_run_id_from_a_trace_before_users_is_its_group_alone() {
-    let old: RunId = serde_json::from_str("\"4242\"").unwrap();
-    assert_eq!(old, RunId::for_task(None, "4242", TaskId(1)));
-    let scoped = RunId::for_task(Some(UserId(7)), "4242", TaskId(1));
-    let back: RunId = serde_json::from_value(serde_json::to_value(&scoped).unwrap()).unwrap();
-    assert_eq!(back, scoped);
 }
 
 #[test]

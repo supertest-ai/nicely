@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::effect::Effect;
 use crate::engine::session::{DomainFact, SessionState};
-use crate::engine::types::{EngineConfig, ServerStartHeader};
+use crate::engine::types::EngineConfig;
+#[cfg(test)]
+use crate::engine::types::ServerStartHeader;
 use crate::engine::wire::WirePacket;
 use crate::engine::world::{ServerLifecycle, WorldDelta, WorldState};
 
@@ -42,6 +44,7 @@ impl EngineState {
         }
     }
 
+    #[cfg(test)]
     pub fn from_header(header: &ServerStartHeader) -> Self {
         Self::new(header.config.clone(), header.start_wall_ms)
     }
@@ -142,6 +145,7 @@ pub fn replay(
     replay_from_state(EngineState::from_header(header), packets)
 }
 
+#[cfg(test)]
 pub fn replay_from_state(
     mut state: EngineState,
     packets: &[WirePacket],

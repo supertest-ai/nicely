@@ -84,7 +84,7 @@ supervised. A wrapper judges the server alive only by connecting to the socket, 
 ungoverned" warning names the socket and the system config. The server shares its runtime
 directory (`0750`) and socket (`0660`) with its group, writes its identity beside the socket, and
 deletes its monthly event files older than 90 days when it starts. It never uses an XDG path: its
-event record and replay input log go to the unit's `StateDirectory=` (`$STATE_DIRECTORY`, else
+event record goes to the unit's `StateDirectory=` (`$STATE_DIRECTORY`, else
 `/var/lib/nicely`). It makes no jobserver FIFO: each `nicely run` makes its own. It writes no legacy
 `server.json`. Its memory budget is the host's (`--mem-budget`, default 75% of `MemTotal`), never
 capped by its own cgroup ancestors, and one user may be granted all of it: there is no per-user
@@ -687,7 +687,6 @@ copy into its prompt, without writing any files.
 | Command | Purpose |
 |---|---|
 | `nicely sample [SECS]` | Sample competing outside CPU cores once per second for `SECS` seconds (default `30`), printing `competing_cores`, `busy_cores`, `yielding_cores`, `psi_some10`, and final `median`, `p90`, `max`. Run while idle to choose `--baseline`. |
-| `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry, Replay & OpenTelemetry](analysis.md#offline-replay). |
 | `nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json\|--csv]` | Fold one or more `events-*.jsonl` files offline into per-minute utilisation buckets, `queue>0` and `any running` p10/p50/p90 tables, wait-cause share, idle-while-queued share, and the ten worst hours. See [`nicely report`](#nicely-report). |
 | `nicely cpu ROOT_PID...` | Every 5 s, print `busy ours outside` CPU core rates for one or more root PIDs until their trees stop reporting CPU time. |
 | `nicely bench --key K [flags] -- CMD...` | Sweep task widths, bisect the scaling knee, fit fixed + per-worker memory, and print a JSON sizing report. See [Sizing tasks: `nicely bench`](#sizing-tasks-nicely-bench). |
@@ -791,12 +790,11 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve`, `supervised`, `alone_grace_s`, and Linux `daemon_cgroups` defaults (default `~/.config/nicely/config.toml`). |
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
-| `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay` (pruned after 14 days). |
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
 | `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients by a per-user server; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
 | `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`, in system mode too). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
-| `$STATE_DIRECTORY`, else `/var/lib/nicely/` (`0750`, files `0640`) | System mode: the server's `events-YYYY-MM.jsonl` (deleted after 90 days) and `inputs-*.jsonl`, in place of `$XDG_STATE_HOME/nicely/`. Clients look in `/var/lib/nicely/`. |
+| `$STATE_DIRECTORY`, else `/var/lib/nicely/` (`0750`, files `0640`) | System mode: the server's `events-YYYY-MM.jsonl` (deleted after 90 days), in place of `$XDG_STATE_HOME/nicely/`. Clients look in `/var/lib/nicely/`. |
 | The socket's directory (`0750`) | System mode: the socket, its identity and its lock, where `/etc/nicely/config.toml` puts the socket. |
 
 For optional telemetry-only history tokens and all local-only `task` event fields, see

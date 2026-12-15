@@ -2722,7 +2722,7 @@ mod tests {
             other => panic!("expected Sample, got {other:?}"),
         }
 
-        // Legacy task shape (as in replay.rs) missing ran, backfill, arrival_ms, wait_by, oom, clean, reclaimed.
+        // Legacy task shape missing ran, backfill, arrival_ms, wait_by, oom, clean, reclaimed.
         let legacy_task = r#"{"t":1700000005000,"kind":"task","run":"r","task":"a","group":"g1","class":"gate","cpus_min":1,"cpus_max":1,"mem_per_worker_mb":0,"mem_fixed_mb":7000,"width":1,"wait_ms":0,"duration_ms":3000,"start_ms":1700000002000,"est_ms":3000,"cpu_ms":1000,"exit":0,"peak_mb":500}"#;
         match serde_json::from_str::<EventRecord>(legacy_task).unwrap() {
             EventRecord::Task(t) => {

@@ -434,7 +434,6 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         &["run", "-n", "0", "--", "echo"],
         &["run", "-n", "2", "echo"],
         &["serve", "--pool", "bogus"],
-        &["replay", "/unused", "--charge-rule", "bogus"],
         &["--container-mem", "bogus", "--", "echo"],
         &["--container-mem-per-worker", "bogus", "--", "echo"],
     ] {

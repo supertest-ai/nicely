@@ -52,19 +52,6 @@ pub(crate) struct ServeOptions {
     args_override_self = true,
     disable_help_flag = true
 )]
-pub(crate) struct ReplayOptions {
-    #[arg(long)]
-    pub events: bool,
-    #[arg(long, value_parser = charge_rule)]
-    pub charge_rule: Option<ChargeRule>,
-}
-
-#[derive(Parser)]
-#[command(
-    no_binary_name = true,
-    args_override_self = true,
-    disable_help_flag = true
-)]
 pub(crate) struct RunOptions {
     #[arg(short = 'n')]
     pub n: Option<usize>,

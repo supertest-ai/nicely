@@ -1,6 +1,6 @@
-# Telemetry, Replay, and OpenTelemetry
+# Telemetry and OpenTelemetry
 
-`nicely serve` writes two complementary local JSONL logs under `$XDG_STATE_HOME/nicely/` (default
+`nicely serve` writes a local JSONL event record under `$XDG_STATE_HOME/nicely/` (default
 `~/.local/state/nicely/`), or in system mode under the service's state directory
 (`/var/lib/nicely/`, readable only with the access the host grants); read the paths below from
 there on such a host:
@@ -8,33 +8,26 @@ there on such a host:
 - **Monthly event record (`events-YYYY-MM.jsonl`, UTC):** append-only summary of every server
   start, run start/finish, completed task (including nested tasks), and 10-second machine sample.
   Use this for DuckDB performance analysis, knee discovery, and OpenTelemetry export.
-- **Checkpointed input segments (`inputs-YYYY-MM-DD-<instance>-<seq>.jsonl`, `0600`):** exact wire
-  packets and batches fed into the pure-step engine, retained for 14 days. Use this for
-  byte-for-byte deterministic offline replay (`nicely replay`).
 
 Event files rotate monthly. Delete old `events-*.jsonl` months when you no longer need them.
 Every event line is a JSON object with `t` (Unix epoch milliseconds) and `kind`.
 
-## How telemetry and replay fit together
+## How the logs fit together
 
-During live operation, the server records both raw engine inputs (`inputs-*.jsonl`) and emitted
-outcomes (`events-YYYY-MM.jsonl`). Optionally, setting `NICELY_LOG` writes live debug events
-(`want`, `grant`, `grant_end`, `oom`, `resize`, `state`), and setting `NICELY_OTEL_TRACES_FILE`
-writes `engine.step` and `runtime.effect` spans as OTLP-JSON lines. Offline, you can query
-`events-*.jsonl` with DuckDB, ship it through the OpenTelemetry Collector recipe with salted hashes,
-or replay either `inputs-*.jsonl` (exact) or `events-*.jsonl` (approximate) through `nicely replay`.
+During live operation, the server records emitted outcomes (`events-YYYY-MM.jsonl`). Optionally,
+setting `NICELY_LOG` writes live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`,
+`state`), and setting `NICELY_OTEL_TRACES_FILE` writes `engine.step` and `runtime.effect` spans as
+OTLP-JSON lines. Offline, you can query `events-*.jsonl` with DuckDB or ship it through the
+OpenTelemetry Collector recipe with salted hashes.
 
 ```mermaid
 flowchart LR
     server["nicely serve"] --> events["events-YYYY-MM.jsonl (monthly summary)"]
-    server --> inputs["inputs-YYYY-MM-DD-instance-seq.jsonl (0600, 14d)"]
     server -. "optional NICELY_OTEL_TRACES_FILE" .-> spans["OTLP-JSON engine spans (0600)"]
     server -. "optional NICELY_LOG" .-> debug["Live debug event log"]
 
     events --> duckdb["DuckDB SQL queries"]
     events --> otel["OTel Collector (collector.yaml, hashed labels)"]
-    events --> replayEv["nicely replay FILE --events (approximate)"]
-    inputs --> replayIn["nicely replay FILE (deterministic)"]
 ```
 
 ## Event record kinds (`events-YYYY-MM.jsonl`)
@@ -75,7 +68,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | `reattached` | Optional `true` when the task queued on a server that was replaced (a supervisor restart or upgrade) and re-asked the replacement with its original arrival, which the replacement honoured ([Server restarts](how-it-works.md#server-restarts)); omitted otherwise. Stays local (not shipped by OTel). |
 | `start_ms`, `duration_ms` | Grant start timestamp (epoch ms) and wall duration holding the grant (ms). `null` when `ran` is `false`. |
 | `peak_mb` | Measured peak memory in MB (`memory.peak` of a Linux task's slice or scope, or `max(own_slice_peak, max_sample(own_current + twin_current))` when `container_cgroup` is `"rootful-twin"` on `≥ 0.9.3`, else process-tree `phys_footprint`/RSS). Always an integer on top-level tasks (`0` if no peak was observed, including `--unmeasured` tasks when `CMD` itself reports no peak); `null` on a nested task if no positive whole-MB peak was reported. |
-| `slice_nonreclaimable_peak_mb` | Optional (Linux cgroup slice/scope runs only): high-water mark (MB) of the server's 1-second `memory.stat` non-reclaimable memory readings (`anon + shmem + (kernel − slab_reclaimable) + sock`, where `kernel` already holds the zswap pool, falling back to `anon + shmem + slab_unreclaimable + kernel_stack + pagetables + sec_pagetables + percpu + sock + vmalloc` on kernels before 5.18; excluding reclaimable page cache `file` and `slab_reclaimable`) across the task's user slice and any rootful-twin container slice (not embedded BuildKit `docker build` steps, which run outside the slice; see [containers.md](containers.md#what-is-not-covered-and-known-gaps)). Also recorded per running task at 1 s in `inputs-*.jsonl` (`per_root[*].slice_nonreclaimable_kb`). Omitted on macOS, unsliced runs, when `memory.stat` is unavailable, or for short runs that finish before a 1 s sample. Telemetry-only (no scheduling or booking effect); stays local (not shipped by OTel). |
+| `slice_nonreclaimable_peak_mb` | Optional (Linux cgroup slice/scope runs only): high-water mark (MB) of the server's 1-second `memory.stat` non-reclaimable memory readings (`anon + shmem + (kernel − slab_reclaimable) + sock`, where `kernel` already holds the zswap pool, falling back to `anon + shmem + slab_unreclaimable + kernel_stack + pagetables + sec_pagetables + percpu + sock + vmalloc` on kernels before 5.18; excluding reclaimable page cache `file` and `slab_reclaimable`) across the task's user slice and any rootful-twin container slice (not embedded BuildKit `docker build` steps, which run outside the slice; see [containers.md](containers.md#what-is-not-covered-and-known-gaps)). Omitted on macOS, unsliced runs, when `memory.stat` is unavailable, or for short runs that finish before a 1 s sample. Telemetry-only (no scheduling or booking effect); stays local (not shipped by OTel). |
 | `container_peak_mb` | Optional (Linux task slices with declared container memory only): mirrors the approximate telemetry-only [`cmb=`](how-it-works.md#memory-learning) value (MB; user-slice `memory.peak` minus client scope peak, or combined own + root-level slice `memory.current` max minus client scope peak for rootful Docker). Omitted on macOS and unsliced Linux. Stays local. |
 | `container_cgroup` | Optional string (`"rootful-twin"`): present when Linux containers were measured through rootful Docker's root-level slice (`/sys/fs/cgroup/nicely_<pid>.slice`); omitted otherwise. See [Governing Containers](containers.md#container-environment-variables-nicely_container_args-nicely_cgroup_parent). Stays local (not shipped by OTel). |
 | `container_left_running` | Optional boolean (`true` only): present when a task's rootful Docker containers were still running in `/sys/fs/cgroup/nicely_<pid>.slice` after the wrapped command exited (the wrapper prints their container IDs to stderr without stopping the system slice; see [Governing Containers](containers.md#6-reap-containers-on-runner-crash-where-nicely-does-not-stop-them)). Omitted when false. Stays local (not shipped by OTel). |
@@ -102,7 +95,7 @@ A run corresponds to a scheduling group (one `moon run` or one `NICELY_GROUP`):
 |---|---|
 | Pool & controller | `cpus_nominal`, `cpus_pool`, `cpus_granted` (rounded committed millicore charge across tasks and top-level leases), `pool_target`, `pool_reason` (`nominal`, `competing_share`, `floor`, `band_hold`), `pool_dwell` |
 | CPU load | `cores_busy` (machine-wide), `cores_ours` (governed trees), `cores_outside`, `cores_yielding` (macOS background/maintenance QoS outside governed trees, not held against the pool), `cores_competing_ema` (smoothed competing load fed to the pool controller, gated by host saturation or CPU PSI; the same value `/v1/status` reports as `cpus_competing`; see [how-it-works](how-it-works.md#4-machine-backstops)), `unmeasured_credit` (cores the running `--unmeasured` bookings offered against outside load on the last sample, before clamping: booked cores minus the wrapper's own measured CPU, `0` with none running; the amount actually removed is `min(unmeasured_credit, max(cores_outside - cores_yielding, 0))`; telemetry only, absent from older servers' logs) |
-| Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb` (optional, Linux with the memory controller delegated to the user's systemd manager: sum of running tasks' non-reclaimable slice memory in MB, `0` when idle, omitted while any running task has no slice reading such as a `NICELY_CGROUP=0` run; telemetry-only, stays local), optional local replay helpers `mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb` (written when relevant so replaying a log that starts with a `sample` record rather than `server_start` reconstructs the exact base budget), `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb` (macOS once a `--container-mem` task activates the probe and a Docker VM is reachable, omitted before then and when off; not shipped by the OTel recipe), `daemon_anon_mb` (optional, Linux when configured `daemon_cgroups` or default `docker.service` is readable: non-reclaimable `memory.stat` `anon` in MB, sampled continuously and staying local), `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
+| Memory & pressure | `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb` (optional, Linux with the memory controller delegated to the user's systemd manager: sum of running tasks' non-reclaimable slice memory in MB, `0` when idle, omitted while any running task has no slice reading such as a `NICELY_CGROUP=0` run; telemetry-only, stays local), optional local budget inputs `mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb` (written when relevant, so a log that starts with a `sample` record rather than `server_start` still shows the base budget), `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb` (macOS once a `--container-mem` task activates the probe and a Docker VM is reachable, omitted before then and when off; not shipped by the OTel recipe), `daemon_anon_mb` (optional, Linux when configured `daemon_cgroups` or default `docker.service` is readable: non-reclaimable `memory.stat` `anon` in MB, sampled continuously and staying local), `load1`, `psi_cpu_pct` (Linux PSI `cpu some avg10`, else `null`), `pressure` (`normal`/`warn`/`critical`/`unknown` on macOS, `psi N%` on Linux), `mem_backstop` |
 | Queue counts | `running`, `queued` |
 
 Optional local-only measured memory fields `mem_ours_mb` and `daemon_mem_mb` are also recognised by
@@ -128,68 +121,7 @@ Container VM fields
 (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`) are omitted at server start
 because `docker info` is probed lazily on the first `--container-mem` task.
 
-## Offline replay
-
-`nicely replay` steps recorded traffic back through the pure engine (`src/engine/`) offline and
-prints a JSON `ReplayReport` summarizing packet/batch/effect counts, determinism, and world
-invariants.
-
-### Native replay (`inputs-*.jsonl`)
-
-The server writes input segments with `0600` permissions:
-
-```text
-$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl
-```
-
-Each segment opens with a JSON `checkpoint` holding the engine state before its first batch.
-The server rotates between batches after one hour or 64 MiB of packet data. Every subsequent
-line is a `WirePacket` stamped with `seq`, `batch_id`, `mono_ms`, and `wall_ms`. Packets larger
-than 64 KiB get an explicit `{"input_log_gap": "oversized_packet", ...}` marker. The server prunes
-input files older than 14 days at startup and hourly while running, preserving its active segment.
-
-Replay a native trace:
-
-```sh
-nicely replay ~/.local/state/nicely/inputs-2026-12-04-12345-1796340000000-1.jsonl
-```
-
-What native replay checks:
-
-- Loads the segment checkpoint (or a legacy `ServerStartHeader`) and steps packets grouped by
-  `batch_id`. Keep the producing binary for replay if a newer build rejects the checkpoint schema.
-- Runs the trace twice and verifies that serialized `Vec<Effect>` outputs match byte-for-byte
-  (`"deterministic": true`).
-- Checks `WorldState` conservation invariants after every batch (`"invariant_violations": []`).
-- Counts `input_log_gaps`, `malformed_lines`, and `seq_gaps`; if any are nonzero, sets
-  `"approximate": true` and exits `1`.
-- Exits `0` only when `deterministic == true`, `invariant_violations` is empty, and
-  `approximate == false`. (Note: `--charge-rule` applies only with `--events`; native replay always
-  uses the recorded charge rule.)
-
-### Historical replay (`events-*.jsonl --events`)
-
-To inspect historical monthly event logs (including logs from v0.4.x / v0.5.0) or compare how
-`whole` vs `peak` charging would size tasks on past traffic:
-
-```sh
-nicely replay ~/.local/state/nicely/events-2026-12.jsonl --events
-nicely replay ~/.local/state/nicely/events-2026-12.jsonl --events --charge-rule whole
-```
-
-How `--events` differs from native replay:
-
-- Always sets `"approximate": true` (and does **not** fail exit status solely for being
-  approximate—only for non-determinism or invariant violations).
-- Skips nested task records (`parent != null`), reconstructs task arrivals from `start_ms - wait_ms`
-  (or `t - duration_ms - wait_ms`), uses 10-second `sample` records, and defaults missing server
-  settings to 8 CPUs, 16,000 MB memory budget, and `group` scheduling.
-- Keeps original finish timestamps (`t`) fixed, so it reports `width_matches` / `width_total`
-  against recorded grants and checks invariants, but **cannot** compare end-to-end wait times across
-  policies (for closed-loop policy comparisons, run the simulator in `src/sim.rs`:
-  `cargo test sim_ -- --nocapture`).
-
-### Opt-in engine trace spans (`NICELY_OTEL_TRACES_FILE`)
+## Opt-in engine trace spans (`NICELY_OTEL_TRACES_FILE`)
 
 Engine `tracing` spans are zero-cost when disabled. To record OTLP-JSON trace lines for
 `engine.step` and `runtime.effect` spans locally (`0600` permissions, 64 KiB line cap), start
@@ -369,7 +301,7 @@ OTel in the tables above is stripped by [`docs/otel/collector.yaml`](otel/collec
   memory (`slice_nonreclaimable_peak_mb`), and Linux daemon telemetry (`daemon_peak_mb`,
   `daemon_shared`, `daemon_base_mb`).
 - **`run_start` and `run_finish`:** ship the documented fields **except** `thread` and `uid`.
-- **`sample`:** ships the documented fields **except** the local-only replay helpers
+- **`sample`:** ships the documented fields **except** the local-only budget inputs
   (`mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb`), macOS container VM fields
   (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`), and measured memory
   fields (`mem_ours_mb`, `mem_ours_nonreclaimable_mb`, `daemon_mem_mb`, `daemon_anon_mb`).

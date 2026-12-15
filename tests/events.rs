@@ -1496,65 +1496,6 @@ fn container_mem_per_worker_recorded_in_events_replayed_and_bounds_vm_width() {
     assert_eq!(t["container_mem_per_worker_mb"], 500, "{t}");
     assert_eq!(t["container_mem_host_mb"], 0, "{t}");
     assert_eq!(t["container_mem_vm_mb"], 2800, "{t}");
-
-    // Replay the monthly events log (`--events`) and verify it carries the per-worker term cleanly.
-    let events_file = fs::read_dir(e.dir.join("nicely"))
-        .unwrap()
-        .flatten()
-        .map(|ent| ent.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl"))
-        })
-        .expect("events file");
-    let replay_ev = Command::new(NICELY)
-        .args(["replay"])
-        .arg(&events_file)
-        .arg("--events")
-        .output()
-        .unwrap();
-    assert!(
-        replay_ev.status.success(),
-        "events replay failed: {}",
-        String::from_utf8_lossy(&replay_ev.stderr)
-    );
-    let rep_ev: serde_json::Value = serde_json::from_slice(&replay_ev.stdout).unwrap();
-    assert_eq!(rep_ev["deterministic"], true, "{rep_ev}");
-    assert_eq!(
-        rep_ev["invariant_violations"].as_array().map(Vec::len),
-        Some(0),
-        "{rep_ev}"
-    );
-
-    // Replay the native input trace (`inputs-*.jsonl`) as well.
-    let inputs_file = fs::read_dir(e.dir.join("nicely"))
-        .unwrap()
-        .flatten()
-        .map(|ent| ent.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("inputs-") && n.ends_with(".jsonl"))
-        })
-        .expect("inputs trace file");
-    let replay_in = Command::new(NICELY)
-        .args(["replay"])
-        .arg(&inputs_file)
-        .output()
-        .unwrap();
-    assert!(
-        replay_in.status.success(),
-        "inputs replay failed: {}",
-        String::from_utf8_lossy(&replay_in.stderr)
-    );
-    let rep_in: serde_json::Value = serde_json::from_slice(&replay_in.stdout).unwrap();
-    assert_eq!(rep_in["deterministic"], true, "{rep_in}");
-    assert_eq!(
-        rep_in["invariant_violations"].as_array().map(Vec::len),
-        Some(0),
-        "{rep_in}"
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1887,57 +1828,6 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
     assert!(
         rec_nocg.get("slice_nonreclaimable_peak_mb").is_none(),
         "unsliced task record must omit slice_nonreclaimable_peak_mb: {rec_nocg}"
-    );
-
-    // 6. Verify 1 s inputs-*.jsonl contains slice_nonreclaimable_kb for the sliced tasks
-    //    and replays deterministically with zero invariant violations.
-    let inputs_file = fs::read_dir(e.dir.join("nicely"))
-        .unwrap()
-        .flatten()
-        .map(|ent| ent.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("inputs-") && n.ends_with(".jsonl"))
-        })
-        .expect("inputs trace file");
-    let mut saw_high_kb = false;
-    for line in fs::read_to_string(&inputs_file).unwrap().lines() {
-        let v: serde_json::Value = serde_json::from_str(line).unwrap();
-        if v["kind"]["type"] == "sampled"
-            && let Some(roots) = v["kind"]["sample"]["per_root"].as_array()
-        {
-            for r in roots {
-                if r["slice_nonreclaimable_kb"]
-                    .as_u64()
-                    .is_some_and(|kb| kb >= 60 * 1024)
-                {
-                    saw_high_kb = true;
-                }
-            }
-        }
-    }
-    assert!(
-        saw_high_kb,
-        "expected 1 s inputs trace to record slice_nonreclaimable_kb >= 60 MiB"
-    );
-
-    let replay_in = Command::new(NICELY)
-        .args(["replay"])
-        .arg(&inputs_file)
-        .output()
-        .unwrap();
-    assert!(
-        replay_in.status.success(),
-        "inputs replay failed: {}",
-        String::from_utf8_lossy(&replay_in.stderr)
-    );
-    let rep_in: serde_json::Value = serde_json::from_slice(&replay_in.stdout).unwrap();
-    assert_eq!(rep_in["deterministic"], true, "{rep_in}");
-    assert_eq!(
-        rep_in["invariant_violations"].as_array().map(Vec::len),
-        Some(0),
-        "{rep_in}"
     );
 }
 

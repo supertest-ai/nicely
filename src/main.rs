@@ -358,7 +358,7 @@ pub(crate) fn record_dir() -> PathBuf {
     PathBuf::from("/var/lib/nicely")
 }
 
-/// Where `nicely serve` keeps its persistent state (event record, replay input log): in system
+/// Where `nicely serve` keeps its persistent state (event record): in system
 /// mode its unit's `$STATE_DIRECTORY`, else `record_dir()`.
 fn server_state_dir() -> PathBuf {
     config::system()
@@ -769,7 +769,7 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
     );
     exit(64)
 }
@@ -983,37 +983,6 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("nicely: {e}");
-                    exit(1)
-                }
-            }
-        }
-        Some("replay") => {
-            let Some(path) = args.get(1) else {
-                usage();
-            };
-            if args[2..].iter().any(|arg| arg == "--") {
-                usage();
-            }
-            let options =
-                cli::ReplayOptions::try_parse_from(&args[2..]).unwrap_or_else(|_| usage());
-            let path = Path::new(path);
-            let res = if options.events {
-                runtime::replay::replay_events_file(path, options.charge_rule)
-            } else {
-                runtime::replay::replay_inputs_file(path)
-            };
-            match res {
-                Ok(report) => {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
-                    if !report.deterministic
-                        || !report.invariant_violations.is_empty()
-                        || (!options.events && report.approximate)
-                    {
-                        exit(1);
-                    }
-                }
-                Err(e) => {
-                    eprintln!("nicely replay: {e}");
                     exit(1)
                 }
             }

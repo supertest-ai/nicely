@@ -5,7 +5,7 @@ The workflow for choosing `nicely` flags in a client repository and refining the
 - Need exact flag syntax, defaults, or JSON schemas? See [CLI, Config & Environment Reference](reference.md).
 - Want scheduler, hull-fit, and backstop internals? See [How nicely Works](how-it-works.md).
 - Wrapping Docker or testcontainers workloads? See [Governing Containers](containers.md).
-- Querying `events-YYYY-MM.jsonl` with DuckDB? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+- Querying `events-YYYY-MM.jsonl` with DuckDB? See [Telemetry & OpenTelemetry](analysis.md).
 - Running against an older server binary? See [Versions, Handoff & Troubleshooting](troubleshooting.md#how-a-wrapper-handles-version-differences) for flag minimum versions (exit `76`).
 
 ## Quick decision guide

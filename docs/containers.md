@@ -8,7 +8,7 @@ platform enforces, what stays outside `nicely`'s scope, and how to size containe
 - Looking for full CLI flags and environment variables? See [CLI, Config & Environment Reference](reference.md).
 - Want scheduler, history, and backstop internals? See [How nicely Works](how-it-works.md).
 - Want the rationale behind the current model, past approaches, and open proposals? See [Container Governing: Design History and Trade-offs](container-design-history.md).
-- Auditing peaks and wait reasons from `events-YYYY-MM.jsonl`? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+- Auditing peaks and wait reasons from `events-YYYY-MM.jsonl`? See [Telemetry & OpenTelemetry](analysis.md).
 
 ## What nicely handles
 

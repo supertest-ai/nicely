@@ -2238,6 +2238,7 @@ impl WorldState {
     }
 
     /// Checks core engine invariants (conservation, ownership tree integrity, no stranded children).
+    #[cfg(test)]
     pub fn check_invariants(&self) -> Result<(), String> {
         let charged = self.total_root_charge_mc();
         let funded = (self.pool_mc() + self.reserve_mc()).max(0) as u64;

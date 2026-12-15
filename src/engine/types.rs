@@ -45,7 +45,6 @@ pub struct UserId(pub u32);
 /// Logical run identifier: the `WANT`'s group, else a run of the task's own, scoped by the user
 /// who asked, so two users who pick the same group don't share a run (ADR 0002 §3).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(from = "RunIdRepr")]
 pub struct RunId {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<UserId>,
@@ -61,29 +60,6 @@ impl RunId {
             group.to_string()
         };
         RunId { user, group }
-    }
-}
-
-/// A trace from before runs were scoped by user names a run by its group alone.
-// shortcut: only an input log's first segment (a server_start header, which has no version gate)
-// needs this; remove it once no retained inputs predate scoped runs (inputs are kept 14 days).
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RunIdRepr {
-    Group(String),
-    Scoped {
-        #[serde(default)]
-        user: Option<UserId>,
-        group: String,
-    },
-}
-
-impl From<RunIdRepr> for RunId {
-    fn from(r: RunIdRepr) -> Self {
-        match r {
-            RunIdRepr::Group(group) => RunId { user: None, group },
-            RunIdRepr::Scoped { user, group } => RunId { user, group },
-        }
     }
 }
 
@@ -472,7 +448,8 @@ impl EngineConfig {
     }
 }
 
-/// Startup header used by legacy traces and the historical events converter.
+/// Startup header the engine's replay tests start from.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServerStartHeader {
     pub trace_schema_version: u32,
@@ -482,4 +459,5 @@ pub struct ServerStartHeader {
     pub config: EngineConfig,
 }
 
+#[cfg(test)]
 pub const TRACE_SCHEMA_VERSION: u32 = 1;

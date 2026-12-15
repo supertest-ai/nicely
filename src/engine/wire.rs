@@ -1,6 +1,6 @@
 //! Layer 0 — Edge / Wire packets.
 //! Every external byte or OS observation is parsed once into strongly typed `WirePacket`s.
-//! Only `WirePacket` crosses the dispatcher FIFO and gets logged to `inputs-*.jsonl`.
+//! Only `WirePacket` crosses the dispatcher FIFO.
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
