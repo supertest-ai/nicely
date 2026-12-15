@@ -2305,7 +2305,9 @@ fn stopped_teardown_does_not_feed_memory_fit_or_duration_history() {
     );
 
     // Step 2: Run the same ranged key in a background pgrp on a PTY where CMD allocates a much
-    // larger 140 MB buffer for > 500 ms and then touches the tty (`stty -echo`) -> SIGTTOU teardown.
+    // larger 140 MB buffer for > 500 ms and then, still holding it, touches the tty (`tcsetattr`)
+    // -> SIGTTOU teardown. CMD itself holds the peak when it stops, so the wrapper reads it from
+    // CMD as it tears it down rather than racing a sampler to a short-lived child.
     let (master, slave) = open_pty();
     let drain = PtyDrain::start(master.try_clone().unwrap());
     let rc_path = e.dir.join("stopped-sizing.rc");
@@ -2314,8 +2316,9 @@ import os, subprocess, sys
 
 nicely, work, key, rc_path = sys.argv[1:5]
 cmd = (
-    f"'{sys.executable}' -c \"import mmap, time; m = mmap.mmap(-1, 140 << 20); "
-    "m[::4096] = b'y' * len(m[::4096]); time.sleep(0.55); m.close()\" && stty -echo"
+    f"exec '{sys.executable}' -c \"import mmap, termios, time; m = mmap.mmap(-1, 140 << 20); "
+    "m[::4096] = b'y' * len(m[::4096]); time.sleep(0.55); "
+    "termios.tcsetattr(0, termios.TCSANOW, termios.tcgetattr(0))\""
 )
 proc = subprocess.Popen(
     [nicely, "--cpus", "1..4", "--key", key, "--", "sh", "-c", cmd],
