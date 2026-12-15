@@ -83,7 +83,13 @@ config, and nothing a user sets overrides it: every command uses its `socket`, `
 supervised. A wrapper judges the server alive only by connecting to the socket, and its "running
 ungoverned" warning names the socket and the system config. The server shares its runtime
 directory (`0750`) and socket (`0660`) with its group, writes its identity beside the socket, and
-deletes its monthly event files older than 90 days when it starts. A system config without an
+deletes its monthly event files older than 90 days when it starts. It never uses an XDG path: its
+event record and replay input log go to the unit's `StateDirectory=` (`$STATE_DIRECTORY`, else
+`/var/lib/nicely`), and its jobserver FIFOs to
+its `RuntimeDirectory=` (`$RUNTIME_DIRECTORY`, else the socket's directory). It writes no legacy
+`server.json`. Clients (`nicely report`, `nicely bench`, a wrapper's load probe) look for the record
+in `/var/lib/nicely`, so the unit should name `StateDirectory=nicely`. They can read it only if the
+host grants them access: the documented unit keeps it `0700`. A system config without an
 absolute `socket`, or one that can't be read, is warned about and ignored.
 
 **Daemon telemetry cgroups (`daemon_cgroups`, Linux only):**
@@ -686,7 +692,8 @@ nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv
 
 Offline fold over one or more `events-*.jsonl` logs (no running server needed). When `PATH...` is
 omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_HOME/nicely/`
-(default `~/.local/state/nicely/`).
+(default `~/.local/state/nicely/`), or in system mode in the server's state directory (see
+[Files and directories](#files-and-directories)).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -776,9 +783,11 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
 | `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay` (pruned after 14 days). |
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
-| `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients; removed on clean server exit. |
+| `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients by a per-user server; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
 | `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and jobserver FIFOs. Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
+| `$STATE_DIRECTORY`, else `/var/lib/nicely/` | System mode: the server's `events-YYYY-MM.jsonl` (deleted after 90 days) and `inputs-*.jsonl`, in place of `$XDG_STATE_HOME/nicely/`. Clients look in `/var/lib/nicely/`. |
+| `$RUNTIME_DIRECTORY`, else the socket's directory (`0750`) | System mode: the server's jobserver FIFOs; the socket, its identity and its lock are where `/etc/nicely/config.toml` puts the socket. |
 
 For optional telemetry-only history tokens and all local-only `task` event fields, see
 [Memory learning](how-it-works.md#memory-learning) and

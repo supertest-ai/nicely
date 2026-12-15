@@ -123,6 +123,10 @@ pub(crate) fn serve(
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
+        // The socket's directory is the group's too, wherever the FIFOs live.
+        if system {
+            std::fs::set_permissions(parent, PermissionsExt::from_mode(dir_mode))?;
+        }
     }
 
     // One server per socket: exclusive non-blocking flock held for life.

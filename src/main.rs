@@ -347,6 +347,37 @@ pub(crate) fn state_dir() -> PathBuf {
         .join("nicely")
 }
 
+/// Where a client finds the server's record: per-user `state_dir()`; in system mode the FHS
+/// `/var/lib/nicely` (`StateDirectory=nicely`), never XDG. `$STATE_DIRECTORY` is the service's own,
+/// so a client never reads it: in another unit it names that unit's directory.
+pub(crate) fn record_dir() -> PathBuf {
+    if config::system().is_none() {
+        return state_dir();
+    }
+    PathBuf::from("/var/lib/nicely")
+}
+
+/// Where `nicely serve` keeps its persistent state (event record, replay input log): in system
+/// mode its unit's `$STATE_DIRECTORY`, else `record_dir()`.
+fn server_state_dir() -> PathBuf {
+    config::system()
+        .and_then(|_| systemd_dir("STATE_DIRECTORY"))
+        .unwrap_or_else(record_dir)
+}
+
+/// A directory systemd.exec(5) passes in `$var`: a colon-separated list, one entry per directory
+/// the unit names. Ours is the one named `nicely`, else the first.
+fn systemd_dir(var: &str) -> Option<PathBuf> {
+    let list = std::env::var_os(var)?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&list)
+        .filter(|p| p.is_absolute())
+        .collect();
+    let ours = dirs
+        .iter()
+        .position(|p| p.file_name() == Some("nicely".as_ref()));
+    dirs.into_iter().nth(ours.unwrap_or(0))
+}
+
 /// The server's socket: the system config's, else NICELY_SOCK, else the per-user default.
 pub(crate) fn sock_path() -> PathBuf {
     config::system().map_or_else(
@@ -875,20 +906,24 @@ fn main() {
 
             let daemon_cgroups = config::daemon_cgroups();
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
-            // System mode: the socket's directory is the runtime directory, shared with the group.
+            // System mode: the unit's `RuntimeDirectory=`, else the socket's directory, shared
+            // with the group.
             let system = config::system().is_some();
             let sock = sock_path();
-            let run_dir = match sock.parent() {
-                Some(dir) if system => dir.to_path_buf(),
-                _ => runtime_dir(),
-            };
+            let run_dir = system
+                .then(|| {
+                    systemd_dir("RUNTIME_DIRECTORY")
+                        .or_else(|| sock.parent().map(Path::to_path_buf))
+                })
+                .flatten()
+                .unwrap_or_else(runtime_dir);
             let serve = |cfg| {
                 runtime::serve(
                     cfg,
                     sock.clone(),
                     run_dir.clone(),
                     system,
-                    state_dir(),
+                    server_state_dir(),
                     log_path.clone(),
                     options.status_http,
                     ceiling.clone(),

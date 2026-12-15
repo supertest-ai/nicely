@@ -52,6 +52,25 @@ impl Env {
         self.dir.join("s")
     }
 
+    /// The unit's state directory, as systemd names it in `$STATE_DIRECTORY`.
+    fn state_directory(&self) -> PathBuf {
+        self.dir.join("lib/nicely")
+    }
+
+    /// systemd.exec(5): one entry per `StateDirectory=`, colon-separated.
+    fn state_directory_env(&self) -> String {
+        format!(
+            "{}:{}",
+            self.dir.join("lib/other").display(),
+            self.state_directory().display()
+        )
+    }
+
+    /// Where a per-user server keeps its state: `$XDG_STATE_HOME/nicely`.
+    fn xdg_state(&self) -> PathBuf {
+        self.dir.join("nicely")
+    }
+
     fn system_file(&self) -> PathBuf {
         self.dir.join(if self.system {
             "system.toml"
@@ -70,6 +89,8 @@ impl Env {
             .env("NICELY_SOCK", self.env_sock())
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
+            .env("STATE_DIRECTORY", self.state_directory_env())
+            .env_remove("RUNTIME_DIRECTORY")
             .env("NICELY_CGROUP", "0")
             .env("NICELY_TEST_MACHINE", MACHINE)
             .env("NICELY_TEST_MISE", self.dir.join("no-mise"))
@@ -318,7 +339,11 @@ fn a_per_user_server_with_a_dead_recorded_pid_is_not_handed_off_to() {
 fn a_system_server_drops_event_files_older_than_90_days_and_a_per_user_one_keeps_them() {
     for system in [true, false] {
         let mut e = Env::new(if system { "ret" } else { "retu" }, system);
-        let state = e.dir.join("nicely");
+        let state = if system {
+            e.state_directory()
+        } else {
+            e.xdg_state()
+        };
         fs::create_dir_all(&state).unwrap();
         let old = state.join("events-2020-01.jsonl");
         fs::write(&old, "{}\n").unwrap();
@@ -332,4 +357,90 @@ fn a_system_server_drops_event_files_older_than_90_days_and_a_per_user_one_keeps
         });
         assert_eq!(old.exists(), !system, "system mode: {system}");
     }
+}
+
+/// Names of the files in `dir` (none if it doesn't exist).
+fn names(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir).map_or_else(
+        |_| Vec::new(),
+        |d| {
+            d.filter_map(|f| f.ok()?.file_name().into_string().ok())
+                .collect()
+        },
+    )
+}
+
+/// Asks the server on `sock` for one CPU and returns its grant's jobserver FIFO, keeping the
+/// connection (and so the grant) open.
+fn req(sock: &Path) -> (UnixStream, PathBuf) {
+    use std::io::{BufRead, BufReader, Write};
+    let mut s = UnixStream::connect(sock).unwrap();
+    writeln!(s, "REQ 1 background").unwrap();
+    let mut line = String::new();
+    BufReader::new(s.try_clone().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let fifo = line
+        .trim_end()
+        .strip_prefix("GRANT ")
+        .and_then(|r| r.split_once(' '))
+        .unwrap_or_else(|| panic!("no grant: {line:?}"))
+        .1;
+    (s, PathBuf::from(fifo))
+}
+
+#[test]
+fn a_system_server_keeps_its_state_in_the_units_state_directory_and_nothing_under_xdg() {
+    let mut e = Env::new("statedir", true);
+    e.serve(&e.sock());
+    let (_conn, _) = req(&e.sock());
+    let state = e.state_directory();
+    until("the event record and the replay input log", || {
+        let n = names(&state);
+        n.iter().any(|n| n.starts_with("events-")) && n.iter().any(|n| n.starts_with("inputs-"))
+    });
+    assert_eq!(
+        names(&e.dir.join("lib/other")),
+        Vec::<String>::new(),
+        "only the entry for nicely"
+    );
+    assert_eq!(
+        names(&e.xdg_state()),
+        Vec::<String>::new(),
+        "nothing under XDG"
+    );
+}
+
+#[test]
+fn a_per_user_server_ignores_the_units_state_directory() {
+    let mut e = Env::new("statedu", false);
+    e.serve(&e.env_sock());
+    let (_conn, _) = req(&e.env_sock());
+    until("the event record under XDG", || {
+        names(&e.xdg_state())
+            .iter()
+            .any(|n| n.starts_with("events-"))
+    });
+    assert_eq!(names(&e.state_directory()), Vec::<String>::new());
+}
+
+#[test]
+fn a_system_server_makes_its_jobserver_fifos_in_the_units_runtime_directory() {
+    let mut e = Env::new("rundir", true);
+    let rt = e.dir.join("rt/nicely");
+    fs::set_permissions(e.dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
+    let list = format!("{}:{}", e.dir.join("rt/other").display(), rt.display());
+    let mut c = e.nicely(Path::new(NICELY), &["serve", "--supervised", "--pool", "3"]);
+    c.env("RUNTIME_DIRECTORY", list);
+    e.servers.push(c.stderr(Stdio::null()).spawn().unwrap());
+    until("the server answers", || {
+        UnixStream::connect(e.sock()).is_ok()
+    });
+    let (_conn, fifo) = req(&e.sock());
+    assert_eq!(fifo.parent(), Some(rt.as_path()), "{}", fifo.display());
+    assert_eq!(
+        mode(&e.dir.join("run")),
+        0o750,
+        "the socket's directory is the group's"
+    );
 }

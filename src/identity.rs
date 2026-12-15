@@ -1,6 +1,6 @@
 //! Which server is running: authoritative per-socket `<sock>.identity.json` (carrying loaded
-//! main-image `(exe_dev, exe_ino)`) plus legacy `$XDG_STATE_HOME/nicely/server.json` for older
-//! clients. Written atomically by `nicely serve` when it starts and removed when it exits cleanly.
+//! main-image `(exe_dev, exe_ino)`) plus, per-user, legacy `$XDG_STATE_HOME/nicely/server.json`
+//! for older clients. Written atomically by `nicely serve` when it starts and removed when it exits cleanly.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,12 @@ pub struct Identity {
 /// Legacy single-file identity path (kept updated for older clients).
 pub fn path() -> PathBuf {
     crate::state_dir().join("server.json")
+}
+
+/// The legacy path, per-user only: no client reads it in system mode, and an older one looks in its
+/// own state directory, never the service user's.
+fn legacy_path() -> Option<PathBuf> {
+    crate::config::system().is_none().then(path)
 }
 
 /// Authoritative per-socket identity path (`<sock>.identity.json`).
@@ -200,13 +206,16 @@ pub fn write(id: &Identity) -> std::io::Result<()> {
         exe_ino: None,
         ..id.clone()
     };
-    write_atomic(&path(), &serde_json::to_vec_pretty(&legacy)?)
+    match legacy_path() {
+        Some(p) => write_atomic(&p, &serde_json::to_vec_pretty(&legacy)?),
+        None => Ok(()),
+    }
 }
 
 /// Removes both `<sock>.identity.json` and legacy `server.json` if owned by this process.
 pub fn remove_if_mine(sock: &Path) {
     let me = std::process::id() as i32;
-    for p in [socket_path(sock), path()] {
+    for p in std::iter::once(socket_path(sock)).chain(legacy_path()) {
         let ours = std::fs::read(&p)
             .ok()
             .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
