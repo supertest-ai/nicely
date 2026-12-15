@@ -2936,8 +2936,12 @@ fn a_wrapper_stops_its_users_empty_slices_no_wrapper_holds_and_no_other() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
 
+    // Another test's sweep may hold one of these, so this wrapper leaves it to that sweep: once it
+    // lets go, both are stopped.
     for gone in [&dead, &older] {
-        assert!(!user_cg.join(gone).exists(), "{gone} wasn't stopped");
+        until(&format!("{gone} stopped"), || {
+            (!user_cg.join(gone).exists()).then_some(())
+        });
     }
     assert!(user_cg.join(&held).exists(), "a held slice was stopped");
     assert!(
