@@ -4839,3 +4839,78 @@ fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
     assert!(out.status.success(), "{out:?}");
     assert!(e.dir.join("ran").exists());
 }
+
+/// True once nothing has the FIFO at `p` open to read: no run, make or server can use it.
+fn unread(p: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(p)
+        .is_err_and(|e| e.raw_os_error() == Some(libc::ENXIO))
+}
+
+#[test]
+fn a_nicely_run_removes_fifos_runs_killed_while_queued_left_and_never_a_live_ones() {
+    use std::collections::HashSet;
+    use std::os::unix::fs::FileTypeExt;
+    let e = Env::new(
+        "run-sweep",
+        &["--pool", "1", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let holder = e.nicely(&["--cpus", "1", "--", &e.hold()]).spawn().unwrap();
+    until_listed(&e, "running", "hold");
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    let fifos = || -> HashSet<PathBuf> {
+        fs::read_dir(&rt)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| f.file_type().is_ok_and(|t| t.is_fifo()))
+            .map(|f| f.path())
+            .collect()
+    };
+    let run = |cmd: &str| {
+        e.nicely(&["run", "-n", "1", "--", "sh", "-c", cmd])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // Waits for the FIFO a run just started makes: one not among `before`.
+    let made = |before: &HashSet<PathBuf>| {
+        until("a run's FIFO", || {
+            fifos().difference(before).next().cloned()
+        })
+    };
+
+    // Both wait on the pool: one stays, the other is killed while it waits.
+    let live = run("true");
+    let live_fifo = made(&HashSet::new());
+    let mut killed = run("touch killed-ran");
+    let killed_fifo = made(&HashSet::from([live_fifo.clone()]));
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    assert!(killed_fifo.exists(), "a killed run leaves its FIFO behind");
+    // Once the server sees the run gone, it lets go of the FIFO.
+    until("the server to close the killed run's FIFO", || {
+        unread(&killed_fifo).then_some(())
+    });
+
+    // The next run sweeps before it makes its own FIFO.
+    let next = run("true");
+    made(&HashSet::from([live_fifo.clone(), killed_fifo.clone()]));
+    assert!(!killed_fifo.exists(), "the killed run's FIFO is left");
+    assert!(live_fifo.exists(), "a live run's FIFO was removed");
+
+    e.go("go");
+    assert!(finish(holder).success());
+    assert!(finish(live).success(), "the live run lost its FIFO");
+    assert!(finish(next).success());
+    assert!(!e.dir.join("killed-ran").exists(), "the killed run ran");
+    let left: Vec<_> = fs::read_dir(&rt)
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .collect();
+    assert!(left.is_empty(), "left in the runtime directory: {left:?}");
+}
