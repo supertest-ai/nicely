@@ -144,17 +144,11 @@ for how to interpret results and container caveats, or
 
 ## Use Nicely with coding agents
 
-On a machine where you've enabled governing, install the shared **Be nice** guidance for
-the agent you use:
-
-```sh
-nicely agent install codex
-nicely agent install claude
-```
-
-Start a new session after installing. For other agents, use `nicely agent print` and copy
-the Markdown into their instructions. See the [agent commands](docs/reference.md#agent-guidance)
-for installation paths and updates.
+On a machine where you've enabled governing, give your agent the shared **Be nice** guidance:
+`nicely agent print` prints it as Markdown to add to the agent's instructions (for example a
+user-level `AGENTS.md` or a Claude Code rule). Agents that load skills can use the
+[`configuring-tasks` skill](skills/configuring-tasks/SKILL.md) instead. See
+[Agent guidance](docs/reference.md#agent-guidance).
 
 ## See what is queued or running
 

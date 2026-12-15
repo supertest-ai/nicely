@@ -454,18 +454,6 @@ fn invalid_open_ended_cpu_ranges_exit_with_usage() {
 }
 
 #[test]
-fn serve_rejects_a_nonfinite_feedback_baseline() {
-    for baseline in ["NaN", "inf"] {
-        let output = Command::new(NICELY)
-            .args(["serve", "--baseline", baseline])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(64), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--baseline must be finite"));
-    }
-}
-
-#[test]
 fn repeated_sizing_flags_exit_64_and_name_both_values() {
     let cases: &[(&str, &str, &str)] = &[
         ("--cpus", "2", "4"),

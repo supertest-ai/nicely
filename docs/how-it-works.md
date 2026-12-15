@@ -466,7 +466,6 @@ must neither starve forever nor silently block the whole queue from the moment i
     as competing.
   - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share), minus any
     active `--unmeasured` offset above.
-  - **`--baseline B`:** Subtracts `B` cores of steady idle noise measured with `nicely sample`.
 - **Linux cgroup memory ceiling:** On Linux, `nicely serve` walks `/proc/self/cgroup` once at start
   to find the tightest ancestor cgroup v2 `memory.max` (for example `MemoryMax` on `user-<uid>.slice`
   or a container's root cgroup; ties keep the outer ancestor). On every sample it re-reads that
