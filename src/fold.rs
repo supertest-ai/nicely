@@ -655,17 +655,6 @@ fn quantiles(vals: &mut [f64]) -> Quantiles {
     }
 }
 
-/// Convert civil `(year, month, day)` to Unix epoch days (UTC) via Hinnant's algorithm.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
 fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
@@ -805,7 +794,7 @@ pub fn parse_iso_utc_ms(raw: &str) -> Result<u64, String> {
         tz_offset_secs = parse_tz_offset(tz_part).ok_or_else(err)?;
     }
 
-    let days = days_from_civil(year, month, day);
+    let days = crate::events::days_from_civil(year, month, day);
     let total_secs = days
         .checked_mul(86_400)
         .and_then(|d| d.checked_add((hour * 3600 + min * 60 + sec) as i64))

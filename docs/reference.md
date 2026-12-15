@@ -75,6 +75,17 @@ its off width. For compatible requests, it still runs the server's own binary wh
 its own; if a request uses a flag the supervised server predates, the wrapper refuses to run it and
 exits [`76`](#exit-codes).
 
+**System mode** (`/etc/nicely/config.toml`): a host-wide server, run by a system service, serves
+every user of the host. The file sets `socket` (an absolute path, for example
+`"/run/nicely/nicely.sock"`) and may set `supervised = true`. It is read before the per-user
+config, and nothing a user sets overrides it: every command uses its `socket`, `NICELY_SOCK` and
+`NICELY_SUPERVISED` are ignored with a one-line warning, and wrappers and `nicely ensure` behave as
+supervised. A wrapper judges the server alive only by connecting to the socket, and its "running
+ungoverned" warning names the socket and the system config. The server shares its runtime
+directory (`0750`) and socket (`0660`) with its group, writes its identity beside the socket, and
+deletes its monthly event files older than 90 days when it starts. A system config without an
+absolute `socket`, or one that can't be read, is warned about and ignored.
+
 **Daemon telemetry cgroups (`daemon_cgroups`, Linux only):**
 
 Optional array of Linux cgroup v2 directory paths or single-segment glob patterns summed by
@@ -730,11 +741,11 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
 | `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated fallback arguments for an auto-started `nicely serve` when `serve` is absent from `config.toml`. Ignored (with one stderr warning per server start when different after whitespace splitting) if `config.toml` sets `serve =`. |
 | `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`; an invalid value exits `64`). |
-| `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |
+| `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. Ignored in system mode. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
-| `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
+| `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). Ignored in system mode, where `/etc/nicely/config.toml` names the socket. |
 | `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped`, and recorded with `unscoped: true` in its `task` event. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |

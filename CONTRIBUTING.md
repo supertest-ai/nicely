@@ -76,6 +76,9 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   wrapper starts, runs on a fixed machine: `NICELY_TEST_MACHINE="cpus=N,mem_avail=MB"` (test-only,
   read by `nicely serve`) gives it its cores and available memory, and no memory pressure. The off
   path uses the same setting for the CPU count.
+- The suite assumes the host has no `/etc/nicely/config.toml` (system mode). Debug builds read the
+  system config from `NICELY_TEST_SYSTEM_CONFIG` instead when it is set, and system-mode tests
+  (`tests/system_mode.rs`) point it at a file of their own.
 - `nicely top` is checked at several sizes: unit tests draw it with ratatui's `TestBackend`, and
   `NICELY_TEST_TOP=WxH` (test-only) makes `nicely top` print one frame at that size as text, for
   e2e tests against a real server.

@@ -17,6 +17,15 @@
 //!
 //! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
 //! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
+//!
+//! The system config, `/etc/nicely/config.toml`, puts a host in system mode (ADR 0002 §1): its
+//! `socket` names the host-wide server, and nothing a user sets can change that. Every wrapper is
+//! then supervised, and `NICELY_SOCK` and `NICELY_SUPERVISED` are ignored with a warning.
+//!
+//! ```toml
+//! socket = "/run/nicely/nicely.sock"
+//! supervised = true
+//! ```
 use crate::engine::types::ServeArgsSource;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -314,7 +323,12 @@ pub fn path() -> PathBuf {
     )
 }
 
+#[cfg(test)]
 fn parse(text: &str) -> Result<Config, String> {
+    parse_toml(text)
+}
+
+fn parse_toml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     toml::from_str(text).map_err(|e| {
         let at = e.span().map_or(String::new(), |s| {
             format!(
@@ -331,13 +345,102 @@ fn parse(text: &str) -> Result<Config, String> {
 }
 
 fn read(p: &Path) -> Result<Config, String> {
+    read_toml(p)
+}
+
+fn read_toml<T: serde::de::DeserializeOwned + Default>(p: &Path) -> Result<T, String> {
     match std::fs::read_to_string(p) {
-        Ok(text) => parse(&text),
+        Ok(text) => parse_toml(&text),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            Ok(Config::default())
+            Ok(T::default())
         }
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// `/etc/nicely/config.toml`; debug builds read `NICELY_TEST_SYSTEM_CONFIG` instead, so tests
+/// can put a host in system mode and a user can't take one out of it.
+pub fn system_path() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(p) = std::env::var_os("NICELY_TEST_SYSTEM_CONFIG") {
+        return p.into();
+    }
+    PathBuf::from("/etc/nicely/config.toml")
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SystemFile {
+    socket: Option<PathBuf>,
+    /// Accepted for clarity: system mode is always supervised.
+    #[allow(dead_code)]
+    supervised: Option<bool>,
+}
+
+/// System mode: the system config names the host-wide server's socket.
+#[derive(Debug, Clone, PartialEq)]
+pub struct System {
+    pub socket: PathBuf,
+    /// The system config file, named in warnings.
+    pub file: PathBuf,
+}
+
+/// The system config at `p`: `None` when there is no file, an error when it has no absolute
+/// `socket` or can't be read.
+fn system_at(p: &Path) -> Result<Option<System>, String> {
+    let text = match std::fs::read_to_string(p) {
+        Ok(text) => text,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let f: SystemFile = parse_toml(&text)?;
+    match f.socket {
+        Some(socket) if socket.is_absolute() => Ok(Some(System {
+            socket,
+            file: p.to_path_buf(),
+        })),
+        Some(_) => Err("`socket` must be an absolute path".into()),
+        None => Err("no `socket`".into()),
+    }
+}
+
+/// The environment variables system mode ignores, those of them set, and the warning naming them.
+fn ignored_env_warning(sys: &System, set: impl Fn(&str) -> bool) -> Option<String> {
+    let names: Vec<&str> = ["NICELY_SOCK", "NICELY_SUPERVISED"]
+        .into_iter()
+        .filter(|n| set(n))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "nicely: {} ignored: {} sets the host-wide server's socket ({})",
+            names.join(" and "),
+            sys.file.display(),
+            sys.socket.display()
+        )
+    })
+}
+
+/// System mode, read once per process. A broken system config is warned about (once) and counts
+/// as absent, as the user's does. The ignored environment is warned about once, except by a
+/// wrapper a hand-off started, whose caller already said so.
+pub fn system() -> Option<&'static System> {
+    static SYSTEM: OnceLock<Option<System>> = OnceLock::new();
+    SYSTEM
+        .get_or_init(|| {
+            let p = system_path();
+            let sys = system_at(&p).unwrap_or_else(|e| {
+                eprintln!("nicely: ignoring {}: {e}", p.display());
+                None
+            })?;
+            if std::env::var_os("NICELY_HANDOFF").is_none()
+                && let Some(w) = ignored_env_warning(&sys, |n| std::env::var_os(n).is_some())
+            {
+                eprintln!("{w}");
+            }
+            Some(sys)
+        })
+        .as_ref()
 }
 
 /// The file, read once per process; a malformed one is warned about (once) and counts as absent.
@@ -426,14 +529,15 @@ pub fn current() -> (bool, Source) {
     })
 }
 
-/// Whether a supervisor owns the server: NICELY_SUPERVISED when set (only `1` is on), else the
-/// file's `supervised`, else off.
+/// Whether a supervisor owns the server: always in system mode; else NICELY_SUPERVISED when set
+/// (only `1` is on), else the file's `supervised`, else off.
 pub fn supervised() -> bool {
-    setting(
-        std::env::var_os("NICELY_SUPERVISED").map(|v| v == "1"),
-        || load().supervised,
-    )
-    .0
+    system().is_some()
+        || setting(
+            std::env::var_os("NICELY_SUPERVISED").map(|v| v == "1"),
+            || load().supervised,
+        )
+        .0
 }
 
 fn alone_grace_s_from(env: Option<OsString>, file: Option<u64>) -> Result<u64, String> {
@@ -652,6 +756,50 @@ mod tests {
         std::fs::create_dir_all(d.join("dir.toml")).unwrap();
         assert!(read(&d.join("dir.toml")).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_system_config_needs_an_absolute_socket_and_its_absence_is_per_user_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        assert_eq!(system_at(&p), Ok(None));
+        std::fs::write(&p, "socket = \"/run/n/s\"\nsupervised = true\nlater = 1\n").unwrap();
+        assert_eq!(
+            system_at(&p),
+            Ok(Some(System {
+                socket: "/run/n/s".into(),
+                file: p.clone()
+            }))
+        );
+        for bad in [
+            "supervised = true\n",
+            "socket = \"run/s\"\n",
+            "socket = 1\n",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(system_at(&p).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn system_mode_warns_once_naming_each_ignored_variable_and_the_file() {
+        let sys = System {
+            socket: "/run/n/s".into(),
+            file: "/etc/n.toml".into(),
+        };
+        assert_eq!(ignored_env_warning(&sys, |_| false), None);
+        let both = ignored_env_warning(&sys, |_| true).unwrap();
+        assert!(!both.contains('\n'), "{both}");
+        for part in [
+            "NICELY_SOCK",
+            "NICELY_SUPERVISED",
+            "/etc/n.toml",
+            "/run/n/s",
+        ] {
+            assert!(both.contains(part), "{both}");
+        }
+        let one = ignored_env_warning(&sys, |n| n == "NICELY_SUPERVISED").unwrap();
+        assert!(!one.contains("NICELY_SOCK"), "{one}");
     }
 
     #[test]
