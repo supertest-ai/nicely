@@ -1337,6 +1337,9 @@ fn without_nicely_group_the_group_is_the_nearest_moon_ancestor() {
         .env("NICELY_CGROUP", "0")
         .env("XDG_STATE_HOME", &e.dir)
         .env("NICELY_TEST_MACHINE", MACHINE)
+        // A real moon is no nicely: this one must stay itself, not hand `run` off to the server's
+        // binary (on Linux the hand-off replaces this process, and its name, in place).
+        .env("NICELY_HANDOFF", "1")
         .env_remove("NICELY_PARENT")
         .env_remove("NICELY_GROUP")
         .current_dir(&e.dir)
