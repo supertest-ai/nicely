@@ -426,4 +426,31 @@ mod tests {
         let report = replay_inputs_file(&gz).unwrap();
         assert!(report.deterministic && report.invariant_violations.is_empty());
     }
+
+    #[test]
+    fn a_dead_instances_old_segment_is_gzipped_and_a_live_ones_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let segment = |pid: u32| {
+            let p = dir
+                .path()
+                .join(format!("inputs-2026-01-01-{pid}-1700-1.jsonl"));
+            File::create(&p)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(2 * 3600))
+                .unwrap();
+            p
+        };
+        let dead = segment(dead_pid);
+        let live = segment(std::process::id());
+
+        gzip_segments(&prune_old_inputs(dir.path(), None, "mine-1"));
+        assert!(
+            !dead.exists() && PathBuf::from(format!("{}.gz", dead.display())).exists(),
+            "an exited server's old segment is gzipped"
+        );
+        assert!(live.exists(), "a live server's segment stays plain");
+    }
 }
