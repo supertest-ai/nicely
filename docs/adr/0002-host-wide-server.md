@@ -62,7 +62,8 @@ that: Claude Code's bubblewrap sandbox, and T3's per-Bash pid namespace.
   signalled blindly.
 - Without systemd-run, the wrapper silently runs unscoped.
 
-Those fixes are a separate stream (see Delivery). They land first, and this design depends on them.
+Those fixes were a separate stream and have landed (#175, #176 and #187; see Delivery). This design
+depends on them.
 
 An alternative was tried and rejected: all developers share one Unix account, each runs in a
 container, and the socket is bind-mounted into the container. It needed nicely changes of the
@@ -305,16 +306,19 @@ the cgroup limits:
 
 ### 9. Running without a slice is loud
 
-This is delivered by the pid-namespace stream. When cgroup enforcement is unavailable (no
-`systemd-run`, no reachable bus, or `NICELY_CGROUP=0`), the wrapper still asks and honours its
-grant. It prints one warning and is marked `unscoped` in status and in the event record.
+This shipped in the pid-namespace stream (#176). When cgroup enforcement is unavailable (no
+`systemd-run`, no reachable user bus, or `NICELY_CGROUP=0`), the wrapper still asks and honours its
+grant. It prints one warning (none when `NICELY_CGROUP=0` asked for it) and is marked `unscoped`:
+`unscoped: true` in `nicely status --json` and in its `task` event record, and counted in
+`/v1/status` `running_unscoped`.
 
 ### 10. Host load and placement
 
 In system mode, `--status-http` `/v1/status` reports the whole host instead of one user. Because
-that changes the figure's meaning, its `schema_version` is bumped, and t3-placement is checked
-against the new version. `nicely status --json` gains the owner's uid, so its own `schema` field is
-bumped too. t3-placement already consumes the endpoint through `tailscale serve`.
+that changes the figure's meaning, its `schema_version` is bumped from 1 to 2, and t3-placement is
+checked against the new version. `nicely status --json` gains the owner's uid, so its own `schema`
+field is bumped too. #175 already took that field to 2, so the multi-user bump takes it to 3.
+t3-placement already consumes the endpoint through `tailscale serve`.
 
 The owner's uid appears only in `nicely status` over the group-restricted socket. It is never in
 `/v1/status`, which leaves the host over the tailnet: placement needs the load, not who owns each
@@ -403,7 +407,7 @@ nicely ships the mechanism. The host's configuration management provides:
 
 Small, independently reviewed PRs. The order is a dependency, not a preference.
 
-0. **Pid-namespace hazards**, a separate stream already in flight and a prerequisite:
+0. **Pid-namespace hazards**, a separate stream and a prerequisite. Done: #175, #176 and #187.
    - host pids and pgids from the kernel;
    - collision-free slice names;
    - start-time checks on every kill;
@@ -417,7 +421,8 @@ Small, independently reviewed PRs. The order is a dependency, not a preference.
    - `UserId` from `SO_PEERCRED` recorded on tasks, events and local status, but not in
      `/v1/status`;
    - run ids scoped by `UserId`;
-   - a `schema` bump for `nicely status --json` and a `schema_version` bump for `/v1/status`;
+   - a `schema` bump for `nicely status --json` (2 to 3) and a `schema_version` bump for
+     `/v1/status` (1 to 2);
    - the uid kept out of the OTel allowlist;
    - 90-day retention for system-mode event files.
 2. **`nicely run` hand-off,** the same as task wrappers, before any `REQ` change.
