@@ -723,6 +723,7 @@ fn effect_name(eff: &Effect) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn client_reader_thread(
     conn: ConnId,
     stream: UnixStream,
