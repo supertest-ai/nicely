@@ -160,25 +160,92 @@ pub mod labels {
         if let Some(l) = over.filter(|l| !l.is_empty()) {
             return l.to_string();
         }
-        for dir in cwd.ancestors() {
-            let dot = dir.join(".git");
-            let git_dir = if dot.is_dir() {
-                dot
-            } else if let Some(p) = std::fs::read_to_string(&dot)
-                .ok()
-                .and_then(|f| Some(f.trim().strip_prefix("gitdir:")?.trim().to_string()))
-            {
-                dir.join(p) // a worktree; an absolute path replaces `dir`
-            } else {
-                continue;
-            };
-            let head = std::fs::read_to_string(git_dir.join("HEAD")).unwrap_or_default();
-            return match head.trim().strip_prefix("ref: refs/heads/") {
-                Some(branch) => branch.to_string(),
-                None => name(dir), // detached
-            };
+        let Some((dir, git_dir)) = checkout(cwd) else {
+            return name(cwd);
+        };
+        let head = std::fs::read_to_string(git_dir.join("HEAD")).unwrap_or_default();
+        match head.trim().strip_prefix("ref: refs/heads/") {
+            Some(branch) => branch.to_string(),
+            None => name(dir), // detached
         }
-        name(cwd)
+    }
+
+    /// The checkout's `origin` remote (else its only remote) as lowercase `owner/name`; `None`
+    /// outside git, or when the URL's path after its host isn't exactly owner/name. The URL,
+    /// its credentials and its host are never kept. Reads .git directly: no git process per task.
+    pub fn repo(cwd: &Path) -> Option<String> {
+        let (_, git_dir) = checkout(cwd)?;
+        // A worktree's config is its primary checkout's, which `commondir` names.
+        let common = std::fs::read_to_string(git_dir.join("commondir"))
+            .map_or_else(|_| git_dir.clone(), |c| git_dir.join(c.trim()));
+        let urls = remote_urls(&std::fs::read_to_string(common.join("config")).ok()?);
+        let (_, url) = urls
+            .iter()
+            .find(|(n, _)| n == "origin")
+            .or((urls.len() == 1).then(|| &urls[0]))?;
+        owner_name(url)
+    }
+
+    /// The checkout holding `cwd`: its directory and git dir (a worktree's, via `.git`'s `gitdir:`).
+    fn checkout(cwd: &Path) -> Option<(&Path, std::path::PathBuf)> {
+        cwd.ancestors().find_map(|dir| {
+            let dot = dir.join(".git");
+            if dot.is_dir() {
+                return Some((dir, dot));
+            }
+            let f = std::fs::read_to_string(&dot).ok()?;
+            let p = f.trim().strip_prefix("gitdir:")?.trim().to_string();
+            Some((dir, dir.join(p))) // an absolute path replaces `dir`
+        })
+    }
+
+    /// Each `[remote "name"]`'s first `url`, in file order.
+    fn remote_urls(config: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut remote: Option<String> = None;
+        for line in config.lines().map(str::trim) {
+            if let Some(header) = line.strip_prefix('[') {
+                // Section names are case-insensitive; the quoted subsection (the remote) is not.
+                remote = header
+                    .split_once('"')
+                    .filter(|(s, _)| s.trim().eq_ignore_ascii_case("remote"))
+                    .and_then(|(_, r)| r.split_once('"'))
+                    .map(|(n, _)| n.to_string());
+            } else if let Some(name) = &remote
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim().eq_ignore_ascii_case("url")
+                && !out.iter().any(|(n, _)| n == name)
+            {
+                out.push((name.clone(), v.trim().trim_matches('"').to_string()));
+            }
+        }
+        out
+    }
+
+    /// `owner/name` from the path after a URL's host (`scheme://[cred@]host[:port]/` or scp-like
+    /// `[user@]host:`), lowercased, if it is a valid repo (`wire::is_valid_repo`). A remote that
+    /// names no host (`file:`, an empty host, a bare path) is local and records nothing.
+    fn owner_name(url: &str) -> Option<String> {
+        let (host, path) = match url.split_once("://") {
+            Some((scheme, rest)) if !scheme.eq_ignore_ascii_case("file") => rest.split_once('/')?,
+            Some(_) => return None,
+            None => {
+                let (host, path) = url.split_once(':')?;
+                if host.contains('/') || host.eq_ignore_ascii_case("file") {
+                    return None; // a local path, not a host
+                }
+                (host, path)
+            }
+        };
+        if host.rsplit('@').next().is_none_or(str::is_empty) {
+            return None;
+        }
+        let path = path.trim_matches('/');
+        let repo = path
+            .strip_suffix(".git")
+            .unwrap_or(path)
+            .to_ascii_lowercase();
+        crate::engine::wire::is_valid_repo(&repo).then_some(repo)
     }
 
     fn name(p: &Path) -> String {
@@ -386,10 +453,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     unsafe { std::env::set_var("NICELY", "1") };
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
-    let run_label = labels::run_label(
-        std::env::var("NICELY_LABEL").ok().as_deref(),
-        &std::env::current_dir().unwrap_or_default(),
-    );
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let run_label = labels::run_label(std::env::var("NICELY_LABEL").ok().as_deref(), &cwd);
+    let repo = labels::repo(&cwd);
 
     // Memory: what it declared, raised to what this task measured on its recent runs.
     let key = key.or(moon_target).unwrap_or_else(|| cmd.join(" "));
@@ -505,7 +571,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         Ok(mut s) => {
             let w = &want;
             let want_line = format!(
-                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}",
+                "WANT {} {} {} {} {cls} {} {group} task={} run={} pid={} enforce={} wait=1 proto={}{}{}{}{}{}{}{}{}{}{} task_id={task_id}{}{}{}",
                 w.cpu_min,
                 w.cpu_max,
                 w.mem_per_worker,
@@ -540,7 +606,9 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                     String::new()
                 } else {
                     format!(" tags={}", enc(&tags))
-                }
+                },
+                repo.as_deref()
+                    .map_or_else(String::new, |r| format!(" repo={r}"))
             );
             // While it waits, the server says where it stands once a second; say so on stderr every
             // NICELY_WAIT_EVERY seconds (15), so whoever reads the output knows it's queued, not hung.
@@ -3048,6 +3116,9 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
     }
     if let Some(tid) = raw_kv("task_id").filter(|s| crate::engine::wire::is_valid_task_id(s)) {
         obj["task_id"] = tid.into();
+    }
+    if let Some(repo) = raw_kv("repo").filter(|r| crate::engine::wire::is_valid_repo(r)) {
+        obj["repo"] = repo.into();
     }
     if let Some(tags) = kv("tags")
         .and_then(|t| crate::engine::wire::parse_tags(&t).ok())

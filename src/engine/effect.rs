@@ -402,6 +402,10 @@ pub struct TaskRecord {
     /// schedules, sizes or learns from them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
+    /// The checkout's lowercase `owner/name` (omitted outside git). Stays local (not shipped by
+    /// OTel); nothing schedules, sizes or learns from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default)]
     pub thread: Option<String>,
     #[serde(default)]
@@ -628,6 +632,13 @@ pub fn normalize_nested_record(t_ms: u64, user: Option<UserId>, raw: RawNested) 
     {
         fields.remove("task_id");
     }
+    if !fields
+        .get("repo")
+        .and_then(|v| v.as_str())
+        .is_some_and(crate::engine::wire::is_valid_repo)
+    {
+        fields.remove("repo");
+    }
     let tags = crate::engine::wire::tags_from_json(fields.get("tags"));
     if tags.is_empty() {
         fields.remove("tags");
@@ -670,6 +681,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         task: t.want.task.clone(),
         task_id: t.want.task_id.clone(),
         tags: t.want.tags.clone(),
+        repo: t.want.repo.clone(),
         thread: t.want.thread.clone(),
         group: t.want.group.clone(),
         class: t.want.class.as_str().to_string(),
@@ -1823,6 +1835,7 @@ mod tests {
                 thread: thread.map(str::to_string),
                 task_id: None,
                 tags: Default::default(),
+                repo: None,
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,
@@ -2397,6 +2410,7 @@ mod tests {
                     thread: None,
                     task_id: None,
                     tags: Default::default(),
+                    repo: None,
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
@@ -2594,6 +2608,7 @@ mod tests {
                         thread: None,
                         task_id: None,
                         tags: Default::default(),
+                        repo: None,
                         container_mem_mb: 0,
                         container_mem_per_worker_mb: 0,
                         unmeasured,
