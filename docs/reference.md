@@ -59,6 +59,10 @@ The server decides from what it can observe, not from what a client says about i
 A refused command never starts. The wrapper exits `69` naming the reason, and the `task` event has
 `ran: false`.
 
+A top-level jobserver lease (`nicely run` outside any governed task) has no scope of its own, so it
+is refused the same way: `nicely run` exits `69` and its command never starts. `nicely run` inside
+a scoped task is unaffected: it runs in that task's scope.
+
 **After the grant**, every 1 s sample looks at the wrapper's children, from the process table, and
 reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after `--`.
 - A child in `nicely-<wrapper pid>.scope`, or in a cgroup under it, confirms the task. A
@@ -69,8 +73,7 @@ reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after 
   such as `systemctl` stopping the scope, so its teardown is never a violation. The server stops
   checking a task once its wrapper reports that the command ended. A client can send
   `CMD_ENDED` while its command still runs. It then keeps its grant and booking until it
-  disconnects, like any connected task, but is no longer checked. Its `task` event has
-  `scope_unconfirmed: true` unless a sample confirmed it first.
+  disconnects, like any connected task, but is no longer checked.
 - From 10 s after the grant, two things count as violations: a child outside that scope, and
   processes the server can't read. A violation seen on **two samples in a row** gets a process
   group killed, once: the child's own group, or failing that the group the wrapper reported.
@@ -823,7 +826,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or read an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
-| `69` | The server refused the task (`EX_UNAVAILABLE`): the host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking, so running alone would OOM-kill for certain; or the server requires a scope and this task won't run in one ([Requiring a scope](#requiring-a-scope)). |
+| `69` | The server refused the task (`EX_UNAVAILABLE`): the host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking, so running alone would OOM-kill for certain; or the server requires a scope and this task won't run in one, or it is a top-level `nicely run` ([Requiring a scope](#requiring-a-scope)). |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call), or `nicely top --once` saw a protocol mismatch. |
