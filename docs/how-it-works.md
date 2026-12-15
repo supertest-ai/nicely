@@ -488,7 +488,8 @@ must neither starve forever nor silently block the whole queue from the moment i
   estimate while still charging anonymous, shmem, and unreclaimable kernel memory. Without an
   explicit `--mem-budget`, the default budget is 75% of `min(physical RAM, ceiling memory.max)`.
   When every ancestor is `max` or cgroup v2 is unavailable, admission uses host `MemTotal` and
-  `MemAvailable` unchanged.
+  `MemAvailable` unchanged. A system-mode server never looks for a ceiling: its ancestors are its
+  own service's, which cap none of the developers' work, so it budgets the whole host.
 - **Container memory booking (`--container-mem`, `--container-mem-per-worker`):**
   Declared container memory composes as `C(w) = Cfix + Cpw·w` at width `w` (acting as a floor across
   `1..=hi`). On **Linux**, containers share host RAM so host admission books `client(w) + C(w)`
