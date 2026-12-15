@@ -87,6 +87,7 @@ impl Env {
             .env_remove("NICELY_CLASS")
             .env_remove("NICELY_GROUP")
             .env_remove("NICELY_TASK_ID")
+            .env_remove("NICELY_TAGS")
             .env("NICELY_TEST_MACHINE", self.machine) // a server it starts, if any
             .current_dir(&self.dir);
         unsafe {
@@ -4479,4 +4480,74 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
     e.go("done-b");
     assert!(finish(a).success());
     assert!(finish(b).success());
+}
+
+#[test]
+fn nicely_tags_land_on_the_task_record_and_nested_tasks_inherit_them() {
+    let e = Env::new("tags", &["--pool", "4", "--mem-budget", "4000"]);
+    let tags = "job=123,pr=45,wf.name=CI build 100%=ok";
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--key",
+            "tagged-outer",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "printf '%s\\n' \"$NICELY_TAGS\"; {NICELY} --cpus 1 --key tagged-inner -- true"
+            ),
+        ])
+        .env("NICELY_TAGS", tags)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("NICELY_TAGS"),
+        "valid tags must not warn: {stderr}"
+    );
+    // CMD still sees NICELY_TAGS, so a nested wrapper can inherit it.
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), tags);
+
+    let want = serde_json::json!({"job": "123", "pr": "45", "wf.name": "CI build 100%=ok"});
+    for task in ["tagged-outer", "tagged-inner"] {
+        let ev = until(&format!("task event for {task}"), || {
+            task_events(&e.dir).into_iter().find(|v| v["task"] == task)
+        });
+        assert_eq!(ev["tags"], want, "{task}: {ev}");
+    }
+}
+
+#[test]
+fn invalid_nicely_tags_warn_once_are_dropped_and_the_task_still_runs() {
+    let e = Env::new("badtags", &["--pool", "4", "--mem-budget", "4000"]);
+    for (i, bad) in ["Job=1", "a=1,a=2", "novalue", "k=x\u{1}y", "=v"]
+        .iter()
+        .enumerate()
+    {
+        let key = format!("badtags-{i}");
+        let out = e
+            .nicely(&["--cpus", "1", "--key", &key, "--", "sh", "-c", "exit 0"])
+            .env("NICELY_TAGS", bad)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{bad:?}: {stderr}");
+        assert_eq!(
+            stderr.matches("NICELY_TAGS").count(),
+            1,
+            "{bad:?} must warn exactly once: {stderr}"
+        );
+        let ev = until(&format!("task event for {key}"), || {
+            task_events(&e.dir)
+                .into_iter()
+                .find(|v| v["task"] == key.as_str())
+        });
+        assert!(
+            ev.get("tags").is_none(),
+            "{bad:?} must record no tags: {ev}"
+        );
+    }
 }

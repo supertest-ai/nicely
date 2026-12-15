@@ -1100,4 +1100,59 @@ mod tests {
             assert_eq!(parse_client_line(bad, 1, dummy_obs), ClientFrame::Unknown);
         }
     }
+
+    #[test]
+    fn tags_parse_within_their_limits_and_reject_everything_else() {
+        let ok = parse_tags("job=123,pr=45,wf.name=CI build 100%=ok,empty=").unwrap();
+        assert_eq!(
+            ok.iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("empty", ""),
+                ("job", "123"),
+                ("pr", "45"),
+                ("wf.name", "CI build 100%=ok")
+            ]
+        );
+        assert!(parse_tags("").unwrap().is_empty());
+
+        let k32 = "k".repeat(32);
+        let v128 = "v".repeat(128);
+        assert!(parse_tags(&format!("{k32}={v128}")).is_ok());
+        let sixteen: Vec<String> = (0..16).map(|i| format!("k{i}=v")).collect();
+        assert!(parse_tags(&sixteen.join(",")).is_ok());
+
+        let seventeen: Vec<String> = (0..17).map(|i| format!("k{i}=v")).collect();
+        let too_long: Vec<String> = (0..9).map(|i| format!("k{i}={v128}")).collect();
+        for bad in [
+            "Job=1".to_string(),
+            "a=1,a=2".into(),
+            "novalue".into(),
+            "=v".into(),
+            "a=1,".into(),
+            "a b=1".into(),
+            "k=x\u{1}y".into(),
+            "k=caf\u{e9}".into(),
+            format!("{k32}k=v"),
+            format!("k={v128}v"),
+            seventeen.join(","),
+            too_long.join(","),
+        ] {
+            assert!(parse_tags(&bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn want_tags_are_additive_and_invalid_ones_are_dropped() {
+        let parse = |line: &str| match parse_client_line(line, 1, dummy_obs) {
+            ClientFrame::Want(w) => w.tags,
+            other => panic!("{other:?}"),
+        };
+        let tags = parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci tags=job=1,wf=CI%20build proto=1");
+        assert_eq!(tags.get("wf").map(String::as_str), Some("CI build"));
+        assert_eq!(tags.get("job").map(String::as_str), Some("1"));
+        assert!(parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci proto=1").is_empty());
+        assert!(parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci tags=BAD=1 proto=1").is_empty());
+    }
 }
