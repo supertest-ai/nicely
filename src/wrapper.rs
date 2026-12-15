@@ -40,7 +40,9 @@
 //! exports it to CMD, so everything under one run shares it.
 mod handoff;
 use handoff::hand_off;
-pub use handoff::{exec_server_binary, other_server, server_to_hand_to};
+pub use handoff::{
+    exec_server_binary, exec_server_binary_for_run, other_server, server_to_hand_to,
+};
 
 use crate::pool::{self, Grant, Want};
 use crate::{

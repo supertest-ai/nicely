@@ -697,7 +697,7 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
 
     // The running server's own binary takes every request it serves (ADR 0002 §12).
     if let Some(id) = wrapper::server_to_hand_to(&sock_path(), handed.as_deref()) {
-        return wrapper::exec_server_binary(&id);
+        return wrapper::exec_server_binary_for_run(&id);
     }
 
     let t0 = Instant::now();

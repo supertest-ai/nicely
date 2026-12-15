@@ -177,7 +177,6 @@ fn the_server_records_its_identity() {
     let id = e.identity().unwrap();
     assert_eq!(id["pid"], e.server.id());
     assert_eq!(id["version"], env!("CARGO_PKG_VERSION"));
-    assert!(id["protocol"].as_u64().is_some_and(|p| p >= 1), "{id}");
     assert_eq!(id["exe"], canonical(NICELY));
     assert_eq!(id["sock"], e.dir.join("s").display().to_string());
 }

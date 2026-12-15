@@ -358,6 +358,29 @@ fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
 }
 
 #[test]
+fn nicely_run_leaves_no_marker_for_a_server_binary_whose_run_predates_handing_off() {
+    let mut e = Env::new("run-marker");
+    let other = e.other.clone();
+    e.serve(&other);
+    // The server's binary, as another version would be: it says which marker it was left.
+    let fake = e.dir.join("other/fake");
+    script(&fake, "#!/bin/sh\necho \"${NICELY_HANDOFF-unset}\"\n");
+    e.pretend("exe", &fake.display().to_string());
+    let run = || {
+        ok(&e
+            .nicely(Path::new(NICELY), &["run", "--", "true"])
+            .output()
+            .unwrap())
+    };
+    // A `run` that hands off itself takes the marker, and keeps it from its command.
+    e.pretend("version", "99.0.0");
+    assert_eq!(run(), "99.0.0");
+    // An older `run` would leave it for its command, whose wrappers would take it for their own.
+    e.pretend("version", "0.1.0");
+    assert_eq!(run(), "unset");
+}
+
+#[test]
 fn nicely_run_refuses_a_server_binary_that_fails_verification() {
     let mut e = Env::new("run-verify");
     let other = e.other.clone();

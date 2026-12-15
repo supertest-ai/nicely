@@ -1052,7 +1052,10 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
     }
 
     // 3. Also run the new wrapper binary directly against this server (NICELY_HANDOFF=1) in a
-    //    background pgrp on a PTY so it emits real `DONE` + `STOPPED SIGTTOU` + `EXIT 150`.
+    //    background pgrp on a PTY so it emits real `DONE` + `STOPPED SIGTTOU` + `EXIT 150`. Only
+    //    against this build's server: a wrapper never speaks to another version's server, it
+    //    hands off to that server's binary (ADR 0002 §12).
+    let current = server_bin == Path::new(NICELY);
     let py_script = r#"
 import fcntl, os, pty, select, subprocess, sys, termios, time
 
@@ -1121,17 +1124,19 @@ finally:
     if s >= 0:
         os.close(s)
 "#;
-    let e2e_st = Command::new("python3")
-        .args(["-c", py_script, NICELY])
-        .arg(&sock)
-        .arg(&dir)
-        .status()
-        .unwrap();
-    assert_eq!(
-        e2e_st.code(),
-        Some(128 + libc::SIGTTOU),
-        "{tag}: new wrapper against server exited {e2e_st:?}"
-    );
+    if current {
+        let e2e_st = Command::new("python3")
+            .args(["-c", py_script, NICELY])
+            .arg(&sock)
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert_eq!(
+            e2e_st.code(),
+            Some(128 + libc::SIGTTOU),
+            "{tag}: new wrapper against server exited {e2e_st:?}"
+        );
+    }
 
     // Wait for all three tasks to be recorded and grants released.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1159,7 +1164,7 @@ finally:
                 }
             }
         }
-        if stopped_ev.is_some() && unknown_ev.is_some() && e2e_ev.is_some() {
+        if stopped_ev.is_some() && unknown_ev.is_some() && (e2e_ev.is_some() || !current) {
             break;
         }
         sleep(Duration::from_millis(20));
@@ -1197,16 +1202,15 @@ finally:
     assert_eq!(uev["clean"], true, "{tag}: {uev}");
     assert!(uev.get("stopped_sig").is_none(), "{tag}: {uev}");
 
+    if !current {
+        return;
+    }
     let eev = e2e_ev.unwrap_or_else(|| panic!("{tag}: e2e-stopped task event missing"));
     assert_eq!(eev["ran"], true, "{tag}: {eev}");
     assert_eq!(eev["exit"], 128 + libc::SIGTTOU, "{tag}: {eev}");
     assert_eq!(eev["clean"], true, "{tag}: {eev}");
     assert_eq!(eev["reclaimed"], false, "{tag}: {eev}");
-    if expect_stopped_sig {
-        assert_eq!(eev["stopped_sig"], "SIGTTOU", "{tag}: {eev}");
-    } else {
-        assert!(eev.get("stopped_sig").is_none(), "{tag}: {eev}");
-    }
+    assert_eq!(eev["stopped_sig"], "SIGTTOU", "{tag}: {eev}");
 }
 
 #[test]
