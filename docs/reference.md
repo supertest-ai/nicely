@@ -38,6 +38,9 @@ daemon_cgroups = ["system.slice/docker.service", "system.slice/containerd.servic
 `require_scope = true` makes the server hold every task to a systemd scope instead of letting it
 run unscoped (see `NICELY_CGROUP`). Only Linux with a systemd user manager can make scopes: on a
 host that can't (macOS, or Linux without one), every task is refused and the refusal says why.
+The server reads scopes from the unified (cgroup v2) hierarchy. On a cgroup v1-only host a
+wrapper can still make a scope, but the server can't see it: each task's processes count as
+unreadable, so a task still running 10 s after its grant is killed.
 Set it in any of these places; earlier ones win:
 1. `NICELY_REQUIRE_SCOPE=1` in the server's environment;
 2. the system config, `/etc/nicely/config.toml`, which must also set `socket`: without one the
@@ -58,8 +61,8 @@ A refused command never starts. The wrapper exits `69` naming the reason, and th
 
 **After the grant**, every 1 s sample looks at the wrapper's children, from the process table, and
 reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after `--`.
-- A child in `nicely-<wrapper pid>.scope` confirms the task. A confirmed task is never checked
-  again.
+- A child in `nicely-<wrapper pid>.scope`, or in a cgroup under it, confirms the task. A
+  confirmed task is never checked again.
 - A wrapper with no child is never a violation. Either its command hasn't started yet or it has
   ended.
 - When the command ends, the wrapper says so (`CMD_ENDED`) before it runs any helper of its own,
@@ -67,8 +70,7 @@ reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after 
   checking a task once its wrapper reports that the command ended. A client can send
   `CMD_ENDED` while its command still runs. It then keeps its grant and booking until it
   disconnects, like any connected task, but is no longer checked. Its `task` event has
-  `scope_unconfirmed: true` unless a sample confirmed it first. Any process on the host can
-  already run outside nicely without a scope; this setting does not stop that.
+  `scope_unconfirmed: true` unless a sample confirmed it first.
 - From 10 s after the grant, two things count as violations: a child outside that scope, and
   processes the server can't read. A violation seen on **two samples in a row** gets a process
   group killed, once: the child's own group, or failing that the group the wrapper reported.

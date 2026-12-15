@@ -16,8 +16,10 @@
 //! and no `nicely ensure` ever starts a server or asks one to retire. A wrapper finding no server
 //! waits for the supervisor to bring it back, then runs ungoverned.
 //!
-//! A missing file changes nothing. A malformed one is warned about once and ignored, so it never
-//! breaks a build. Unknown keys are ignored, so an older nicely reads a newer file.
+//! A missing file changes nothing. For a wrapper or an unsupervised server, a malformed one is
+//! warned about once and ignored, so it never breaks a build; a `--supervised` server stops on one
+//! instead (see [`check_strict_at`]). Unknown keys are ignored, so an older nicely reads a newer
+//! file.
 //!
 //! The system config, `/etc/nicely/config.toml`, puts a host in system mode (ADR 0002 §1): its
 //! `socket` names the host-wide server, and nothing a user sets can change that. Every wrapper is
