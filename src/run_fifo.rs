@@ -86,9 +86,13 @@ mod tests {
         sweep(d.path());
         assert!(!p("r1.fifo").exists() && !lock_of(&p("r1.fifo")).exists());
         assert!(p("r2.fifo").exists() && lock_of(&p("r2.fifo")).exists());
-        assert!(p("r3.fifo").exists());
+        assert!(p("r3.fifo").exists() && lock_of(&p("r3.fifo")).exists());
         assert!(!lock_of(&p("r4.fifo")).exists());
         assert!(p("r6.fifo").exists() && !lock_of(&p("r6.fifo")).exists());
         assert!(p("n5.sock-r1.fifo").exists() && p("n5.sock").exists());
+        // Once the make it left running is done with it, the next sweep removes it.
+        drop(_open);
+        sweep(d.path());
+        assert!(!p("r3.fifo").exists() && !lock_of(&p("r3.fifo")).exists());
     }
 }
