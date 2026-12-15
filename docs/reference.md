@@ -476,7 +476,7 @@ Key behavioral details:
   that descriptor; it refuses, with `ERR`, a `REQ` whose descriptor is missing, isn't a FIFO, or
   isn't owned by the caller. `nicely run` does **not** check `NICELY`/`config.toml` and does **not**
   auto-start the server (exits `70` if no server is listening). A server refuses a `nicely run`
-  older than `0.10.1`, which neither hands off nor says its protocol; that client exits `70`.
+  older than `0.11.0`, which neither hands off nor says its protocol; that client exits `70`.
 - **Inside a live governed task:** If `NICELY_PARENT` points to a live enclosing task wrapper,
   `nicely run` creates a private jobserver FIFO pre-filled with `min(N, NICELY_CPUS) - 1` explicit
   tokens (the task's implicit slot makes `min(N, NICELY_CPUS)` total) and runs in the task's process
@@ -746,7 +746,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `69` | Host has a hard memory ceiling (Linux cgroup `memory.max` above a per-user server; never in system mode) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
-| `70` | Cannot reach server (`nicely status`/`run`), server refused the request (including a `nicely run` older than `0.10.1`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
+| `70` | Cannot reach server (`nicely status`/`run`), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call), or `nicely top --once` saw a protocol mismatch. |
 | `127` | Wrapped command could not be executed or spawned. |
