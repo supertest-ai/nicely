@@ -209,7 +209,8 @@ arrives.
   `memory.max` ceiling, derives the default `--mem-budget` from `75%` of `min(physical RAM,
   ceiling)`, bounds hard caps (slice `MemoryMax`, scope/watchdog, and non-sliced
   `NICELY_CONTAINER_ARGS --memory`) by that ceiling, and refuses impossible tasks immediately with
-  exit `69`. See [Machine backstops](how-it-works.md#4-machine-backstops).
+  exit `69`. A system-mode server has no such ceiling, so none of these apply there. See
+  [Machine backstops](how-it-works.md#4-machine-backstops).
 - **Oversize run-alone:** Tasks whose lowest-width booking exceeds `mem_budget_mb` or the macOS
   Docker VM budget wait non-blocking for `alone_grace_s` (default `600` s; configured via
   `--alone-grace`, `NICELY_ALONE_GRACE_S`, or `alone_grace_s` in `config.toml`), then drain the

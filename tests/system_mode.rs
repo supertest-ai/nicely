@@ -22,6 +22,7 @@ const TASK: &[&str] = &["--cpus", "1..8", "--", "sh", "-c", "echo {cpus}"];
 struct Env {
     dir: PathBuf,
     system: bool,
+    machine: &'static str,
     servers: Vec<Child>,
 }
 
@@ -41,6 +42,7 @@ impl Env {
         Env {
             dir,
             system,
+            machine: MACHINE,
             servers: Vec::new(),
         }
     }
@@ -95,7 +97,7 @@ impl Env {
             .env("STATE_DIRECTORY", self.state_directory_env())
             .env_remove("RUNTIME_DIRECTORY")
             .env("NICELY_CGROUP", "0")
-            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MACHINE", self.machine)
             .env("NICELY_TEST_MISE", self.dir.join("no-mise"))
             .env("NICELY_SERVE_ARGS", "--pool 3")
             .env("NICELY_TEST_START_MS", "300")
@@ -507,4 +509,60 @@ fn a_system_servers_state_is_readable_by_its_group_alone_whatever_the_umask() {
             path.display()
         );
     }
+}
+
+/// A host of 16000 MB whose server sits under a cgroup `memory.max` of 4000 MB, as a per-user
+/// server under a developer's slice `MemoryMax` did.
+const CAPPED: &str = "cpus=8,mem_avail=16000,mem_ceiling=4000";
+const CEILING_MB: u64 = 4000;
+
+/// `nicely status --json`, once the server has taken a sample.
+fn status(e: &Env) -> serde_json::Value {
+    let mut st = serde_json::Value::Null;
+    until("the server has sampled", || {
+        let out = e
+            .nicely(Path::new(NICELY), &["status", "--json"])
+            .output()
+            .unwrap();
+        st = serde_json::from_slice(&ok(&out)).unwrap();
+        st["mem_avail_mb"].as_u64().is_some_and(|m| m > 0)
+    });
+    st
+}
+
+/// A governed task asking for more memory than the ceiling: its exit status.
+fn above_ceiling(e: &Env) -> Output {
+    let mem = format!("{}M", CEILING_MB + 2000);
+    e.nicely(Path::new(NICELY), &["--mem", &mem, "--", "true"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_system_server_budgets_the_hosts_memory_whatever_its_own_cgroup_ceiling() {
+    let mut e = Env::new("mem", true);
+    e.machine = CAPPED;
+    e.serve(&e.sock());
+    let st = status(&e);
+    assert!(st.get("mem_ceiling_mb").is_none(), "{st}");
+    assert!(st["mem_budget_mb"].as_u64().unwrap() > CEILING_MB, "{st}");
+    assert!(st["mem_avail_mb"].as_u64().unwrap() > CEILING_MB, "{st}");
+    ok(&above_ceiling(&e));
+}
+
+#[test]
+fn a_per_user_server_still_budgets_within_its_cgroup_ceiling() {
+    let mut e = Env::new("memu", false);
+    e.machine = CAPPED;
+    e.serve(&e.env_sock());
+    let st = status(&e);
+    assert_eq!(st["mem_ceiling_mb"].as_u64(), Some(CEILING_MB), "{st}");
+    assert!(st["mem_budget_mb"].as_u64().unwrap() <= CEILING_MB, "{st}");
+    assert!(st["mem_avail_mb"].as_u64().unwrap() <= CEILING_MB, "{st}");
+    let out = above_ceiling(&e);
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
