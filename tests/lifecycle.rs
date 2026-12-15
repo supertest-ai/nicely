@@ -726,6 +726,36 @@ fn admission_follows_the_test_machine_not_the_host() {
 }
 
 #[test]
+fn a_malformed_test_machine_stops_the_server_with_why() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-badmachine-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut server = Command::new(NICELY)
+        .args(["serve", "--pool", "2"])
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=6G")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A hang guard only: a server that ignores the value serves until it's killed.
+    let t = Instant::now();
+    while server.try_wait().unwrap().is_none() && t.elapsed() < Duration::from_secs(30) {
+        sleep(Duration::from_millis(20));
+    }
+    let _ = server.kill();
+    let out = server.wait_with_output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "it served: {err}");
+    assert!(
+        err.contains("NICELY_TEST_MACHINE") && err.contains("mem_avail=6G"),
+        "{err}"
+    );
+}
+
+#[test]
 fn a_req_without_a_fifo_of_its_own_is_refused_loudly_and_the_next_lease_gets_the_pool() {
     let e = Env::new("fifo-refused", &["--pool", "2", "--reserve", "0"]);
     let sock = e.dir.join("s");

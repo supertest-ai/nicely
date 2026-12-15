@@ -647,6 +647,21 @@ fn status_and_top_handoff_respect_version_and_protocol() {
 }
 
 #[test]
+fn version_prints_this_binary_and_takes_no_arguments() {
+    let out = Command::new(NICELY).arg("--version").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("nicely {}", env!("CARGO_PKG_VERSION"))
+    );
+    let extra = Command::new(NICELY)
+        .args(["--version", "extra"])
+        .output()
+        .unwrap();
+    assert_eq!(extra.status.code(), Some(64), "{extra:?}");
+}
+
+#[test]
 fn a_socket_path_too_long_fails_closed() {
     let e = Env::new("longsock");
     let too_long = e.dir.join("x".repeat(120));

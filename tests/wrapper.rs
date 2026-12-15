@@ -1602,6 +1602,148 @@ fn task_events(dir: &Path) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn container_args_reflect_the_tasks_grant_and_stay_empty_when_ungoverned() {
+    let e = Env::new("cargs", &["--pool", "4", "--mem-budget", "4000"]);
+
+    // Without a task slice (`Env::nicely` sets NICELY_CGROUP=0), declared memory caps each
+    // container at the task's hard cap (100M -> max(150, 100 + 256) = 356m), and NICELY_TASK_ID
+    // matches the label value.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line1 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (env_id1, args1) = line1.split_once('|').expect("env|args");
+    let id1 = extract_task_id(
+        args1,
+        "--memory=356m --memory-swap=356m --label=nicely.task=",
+    );
+    assert_eq!(env_id1, id1);
+
+    // Without declared memory there is no cap to pass, and each task gets a distinct task id.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line2 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (env_id2, args2) = line2.split_once('|').expect("env|args");
+    let id2 = extract_task_id(args2, "--label=nicely.task=");
+    assert_eq!(env_id2, id2);
+    assert_ne!(id1, id2, "separate tasks must receive distinct task ids");
+
+    // Nested governed task keeps its parent's NICELY_TASK_ID and NICELY_CONTAINER_ARGS.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            &format!(
+                "printf '%s|%s\\n' \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"; {NICELY} --cpus 1 -- sh -c 'printf \"%s|%s\\n\" \"$NICELY_TASK_ID\" \"$NICELY_CONTAINER_ARGS\"'"
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let outer = lines.next().expect("outer output");
+    let inner = lines.next().expect("inner output");
+    let (outer_env_id, outer_args) = outer.split_once('|').expect("outer env|args");
+    let outer_id = extract_task_id(
+        outer_args,
+        "--memory=356m --memory-swap=356m --label=nicely.task=",
+    );
+    assert_eq!(outer_env_id, outer_id);
+    assert_eq!(inner, outer);
+    assert_ne!(outer_id, id1);
+    assert_ne!(outer_id, id2);
+
+    // Governing off (NICELY=0): unset, even if stale values were in the caller's environment.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s\\n' \"${NICELY_TASK_ID-unset}\" \"${NICELY_CONTAINER_ARGS-unset}\"",
+        ])
+        .env("NICELY", "0")
+        .env("NICELY_TASK_ID", "stale-id")
+        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset|unset");
+
+    // Ungoverned fallback (no server reachable): unset, clearing any stale values.
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--mem",
+            "100M",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s\\n' \"${NICELY_TASK_ID-unset}\" \"${NICELY_CONTAINER_ARGS-unset}\"",
+        ])
+        .env("NICELY_SOCK", e.dir.join("missing.sock"))
+        .env("NICELY_SUPERVISED", "1")
+        .env("NICELY_TEST_START_MS", "50")
+        .env("NICELY_TASK_ID", "stale-id")
+        .env("NICELY_CONTAINER_ARGS", "--cpus=99 --label=nicely.task=1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "unset|unset");
+}
+
+#[test]
 fn task_id_correlates_label_env_status_and_events_including_nested_tasks() {
     let e = Env::new("tid-corr", &["--pool", "4", "--mem-budget", "4000"]);
     let script = format!(

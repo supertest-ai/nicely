@@ -527,6 +527,32 @@ fn every_restart_path_resolves_serve_args_afresh() {
 }
 
 #[test]
+fn concurrent_wrappers_warn_exactly_once_when_config_and_env_differ() {
+    let h = Harness::new("race-warn");
+    h.write_config("govern = true\nserve = \"--pool 3 --no-feedback\"\n");
+    let kids: Vec<_> = (0..6)
+        .map(|_| {
+            h.cmd(&["--cpus", "1", "--", "true"])
+                .env("NICELY_SERVE_ARGS", "--pool 2 --sched fifo")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut warnings = 0usize;
+    for k in kids {
+        let out = k.wait_with_output().unwrap();
+        ok(&out);
+        warnings += count_ignored_env_warnings(&String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(
+        warnings, 1,
+        "exactly one racing wrapper warns per server start"
+    );
+}
+
+#[test]
 fn feedback_toggle_and_dependent_flags_contract() {
     let h = Harness::new("fb-flags");
 

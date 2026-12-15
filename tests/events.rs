@@ -444,6 +444,34 @@ fn a_run_stopped_by_a_signal_is_recorded_as_failed_even_if_it_exits_zero() {
 }
 
 #[test]
+fn a_burst_is_recorded_as_its_peak_not_its_average() {
+    let e = Env::new("burst", &["--pool", "4", "--mem-budget", "4000"]);
+    // Two cores busy for 1.5 s, by the clock, then idle for 3 s: on average under one core, at
+    // its peak two (fewer on a busy machine, but the ratio holds: both scale with its share).
+    let burn = "perl -MTime::HiRes=time -e '$t = time + 1.5; 1 while time < $t'";
+    let script = format!("{burn} & {burn} & wait; sleep 3");
+    let out = e
+        .nicely(&["--cpus", "2", "--key", "burst", "--", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    e.task("burst");
+    let [_, _, dur, cpu, peak] = e.history("burst")[..] else {
+        panic!("history for burst")
+    };
+    let average = cpu * 1000 / dur.max(1);
+    assert!(average > 0, "no CPU time recorded over {dur} ms");
+    assert!(
+        peak >= 2 * average,
+        "peak {peak} mc against an average of {average} mc over {dur} ms"
+    );
+}
+
+#[test]
 fn nested_records_and_wrapper_exit_keep_their_wire_frames() {
     let e = Env::new("nested-frames", &["--pool", "3"]);
     let upstream = e.dir.join("upstream");

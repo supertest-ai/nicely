@@ -305,3 +305,60 @@ fn top_once_renders_live_server_and_respects_size() {
         );
     }
 }
+
+#[test]
+fn top_once_without_server_exits_1() {
+    let dir = PathBuf::from("/tmp").join(format!("lt-once-none-{}", std::process::id()));
+    let out = Command::new(NICELY)
+        .args(["top", "--once"])
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env_remove("NICELY_TEST_TOP")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}\n{stdout}");
+    assert!(
+        stdout.contains(&format!("no nicely server at {}", dir.join("s").display())),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn top_bad_size_and_unknown_args_exit_2() {
+    let dir = PathBuf::from("/tmp").join(format!("lt-bad-{}", std::process::id()));
+    for args in [
+        &["top", "--once", "bogus"][..],
+        &["top", "--once", "0x24"][..],
+        &["top", "--once", "80x0"][..],
+        &["top", "--once="][..],
+        &["top", "--once=80x24x1"][..],
+        &["top", "--unknown"][..],
+        &["top", "extra"][..],
+        &["top", "--"][..],
+    ] {
+        let out = Command::new(NICELY)
+            .args(args)
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env_remove("NICELY_TEST_TOP")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} should exit 2, got {:?}; stderr: {err}",
+            out.status.code()
+        );
+        assert!(!err.trim().is_empty(), "{args:?} printed no stderr");
+        assert!(!err.contains("panicked"), "{args:?} panicked: {err}");
+    }
+}
