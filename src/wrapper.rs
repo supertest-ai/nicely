@@ -44,6 +44,7 @@ use handoff::hand_off;
 pub use handoff::{
     exec_server_binary, exec_server_binary_for_run, other_server, server_to_hand_to,
 };
+pub(crate) use slice::{GATE_ARG, launch as launch_gate};
 
 use crate::pool::{self, Grant, Want};
 use crate::{
@@ -53,7 +54,7 @@ use crate::{
 use clap::Parser;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -774,7 +775,17 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // to a daemon placed there (`docker create --cgroup-parent "$NICELY_CGROUP_PARENT"`) is capped
     // and measured with the task. (`-` nests slices, hence `_`.) Without one, the scope has them.
     let slice = format!("nicely_{unit_pid}.slice");
-    let sliced = scoped && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
+    // Held from before the slice is made until it is torn down: the user's sweep stops only a slice
+    // whose lock it can take (ADR 0002 §5).
+    let slice_lock = scoped
+        .then(|| slice::SliceLock::take(&slice::lock_path(&slice)).ok())
+        .flatten();
+    let sliced = slice_lock.is_some() && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
+    // No command runs before the server holds the slice's kill handle, and CMD starts through a
+    // launch gate, so a wrapper that dies first leaves nothing to start late (ADR 0002 §4).
+    let gate = (sliced && governed && up.register_kill_handle(&slice, unit_pid))
+        .then(|| Some((slice::Gate::new().ok()?, std::env::current_exe().ok()?)))
+        .flatten();
     let (cap, cap_grant_mb) = if sliced {
         (slice_cap, cap_host_mb)
     } else {
@@ -803,19 +814,19 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 pre.extend(["-p".to_string(), p]);
             }
         }
+        pre.push("--".into());
+        if let Some((gate, exe)) = &gate {
+            pre.extend(gate.launcher(exe));
+        }
         // Chromium moves itself into a scope of its own over the session bus, escaping the limits;
         // without a bus it stays. (systemd-run itself needs the bus, so this goes on CMD only.)
-        pre.extend(
-            [
-                "--",
-                "env",
-                "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent",
-            ]
-            .map(String::from),
-        );
+        pre.extend(["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent"].map(String::from));
         argv.splice(0..0, pre);
     }
     let mut c = Command::new(&argv[0]);
+    if let Some((gate, _)) = &gate {
+        gate.pass_to(&mut c);
+    }
     c.args(&argv[1..])
         .env("NICELY_CPUS", &n)
         .env("NICELY_WORKERS", &n)
@@ -956,7 +967,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let run_start_wall_ms = now_ms() as u64;
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
-    let Some(outcome) = supervise(c, watch, |line| up.send(line)) else {
+    let Some(outcome) = supervise(
+        c,
+        move |pid, own_pgrp| {
+            if let Some((gate, _)) = gate {
+                gate.open();
+            }
+            watch(pid, own_pgrp)
+        },
+        |line| up.send(line),
+    ) else {
         std::process::exit(127)
     };
     let mut rc = outcome.rc;
@@ -1024,6 +1044,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         (false, false, false)
     };
+    drop(slice_lock);
     let peak = peak
         .load(Relaxed)
         .max(reaped)
@@ -2206,7 +2227,16 @@ fn start_slice(name: &str, cpus: usize, cap: usize, cpu_limit: bool) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     };
-    on_path("busctl") && start()
+    // The start job, not just its queueing: until it ends the slice may have no cgroup.
+    let started = || {
+        systemctl()
+            .args(["start", name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    on_path("busctl") && start() && started()
 }
 
 /// Stops a slice and everything in it.
@@ -2714,6 +2744,50 @@ impl Up {
             // Drop stalled/broken upward connection so a paused peer can never hold up reaping.
             *guard = None;
         }
+    }
+
+    /// Passes the server the kill handle of this task's slice (named after `unit_pid`) and waits
+    /// for its answer. True only once the server holds it.
+    fn register_kill_handle(&self, slice: &str, unit_pid: i32) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(kill) = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(Path::new(&cgroup(true, unit_pid)).join("cgroup.kill"))
+        else {
+            return false;
+        };
+        let guard = self.stream.lock().unwrap();
+        let Some(s) = guard.as_ref() else {
+            return false;
+        };
+        let line = format!("KILL_HANDLE {slice}\n");
+        if crate::fdpass::send_with_fd(s, line.as_bytes(), std::os::fd::AsFd::as_fd(&kill)).is_err()
+        {
+            return false;
+        }
+        let _ = s.set_read_timeout(None);
+        // Byte by byte: what follows the answer is read elsewhere.
+        let mut reply = Vec::new();
+        let mut b = [0u8];
+        while (&*s).read(&mut b).ok() == Some(1) {
+            if b[0] != b'\n' {
+                reply.push(b[0]);
+                continue;
+            }
+            match reply.as_slice() {
+                b"KILL_HANDLE ok" => return true,
+                b"KILL_HANDLE refused" => {
+                    eprintln!(
+                        "nicely: warning: the server refused {slice}'s kill handle, so it can't \
+                         stop work this task leaves behind if this wrapper dies"
+                    );
+                    return false;
+                }
+                _ => reply.clear(),
+            }
+        }
+        false
     }
 
     /// Half-closes the upward socket after `EXIT` so the server can flush any final `DAEMON`
