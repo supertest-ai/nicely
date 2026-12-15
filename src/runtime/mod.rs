@@ -932,3 +932,23 @@ pub(crate) fn try_leave_atomic(sock: &Path, door: &Door) -> LeaveAttempt {
         Err(_) => LeaveAttempt::Busy,
     }
 }
+
+#[cfg(test)]
+mod kill_guard_tests {
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn the_server_never_signals_its_own_process_group() {
+        let own = unsafe { libc::getpgrp() };
+        assert!(super::is_own_group(own));
+        assert!(super::is_own_group(std::process::id() as i32));
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert!(!super::is_own_group(child.id() as i32));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

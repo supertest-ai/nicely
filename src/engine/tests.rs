@@ -10410,7 +10410,7 @@ fn a_cmd_ended_arriving_after_one_outside_sample_still_saves_the_task() {
 }
 
 #[test]
-fn an_outside_sample_then_a_confirmed_one_starts_the_count_again() {
+fn an_outside_sample_then_one_with_no_children_starts_the_count_again() {
     let mut s = require_scope_state();
     let mut seq = 0;
     granted_cgroup_task(&mut s, &mut seq);

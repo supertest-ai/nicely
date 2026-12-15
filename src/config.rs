@@ -820,6 +820,7 @@ mod tests {
                 socket: "/run/n/s".into(),
                 file: p.clone(),
                 require_scope: None,
+                require_scope_error: None,
             }))
         );
         std::fs::write(&p, "socket = \"/run/n/s\"\nrequire_scope = true\n").unwrap();
@@ -831,11 +832,22 @@ mod tests {
             "supervised = true\n",
             "socket = \"run/s\"\n",
             "socket = 1\n",
-            "socket = \"/run/n/s\"\nrequire_scope = \"yes\"\n",
         ] {
             std::fs::write(&p, bad).unwrap();
             assert!(system_at(&p).is_err(), "{bad}");
         }
+        // A wrong-typed require_scope doesn't cost the host its system mode: the socket stands,
+        // and the error is kept to be warned about.
+        std::fs::write(&p, "socket = \"/run/n/s\"\nrequire_scope = \"yes\"\n").unwrap();
+        let sys = system_at(&p).unwrap().unwrap();
+        assert_eq!(sys.socket, PathBuf::from("/run/n/s"));
+        assert_eq!(sys.require_scope, None);
+        assert!(
+            sys.require_scope_error
+                .as_deref()
+                .is_some_and(|e| e.contains("require_scope")),
+            "{sys:?}"
+        );
     }
 
     #[test]
@@ -844,6 +856,7 @@ mod tests {
             socket: "/run/n/s".into(),
             file: "/etc/n.toml".into(),
             require_scope: None,
+            require_scope_error: None,
         };
         assert_eq!(ignored_env_warning(&sys, |_| false), None);
         let both = ignored_env_warning(&sys, |_| true).unwrap();
@@ -902,10 +915,33 @@ mod tests {
         std::fs::write(&sys, "socket = \"/run/n/s\"\nrequire_scope = tru\n").unwrap();
         let e = check_strict_at(&user, &sys).unwrap_err();
         assert!(e.contains("system.toml"), "{e}");
-        std::fs::write(&sys, "").unwrap();
-        std::fs::write(&user, "require_scope = tru\n").unwrap();
+        std::fs::write(&sys, "socket = \"/run/n/s\"\nrequire_scope = \"yes\"\n").unwrap();
         let e = check_strict_at(&user, &sys).unwrap_err();
-        assert!(e.contains("user.toml"), "{e}");
+        assert!(
+            e.contains("system.toml") && e.contains("require_scope"),
+            "{e}"
+        );
+        // What the system file says about anything but require_scope keeps v0.10.1's handling.
+        for kept in [
+            "socket = 1\n",
+            "supervised = true\n",
+            "socket = \"run/s\"\n",
+        ] {
+            std::fs::write(&sys, kept).unwrap();
+            assert_eq!(check_strict_at(&user, &sys), Ok(()), "{kept}");
+        }
+        // There but unreadable.
+        let dir_sys = d.path().join("system.d");
+        std::fs::create_dir(&dir_sys).unwrap();
+        let e = check_strict_at(&user, &dir_sys).unwrap_err();
+        assert!(e.contains("system.d"), "{e}");
+        std::fs::write(&sys, "").unwrap();
+        // The user config: a syntax error or a wrong-typed known key.
+        for bad in ["require_scope = tru\n", "govern = 3\n"] {
+            std::fs::write(&user, bad).unwrap();
+            let e = check_strict_at(&user, &sys).unwrap_err();
+            assert!(e.contains("user.toml"), "{bad}: {e}");
+        }
     }
 
     #[test]

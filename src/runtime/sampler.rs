@@ -2322,6 +2322,8 @@ mod scope_obs_tests {
         pid: 100,
         start_time: 50,
     };
+    /// The server's own pid and process group.
+    const SERVER: (i32, i32) = (900, 900);
     const IN_SCOPE: &str =
         "0::/user.slice/user-1000.slice/user@1000.service/nicely_100.slice/nicely-100.scope\n";
     const ELSEWHERE: &str = "0::/user.slice/user-1000.slice/session-3.scope\n";
@@ -2331,7 +2333,7 @@ mod scope_obs_tests {
             .iter()
             .map(|&(p, st, pp, pg)| entry(p, st, pp, pg))
             .collect();
-        scope_obs(&table, ROOT, |pid| {
+        scope_obs(&table, ROOT, SERVER, |pid| {
             match cgroups.iter().find(|(p, _)| *p == pid).map(|(_, r)| r) {
                 Some(Ok(t)) => Ok(t.to_string()),
                 Some(Err(e)) => Err(std::io::Error::from(e.kind())),
@@ -2406,6 +2408,33 @@ mod scope_obs_tests {
             &[(101, Ok(ELSEWHERE))],
         );
         assert_eq!(shells, ScopeObs::Outside { leader: None });
+    }
+
+    #[test]
+    fn the_server_a_wrapper_started_is_never_its_child_for_the_check() {
+        let wrapper = (100, 50, 1, 7);
+        // A wrapper that auto-started the server keeps it as its own (setsid) child.
+        let server = (900, 60, 100, 900);
+        assert_eq!(
+            obs(&[wrapper, server], &[(900, Ok(ELSEWHERE))]),
+            ScopeObs::NoChildren
+        );
+        // Nor anything in the server's group.
+        assert_eq!(
+            obs(
+                &[wrapper, server, (901, 61, 100, 900)],
+                &[(900, Ok(ELSEWHERE)), (901, Ok(ELSEWHERE))]
+            ),
+            ScopeObs::NoChildren
+        );
+        // The task's own child is still judged.
+        assert_eq!(
+            obs(
+                &[wrapper, server, (101, 70, 100, 101)],
+                &[(900, Ok(ELSEWHERE)), (101, Ok(IN_SCOPE))]
+            ),
+            ScopeObs::Confirmed
+        );
     }
 
     #[test]

@@ -27,8 +27,14 @@ impl Env {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut cmd = Command::new(NICELY);
+        // Only what a test sets: never the host's NICELY_REQUIRE_SCOPE, its config or /etc/nicely.
         cmd.args(["serve", "--no-feedback"])
             .args(serve_args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("NICELY_TEST_SYSTEM_CONFIG", dir.join("no-system-config"))
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("XDG_STATE_HOME", &dir)
@@ -48,6 +54,7 @@ impl Env {
         c.args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env("NICELY_TEST_SYSTEM_CONFIG", "/nonexistent") // nor the host's
             .env("NICELY_SOCK", self.dir.join("s"))
             .env("XDG_RUNTIME_DIR", &self.dir)
             .env("XDG_STATE_HOME", &self.dir)
@@ -134,6 +141,7 @@ impl Env {
         let out = Command::new(NICELY)
             .args(["status", "--json"])
             .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("NICELY_TEST_SYSTEM_CONFIG", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
             .output()
             .unwrap();
@@ -2477,6 +2485,70 @@ fn require_scope_in_the_system_config_is_honoured_and_a_broken_one_stops_the_ser
     );
     assert!(!sock.exists(), "never listened");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn check_config_runs_the_servers_config_checks_and_starts_nothing() {
+    let dir = PathBuf::from("/tmp").join(format!("ne-check-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("cfg/nicely")).unwrap();
+    let check = |env: &[(&str, &str)]| {
+        let mut c = Command::new(NICELY);
+        c.args(["serve", "--supervised", "--check-config"])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("NICELY_SOCK", dir.join("s"))
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join("cfg"))
+            .env("NICELY_TEST_SYSTEM_CONFIG", dir.join("no-system-config"))
+            .env("NICELY_TEST_MACHINE", MACHINE);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    let cfg = dir.join("cfg/nicely/config.toml");
+    fs::write(&cfg, "supervised = true\nrequire_scope = true\n").unwrap();
+    let ok = check(&[]);
+    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
+    fs::write(&cfg, "require_scope = tru\n").unwrap();
+    let bad = check(&[]);
+    assert_eq!(bad.status.code(), Some(64), "{bad:?}");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("config.toml"),
+        "{bad:?}"
+    );
+    fs::write(&cfg, "").unwrap();
+    let env = check(&[("NICELY_REQUIRE_SCOPE", "")]);
+    assert_eq!(
+        env.status.code(),
+        Some(64),
+        "an empty value is unclear too: {env:?}"
+    );
+    // Nothing listened, nothing was recorded.
+    assert!(!dir.join("s").exists());
+    assert!(!dir.join("nicely").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn require_scope_on_a_host_that_cannot_scope_refuses_every_task_and_says_why() {
+    let e = Env::new_with_env(
+        "rs-noscope",
+        &["--pool", "4"],
+        &[("NICELY_REQUIRE_SCOPE", "1")],
+    );
+    let out = e
+        .nicely(&["--cpus", "1", "--key", "k", "--", "sh", "-c", "touch ran"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(69), "{out:?}");
+    assert!(!e.dir.join("ran").exists());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("require_scope"), "{err}");
+    assert_eq!(e.task("k")["ran"], false);
 }
 
 #[test]
