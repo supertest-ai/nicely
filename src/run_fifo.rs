@@ -79,21 +79,26 @@ mod tests {
     fn the_run_sweep_removes_only_fifos_no_run_holds_or_has_open() {
         let d = tempfile::tempdir().unwrap();
         let p = |n: &str| d.path().join(n);
+        // Made but never opened here: another test's fork would hold a copy of our descriptor.
+        let mkfifo = |n: &str| {
+            let c = std::ffi::CString::new(p(n).into_os_string().into_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        };
         // A run killed while it waited: its FIFO and lock file left behind.
-        drop(token_fifo(&p("r1.fifo"), 0).unwrap());
+        mkfifo("r1.fifo");
         std::fs::write(lock_of(&p("r1.fifo")), "").unwrap();
         // A live run, which holds its lock.
         let _live = SliceLock::take(&lock_of(&p("r2.fifo"))).unwrap();
-        drop(token_fifo(&p("r2.fifo"), 0).unwrap());
+        mkfifo("r2.fifo");
         // A dead run's FIFO still open, by the make it left running.
         let _open = token_fifo(&p("r3.fifo"), 0).unwrap();
         std::fs::write(lock_of(&p("r3.fifo")), "").unwrap();
         // A run killed before it made its FIFO.
         std::fs::write(lock_of(&p("r4.fifo")), "").unwrap();
         // An older run's FIFO, which has no lock file: unopened between its `mkfifo` and `open`.
-        drop(token_fifo(&p("r6.fifo"), 0).unwrap());
+        mkfifo("r6.fifo");
         // A nested task's FIFO and socket: not a run's.
-        drop(token_fifo(&p("n5.sock-r1.fifo"), 0).unwrap());
+        mkfifo("n5.sock-r1.fifo");
         std::fs::write(p("n5.sock"), "").unwrap();
 
         sweep(d.path());
@@ -105,6 +110,20 @@ mod tests {
         assert!(p("n5.sock-r1.fifo").exists() && p("n5.sock").exists());
         // Once the make it left running is done with it, the next sweep removes it.
         drop(_open);
+        // A fork in another test may hold it until that child's exec: wait until nothing does.
+        let t = std::time::Instant::now();
+        while OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(p("r3.fifo"))
+            .is_ok()
+        {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(30),
+                "hang guard"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         sweep(d.path());
         assert!(!p("r3.fifo").exists() && !lock_of(&p("r3.fifo")).exists());
     }
