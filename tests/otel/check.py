@@ -232,6 +232,8 @@ def check_ships(otelcol, use_xdg):
         assert_private(home, log, "file export")
 
     assert len(got) == len(inputs), f"{len(got)} records for {len(inputs)} valid lines"
+    # The uid never leaves the host (ADR 0002 §7); the fixture carries it, so this checks something.
+    assert any("uid" in line for line in inputs), "the fixture has no uid to strip"
     got.sort(key=lambda r: int(r[2]["timeUnixNano"]))
     for (res, attrs, lr), line in zip(got, inputs):
         assert int(lr["timeUnixNano"]) == line["t"] * 1_000_000, (lr, line)
@@ -241,6 +243,7 @@ def check_ships(otelcol, use_xdg):
         assert json.dumps(attrs, sort_keys=True) == json.dumps(want, sort_keys=True), (
             f"\n got: {attrs}\nwant: {want}\nfrom: {line}"
         )
+        assert "uid" not in attrs, attrs
     where = "XDG_STATE_HOME" if use_xdg else "HOME"
     print(f"ok ({where}): {len(got)} records with exactly the allowed fields and types, nothing leaked")
 
