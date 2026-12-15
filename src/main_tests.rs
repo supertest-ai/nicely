@@ -897,6 +897,38 @@ fn the_snapshot_reports_outside_load_and_the_governed_share() {
 }
 
 #[test]
+fn the_brief_status_lists_each_users_tasks_under_their_own_run_of_a_shared_group() {
+    let run = |uid, label: &str| snapshot::RunView {
+        group: "g".into(),
+        uid,
+        label: label.into(),
+        running: 1,
+        ..Default::default()
+    };
+    let task = |uid, name: &str| snapshot::TaskView {
+        group: "g".into(),
+        uid,
+        task: name.into(),
+        ..Default::default()
+    };
+    let snap = snapshot::Snapshot {
+        runs: vec![run(Some(1001), "alice-run"), run(Some(1002), "bob-run")],
+        running: vec![task(Some(1001), "alice-task"), task(Some(1002), "bob-task")],
+        ..Default::default()
+    };
+    let b = snapshot::brief(&snap);
+    let (alice, bob) = b.split_once("run bob-run").expect(&b);
+    assert!(
+        alice.contains("alice-task") && !alice.contains("bob-task"),
+        "{b}"
+    );
+    assert!(
+        bob.contains("bob-task") && !bob.contains("alice-task"),
+        "{b}"
+    );
+}
+
+#[test]
 fn the_snapshot_says_why_each_task_waits_and_when_the_head_is_reserved() {
     let mut h = Harness::new(SchedMode::Easy, 5, 0, 10_000);
     h.add_task(1, PriorityClass::Gate, rigid(3, 0), 10, "");

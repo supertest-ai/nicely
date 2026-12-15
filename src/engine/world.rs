@@ -666,7 +666,7 @@ pub struct WorldDelta {
     pub close_connections: Vec<ConnId>,
     pub status_requests: Vec<ConnId>,
     pub new_watchers: Vec<(WatcherId, ConnId)>,
-    pub nested_records: Vec<(u64, RawNested)>,
+    pub nested_records: Vec<(u64, Option<UserId>, RawNested)>,
     pub sealed_tasks: Vec<TaskState>,
     pub started_runs: Vec<RunState>,
     pub finished_runs: Vec<RunState>,
@@ -1253,8 +1253,8 @@ impl WorldState {
             DomainFact::WatcherClosed { watcher, .. } => {
                 self.watchers.remove(&watcher);
             }
-            DomainFact::NestedReported { record } => {
-                delta.nested_records.push((self.now_wall_ms, record));
+            DomainFact::NestedReported { user, record } => {
+                delta.nested_records.push((self.now_wall_ms, user, record));
             }
             DomainFact::ShutdownIfIdleRequested { conn } => {
                 delta.leave_requests.push(Some(conn));

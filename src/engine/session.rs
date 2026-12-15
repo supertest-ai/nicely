@@ -147,6 +147,7 @@ pub enum DomainFact {
         conn: ConnId,
     },
     NestedReported {
+        user: Option<UserId>,
         record: RawNested,
     },
     WatcherJoined {
@@ -258,6 +259,7 @@ pub fn project_wire(
                 ClientFrame::Unknown => {}
                 ClientFrame::Nested { record } => {
                     out.push(DomainFact::NestedReported {
+                        user: entry.user,
                         record: record.clone(),
                     });
                 }

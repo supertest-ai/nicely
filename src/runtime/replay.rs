@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::effect::Effect;
 use crate::engine::types::{
     ConnId, EngineConfig, OpId, PriorityClass, SchedMode, ServerStartHeader, TRACE_SCHEMA_VERSION,
+    UserId,
 };
 use crate::engine::wire::{ClientFrame, MachineSample, WantFrame, WireKind, WirePacket};
 use crate::engine::{self, EngineState};
@@ -21,7 +22,7 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 const SEGMENT_MS: u64 = 3_600_000;
 const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 const ROTATION_RETRY_MS: u64 = 60_000;
-const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
+const CHECKPOINT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -560,7 +561,11 @@ pub fn convert_events_jsonl_to_trace(
                 WireKind::ConnOpened {
                     conn: cid,
                     peer: None,
-                    user: None,
+                    user: ev
+                        .v
+                        .get("uid")
+                        .and_then(|u| u32::try_from(u.as_u64()?).ok())
+                        .map(UserId),
                 },
             ));
             timeline.push((
@@ -1261,6 +1266,45 @@ mod tests {
             )),
             "expected legacy sample-first log to grant 7000 MB without double-subtracting 8192 MB to 0: {effects2:?}"
         );
+    }
+
+    #[test]
+    fn events_replay_keeps_each_tasks_user_so_same_group_runs_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-uid.jsonl");
+        let task = |t: u64, uid: Option<u32>| {
+            let mut v = serde_json::json!({
+                "t": t, "kind": "task", "run": "r", "task": "k", "group": "g", "class": "gate",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 0,
+                "width": 1, "wait_ms": 0, "duration_ms": 1_000, "start_ms": t - 1_000,
+                "est_ms": 1_000, "cpu_ms": 500, "exit": 0, "peak_mb": 100
+            });
+            if let Some(u) = uid {
+                v["uid"] = u.into();
+            }
+            format!("{v}\n")
+        };
+        std::fs::write(
+            &ev_path,
+            [
+                task(1_700_000_005_000, Some(1001)),
+                task(1_700_000_005_500, Some(1002)),
+                task(1_700_000_006_000, None),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let (header, packets, _) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        let mut state = crate::engine::EngineState::from_header(&header);
+        for p in &packets {
+            crate::engine::step(&mut state, p);
+            if state.world.runs.len() == 3 {
+                break;
+            }
+        }
+        let mut users: Vec<Option<UserId>> = state.world.runs.keys().map(|r| r.user).collect();
+        users.sort();
+        assert_eq!(users, [None, Some(UserId(1001)), Some(UserId(1002))]);
     }
 
     #[test]

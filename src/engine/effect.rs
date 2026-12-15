@@ -591,11 +591,16 @@ const NESTED_NULL_FILL_KEYS: &[&str] = &[
     "model",
 ];
 
-pub fn normalize_nested_record(t_ms: u64, raw: RawNested) -> NestedTaskLine {
+pub fn normalize_nested_record(t_ms: u64, user: Option<UserId>, raw: RawNested) -> NestedTaskLine {
     let mut fields = raw.fields;
-    // Server always owns `t` and `kind: "task"` (tests/lifecycle.rs:360).
+    // Server always owns `t` and `kind: "task"` (tests/lifecycle.rs:360), and `uid`: the
+    // reporting connection's, from the kernel.
     fields.remove("t");
     fields.remove("kind");
+    fields.remove("uid");
+    if let Some(u) = user {
+        fields.insert("uid".into(), u.0.into());
+    }
     if !fields
         .get("task_id")
         .and_then(|v| v.as_str())
@@ -985,6 +990,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                 .reduce(f64::max);
             RunView {
                 group: r.id.group.clone(),
+                uid: r.id.user.map(|u| u.0),
                 label: r.label.clone(),
                 class: r.class.as_str().to_string(),
                 thread: r.thread.clone(),
@@ -1429,10 +1435,11 @@ pub fn project_effects(
             })),
         });
     }
-    for (t_ms, raw) in &delta.nested_records {
+    for (t_ms, user, raw) in &delta.nested_records {
         effects.push(Effect::Record {
             record: Box::new(EventRecord::NestedTask(normalize_nested_record(
                 *t_ms,
+                *user,
                 raw.clone(),
             ))),
         });
@@ -2230,6 +2237,7 @@ mod tests {
     fn normalize_nested_record_keeps_valid_task_id_and_strips_invalid_ones() {
         let valid = normalize_nested_record(
             1_700_000_000_000,
+            None,
             crate::engine::wire::RawNested {
                 fields: serde_json::json!({
                     "task": "child",
@@ -2250,6 +2258,7 @@ mod tests {
         for bad in [serde_json::json!("bad id"), serde_json::json!(12345)] {
             let norm = normalize_nested_record(
                 1_700_000_000_000,
+                None,
                 crate::engine::wire::RawNested {
                     fields: serde_json::json!({
                         "task": "child",

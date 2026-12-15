@@ -1692,6 +1692,7 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
     fields.insert("parent".into(), "outer".into());
     fields.insert("t".into(), 0.into());
     fields.insert("kind".into(), "sample".into());
+    fields.insert("uid".into(), 0.into());
 
     let packets = vec![
         make_pkt(
@@ -1700,7 +1701,7 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: None,
-                user: None,
+                user: Some(UserId(1001)),
             },
         ),
         make_pkt(
@@ -1744,6 +1745,10 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
     assert_eq!(nested_json["kind"], "task");
     assert_eq!(nested_json["t"], 1_700_000_000_020u64);
     assert_eq!(nested_json["parent"], "outer");
+    assert_eq!(
+        nested_json["uid"], 1001,
+        "the connection's uid, not the one reported"
+    );
     assert!(nested_json.as_object().unwrap().contains_key("cap_reason"));
     assert!(nested_json["cap_reason"].is_null());
 }

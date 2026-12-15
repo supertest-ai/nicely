@@ -110,6 +110,10 @@ pub struct Head {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct RunView {
     pub group: String,
+    /// The run's user: runs are scoped by it, so `(group, uid)` is the run's key. Absent from an
+    /// older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
     pub label: String,
     pub class: String,
     pub thread: Option<String>,
@@ -387,8 +391,8 @@ pub fn brief(s: &Snapshot) -> String {
             ""
         }
     );
-    let task_lines = |group: &str, out: &mut String| {
-        let mine = |t: &&TaskView| t.group == group;
+    let task_lines = |r: &RunView, out: &mut String| {
+        let mine = |t: &&TaskView| t.group == r.group && t.uid == r.uid;
         for t in s.running.iter().filter(mine) {
             out.push_str(&format!(
                 "  running {} {} cpu{}{} {}/{}\n",
@@ -424,7 +428,7 @@ pub fn brief(s: &Snapshot) -> String {
             r.queued,
             r.eta_s.map_or("unknown".into(), |e| format!("≥{}", dur(e)))
         ));
-        task_lines(&r.group, &mut out);
+        task_lines(r, &mut out);
     }
     out
 }

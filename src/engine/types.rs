@@ -65,6 +65,8 @@ impl RunId {
 }
 
 /// A trace from before runs were scoped by user names a run by its group alone.
+// shortcut: only an input log's first segment (a server_start header, which has no version gate)
+// needs this; remove it once no retained inputs predate scoped runs (inputs are kept 14 days).
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RunIdRepr {
