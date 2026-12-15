@@ -39,8 +39,30 @@ impl Env {
         }
         let server = cmd.spawn().unwrap();
         let e = Env { dir, server };
-        until(10, "the server listens", || e.dir.join("s").exists());
+        // The socket file exists before the server listens; its serving line comes after.
+        until(10, "the server listens", || e.serving_line().is_some());
         e
+    }
+
+    /// The server's `nicely: serving` line, once complete: stderr is unbuffered, so only a line
+    /// with its newline is.
+    fn serving_line(&self) -> Option<String> {
+        fs::read_to_string(self.dir.join("server.stderr"))
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .find(|l| l.starts_with("nicely: serving ") && l.ends_with('\n'))
+            .map(str::to_string)
+    }
+
+    /// The status address the server bound, from its serving line.
+    #[cfg(target_os = "linux")]
+    fn served_status_addr(&self) -> String {
+        let line = self.serving_line().unwrap();
+        let url = line
+            .split_once("status http http://")
+            .unwrap_or_else(|| panic!("the server serves without HTTP status: {line}"))
+            .1;
+        url.split_once('/').unwrap().0.to_string()
     }
 
     fn nicely(&self, args: &[&str]) -> Command {
@@ -1979,12 +2001,9 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     // Without a systemd user manager the kernel can't hold a task to its grant. The task still
     // asks the server and runs at its grant, warns once (unless NICELY_CGROUP=0 asked for this),
     // and shows as unscoped while it runs and in its record.
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string();
-    let e = Env::new("unscoped", &["--pool", "4", "--status-http", &addr]);
+    // The server binds its own status port: one picked here and released could be taken first.
+    let e = Env::new("unscoped", &["--pool", "4", "--status-http", "127.0.0.1:0"]);
+    let addr = e.served_status_addr();
     fn run(key: &str) -> [&str; 8] {
         ["--cpus", "1", "--key", key, "--", "sh", "-c", "touch ran"]
     }

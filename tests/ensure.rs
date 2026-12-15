@@ -2,7 +2,7 @@
 //! started exactly as a wrapper starts one, and a running server is left alone.
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
@@ -262,11 +262,27 @@ fn ensure_fails_loudly_when_no_server_can_start() {
     assert_eq!(bad.server_pid(), None, "no server holds the socket");
 }
 
-fn free_loopback_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+/// The status address of the server that printed the `nth` (from 1) `nicely: serving` line in its
+/// log. The server binds `127.0.0.1:0` itself: a port picked by the test and released could be
+/// taken before the server binds it. Stderr is unbuffered, so only a line with its newline is
+/// complete.
+fn served_status_addr(e: &Env, nth: usize) -> SocketAddr {
+    let mut lines = vec![];
+    until("the server serves", || {
+        lines = fs::read_to_string(e.dir.join("nicely/serve.log"))
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .filter(|l| l.starts_with("nicely: serving ") && l.ends_with('\n'))
+            .map(str::to_string)
+            .collect();
+        lines.len() >= nth
+    });
+    let line = &lines[nth - 1];
+    let url = line
+        .split_once("status http http://")
+        .unwrap_or_else(|| panic!("the server serves without HTTP status: {line}"))
+        .1;
+    url.split_once('/').unwrap().0.parse().unwrap()
 }
 
 /// `GET /v1/status`: its status line and body.
@@ -283,15 +299,11 @@ fn get_status(addr: SocketAddr) -> (String, String) {
 
 #[test]
 fn a_supervisor_running_ensure_keeps_the_status_endpoint_up_across_a_crash() {
-    let addr = free_loopback_addr();
-    let e = Env::new(
-        "e2e",
-        &format!("--pool 2 --idle-exit 0 --status-http {addr}"),
-    );
+    let e = Env::new("e2e", "--pool 2 --idle-exit 0 --status-http 127.0.0.1:0");
 
     ok(&e.ensure());
     let first = e.server_pid().unwrap();
-    until("status http ready", || TcpStream::connect(addr).is_ok());
+    let addr = served_status_addr(&e, 1);
     let (line, body) = get_status(addr);
     assert!(line.contains(" 200 "), "{line}");
     let snap: serde_json::Value = serde_json::from_str(&body).expect("status json");
@@ -303,9 +315,7 @@ fn a_supervisor_running_ensure_keeps_the_status_endpoint_up_across_a_crash() {
     ok(&e.ensure());
     let second = e.server_pid().unwrap();
     assert_ne!(second, first);
-    until("status http ready again", || {
-        TcpStream::connect(addr).is_ok()
-    });
+    let addr = served_status_addr(&e, 2);
     let (line, body) = get_status(addr);
     assert!(line.contains(" 200 "), "{line}");
     serde_json::from_str::<serde_json::Value>(&body).expect("status json");
