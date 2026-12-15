@@ -69,6 +69,11 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   `test:`, `docs:`, `ci:`, `chore:`).
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must pass. CI
   runs them on macOS arm64 and Linux x86_64.
+- `tools/lint-ratchet` must pass too. In production code, a function over 100 lines or cognitive
+  complexity 25 (`clippy.toml`), or a file over 800 lines, fails it unless
+  `tools/lint-baseline.json` lists it at exactly its size. So a listed one may only shrink, and
+  then its entry is lowered with `tools/lint-ratchet --update`. Functions are checked on Linux
+  only (CI, or `mise run verify` on Linux).
 - Tests must not wait a fixed time to get an ordering. Wait for a condition (a file, the server's
   status, a process exiting), and inject the clock for time logic. The suite must pass on a loaded
   machine.

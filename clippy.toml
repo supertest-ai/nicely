@@ -1,0 +1,3 @@
+# Size limits for production functions, enforced by tools/lint-ratchet against tools/lint-baseline.json.
+too-many-lines-threshold = 100
+cognitive-complexity-threshold = 25

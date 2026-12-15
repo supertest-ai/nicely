@@ -2,7 +2,7 @@
 # Build and test a commit in a clean checkout, once per tree.
 #   mise run verify [-- <commit>]   (default HEAD)
 # Runs CI's test job: cargo fmt --check, cargo clippy --all-targets -- -D warnings,
-# cargo test. CI's otel recipe job is CI-only: it needs the otelcol-contrib build
+# the size ratchet (tools/lint-ratchet), cargo test. CI's otel recipe job is CI-only: it needs the otelcol-contrib build
 # CI pins by sha256 (tests/otel/check.py), so a pass here does not cover it.
 # A pass is recorded per tree (tools/lib.sh), so identical content is never
 # verified twice. The checkout is a detached worktree reused across runs: tracked
@@ -48,6 +48,8 @@ if (
   cd "$co" &&
   cargo fmt --check &&
   cargo clippy --all-targets -- -D warnings &&
+  python3 tests/lint_ratchet_test.py &&
+  tools/lint-ratchet &&
   cargo test
 ) 9>&- >"$log" 2>&1; then
   echo "commit $commit $(date -u +%FT%TZ)" >"$pass"

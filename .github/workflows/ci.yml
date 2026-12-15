@@ -34,6 +34,9 @@ jobs:
           systemd-run --user --scope -q true
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      # Size limits and baseline: see CONTRIBUTING.md.
+      - name: Size ratchet
+        run: python3 tests/lint_ratchet_test.py && tools/lint-ratchet
       - run: cargo test
       # ADR 0002: a host-wide server and two throwaway users, each with their own user manager.
       - name: Two users on one server
