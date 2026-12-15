@@ -298,7 +298,8 @@ When governing is on:
    pool when run at top level, or create a private jobserver FIFO inside a live governed task.
 4. **Enforcement.** With a systemd user manager, each top-level Linux task runs in its own slice
    with `CPUQuota` and, for declared memory, `MemoryMax` with swap off. When the user manager is
-   unavailable, the task still runs and prints a warning. The server marks the task `unscoped`
+   unavailable, the task still runs and prints a warning, unless the server requires a scope
+   (`require_scope`), which refuses it. The server marks the task `unscoped`
    in status and its event record. `NICELY_CGROUP=0` also runs unscoped and skips the warning. These
    tasks have no CPU cap. A 200 ms watchdog enforces the declared client memory cap
    (`max(⌊1.5·grant⌋, grant + 256)` MB), as on macOS. Scripts that start containers should pass

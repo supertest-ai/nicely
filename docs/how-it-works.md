@@ -61,7 +61,8 @@ until it exits:
   With `NICELY_CGROUP=0` inside a separate PID namespace, a command can keep running after its
   wrapper is killed if the server has yet to read its process-group report.
   Without a systemd user manager (no `systemd-run`, or no user bus) a task still runs at its grant,
-  without a scope, and warns once; with `NICELY_CGROUP=0` it doesn't warn. Either way it shows as
+  without a scope, and warns once, unless the server requires a scope (`require_scope`), which
+  refuses it; with `NICELY_CGROUP=0` it doesn't warn. Either way it shows as
   `unscoped` in status and its record.
 
 - **macOS (200 ms watchdog):** macOS offers no unprivileged kernel memory limit (`EPERM` on
