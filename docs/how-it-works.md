@@ -6,7 +6,7 @@ memory limits, handles nested tasks, and uses its pure-step engine.
 - Looking for flags, config, or environment variables? See [CLI, Config & Environment Reference](reference.md).
 - Picking and refining task flags in a client repository? See [Sizing Tasks](sizing.md).
 - Troubleshooting a running server or multiple versions? See [Versions, Handoff & Troubleshooting](troubleshooting.md).
-- Querying event logs or running offline replay? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+- Querying event logs or running offline replay? See [Telemetry & Replay](analysis.md).
 
 ## 1. Enforcement and crash recovery
 

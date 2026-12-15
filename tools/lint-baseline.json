@@ -9,7 +9,7 @@
   "src/engine/world.rs::close_task": [28],
   "src/engine/world/leases.rs::begin_close_lease": [68],
   "src/main.rs::main": [42],
-  "src/runtime/mod.rs::serve": [29],
+  "src/runtime/mod.rs::serve": [28],
   "src/wrapper.rs::main": [65]
  },
  "files": {
@@ -19,7 +19,7 @@
   "src/engine/schedule/policies.rs": [847],
   "src/engine/world.rs": [2076],
   "src/main.rs": [1017],
-  "src/runtime/mod.rs": [896],
+  "src/runtime/mod.rs": [865],
   "src/runtime/sampler.rs": [1897],
   "src/top.rs": [1940],
   "src/wrapper.rs": [2924]
@@ -46,7 +46,7 @@
   "src/main.rs::main": [346],
   "src/main.rs::run": [114],
   "src/pool.rs::decide_fifo": [127],
-  "src/runtime/mod.rs::serve": [490],
+  "src/runtime/mod.rs::serve": [483],
   "src/runtime/replay.rs::convert_events_jsonl_to_trace": [409],
   "src/runtime/sampler.rs::sample": [143, 105],
   "src/supervise.rs::supervise_inner": [103],

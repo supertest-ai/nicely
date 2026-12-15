@@ -197,7 +197,7 @@ pub struct WantFrame {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
     /// The checkout's lowercase `owner/name` from the additive `repo=` wire key (`None` when
-    /// absent or invalid). Recorded on the task event only; stays local (not shipped by OTel).
+    /// absent or invalid). Recorded on the task event only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     pub pid: Option<i32>,

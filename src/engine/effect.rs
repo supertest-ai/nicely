@@ -271,7 +271,7 @@ pub struct RunStartRecord {
     #[serde(default)]
     pub group: String,
     /// The kernel-verified uid of the run's user. Stays on this host: never in `/v1/status`
-    /// and not shipped by OTel (ADR 0002 §7, §10).
+    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -288,7 +288,7 @@ pub struct RunFinishRecord {
     #[serde(default)]
     pub group: String,
     /// The kernel-verified uid of the run's user. Stays on this host: never in `/v1/status`
-    /// and not shipped by OTel (ADR 0002 §7, §10).
+    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -401,12 +401,12 @@ pub struct TaskRecord {
     /// (omitted for older wrappers; stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    /// Opaque `NICELY_TAGS` pairs (omitted when none). Stays local (not shipped by OTel); nothing
+    /// Opaque `NICELY_TAGS` pairs (omitted when none). Nothing
     /// schedules, sizes or learns from them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
-    /// The checkout's lowercase `owner/name` (omitted outside git). Stays local (not shipped by
-    /// OTel); nothing schedules, sizes or learns from it.
+    /// The checkout's lowercase `owner/name` (omitted outside git). Nothing schedules, sizes or
+    /// learns from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     #[serde(default)]
@@ -414,7 +414,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub group: String,
     /// The kernel-verified uid of the user who asked. Stays on this host: never in `/v1/status`
-    /// and not shipped by OTel (ADR 0002 §7, §10).
+    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -428,7 +428,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub mem_fixed_mb: usize,
     /// Optional booking ceiling (MB) from the additive `mem_cap_mb=` WANT key for undeclared
-    /// ranged auto-fits; omitted when uncapped. Stays local (not shipped by OTel).
+    /// ranged auto-fits; omitted when uncapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_cap_mb: Option<usize>,
     #[serde(default)]
@@ -446,8 +446,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub enforce: Option<String>,
     /// True when a top-level Linux task ran without a systemd scope (no `systemd-run`, no user
-    /// bus, or `NICELY_CGROUP=0`), so no cgroup held it to its grant. Omitted otherwise. Stays
-    /// local (not shipped by OTel).
+    /// bus, or `NICELY_CGROUP=0`), so no cgroup held it to its grant. Omitted otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unscoped: bool,
     #[serde(default)]
@@ -457,7 +456,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub mem_mb: Option<usize>,
     /// True when `mem_cap_mb` strictly lowered `mem_mb` at the granted width (omitted when false
-    /// or ungranted). Stays local (not shipped by OTel).
+    /// or ungranted).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mem_cap_bound: bool,
     #[serde(default)]
@@ -501,11 +500,11 @@ pub struct TaskRecord {
     pub container_peak_mb: Option<u64>,
     /// Set to `"rootful-twin"` when Linux rootful Docker with the systemd cgroup driver placed
     /// containers in the root-level cgroup slice `/sys/fs/cgroup/nicely_<pid>.slice` and `nicely`
-    /// measured them there. Omitted otherwise. Stays local (not shipped by OTel).
+    /// measured them there. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_cgroup: Option<String>,
     /// True when containers placed in rootful Docker's root-level cgroup slice were still running
-    /// after the wrapped command exited (omitted when false). Stays local (not shipped by OTel).
+    /// after the wrapped command exited (omitted when false).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_left_running: bool,
     /// Max positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's
@@ -535,8 +534,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub reclaimed: bool,
     /// Signal name (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`) when the wrapper terminated a stopped
-    /// child to avoid holding a grant indefinitely. Omitted on normal runs. Stays local (not
-    /// shipped by OTel).
+    /// child to avoid holding a grant indefinitely. Omitted on normal runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_sig: Option<String>,
     // #45 decision context fields (all explicitly null when unknown / ungranted).

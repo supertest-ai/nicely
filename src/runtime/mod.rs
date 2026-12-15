@@ -1,14 +1,13 @@
 //! Thin imperative shell around the pure-step engine (ADR 0001 §2, §5, §6).
 //!
 //! Owns OS sockets, `Door`/`Live`, serialized FIFO workers, dedicated OS sampler thread,
-//! per-instance `inputs-*.jsonl` logging, opt-in OTLP-JSON trace export, monthly
+//! per-instance `inputs-*.jsonl` logging, monthly
 //! `events-YYYY-MM.jsonl` persistence, and signal handling. Contains zero scheduling logic.
 pub mod fifo;
 pub mod http_status;
 mod kill_handle;
 pub mod replay;
 pub mod sampler;
-mod trace_file;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -113,8 +112,6 @@ pub(crate) fn serve(
     container_vm: ContainerVmProbe,
     daemon_cgroups: crate::config::DaemonCgroups,
 ) -> Result<(), ServeError> {
-    let _trace_file = trace_file::install();
-
     std::fs::create_dir_all(&runtime_dir)?;
     std::fs::set_permissions(&runtime_dir, PermissionsExt::from_mode(0o700))?;
     if let Some(parent) = sock.parent()
@@ -427,12 +424,6 @@ pub(crate) fn serve(
         }
 
         for eff in effects {
-            let eff_span = tracing::info_span!(
-                "runtime.effect",
-                batch_id = %batch_id,
-                kind = effect_name(&eff),
-            );
-            let _eff_guard = eff_span.enter();
             match eff {
                 Effect::Send { conn, frame } => {
                     #[cfg(target_os = "linux")]
@@ -668,30 +659,6 @@ fn send_frame(conns: &mut HashMap<ConnId, UnixStream>, conn: ConnId, frame: Serv
         // Wakes the reader, which reports EOF through the normal connection path.
         let _ = stream.shutdown(Shutdown::Both);
         conns.remove(&conn);
-    }
-}
-
-fn effect_name(eff: &Effect) -> &'static str {
-    match eff {
-        Effect::Send { .. } => "send",
-        Effect::Close { .. } => "close",
-        Effect::Kill { .. } => "kill",
-        Effect::StopSlice { .. } => "stop_slice",
-        Effect::KillSlice { .. } => "kill_slice",
-        Effect::DropKillHandle { .. } => "drop_kill_handle",
-        Effect::MakeFifo { .. } => "make_fifo",
-        Effect::PutTokens { .. } => "put_tokens",
-        Effect::TakeTokens { .. } => "take_tokens",
-        Effect::CancelTaker { .. } => "cancel_taker",
-        Effect::RemoveFifo { .. } => "remove_fifo",
-        Effect::SampleMachine { .. } => "sample_machine",
-        Effect::ProbeContainerVm { .. } => "probe_container_vm",
-        Effect::Record { .. } => "record",
-        Effect::DebugLog { .. } => "debug_log",
-        Effect::Warn { .. } => "warn",
-        Effect::Publish { .. } => "publish",
-        Effect::StartWatch { .. } => "start_watch",
-        Effect::Leave { .. } => "leave",
     }
 }
 

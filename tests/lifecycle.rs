@@ -4,7 +4,6 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -31,14 +30,10 @@ impl Env {
 
     /// A server on the fixed machine `machine` (NICELY_TEST_MACHINE).
     fn on_machine(tag: &str, serve_args: &[&str], machine: &str) -> Env {
-        Self::start(tag, serve_args, machine, false)
-    }
-
-    fn start(tag: &str, serve_args: &[&str], machine: &str, trace: bool) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = spawn_server(&dir, serve_args, machine, trace);
+        let server = spawn_server(&dir, serve_args, machine);
         let e = Env { dir, server };
         e.listening();
         e
@@ -46,7 +41,7 @@ impl Env {
 
     /// Starts a replacement server on the same socket, as a waiting wrapper would.
     fn respawn(&mut self, serve_args: &[&str]) {
-        self.server = spawn_server(&self.dir, serve_args, MACHINE, false);
+        self.server = spawn_server(&self.dir, serve_args, MACHINE);
         self.listening();
     }
 
@@ -137,13 +132,8 @@ impl Drop for Env {
     }
 }
 
-fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, trace: bool) -> Child {
+fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str) -> Child {
     let mut command = Command::new(NICELY);
-    if trace {
-        command.env("NICELY_OTEL_TRACES_FILE", dir.join("spans.jsonl"));
-    } else {
-        command.env_remove("NICELY_OTEL_TRACES_FILE");
-    }
     let stderr = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -948,83 +938,6 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
         .read_line(&mut reply)
         .expect("healthy client gets its status reply");
     assert!(reply.starts_with("pool="), "{reply:?}");
-}
-
-#[test]
-fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
-    let e = Env::start("trace-file", &[], MACHINE, true);
-    assert!(e.ask("STATUS").starts_with("pool="));
-    let path = e.dir.join("spans.jsonl");
-    let mut lines = Vec::new();
-    until(5, "step and effect spans in the local file", || {
-        let Ok(trace) = fs::read_to_string(&path) else {
-            return false;
-        };
-        let Some((complete, _)) = trace.rsplit_once('\n') else {
-            return false;
-        };
-        lines = complete
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        ["engine.step", "runtime.effect"].into_iter().all(|name| {
-            lines.iter().any(|line: &serde_json::Value| {
-                line["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] == name
-            })
-        })
-    });
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    for entry in lines {
-        let resource = &entry["resourceSpans"][0];
-        assert!(
-            resource["resource"]["attributes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|attr| {
-                    attr["key"] == "service.name" && attr["value"]["stringValue"] == "nicely"
-                })
-        );
-        let scope = &resource["scopeSpans"][0];
-        assert_eq!(scope["scope"]["name"], "nicely.engine");
-        for span in scope["spans"].as_array().unwrap() {
-            let start = span["startTimeUnixNano"]
-                .as_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            let end = span["endTimeUnixNano"]
-                .as_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            assert!(start > 0 && end >= start, "{span}");
-            let attrs = span["attributes"].as_array().unwrap();
-            let names: &[&str] = if span["name"] == "engine.step" {
-                &["batch_id", "packets", "effects"]
-            } else {
-                &["batch_id"]
-            };
-            for key in names {
-                let value = attrs.iter().find(|attr| attr["key"] == *key).unwrap();
-                let count = value["value"]["stringValue"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap();
-                assert!(count > 0 || *key == "effects", "{span}");
-            }
-            for (key, len) in [("traceId", 32), ("spanId", 16)] {
-                let id = span[key].as_str().unwrap();
-                assert_eq!(id.len(), len, "{span}");
-                assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{span}");
-                assert!(id.bytes().any(|b| b != b'0'), "{span}");
-            }
-        }
-    }
 }
 
 #[test]

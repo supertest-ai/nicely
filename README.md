@@ -339,7 +339,7 @@ flowchart LR
 | [Governing Containers](docs/containers.md) | Client integration guide for container workloads: Linux task slices, `NICELY_CONTAINER_ARGS` and `NICELY_CGROUP_PARENT`, `--container-mem` / `--container-mem-per-worker`, macOS Docker VM budgets, platform enforcement, known gaps, and sizing. |
 | [Container Governing: Design History and Trade-offs](docs/container-design-history.md) | Multi-release design history (`v0.8.8`–`v0.8.21`), client-reported experiments and BuildKit spikes, accepted trade-offs, planned fixes, and open proposals. |
 | [Versions, Handoff & Troubleshooting](docs/troubleshooting.md) | Running multiple versions on one machine, verified binary handoff, autostart and idle upgrades, and diagnosing common issues (ungoverned runs, OOM kills, queue waits, server handoff errors). |
-| [Telemetry, Replay & OpenTelemetry](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, deterministic offline replay (`nicely replay` and `--events`), OTLP-JSON engine span export, and the privacy-preserving OpenTelemetry Collector recipe. |
+| [Telemetry & Replay](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, and deterministic offline replay (`nicely replay` and `--events`). |
 | [ADR 0001: Pure-step server engine](docs/adr/0001-pure-step-engine.md) | Historical architecture design record for the 0.6.0 engine rewrite and token-ownership model. |
 | [Contributing](CONTRIBUTING.md) | Task syntax compatibility rule, cross-version invariants, and test workflow. |
 
@@ -355,7 +355,7 @@ flowchart LR
 - **Per-user threat model.** A per-user server governs one user's own tasks; it is not a security
   boundary against that user. Its safety focus is accident paths (killed wrappers, version
   mismatches, loaded machines, crashed servers) and isolating per-user runtime resources (the `0700`
-  runtime directory for sockets and FIFOs, plus `0600` input traces and OTLP span files). Other
+  runtime directory for sockets and FIFOs, plus `0600` input traces). Other
   state files under `$XDG_STATE_HOME/nicely/` (such as `events-*.jsonl` and `mem/`) inherit your
   umask; `chmod 700` that directory on multi-user hosts if you want task and branch labels private
   from other local users.
@@ -376,8 +376,6 @@ mise run gate-evidence -- <n>         # check review approval, verify pass, CI s
 Routing and review rules live in [.review-workflow.toml](.review-workflow.toml) (read from the base
 branch `origin/main`). Coding agents running the standalone loop can follow
 [review-workflow's `skills/local-review-loop/SKILL.md`](https://github.com/supertest-ai/review-workflow/blob/3d52b0359dba0dcb25173a6432decaece43f9771/skills/local-review-loop/SKILL.md).
-`mise run verify` does not run CI's OpenTelemetry Collector job, which uses the pinned
-`otelcol-contrib` binary tested by `tests/otel/check.py`.
 
 ## License
 
