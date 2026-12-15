@@ -194,6 +194,23 @@ fn bench_exits_nonzero_and_still_prints_json_when_a_run_fails() {
 }
 
 #[test]
+fn bench_rejects_an_invalid_class_with_64_before_running_anything() {
+    let out = Command::new(NICELY)
+        .args([
+            "bench", "--key", "k", "--class", "bogus", "--", "echo", "{cpus}",
+        ])
+        .env("NICELY", "0")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("XDG_STATE_HOME", "/nonexistent")
+        .env("NICELY_SOCK", "/nonexistent/nicely.sock")
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64), "{out:?}");
+    assert!(out.stdout.is_empty(), "the command must not run: {out:?}");
+}
+
+#[test]
 fn bench_repeated_flags_exit_64_and_name_both_values() {
     let cases: &[(&str, &str, &str, &[&str])] = &[
         ("--key", "alpha", "beta", &[]),
