@@ -38,12 +38,6 @@ pub fn path() -> PathBuf {
     crate::state_dir().join("server.json")
 }
 
-/// The legacy path, per-user only: no client reads it in system mode, and an older one looks in its
-/// own state directory, never the service user's.
-fn legacy_path() -> Option<PathBuf> {
-    crate::config::system().is_none().then(path)
-}
-
 /// Authoritative per-socket identity path (`<sock>.identity.json`).
 pub fn socket_path(sock: &Path) -> PathBuf {
     PathBuf::from(format!("{}.identity.json", sock.display()))
@@ -212,16 +206,13 @@ pub fn write(id: &Identity) -> std::io::Result<()> {
         exe_ino: None,
         ..id.clone()
     };
-    match legacy_path() {
-        Some(p) => write_atomic(&p, &serde_json::to_vec_pretty(&legacy)?),
-        None => Ok(()),
-    }
+    write_atomic(&path(), &serde_json::to_vec_pretty(&legacy)?)
 }
 
 /// Removes both `<sock>.identity.json` and legacy `server.json` if owned by this process.
 pub fn remove_if_mine(sock: &Path) {
     let me = std::process::id() as i32;
-    for p in std::iter::once(socket_path(sock)).chain(legacy_path()) {
+    for p in [socket_path(sock), path()] {
         let ours = std::fs::read(&p)
             .ok()
             .and_then(|b| serde_json::from_slice::<Identity>(&b).ok())
@@ -246,9 +237,6 @@ fn read_live_at(p: &Path, sock: &Path) -> Option<(Identity, Option<std::time::Sy
 /// legacy `server.json` (and respecting a more recently rewritten `server.json` for the same live
 /// pid on `sock`, preserving legacy compatibility).
 pub fn live(sock: &Path) -> Option<Identity> {
-    if crate::config::system().is_some() {
-        return live_by_connect(sock);
-    }
     let per_sock = read_live_at(&socket_path(sock), sock);
     let legacy = read_live_at(&path(), sock);
     match (per_sock, legacy) {
@@ -267,14 +255,6 @@ pub fn live(sock: &Path) -> Option<Identity> {
         (None, Some((lid, _))) => Some(lid),
         (None, None) => None,
     }
-}
-
-/// System mode (ADR 0002 §1): the server's recorded pid may be another pid namespace's, so only
-/// the identity beside the socket counts, and only while the socket answers.
-fn live_by_connect(sock: &Path) -> Option<Identity> {
-    let id: Identity = serde_json::from_slice(&std::fs::read(socket_path(sock)).ok()?).ok()?;
-    (Path::new(&id.sock) == sock && std::os::unix::net::UnixStream::connect(sock).is_ok())
-        .then_some(id)
 }
 
 /// Strictly parses a single-line semver core `MAJOR.MINOR.PATCH` with optional `-pre` / `+build`.
@@ -312,41 +292,6 @@ pub fn newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn by_connect_a_server_is_live_while_its_socket_answers_whatever_its_pid() {
-        let d = tempfile::tempdir().unwrap();
-        let sock = d.path().join("s");
-        let mut gone = std::process::Command::new("true").spawn().unwrap();
-        gone.wait().unwrap();
-        let id = Identity {
-            pid: gone.id() as i32,
-            version: "0.1.0".into(),
-            protocol: PROTOCOL,
-            exe: "/x/nicely".into(),
-            sock: sock.display().to_string(),
-            exe_dev: None,
-            exe_ino: None,
-            supervised: true,
-        };
-        write_atomic(&socket_path(&sock), &serde_json::to_vec(&id).unwrap()).unwrap();
-        assert_eq!(live_by_connect(&sock), None, "nothing answers");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        assert_eq!(
-            live_by_connect(&sock),
-            Some(id.clone()),
-            "a dead pid that answers"
-        );
-        // Our own, live pid, for another socket: not this server.
-        let other = Identity {
-            pid: std::process::id() as i32,
-            sock: d.path().join("t").display().to_string(),
-            ..id
-        };
-        write_atomic(&socket_path(&sock), &serde_json::to_vec(&other).unwrap()).unwrap();
-        assert_eq!(live_by_connect(&sock), None);
-        drop(listener);
-    }
 
     #[test]
     fn versions_compare_as_semver() {

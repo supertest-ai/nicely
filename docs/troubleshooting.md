@@ -14,7 +14,7 @@ When `nicely serve` starts on a socket `SOCK`, it writes two identity files atom
    canonical `exe`, `sock`, and the server's loaded main executable image `(exe_dev, exe_ino)`
    captured directly from the OS without reopening the path.
 2. **`$XDG_STATE_HOME/nicely/server.json`**: legacy single-file identity kept updated for older
-   clients (per-user servers only; a system-mode server writes none).
+   clients.
 
 Both files are removed when the server exits cleanly.
 

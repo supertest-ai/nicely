@@ -209,7 +209,7 @@ arrives.
   `memory.max` ceiling, derives the default `--mem-budget` from `75%` of `min(physical RAM,
   ceiling)`, bounds hard caps (slice `MemoryMax`, scope/watchdog, and non-sliced
   `NICELY_CONTAINER_ARGS --memory`) by that ceiling, and refuses impossible tasks immediately with
-  exit `69`. A system-mode server has no such ceiling, so none of these apply there. See
+  exit `69`. See
   [Machine backstops](how-it-works.md#4-machine-backstops).
 - **Oversize run-alone:** Tasks whose lowest-width booking exceeds `mem_budget_mb` or the macOS
   Docker VM budget wait non-blocking for `alone_grace_s` (default `600` s; configured via
@@ -435,7 +435,7 @@ so `nicely` sees both `CMD` and its containers in `peak_mb`.
 
 ### 1. Read measured whole-group peaks across widths
 
-From `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` (in system mode, `/var/lib/nicely/`) with DuckDB:
+From `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` with DuckDB:
 
 ```sql
 WITH ev AS (
