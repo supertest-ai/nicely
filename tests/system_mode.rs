@@ -1,0 +1,306 @@
+//! System mode (ADR 0002 §1): `/etc/nicely/config.toml` names a host-wide server's socket. Its
+//! settings win over the user's config and environment, no wrapper or `nicely ensure` starts or
+//! retires a server, and a server counts as alive only if its socket answers. Test builds read the
+//! file from `NICELY_TEST_SYSTEM_CONFIG`.
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
+const MACHINE: &str = "cpus=8,mem_avail=16000";
+/// A task asking for 1..8 CPUs: the pool (3) when governed, the machine (8) when not.
+const TASK: &[&str] = &["--cpus", "1..8", "--", "sh", "-c", "echo {cpus}"];
+
+/// A runtime, state and config dir, with a system config naming `run/nicely.sock` when `system`.
+struct Env {
+    dir: PathBuf,
+    system: bool,
+    servers: Vec<Child>,
+}
+
+impl Env {
+    fn new(tag: &str, system: bool) -> Env {
+        let dir = PathBuf::from("/tmp").join(format!("nsm-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("config/nicely")).unwrap();
+        fs::create_dir_all(dir.join("run")).unwrap();
+        fs::write(dir.join("config/nicely/config.toml"), "govern = true\n").unwrap();
+        let sock = dir.join("run/nicely.sock");
+        fs::write(
+            dir.join("system.toml"),
+            format!("socket = \"{}\"\nsupervised = true\n", sock.display()),
+        )
+        .unwrap();
+        Env {
+            dir,
+            system,
+            servers: Vec::new(),
+        }
+    }
+
+    /// The socket the system config names.
+    fn sock(&self) -> PathBuf {
+        self.dir.join("run/nicely.sock")
+    }
+
+    /// The socket `NICELY_SOCK` names.
+    fn env_sock(&self) -> PathBuf {
+        self.dir.join("s")
+    }
+
+    fn system_file(&self) -> PathBuf {
+        self.dir.join(if self.system {
+            "system.toml"
+        } else {
+            "no-system.toml"
+        })
+    }
+
+    fn nicely(&self, exe: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(exe);
+        c.args(args)
+            .env_remove("NICELY")
+            .env_remove("NICELY_SUPERVISED")
+            .env("NICELY_TEST_SYSTEM_CONFIG", self.system_file())
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("NICELY_SOCK", self.env_sock())
+            .env("XDG_RUNTIME_DIR", &self.dir)
+            .env("XDG_STATE_HOME", &self.dir)
+            .env("NICELY_CGROUP", "0")
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env("NICELY_TEST_MISE", self.dir.join("no-mise"))
+            .env("NICELY_SERVE_ARGS", "--pool 3")
+            .env("NICELY_TEST_START_MS", "300")
+            .env_remove("NICELY_PARENT")
+            .env_remove("NICELY_GROUP")
+            .env_remove("NICELY_HANDOFF")
+            .env_remove("NICELY_TEST_VERSION")
+            .current_dir(&self.dir);
+        c
+    }
+
+    /// Starts `nicely serve --supervised --pool 3` as the system unit would, and waits until it
+    /// answers on `sock`.
+    fn serve(&mut self, sock: &Path) {
+        let child = self
+            .nicely(Path::new(NICELY), &["serve", "--supervised", "--pool", "3"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.servers.push(child);
+        until("the server answers", || UnixStream::connect(sock).is_ok());
+    }
+
+    /// A governed task: what width it ran at, and what it said on stderr.
+    fn task(&self) -> (String, String) {
+        let out = self.nicely(Path::new(NICELY), TASK).output().unwrap();
+        (
+            String::from_utf8_lossy(&ok(&out)).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        for s in &mut self.servers {
+            let _ = s.kill();
+            let _ = s.wait();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn ok(out: &Output) -> Vec<u8> {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout.clone()
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(60), "timed out: {what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn mode(p: &Path) -> u32 {
+    fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+/// Writes an executable script from a child process, so no write descriptor of ours is inherited
+/// by another test's fork (ETXTBSY on Linux); see tests/handoff.rs.
+fn script(path: &Path, body: &str) {
+    let mut c = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut c.stdin.take().unwrap(), body.as_bytes()).unwrap();
+    assert!(c.wait().unwrap().success());
+}
+
+#[test]
+fn the_system_socket_wins_and_nicely_sock_and_nicely_supervised_are_ignored_with_one_warning() {
+    let mut e = Env::new("env", true);
+    e.serve(&e.sock());
+    assert!(!e.env_sock().exists(), "the server listened on NICELY_SOCK");
+
+    let out = e
+        .nicely(Path::new(NICELY), TASK)
+        .env("NICELY_SUPERVISED", "0")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(String::from_utf8_lossy(&ok(&out)).trim(), "3", "governed: {err}");
+    let warned: Vec<&str> = err
+        .lines()
+        .filter(|l| l.contains("NICELY_SOCK") || l.contains("NICELY_SUPERVISED"))
+        .collect();
+    assert_eq!(warned.len(), 1, "one warning line: {err}");
+    let line = warned[0];
+    assert!(
+        line.contains("NICELY_SOCK")
+            && line.contains("NICELY_SUPERVISED")
+            && line.contains(&*e.system_file().display().to_string()),
+        "{line}"
+    );
+
+    // A client command reads the same socket.
+    let status = ok(&e
+        .nicely(Path::new(NICELY), &["status", "--json"])
+        .output()
+        .unwrap());
+    let snap: serde_json::Value = serde_json::from_slice(&status).unwrap();
+    assert_eq!(snap["cpus_pool"], 3);
+}
+
+#[test]
+fn without_the_system_file_nicely_sock_still_decides() {
+    let mut e = Env::new("nosys", false);
+    e.serve(&e.env_sock());
+    assert!(!e.sock().exists());
+    let (cpus, err) = e.task();
+    assert_eq!(cpus, "3", "governed: {err}");
+    assert!(!err.contains("NICELY_SOCK"), "{err}");
+}
+
+#[test]
+fn in_system_mode_no_wrapper_or_ensure_starts_a_server_and_the_warning_names_the_files() {
+    let e = Env::new("noauto", true);
+    let out = e
+        .nicely(Path::new(NICELY), TASK)
+        .env("NICELY_SUPERVISED", "0")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(String::from_utf8_lossy(&ok(&out)).trim(), "8", "ungoverned: {err}");
+    let line = err
+        .lines()
+        .find(|l| l.contains("ungoverned"))
+        .unwrap_or_else(|| panic!("no ungoverned warning: {err}"));
+    assert!(
+        line.contains(&*e.sock().display().to_string())
+            && line.contains(&*e.system_file().display().to_string()),
+        "names the socket and the system config: {line}"
+    );
+    assert!(UnixStream::connect(e.sock()).is_err(), "a wrapper started a server");
+    assert!(UnixStream::connect(e.env_sock()).is_err(), "a wrapper started a server");
+
+    let out = e
+        .nicely(Path::new(NICELY), &["ensure"])
+        .env("NICELY_SUPERVISED", "0")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(UnixStream::connect(e.sock()).is_err(), "ensure started a server");
+    assert!(UnixStream::connect(e.env_sock()).is_err(), "ensure started a server");
+}
+
+#[test]
+fn the_system_server_shares_its_runtime_directory_and_socket_with_its_group() {
+    let mut e = Env::new("perm", true);
+    fs::set_permissions(e.dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
+    e.serve(&e.sock());
+    assert_eq!(mode(&e.dir.join("run")), 0o750);
+    assert_eq!(mode(&e.sock()), 0o660);
+    let id: serde_json::Value = serde_json::from_slice(
+        &fs::read(e.dir.join("run/nicely.sock.identity.json")).expect("identity beside the socket"),
+    )
+    .unwrap();
+    assert_eq!(id["sock"], e.sock().display().to_string());
+}
+
+#[test]
+fn a_per_user_server_keeps_its_runtime_directory_private() {
+    let mut e = Env::new("permu", false);
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o755)).unwrap();
+    e.serve(&e.env_sock());
+    assert_eq!(mode(&rt), 0o700);
+}
+
+/// Rewrites the identity beside `sock` to name a dead pid and `exe`, a script that says so.
+fn pretend_dead_pid_and_other_binary(e: &Env, sock: &Path) -> PathBuf {
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let exe = e.dir.join("other-nicely");
+    script(&exe, "#!/bin/sh\necho handed-off\n");
+    let path = PathBuf::from(format!("{}.identity.json", sock.display()));
+    let mut id: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    id["pid"] = gone.id().into();
+    id["exe"] = exe.display().to_string().into();
+    let id = id.as_object_mut().unwrap();
+    id.remove("exe_dev");
+    id.remove("exe_ino");
+    fs::write(&path, serde_json::to_vec(&id).unwrap()).unwrap();
+    exe
+}
+
+#[test]
+fn in_system_mode_a_server_is_alive_when_its_socket_answers_whatever_its_recorded_pid() {
+    let mut e = Env::new("live", true);
+    e.serve(&e.sock());
+    pretend_dead_pid_and_other_binary(&e, &e.sock());
+    let (out, err) = e.task();
+    assert_eq!(out, "handed-off", "handed to the live server's binary: {err}");
+}
+
+#[test]
+fn a_per_user_server_with_a_dead_recorded_pid_is_not_handed_off_to() {
+    let mut e = Env::new("liveu", false);
+    e.serve(&e.env_sock());
+    pretend_dead_pid_and_other_binary(&e, &e.env_sock());
+    let (out, err) = e.task();
+    assert_eq!(out, "3", "governed by the server directly: {err}");
+}
+
+#[test]
+fn a_system_server_drops_event_files_older_than_90_days_and_a_per_user_one_keeps_them() {
+    for system in [true, false] {
+        let mut e = Env::new(if system { "ret" } else { "retu" }, system);
+        let state = e.dir.join("nicely");
+        fs::create_dir_all(&state).unwrap();
+        let old = state.join("events-2020-01.jsonl");
+        fs::write(&old, "{}\n").unwrap();
+        let sock = if system { e.sock() } else { e.env_sock() };
+        e.serve(&sock);
+        until("the server records this month's events", || {
+            fs::read_dir(&state)
+                .unwrap()
+                .filter_map(|f| f.ok()?.file_name().into_string().ok())
+                .any(|n| n.starts_with("events-") && n != "events-2020-01.jsonl")
+        });
+        assert_eq!(old.exists(), !system, "system mode: {system}");
+    }
+}
