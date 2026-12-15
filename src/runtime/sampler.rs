@@ -2372,6 +2372,69 @@ mod scope_obs_tests {
     }
 
     #[test]
+    fn a_child_anywhere_under_the_wrappers_unit_is_in_its_scope() {
+        let wrapper = (100, 50, 1, 7);
+        let child = (101, 60, 100, 101);
+        let outside = ScopeObs::Outside {
+            leader: Some(ProcKey {
+                pid: 101,
+                start_time: 60,
+            }),
+        };
+        let judge = |text: &'static str| obs(&[wrapper, child], &[(101, Ok(text))]);
+        // Directly in the scope, with or without the wrapper's slice above it.
+        assert_eq!(judge(IN_SCOPE), ScopeObs::Confirmed);
+        assert_eq!(
+            judge("0::/app.slice/nicely-100.scope\n"),
+            ScopeObs::Confirmed
+        );
+        // In a cgroup the command made under its scope.
+        assert_eq!(
+            judge(
+                "0::/user.slice/user-1000.slice/user@1000.service/nicely_100.slice/nicely-100.scope/sub/deeper\n"
+            ),
+            ScopeObs::Confirmed
+        );
+        // On a hybrid host the unified line is the one that counts.
+        assert_eq!(
+            judge(
+                "12:pids:/elsewhere\n1:name=systemd:/elsewhere\n0::/nicely_100.slice/nicely-100.scope\n"
+            ),
+            ScopeObs::Confirmed
+        );
+        // The wrapper's slice but a sibling unit, or another wrapper's scope.
+        for text in [
+            "0::/user.slice/user-1000.slice/user@1000.service/nicely_100.slice/other.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/nicely_100.slice\n",
+            "0::/app.slice/nicely-1001.scope/sub\n",
+            "0::/app.slice/nicely-10.scope\n",
+            // The unit's name inside a different segment.
+            "0::/app.slice/x-nicely-100.scope\n",
+            "0::/app.slice/nicely-100.scope.d/sub\n",
+            "0::/app.slice/nicely-100.scopex\n",
+        ] {
+            assert_eq!(judge(text), outside, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_cgroup_without_a_unified_line_is_unreadable() {
+        // cgroup v1 only: the server can't tell which scope the child is in.
+        assert_eq!(
+            obs(
+                &[(100, 50, 1, 7), (101, 60, 100, 101)],
+                &[(
+                    101,
+                    Ok(
+                        "12:pids:/user.slice/nicely-100.scope\n1:name=systemd:/user.slice/nicely-100.scope\n"
+                    )
+                )]
+            ),
+            ScopeObs::Unreadable
+        );
+    }
+
+    #[test]
     fn a_wrapper_with_no_child_or_only_vanished_or_older_ones_has_no_children() {
         let wrapper = (100, 50, 1, 7);
         assert_eq!(obs(&[wrapper], &[]), ScopeObs::NoChildren);
