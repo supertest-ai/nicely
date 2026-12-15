@@ -136,7 +136,12 @@ Teardown behavior for processes and containers:
   slice directory's `(dev, ino)` against PID reuse, it writes `1` to `cgroup.kill` and runs
   `systemctl --user stop nicely_<pid>.slice`.
 - **Server restart:** On Linux startup, `nicely serve` spawns `sweep_stale_slices()` to kill and
-  stop any `nicely_<pid>.slice` whose wrapper process is gone. Tasks that were queued when the
+  stop any `nicely_<pid>.slice` whose wrapper is gone. A slice with a lock file in
+  `/run/user/<uid>/nicely/` is gone only if the sweep can take that lock, and it holds the lock
+  until the slice is stopped; this works from any pid namespace. A slice with no lock file (a wrapper
+  before 0.11) is gone only if its pid is no `nicely` process and every process in it is visible:
+  it is left alone if any `cgroup.procs` in its tree can't be read or lists `0` (a process in
+  another pid namespace, such as a host wrapper seen from a sandboxed server). Tasks that were queued when the
   server stopped retry against the replacement server up to 3 times. Tasks already running continue
   uncounted until they exit, and their wrappers tear down their slices on exit.
 
