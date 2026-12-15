@@ -1610,3 +1610,30 @@ fn top_options_parse_once_and_reject_unknown_args() {
     assert!(parse(&["--once", "80x24", "extra"]).is_err());
     assert!(parse(&["--help"]).is_err());
 }
+
+#[test]
+fn the_run_sweep_removes_only_fifos_no_run_holds_or_has_open() {
+    use crate::wrapper::slice::{LifetimeLock, lock_for};
+    let d = tempfile::tempdir().unwrap();
+    let p = |n: &str| d.path().join(n);
+    // A run killed while it waited: its FIFO and lock file left behind.
+    drop(token_fifo(&p("r1.fifo"), 0).unwrap());
+    std::fs::write(lock_for(&p("r1.fifo")), "").unwrap();
+    // A live run, which holds its lock.
+    let _live = LifetimeLock::take(&lock_for(&p("r2.fifo"))).unwrap();
+    drop(token_fifo(&p("r2.fifo"), 0).unwrap());
+    // A dead run's FIFO still open, by its make left running or by an older run that took no lock.
+    let _open = token_fifo(&p("r3.fifo"), 0).unwrap();
+    // A run killed before it made its FIFO.
+    std::fs::write(lock_for(&p("r4.fifo")), "").unwrap();
+    // A nested task's FIFO and socket: not a run's.
+    drop(token_fifo(&p("n5.sock-r1.fifo"), 0).unwrap());
+    std::fs::write(p("n5.sock"), "").unwrap();
+
+    sweep_run_fifos(d.path());
+    assert!(!p("r1.fifo").exists() && !lock_for(&p("r1.fifo")).exists());
+    assert!(p("r2.fifo").exists() && lock_for(&p("r2.fifo")).exists());
+    assert!(p("r3.fifo").exists());
+    assert!(!lock_for(&p("r4.fifo")).exists());
+    assert!(p("n5.sock-r1.fifo").exists() && p("n5.sock").exists());
+}

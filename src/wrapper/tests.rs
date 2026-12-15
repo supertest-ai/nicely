@@ -722,22 +722,49 @@ fn ensure_starts_a_server_only_when_none_answers() {
 }
 
 #[test]
-fn a_slice_is_stale_once_its_wrapper_is_gone() {
-    // 10: a live wrapper; 20: gone; 30: its pid now another program's.
-    let live = |pid| pid == 10;
-    let names = [
-        "nicely_10.slice",
-        "nicely_20.slice",
-        "nicely_30.slice",
-        "app.slice",
-        "nicely-40.scope",
-        "nicely_x.slice",
-        "nicely_0.slice",
-    ];
-    assert_eq!(
-        stale_slices(names, live),
-        ["nicely_20.slice", "nicely_30.slice"]
-    );
+fn the_sweep_stops_only_empty_slices_no_wrapper_holds() {
+    let root = tempfile::tempdir().unwrap();
+    let (cg, locks) = (root.path().join("cg"), root.path().join("locks"));
+    std::fs::create_dir_all(&locks).unwrap();
+    let slice = |name: &str, events: &str| {
+        let d = cg.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cgroup.events"), events).unwrap();
+    };
+    let lock = |name: &str| slice::lock_for(&locks.join(name));
+    // A dead wrapper's empty slice, its lock file left behind.
+    slice("nicely_1.slice", "populated 0\nfrozen 0\n");
+    std::fs::write(lock("nicely_1.slice"), "").unwrap();
+    // An empty slice with no lock file: an older wrapper's, which took none.
+    slice("nicely_2.slice", "populated 0\nfrozen 0\n");
+    // A live wrapper's, empty while CMD hasn't started.
+    slice("nicely_3.slice", "populated 0\nfrozen 0\n");
+    let _live = slice::LifetimeLock::take(&lock("nicely_3.slice")).unwrap();
+    // A dead wrapper's slice with work still in it: the server's kill handle's to empty.
+    slice("nicely_4.slice", "populated 1\nfrozen 0\n");
+    std::fs::write(lock("nicely_4.slice"), "").unwrap();
+    // A wrapper about to make its slice.
+    let _making = slice::LifetimeLock::take(&lock("nicely_5.slice")).unwrap();
+    // A dead wrapper's lock file, its slice already stopped.
+    std::fs::write(lock("nicely_6.slice"), "").unwrap();
+    // Not task slices.
+    slice("app.slice", "populated 0\n");
+    slice("nicely_x.slice", "populated 0\n");
+
+    let mut stopped = vec![];
+    sweep_slices(&cg, &locks, |n| stopped.push(n.to_string()));
+    stopped.sort();
+    assert_eq!(stopped, ["nicely_1.slice", "nicely_2.slice"]);
+    // The held locks stay with their holders; no other lock file is left.
+    assert!(lock("nicely_3.slice").exists() && lock("nicely_5.slice").exists());
+    for gone in [
+        "nicely_1.slice",
+        "nicely_2.slice",
+        "nicely_4.slice",
+        "nicely_6.slice",
+    ] {
+        assert!(!lock(gone).exists(), "{gone}'s lock file is left");
+    }
 }
 
 #[test]

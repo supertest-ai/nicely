@@ -2805,6 +2805,216 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_without_restarting_the_s
     });
 }
 
+/// Starts the empty transient slice `name` under this user's manager, as a wrapper does.
+#[cfg(target_os = "linux")]
+fn start_user_slice(name: &str) {
+    let ok = |c: &mut Command| {
+        c.env("DBUS_SESSION_BUS_ADDRESS", user_bus())
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(ok(Command::new("busctl").args([
+        "--user",
+        "call",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        name,
+        "fail",
+        "0",
+        "0",
+    ])));
+    assert!(ok(Command::new("systemctl").args(["--user", "start", name])));
+}
+
+#[cfg(target_os = "linux")]
+fn user_bus() -> String {
+    format!("unix:path=/run/user/{}/bus", unsafe { libc::getuid() })
+}
+
+/// Slices a test made, stopped with whatever is in them when it ends, pass or fail.
+#[cfg(target_os = "linux")]
+struct UserSlices(Vec<String>);
+
+#[cfg(target_os = "linux")]
+impl Drop for UserSlices {
+    fn drop(&mut self) {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop"])
+            .args(&self.0)
+            .env("DBUS_SESSION_BUS_ADDRESS", user_bus())
+            .status();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wrapper_stops_its_users_empty_slices_no_wrapper_holds_and_no_other() {
+    let e = Env::new(
+        "sweep",
+        &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let uid = unsafe { libc::getuid() };
+    let user_cg = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    ));
+    // ADR 0002 §5: each slice's lifetime lock, beside the user's bus.
+    let locks = PathBuf::from(format!("/run/user/{uid}/nicely"));
+    fs::create_dir_all(&locks).unwrap();
+    let lock = |n: &str| locks.join(format!("{n}.lock"));
+    // Named above any pid, so no wrapper's own; other tests' wrappers sweep these too.
+    let name = |k: u32| format!("nicely_9{:07}{k}.slice", std::process::id());
+    let [dead, older, held, busy, making, stopped] = [1, 2, 3, 4, 5, 6].map(name);
+    let _cleanup = UserSlices(vec![
+        dead.clone(),
+        older.clone(),
+        held.clone(),
+        busy.clone(),
+    ]);
+    let take = |n: &str| {
+        let f = fs::File::create(lock(n)).unwrap();
+        f.lock().unwrap();
+        f
+    };
+
+    // A dead wrapper's empty slice, its lock file left behind.
+    fs::write(lock(&dead), "").unwrap();
+    start_user_slice(&dead);
+    // An empty slice with no lock file: an older wrapper's, which took none.
+    start_user_slice(&older);
+    // A live wrapper's, empty while its CMD hasn't started. Locked before it's made, as a wrapper
+    // does, so no other test's sweep stops it either.
+    let _held = take(&held);
+    start_user_slice(&held);
+    // A dead wrapper's slice with work still in it.
+    let busy_lock = take(&busy);
+    start_user_slice(&busy);
+    let mut occupant = Command::new("systemd-run")
+        .args(["--user", "--scope", "-q", &format!("--slice={busy}"), "--"])
+        .args(["sleep", "300"])
+        .env("DBUS_SESSION_BUS_ADDRESS", user_bus())
+        .spawn()
+        .unwrap();
+    until("the busy slice populated", || {
+        fs::read_to_string(user_cg.join(&busy).join("cgroup.events"))
+            .ok()?
+            .lines()
+            .any(|l| l == "populated 1")
+            .then_some(())
+    });
+    drop(busy_lock);
+    // A wrapper about to make its slice.
+    let _making = take(&making);
+    // A dead wrapper's lock file, its slice already stopped.
+    fs::write(lock(&stopped), "").unwrap();
+
+    let out = e
+        .nicely(&["--cpus", "1", "--", "true"])
+        .env("NICELY_CGROUP", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    for gone in [&dead, &older] {
+        assert!(!user_cg.join(gone).exists(), "{gone} wasn't stopped");
+    }
+    assert!(user_cg.join(&held).exists(), "a held slice was stopped");
+    assert!(
+        user_cg.join(&busy).exists(),
+        "a populated slice was stopped"
+    );
+    assert!(
+        occupant.try_wait().unwrap().is_none(),
+        "the busy slice's work was killed"
+    );
+    assert!(lock(&held).exists() && lock(&making).exists());
+    for gone in [&dead, &older, &busy, &stopped] {
+        assert!(!lock(gone).exists(), "{gone}'s lock file is left");
+    }
+    let _ = occupant.kill();
+    let _ = occupant.wait();
+    let _ = fs::remove_file(lock(&held));
+    let _ = fs::remove_file(lock(&making));
+}
+
+/// True once nothing has the FIFO at `p` open to read: no run, make or server can use it.
+fn unread(p: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(p)
+        .is_err_and(|e| e.raw_os_error() == Some(libc::ENXIO))
+}
+
+#[test]
+fn a_nicely_run_removes_fifos_runs_killed_while_queued_left_and_never_a_live_ones() {
+    use std::collections::HashSet;
+    use std::os::unix::fs::FileTypeExt;
+    let e = Env::new(
+        "run-sweep",
+        &["--pool", "1", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let holder = e.nicely(&["--cpus", "1", "--", &e.hold()]).spawn().unwrap();
+    until_listed(&e, "running", "hold");
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    let fifos = || -> HashSet<PathBuf> {
+        fs::read_dir(&rt)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| f.file_type().is_ok_and(|t| t.is_fifo()))
+            .map(|f| f.path())
+            .collect()
+    };
+    let run = |cmd: &str| {
+        e.nicely(&["run", "-n", "1", "--", "sh", "-c", cmd])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // Waits for the FIFO a run just started makes: one not among `before`.
+    let made = |before: &HashSet<PathBuf>| {
+        until("a run's FIFO", || {
+            fifos().difference(before).next().cloned()
+        })
+    };
+
+    // Both wait on the pool: one stays, the other is killed while it waits.
+    let live = run("true");
+    let live_fifo = made(&HashSet::new());
+    let mut killed = run("touch killed-ran");
+    let killed_fifo = made(&HashSet::from([live_fifo.clone()]));
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    assert!(killed_fifo.exists(), "a killed run leaves its FIFO behind");
+    // Once the server sees the run gone, it lets go of the FIFO.
+    until("the server to close the killed run's FIFO", || {
+        unread(&killed_fifo).then_some(())
+    });
+
+    // The next run sweeps before it makes its own FIFO.
+    let next = run("true");
+    made(&HashSet::from([live_fifo.clone(), killed_fifo.clone()]));
+    assert!(!killed_fifo.exists(), "the killed run's FIFO is left");
+    assert!(live_fifo.exists(), "a live run's FIFO was removed");
+
+    e.go("go");
+    assert!(finish(holder).success());
+    assert!(finish(live).success(), "the live run lost its FIFO");
+    assert!(finish(next).success());
+    assert!(!e.dir.join("killed-ran").exists(), "the killed run ran");
+    let left: Vec<_> = fs::read_dir(&rt)
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .collect();
+    assert!(left.is_empty(), "left in the runtime directory: {left:?}");
+}
+
 #[test]
 fn container_mem_without_container_budget_folds_into_host_reservation_and_sets_cmem_container_args()
 {

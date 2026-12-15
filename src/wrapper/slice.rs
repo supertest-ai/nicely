@@ -228,6 +228,27 @@ mod tests {
     }
 
     #[test]
+    fn a_free_lock_is_taken_at_once_and_a_held_one_is_left_to_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nicely/nicely_1.slice.lock");
+        let held = LifetimeLock::take(&path).unwrap();
+        assert!(LifetimeLock::try_take(&path).unwrap().is_none());
+        assert!(path.exists(), "the holder's lock file stays");
+        drop(held);
+        // Free, whether its file is left behind (a holder that died) or never made.
+        std::fs::write(&path, "").unwrap();
+        for _ in 0..2 {
+            let got = LifetimeLock::try_take(&path).unwrap().expect("a free lock");
+            assert!(matches!(
+                File::open(&path).unwrap().try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            drop(got);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
     fn opening_the_gate_never_waits_on_the_launcher() {
         let gate = Gate::new().unwrap();
         // A launcher that holds its end but never runs on (stopped, say).

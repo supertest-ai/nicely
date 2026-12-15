@@ -10,7 +10,8 @@
 # It checks that an orphan alice's task leaves behind is killed through her slice's kill handle
 # after her wrapper is SIGKILLed (the server can neither signal her processes nor reach her bus),
 # and that bob's queued task gets the CPUs only once her slice is empty; and that bob's lease,
-# started under alice's task, is charged to the pool rather than borrowing her task's slots.
+# started under alice's task, is charged to the pool rather than borrowing her task's slots; and
+# that each user's wrapper sweeps their own empty slices, never another user's.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "two_users.sh: run as root on a throwaway host" >&2; exit 64; }
@@ -134,7 +135,28 @@ lease_across_uids() {
 	echo "two_users.sh: ok: a lease across uids is charged to the pool, not lent by another user's task"
 }
 
+sweep_own_slices_only() {
+	local uid_b; uid_b=$(id -u bob)
+	# bob's empty task slice that no wrapper holds, named above any pid.
+	local name=nicely_999999999.slice
+	local dir=/sys/fs/cgroup/user.slice/user-$uid_b.slice/user@$uid_b.service/$name
+	as_user bob env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid_b/bus" sh -c "
+		busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+			org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' $name fail 0 0 >/dev/null &&
+		systemctl --user start $name" || fail "bob's empty slice couldn't be made"
+	test -d "$dir" || fail "bob's empty slice isn't there"
+	# alice's wrapper sweeps her own slices only.
+	as_user alice "$N" --cpus 1 --key 2u-sweep-alice -- true 2>"$T/alice.err" ||
+		fail "alice's task failed: $(cat "$T/alice.err")"
+	test -d "$dir" || fail "alice's wrapper stopped bob's slice"
+	as_user bob "$N" --cpus 1 --key 2u-sweep-bob -- true 2>"$T/bob.err" ||
+		fail "bob's task failed: $(cat "$T/bob.err")"
+	test ! -d "$dir" || fail "bob's wrapper left an empty slice of bob's"
+	echo "two_users.sh: ok: each user's wrapper sweeps their own empty slices, never another's"
+}
+
 setup
 serve
 orphan_kill_across_uids
 lease_across_uids
+sweep_own_slices_only
