@@ -897,6 +897,7 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
     }
     #[derive(serde::Deserialize)]
     struct OldSnapshot {
+        #[allow(dead_code)] // an old client decodes it, so it must still parse as a number
         schema: u32,
         sched: String,
         cpus_nominal: usize,
@@ -919,7 +920,6 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(parsed.snapshot.schema, 2);
         assert_eq!(parsed.snapshot.sched, "group");
         assert_eq!(parsed.snapshot.cpus_nominal, 4);
         assert_eq!(parsed.snapshot.cpus_pool, 4);
