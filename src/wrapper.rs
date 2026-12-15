@@ -240,11 +240,8 @@ pub mod labels {
         if host.rsplit('@').next().is_none_or(str::is_empty) {
             return None;
         }
-        let path = path.trim_matches('/');
-        let repo = path
-            .strip_suffix(".git")
-            .unwrap_or(path)
-            .to_ascii_lowercase();
+        let path = path.trim_matches('/').to_ascii_lowercase();
+        let repo = path.strip_suffix(".git").unwrap_or(&path).to_string();
         crate::engine::wire::is_valid_repo(&repo).then_some(repo)
     }
 
