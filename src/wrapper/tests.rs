@@ -3391,3 +3391,59 @@ fn a_kept_fit_books_at_least_the_real_peak_past_the_widths_it_was_built_from() {
         "w{w30} booked {booked} < real peak {peak}"
     );
 }
+
+/// `platform-backend:test-integration-api` on build-02 (`--cpus 1..32`, undeclared): mostly w1,
+/// one w29 run, then a w3 run, as width, peak MB, duration ms and failed.
+const INTEGRATION_API_B02: &[(usize, u64, u64, bool)] = &[
+    (1, 2_961, 382_521, false),
+    (1, 3_456, 261_961, false),
+    (1, 4_047, 393_836, false),
+    (1, 2_368, 321_364, true),
+    (1, 4_344, 252_857, false),
+    (1, 4_008, 373_572, false),
+    (1, 3_699, 306_749, false),
+    (1, 3_199, 293_738, false),
+    (1, 3_455, 417_211, false),
+    (1, 3_718, 406_801, false),
+    (1, 2_880, 443_520, false),
+    (1, 3_342, 373_492, false),
+    (1, 3_572, 421_717, false),
+    (1, 4_424, 297_556, false),
+    (1, 897, 146_259, true),
+    (1, 3_943, 425_635, false),
+    (1, 2_973, 398_883, false),
+    (1, 3_488, 525_493, false),
+    (29, 13_768, 89_324, false),
+    (1, 3_853, 245_380, false),
+    (1, 0, 0, true),
+    (1, 2_903, 280_520, false),
+    (1, 3_968, 293_806, false),
+    (1, 4_196, 273_090, false),
+    (3, 4_855, 160_497, false),
+];
+
+#[test]
+fn a_wider_kept_fit_wins_over_a_narrower_ring_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mem/integration-api");
+    for &r in INTEGRATION_API_B02 {
+        history::record_to(&file, test_unit_run(r));
+    }
+    // Narrow runs age the w29 run out; the w1 and w3 runs left still span 2x on their own.
+    for _ in 0..4 {
+        history::record_to(&file, test_unit_run((1, 3_500, 330_000, false)));
+    }
+    let ring = history::load_from(&file);
+    assert!(ring.iter().all(|r| r.workers <= 3), "{ring:?}");
+    assert!(ring.iter().any(|r| r.workers == 3));
+
+    let want = sized_from_file(&file);
+    let (w29, peak, _, _) = INTEGRATION_API_B02[18];
+    let booked = pool::mem_for(&want, w29);
+    assert!(booked as u64 >= peak, "w{w29} booked {booked} < real peak {peak}");
+    // Every run the ring still holds is booked at its own peak with headroom.
+    for r in history::load_from(&file).iter().filter(|r| r.mb > 0) {
+        let need = (r.mb as f64 * history::HEADROOM).ceil() as usize;
+        assert!(pool::mem_for(&want, r.workers) >= need, "{r:?}: {want:?}");
+    }
+}
