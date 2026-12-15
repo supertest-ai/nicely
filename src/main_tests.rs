@@ -459,12 +459,23 @@ fn a_background_qos_process_counts_as_yielding() {
 
 #[test]
 fn cpu_counts_a_lease_tree_including_reaped_children() {
-    let out = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (go, out) = (dir.join("go"), dir.join("out"));
+    assert!(
+        Command::new("mkfifo")
+            .args([&go, &out])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The shell blocks on `go` around a fixed amount of work in a child it reaps, so both samples
+    // see the tree at rest and the CPU measured doesn't depend on how loaded the machine is.
     let script = format!(
-        "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y 2>/dev/null; times > {o}.tmp; mv {o}.tmp {o}; \
-         while [ ! -e {o}.go ] && kill -0 {me} 2>/dev/null; do sleep 0.02; done",
-        o = out.display(),
-        me = std::process::id()
+        "read _ < {go}; (i=0; while [ $i -lt 500000 ]; do i=$((i+1)); done); times > {out}; read _ < {go}",
+        go = go.display(),
+        out = out.display(),
     );
     let mut child = Command::new("sh")
         .args(["-c", &script])
@@ -472,19 +483,20 @@ fn cpu_counts_a_lease_tree_including_reaped_children() {
         .spawn()
         .unwrap();
     let root = child.id() as i32;
+    // Opening a FIFO to write returns once the shell has opened it to read: the shell is waiting
+    // until the writer is dropped.
+    let blocked = || std::fs::OpenOptions::new().write(true).open(&go).unwrap();
+    let held = blocked();
     let a = cpu_sample(&[root]);
-    let t = Instant::now();
-    while !out.exists() {
-        assert!(
-            t.elapsed() < Duration::from_secs(30),
-            "hang guard: no times"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    drop(held);
+    let times = std::fs::read_to_string(&out).unwrap();
+    let held = blocked();
     let b = cpu_sample(&[root]);
+    drop(held);
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
     let ours = b.trees[&root].0 - a.trees.get(&root).map_or(0.0, |t| t.0);
-    let secs: f64 = std::fs::read_to_string(&out)
-        .unwrap()
+    let secs: f64 = times
         .lines()
         .last()
         .unwrap()
@@ -503,10 +515,6 @@ fn cpu_counts_a_lease_tree_including_reaped_children() {
         "busy {} < tree {ours}",
         b.busy - a.busy
     );
-    std::fs::write(out.with_extension("go"), "").unwrap();
-    child.wait().unwrap();
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(out.with_extension("go"));
 }
 
 // ---------------- Lease & Unified Queue tests ----------------
