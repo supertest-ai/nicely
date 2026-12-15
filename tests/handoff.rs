@@ -413,6 +413,9 @@ fn nicely_run_leaves_no_marker_for_a_server_binary_whose_run_predates_handing_of
     // An older `run` would leave it for its command, whose wrappers would take it for their own.
     e.pretend("version", "0.1.0");
     assert_eq!(run(), "unset");
+    // 0.10.1 was released from a branch without the hand-off, so its `run` doesn't hand off either.
+    e.pretend("version", "0.10.1");
+    assert_eq!(run(), "unset");
 }
 
 #[test]

@@ -10283,3 +10283,29 @@ fn a_task_without_a_kill_handle_closes_as_before() {
     assert!(slice_kills(&closed).is_empty());
     assert!(task_granted(&closed, ConnId(2)));
 }
+
+#[test]
+fn a_req_without_its_protocol_is_refused_naming_the_minimum_nicely_run() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let frame =
+        crate::engine::wire::parse_client_line("REQ 1 gate", crate::identity::PROTOCOL, |_, _| {
+            unreachable!("an old client is refused before its request is observed")
+        });
+    let effects = request(&mut s, &mut seq, ConnId(1), None, frame);
+    let min = crate::identity::RUN_MIN_CLIENT_VERSION;
+    let refusal = effects.iter().find_map(|ef| match ef {
+        Effect::Send {
+            conn: ConnId(1),
+            frame,
+        } => Some(frame.to_wire()),
+        _ => None,
+    });
+    assert!(
+        refusal
+            .as_deref()
+            .is_some_and(|w| w.starts_with("ERR protocol")
+                && w.contains(&format!("use nicely {min} or later"))),
+        "expected a refusal naming nicely {min}, got {effects:?}"
+    );
+}
