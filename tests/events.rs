@@ -528,6 +528,8 @@ raise SystemExit(7)
         } else if line == "DONE" {
             done = true;
             order.push("DONE");
+        } else if line == "CMD_ENDED" {
+            order.push("CMD_ENDED");
         } else if let Some(ms) = line.strip_prefix("CPU ") {
             cpu = ms.parse::<u64>().ok();
             order.push("CPU");
@@ -551,7 +553,8 @@ raise SystemExit(7)
     assert_eq!((frames, relayed, done, exit), (6, 3, true, Some(7)));
     assert!(cpu.is_some(), "the wrapper reports its task's CPU time");
     assert!(peak_mc.is_some(), "the wrapper reports its task's peak_mc");
-    assert_eq!(order, vec!["DONE", "CPU", "PEAK_MC", "EXIT"]);
+    // CMD_ENDED goes up as soon as the command ends, ahead of everything the wrapper does after.
+    assert_eq!(order, vec!["DONE", "CMD_ENDED", "CPU", "PEAK_MC", "EXIT"]);
 }
 
 #[test]
