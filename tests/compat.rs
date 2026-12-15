@@ -863,7 +863,7 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !sock.exists() || TcpStream::connect(addr).is_err() {
+    while UnixStream::connect(&sock).is_err() || TcpStream::connect(addr).is_err() {
         assert!(
             Instant::now() < deadline,
             "timed out waiting for new server"
@@ -980,10 +980,10 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         .unwrap();
 
     let wait_sock = Instant::now();
-    while !sock.exists() {
+    while UnixStream::connect(&sock).is_err() {
         assert!(
             wait_sock.elapsed() < Duration::from_secs(10),
-            "server {server_bin:?} never bound socket {}",
+            "server {server_bin:?} never listened on socket {}",
             sock.display()
         );
         sleep(Duration::from_millis(20));
