@@ -246,6 +246,27 @@ pub(crate) fn process_usage(
         .collect()
 }
 
+/// macOS: the largest phys_footprint high-water mark (KB) of any of `pids`, so a peak between two
+/// samples still counts. One process's peak is a floor under the tree's, so it never over-reports.
+/// (A process that lives less than a sample interval is still missed, unless it is CMD itself:
+/// `supervise` reads that one as it exits.)
+#[cfg(target_os = "macos")]
+pub(crate) fn largest_peak_kb(pids: &[i32]) -> u64 {
+    pids.iter()
+        .filter_map(|&p| {
+            let mut ru: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+            (unsafe { libc::proc_pid_rusage(p, libc::RUSAGE_INFO_V4, (&raw mut ru).cast()) } == 0)
+                .then_some(ru.ri_lifetime_max_phys_footprint >> 10)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn largest_peak_kb(_: &[i32]) -> u64 {
+    0
+}
+
 /// Reads the `ProcKey { pid, start_time }` for a single PID (if alive and readable).
 #[allow(deprecated)]
 pub fn proc_key_of(pid: i32) -> Option<ProcKey> {

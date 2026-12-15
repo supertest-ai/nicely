@@ -45,7 +45,7 @@ fn a_processs_own_peak_outlasts_the_memory_it_freed() {
     }
     let pid = child.id() as i32;
     let (now_kb, _, _) = task_usage(pid, true);
-    let own = largest_peak_kb(&[pid]);
+    let own = crate::runtime::sampler::largest_peak_kb(&[pid]);
     let _ = std::fs::remove_file(&d);
     child.wait().unwrap();
     assert!(now_kb >> 10 < 100, "footprint now {} MB", now_kb >> 10);

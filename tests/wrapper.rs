@@ -2871,8 +2871,10 @@ fn non_sliced_run_with_folded_container_mem_keeps_full_client_peak_in_history() 
         &["--pool", "4", "--mem-budget", "2000", "--reserve", "0"],
     );
     let client_mb = 80u32;
+    // Allocates and exits at once, between two of the wrapper's samples: the recorded peak must
+    // not depend on a sample landing while the client holds its memory.
     let script = format!(
-        "python3 -c \"import os, time; b = bytearray({client_mb} << 20); b[::4096] = b'x' * len(b[::4096]); open('ready', 'w').close()\nwhile not os.path.exists('go-1') and os.path.exists('hold'): time.sleep(0.02)\""
+        "exec python3 -c \"b = bytearray({client_mb} << 20); b[::4096] = b'x' * len(b[::4096])\""
     );
     let first = e
         .nicely(&[
@@ -2889,15 +2891,6 @@ fn non_sliced_run_with_folded_container_mem_keeps_full_client_peak_in_history() 
         ])
         .spawn()
         .unwrap();
-    wait_for(&e.dir.join("ready"));
-    // Wait until the sampler observes the client allocation (macOS reads live processes).
-    until("cmem-client-peak's peak in status", || {
-        let t = until_listed(&e, "running", "cmem-client-peak");
-        (t["peak_mb"].as_u64()? >= u64::from(client_mb) * 8 / 10).then_some(())
-    });
-    // Give the wrapper's own 200 ms sampler a tick to observe the peak too.
-    sleep(Duration::from_millis(300));
-    e.go("go-1");
     assert!(finish(first).success());
 
     let line = history(&e, "cmem-client-peak").pop().unwrap();
