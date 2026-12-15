@@ -964,6 +964,9 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     assert!(reply.starts_with("GRANT "));
 
     let mut slow = connect();
+    // The server sends a queued task's wait update on its next 1 s tick, however late load makes
+    // that, so wait for it without a deadline.
+    slow.set_read_timeout(None).unwrap();
     // The wait update includes the head's task label. Make it larger than a socket buffer.
     let label = "x".repeat(1024 * 1024);
     writeln!(
