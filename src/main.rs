@@ -433,7 +433,7 @@ pub(crate) fn parse_grant_line(line: &str) -> Option<(usize, String)> {
 /// Sends REQ and blocks until GRANT. Returns (stream, granted, fifo path).
 fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
     let mut s = connect();
-    writeln!(s, "REQ {n} {class}").unwrap();
+    writeln!(s, "REQ {n} {class} proto={}", identity::PROTOCOL).unwrap();
     let mut line = String::new();
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut line)
@@ -628,7 +628,12 @@ fn attach_jobserver(c: &mut Command, path: &Path) -> io::Result<(File, File)> {
 }
 
 fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
-    let mut clear_stale_parent = false;
+    // The hand-off markers are for this process alone, not for the command. (No threads yet.)
+    let handed = std::env::var_os("NICELY_HANDOFF").map(|v| v.to_string_lossy().into_owned());
+    unsafe {
+        std::env::remove_var("NICELY_HANDOFF");
+        crate::supervise::take_handoff_no_job_control();
+    }
     if let Some(parent_os) = std::env::var_os("NICELY_PARENT") {
         let parent_path = PathBuf::from(&parent_os);
         let expected_start = std::env::var("NICELY_PARENT_START")
@@ -683,7 +688,16 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
             "nicely: no task serves NICELY_PARENT={}: asking the server instead",
             parent_path.display()
         );
-        clear_stale_parent = true;
+        // Neither the command nor a binary this request is handed to sees it. (No threads yet.)
+        unsafe {
+            std::env::remove_var("NICELY_PARENT");
+            std::env::remove_var("NICELY_PARENT_START");
+        }
+    }
+
+    // The running server's own binary takes every request it serves (ADR 0002 §12).
+    if let Some(id) = wrapper::server_to_hand_to(&sock_path(), handed.as_deref()) {
+        return wrapper::exec_server_binary(&id);
     }
 
     let t0 = Instant::now();
@@ -697,10 +711,6 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
     let fifo_path = PathBuf::from(&path);
     let mut c = Command::new(&cmd[0]);
     c.args(&cmd[1..]).env("NICELY_GRANTED", granted.to_string());
-    if clear_stale_parent {
-        c.env_remove("NICELY_PARENT")
-            .env_remove("NICELY_PARENT_START");
-    }
     let _fds = match attach_jobserver(&mut c, &fifo_path) {
         Ok(fds) => Some(fds),
         Err(_) => {

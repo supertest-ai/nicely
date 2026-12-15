@@ -296,7 +296,10 @@ fn nicely_run_hands_its_request_to_the_servers_own_binary() {
     e.serve(&other);
     let out = ok(&run_show(&e, Path::new(NICELY)).output().unwrap());
     let (marker, parent) = out.split_once('\n').unwrap();
-    assert_eq!(marker, "unset|", "the marker isn't left for the command: {out}");
+    assert_eq!(
+        marker, "unset|",
+        "the marker isn't left for the command: {out}"
+    );
     assert!(
         parent.contains(&*other.display().to_string()) && parent.contains(" run -n 1 -- sh"),
         "the server's binary ran `nicely run` with our arguments: {out}"
@@ -308,16 +311,25 @@ fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
     let mut e = Env::new("rehand");
     let other = e.other.clone();
     e.serve(&other);
-    let version = e.identity().unwrap()["version"].as_str().unwrap().to_string();
+    let version = e.identity().unwrap()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let parent = |out: &str| out.split_once('\n').unwrap().1.to_string();
     let ran_other = |out: &str| parent(out).contains(&*other.display().to_string());
+    // Our arguments, a grant of either width (an earlier request's lease may not be back yet), and
+    // no marker left for the command.
+    let governed = |out: &str| {
+        let args = out.split_once('\n').unwrap().0;
+        args.starts_with("a b||") && args.ends_with("|unset|")
+    };
     // Handed off to a server of another version, which this one has since replaced: rediscover it.
     let replaced = format!("{version}-replaced");
     let wrapper = ok(&show(&e, Path::new(NICELY))
         .env("NICELY_HANDOFF", &replaced)
         .output()
         .unwrap());
-    assert!(wrapper.starts_with("a b||2|unset|"), "{wrapper}");
+    assert!(governed(&wrapper), "{wrapper}");
     assert!(ran_other(&wrapper), "the wrapper hands on: {wrapper}");
     let run = ok(&run_show(&e, Path::new(NICELY))
         .env("NICELY_HANDOFF", &replaced)
@@ -331,8 +343,11 @@ fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
             .env("NICELY_HANDOFF", marker)
             .output()
             .unwrap());
-        assert!(wrapper.starts_with("a b||2|unset|"), "{wrapper}");
-        assert!(!ran_other(&wrapper), "{marker}: the wrapper stays: {wrapper}");
+        assert!(governed(&wrapper), "{wrapper}");
+        assert!(
+            !ran_other(&wrapper),
+            "{marker}: the wrapper stays: {wrapper}"
+        );
         let run = ok(&run_show(&e, Path::new(NICELY))
             .env("NICELY_HANDOFF", marker)
             .output()
@@ -358,7 +373,10 @@ fn nicely_run_refuses_a_server_binary_that_fails_verification() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(70), "{err}");
     assert!(!e.dir.join("ran").exists(), "the command must not run");
-    assert!(!e.dir.join("fake-ran").exists(), "the unverified binary must not run");
+    assert!(
+        !e.dir.join("fake-ran").exists(),
+        "the unverified binary must not run"
+    );
     assert!(
         err.contains(&*fake.display().to_string()) && err.contains(&e.server_pid().to_string()),
         "names the binary and the server: {err}"
@@ -496,7 +514,10 @@ fn status_and_top_handoff_respect_version_and_protocol() {
     );
     e.pretend("exe", &fake.display().to_string());
     // The marker a hand-off leaves names the version of the server it handed off to.
-    let version = e.identity().unwrap()["version"].as_str().unwrap().to_string();
+    let version = e.identity().unwrap()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
     for args in [
         &["status"][..],
         &["status", "--json"],
@@ -1207,8 +1228,11 @@ fn a_wrapper_inside_a_nicely_run_lease_on_a_busy_old_server_refuses_instead_of_d
         inner_err.display(),
         inner_rc.display()
     );
+    // The outer `nicely run` is the server's own binary, already handed off to this server: it
+    // stays, and only the inner wrapper meets the spy.
     let outer = e
         .nicely(&other, &["run", "-n", "1", "--", "sh", "-c", &cmd])
+        .env("NICELY_HANDOFF", "0.8.13")
         .output()
         .unwrap();
     assert!(
@@ -1431,7 +1455,7 @@ fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probi
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "handed-off");
     assert_eq!(
         fs::read_to_string(&handoff_log).unwrap().trim(),
-        "1|--cpus 1 -- echo hi"
+        "0.1.0|--cpus 1 -- echo hi"
     );
 
     // Compatible hand-off to a pre-0.2.0 server skips the SHUTDOWN_IF_IDLE probe completely.

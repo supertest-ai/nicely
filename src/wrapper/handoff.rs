@@ -311,6 +311,28 @@ pub(super) fn hand_off(
     }
 }
 
+/// The `NICELY_HANDOFF` value a hand-off leaves for the binary it runs: the version of the server
+/// it handed off to, so that binary can tell whether the server has changed since. Binaries before
+/// ADR 0002 step 2 leave `1`, and so does a server whose version doesn't parse.
+fn handoff_marker(id: &crate::identity::Identity) -> &str {
+    if crate::identity::parse_version(&id.version).is_some() {
+        &id.version
+    } else {
+        "1"
+    }
+}
+
+/// The server whose binary should take this request: another executable serving `sock`. A
+/// request already handed off (`handed`, its `NICELY_HANDOFF` value) goes on only when the server
+/// has changed version since (ADR 0002 §12); a marker naming no version never hands on.
+pub fn server_to_hand_to(sock: &Path, handed: Option<&str>) -> Option<crate::identity::Identity> {
+    let id = other_server(sock)?;
+    match handed {
+        None => Some(id),
+        Some(v) => (crate::identity::parse_version(v).is_some() && v != id.version).then_some(id),
+    }
+}
+
 /// The live server on `sock`, if it runs another executable than this one.
 pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     if !sock.exists() {
@@ -323,7 +345,8 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
     (Path::new(&id.exe) != me).then_some(id)
 }
 
-/// Runs the current request using the server's binary, with `NICELY_HANDOFF=1` set.
+/// Runs the current request using the server's binary, with `NICELY_HANDOFF` set to the server's
+/// version (see `handoff_marker`).
 ///
 /// When `id` includes the server's loaded executable `(exe_dev, exe_ino)` from the per-socket
 /// identity file, the binary is verified before any of its code runs. On Linux, the wrapper opens
@@ -350,7 +373,7 @@ pub fn exec_server_binary(id: &crate::identity::Identity) -> i32 {
     }
     let mut c = Command::new(&id.exe);
     c.args(std::env::args_os().skip(1))
-        .env("NICELY_HANDOFF", "1");
+        .env("NICELY_HANDOFF", handoff_marker(id));
     if let Some((k, v)) = requeue_env() {
         c.env(k, v);
     }
@@ -402,7 +425,7 @@ fn verified_handoff(
             env_c.push(cs);
         }
     }
-    env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    env_c.push(CString::new(format!("NICELY_HANDOFF={}", handoff_marker(id))).unwrap());
     if let Some((k, v)) = requeue_env() {
         env_c.push(CString::new(format!("{k}={v}")).unwrap());
     }
@@ -456,7 +479,7 @@ fn verified_handoff(
             env_c.push(cs);
         }
     }
-    env_c.push(CString::new("NICELY_HANDOFF=1").unwrap());
+    env_c.push(CString::new(format!("NICELY_HANDOFF={}", handoff_marker(id))).unwrap());
     if let Some((k, v)) = requeue_env() {
         env_c.push(CString::new(format!("{k}={v}")).unwrap());
     }

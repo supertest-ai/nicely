@@ -890,10 +890,16 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
     };
 
     // 1. Old client sending a minimal legacy WANT (no task_id=, no unmeasured=, no cmem=) gets GRANT.
+    // It says the server's protocol: a client of another one hands off to the server's binary.
     {
         let mut s = UnixStream::connect(&sock).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        writeln!(s, "WANT 1 2 0 0 gate 1000 g-old r-old old:task").unwrap();
+        writeln!(
+            s,
+            "WANT 1 2 0 0 gate 1000 g-old r-old old:task proto={}",
+            proto(&sock)
+        )
+        .unwrap();
         let mut reader = BufReader::new(s.try_clone().unwrap());
         let mut grant = String::new();
         reader.read_line(&mut grant).unwrap();

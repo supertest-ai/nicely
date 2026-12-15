@@ -935,7 +935,12 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     };
 
     let mut holder = BufReader::new(connect());
-    writeln!(holder.get_mut(), "WANT 1 1 0 0 gate").unwrap();
+    writeln!(
+        holder.get_mut(),
+        "WANT 1 1 0 0 gate 0 g proto={}",
+        e.proto()
+    )
+    .unwrap();
     let mut reply = String::new();
     holder.read_line(&mut reply).unwrap();
     assert!(reply.starts_with("GRANT "));
@@ -943,7 +948,12 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     let mut slow = connect();
     // The wait update includes the head's task label. Make it larger than a socket buffer.
     let label = "x".repeat(1024 * 1024);
-    writeln!(slow, "WANT 1 1 0 0 gate 0 g task={label} wait=1").unwrap();
+    writeln!(
+        slow,
+        "WANT 1 1 0 0 gate 0 g task={label} wait=1 proto={}",
+        e.proto()
+    )
+    .unwrap();
     slow.read_exact(&mut [0])
         .expect("server started sending the wait update");
 
