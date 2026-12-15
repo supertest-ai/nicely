@@ -12,8 +12,11 @@ use std::sync::{Condvar, Mutex};
 /// Where `slice`'s lifetime lock lives: the user's own runtime directory, beside the bus, so the
 /// user's sweep finds it from any pid namespace and whatever a caller's `XDG_RUNTIME_DIR` says.
 pub(super) fn lock_path(slice: &str) -> PathBuf {
+    lock_dir().join(format!("{slice}.lock"))
+}
+
+fn lock_dir() -> PathBuf {
     PathBuf::from(format!("/run/user/{}/nicely", unsafe { libc::getuid() }))
-        .join(format!("{slice}.lock"))
 }
 
 /// An exclusive `flock` on a slice's lock file, held from before the slice is made until it is
@@ -284,8 +287,15 @@ fn parse_slice_pid(name: &str) -> Option<i32> {
 /// At server start: stops this user's task slices whose wrapper is gone (a SIGKILLed wrapper can't
 /// stop its own), and everything still running in them, as the wrapper would have.
 pub(crate) fn sweep_stale_slices() {
+    sweep_slices(Path::new("/sys/fs/cgroup"), &lock_dir(), |n| {
+        super::stop_slice(n);
+    });
+}
+
+/// `sweep_stale_slices` over the cgroup tree at `cgroup_root`, with slice locks in `_locks`.
+pub(super) fn sweep_slices(cgroup_root: &Path, _locks: &Path, stop: impl Fn(&str)) {
     let uid = unsafe { libc::getuid() };
-    let slice = crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, 0);
+    let slice = crate::runtime::sampler::task_slice_dir(cgroup_root, uid, 0);
     let Some(dir) = slice.parent() else {
         return;
     };
@@ -306,9 +316,7 @@ pub(crate) fn sweep_stale_slices() {
             &dir.join(name),
             name,
             || !wrapper(pid),
-            |n| {
-                super::stop_slice(n);
-            },
+            &stop,
         );
     }
 }
