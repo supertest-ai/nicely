@@ -4694,6 +4694,35 @@ fn a_killed_wrappers_escaped_orphan_dies_with_its_slice_before_its_charge_goes()
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_wrapper_that_cannot_make_its_launch_gate_never_starts_the_command() {
+    let e = Env::new("kh-gate", &["--pool", "2", "--mem-budget", "4000"]);
+    let out = e
+        .nicely(&["--cpus", "2", "--key", "kh-gate", "--", "touch", "ran"])
+        .env("NICELY_CGROUP", "1")
+        .env("NICELY_TEST_GATE_FAIL", "1")
+        .current_dir(&e.dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{err}");
+    assert!(!e.dir.join("ran").exists(), "the command started: {err}");
+    // Its stopped slice gives its charge back: the whole pool is granted again.
+    let next = e
+        .nicely(&["--cpus", "2", "--key", "kh-next", "--", "touch", "next"])
+        .env("NICELY_CGROUP", "1")
+        .current_dir(&e.dir)
+        .output()
+        .unwrap();
+    assert!(
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
+    );
+    assert!(e.dir.join("next").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_queued_wrapper_whose_binary_is_replaced_still_starts_its_command() {
     // The server and B run from an installed nicely that an upgrade replaces while B waits.
     let bin = tempfile::tempdir().unwrap();

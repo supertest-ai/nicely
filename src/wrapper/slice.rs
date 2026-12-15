@@ -80,6 +80,11 @@ pub(super) struct Gate {
 
 impl Gate {
     pub(super) fn new() -> io::Result<Gate> {
+        // Debug builds only: lets an e2e test see what the wrapper does without a gate.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("NICELY_TEST_GATE_FAIL").is_some() {
+            return Err(io::Error::other("NICELY_TEST_GATE_FAIL"));
+        }
         let (ours, theirs) = UnixStream::pair()?;
         Ok(Gate { ours, theirs })
     }

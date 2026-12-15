@@ -161,7 +161,8 @@ have opened itself. The server can reach only what each user handed it.
 - **Launch gate:** the command enters its scope through a small launcher. The launcher waits on a
   pipe from the wrapper, and aborts if the pipe reaches EOF. So a wrapper that dies between
   registering and launching can't leave a command starting later in a slice that has already been
-  killed.
+  killed. A wrapper that can't make the gate stops its slice and exits without starting the
+  command.
 - **Killing:** whenever the socket reaches EOF while the validated slice is populated, the server
   writes `1`. That includes EOF after `DONE`, which catches leftover containers. The kernel then
   SIGKILLs everything in the slice. That includes children that escaped the process group, and rootless
