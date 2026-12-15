@@ -1,5 +1,5 @@
 //! A task slice's lifetime lock and launch gate (ADR 0002 §4, §5).
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -7,12 +7,16 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
+use std::sync::{Condvar, Mutex};
 
 /// Where `slice`'s lifetime lock lives: the user's own runtime directory, beside the bus, so the
 /// user's sweep finds it from any pid namespace and whatever a caller's `XDG_RUNTIME_DIR` says.
 pub(super) fn lock_path(slice: &str) -> PathBuf {
+    lock_dir().join(format!("{slice}.lock"))
+}
+
+fn lock_dir() -> PathBuf {
     PathBuf::from(format!("/run/user/{}/nicely", unsafe { libc::getuid() }))
-        .join(format!("{slice}.lock"))
 }
 
 /// An exclusive `flock` on a slice's lock file, held from before the slice is made until it is
@@ -42,6 +46,17 @@ impl SliceLock {
             if let Some(lock) = Self::lock_if_current(file, path)? {
                 return Ok(lock);
             }
+        }
+    }
+
+    /// Takes the lock at `path` only if no one holds it: `Ok(None)` when someone does, or the file
+    /// was replaced meanwhile.
+    pub(super) fn try_take(path: &Path) -> io::Result<Option<SliceLock>> {
+        let file = File::options().read(true).write(true).open(path)?;
+        match file.try_lock() {
+            Ok(()) => Self::lock_if_current(file, path),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
         }
     }
 
@@ -180,9 +195,232 @@ pub(crate) fn launch(args: &[String]) -> ! {
     exit(127)
 }
 
+struct SliceReapGuard(i32);
+
+fn slice_reap_locks() -> &'static (Mutex<std::collections::HashSet<i32>>, Condvar) {
+    static LOCKS: std::sync::OnceLock<(Mutex<std::collections::HashSet<i32>>, Condvar)> =
+        std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| (Mutex::new(std::collections::HashSet::new()), Condvar::new()))
+}
+
+/// Serializes in-process slice reaps (`sweep_stale_slices` and `reap_task_slice`) per wrapper PID
+/// without blocking unrelated slices.
+fn lock_slice_reap(pid: i32) -> SliceReapGuard {
+    let (lock, cv) = slice_reap_locks();
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !active.insert(pid) {
+        active = cv.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    SliceReapGuard(pid)
+}
+
+impl Drop for SliceReapGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = slice_reap_locks();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.0);
+        cv.notify_all();
+    }
+}
+
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+/// True when `expected.pid` is currently held by a process with a different `start_time` (the PID
+/// was recycled). `None` (exited and reaped) and a matching `start_time` (still an unreaped zombie
+/// or closing) are not reused.
+pub(super) fn pid_reused(
+    expected: crate::engine::types::ProcKey,
+    lookup: impl FnOnce(i32) -> Option<crate::engine::types::ProcKey>,
+) -> bool {
+    lookup(expected.pid).is_some_and(|cur| cur.start_time != expected.start_time)
+}
+
+/// Kills and stops a task slice if it still exists, still has the same cgroup directory inode,
+/// and `still_stale()` still holds. Opens `cgroup.kill` before validating staleness so the write
+/// only targets the cgroup observed as stale, never a fresh slice recreated under a reused PID.
+/// Returns `true` if `stop` was invoked.
+pub(super) fn reap_slice_if(
+    slice_dir: &Path,
+    name: &str,
+    still_stale: impl Fn() -> bool,
+    stop: impl FnOnce(&str),
+) -> bool {
+    let Some(id_before) = dir_identity(slice_dir) else {
+        return false;
+    };
+    let kill_file = OpenOptions::new()
+        .write(true)
+        .open(slice_dir.join("cgroup.kill"))
+        .ok();
+    if !still_stale() || dir_identity(slice_dir) != Some(id_before) {
+        return false;
+    }
+    if let Some(mut f) = kill_file {
+        let _ = f.write_all(b"1");
+    }
+    if !still_stale() || dir_identity(slice_dir) != Some(id_before) {
+        return false;
+    }
+    stop(name);
+    true
+}
+
+/// Reaps the Linux task slice (`nicely_<pid>.slice`) left behind when a wrapper disconnects
+/// uncleanly. Validates the wrapper's `ProcKey` start time and cgroup directory inode so a
+/// recycled PID's live slice is never touched.
+pub(crate) fn reap_task_slice(peer: crate::engine::types::ProcKey) {
+    if peer.pid <= 0 {
+        return;
+    }
+    let _guard = lock_slice_reap(peer.pid);
+    let uid = unsafe { libc::getuid() };
+    let slice_dir =
+        crate::runtime::sampler::task_slice_dir(Path::new("/sys/fs/cgroup"), uid, peer.pid);
+    let name = format!("nicely_{}.slice", peer.pid);
+    let still_stale = || !pid_reused(peer, crate::runtime::sampler::proc_key_of);
+    reap_slice_if(&slice_dir, &name, still_stale, |n| {
+        super::stop_slice(n);
+    });
+}
+
+fn parse_slice_pid(name: &str) -> Option<i32> {
+    name.strip_prefix("nicely_")?
+        .strip_suffix(".slice")?
+        .parse::<i32>()
+        .ok()
+        .filter(|&pid| pid > 0)
+}
+
+/// At server start: stops this user's task slices whose wrapper is gone (a SIGKILLed wrapper can't
+/// stop its own), and everything still running in them, as the wrapper would have. A wrapper is
+/// gone when the sweep takes its slice's lock, held through the kill and the stop; the lock works
+/// from any pid namespace. With no lock file (a wrapper before 0.11), it is gone when its pid is
+/// no nicely process and every process in the slice is visible (`slice_tree_visible`): a server in
+/// another pid namespace sees no wrapper at all. Known limit of that fallback: a process from
+/// another namespace that joins between the last check and the `cgroup.kill` write (a few
+/// milliseconds) is killed with the rest.
+pub(crate) fn sweep_stale_slices() {
+    sweep_slices(Path::new("/sys/fs/cgroup"), &lock_dir(), |n| {
+        super::stop_slice(n);
+    });
+}
+
+/// `sweep_stale_slices` over the cgroup tree at `cgroup_root`, with slice locks in `locks`.
+pub(super) fn sweep_slices(cgroup_root: &Path, locks: &Path, stop: impl Fn(&str)) {
+    let uid = unsafe { libc::getuid() };
+    let slice = crate::runtime::sampler::task_slice_dir(cgroup_root, uid, 0);
+    let Some(dir) = slice.parent() else {
+        return;
+    };
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    // Any nicely process will do: a slice is created and stopped by its own wrapper.
+    let wrapper = |pid| crate::parent_and_name(pid).is_some_and(|(_, n)| n.starts_with("nicely"));
+    for name in &names {
+        let Some(pid) = parse_slice_pid(name) else {
+            continue;
+        };
+        let _guard = lock_slice_reap(pid);
+        // Held, or not takeable for any reason but a missing file: a wrapper may still own it.
+        let lock = match SliceLock::try_take(&locks.join(format!("{name}.lock"))) {
+            Ok(Some(lock)) => Some(lock),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            _ => continue,
+        };
+        let slice_dir = dir.join(name);
+        let gone = || lock.is_some() || !wrapper(pid) && slice_tree_visible(&slice_dir);
+        reap_slice_if(&slice_dir, name, gone, &stop);
+    }
+}
+
+/// Every `cgroup.procs` in the cgroup tree at `dir` reads and lists no `0`, the pid the kernel
+/// shows for a process outside the reader's pid namespace.
+fn slice_tree_visible(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("cgroup.procs")).is_ok_and(|p| !p.lines().any(|l| l == "0"))
+        && std::fs::read_dir(dir).is_ok_and(|es| {
+            es.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .all(|e| slice_tree_visible(&e.path()))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_stops_a_dead_wrappers_slice_by_its_free_lock_else_only_when_it_sees_everything() {
+        let root = tempfile::tempdir().unwrap();
+        let locks = tempfile::tempdir().unwrap();
+        let uid = unsafe { libc::getuid() };
+        let parent = crate::runtime::sampler::task_slice_dir(root.path(), uid, 0);
+        let parent = parent.parent().unwrap();
+        // Pids above any kernel's pid_max: no process has them, so every wrapper reads as gone.
+        let slice = |pid: i32, procs: Option<&str>| {
+            let d = parent.join(format!("nicely_{pid}.slice"));
+            std::fs::create_dir_all(&d).unwrap();
+            if let Some(p) = procs {
+                std::fs::write(d.join("cgroup.procs"), p).unwrap();
+            }
+            d
+        };
+        let lock = |pid: i32| locks.path().join(format!("nicely_{pid}.slice.lock"));
+        // No lock file: judged by what the sweep can see.
+        slice(2_000_000_001, Some(""));
+        slice(2_000_000_002, Some("2000000100\n2000000101\n"));
+        // A process outside our pid namespace shows as 0, here one level down.
+        let outer = slice(2_000_000_003, Some(""));
+        std::fs::create_dir(outer.join("task.scope")).unwrap();
+        std::fs::write(outer.join("task.scope/cgroup.procs"), "0\n").unwrap();
+        // A cgroup.procs that can't be read, even as root, and one that is missing.
+        let unreadable = slice(2_000_000_004, None);
+        std::fs::create_dir(unreadable.join("cgroup.procs")).unwrap();
+        slice(2_000_000_005, None);
+        // A lock no one holds: its wrapper is gone, whatever namespace its processes are in.
+        slice(2_000_000_006, Some("0\n"));
+        std::fs::write(lock(2_000_000_006), "").unwrap();
+        // A held lock: a live wrapper, though its pid is nothing here.
+        slice(2_000_000_007, Some(""));
+        let held = File::create(lock(2_000_000_007)).unwrap();
+        held.lock().unwrap();
+        // A lock that can't be taken for another reason (here it can't be opened, even as root).
+        slice(2_000_000_008, Some(""));
+        std::fs::create_dir(lock(2_000_000_008)).unwrap();
+
+        // Not a task slice, whatever it holds.
+        for other in [
+            "app.slice",
+            "nicely-40.scope",
+            "nicely_x.slice",
+            "nicely_0.slice",
+        ] {
+            std::fs::create_dir(parent.join(other)).unwrap();
+            std::fs::write(parent.join(other).join("cgroup.procs"), "").unwrap();
+        }
+
+        let stopped = Mutex::new(Vec::new());
+        sweep_slices(root.path(), locks.path(), |n| {
+            stopped.lock().unwrap().push(n.to_string())
+        });
+        let mut stopped = stopped.into_inner().unwrap();
+        stopped.sort();
+        assert_eq!(
+            stopped,
+            [
+                "nicely_2000000001.slice",
+                "nicely_2000000002.slice",
+                "nicely_2000000006.slice"
+            ]
+        );
+    }
 
     #[test]
     fn a_held_slice_lock_excludes_others_and_its_file_goes_with_it() {

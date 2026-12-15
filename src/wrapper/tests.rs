@@ -1,3 +1,4 @@
+use super::slice::{pid_reused, reap_slice_if};
 use super::*;
 
 #[test]
@@ -838,25 +839,6 @@ fn ensure_starts_a_server_only_when_none_answers() {
     let gone = d.path().join("gone");
     let failed = ensure_with(&gone, || Err(io::Error::other("no server")));
     assert!(failed.is_err());
-}
-
-#[test]
-fn a_slice_is_stale_once_its_wrapper_is_gone() {
-    // 10: a live wrapper; 20: gone; 30: its pid now another program's.
-    let live = |pid| pid == 10;
-    let names = [
-        "nicely_10.slice",
-        "nicely_20.slice",
-        "nicely_30.slice",
-        "app.slice",
-        "nicely-40.scope",
-        "nicely_x.slice",
-        "nicely_0.slice",
-    ];
-    assert_eq!(
-        stale_slices(names, live),
-        ["nicely_20.slice", "nicely_30.slice"]
-    );
 }
 
 #[test]
