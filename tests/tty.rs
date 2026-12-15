@@ -2038,12 +2038,16 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
     {
         let cmd_pid_path = e.dir.join("grace-ok.pid");
         let ready = e.dir.join("grace-ok.ready");
+        // A FIFO, not `hold`: once resumed, CMD exits as soon as it is written, with nothing left
+        // to start or poll (on a loaded machine either can take seconds).
         let go = e.dir.join("grace-ok-go");
+        let go_c = std::ffi::CString::new(go.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(go_c.as_ptr(), 0o600) }, 0);
         let script = format!(
-            "echo $$ > '{}'; touch '{}'; '{}' grace-ok-go; exit 0",
+            "echo $$ > '{}'; touch '{}'; read go < '{}'; exit 0",
             cmd_pid_path.display(),
             ready.display(),
-            e.dir.join("hold").display()
+            go.display()
         );
         let mut c = e.nicely(&[
             "--cpus", "1", "--key", "grace-ok", "--", "sh", "-c", &script,
@@ -2073,14 +2077,17 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
         assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
         wait_for_stopped(cmd_pid);
         assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGCONT) }, 0);
-        fs::write(&go, "").unwrap();
+        // Opening the FIFO waits for CMD to open it: off this thread, so a CMD that never does
+        // fails the exit check below instead of hanging the test.
+        let writer = thread::spawn(move || fs::write(&go, "go\n"));
         let st = wait_bounded(
             &mut wrapper,
             None,
-            Duration::from_secs(5),
+            HANG_TIMEOUT,
             "sigstop resumed within grace",
         );
         assert!(st.success(), "expected exit 0 after resume, got {st:?}");
+        writer.join().unwrap().unwrap();
         let tasks = e.wait_for_tasks("grace-ok", 1);
         assert!(
             tasks[0].get("stopped_sig").is_none(),
@@ -2135,12 +2142,7 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
         let stopped_at = Instant::now();
         assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
 
-        let st = wait_bounded(
-            &mut wrapper,
-            None,
-            Duration::from_secs(5),
-            "sigstop held past grace",
-        );
+        let st = wait_bounded(&mut wrapper, None, HANG_TIMEOUT, "sigstop held past grace");
         assert!(
             stopped_at.elapsed() >= grace,
             "torn down {:?} after the stop, before the {grace:?} grace",
