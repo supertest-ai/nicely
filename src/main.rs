@@ -347,8 +347,15 @@ pub(crate) fn state_dir() -> PathBuf {
         .join("nicely")
 }
 
+/// The server's socket: the system config's, else NICELY_SOCK, else the per-user default.
 pub(crate) fn sock_path() -> PathBuf {
-    std::env::var_os("NICELY_SOCK").map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
+    config::system().map_or_else(
+        || {
+            std::env::var_os("NICELY_SOCK")
+                .map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
+        },
+        |sys| sys.socket.clone(),
+    )
 }
 
 /// (admission rank, weight) of a priority class.
@@ -868,11 +875,19 @@ fn main() {
 
             let daemon_cgroups = config::daemon_cgroups();
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
+            // System mode: the socket's directory is the runtime directory, shared with the group.
+            let system = config::system().is_some();
+            let sock = sock_path();
+            let run_dir = match sock.parent() {
+                Some(dir) if system => dir.to_path_buf(),
+                _ => runtime_dir(),
+            };
             let serve = |cfg| {
                 runtime::serve(
                     cfg,
-                    sock_path(),
-                    runtime_dir(),
+                    sock.clone(),
+                    run_dir.clone(),
+                    system,
                     state_dir(),
                     log_path.clone(),
                     options.status_http,

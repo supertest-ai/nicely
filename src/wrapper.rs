@@ -631,8 +631,14 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             }
         }
         Err(e) => {
+            // System mode: a sandbox may hide the socket, so say which file named it.
+            let from = crate::config::system()
+                .filter(|_| !nested)
+                .map_or_else(String::new, |sys| {
+                    format!(" (set in {})", sys.file.display())
+                });
             eprintln!(
-                "nicely: no server at {} ({e}): running ungoverned with {off_cpus} CPUs",
+                "nicely: no server at {}{from} ({e}): running ungoverned with {off_cpus} CPUs",
                 target.display(),
             );
             let (grant, cmem_host_mb) = fallback_grant(

@@ -161,7 +161,11 @@ fn the_system_socket_wins_and_nicely_sock_and_nicely_supervised_are_ignored_with
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(String::from_utf8_lossy(&ok(&out)).trim(), "3", "governed: {err}");
+    assert_eq!(
+        String::from_utf8_lossy(&ok(&out)).trim(),
+        "3",
+        "governed: {err}"
+    );
     let warned: Vec<&str> = err
         .lines()
         .filter(|l| l.contains("NICELY_SOCK") || l.contains("NICELY_SUPERVISED"))
@@ -203,7 +207,11 @@ fn in_system_mode_no_wrapper_or_ensure_starts_a_server_and_the_warning_names_the
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(String::from_utf8_lossy(&ok(&out)).trim(), "8", "ungoverned: {err}");
+    assert_eq!(
+        String::from_utf8_lossy(&ok(&out)).trim(),
+        "8",
+        "ungoverned: {err}"
+    );
     let line = err
         .lines()
         .find(|l| l.contains("ungoverned"))
@@ -213,8 +221,14 @@ fn in_system_mode_no_wrapper_or_ensure_starts_a_server_and_the_warning_names_the
             && line.contains(&*e.system_file().display().to_string()),
         "names the socket and the system config: {line}"
     );
-    assert!(UnixStream::connect(e.sock()).is_err(), "a wrapper started a server");
-    assert!(UnixStream::connect(e.env_sock()).is_err(), "a wrapper started a server");
+    assert!(
+        UnixStream::connect(e.sock()).is_err(),
+        "a wrapper started a server"
+    );
+    assert!(
+        UnixStream::connect(e.env_sock()).is_err(),
+        "a wrapper started a server"
+    );
 
     let out = e
         .nicely(Path::new(NICELY), &["ensure"])
@@ -222,8 +236,14 @@ fn in_system_mode_no_wrapper_or_ensure_starts_a_server_and_the_warning_names_the
         .output()
         .unwrap();
     assert!(!out.status.success(), "{out:?}");
-    assert!(UnixStream::connect(e.sock()).is_err(), "ensure started a server");
-    assert!(UnixStream::connect(e.env_sock()).is_err(), "ensure started a server");
+    assert!(
+        UnixStream::connect(e.sock()).is_err(),
+        "ensure started a server"
+    );
+    assert!(
+        UnixStream::connect(e.env_sock()).is_err(),
+        "ensure started a server"
+    );
 }
 
 #[test]
@@ -273,7 +293,10 @@ fn in_system_mode_a_server_is_alive_when_its_socket_answers_whatever_its_recorde
     e.serve(&e.sock());
     pretend_dead_pid_and_other_binary(&e, &e.sock());
     let (out, err) = e.task();
-    assert_eq!(out, "handed-off", "handed to the live server's binary: {err}");
+    assert_eq!(
+        out, "handed-off",
+        "handed to the live server's binary: {err}"
+    );
 }
 
 #[test]

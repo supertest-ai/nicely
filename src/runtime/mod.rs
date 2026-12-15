@@ -99,6 +99,7 @@ pub(crate) fn serve(
     config: EngineConfig,
     sock: PathBuf,
     runtime_dir: PathBuf,
+    system: bool,
     state_dir: PathBuf,
     log_path: Option<PathBuf>,
     status_http: Option<SocketAddr>,
@@ -109,7 +110,9 @@ pub(crate) fn serve(
     let _trace_file = trace_file::install();
 
     std::fs::create_dir_all(&runtime_dir)?;
-    std::fs::set_permissions(&runtime_dir, PermissionsExt::from_mode(0o700))?;
+    // System mode (ADR 0002 §3): the service's group is the access list.
+    let dir_mode = if system { 0o750 } else { 0o700 };
+    std::fs::set_permissions(&runtime_dir, PermissionsExt::from_mode(dir_mode))?;
     if let Some(parent) = sock.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -130,6 +133,13 @@ pub(crate) fn serve(
     }
     lock.set_len(0)?;
     write!(lock, "{}", std::process::id())?;
+    if system {
+        crate::events::prune(
+            &state_dir,
+            now_wall_ms(),
+            crate::events::SYSTEM_RETENTION_DAYS,
+        );
+    }
     if cfg!(target_os = "linux") {
         thread::spawn(crate::wrapper::sweep_stale_slices);
     }
@@ -252,7 +262,14 @@ pub(crate) fn serve(
 
     // A successful connect must already have an identity for cross-version handoff.
     let identity = identity::mine(&sock, state.world.config.supervised)?;
-    let door = match identity::write(&identity).and_then(|()| Door::bind(&sock)) {
+    let door = match identity::write(&identity)
+        .and_then(|()| Door::bind(&sock))
+        .and_then(|door| {
+            if system {
+                std::fs::set_permissions(&sock, PermissionsExt::from_mode(0o660))?;
+            }
+            Ok(door)
+        }) {
         Ok(door) => door,
         Err(error) => {
             identity::remove_if_mine(&sock);
