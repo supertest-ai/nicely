@@ -1125,9 +1125,12 @@ fn a_pgid_read_after_its_client_died_still_stops_the_clients_command() {
 }
 
 #[test]
-fn a_legacy_pgid_read_after_its_client_died_still_stops_the_clients_command() {
-    let e = Env::new("pgid-legacy", &["--pool", "2"]);
-    assert!(late_pgid_signals_group(&e, false, None));
+fn a_pgid_without_a_start_time_read_after_its_client_died_is_not_signalled() {
+    let e = Env::new("pgid-late-no-start", &["--pool", "2"]);
+    assert!(
+        !late_pgid_signals_group(&e, false, None),
+        "the server signalled a late PGID without a reported start time"
+    );
 }
 
 #[cfg(target_os = "linux")]
