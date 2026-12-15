@@ -9921,36 +9921,11 @@ fn unscoped_want_frame() -> ClientFrame {
 }
 
 #[test]
-fn require_scope_refuses_an_unscoped_task_before_it_runs_and_counts_nothing() {
-    use crate::engine::effect::{build_http_status, build_snapshot};
+fn require_scope_grants_a_cgroup_task_it_can_see_and_counts_nothing_unscoped() {
+    use crate::engine::effect::build_snapshot;
     use crate::engine::schedule::SchedulePlan;
-    let mut cfg = EngineConfig::new(8, 16_000);
-    cfg.require_scope = true;
-    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut s = require_scope_state();
     let mut seq = 0u64;
-
-    let e = request(&mut s, &mut seq, ConnId(1), None, unscoped_want_frame());
-    assert!(granted_conns(&e).is_empty(), "never granted: {e:?}");
-    let refusal = e.iter().find_map(|ef| match ef {
-        Effect::Send {
-            conn: ConnId(1),
-            frame,
-        } => Some(frame.to_wire()),
-        _ => None,
-    });
-    assert!(
-        refusal
-            .as_deref()
-            .is_some_and(|w| w.starts_with("ERR unavailable ")),
-        "refused as unavailable: {e:?}"
-    );
-    assert!(
-        e.iter()
-            .any(|ef| matches!(ef, Effect::Close { conn: ConnId(1) }))
-    );
-    assert!(s.world.tasks.is_empty(), "nothing left queued");
-    assert_eq!(build_http_status(&s.world, "h").unscoped_total, 0);
-
     // A task that says it will be scoped, from a process the server can see, is granted.
     let e = request(
         &mut s,
@@ -10200,13 +10175,12 @@ fn a_task_seen_in_its_scope_is_confirmed_and_checked_no_more() {
         WireKind::ConnClosed { conn: ConnId(1) },
     ))
     .expect("record");
-    assert!(
-        !rec.scope_unconfirmed && rec.scope_violation.is_none(),
-        "{rec:?}"
-    );
+    assert!(!rec.scope_unconfirmed && !rec.scope_violation, "{rec:?}");
     assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }
 
+/// Also a `systemd-run` still waiting on the user bus at G: it is the wrapper's child, outside
+/// any scope, and fails closed.
 #[test]
 fn a_child_outside_the_scope_after_the_grace_is_killed_and_recorded() {
     let mut s = require_scope_state();
@@ -10223,25 +10197,30 @@ fn a_child_outside_the_scope_after_the_grace_is_killed_and_recorded() {
     // Inside the grace it may still be systemd-run making the scope: left alone.
     let (asked, e) = tick_and_sample(&mut s, &mut seq, 20 + grace - 1_000, outside);
     assert!(asked && kills(&e).is_empty(), "{e:?}");
-    // Past it: the child's group is killed, once.
-    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 1_000, outside);
+    // Past it, once: not yet (a CMD_ENDED may still be on its way).
+    let (asked, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 1_000, outside);
+    assert!(asked && kills(&e).is_empty(), "{e:?}");
+    // Past it twice running: the child's group is killed, once.
+    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 2_000, outside);
     assert_eq!(kills(&e), vec![(child.pid, Some(child))]);
-    let (asked, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 2_000, outside);
+    assert_eq!(unscoped_total(&s), 1, "counted when it happens");
+    let (asked, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 3_000, outside);
     assert!(!asked && kills(&e).is_empty());
     let rec = task_record(&at(
         &mut s,
         &mut seq,
-        20 + grace + 3_000,
+        20 + grace + 4_000,
         WireKind::ConnClosed { conn: ConnId(1) },
     ))
     .expect("record");
-    assert!(rec.scope_unconfirmed, "{rec:?}");
-    assert!(rec.scope_violation.is_some(), "{rec:?}");
-    assert_eq!(scope_unconfirmed_totals(&s), (1, 1));
+    assert!(rec.unscoped && rec.scope_violation, "{rec:?}");
+    assert!(!rec.scope_unconfirmed, "{rec:?}");
+    assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
+    assert_eq!(unscoped_total(&s), 1);
 }
 
 #[test]
-fn unreadable_after_the_grace_kills_the_tasks_own_group_and_names_why() {
+fn unreadable_after_the_grace_kills_the_tasks_own_group() {
     let mut s = require_scope_state();
     let mut seq = 0;
     granted_cgroup_task(&mut s, &mut seq);
@@ -10259,12 +10238,10 @@ fn unreadable_after_the_grace_kills_the_tasks_own_group_and_names_why() {
         },
     );
     let grace = s.world.config.scope_grace_ms;
-    let (_, e) = tick_and_sample(
-        &mut s,
-        &mut seq,
-        20 + grace + 1_000,
-        Some(crate::engine::wire::ScopeObs::Unreadable),
-    );
+    let unreadable = Some(crate::engine::wire::ScopeObs::Unreadable);
+    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 1_000, unreadable);
+    assert!(kills(&e).is_empty(), "{e:?}");
+    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 2_000, unreadable);
     assert_eq!(
         kills(&e),
         vec![(
@@ -10278,16 +10255,11 @@ fn unreadable_after_the_grace_kills_the_tasks_own_group_and_names_why() {
     let rec = task_record(&at(
         &mut s,
         &mut seq,
-        20 + grace + 2_000,
+        20 + grace + 3_000,
         WireKind::ConnClosed { conn: ConnId(1) },
     ))
     .expect("record");
-    assert!(
-        rec.scope_violation
-            .as_deref()
-            .is_some_and(|w| w.contains("read")),
-        "{rec:?}"
-    );
+    assert!(rec.unscoped && rec.scope_violation, "{rec:?}");
 }
 
 #[test]
@@ -10312,10 +10284,7 @@ fn a_wrapper_with_no_children_is_never_shot_but_ends_unconfirmed() {
         WireKind::ConnClosed { conn: ConnId(1) },
     ))
     .expect("record");
-    assert!(
-        rec.scope_unconfirmed && rec.scope_violation.is_none(),
-        "{rec:?}"
-    );
+    assert!(rec.scope_unconfirmed && !rec.scope_violation, "{rec:?}");
     assert_eq!(scope_unconfirmed_totals(&s), (1, 1));
 }
 
@@ -10350,7 +10319,7 @@ fn without_require_scope_nothing_is_checked_and_nothing_is_marked() {
         WireKind::ConnClosed { conn: ConnId(1) },
     ))
     .expect("record");
-    assert!(!rec.scope_unconfirmed && rec.scope_violation.is_none());
+    assert!(!rec.scope_unconfirmed && !rec.scope_violation);
     assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }
 
@@ -10368,4 +10337,163 @@ fn the_effective_require_scope_is_reported() {
             on
         );
     }
+}
+
+fn unscoped_total(s: &EngineState) -> u64 {
+    use crate::engine::effect::{build_http_status, build_snapshot};
+    use crate::engine::schedule::SchedulePlan;
+    let http = build_http_status(&s.world, "h").unscoped_total;
+    assert_eq!(
+        http,
+        build_snapshot(&s.world, &SchedulePlan::default()).unscoped_total
+    );
+    http
+}
+
+fn cmd_ended(s: &mut EngineState, seq: &mut u64, mono_ms: u64) {
+    at(
+        s,
+        seq,
+        mono_ms,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::CmdEnded,
+        },
+    );
+}
+
+#[test]
+fn once_cmd_has_ended_the_wrappers_own_helpers_are_never_a_violation() {
+    let mut s = require_scope_state();
+    let mut seq = 0;
+    granted_cgroup_task(&mut s, &mut seq);
+    // CMD ends before any sample saw it; then the wrapper's systemctl runs, outside the scope,
+    // well past the grace.
+    cmd_ended(&mut s, &mut seq, 500);
+    let grace = s.world.config.scope_grace_ms;
+    let helper = Some(crate::engine::wire::ScopeObs::Outside {
+        leader: Some(ProcKey {
+            pid: 5100,
+            start_time: 8,
+        }),
+    });
+    for t in [20 + grace + 1_000, 20 + grace + 2_000, 20 + grace + 3_000] {
+        let (asked, e) = tick_and_sample(&mut s, &mut seq, t, helper);
+        assert!(!asked && kills(&e).is_empty(), "at {t}: {e:?}");
+    }
+    let rec = task_record(&at(
+        &mut s,
+        &mut seq,
+        20 + grace + 4_000,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    ))
+    .expect("record");
+    assert!(rec.scope_unconfirmed, "{rec:?}");
+    assert!(!rec.scope_violation && !rec.unscoped, "{rec:?}");
+    assert_eq!(scope_unconfirmed_totals(&s), (1, 1));
+    assert_eq!(unscoped_total(&s), 0);
+}
+
+#[test]
+fn a_cmd_ended_arriving_after_one_outside_sample_still_saves_the_task() {
+    let mut s = require_scope_state();
+    let mut seq = 0;
+    granted_cgroup_task(&mut s, &mut seq);
+    let grace = s.world.config.scope_grace_ms;
+    let helper = Some(crate::engine::wire::ScopeObs::Outside { leader: None });
+    // A sample that saw a helper reaches the server before the line written ahead of it.
+    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 1_000, helper);
+    assert!(kills(&e).is_empty(), "{e:?}");
+    cmd_ended(&mut s, &mut seq, 20 + grace + 1_100);
+    let (asked, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 2_000, helper);
+    assert!(!asked && kills(&e).is_empty(), "{e:?}");
+}
+
+#[test]
+fn an_outside_sample_then_a_confirmed_one_starts_the_count_again() {
+    let mut s = require_scope_state();
+    let mut seq = 0;
+    granted_cgroup_task(&mut s, &mut seq);
+    let grace = s.world.config.scope_grace_ms;
+    let outside = Some(crate::engine::wire::ScopeObs::Outside { leader: None });
+    let none = Some(crate::engine::wire::ScopeObs::NoChildren);
+    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 1_000, outside);
+    assert!(kills(&e).is_empty());
+    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 2_000, none);
+    assert!(kills(&e).is_empty());
+    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 3_000, outside);
+    assert!(kills(&e).is_empty(), "not two running: {e:?}");
+}
+
+#[test]
+fn a_scope_kill_on_a_task_running_alone_keeps_the_run_alone_invariants() {
+    let mut s = require_scope_state();
+    let mut seq = 0;
+    at(
+        &mut s,
+        &mut seq,
+        10,
+        WireKind::ConnOpened {
+            conn: ConnId(1),
+            peer: Some(WRAPPER),
+            user: None,
+        },
+    );
+    // Oversize: 2 x 10 GB on a 16 GB machine runs alone.
+    let frame = match want_frame_mem_and_cmem(2, 8, 10_000, 0, 0, PriorityClass::Gate) {
+        ClientFrame::Want(mut f) => {
+            f.enforce = Some("cgroup".into());
+            ClientFrame::Want(f)
+        }
+        _ => unreachable!(),
+    };
+    let e = at(
+        &mut s,
+        &mut seq,
+        20,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame,
+        },
+    );
+    assert_eq!(granted_conns(&e), vec![ConnId(1)], "{e:?}");
+    assert!(s.world.has_run_alone_active());
+    let grace = s.world.config.scope_grace_ms;
+    let child = ProcKey {
+        pid: 5200,
+        start_time: 3,
+    };
+    let outside = Some(crate::engine::wire::ScopeObs::Outside {
+        leader: Some(child),
+    });
+    tick_and_sample(&mut s, &mut seq, 20 + grace + 1_000, outside);
+    let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 2_000, outside);
+    assert_eq!(kills(&e), vec![(child.pid, Some(child))]);
+    s.world.check_invariants().unwrap();
+    let (op, target) = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::Kill { op, target, .. } => Some((*op, *target)),
+            _ => None,
+        })
+        .unwrap();
+    at(
+        &mut s,
+        &mut seq,
+        20 + grace + 2_100,
+        WireKind::KillDone {
+            op,
+            target,
+            killed: true,
+        },
+    );
+    s.world.check_invariants().unwrap();
+    at(
+        &mut s,
+        &mut seq,
+        20 + grace + 3_000,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    );
+    s.world.check_invariants().unwrap();
+    assert!(!s.world.has_run_alone_active());
 }

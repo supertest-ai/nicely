@@ -2152,23 +2152,6 @@ fn a_server_that_requires_a_scope_refuses_a_task_it_cannot_scope_and_nothing_run
     let _ = fs::remove_dir_all(&cfg);
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn nicely_require_scope_in_the_servers_environment_refuses_too() {
-    let e = Env::new_with_env(
-        "reqscope-env",
-        &["--pool", "4"],
-        &[("NICELY_REQUIRE_SCOPE", "1")],
-    );
-    let out = e
-        .nicely(&["--cpus", "1", "--key", "k", "--", "sh", "-c", "touch ran"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    assert!(!e.dir.join("ran").exists(), "nothing ran: {out:?}");
-    assert_eq!(e.task("k")["ran"], false);
-}
-
 /// `GET /v1/status` from a server's `--status-http` listener.
 fn http_status(addr: &str) -> serde_json::Value {
     use std::io::Read;
@@ -2180,9 +2163,14 @@ fn http_status(addr: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap_or_default()
 }
 
-/// A client that isn't nicely: it asks with a hand-written `enforce=cgroup` WANT, then runs
-/// `CHILD` (`sleep` in a group of its own, writing its pid to `child.pid`, or `true`) outside any
-/// scope, holds its grant `HOLD` seconds and goes. Leaves `granted` once granted.
+/// A client that isn't nicely. It sends a hand-written `enforce=cgroup` WANT; once granted it
+/// creates the file `granted` and runs `CHILD` outside any scope, then keeps the grant `HOLD`
+/// seconds and exits. `CHILD` is one of:
+/// - `sleep`: a long sleep in a process group of its own, its pid written to `child.pid`;
+/// - `true`: a command that exits at once;
+/// - `teardown`: `true`, then the line `CMD_ENDED`, then the long sleep for `HOLD` seconds, the
+///   way a wrapper runs systemctl after its command. It leaves `helper.alive` if the sleep was
+///   still running at the end.
 #[cfg(target_os = "linux")]
 const HAND_CLIENT: &str = r#"
 import os, socket, subprocess, sys, time
@@ -2204,6 +2192,16 @@ if child == "sleep":
         out.write(str(p.pid))
     os.rename("child.pid.tmp", "child.pid")
     p.wait()
+elif child == "teardown":
+    subprocess.run(["true"])
+    s.sendall(b"CMD_ENDED\n")
+    p = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    time.sleep(hold)
+    if p.poll() is None:
+        open("helper.alive", "w").close()
+    p.kill()
+    p.wait()
+    sys.exit(0)
 else:
     subprocess.run(["true"])
 time.sleep(hold)
@@ -2259,13 +2257,49 @@ fn a_hand_written_cgroup_want_whose_child_runs_outside_its_scope_is_killed_after
     });
     assert!(client.wait().unwrap().success());
     let t = e.task("hand-outside");
-    assert_eq!(t["scope_unconfirmed"], true, "{t}");
-    assert!(
-        t["scope_violation"].as_str().is_some_and(|w| !w.is_empty()),
+    assert_eq!(
+        (&t["unscoped"], &t["scope_violation"]),
+        (&true.into(), &true.into()),
         "{t}"
     );
+    assert!(t.get("scope_unconfirmed").is_none(), "{t}");
+    assert_eq!(http_status(&addr)["unscoped_total"], 1);
+    assert_eq!(e.status()["unscoped_total"], 1);
+    assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_runs_outside_the_scope_after_cmd_ended_is_never_killed() {
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let e = Env::new_with_env(
+        "scope-teardown",
+        &["--pool", "4", "--status-http", &addr],
+        &[
+            ("NICELY_REQUIRE_SCOPE", "1"),
+            ("NICELY_TEST_SCOPE_GRACE_MS", "500"),
+        ],
+    );
+    // Its helper runs outside the scope for 4 s, well past the grace and over several samples.
+    let mut client = hand_client(&e, "hand-teardown", "teardown", "4");
+    assert!(client.wait().unwrap().success());
+    assert!(
+        e.dir.join("helper.alive").exists(),
+        "the helper was never killed"
+    );
+    let t = e.task("hand-teardown");
+    assert_eq!(t["ran"], true, "{t}");
+    assert_eq!(t["scope_unconfirmed"], true, "{t}");
+    assert!(
+        t.get("scope_violation").is_none() && t.get("unscoped").is_none(),
+        "{t}"
+    );
+    assert_eq!(http_status(&addr)["unscoped_total"], 0);
     assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 1);
-    assert_eq!(e.status()["scope_unconfirmed_total"], 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -2279,10 +2313,14 @@ fn a_task_that_ends_before_its_scope_is_seen_is_recorded_unconfirmed_and_counted
     let e = Env::new_with_env(
         "scope-short",
         &["--pool", "4", "--status-http", &addr],
-        &[("NICELY_REQUIRE_SCOPE", "1")],
+        &[
+            ("NICELY_REQUIRE_SCOPE", "1"),
+            ("NICELY_TEST_SCOPE_GRACE_MS", "500"),
+        ],
     );
     assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 0);
-    // Its child exits at once; it holds the grant a little, with no child, and is never shot.
+    // Its child exits at once; it then holds the grant past the grace, with no child, and is
+    // never shot.
     let mut client = hand_client(&e, "hand-short", "true", "1.5");
     assert!(client.wait().unwrap().success());
     let t = e.task("hand-short");
@@ -2384,6 +2422,58 @@ fn require_scope_is_reported_where_ansible_can_read_it() {
         assert_eq!(e.status()["require_scope"], on, "{value}");
         assert_eq!(http_status(&addr)["require_scope"], on, "{value}");
     }
+}
+
+#[test]
+fn require_scope_in_the_system_config_is_honoured_and_a_broken_one_stops_the_server() {
+    let dir = PathBuf::from("/tmp").join(format!("ne-rs-sys-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let sys = dir.join("system.toml");
+    let sock = dir.join("s");
+    let cmd = |args: &[&str]| {
+        let mut c = Command::new(NICELY);
+        c.args(args)
+            .env("NICELY_TEST_SYSTEM_CONFIG", &sys)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_STATE_HOME", &dir)
+            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env("NICELY_TEST_MACHINE", MACHINE)
+            .env_remove("NICELY_REQUIRE_SCOPE")
+            .env_remove("NICELY_SOCK")
+            .env_remove("NICELY_SUPERVISED")
+            .env_remove("NICELY_PARENT")
+            .stderr(std::process::Stdio::piped());
+        c
+    };
+    let serve = ["serve", "--no-feedback", "--pool", "2", "--supervised"];
+    fs::write(
+        &sys,
+        format!("socket = \"{}\"\nrequire_scope = true\n", sock.display()),
+    )
+    .unwrap();
+    let mut server = cmd(&serve).spawn().unwrap();
+    until(10, "the server listens", || sock.exists());
+    let out = cmd(&["status", "--json"]).output().unwrap();
+    let _ = server.kill();
+    let _ = server.wait();
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    assert_eq!(status["require_scope"], true, "{out:?}");
+    // A system config that doesn't parse stops a supervised server, naming it.
+    let _ = fs::remove_file(&sock);
+    fs::write(
+        &sys,
+        format!("socket = \"{}\"\nrequire_scope = tru\n", sock.display()),
+    )
+    .unwrap();
+    let out = cmd(&serve).output().unwrap();
+    assert_eq!(out.status.code(), Some(64), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("system.toml"),
+        "{out:?}"
+    );
+    assert!(!sock.exists(), "never listened");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

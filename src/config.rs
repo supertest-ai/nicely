@@ -805,13 +805,20 @@ mod tests {
             system_at(&p),
             Ok(Some(System {
                 socket: "/run/n/s".into(),
-                file: p.clone()
+                file: p.clone(),
+                require_scope: None,
             }))
+        );
+        std::fs::write(&p, "socket = \"/run/n/s\"\nrequire_scope = true\n").unwrap();
+        assert_eq!(
+            system_at(&p).map(|s| s.and_then(|s| s.require_scope)),
+            Ok(Some(true))
         );
         for bad in [
             "supervised = true\n",
             "socket = \"run/s\"\n",
             "socket = 1\n",
+            "socket = \"/run/n/s\"\nrequire_scope = \"yes\"\n",
         ] {
             std::fs::write(&p, bad).unwrap();
             assert!(system_at(&p).is_err(), "{bad}");
@@ -868,6 +875,23 @@ mod tests {
         }
         assert_eq!(require_scope_from(None, Some(true)), Ok(true));
         assert_eq!(require_scope_from(None, None), Ok(false));
+    }
+
+    #[test]
+    fn a_strict_check_names_whichever_config_file_is_broken() {
+        let d = tempfile::tempdir().unwrap();
+        let (user, sys) = (d.path().join("user.toml"), d.path().join("system.toml"));
+        assert_eq!(check_strict_at(&user, &sys), Ok(()), "neither exists");
+        std::fs::write(&user, "require_scope = true\n").unwrap();
+        std::fs::write(&sys, "socket = \"/run/n/s\"\nrequire_scope = true\n").unwrap();
+        assert_eq!(check_strict_at(&user, &sys), Ok(()));
+        std::fs::write(&sys, "socket = \"/run/n/s\"\nrequire_scope = tru\n").unwrap();
+        let e = check_strict_at(&user, &sys).unwrap_err();
+        assert!(e.contains("system.toml"), "{e}");
+        std::fs::write(&sys, "").unwrap();
+        std::fs::write(&user, "require_scope = tru\n").unwrap();
+        let e = check_strict_at(&user, &sys).unwrap_err();
+        assert!(e.contains("user.toml"), "{e}");
     }
 
     #[test]

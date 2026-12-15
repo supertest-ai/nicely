@@ -1179,6 +1179,18 @@ mod tests {
     }
 
     #[test]
+    fn cmd_ended_parses_as_an_additive_frame() {
+        assert_eq!(
+            parse_client_line("CMD_ENDED", 1, dummy_obs),
+            ClientFrame::CmdEnded
+        );
+        assert_eq!(
+            parse_client_line("CMD_ENDED 1", 1, dummy_obs),
+            ClientFrame::Unknown
+        );
+    }
+
+    #[test]
     fn stopped_parses_known_stop_signals_and_ignores_unknown() {
         for sig in ["SIGTTIN", "SIGTTOU", "SIGSTOP", "SIGTSTP"] {
             assert_eq!(
