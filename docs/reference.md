@@ -203,7 +203,7 @@ Wrappers start `nicely serve` automatically when needed, `nicely ensure` starts 
 or you can run it directly (for example in a terminal):
 
 ```sh
-nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--baseline B] \
+nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] \
   [--mem-budget MB] [--alone-grace SECS] [--sched fifo|easy|group] [--charge-rule whole|peak] \
   [--idle-exit SECS] [--status-http ADDR] [--supervised]
 ```
@@ -213,9 +213,8 @@ nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-
 | `--pool N` | Available CPUs | Nominal CPU pool size (must be `>= 1`). |
 | `--reserve R` | `max(pool / 8, 1)` | Extra credit CPUs that `interactive` tasks can borrow above the pool. |
 | `--feedback` | On | Dynamically shrink the governed CPU pool when outside processes compete for CPU while the host is saturated or under CPU pressure (never below half the nominal pool; gate in [how-it-works](how-it-works.md#4-machine-backstops)). Accepted explicitly for compatibility and to override an earlier `--no-feedback`. |
-| `--no-feedback` | Off | Disable CPU feedback pool shrinking. Cannot be combined with `--queue-aware-growth` or `--baseline` (exits `64`). |
+| `--no-feedback` | Off | Disable CPU feedback pool shrinking. Cannot be combined with `--queue-aware-growth` (exits `64`). |
 | `--queue-aware-growth` | Off | With feedback on (rejected with `--no-feedback`), add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
-| `--baseline B` | `0.0` | Competing outside cores ignored by CPU feedback as idle machine noise (rejected with `--no-feedback`). Measure with `nicely sample`. |
 | `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` under a cgroup v2 `memory.max`; on macOS, switches to `⌊75% × (physical RAM − Docker VM MemTotal)⌋` while a container-memory task is running) | Maximum host memory (MB) the server will reserve across concurrent tasks, also bounded by OS available memory (and any Linux ceiling cgroup's free memory). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime; on macOS, the server logs one warning if the Docker VM's total RAM (`MemTotal`) is at least that explicit budget. |
 | `--alone-grace SECS` | `NICELY_ALONE_GRACE_S`, else `alone_grace_s` in `config.toml`, else `600` | Seconds an oversize job waits without blocking smaller tasks before draining the machine to run alone (`0` drains immediately). |
 | `--sched MODE` | `group` | Queue policy: `group` (default, recommended for multi-agent / multi-run machines), `easy`, or `fifo`. |
@@ -308,7 +307,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
   - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset fed to
     the pool controller (excluding macOS background/maintenance QoS and active `--unmeasured`
     booked cores; gated by host saturation or CPU PSI, see
-    [how-it-works](how-it-works.md#4-machine-backstops)), both minus `--baseline`. Older servers
+    [how-it-works](how-it-works.md#4-machine-backstops)). Older servers
     omit `cpus_competing`; read `cpus_outside` as a fallback.
   - `cores_busy_peak`: the host's highest busy-core reading since the server started.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb`,
@@ -572,27 +571,19 @@ Key behavioral details:
 
 ## Agent guidance
 
-`nicely agent install codex` adds a marked block to the active user-level `AGENTS.md` or
-`AGENTS.override.md` under `CODEX_HOME` (default `~/.codex`).
-`nicely agent install claude` adds it to `rules/nicely-agent-guidance.md` under
-`CLAUDE_CONFIG_DIR` (default `~/.claude`). Each command preserves other instructions.
-Run it again to refresh the block after an upgrade. To remove the guidance, remove the
-block between the two Nicely markers.
-
-Installing the guidance leaves your Nicely governing configuration alone. It applies to new
-sessions that load user instructions from the selected location. If you manage those files through
-dotfiles, add the guidance to their source so your next apply retains it. For any agent,
-`nicely agent print` prints the same [one-off command guidance](agent-guidance.md) for you to
-copy into its prompt, without writing any files.
+`nicely agent print` prints the [one-off command guidance](agent-guidance.md) as Markdown, without
+writing any files. Add it to the agent's user-level instructions (for example `AGENTS.md`, or a
+rule under `~/.claude/rules/`); if you manage those through dotfiles, add it to their source.
+Print it again after an upgrade to pick up changes. Agents that load skills can use the
+[`configuring-tasks` skill](../skills/configuring-tasks/SKILL.md), which points to the same guidance.
+`nicely agent install` was removed in 0.11.
 
 ## Diagnostics and offline tools
 
 | Command | Purpose |
 |---|---|
-| `nicely sample [SECS]` | Sample competing outside CPU cores once per second for `SECS` seconds (default `30`), printing `competing_cores`, `busy_cores`, `yielding_cores`, `psi_some10`, and final `median`, `p90`, `max`. Run while idle to choose `--baseline`. |
 | `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` (or gzipped `.jsonl.gz`) trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry & Replay](analysis.md#offline-replay). |
 | `nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json\|--csv]` | Fold one or more `events-*.jsonl` files offline into per-minute utilisation buckets, `queue>0` and `any running` p10/p50/p90 tables, wait-cause share, idle-while-queued share, and the ten worst hours. See [`nicely report`](#nicely-report). |
-| `nicely cpu ROOT_PID...` | Every 5 s, print `busy ours outside` CPU core rates for one or more root PIDs until their trees stop reporting CPU time. |
 | `nicely bench --key K [flags] -- CMD...` | Sweep task widths, bisect the scaling knee, fit fixed + per-worker memory, and print a JSON sizing report. See [Sizing tasks: `nicely bench`](#sizing-tasks-nicely-bench). |
 | `nicely --version` | Print `nicely X.Y.Z` (for example `nicely 0.9.4`). |
 

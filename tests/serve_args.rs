@@ -630,14 +630,12 @@ fn feedback_toggle_and_dependent_flags_contract() {
     // Dependent flags fail when --no-feedback is active (including overriding an earlier --feedback).
     for bad in [
         &["serve", "--no-feedback", "--queue-aware-growth"][..],
-        &["serve", "--no-feedback", "--baseline", "0.5"][..],
         &[
             "serve",
             "--feedback",
             "--no-feedback",
             "--queue-aware-growth",
         ][..],
-        &["serve", "--feedback", "--no-feedback", "--baseline", "0.5"][..],
     ] {
         let out = h.cmd(bad).output().unwrap();
         assert_eq!(
@@ -653,10 +651,10 @@ fn feedback_toggle_and_dependent_flags_contract() {
     for (tag, args, exp_fb, exp_qag, exp_base) in [
         (
             "qag-default",
-            &["--queue-aware-growth", "--baseline", "0.5"][..],
+            &["--queue-aware-growth"][..],
             true,
             Some(true),
-            0.5,
+            0.0,
         ),
         (
             "nofb-then-fb",

@@ -40,7 +40,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -103,14 +103,6 @@ pub(crate) fn mem_mb() -> (usize, usize) {
     }
 }
 
-/// CPU seconds since boot: the whole machine's busy time, and per root its live process tree's CPU
-/// time (each process's own plus that of the children it has reaped) and resident memory (KB).
-struct CpuSample {
-    busy: f64,
-    trees: HashMap<i32, (f64, u64)>,
-    yielding: Yields,
-}
-
 /// (pid, start time in mach ticks) -> cumulative CPU seconds the process ran at background or maintenance QoS.
 /// Keyed by start time too, so a reused pid can't look like a jump.
 pub(crate) type Yields = HashMap<(i32, u64), f64>;
@@ -150,23 +142,6 @@ fn yields_of(reads: impl IntoIterator<Item = ((i32, u64), u64)>, tick: f64) -> Y
         .into_iter()
         .map(|(k, ticks)| (k, ticks as f64 * tick))
         .collect()
-}
-
-fn rates(prev: &CpuSample, cur: &CpuSample, dt: f64) -> (f64, f64, f64) {
-    let ours: f64 = cur
-        .trees
-        .iter()
-        .filter_map(|(r, c)| Some((c.0 - prev.trees.get(r)?.0).max(0.0)))
-        .sum();
-    (
-        (cur.busy - prev.busy) / dt,
-        ours / dt,
-        yielding_rate(&prev.yielding, &cur.yielding, dt),
-    )
-}
-
-fn competing(busy: f64, ours: f64, yielding: f64) -> f64 {
-    (busy - ours - yielding).max(0.0)
 }
 
 fn yielding_rate(prev: &Yields, cur: &Yields, dt: f64) -> f64 {
@@ -286,35 +261,6 @@ pub(crate) fn task_usage(root: i32, own_pgrp: bool) -> (u64, f64, Vec<i32>) {
     let kb = seen.iter().filter_map(|p| table.get(p)).map(|e| e.2).sum();
     let cpu = seen.iter().filter_map(|p| table.get(p)).map(|e| e.1).sum();
     (kb, cpu, seen.into_iter().collect())
-}
-
-fn cpu_sample(roots: &[i32]) -> CpuSample {
-    let table = proc_table();
-    let mut kids: HashMap<i32, Vec<i32>> = HashMap::new();
-    for (&pid, &(ppid, ..)) in &table {
-        kids.entry(ppid).or_default().push(pid);
-    }
-    let mut ours = HashSet::new();
-    let trees = roots
-        .iter()
-        .map(|&root| {
-            let (mut cpu, mut kb, mut stack) = (0.0, 0, vec![root]);
-            while let Some(p) = stack.pop() {
-                ours.insert(p);
-                if let Some(e) = table.get(&p) {
-                    cpu += e.1;
-                    kb += e.2;
-                }
-                stack.extend(kids.get(&p).into_iter().flatten());
-            }
-            (root, (cpu, kb))
-        })
-        .collect();
-    CpuSample {
-        busy: machine_busy(),
-        yielding: yield_counters(&table, &ours),
-        trees,
-    }
 }
 
 /// Linux PSI `cpu some avg10` (percent), logged next to the count. None elsewhere.
@@ -724,14 +670,9 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
     rc
 }
 
-fn pct(v: &mut [f64], p: f64) -> f64 {
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    v[((v.len() as f64 - 1.0) * p).round() as usize]
-}
-
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--baseline B] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely sample [SECS]\n       nicely cpu ROOT_PID...\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent install codex|claude\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
 }
@@ -792,8 +733,6 @@ fn main() {
                 .as_slice()
             {
                 ["print"] => io::stdout().write_all(agent::GUIDANCE.as_bytes()),
-                ["install", "codex"] => agent::install(agent::Harness::Codex),
-                ["install", "claude"] => agent::install(agent::Harness::Claude),
                 _ => usage(),
             };
             if let Err(err) = result {
@@ -858,16 +797,7 @@ fn main() {
                 );
                 exit(64);
             }
-            if !cfg.feedback && options.baseline.is_some() {
-                eprintln!("nicely serve: --baseline requires feedback (remove --no-feedback)");
-                exit(64);
-            }
             cfg.queue_aware_growth = options.queue_aware_growth;
-            cfg.baseline = options.baseline.unwrap_or(0.0);
-            if !cfg.baseline.is_finite() {
-                eprintln!("nicely serve: --baseline must be finite");
-                exit(64);
-            }
             cfg.args_source = Some(
                 std::env::var(config::SERVE_ARGS_SOURCE_ENV)
                     .ok()
@@ -1083,55 +1013,6 @@ fn main() {
             println!("nicely {}", identity::current_version());
         }
         Some(a) if a.starts_with("--") => exit(wrapper::main(&args, nproc)),
-        Some("cpu") => {
-            let roots: Vec<i32> = args[1..].iter().filter_map(|a| a.parse().ok()).collect();
-            let mut prev = (Instant::now(), cpu_sample(&roots));
-            loop {
-                thread::sleep(Duration::from_secs(5));
-                let cur = (Instant::now(), cpu_sample(&roots));
-                if cur.1.trees.values().all(|t| t.0 == 0.0) {
-                    break;
-                }
-                let dt = cur.0.duration_since(prev.0).as_secs_f64();
-                let busy = (cur.1.busy - prev.1.busy) / dt;
-                let ours: f64 = cur
-                    .1
-                    .trees
-                    .iter()
-                    .map(|(r, c)| (c.0 - prev.1.trees.get(r).map_or(0.0, |p| p.0)).max(0.0))
-                    .sum::<f64>()
-                    / dt;
-                println!("{busy:.2} {ours:.2} {:.2}", (busy - ours).max(0.0));
-                prev = cur;
-            }
-        }
-        Some("sample") => {
-            let secs: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30);
-            if secs == 0 {
-                usage();
-            }
-            let mut v = Vec::with_capacity(secs);
-            let mut prev = (Instant::now(), cpu_sample(&[]));
-            for _ in 0..secs {
-                thread::sleep(Duration::from_secs(1));
-                let cur = (Instant::now(), cpu_sample(&[]));
-                let dt = cur.0.duration_since(prev.0).as_secs_f64();
-                let (busy, ours, yielding) = rates(&prev.1, &cur.1, dt);
-                let r = competing(busy, ours, yielding);
-                println!(
-                    "competing_cores {r:.2} busy_cores {busy:.2} yielding_cores {yielding:.2} psi_some10 {:?}",
-                    psi_some10()
-                );
-                v.push(r);
-                prev = cur;
-            }
-            println!(
-                "median {} p90 {} max {}",
-                pct(&mut v, 0.5),
-                pct(&mut v, 0.9),
-                pct(&mut v, 1.0)
-            );
-        }
         Some("bench") => exit(bench::main(&args[1..], nproc)),
         Some("report") => exit(report::main(&args[1..])),
         _ => usage(),

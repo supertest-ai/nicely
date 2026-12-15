@@ -293,16 +293,11 @@ saturated or under CPU pressure (gate in [how-it-works](how-it-works.md#4-machin
 
 1. Check `nicely status --brief` or `nicely status --json` (`cpus_pool`, `cpus_nominal`,
    `cpus_outside`, `cpus_competing`).
-2. When the machine is idle (no governed tasks running), measure its background noise:
-
-   ```sh
-   nicely sample 30
-   ```
-
-3. Pass the measured baseline (typically around `median` or `p90`) via `--baseline B` in
-   `config.toml`'s `serve` line (or `NICELY_SERVE_ARGS` when `serve` is unset).
-4. If you previously measured `--baseline` on `nicely` 0.4.1 or earlier on macOS, measure it again:
-   0.4.2+ excludes macOS background/maintenance QoS from competing cores.
+2. If `cpus_competing` stays high while the machine looks idle, find the outside work (`top`, or
+   Activity Monitor) and stop or reschedule it.
+3. If that load is steady and you want the governed pool to ignore it, turn feedback off with
+   `--no-feedback` in `config.toml`'s `serve` line (or `NICELY_SERVE_ARGS` when `serve` is unset).
+   `--baseline` and `nicely sample` were removed in 0.11.
 
 ### Linux systemd scope issues
 
