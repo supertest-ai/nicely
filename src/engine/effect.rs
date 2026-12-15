@@ -667,13 +667,15 @@ fn container_status_fields(w: &WorldState) -> (Option<usize>, Option<usize>, Opt
     }
 }
 
-pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
-    let wait_by: BTreeMap<String, u64> = t
-        .wait
+fn wait_by(t: &TaskState) -> BTreeMap<String, u64> {
+    t.wait
         .by
         .iter()
         .map(|(k, &v)| (k.as_str().to_string(), v))
-        .collect();
+        .collect()
+}
+
+pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
     let start_ms = t.start_wall_ms();
     let duration_ms = t.start_mono_ms.map(|st| w.now_mono_ms.saturating_sub(st));
     let ctx = t.grant_ctx.as_ref();
@@ -718,7 +720,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
             t.orig_arrival_ms
                 .map_or(0, |o| t.arrival_wall_ms.saturating_sub(o)),
         ),
-        wait_by,
+        wait_by: wait_by(t),
         start_ms,
         duration_ms,
         peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),

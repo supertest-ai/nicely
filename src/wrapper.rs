@@ -272,6 +272,13 @@ impl TaskOptions {
     }
 }
 
+fn wait_every() -> Duration {
+    std::env::var("NICELY_WAIT_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(15), Duration::from_secs_f64)
+}
+
 const REPEATED_SIZING_FLAGS: &[&str] = &[
     "--cpus",
     "--mem",
@@ -501,10 +508,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
             );
             // While it waits, the server says where it stands once a second; say so on stderr every
             // NICELY_WAIT_EVERY seconds (15), so whoever reads the output knows it's queued, not hung.
-            let every = std::env::var("NICELY_WAIT_EVERY")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map_or(Duration::from_secs(15), Duration::from_secs_f64);
+            let every = wait_every();
             let asked = std::time::Instant::now();
             let mut said: Option<std::time::Instant> = None;
             // How often the server went away while this task waited.

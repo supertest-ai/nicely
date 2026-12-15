@@ -594,6 +594,15 @@ pub fn dec_wire(s: &str) -> String {
 
 /// Parses a single client protocol line at Layer 0.
 /// For `REQ`, the caller supplies the request-time OS ancestry observation.
+fn parse_nested(json: &str) -> ClientFrame {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Object(fields)) => ClientFrame::Nested {
+            record: RawNested { fields },
+        },
+        _ => ClientFrame::Unknown,
+    }
+}
+
 pub fn parse_client_line(
     line: &str,
     expected_proto: u32,
@@ -601,12 +610,7 @@ pub fn parse_client_line(
 ) -> ClientFrame {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     if let Some(json) = trimmed.strip_prefix("NESTED ") {
-        return match serde_json::from_str::<serde_json::Value>(json) {
-            Ok(serde_json::Value::Object(fields)) => ClientFrame::Nested {
-                record: RawNested { fields },
-            },
-            _ => ClientFrame::Unknown,
-        };
+        return parse_nested(json);
     }
 
     let parts: Vec<&str> = trimmed.split_whitespace().collect();

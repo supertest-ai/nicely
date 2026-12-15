@@ -14,7 +14,7 @@
  },
  "files": {
   "src/bench.rs": [1424],
-  "src/engine/effect.rs": [1575],
+  "src/engine/effect.rs": [1348],
   "src/engine/schedule.rs": [1605],
   "src/engine/schedule/policies.rs": [847],
   "src/engine/world.rs": [2076],
@@ -22,22 +22,21 @@
   "src/runtime/mod.rs": [896],
   "src/runtime/sampler.rs": [1897],
   "src/top.rs": [1940],
-  "src/wrapper.rs": [3071]
+  "src/wrapper.rs": [3040]
  },
  "too_many_lines": {
   "src/bench.rs::analyze": [223],
   "src/bench.rs::fit_memory": [171],
   "src/bench.rs::main": [161],
-  "src/engine/effect.rs::build_snapshot": [238],
-  "src/engine/effect.rs::build_task_record": [101],
   "src/engine/effect.rs::project_effects": [495],
+  "src/engine/effect/snapshot_view.rs::build_snapshot": [238],
   "src/engine/schedule.rs::commit_plan": [225],
   "src/engine/schedule.rs::compute_lease_targets": [106],
   "src/engine/schedule.rs::project_schedule": [448],
   "src/engine/schedule/policies.rs::plan_easy_walk": [658],
   "src/engine/schedule/policies.rs::plan_fifo_walk": [126],
   "src/engine/session.rs::project_wire": [272],
-  "src/engine/wire.rs::parse_client_line": [181],
+  "src/engine/wire.rs::parse_client_line": [179],
   "src/engine/world.rs::apply_fact": [467],
   "src/engine/world.rs::apply_sample": [221],
   "src/engine/world.rs::check_invariants": [152],
@@ -48,7 +47,7 @@
   "src/main.rs::run": [114],
   "src/pool.rs::decide_fifo": [127],
   "src/runtime/mod.rs::serve": [490],
-  "src/runtime/replay.rs::convert_events_jsonl_to_trace": [421],
+  "src/runtime/replay.rs::convert_events_jsonl_to_trace": [409],
   "src/runtime/sampler.rs::sample": [143, 105],
   "src/supervise.rs::supervise_inner": [103],
   "src/top.rs::detail": [171],
@@ -56,7 +55,7 @@
   "src/top.rs::running_table": [220],
   "src/top.rs::section": [109],
   "src/top.rs::title_line": [117],
-  "src/wrapper.rs::main": [688],
+  "src/wrapper.rs::main": [686],
   "src/wrapper.rs::nested": [201],
   "src/wrapper.rs::size_memory": [124]
  }
