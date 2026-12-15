@@ -5,7 +5,6 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-
 #[path = "../src/bench_cli.rs"]
 mod bench_cli;
 

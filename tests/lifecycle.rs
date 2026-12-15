@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -979,6 +979,24 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
 /// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays
 /// pending. It writes its pid to `argv[2]` once ready, and on SIGUSR1 writes to `argv[1]` whether
 /// a SIGTERM is pending (`pending` or `none`).
+#[test]
+fn a_per_user_server_keeps_its_runtime_directory_private() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-perm-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let rt = dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o755)).unwrap();
+    let e = Env {
+        server: spawn_server(&dir, &[], MACHINE),
+        dir,
+    };
+    e.listening();
+    assert_eq!(
+        fs::metadata(&rt).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
 const SIGTERM_PROBE_PY: &str = r#"
 import os, signal, sys, time
 os.setpgrp()
