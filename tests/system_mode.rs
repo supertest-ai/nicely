@@ -391,7 +391,9 @@ fn names(dir: &Path) -> Vec<String> {
 fn req(sock: &Path) -> (UnixStream, PathBuf) {
     use std::io::{BufRead, BufReader, Write};
     let mut s = UnixStream::connect(sock).unwrap();
-    writeln!(s, "REQ 1 background").unwrap();
+    let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
+    let proto = serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"].clone();
+    writeln!(s, "REQ 1 background proto={proto}").unwrap();
     let mut line = String::new();
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut line)
