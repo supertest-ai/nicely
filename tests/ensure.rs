@@ -150,7 +150,6 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// Writes an executable script at `path`, from a child process (see `Env::other`).
 /// Runs a fixture executable once, untimed. macOS assesses every new executable on its first exec
 /// (XProtect), one at a time across the host: with fresh copies and scripts under load, that
 /// one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines a test gives
@@ -225,40 +224,6 @@ fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
     );
     let pid = server.id() as i32;
     assert_eq!(e.server_pid(), Some(pid));
-}
-
-#[test]
-fn ensure_prefers_a_newer_default_nicely() {
-    let e = Env::new("default", "--pool 3");
-    let other = e.other();
-    let home = e.dir.join("home");
-    fs::create_dir_all(&home).unwrap();
-    // The newer default: the other copy, without this test's version override.
-    let cand = e.dir.join("cand-default");
-    script(
-        &cand,
-        &format!(
-            "#!/bin/sh\nunset NICELY_TEST_VERSION\nexec \"{}\" \"$@\"\n",
-            other.display()
-        ),
-    );
-    let mise = e.dir.join("fake-mise");
-    script(&mise, &format!("#!/bin/sh\necho \"{}\"\n", cand.display()));
-    let out = e
-        .nicely(Path::new(NICELY), &["ensure"])
-        .env("HOME", &home)
-        .env("NICELY_TEST_VERSION", "0.0.1")
-        .env("NICELY_TEST_MISE", &mise)
-        .env("NICELY_TEST_DEADLINE_MS", "15000")
-        .output()
-        .unwrap();
-    ok(&out);
-    let id = e.identity().expect("server identity");
-    assert_eq!(
-        id["exe"],
-        other.canonicalize().unwrap().display().to_string(),
-        "the default binary serves"
-    );
 }
 
 #[test]
