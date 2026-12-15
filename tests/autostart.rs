@@ -177,6 +177,29 @@ fn a_server_that_cannot_start_leaves_the_task_ungoverned_at_its_maximum() {
 }
 
 #[test]
+fn a_server_that_cannot_start_leaves_the_task_ungoverned_at_its_off_width() {
+    let d = Dir::new("failoff");
+    let out = d
+        .cmd(&[
+            "--cpus",
+            "2..6",
+            "--off-cpus",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "echo {cpus}",
+        ])
+        .env("NICELY_SOCK", d.0.join("missing/s"))
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("running ungoverned with 1 CPUs"), "{err}");
+}
+
+#[test]
 fn a_server_that_exits_at_once_is_not_waited_for() {
     let d = Dir::new("bad");
     // Bad server arguments: the started server exits with usage at once.

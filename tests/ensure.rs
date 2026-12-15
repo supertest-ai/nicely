@@ -230,6 +230,30 @@ fn get_status(addr: SocketAddr) -> (String, String) {
 }
 
 #[test]
+fn ensure_fails_loudly_when_no_server_can_start() {
+    let e = Env::new("fail", "--pool 3");
+    // The socket's directory doesn't exist, so neither a lock nor a server can be made there.
+    let sock = e.dir.join("missing/s");
+    let out = e
+        .nicely(Path::new(NICELY), &["ensure"])
+        .env("NICELY_SOCK", &sock)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&*sock.display().to_string()),
+        "names the socket: {err}"
+    );
+
+    // A server that exits at once (bad arguments in the config file) is a failure too.
+    let bad = Env::new("bad", "--no-such-flag");
+    let out = bad.ensure();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(bad.server_pid(), None, "no server holds the socket");
+}
+
+#[test]
 fn a_supervisor_running_ensure_keeps_the_status_endpoint_up_across_a_crash() {
     let e = Env::new("e2e", "--pool 2 --idle-exit 0 --status-http 127.0.0.1:0");
 

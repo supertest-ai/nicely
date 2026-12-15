@@ -286,6 +286,33 @@ fn retire_and_replace(tag: &str, status_http: bool) {
 }
 
 #[test]
+fn a_socket_that_cannot_be_bound_is_named_in_the_error() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-sockbind-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    // A non-empty directory where the socket belongs can't be removed or bound over.
+    fs::create_dir_all(dir.join("s/occupied")).unwrap();
+    let sock = dir.join("s");
+    let out = Command::new(NICELY)
+        .arg("serve")
+        .env("NICELY_SOCK", &sock)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_SERVE_ARGS")
+        .env_remove("NICELY_LOG")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&sock.display().to_string()),
+        "the bind error doesn't name the socket: {stderr}"
+    );
+}
+
+#[test]
 fn a_retiring_server_frees_its_lock_before_its_start_lock() {
     retire_and_replace("retire", false);
 }
