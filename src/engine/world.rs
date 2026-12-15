@@ -776,12 +776,6 @@ pub struct WorldState {
     /// than the discovered Docker VM `MemTotal`.
     #[serde(default)]
     pub explicit_budget_vm_warned: bool,
-    /// Tasks granted without a systemd scope since the server started.
-    #[serde(default)]
-    pub unscoped_total: u64,
-    /// `require_scope` tasks that ran and ended without a sample seeing them in their scope.
-    #[serde(default)]
-    pub scope_unconfirmed_total: u64,
 }
 
 impl WorldState {
@@ -828,8 +822,6 @@ impl WorldState {
             dropped_results: 0,
             emitted_server_start: false,
             explicit_budget_vm_warned: false,
-            unscoped_total: 0,
-            scope_unconfirmed_total: 0,
         }
     }
 
@@ -1786,7 +1778,6 @@ impl WorldState {
                     .map(|(pid, start_time)| ProcKey { pid, start_time })
             });
             t.scope_violation = true;
-            self.unscoped_total += 1;
             if let Some(l) = leader {
                 kills.push((tid, l));
             }

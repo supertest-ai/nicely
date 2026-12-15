@@ -1711,9 +1711,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             t.grant_ctx = Some(adm.ctx.clone());
             t.last_blocked = None;
             t.past_head = adm.past_head;
-            if t.want.unscoped {
-                w.unscoped_total += 1;
-            }
             if t.want.unmeasured {
                 t.daemon_base_mb = w.machine.daemon_mem_mb;
                 t.daemon_anon_base_mb = w.machine.daemon_anon_mb;

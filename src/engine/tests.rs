@@ -9921,9 +9921,7 @@ fn unscoped_want_frame() -> ClientFrame {
 }
 
 #[test]
-fn require_scope_grants_a_cgroup_task_it_can_see_and_counts_nothing_unscoped() {
-    use crate::engine::effect::build_snapshot;
-    use crate::engine::schedule::SchedulePlan;
+fn require_scope_grants_a_cgroup_task_it_can_see() {
     let mut s = require_scope_state();
     let mut seq = 0u64;
     // A task that says it will be scoped, from a process the server can see, is granted.
@@ -9935,28 +9933,6 @@ fn require_scope_grants_a_cgroup_task_it_can_see_and_counts_nothing_unscoped() {
         cgroup_want_frame(),
     );
     assert_eq!(granted_conns(&e), vec![ConnId(2)]);
-    assert_eq!(
-        build_snapshot(&s.world, &SchedulePlan::default()).unscoped_total,
-        0
-    );
-}
-
-#[test]
-fn without_require_scope_an_unscoped_task_runs_and_unscoped_total_counts_it_for_good() {
-    let mut s = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
-    let mut seq = 0u64;
-    let total = unscoped_total;
-    assert_eq!(total(&s), 0);
-    let e = request(&mut s, &mut seq, ConnId(1), None, unscoped_want_frame());
-    assert_eq!(granted_conns(&e), vec![ConnId(1)]);
-    assert_eq!(total(&s), 1);
-    // Still counted once it has gone: the count is since the server started, not running now.
-    send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
-    assert!(s.world.tasks.is_empty());
-    assert_eq!(total(&s), 1);
-    let e = request(&mut s, &mut seq, ConnId(2), None, unscoped_want_frame());
-    assert_eq!(granted_conns(&e), vec![ConnId(2)]);
-    assert_eq!(total(&s), 2);
 }
 
 // ---- require_scope: the server's own observation of a task's scope ----
@@ -10087,15 +10063,6 @@ fn kills(effects: &[Effect]) -> Vec<(i32, Option<ProcKey>)> {
         .collect()
 }
 
-fn scope_unconfirmed_totals(s: &EngineState) -> (u64, u64) {
-    use crate::engine::effect::{build_http_status, build_snapshot};
-    use crate::engine::schedule::SchedulePlan;
-    (
-        build_http_status(&s.world, "h").scope_unconfirmed_total,
-        build_snapshot(&s.world, &SchedulePlan::default()).scope_unconfirmed_total,
-    )
-}
-
 #[test]
 fn require_scope_refuses_what_it_cannot_observe_or_that_says_it_has_no_scope() {
     let cases: Vec<(&str, Option<ProcKey>, ClientFrame)> = vec![
@@ -10167,7 +10134,6 @@ fn a_task_seen_in_its_scope_is_confirmed_and_checked_no_more() {
     ))
     .expect("record");
     assert!(!rec.scope_unconfirmed && !rec.scope_violation, "{rec:?}");
-    assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }
 
 /// This covers a `systemd-run` still waiting on the user bus at G, the grace from
@@ -10194,7 +10160,6 @@ fn a_child_outside_the_scope_after_the_grace_is_killed_and_recorded() {
     // Past it twice running: the child's group is killed, once.
     let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 2_000, outside);
     assert_eq!(kills(&e), vec![(child.pid, Some(child))]);
-    assert_eq!(unscoped_total(&s), 1, "counted when it happens");
     let (asked, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 3_000, outside);
     assert!(!asked && kills(&e).is_empty());
     let rec = task_record(&send_at(
@@ -10206,8 +10171,6 @@ fn a_child_outside_the_scope_after_the_grace_is_killed_and_recorded() {
     .expect("record");
     assert!(rec.unscoped && rec.scope_violation, "{rec:?}");
     assert!(!rec.scope_unconfirmed, "{rec:?}");
-    assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
-    assert_eq!(unscoped_total(&s), 1);
 }
 
 #[test]
@@ -10276,14 +10239,12 @@ fn a_wrapper_with_no_children_is_never_shot_but_ends_unconfirmed() {
     ))
     .expect("record");
     assert!(rec.scope_unconfirmed && !rec.scope_violation, "{rec:?}");
-    assert_eq!(scope_unconfirmed_totals(&s), (1, 1));
 }
 
 #[test]
-fn a_task_that_ends_before_any_sample_is_recorded_unconfirmed_and_counted() {
+fn a_task_that_ends_before_any_sample_is_recorded_unconfirmed() {
     let mut s = require_scope_state();
     let mut seq = 0;
-    assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
     granted_cgroup_task(&mut s, &mut seq);
     let rec = task_record(&send_at(
         &mut s,
@@ -10293,7 +10254,6 @@ fn a_task_that_ends_before_any_sample_is_recorded_unconfirmed_and_counted() {
     ))
     .expect("record");
     assert!(rec.scope_unconfirmed, "{rec:?}");
-    assert_eq!(scope_unconfirmed_totals(&s), (1, 1));
 }
 
 #[test]
@@ -10311,7 +10271,6 @@ fn without_require_scope_nothing_is_checked_and_nothing_is_marked() {
     ))
     .expect("record");
     assert!(!rec.scope_unconfirmed && !rec.scope_violation);
-    assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }
 
 #[test]
@@ -10328,17 +10287,6 @@ fn the_effective_require_scope_is_reported() {
             on
         );
     }
-}
-
-fn unscoped_total(s: &EngineState) -> u64 {
-    use crate::engine::effect::{build_http_status, build_snapshot};
-    use crate::engine::schedule::SchedulePlan;
-    let http = build_http_status(&s.world, "h").unscoped_total;
-    assert_eq!(
-        http,
-        build_snapshot(&s.world, &SchedulePlan::default()).unscoped_total
-    );
-    http
 }
 
 fn cmd_ended(s: &mut EngineState, seq: &mut u64, mono_ms: u64) {
@@ -10381,8 +10329,6 @@ fn once_cmd_has_ended_the_wrappers_own_helpers_are_never_a_violation() {
     .expect("record");
     assert!(rec.scope_unconfirmed, "{rec:?}");
     assert!(!rec.scope_violation && !rec.unscoped, "{rec:?}");
-    assert_eq!(scope_unconfirmed_totals(&s), (1, 1));
-    assert_eq!(unscoped_total(&s), 0);
 }
 
 #[test]
@@ -10510,7 +10456,6 @@ fn a_task_confirmed_before_cmd_ended_is_recorded_confirmed() {
     ))
     .expect("record");
     assert!(!rec.scope_unconfirmed && !rec.scope_violation, "{rec:?}");
-    assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
 }
 
 /// What a jobserver lease (`nicely run -n N`) from `peer`, with `ancestors` above it, gets.

@@ -41,11 +41,11 @@ host that can't (macOS, or Linux without one), every task is refused and the ref
 The server reads scopes from the unified (cgroup v2) hierarchy. On a cgroup v1-only host a
 wrapper can still make a scope, but the server can't see it: each task's processes count as
 unreadable, so a task still running 10 s after its grant is killed.
-Set it in any of these places; earlier ones win:
-1. `NICELY_REQUIRE_SCOPE=1` in the server's environment;
-2. the system config, `/etc/nicely/config.toml`, which must also set `socket`: without one the
-   whole file is ignored with a warning, `require_scope` included;
-3. the server's own `config.toml`.
+Set it with `NICELY_REQUIRE_SCOPE=1` in the server's environment, or `require_scope = true` in
+the server's own `config.toml`; the environment wins. An unclear value stops `nicely serve` with
+exit `64`: in the environment anything but `1`/`true`/`yes` or `0`/`false`/`no`, in the file
+anything but `true` or `false`, or a file that names `require_scope` but doesn't parse. Every other
+fault in `config.toml` is still only a warning.
 
 The server decides from what it can observe, not from what a client says about itself.
 
@@ -78,16 +78,14 @@ reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after 
   processes the server can't read. A violation seen on **two samples in a row** gets a process
   group killed, once: the child's own group, or failing that the group the wrapper reported.
   Because it takes two samples, a kill can come up to a second after the 10 s. The `task` event
-  then has `unscoped: true` and `scope_violation: true`, and the task is counted in
-  `unscoped_total`.
+  then has `unscoped: true` and `scope_violation: true`.
 - Before the scope exists, `systemd-run` itself is the wrapper's child, outside any scope. So a
   `systemd-run` still waiting on the user bus 10 s after the grant is killed: it fails closed.
 - The server never counts itself among a task's processes (a wrapper that started the server
   keeps it as a child), and never signals its own process group.
 
 **Ended unconfirmed:** a task that ran and ended without any sample seeing it in its scope has
-`scope_unconfirmed: true` on its `task` event and is counted in `scope_unconfirmed_total`. That
-happens to a command shorter than a sample, or one that was killed.
+`scope_unconfirmed: true` on its `task` event. That happens to a command shorter than a sample, or one that was killed.
 
 Limits:
 
@@ -102,12 +100,7 @@ Limits:
 - A wrapper inside a container or another pid namespace usually has no systemd user manager, so its
   tasks are refused.
 - Tasks granted before a restart by a server without the setting keep running unchecked.
-- With `--supervised`, the server exits `64` naming the file, instead of a warning and the
-  defaults, when its `config.toml` can't be read, doesn't parse, or has a known key of the wrong
-  type. The system config stops it only when that file is there and can't be read, doesn't parse,
-  or has a `require_scope` that isn't `true` or `false`. A non-boolean `require_scope` there is
-  otherwise ignored with one warning from each command that reads the file, and the file's
-  `socket` still stands. `nicely serve --check-config` runs these checks without starting.
+- The system config (`/etc/nicely/config.toml`) doesn't set it.
 
 ### Precedence rules
 
@@ -154,8 +147,7 @@ exits [`76`](#exit-codes).
 
 **System mode** (`/etc/nicely/config.toml`): a host-wide server, run by a system service, serves
 every user of the host. The file sets `socket` (an absolute path, for example
-`"/run/nicely/nicely.sock"`) and may set `supervised = true` and `require_scope = true` (see
-[Requiring a scope](#requiring-a-scope)). It is read before the per-user
+`"/run/nicely/nicely.sock"`) and may set `supervised = true`. It is read before the per-user
 config, and nothing a user sets overrides it: every command uses its `socket`, `NICELY_SOCK` and
 `NICELY_SUPERVISED` are ignored with a one-line warning, and wrappers and `nicely ensure` behave as
 supervised. A wrapper judges the server alive only by connecting to the socket, and its "running
@@ -203,10 +195,10 @@ relative to `/sys/fs/cgroup` and may carry a leading `/` or `/sys/fs/cgroup/` pr
   `nicely serve` warns once and falls back to the default discovery. Ignored on macOS.
 
 **Config file resilience:** Unknown keys in `config.toml` are ignored so older binaries can read
-newer config files. For a wrapper or an unsupervised server, a malformed or unreadable file
-prints a single warning line to stderr (including the line number on syntax errors) and is treated
-as absent, so it never breaks a build. A server started with `nicely serve --supervised` exits `64`
-instead; see [Requiring a scope](#requiring-a-scope) for exactly when.
+newer config files. A malformed or unreadable file prints a single warning line to stderr
+(including the line number on syntax errors) and is treated as absent, so it never breaks a build.
+The one exception is an unclear `require_scope`, which stops `nicely serve`; see
+[Requiring a scope](#requiring-a-scope).
 
 > [!NOTE]
 > Setting `NICELY=1` only in a project `mise.local.toml` works only in shells that load `mise`'s
@@ -397,7 +389,6 @@ nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted upward on live bursts and, for measured tasks, decayed after a warm-up; see [how-it-works](how-it-works.md#fractional-peak-cpu-charging-v1_peak)) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
 | `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. |
-| `--check-config` | Off | Run the configuration checks this server would run (its arguments, its `config.toml`, the system config with `--supervised`, and `NICELY_REQUIRE_SCOPE`), print `config ok`, and exit `0`; or exit `64` naming what fails. Starts nothing, binds nothing and writes nothing. Give it the arguments and environment the server runs with. |
 | `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`"schema_version": 2`; `HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. If the address can't be bound (for example it's in use), a `--supervised` server exits with an error naming it; any other server warns once, records `status_http_error` in its `server_start` event, and keeps governing without HTTP status. |
 
 > [!TIP]
@@ -479,13 +470,8 @@ one-line error (exiting `76`) if the server speaks another protocol.
   - `args_source`: where `nicely serve` got its arguments (`"config"`, `"env_fallback"`,
     `"built_in"`, or `"explicit_argv"`; omitted by older servers, also shown in `nicely top`'s
     title bar and `/v1/status`).
-  - `unscoped_total`: tasks granted without a systemd scope, or killed by `require_scope` for
-    running outside one, since the server started (always
-    present, `0` when none; also in `/v1/status`). See `NICELY_CGROUP` and `NICELY_REQUIRE_SCOPE`.
   - `require_scope`: whether this server requires a scope (also in `/v1/status` and its
-    `server_start` event). `scope_unconfirmed_total`: tasks under it that ran and ended without the
-    server seeing them in their scope (always present, `0` when none; also in `/v1/status`). See
-    [Requiring a scope](#requiring-a-scope).
+    `server_start` event). See [Requiring a scope](#requiring-a-scope).
   - `cpus_nominal`, `cpus_pool`, `cpus_used`: nominal cores, current governed share, and rounded
     committed CPU charge across active tasks and top-level leases.
   - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset fed to
@@ -845,7 +831,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
 | `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). Ignored in system mode, where `/etc/nicely/config.toml` names the socket. |
-| `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (memory is then held to its cap by the wrapper's 200 ms watchdog) and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped` and in `unscoped_total`, and recorded with `unscoped: true` in its `task` event. A server with `NICELY_REQUIRE_SCOPE` refuses such a task instead. |
+| `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (memory is then held to its cap by the wrapper's 200 ms watchdog) and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped`, and recorded with `unscoped: true` in its `task` event. A server with `NICELY_REQUIRE_SCOPE` refuses such a task instead. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
 | `NICELY_TASK_ID` | Wrapper (nested), exported to `CMD` | The task's ID, as in `--label=nicely.task=<id>` (see `NICELY_CONTAINER_ARGS` above); inherited by nested tasks, unset when ungoverned. |
@@ -858,7 +844,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |
 | `NICELY_OTEL_TRACES_FILE` | Server | Opt-in path (`0600`) for writing OTLP-JSON lines for `engine.step` and `runtime.effect` spans. |
 | `NICELY_HANDOFF` | Wrapper, `status`, `top` | Internal marker set during binary handoff so the target binary does not hand off again; stripped before running `CMD`. |
-| `NICELY_REQUIRE_SCOPE` | Server (Linux) | `1`, `true` or `yes` turns it on; `0`, `false` or `no` turns it off, in any case. Any other value stops `nicely serve` with exit `64`. Overrides `require_scope` in either config file; off by default. See [Requiring a scope](#requiring-a-scope). |
+| `NICELY_REQUIRE_SCOPE` | Server (Linux) | `1`, `true` or `yes` turns it on; `0`, `false` or `no` turns it off, in any case. Any other value stops `nicely serve` with exit `64`. Overrides `require_scope` in `config.toml`; off by default. See [Requiring a scope](#requiring-a-scope). |
 | `NICELY_REQUEUE` | Wrapper | Internal: the original arrival (epoch ms) a queued wrapper passes on when it hands off to a replacement server's binary, so the handed-off wrapper re-asks with `arrived_ms=` and keeps its place in the queue; stripped before running `CMD`. |
 | `NICELY_NO_JOB_CONTROL` | Wrapper | Internal marker set during macOS verified binary handoff when the outer wrapper lacks a job-control parent (for example, a session-leader PTY), so the handed-off wrapper does not mistake the outer handoff process for a job-control shell and deadlock on `raise(SIGSTOP)` (instead tearing down stopped children); stripped before running `CMD`. |
 | `NICELY_SERVE_ARGS_SOURCE` | Wrapper (autostart), `ensure`, `serve` | Internal marker naming where an auto-started server got its arguments (`config`, `env_fallback`, or `built_in`); set only in the server's environment. |

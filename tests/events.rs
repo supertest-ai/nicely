@@ -2020,7 +2020,6 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(stderr_lines(&out).len(), 1, "one warning: {out:?}");
     assert_eq!(e.task("no-systemd-run")["unscoped"], true);
-    let mut ran_unscoped = 1;
 
     // 2. systemd-run, but no user bus.
     let _ = fs::remove_file(e.dir.join("ran"));
@@ -2029,7 +2028,6 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
         assert!(e.dir.join("ran").exists(), "the task ran: {out:?}");
         assert_eq!(stderr_lines(&out).len(), 1, "one warning: {out:?}");
         assert_eq!(e.task("no-user-bus")["unscoped"], true);
-        ran_unscoped += 1;
     } else {
         use std::io::Write;
         let _ = writeln!(
@@ -2065,16 +2063,11 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     assert_eq!(t["unscoped"], true, "{t}");
     let http = http_status(&addr);
     assert_eq!(http["running_unscoped"], 1, "{http}");
-    ran_unscoped += 1;
-    // Every unscoped task since the server started, not only the one running now.
-    assert_eq!(http["unscoped_total"], ran_unscoped, "{http}");
     fs::write(&go, "").unwrap();
     let out = held.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(stderr_lines(&out).is_empty(), "no warning: {out:?}");
     assert_eq!(e.task("cgroup-off")["unscoped"], true);
-    assert_eq!(http_status(&addr)["unscoped_total"], ran_unscoped);
-    assert_eq!(e.status()["unscoped_total"], ran_unscoped);
 
     // 4. With a user manager the task has its scope and isn't marked.
     let uid = unsafe { libc::getuid() };
@@ -2086,7 +2079,6 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(e.task("scoped").get("unscoped").is_none());
-        assert_eq!(http_status(&addr)["unscoped_total"], ran_unscoped);
     }
 }
 
@@ -2183,8 +2175,6 @@ fn a_server_that_requires_a_scope_refuses_a_task_it_cannot_scope_and_nothing_run
         .unwrap();
     refused(&out, "handed-off", "NICELY_CGROUP=0");
 
-    assert_eq!(http_status(&addr)["unscoped_total"], 0, "none ran");
-    assert_eq!(e.status()["unscoped_total"], 0);
     let _ = fs::remove_dir_all(&cfg);
 }
 
@@ -2299,9 +2289,6 @@ fn a_hand_written_cgroup_want_whose_child_runs_outside_its_scope_is_killed_after
         "{t}"
     );
     assert!(t.get("scope_unconfirmed").is_none(), "{t}");
-    assert_eq!(http_status(&addr)["unscoped_total"], 1);
-    assert_eq!(e.status()["unscoped_total"], 1);
-    assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -2334,13 +2321,11 @@ fn what_runs_outside_the_scope_after_cmd_ended_is_never_killed() {
         t.get("scope_violation").is_none() && t.get("unscoped").is_none(),
         "{t}"
     );
-    assert_eq!(http_status(&addr)["unscoped_total"], 0);
-    assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 1);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_task_that_ends_before_its_scope_is_seen_is_recorded_unconfirmed_and_counted() {
+fn a_task_that_ends_before_its_scope_is_seen_is_recorded_unconfirmed() {
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -2354,7 +2339,6 @@ fn a_task_that_ends_before_its_scope_is_seen_is_recorded_unconfirmed_and_counted
             ("NICELY_TEST_SCOPE_GRACE_MS", "500"),
         ],
     );
-    assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 0);
     // Its child exits at once; it then holds the grant past the grace, with no child, and is
     // never shot.
     let mut client = hand_client(&e, "hand-short", "true", "1.5");
@@ -2363,7 +2347,6 @@ fn a_task_that_ends_before_its_scope_is_seen_is_recorded_unconfirmed_and_counted
     assert_eq!(t["ran"], true, "{t}");
     assert_eq!(t["scope_unconfirmed"], true, "{t}");
     assert!(t.get("scope_violation").is_none(), "{t}");
-    assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -2442,7 +2425,6 @@ fn with_a_user_manager_a_scoped_task_and_its_nested_task_run_confirmed() {
     assert!(outer.get("scope_unconfirmed").is_none(), "{outer}");
     assert!(outer.get("unscoped").is_none(), "{outer}");
     assert_eq!(e.task("scoped-inner")["ran"], true);
-    assert_eq!(http_status(&addr)["scope_unconfirmed_total"], 0);
 }
 
 #[test]
@@ -2465,119 +2447,6 @@ fn require_scope_is_reported_in_the_event_log_status_json_and_http_status() {
     }
 }
 
-#[test]
-fn require_scope_in_the_system_config_is_honoured_and_a_broken_one_stops_the_server() {
-    let dir = PathBuf::from("/tmp").join(format!("ne-rs-sys-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let sys = dir.join("system.toml");
-    let sock = dir.join("s");
-    // System mode: the system config names the socket.
-    let serve = || {
-        let mut c = serve_cmd(&dir, &["--no-feedback", "--pool", "2", "--supervised"]);
-        c.env("NICELY_TEST_SYSTEM_CONFIG", &sys)
-            .env_remove("NICELY_SOCK")
-            .stderr(std::process::Stdio::piped());
-        c
-    };
-    fs::write(
-        &sys,
-        format!("socket = \"{}\"\nrequire_scope = true\n", sock.display()),
-    )
-    .unwrap();
-    let mut server = serve().spawn().unwrap();
-    until(10, "the server listens", || sock.exists());
-    let out = Command::new(NICELY)
-        .args(["status", "--json"])
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("NICELY_TEST_SYSTEM_CONFIG", &sys)
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("XDG_STATE_HOME", &dir)
-        .env("XDG_CONFIG_HOME", dir.join("config"))
-        .output()
-        .unwrap();
-    let _ = server.kill();
-    let _ = server.wait();
-    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    assert_eq!(status["require_scope"], true, "{out:?}");
-    // A system config that doesn't parse stops a supervised server, naming it.
-    let _ = fs::remove_file(&sock);
-    fs::write(
-        &sys,
-        format!("socket = \"{}\"\nrequire_scope = tru\n", sock.display()),
-    )
-    .unwrap();
-    let out = serve().output().unwrap();
-    assert_eq!(out.status.code(), Some(64), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("system.toml"),
-        "{out:?}"
-    );
-    assert!(!sock.exists(), "never listened");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn check_config_runs_the_servers_config_checks_and_starts_nothing() {
-    let dir = PathBuf::from("/tmp").join(format!("ne-check-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("cfg/nicely")).unwrap();
-    let check = |env: &[(&str, &str)]| {
-        let mut c = serve_cmd(&dir, &["--supervised", "--check-config"]);
-        c.env("XDG_CONFIG_HOME", dir.join("cfg"));
-        for (k, v) in env {
-            c.env(k, v);
-        }
-        c.output().unwrap()
-    };
-    let cfg = dir.join("cfg/nicely/config.toml");
-    fs::write(&cfg, "supervised = true\nrequire_scope = true\n").unwrap();
-    let ok = check(&[]);
-    assert_eq!(ok.status.code(), Some(0), "{ok:?}");
-    fs::write(&cfg, "require_scope = tru\n").unwrap();
-    let bad = check(&[]);
-    assert_eq!(bad.status.code(), Some(64), "{bad:?}");
-    assert!(
-        String::from_utf8_lossy(&bad.stderr).contains("config.toml"),
-        "{bad:?}"
-    );
-    fs::write(&cfg, "").unwrap();
-    let env = check(&[("NICELY_REQUIRE_SCOPE", "")]);
-    assert_eq!(
-        env.status.code(),
-        Some(64),
-        "an empty value is unclear too: {env:?}"
-    );
-    // It agrees with `serve` on every check made before binding, not only the config files.
-    for args in [
-        &["--status-http", "0.0.0.0:9448"][..],
-        &["--no-feedback", "--baseline", "1"][..],
-        &["--pool", "0"][..],
-    ] {
-        let flagged = serve_cmd(&dir, &["--supervised", "--check-config"])
-            .args(args)
-            .env("XDG_CONFIG_HOME", dir.join("cfg"))
-            .output()
-            .unwrap();
-        let served = serve_cmd(&dir, &["--supervised"])
-            .args(args)
-            .env("XDG_CONFIG_HOME", dir.join("cfg"))
-            .output()
-            .unwrap();
-        assert_eq!(
-            flagged.status.code(),
-            served.status.code(),
-            "{args:?}: {flagged:?}"
-        );
-        assert_ne!(flagged.status.code(), Some(0), "{args:?}");
-    }
-    // Nothing listened, nothing was recorded.
-    assert!(!dir.join("s").exists());
-    assert!(!dir.join("nicely").exists());
-    let _ = fs::remove_dir_all(&dir);
-}
-
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn require_scope_on_a_host_that_cannot_scope_refuses_every_task_and_says_why() {
@@ -2598,44 +2467,27 @@ fn require_scope_on_a_host_that_cannot_scope_refuses_every_task_and_says_why() {
 }
 
 #[test]
-fn an_unclear_nicely_require_scope_stops_the_server_from_starting() {
+fn an_unclear_require_scope_stops_the_server_from_starting() {
     let dir = PathBuf::from("/tmp").join(format!("ne-rs-bad-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let out = serve_cmd(&dir, &["--no-feedback", "--pool", "2"])
+    fs::create_dir_all(dir.join("config/nicely")).unwrap();
+    let serve = || serve_cmd(&dir, &["--no-feedback", "--pool", "2"]);
+    let out = serve()
         .env("NICELY_REQUIRE_SCOPE", "enabled")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(64), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("NICELY_REQUIRE_SCOPE"));
     assert!(!dir.join("s").exists(), "never listened");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_supervised_server_with_a_malformed_config_does_not_start() {
-    let dir = PathBuf::from("/tmp").join(format!("ne-cfg-bad-{}", std::process::id()));
-    fs::create_dir_all(dir.join("cfg/nicely")).unwrap();
-    fs::write(dir.join("cfg/nicely/config.toml"), "require_scope = tru\n").unwrap();
-    let serve = |supervised: bool| {
-        let mut c = serve_cmd(&dir, &["--no-feedback", "--pool", "2"]);
-        if supervised {
-            c.arg("--supervised");
-        }
-        c.env("XDG_CONFIG_HOME", dir.join("cfg"))
-            .stderr(std::process::Stdio::piped());
-        c
-    };
-    let out = serve(true).output().unwrap();
-    assert_eq!(out.status.code(), Some(64), "{out:?}");
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("config.toml"), "names the file: {err}");
-    assert!(!dir.join("s").exists(), "never listened");
-    // An unsupervised server warns and runs on defaults.
-    let mut server = serve(false).spawn().unwrap();
-    until(10, "the unsupervised server listens", || {
-        dir.join("s").exists()
-    });
-    let _ = server.kill();
-    let _ = server.wait();
+    // In the server's config.toml too, whether a wrong type or a file that doesn't parse.
+    for bad in ["require_scope = \"yes\"\n", "require_scope = tru\n"] {
+        fs::write(dir.join("config/nicely/config.toml"), bad).unwrap();
+        let out = serve().output().unwrap();
+        assert_eq!(out.status.code(), Some(64), "{bad}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("config.toml"),
+            "{out:?}"
+        );
+        assert!(!dir.join("s").exists(), "never listened");
+    }
     let _ = fs::remove_dir_all(&dir);
 }

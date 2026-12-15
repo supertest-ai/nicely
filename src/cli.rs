@@ -44,10 +44,6 @@ pub(crate) struct ServeOptions {
     /// over from an idle unsupervised server at start.
     #[arg(long)]
     pub supervised: bool,
-    /// Run the configuration checks a server would (its arguments, config files and
-    /// `NICELY_REQUIRE_SCOPE`), then exit `0`, or `64` naming what fails. Starts nothing.
-    #[arg(long)]
-    pub check_config: bool,
 }
 
 #[derive(Parser)]

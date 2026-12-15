@@ -898,12 +898,6 @@ fn main() {
                 },
             };
             cfg.supervised = options.supervised;
-            if options.supervised
-                && let Err(e) = config::check_strict()
-            {
-                eprintln!("nicely serve: {e}");
-                exit(64);
-            }
             cfg.require_scope = config::require_scope().unwrap_or_else(|e| {
                 eprintln!("nicely serve: {e}");
                 exit(64);
@@ -937,14 +931,6 @@ fn main() {
                 })
                 .flatten()
                 .unwrap_or_else(runtime_dir);
-            // Every check `serve` makes before it binds has run: what's left needs the socket.
-            if options.check_config {
-                println!(
-                    "nicely serve: config ok (supervised {}, require_scope {})",
-                    options.supervised, cfg.require_scope
-                );
-                exit(0);
-            }
             let serve = |cfg| {
                 runtime::serve(
                     cfg,
