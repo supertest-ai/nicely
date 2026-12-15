@@ -2914,6 +2914,51 @@ fn nested_parent_container_mem_does_not_meter_or_expand_child_client_pool() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sliced_run_with_container_mem_per_worker_caps_slice_at_client_plus_cw() {
+    let e = Env::with_machine(
+        "cmempw-slice",
+        &["--pool", "4", "--mem-budget", "10000", "--reserve", "0"],
+        "cpus=4,mem_avail=12000",
+    );
+    // Granted w=4: client 200M, C(4) = 100 + 300*4 = 1300M -> host_grant = 1500M ->
+    // cap_mb(1500) = 2250M = 2250 * 1048576 = 2359296000 bytes.
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "1..4",
+            "--mem",
+            "200M",
+            "--container-mem",
+            "100M",
+            "--container-mem-per-worker",
+            "300M",
+            "--key",
+            "cmempw-slice-cap",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice.name.tmp && mv slice.name.tmp slice.name; exec ./hold goslice",
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    wait_for(&e.dir.join("slice.name"));
+    let slice = e.read("slice.name");
+    let uid = unsafe { libc::getuid() };
+    let mem_max_path =
+        format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{slice}/memory.max");
+    let mem_max: u64 = fs::read_to_string(&mem_max_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(mem_max, 2250u64 << 20, "slice {slice} memory.max");
+    e.go("goslice");
+    assert!(finish(c).success());
+}
+
 #[test]
 fn an_ungoverned_nested_task_drops_inherited_task_id_and_container_args() {
     let dir = std::env::temp_dir().join(format!("nw-nested-off-{}", std::process::id()));

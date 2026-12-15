@@ -122,6 +122,17 @@ fn nicely_set_to_anything_but_1_overrides_govern_true() {
 }
 
 #[test]
+fn govern_false_or_no_govern_is_off() {
+    for config in ["govern = false\n", "serve = \"--pool 3\"\n", ""] {
+        let d = Dir::new("file-off", config);
+        let (width, err) = d.width(&mut d.cmd(&[]));
+        assert_eq!(width, "8", "{config:?}");
+        assert_eq!(err, "", "{config:?}");
+        assert_eq!(d.server_pid(), None, "{config:?}: no server was started");
+    }
+}
+
+#[test]
 fn a_malformed_file_warns_once_and_runs_ungoverned() {
     for (config, line) in [
         ("govern = tru\nserve = \"--pool 3\"\n", "line 1"),
