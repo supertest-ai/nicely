@@ -551,6 +551,7 @@ mod tests {
                     thread: None,
                     task_id: None,
                     tags: Default::default(),
+                    repo: None,
                     pid: None,
                     enforce: None,
                     hist_mb: None,

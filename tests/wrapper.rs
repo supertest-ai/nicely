@@ -4521,6 +4521,67 @@ fn nicely_tags_land_on_the_task_record_and_nested_tasks_inherit_them() {
 }
 
 #[test]
+fn a_task_in_a_git_checkout_records_its_repo_and_never_the_remote_url() {
+    let e = Env::new("repo", &["--pool", "4", "--mem-budget", "4000"]);
+    let url = "https://x-access-token:ghs_SECRET@git.internal.example/Acme-Co/Widget.git";
+    let checkout = e.dir.join("widget");
+    fs::create_dir_all(checkout.join(".git")).unwrap();
+    fs::create_dir_all(checkout.join("pkg")).unwrap();
+    fs::write(checkout.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        checkout.join(".git/config"),
+        format!("[remote \"origin\"]\n\turl = {url}\n"),
+    )
+    .unwrap();
+    let out = e
+        .nicely(&[
+            "--cpus",
+            "2",
+            "--key",
+            "repo-outer",
+            "--",
+            "sh",
+            "-c",
+            &format!("{NICELY} --cpus 1 --key repo-inner -- true"),
+        ])
+        .current_dir(checkout.join("pkg"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = e
+        .nicely(&["--cpus", "1", "--key", "repo-outside", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let ev = |task: &str| {
+        until(&format!("task event for {task}"), || {
+            task_events(&e.dir).into_iter().find(|v| v["task"] == task)
+        })
+    };
+    for task in ["repo-outer", "repo-inner"] {
+        assert_eq!(ev(task)["repo"], "acme-co/widget", "{task}");
+    }
+    let outside = ev("repo-outside");
+    assert!(outside.get("repo").is_none(), "outside git: {outside}");
+    // Neither the credential nor the host is written anywhere the server keeps.
+    for f in fs::read_dir(e.dir.join("nicely")).unwrap().flatten() {
+        if f.path().is_file() {
+            let text = String::from_utf8_lossy(&fs::read(f.path()).unwrap()).into_owned();
+            assert!(
+                !text.contains("ghs_SECRET") && !text.contains("git.internal.example"),
+                "{} leaks the remote",
+                f.path().display()
+            );
+        }
+    }
+}
+
+#[test]
 fn invalid_nicely_tags_warn_once_are_dropped_and_the_task_still_runs() {
     let e = Env::new("badtags", &["--pool", "4", "--mem-budget", "4000"]);
     for (i, bad) in ["Job=1", "a=1,a=2", "novalue", "k=x\u{1}y", "=v"]
