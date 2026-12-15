@@ -91,11 +91,12 @@ class Offenders(unittest.TestCase):
             clippy_line("too_many_lines", "src/a.rs", "    pub fn twin(&self) {", 105),
             clippy_line("too_many_lines", "src/a.rs", "    fn twin(", 143),
             clippy_line("cognitive_complexity", "src/a.rs", "fn big(x: u8) {", 30),
+            clippy_line("cognitive_complexity", "src/a.rs", "    let f = |x: u8| {", 27),
             json.dumps({"reason": "compiler-message", "message": {"code": None, "message": "unused", "spans": []}}),
         ]
         self.assertEqual(lr.offenders(out), {
             "too_many_lines": {"src/a.rs::big": [230], "src/a.rs::twin": [143, 105]},
-            "cognitive_complexity": {"src/a.rs::big": [30]},
+            "cognitive_complexity": {"src/a.rs::big": [30], "src/a.rs::<closure>": [27]},
         })
 
 
