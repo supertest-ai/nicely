@@ -350,21 +350,7 @@ fn off_resolves_open_ended_cpu_ranges_and_scales_memory() {
 }
 
 #[test]
-fn off_the_wrapper_becomes_the_command_same_pid() {
-    let child = Command::new(NICELY)
-        .args(["--cpus", "2", "--", "sh", "-c", "echo $$"])
-        .env_remove("NICELY")
-        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), pid.to_string());
-}
-
-#[test]
-fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
+fn off_the_wrapper_becomes_the_command_so_signals_and_exit_code_pass_straight_through() {
     let mut child = Command::new(NICELY)
         .args([
             "--cpus",
@@ -372,69 +358,138 @@ fn off_signals_reach_the_command_and_its_exit_code_comes_back() {
             "--",
             "sh",
             "-c",
-            "trap 'exit 42' TERM; echo ready; while :; do sleep 0.05; done",
+            "trap 'exit 42' TERM; echo $$; while :; do sleep 0.05; done",
         ])
         .env_remove("NICELY")
         .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    // Wait for the trap to be set (a condition, not a sleep), then signal the pid we spawned.
+    // The trap is set once the command prints its pid (a condition, not a sleep).
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    assert_eq!(line.trim(), "ready");
+    assert_eq!(line.trim(), child.id().to_string(), "same pid");
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     assert_eq!(child.wait().unwrap().code(), Some(42));
 }
 
+/// Exit 64 is what scripts rely on: a bad line, a removed command or flag, or a bad value never
+/// runs anything, prints nothing on stdout, and says why on stderr.
 #[test]
 fn invalid_invocations_have_the_legacy_usage_exit_status() {
-    for args in [
-        &["--cpus", "4", "echo"][..],
-        &["--cpus", "2", "--"],
-        &["--cpus", "0", "--", "echo"],
-        &["--help"],
-        &["run", "-n", "0", "--", "echo"],
-        &["run", "-n", "2", "echo"],
-        &["serve", "--pool", "bogus"],
-        &["--provisional", "--", "echo"],
-        &["--probe-json", "--", "echo"],
-        &["replay", "/unused", "--charge-rule", "bogus"],
-        &["--container-mem", "bogus", "--", "echo"],
-        &["--container-mem-per-worker", "bogus", "--", "echo"],
-    ] {
-        let out = Command::new(NICELY)
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let dead = {
+        let mut c = Command::new("true").spawn().unwrap();
+        c.wait().unwrap();
+        c.id().to_string()
+    };
+    let usage = "usage: ";
+    // (argv, what stderr starts with or names)
+    let rows: &[(&[&str], &str)] = &[
+        (&["--cpus", "4", "echo"], usage),
+        (&["--cpus", "2", "--"], usage),
+        (&["--cpus", "0", "--", "echo"], usage),
+        (&["--help"], usage),
+        (&["run", "-n", "0", "--", "echo"], usage),
+        (&["run", "-n", "2", "echo"], usage),
+        (&["serve", "--pool", "bogus"], usage),
+        (&["--provisional", "--", "echo"], usage),
+        (&["--probe-json", "--", "echo"], usage),
+        (&["replay", "/unused", "--charge-rule", "bogus"], usage),
+        (&["--container-mem", "bogus", "--", "echo"], usage),
+        (
+            &["--container-mem-per-worker", "bogus", "--", "echo"],
+            usage,
+        ),
+        (
+            &[
+                "bench", "--key", "k", "--class", "bogus", "--", "echo", "{cpus}",
+            ],
+            usage,
+        ),
+        // The status endpoint is loopback only.
+        (&["serve", "--status-http", "0.0.0.0:9448"], "loopback"),
+        (
+            &["serve", "--status-http", "192.0.2.1:9448"],
+            "loopback",
+        ),
+        // Removed in 0.11: a leftover in someone's script fails loudly, not runs or is ignored.
+        (&["sample", "1"], usage),
+        (&["cpu", &dead], usage),
+        (&["agent", "install", "codex"], usage),
+        (&["agent", "install", "claude"], usage),
+        (&["serve", "--baseline", "0.5"], usage),
+    ];
+    for &(args, says) in rows {
+        let mut child = Command::new(NICELY)
             .args(args)
             .env_remove("NICELY")
-            .env("XDG_CONFIG_HOME", "/nonexistent")
+            .env_remove("NICELY_SERVE_ARGS")
             .env_remove("NICELY_TEST_MACHINE")
-            .output()
+            .env("HOME", home)
+            .env("CODEX_HOME", home.join("codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+            .env("XDG_CONFIG_HOME", home.join("xdg"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_RUNTIME_DIR", home)
+            .env("NICELY_SOCK", home.join("s"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        // A line that runs anyway (a server, a sampler) is a failure, not a hang.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(64), "{args:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
-        assert!(String::from_utf8_lossy(&out.stderr).starts_with("usage: nicely"));
+        let err = String::from_utf8_lossy(&out.stderr);
+        let said = if says == usage {
+            err.starts_with(usage)
+        } else {
+            err.contains(says)
+        };
+        assert!(said, "{args:?}: stderr should say {says:?}: {err}");
+        assert!(
+            !home.join("codex").exists() && !home.join("claude").exists(),
+            "{args:?} wrote agent config"
+        );
     }
 }
 
 #[test]
 fn repeated_sizing_flags_exit_64_and_name_both_values() {
-    let cases: &[(&str, &str, &str)] = &[
-        ("--cpus", "2", "4"),
-        ("--cpus", "1..4", "2..8"),
-        ("--mem", "500M", "1G"),
-        ("--mem-per-worker", "250M", "500M"),
-        ("--container-mem", "1G", "2G"),
-        ("--container-mem-per-worker", "300M", "600M"),
-        ("--off-cpus", "2", "4"),
-        ("--key", "alpha:test", "beta:test"),
-        ("--class", "gate", "interactive"),
+    // (argv before the flags, flag, first value, second value)
+    let cases: &[(&[&str], &str, &str, &str)] = &[
+        (&[], "--cpus", "2", "4"),
+        (&[], "--cpus", "1..4", "2..8"),
+        (&[], "--mem", "500M", "1G"),
+        (&[], "--mem-per-worker", "250M", "500M"),
+        (&[], "--container-mem", "1G", "2G"),
+        (&[], "--container-mem-per-worker", "300M", "600M"),
+        (&[], "--off-cpus", "2", "4"),
+        (&[], "--key", "alpha:test", "beta:test"),
+        (&[], "--class", "gate", "interactive"),
+        (&["bench"], "--key", "alpha", "beta"),
+        (&["bench", "--key", "k"], "--mem", "500M", "1G"),
+        (&["bench", "--key", "k"], "--mem-per-worker", "200M", "400M"),
+        (&["bench", "--key", "k"], "--class", "gate", "interactive"),
     ];
-    for &(flag, first, second) in cases {
+    for &(pre, flag, first, second) in cases {
+        let flag_row = format!("{pre:?} {flag}");
+        let flag_row = flag_row.as_str();
         // Space-separated form: `--flag first --flag second`
         let out = Command::new(NICELY)
+            .args(pre)
             .args([flag, first, flag, second, "--", "echo", "should-not-run"])
+            .env("XDG_STATE_HOME", "/nonexistent")
+            .env("NICELY_SOCK", "/nonexistent/nicely.sock")
             .env("NICELY", "0")
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
@@ -443,19 +498,22 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
         assert_eq!(
             out.status.code(),
             Some(64),
-            "{flag} {first} {second}: {out:?}"
+            "{flag_row} {first} {second}: {out:?}"
         );
-        assert!(out.stdout.is_empty(), "{flag}: command must not run");
+        assert!(out.stdout.is_empty(), "{flag_row}: command must not run");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             stderr.contains(flag) && stderr.contains(first) && stderr.contains(second),
-            "{flag}: stderr must name flag and both values, got: {stderr:?}"
+            "{flag_row}: stderr must name flag and both values, got: {stderr:?}"
         );
 
         // `=` form mixed with space-separated: `--flag=first --flag second`
         let eq = format!("{flag}={first}");
         let out_eq = Command::new(NICELY)
+            .args(pre)
             .args([&eq, flag, second, "--", "echo", "should-not-run"])
+            .env("XDG_STATE_HOME", "/nonexistent")
+            .env("NICELY_SOCK", "/nonexistent/nicely.sock")
             .env("NICELY", "0")
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_TEST_MACHINE", "cpus=8,mem_avail=16000")
@@ -464,13 +522,16 @@ fn repeated_sizing_flags_exit_64_and_name_both_values() {
         assert_eq!(
             out_eq.status.code(),
             Some(64),
-            "{eq} {flag} {second}: {out_eq:?}"
+            "{pre:?} {eq} {flag} {second}: {out_eq:?}"
         );
-        assert!(out_eq.stdout.is_empty(), "{eq}: command must not run");
+        assert!(
+            out_eq.stdout.is_empty(),
+            "{pre:?} {eq}: command must not run"
+        );
         let stderr_eq = String::from_utf8_lossy(&out_eq.stderr);
         assert!(
             stderr_eq.contains(flag) && stderr_eq.contains(first) && stderr_eq.contains(second),
-            "{eq}: stderr must name flag and both values, got: {stderr_eq:?}"
+            "{pre:?} {eq}: stderr must name flag and both values, got: {stderr_eq:?}"
         );
     }
 

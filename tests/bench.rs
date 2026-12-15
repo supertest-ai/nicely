@@ -5,9 +5,6 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-#[path = "../src/bench_cli.rs"]
-mod bench_cli;
-
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
@@ -191,71 +188,4 @@ fn bench_exits_nonzero_and_still_prints_json_when_a_run_fails() {
     assert_eq!(v["widths"][0]["invalid_reason"], "failed");
     assert_eq!(v["widths"][0]["runs"][0]["exit"], 7);
     assert_eq!(v["knee"]["verdict"], "INSUFFICIENT");
-}
-
-#[test]
-fn bench_rejects_an_invalid_class_with_64_before_running_anything() {
-    let out = Command::new(NICELY)
-        .args([
-            "bench", "--key", "k", "--class", "bogus", "--", "echo", "{cpus}",
-        ])
-        .env("NICELY", "0")
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("XDG_STATE_HOME", "/nonexistent")
-        .env("NICELY_SOCK", "/nonexistent/nicely.sock")
-        .env("NICELY_TEST_MACHINE", MACHINE)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(64), "{out:?}");
-    assert!(out.stdout.is_empty(), "the command must not run: {out:?}");
-}
-
-#[test]
-fn bench_repeated_flags_exit_64_and_name_both_values() {
-    let cases: &[(&str, &str, &str, &[&str])] = &[
-        ("--key", "alpha", "beta", &[]),
-        ("--mem", "500M", "1G", &["--key", "k"]),
-        ("--mem-per-worker", "200M", "400M", &["--key", "k"]),
-        ("--class", "gate", "interactive", &["--key", "k"]),
-    ];
-    for &(flag, first, second, extra) in cases {
-        let out = Command::new(NICELY)
-            .arg("bench")
-            .args(extra)
-            .args([flag, first, flag, second, "--", "echo", "{cpus}"])
-            .env("NICELY", "0")
-            .env("XDG_CONFIG_HOME", "/nonexistent")
-            .env("XDG_STATE_HOME", "/nonexistent")
-            .env("NICELY_SOCK", "/nonexistent/nicely.sock")
-            .env("NICELY_TEST_MACHINE", MACHINE)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(64), "bench {flag}: {out:?}");
-        assert!(out.stdout.is_empty(), "bench {flag}: command must not run");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(flag) && stderr.contains(first) && stderr.contains(second),
-            "bench {flag}: stderr must name flag and both values, got: {stderr:?}"
-        );
-
-        let eq = format!("{flag}={first}");
-        let out_eq = Command::new(NICELY)
-            .arg("bench")
-            .args(extra)
-            .args([&eq, flag, second, "--", "echo", "{cpus}"])
-            .env("NICELY", "0")
-            .env("XDG_CONFIG_HOME", "/nonexistent")
-            .env("XDG_STATE_HOME", "/nonexistent")
-            .env("NICELY_SOCK", "/nonexistent/nicely.sock")
-            .env("NICELY_TEST_MACHINE", MACHINE)
-            .output()
-            .unwrap();
-        assert_eq!(out_eq.status.code(), Some(64), "bench {eq}: {out_eq:?}");
-        assert!(out_eq.stdout.is_empty());
-        let stderr_eq = String::from_utf8_lossy(&out_eq.stderr);
-        assert!(
-            stderr_eq.contains(flag) && stderr_eq.contains(first) && stderr_eq.contains(second),
-            "bench {eq}: stderr must name flag and both values, got: {stderr_eq:?}"
-        );
-    }
 }

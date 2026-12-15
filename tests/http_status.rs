@@ -162,32 +162,6 @@ impl Drop for Env {
 }
 
 #[test]
-fn rejects_non_loopback_status_http_address() {
-    let dir = PathBuf::from("/tmp").join(format!("nh-nonloop-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-
-    for bad in ["0.0.0.0:9448", "192.0.2.1:9448"] {
-        let out = Command::new(NICELY)
-            .args(["serve", "--status-http", bad])
-            .env("NICELY_SOCK", dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &dir)
-            .env("XDG_STATE_HOME", &dir)
-            .env("NICELY_TEST_MACHINE", MACHINE)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(64), "expected exit 64 for {bad}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("loopback"),
-            "expected loopback error for {bad}, got: {stderr}"
-        );
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
     let mut env = Env::new("live", &["--charge-rule", "whole"]);
 
