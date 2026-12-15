@@ -19,6 +19,7 @@ mod identity;
 mod machine;
 mod pool;
 mod report;
+mod run_fifo;
 mod runtime;
 #[cfg(test)]
 mod sim;
@@ -671,20 +672,16 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
     let t0 = Instant::now();
     let s = connect();
     // The lease's FIFO is ours, in our own runtime directory: the server gets only its
-    // descriptor, and we unlink it (ADR 0002 §4).
-    let made = private_runtime_dir().and_then(|dir| {
-        let path = dir.join(format!("r{}.fifo", std::process::id()));
-        token_fifo(&path, 0).map(|f| (path, f))
-    });
-    let (fifo_path, fifo) = match made {
+    // descriptor, and we unlink it (ADR 0002 §4). Its lock, held until then, tells the next run's
+    // sweep that it is in use; a run killed while it waits leaves both, for that sweep.
+    let made = private_runtime_dir().and_then(|dir| run_fifo::make(&dir));
+    let (fifo_path, fifo, _lock) = match made {
         Ok(made) => made,
         Err(e) => {
             eprintln!("nicely: cannot create jobserver fifo: {e}");
             return 70;
         }
     };
-    // shortcut: a `nicely run` killed while it waits leaves this FIFO behind, in its own
-    // runtime directory (tmpfs, cleared at logout); sweep `r<pid>.fifo` if they pile up.
     let _unlink = UnlinkOnDrop(fifo_path.clone());
     let granted = match request(&s, n, class, &fifo) {
         Ok(granted) => granted,

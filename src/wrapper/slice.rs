@@ -20,15 +20,16 @@ fn lock_dir() -> PathBuf {
 }
 
 /// An exclusive `flock` on a slice's lock file, held from before the slice is made until it is
-/// torn down. The user's sweep stops only slices whose lock it can take.
-pub(super) struct SliceLock {
+/// torn down. The user's sweep stops only slices whose lock it can take. A `nicely run` holds one
+/// on its FIFO the same way.
+pub(crate) struct SliceLock {
     file: File,
     path: PathBuf,
 }
 
 impl SliceLock {
     /// Takes the lock at `path`, waiting for any holder.
-    pub(super) fn take(path: &Path) -> io::Result<SliceLock> {
+    pub(crate) fn take(path: &Path) -> io::Result<SliceLock> {
         if let Some(dir) = path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -51,7 +52,7 @@ impl SliceLock {
 
     /// Takes the lock at `path` only if no one holds it: `Ok(None)` when someone does, or the file
     /// was replaced meanwhile.
-    pub(super) fn try_take(path: &Path) -> io::Result<Option<SliceLock>> {
+    pub(crate) fn try_take(path: &Path) -> io::Result<Option<SliceLock>> {
         let file = File::options().read(true).write(true).open(path)?;
         match file.try_lock() {
             Ok(()) => Self::lock_if_current(file, path),
