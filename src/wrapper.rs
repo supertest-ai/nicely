@@ -1104,7 +1104,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 want.cpu_max.min((c.ceil() as usize).max(want.cpu_min))
             });
             let (outside_cores, mem_pressure) = crate::probe::recent_sample_load(
-                &crate::state_dir(),
+                &crate::server_state_dir(),
                 run_start_wall_ms,
                 run_end_wall_ms,
             );

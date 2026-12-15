@@ -1483,7 +1483,7 @@ pub(crate) fn main(args: &[String], nproc: usize) -> i32 {
         .map_or(0, |d| d.as_secs());
     let label = format!("bench-{}-{unix_ts}", sanitize_key(&options.key));
     let bench_start_ms = crate::now_ms() as u64;
-    let state_dir = crate::state_dir();
+    let state_dir = crate::server_state_dir();
     // Events are appended, so everything this bench produces lies past the file's current end.
     let start_offset = std::fs::metadata(crate::events::month_path(&state_dir, bench_start_ms))
         .map_or(0, |m| m.len());

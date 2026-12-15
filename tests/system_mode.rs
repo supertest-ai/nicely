@@ -404,7 +404,11 @@ fn a_system_server_keeps_its_state_in_the_units_state_directory_and_nothing_unde
         Vec::<String>::new(),
         "only the entry for nicely"
     );
-    assert_eq!(names(&e.xdg_state()), Vec::<String>::new(), "nothing under XDG");
+    assert_eq!(
+        names(&e.xdg_state()),
+        Vec::<String>::new(),
+        "nothing under XDG"
+    );
 
     // A user's `nicely report` folds the server's record, not their own.
     ok(&e
@@ -434,7 +438,9 @@ fn a_system_server_makes_its_jobserver_fifos_in_the_units_runtime_directory() {
     let mut c = e.nicely(Path::new(NICELY), &["serve", "--supervised", "--pool", "3"]);
     c.env("RUNTIME_DIRECTORY", list);
     e.servers.push(c.stderr(Stdio::null()).spawn().unwrap());
-    until("the server answers", || UnixStream::connect(e.sock()).is_ok());
+    until("the server answers", || {
+        UnixStream::connect(e.sock()).is_ok()
+    });
     let (_conn, fifo) = req(&e.sock());
     assert_eq!(fifo.parent(), Some(rt.as_path()), "{}", fifo.display());
 }
