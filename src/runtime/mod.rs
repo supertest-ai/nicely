@@ -36,7 +36,7 @@ use crate::{events, identity, snapshot};
 
 use self::fifo::FifoManager;
 use self::http_status::StatusHttpServer;
-use self::replay::InputLogWriter;
+use self::replay::input_log::InputLogWriter;
 use self::sampler::{ContainerVmProbe, MemCeiling, Sampler};
 
 const MAX_BATCH: usize = 64;
