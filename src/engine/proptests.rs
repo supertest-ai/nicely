@@ -379,7 +379,7 @@ proptest! {
                     let pk = ProcKey { pid: conn.0 as i32 + 100, start_time: conn.0 * 17 };
                     live_conns.push(conn);
                     peer_keys.insert(conn, pk);
-                    push_step(&mut state, WireKind::ConnOpened { conn, peer: Some(pk) }, 5);
+                    push_step(&mut state, WireKind::ConnOpened { conn, peer: Some(pk), user: None }, 5);
                     push_step(&mut state, WireKind::Frame {
                         conn,
                         frame: ClientFrame::Want(Box::new(WantFrame {
@@ -422,7 +422,7 @@ proptest! {
                     }
                     live_conns.push(conn);
                     peer_keys.insert(conn, pk);
-                    push_step(&mut state, WireKind::ConnOpened { conn, peer: Some(pk) }, 5);
+                    push_step(&mut state, WireKind::ConnOpened { conn, peer: Some(pk), user: None }, 5);
                     push_step(&mut state, WireKind::Frame {
                         conn,
                         frame: ClientFrame::Req(ReqObservation {
@@ -631,6 +631,7 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         WireKind::ConnOpened {
             conn: ConnId(1),
             peer: Some(p_key),
+            user: None,
         },
     );
     let e = run(
@@ -684,6 +685,7 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         WireKind::ConnOpened {
             conn: ConnId(2),
             peer: Some(c_key),
+            user: None,
         },
     );
     let e = run(
@@ -737,6 +739,7 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         WireKind::ConnOpened {
             conn: ConnId(3),
             peer: None,
+            user: None,
         },
     );
     let e = run(
@@ -859,6 +862,7 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::ConnOpened {
             conn: ConnId(1),
             peer: Some(p_key),
+            user: None,
         },
     );
     let e = run(
@@ -912,6 +916,7 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::ConnOpened {
             conn: ConnId(2),
             peer: Some(c_key),
+            user: None,
         },
     );
     let e = run(
@@ -992,6 +997,7 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::ConnOpened {
             conn: ConnId(3),
             peer: Some(g_key),
+            user: None,
         },
     );
     let e = run(
@@ -1034,6 +1040,7 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::ConnOpened {
             conn: ConnId(4),
             peer: Some(h_key),
+            user: None,
         },
     );
     let e = run(
@@ -1149,7 +1156,14 @@ fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
                 )
             };
             let mut request = |state: &mut EngineState, conn, min, max, est_ms, history: bool| {
-                send(state, WireKind::ConnOpened { conn, peer: None });
+                send(
+                    state,
+                    WireKind::ConnOpened {
+                        conn,
+                        peer: None,
+                        user: None,
+                    },
+                );
                 send(
                     state,
                     WireKind::Frame {
@@ -1281,6 +1295,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
         &mk(WireKind::ConnOpened {
             conn: ConnId(1),
             peer: None,
+            user: None,
         }),
     );
     step(
@@ -1296,6 +1311,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
         &mk(WireKind::ConnOpened {
             conn: ConnId(2),
             peer: None,
+            user: None,
         }),
     );
     step(
@@ -1311,6 +1327,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
         &mk(WireKind::ConnOpened {
             conn: ConnId(3),
             peer: None,
+            user: None,
         }),
     );
     step(
@@ -1332,6 +1349,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
         &mk(WireKind::ConnOpened {
             conn: ConnId(4),
             peer: None,
+            user: None,
         }),
     );
     step(
@@ -1404,6 +1422,7 @@ impl LeaseHarness {
         self.run(WireKind::ConnOpened {
             conn,
             peer: Some(peer),
+            user: None,
         });
         self.run(WireKind::Frame {
             conn,
@@ -1457,6 +1476,7 @@ impl LeaseHarness {
         self.run(WireKind::ConnOpened {
             conn,
             peer: Some(peer),
+            user: None,
         });
         let mut effects = self.run(WireKind::Frame {
             conn,
@@ -1841,7 +1861,7 @@ proptest! {
             let probe_conn = 4u64;
 
             // Start overrunning task O at t = 0.
-            push(&mut state, 0, WireKind::ConnOpened { conn: ConnId(1), peer: None });
+            push(&mut state, 0, WireKind::ConnOpened { conn: ConnId(1), peer: None, user: None });
             let e_o = push(
                 &mut state,
                 0,
@@ -1858,7 +1878,7 @@ proptest! {
 
             // Optional concurrent non-overrun task F starting at t = 0.
             if future_cpus > 0 {
-                push(&mut state, 0, WireKind::ConnOpened { conn: ConnId(2), peer: None });
+                push(&mut state, 0, WireKind::ConnOpened { conn: ConnId(2), peer: None, user: None });
                 let e_f = push(
                     &mut state,
                     0,
@@ -1923,7 +1943,7 @@ proptest! {
                         handle_grants(now, &e2, &conn_actual_dur, &mut pq, &mut head_start, &mut probe_start);
                     }
                     Ev::ArriveHead => {
-                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(head_conn), peer: None });
+                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(head_conn), peer: None, user: None });
                         let e = push(
                             &mut state,
                             now,
@@ -1936,7 +1956,7 @@ proptest! {
                         handle_grants(now, &e, &conn_actual_dur, &mut pq, &mut head_start, &mut probe_start);
                     }
                     Ev::ArriveProbe => {
-                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(probe_conn), peer: None });
+                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(probe_conn), peer: None, user: None });
                         conn_actual_dur.insert(probe_conn, probe_est);
                         let e = push(
                             &mut state,
@@ -1955,7 +1975,7 @@ proptest! {
                         let mem = if mem_blocked { c.mem_mb.min(mem_budget - overrun_mem) } else { 0 };
                         let actual_dur = if c.est_ms > 0 { c.est_ms } else { horizon * 4 };
                         conn_actual_dur.insert(cid, actual_dur);
-                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(cid), peer: None });
+                        push(&mut state, now, WireKind::ConnOpened { conn: ConnId(cid), peer: None, user: None });
                         let e = push(
                             &mut state,
                             now,
@@ -2077,13 +2097,13 @@ proptest! {
             ))
         };
 
-        send(&mut s, 0, WireKind::ConnOpened { conn: ConnId(1), peer: None });
+        send(&mut s, 0, WireKind::ConnOpened { conn: ConnId(1), peer: None, user: None });
         send(
             &mut s,
             0,
             WireKind::Frame { conn: ConnId(1), frame: simple_want(o1_cpus, 0, o1_est, "g-o1", "o1") },
         );
-        send(&mut s, 0, WireKind::ConnOpened { conn: ConnId(2), peer: None });
+        send(&mut s, 0, WireKind::ConnOpened { conn: ConnId(2), peer: None, user: None });
         send(
             &mut s,
             0,
@@ -2092,7 +2112,7 @@ proptest! {
 
         let now = o1_est.max(o2_est) + 1_000;
         let head_est = horizon + 120_000;
-        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(3), peer: None });
+        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(3), peer: None, user: None });
         let e_head = send(
             &mut s,
             now,
@@ -2105,7 +2125,7 @@ proptest! {
 
         let cand_group = if same_group { "g-head" } else { "g-cand" };
         let cand_est = if cand_unknown { 0 } else { horizon + cand_extra_ms };
-        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(4), peer: None });
+        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(4), peer: None, user: None });
         let e_long = send(
             &mut s,
             now,
@@ -2120,7 +2140,7 @@ proptest! {
             sched
         );
 
-        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(5), peer: None });
+        send(&mut s, now, WireKind::ConnOpened { conn: ConnId(5), peer: None, user: None });
         let e_short = send(
             &mut s,
             now,

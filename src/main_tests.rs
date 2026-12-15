@@ -122,7 +122,11 @@ impl Harness {
         group: &str,
     ) -> Vec<Effect> {
         let conn = ConnId(id);
-        self.step(WireKind::ConnOpened { conn, peer: None });
+        self.step(WireKind::ConnOpened {
+            conn,
+            peer: None,
+            user: None,
+        });
         self.step(WireKind::Frame {
             conn,
             frame: ClientFrame::Want(Box::new(WantFrame {
@@ -166,7 +170,11 @@ impl Harness {
 
     fn add_lease(&mut self, id: u64, class: PriorityClass, want: usize) -> Vec<Effect> {
         let conn = ConnId(id);
-        self.step(WireKind::ConnOpened { conn, peer: None });
+        self.step(WireKind::ConnOpened {
+            conn,
+            peer: None,
+            user: None,
+        });
         self.step_and_settle_fifos(WireKind::Frame {
             conn,
             frame: ClientFrame::Req(ReqObservation {
@@ -669,10 +677,12 @@ fn easy_respects_priority_classes() {
     h.step(WireKind::ConnOpened {
         conn: ConnId(1),
         peer: None,
+        user: None,
     });
     h.step(WireKind::ConnOpened {
         conn: ConnId(2),
         peer: None,
+        user: None,
     });
     h.batch_id += 1;
     let b = vec![
@@ -887,6 +897,38 @@ fn the_snapshot_reports_outside_load_and_the_governed_share() {
 }
 
 #[test]
+fn the_brief_status_lists_each_users_tasks_under_their_own_run_of_a_shared_group() {
+    let run = |uid, label: &str| snapshot::RunView {
+        group: "g".into(),
+        uid,
+        label: label.into(),
+        running: 1,
+        ..Default::default()
+    };
+    let task = |uid, name: &str| snapshot::TaskView {
+        group: "g".into(),
+        uid,
+        task: name.into(),
+        ..Default::default()
+    };
+    let snap = snapshot::Snapshot {
+        runs: vec![run(Some(1001), "alice-run"), run(Some(1002), "bob-run")],
+        running: vec![task(Some(1001), "alice-task"), task(Some(1002), "bob-task")],
+        ..Default::default()
+    };
+    let b = snapshot::brief(&snap);
+    let (alice, bob) = b.split_once("run bob-run").expect(&b);
+    assert!(
+        alice.contains("alice-task") && !alice.contains("bob-task"),
+        "{b}"
+    );
+    assert!(
+        bob.contains("bob-task") && !bob.contains("alice-task"),
+        "{b}"
+    );
+}
+
+#[test]
 fn the_snapshot_says_why_each_task_waits_and_when_the_head_is_reserved() {
     let mut h = Harness::new(SchedMode::Easy, 5, 0, 10_000);
     h.add_task(1, PriorityClass::Gate, rigid(3, 0), 10, "");
@@ -1035,7 +1077,7 @@ fn runs_are_recorded_when_they_start_and_when_they_finish() {
             pressure_label: "normal".into(),
             load1: 0.0,
             psi_cpu_pct: None,
-            run_liveness: vec![(RunId("4242".into()), false)],
+            run_liveness: vec![(RunId::for_task(None, "4242", TaskId(0)), false)],
             slice_mem_supported: false,
         },
     });
@@ -1074,7 +1116,11 @@ fn a_supervised_server_never_idle_exits_whatever_its_idle_time() {
 /// Asks an idle server to shut down: what it sends back, and whether it starts to leave.
 fn ask_to_shut_down(h: &mut Harness) -> (Vec<ServerFrame>, bool) {
     let conn = ConnId(77);
-    h.step(WireKind::ConnOpened { conn, peer: None });
+    h.step(WireKind::ConnOpened {
+        conn,
+        peer: None,
+        user: None,
+    });
     let effs = h.step(WireKind::Frame {
         conn,
         frame: ClientFrame::ShutdownIfIdle,

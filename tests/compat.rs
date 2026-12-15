@@ -952,7 +952,7 @@ fn compat_old_client_against_new_server_ignores_additive_daemon_anon_fields() {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(st.schema_version, 1);
+        assert_eq!(st.schema_version, 2);
         assert_eq!(st.cpus_nominal, 4);
         assert!(st.mem_budget_mb > 0);
         assert_eq!(st.running, 0);

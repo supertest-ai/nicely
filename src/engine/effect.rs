@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::schedule::{CommitDelta, SchedulePlan, expected_ms, lowest_booking};
 use crate::engine::session::SessionState;
 use crate::engine::types::{
-    ConnId, LeaseId, OpId, OwnerId, ProcKey, QueueId, RunId, SchedMode, TaskId, WatcherId,
+    ConnId, LeaseId, OpId, OwnerId, ProcKey, QueueId, RunId, SchedMode, TaskId, UserId, WatcherId,
 };
 use crate::engine::wire::{RawNested, SampleRoot, ServerFrame};
 use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, WorldState};
@@ -251,6 +251,10 @@ pub struct RunStartRecord {
     pub t: u64,
     #[serde(default)]
     pub group: String,
+    /// The kernel-verified uid of the run's user. Stays on this host: never in `/v1/status`
+    /// and not shipped by OTel (ADR 0002 §7, §10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<UserId>,
     #[serde(default)]
     pub run: String,
     #[serde(default)]
@@ -264,6 +268,10 @@ pub struct RunFinishRecord {
     pub t: u64,
     #[serde(default)]
     pub group: String,
+    /// The kernel-verified uid of the run's user. Stays on this host: never in `/v1/status`
+    /// and not shipped by OTel (ADR 0002 §7, §10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<UserId>,
     #[serde(default)]
     pub run: String,
     #[serde(default)]
@@ -378,6 +386,10 @@ pub struct TaskRecord {
     pub thread: Option<String>,
     #[serde(default)]
     pub group: String,
+    /// The kernel-verified uid of the user who asked. Stays on this host: never in `/v1/status`
+    /// and not shipped by OTel (ADR 0002 §7, §10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<UserId>,
     #[serde(default)]
     pub class: String,
     #[serde(default)]
@@ -579,11 +591,16 @@ const NESTED_NULL_FILL_KEYS: &[&str] = &[
     "model",
 ];
 
-pub fn normalize_nested_record(t_ms: u64, raw: RawNested) -> NestedTaskLine {
+pub fn normalize_nested_record(t_ms: u64, user: Option<UserId>, raw: RawNested) -> NestedTaskLine {
     let mut fields = raw.fields;
-    // Server always owns `t` and `kind: "task"` (tests/lifecycle.rs:360).
+    // Server always owns `t` and `kind: "task"` (tests/lifecycle.rs:360), and `uid`: the
+    // reporting connection's, from the kernel.
     fields.remove("t");
     fields.remove("kind");
+    fields.remove("uid");
+    if let Some(u) = user {
+        fields.insert("uid".into(), u.0.into());
+    }
     if !fields
         .get("task_id")
         .and_then(|v| v.as_str())
@@ -622,6 +639,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
     let ctx = t.grant_ctx.as_ref();
     TaskRecord {
         t: w.now_wall_ms,
+        uid: t.user,
         run: t.want.run.clone(),
         task: t.want.task.clone(),
         task_id: t.want.task_id.clone(),
@@ -880,6 +898,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             .map(|_| t.daemon_shared_max.max(1));
         TaskView {
             id: tid.0,
+            uid: t.user.map(|u| u.0),
             group: t.want.group.clone(),
             run: t.want.run.clone(),
             task: t.want.task.clone(),
@@ -940,14 +959,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         .values()
         .filter(|r| {
             now.saturating_sub(r.last_seen_mono_ms) < 120_000
-                || w.tasks.values().any(|t| {
-                    let g = if t.want.group.is_empty() {
-                        format!("task-{}", t.id.0)
-                    } else {
-                        t.want.group.clone()
-                    };
-                    g == r.id.0
-                })
+                || w.tasks.values().any(|t| t.run_id() == r.id)
         })
         .collect();
     runs_list.sort_by_key(|r| r.first_seq);
@@ -955,18 +967,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let runs = runs_list
         .into_iter()
         .map(|r| {
-            let mine: Vec<&TaskState> = w
-                .tasks
-                .values()
-                .filter(|t| {
-                    let g = if t.want.group.is_empty() {
-                        format!("task-{}", t.id.0)
-                    } else {
-                        t.want.group.clone()
-                    };
-                    g == r.id.0
-                })
-                .collect();
+            let mine: Vec<&TaskState> = w.tasks.values().filter(|t| t.run_id() == r.id).collect();
             let running = mine.iter().filter(|t| t.grant.is_some()).count();
             let queued = mine.len().saturating_sub(running);
             let eta_s = mine
@@ -988,7 +989,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
                 })
                 .reduce(f64::max);
             RunView {
-                group: r.id.0.clone(),
+                group: r.id.group.clone(),
+                uid: r.id.user.map(|u| u.0),
                 label: r.label.clone(),
                 class: r.class.as_str().to_string(),
                 thread: r.thread.clone(),
@@ -1006,7 +1008,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);
     Snapshot {
-        schema: 2,
+        schema: 3,
         t: w.now_wall_ms,
         sched: w.config.sched.as_str().to_string(),
         nominal: w.config.cpus_nominal,
@@ -1063,13 +1065,8 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                let group = if t.want.group.is_empty() {
-                    format!("task-{}", t.id.0)
-                } else {
-                    t.want.group.clone()
-                };
                 w.runs
-                    .get(&RunId(group))
+                    .get(&t.run_id())
                     .and_then(|r| r.thread.as_deref())
                     .filter(|s| !s.is_empty())
             });
@@ -1082,7 +1079,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);
     HttpStatus {
-        schema_version: 1,
+        schema_version: 2,
         version: env!("CARGO_PKG_VERSION").to_string(),
         host: host.to_string(),
         pid: w.config.pid,
@@ -1430,17 +1427,19 @@ pub fn project_effects(
         effects.push(Effect::Record {
             record: Box::new(EventRecord::RunStart(RunStartRecord {
                 t: w.now_wall_ms,
-                group: r.id.0.clone(),
+                group: r.id.group.clone(),
+                uid: r.id.user,
                 run: r.label.clone(),
                 class: r.class.as_str().to_string(),
                 thread: r.thread.clone(),
             })),
         });
     }
-    for (t_ms, raw) in &delta.nested_records {
+    for (t_ms, user, raw) in &delta.nested_records {
         effects.push(Effect::Record {
             record: Box::new(EventRecord::NestedTask(normalize_nested_record(
                 *t_ms,
+                *user,
                 raw.clone(),
             ))),
         });
@@ -1476,7 +1475,8 @@ pub fn project_effects(
         effects.push(Effect::Record {
             record: Box::new(EventRecord::RunFinish(RunFinishRecord {
                 t: w.now_wall_ms,
-                group: r.id.0.clone(),
+                group: r.id.group.clone(),
+                uid: r.id.user,
                 run: r.label.clone(),
                 class: r.class.as_str().to_string(),
                 thread: r.thread.clone(),
@@ -1717,10 +1717,11 @@ mod tests {
         w.machine.load1 = 14.2;
         w.machine.psi_cpu_pct = Some(42.5);
 
+        let g_run = RunId::for_task(None, "g-run", TaskId(0));
         w.runs.insert(
-            RunId("g-run".into()),
+            g_run.clone(),
             RunState {
-                id: RunId("g-run".into()),
+                id: g_run,
                 label: "run-fallback".into(),
                 class: PriorityClass::Background,
                 thread: Some("thread:from-run".into()),
@@ -1743,6 +1744,7 @@ mod tests {
             conn: ConnId(id),
             seq: id,
             peer: None,
+            user: None,
             want: WantFrame {
                 want: Want {
                     cpu_min: 1,
@@ -1851,7 +1853,7 @@ mod tests {
         );
 
         let st = build_http_status(&w, "orchestra");
-        assert_eq!(st.schema_version, 1);
+        assert_eq!(st.schema_version, 2);
         assert_eq!(st.host, "orchestra");
         assert_eq!(st.pid, 4242);
         assert_eq!(st.sched, "group");
@@ -2235,6 +2237,7 @@ mod tests {
     fn normalize_nested_record_keeps_valid_task_id_and_strips_invalid_ones() {
         let valid = normalize_nested_record(
             1_700_000_000_000,
+            None,
             crate::engine::wire::RawNested {
                 fields: serde_json::json!({
                     "task": "child",
@@ -2255,6 +2258,7 @@ mod tests {
         for bad in [serde_json::json!("bad id"), serde_json::json!(12345)] {
             let norm = normalize_nested_record(
                 1_700_000_000_000,
+                None,
                 crate::engine::wire::RawNested {
                     fields: serde_json::json!({
                         "task": "child",
@@ -2305,6 +2309,7 @@ mod tests {
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: None,
+                user: None,
             },
         );
         step(
@@ -2500,6 +2505,7 @@ mod tests {
                 WireKind::ConnOpened {
                     conn: ConnId(conn_id),
                     peer: None,
+                    user: None,
                 },
             );
             step(

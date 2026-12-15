@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::types::{ConnId, LeaseId, OpId, OwnerId, ProcKey, TaskId, WatcherId};
+use crate::engine::types::{ConnId, LeaseId, OpId, OwnerId, ProcKey, TaskId, UserId, WatcherId};
 use crate::engine::wire::{
     ClientFrame, LeaveOutcome, MachineSample, RawNested, ReqObservation, WantFrame, WireKind,
     WirePacket,
@@ -26,6 +26,8 @@ pub enum ConnRole {
 pub struct ConnEntry {
     pub role: ConnRole,
     pub peer: Option<ProcKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<UserId>,
 }
 
 /// Layer 1 carried state: active connections and monotonic entity ID allocators.
@@ -72,6 +74,7 @@ pub enum DomainFact {
         task: TaskId,
         conn: ConnId,
         peer: Option<ProcKey>,
+        user: Option<UserId>,
         want: Box<WantFrame>,
     },
     TaskPgid {
@@ -144,6 +147,7 @@ pub enum DomainFact {
         conn: ConnId,
     },
     NestedReported {
+        user: Option<UserId>,
         record: RawNested,
     },
     WatcherJoined {
@@ -220,12 +224,13 @@ pub fn project_wire(
 ) -> Vec<DomainFact> {
     let mut out = Vec::new();
     match &pkt.kind {
-        WireKind::ConnOpened { conn, peer } => {
+        WireKind::ConnOpened { conn, peer, user } => {
             sessions.conns.insert(
                 *conn,
                 ConnEntry {
                     role: ConnRole::Unbound,
                     peer: *peer,
+                    user: *user,
                 },
             );
         }
@@ -254,6 +259,7 @@ pub fn project_wire(
                 ClientFrame::Unknown => {}
                 ClientFrame::Nested { record } => {
                     out.push(DomainFact::NestedReported {
+                        user: entry.user,
                         record: record.clone(),
                     });
                 }
@@ -281,6 +287,7 @@ pub fn project_wire(
                             task,
                             conn: *conn,
                             peer: entry.peer,
+                            user: entry.user,
                             want: want.clone(),
                         });
                     } else {
@@ -488,6 +495,7 @@ mod tests {
             &pkt(WireKind::ConnOpened {
                 conn: c,
                 peer: None,
+                user: None,
             }),
             "0.5.0",
             1,
@@ -574,6 +582,7 @@ mod tests {
             &pkt(WireKind::ConnOpened {
                 conn: c,
                 peer: None,
+                user: None,
             }),
             "0.5.0",
             1,
@@ -621,6 +630,7 @@ mod tests {
                 &pkt(WireKind::ConnOpened {
                     conn: ConnId(id),
                     peer: None,
+                    user: None,
                 }),
                 "0.5.0",
                 1,

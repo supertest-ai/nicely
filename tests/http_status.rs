@@ -179,7 +179,7 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
 
     // Idle baseline.
     let idle = get_status(env.addr);
-    assert_eq!(idle["schema_version"], 1);
+    assert_eq!(idle["schema_version"], 2);
     assert_eq!(idle["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(idle["sched"], "group");
     assert_eq!(idle["cpus_nominal"], 8);
@@ -251,6 +251,69 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
     );
 }
 
+/// Every key in `v`, at any depth.
+fn keys(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, v) in m {
+                out.push(k.clone());
+                keys(v, out);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_tasks_uid_is_in_local_status_and_its_events_but_never_in_v1_status() {
+    let mut env = Env::new("uid", &[]);
+    let uid = unsafe { libc::getuid() };
+    env.spawn_held("g1", "t1", "2", "thread:uid");
+    until("a running task", || get_status(env.addr)["running"] == 1);
+
+    let out = Command::new(NICELY)
+        .args(["status", "--json"])
+        .env("NICELY_SOCK", env.dir.join("s"))
+        .env("XDG_RUNTIME_DIR", &env.dir)
+        .env("XDG_STATE_HOME", &env.dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .output()
+        .unwrap();
+    let local: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(local["running"][0]["uid"], uid, "{local}");
+
+    let mut public = Vec::new();
+    keys(&get_status(env.addr), &mut public);
+    assert!(!public.contains(&"uid".to_string()), "{public:?}");
+
+    env.release_all();
+    let events = || -> Vec<serde_json::Value> {
+        fs::read_dir(env.dir.join("nicely"))
+            .unwrap()
+            .filter_map(|f| {
+                let p = f.ok()?.path();
+                let name = p.file_name()?.to_str()?.to_string();
+                name.starts_with("events-")
+                    .then(|| fs::read_to_string(&p).ok())?
+            })
+            .flat_map(|text| {
+                text.lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect::<Vec<serde_json::Value>>()
+            })
+            .collect()
+    };
+    until("the task's event", || {
+        events().iter().any(|e| e["kind"] == "task")
+    });
+    for e in events() {
+        if e["kind"] == "task" || e["kind"] == "run_start" {
+            assert_eq!(e["uid"], uid, "{e}");
+        }
+    }
+}
+
 #[test]
 fn shutdown_if_idle_releases_status_http_port_before_bye() {
     let mut env = Env::new("leave", &[]);
@@ -258,7 +321,7 @@ fn shutdown_if_idle_releases_status_http_port_before_bye() {
 
     // Confirm port is actively served.
     let first = get_status(addr);
-    assert_eq!(first["schema_version"], 1);
+    assert_eq!(first["schema_version"], 2);
     let first_pid = first["pid"].as_u64().unwrap();
 
     // Send SHUTDOWN_IF_IDLE over the Unix socket and read BYE.
@@ -286,7 +349,7 @@ fn shutdown_if_idle_releases_status_http_port_before_bye() {
         TcpStream::connect(addr).is_ok()
     });
     let second = get_status(addr);
-    assert_eq!(second["schema_version"], 1);
+    assert_eq!(second["schema_version"], 2);
     assert_ne!(second["pid"].as_u64().unwrap(), first_pid);
     let _ = replacement.kill();
     let _ = replacement.wait();

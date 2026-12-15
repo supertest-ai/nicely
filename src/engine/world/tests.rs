@@ -44,6 +44,7 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             conn: ConnId(1),
             seq: 1,
             peer: None,
+            user: None,
             want: WantFrame {
                 want: crate::pool::Want {
                     cpu_min: 1,

@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::effect::{Effect, EventRecord, build_http_status};
-use crate::engine::types::{ConnId, EngineConfig, OpId, ProcKey, RunId, WatcherId};
+use crate::engine::types::{ConnId, EngineConfig, OpId, ProcKey, RunId, UserId, WatcherId};
 use crate::engine::wire::{
     ClientFrame, LeaveOutcome, SampleRoot, ServerFrame, TermSignal, WireKind, WirePacket,
     parse_client_line,
@@ -68,6 +68,7 @@ enum RuntimeMsg {
     Opened {
         conn: ConnId,
         peer: Option<ProcKey>,
+        user: Option<UserId>,
         stream: UnixStream,
     },
     Wire(WireKind),
@@ -320,10 +321,19 @@ pub(crate) fn serve(
                         next_conn += 1;
                         let conn = ConnId(next_conn);
                         let peer = sampler::peer_proc_key(&stream);
+                        let user = sampler::peer_user(&stream);
                         let Ok(reader_stream) = stream.try_clone() else {
                             continue;
                         };
-                        if tx.send(RuntimeMsg::Opened { conn, peer, stream }).is_err() {
+                        if tx
+                            .send(RuntimeMsg::Opened {
+                                conn,
+                                peer,
+                                user,
+                                stream,
+                            })
+                            .is_err()
+                        {
                             return;
                         }
                         let wtx = wire_tx.clone();
@@ -372,9 +382,14 @@ pub(crate) fn serve(
                             closed_conns: &mut Vec<ConnId>,
                             batch: &mut Vec<WirePacket>| {
             let kind = match msg {
-                RuntimeMsg::Opened { conn, peer, stream } => {
+                RuntimeMsg::Opened {
+                    conn,
+                    peer,
+                    user,
+                    stream,
+                } => {
                     conns.insert(conn, stream);
-                    WireKind::ConnOpened { conn, peer }
+                    WireKind::ConnOpened { conn, peer, user }
                 }
                 RuntimeMsg::Wire(wk) => {
                     fifo_mgr.on_wire_result(&wk);
