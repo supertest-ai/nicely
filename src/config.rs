@@ -921,6 +921,7 @@ mod tests {
             std::fs::write(&p, bad).unwrap();
             let e = file_require_scope(&p).unwrap_err();
             assert!(e.contains("config.toml"), "{bad}: {e}");
+            assert!(e.contains("require_scope"), "{bad}: {e}");
         }
     }
 
