@@ -2001,6 +2001,7 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(stderr_lines(&out).len(), 1, "one warning: {out:?}");
     assert_eq!(e.task("no-systemd-run")["unscoped"], true);
+    let mut ran_unscoped = 1;
 
     // 2. systemd-run, but no user bus.
     let _ = fs::remove_file(e.dir.join("ran"));
@@ -2009,6 +2010,7 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
         assert!(e.dir.join("ran").exists(), "the task ran: {out:?}");
         assert_eq!(stderr_lines(&out).len(), 1, "one warning: {out:?}");
         assert_eq!(e.task("no-user-bus")["unscoped"], true);
+        ran_unscoped += 1;
     } else {
         use std::io::Write;
         let _ = writeln!(
@@ -2044,11 +2046,16 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
     assert_eq!(t["unscoped"], true, "{t}");
     let http = http_status(&addr);
     assert_eq!(http["running_unscoped"], 1, "{http}");
+    ran_unscoped += 1;
+    // Every unscoped task since the server started, not only the one running now.
+    assert_eq!(http["unscoped_total"], ran_unscoped, "{http}");
     fs::write(&go, "").unwrap();
     let out = held.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(stderr_lines(&out).is_empty(), "no warning: {out:?}");
     assert_eq!(e.task("cgroup-off")["unscoped"], true);
+    assert_eq!(http_status(&addr)["unscoped_total"], ran_unscoped);
+    assert_eq!(e.status()["unscoped_total"], ran_unscoped);
 
     // 4. With a user manager the task has its scope and isn't marked.
     let uid = unsafe { libc::getuid() };
@@ -2060,7 +2067,91 @@ fn a_task_without_a_systemd_scope_runs_says_why_once_and_is_marked_unscoped() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(e.task("scoped").get("unscoped").is_none());
+        assert_eq!(http_status(&addr)["unscoped_total"], ran_unscoped);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_that_requires_a_scope_refuses_a_task_it_cannot_scope_and_nothing_runs() {
+    // `require_scope` is the server's: its config file here, with nothing in the client's
+    // environment or config, binds a wrapper whatever version it is, since every one hands off.
+    let cfg = PathBuf::from("/tmp").join(format!("ne-reqscope-cfg-{}", std::process::id()));
+    fs::create_dir_all(cfg.join("nicely")).unwrap();
+    fs::write(cfg.join("nicely/config.toml"), "require_scope = true\n").unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let cfg_home = cfg.to_string_lossy().into_owned();
+    let e = Env::new_with_env(
+        "reqscope",
+        &["--pool", "4", "--status-http", &addr],
+        &[("XDG_CONFIG_HOME", &cfg_home)],
+    );
+    fn run(key: &str) -> [&str; 8] {
+        ["--cpus", "1", "--key", key, "--", "sh", "-c", "touch ran"]
+    }
+    let refused = |out: &std::process::Output, key: &str, why: &str| {
+        assert!(!out.status.success(), "{key}: {out:?}");
+        assert!(!e.dir.join("ran").exists(), "{key}: nothing ran: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(why), "{key}: names why ({why}): {err}");
+        let t = e.task(key);
+        assert_eq!((t["ran"].clone(), t["unscoped"].clone()), (false.into(), true.into()), "{t}");
+    };
+
+    // 1. Scopes turned off in the task's environment.
+    let out = e.nicely(&run("cgroup-off")).output().unwrap();
+    refused(&out, "cgroup-off", "NICELY_CGROUP=0");
+
+    // 2. No systemd-run on PATH.
+    let bin = e.dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/touch", bin.join("touch")).unwrap();
+    let out = e
+        .nicely(&run("no-systemd-run"))
+        .env("NICELY_CGROUP", "1")
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    refused(&out, "no-systemd-run", "systemd-run is not on PATH");
+
+    // 3. A wrapper from another executable, as another version would be, hands off and is refused.
+    let other = e.dir.join("other-nicely");
+    assert!(Command::new("cp").arg(NICELY).arg(&other).status().unwrap().success());
+    // The same arguments and environment, from another binary.
+    let c = e.nicely(&run("handed-off"));
+    let out = Command::new(&other)
+        .args(c.get_args())
+        .envs(c.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .current_dir(&e.dir)
+        .output()
+        .unwrap();
+    refused(&out, "handed-off", "NICELY_CGROUP=0");
+
+    assert_eq!(http_status(&addr)["unscoped_total"], 0, "none ran");
+    assert_eq!(e.status()["unscoped_total"], 0);
+    let _ = fs::remove_dir_all(&cfg);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nicely_require_scope_in_the_servers_environment_refuses_too() {
+    let e = Env::new_with_env(
+        "reqscope-env",
+        &["--pool", "4"],
+        &[("NICELY_REQUIRE_SCOPE", "1")],
+    );
+    let out = e
+        .nicely(&["--cpus", "1", "--key", "k", "--", "sh", "-c", "touch ran"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(!e.dir.join("ran").exists(), "nothing ran: {out:?}");
+    assert_eq!(e.task("k")["ran"], false);
 }
 
 /// `GET /v1/status` from a server's `--status-http` listener.
