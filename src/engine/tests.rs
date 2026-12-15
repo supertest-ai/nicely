@@ -10497,3 +10497,26 @@ fn a_scope_kill_on_a_task_running_alone_keeps_the_run_alone_invariants() {
     s.world.check_invariants().unwrap();
     assert!(!s.world.has_run_alone_active());
 }
+
+#[test]
+fn a_task_confirmed_before_cmd_ended_is_recorded_confirmed() {
+    let mut s = require_scope_state();
+    let mut seq = 0;
+    granted_cgroup_task(&mut s, &mut seq);
+    tick_and_sample(
+        &mut s,
+        &mut seq,
+        1_000,
+        Some(crate::engine::wire::ScopeObs::Confirmed),
+    );
+    cmd_ended(&mut s, &mut seq, 1_500);
+    let rec = task_record(&at(
+        &mut s,
+        &mut seq,
+        2_000,
+        WireKind::ConnClosed { conn: ConnId(1) },
+    ))
+    .expect("record");
+    assert!(!rec.scope_unconfirmed && !rec.scope_violation, "{rec:?}");
+    assert_eq!(scope_unconfirmed_totals(&s), (0, 0));
+}
