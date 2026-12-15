@@ -338,6 +338,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_sweep_stops_a_dead_wrappers_slice_by_its_free_lock_else_only_when_it_sees_everything() {
+        let root = tempfile::tempdir().unwrap();
+        let locks = tempfile::tempdir().unwrap();
+        let uid = unsafe { libc::getuid() };
+        let parent = crate::runtime::sampler::task_slice_dir(root.path(), uid, 0);
+        let parent = parent.parent().unwrap();
+        // Pids above any kernel's pid_max: no process has them, so every wrapper reads as gone.
+        let slice = |pid: i32, procs: Option<&str>| {
+            let d = parent.join(format!("nicely_{pid}.slice"));
+            std::fs::create_dir_all(&d).unwrap();
+            if let Some(p) = procs {
+                std::fs::write(d.join("cgroup.procs"), p).unwrap();
+            }
+            d
+        };
+        let lock = |pid: i32| locks.path().join(format!("nicely_{pid}.slice.lock"));
+        // No lock file: judged by what the sweep can see.
+        slice(2_000_000_001, Some(""));
+        slice(2_000_000_002, Some("2000000100\n2000000101\n"));
+        // A process outside our pid namespace shows as 0, here one level down.
+        let outer = slice(2_000_000_003, Some(""));
+        std::fs::create_dir(outer.join("task.scope")).unwrap();
+        std::fs::write(outer.join("task.scope/cgroup.procs"), "0\n").unwrap();
+        // A cgroup.procs that can't be read, even as root, and one that is missing.
+        let unreadable = slice(2_000_000_004, None);
+        std::fs::create_dir(unreadable.join("cgroup.procs")).unwrap();
+        slice(2_000_000_005, None);
+        // A lock no one holds: its wrapper is gone, whatever namespace its processes are in.
+        slice(2_000_000_006, Some("0\n"));
+        std::fs::write(lock(2_000_000_006), "").unwrap();
+        // A held lock: a live wrapper, though its pid is nothing here.
+        slice(2_000_000_007, Some(""));
+        let held = File::create(lock(2_000_000_007)).unwrap();
+        held.lock().unwrap();
+        // A lock that can't be taken for another reason (here it can't be opened, even as root).
+        slice(2_000_000_008, Some(""));
+        std::fs::create_dir(lock(2_000_000_008)).unwrap();
+
+        let stopped = Mutex::new(Vec::new());
+        sweep_slices(root.path(), locks.path(), |n| {
+            stopped.lock().unwrap().push(n.to_string())
+        });
+        let mut stopped = stopped.into_inner().unwrap();
+        stopped.sort();
+        assert_eq!(
+            stopped,
+            [
+                "nicely_2000000001.slice",
+                "nicely_2000000002.slice",
+                "nicely_2000000006.slice"
+            ]
+        );
+    }
+
+    #[test]
     fn a_held_slice_lock_excludes_others_and_its_file_goes_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nicely/nicely_1.slice.lock");
