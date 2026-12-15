@@ -2,29 +2,32 @@
 //!
 //! Each lease gets a dedicated serialized command queue so `MakeFifo -> PutTokens / TakeTokens ->
 //! RemoveFifo` execute in exact committed order.
-//! - `MakeFifo` rolls back (unlinks) any created path if opening fails before posting `OpFailed`.
+//! - The server makes no FIFO: `MakeFifo` adopts the descriptor the lease's client sent with its
+//!   `REQ`, checked at the socket boundary, and `RemoveFifo` closes it. The client made the FIFO
+//!   in its own runtime directory and unlinks it (ADR 0002 §4).
 //! - `PutTokens` and `TakeTokens` report actual byte counts on partial I/O.
 //! - Armed blocking takers poll `[fifo_fd, wakeup_rd]` so `CancelTaker` unblocks immediately and
 //!   reconciles any byte read during cancellation by `OpId`.
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use crate::engine::types::{LeaseId, OpId};
+use crate::engine::types::{ConnId, LeaseId, OpId};
 use crate::engine::wire::WireKind;
 
 enum FifoCmd {
-    Make { op: OpId, path: PathBuf },
+    Adopt { op: OpId, fd: OwnedFd },
     Put { op: OpId, n: usize },
     Take { op: OpId, max: usize },
-    Remove { op: OpId, path: PathBuf },
+    Remove { op: OpId },
 }
+
+/// Each connection's checked FIFO descriptor from its `REQ`, until its lease adopts it. A socket
+/// reader stores it before it posts the `REQ`, so the lease's `MakeFifo` always finds it.
+pub type ReceivedFifos = Arc<Mutex<HashMap<ConnId, OwnedFd>>>;
 
 struct LeaseHandle {
     tx: mpsc::Sender<FifoCmd>,
@@ -33,16 +36,16 @@ struct LeaseHandle {
 
 /// Manages serialized per-lease FIFO workers and posts result `WireKind`s back onto the main FIFO.
 pub struct FifoManager {
-    dir: PathBuf,
+    received: ReceivedFifos,
     out_tx: mpsc::Sender<WireKind>,
     leases: HashMap<LeaseId, LeaseHandle>,
     pending_makes: HashMap<OpId, LeaseId>,
 }
 
 impl FifoManager {
-    pub fn new(dir: PathBuf, out_tx: mpsc::Sender<WireKind>) -> Self {
+    pub fn new(received: ReceivedFifos, out_tx: mpsc::Sender<WireKind>) -> Self {
         Self {
-            dir,
+            received,
             out_tx,
             leases: HashMap::new(),
             pending_makes: HashMap::new(),
@@ -85,12 +88,21 @@ impl FifoManager {
         }
     }
 
-    pub fn make_fifo(&mut self, op: OpId, lease: LeaseId) {
-        let path = self
-            .dir
-            .join(format!("l{}-{}.fifo", std::process::id(), lease.0));
+    /// Drops a closed connection's descriptor that no lease adopted.
+    pub fn forget(&mut self, conn: ConnId) {
+        self.received.lock().unwrap().remove(&conn);
+    }
+
+    pub fn make_fifo(&mut self, op: OpId, lease: LeaseId, conn: ConnId) {
+        let Some(fd) = self.received.lock().unwrap().remove(&conn) else {
+            let _ = self.out_tx.send(WireKind::OpFailed {
+                op,
+                error: "no jobserver FIFO from the lease's client".into(),
+            });
+            return;
+        };
         let result = self.ensure_worker(lease).and_then(|h| {
-            h.tx.send(FifoCmd::Make { op, path })
+            h.tx.send(FifoCmd::Adopt { op, fd })
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "FIFO worker exited"))
         });
         match result {
@@ -145,18 +157,14 @@ impl FifoManager {
         }
     }
 
-    pub fn remove_fifo(&mut self, op: OpId, lease: LeaseId, path: String) {
+    pub fn remove_fifo(&mut self, op: OpId, lease: LeaseId) {
         if let Some(h) = self.leases.get(&lease) {
             // Wake any armed taker so Remove executes promptly behind it.
             let b = [1u8; 1];
             let _ = unsafe { libc::write(h.wakeup_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
-            let _ = h.tx.send(FifoCmd::Remove {
-                op,
-                path: PathBuf::from(path),
-            });
+            let _ = h.tx.send(FifoCmd::Remove { op });
             self.leases.remove(&lease);
         } else {
-            let _ = std::fs::remove_file(&path);
             let _ = self.out_tx.send(WireKind::FifoRemoved { op, lease });
         }
     }
@@ -193,50 +201,22 @@ fn run_lease_worker(
 
     for cmd in rx {
         match cmd {
-            FifoCmd::Make { op, path } => {
-                let _ = std::fs::remove_file(&path);
-                let cpath = match CString::new(path.to_string_lossy().as_bytes()) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = out_tx.send(WireKind::OpFailed {
-                            op,
-                            error: format!("invalid fifo path: {e}"),
-                        });
-                        return;
-                    }
-                };
-                if unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) } != 0 {
+            FifoCmd::Adopt { op, fd } => {
+                // Ours to set: the client's own descriptors on the FIFO are separate opens.
+                let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+                if fl < 0
+                    || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) }
+                        < 0
+                {
                     let _ = out_tx.send(WireKind::OpFailed {
                         op,
-                        error: format!("mkfifo: {}", io::Error::last_os_error()),
+                        error: format!("adopt fifo: {}", io::Error::last_os_error()),
                     });
+                    // Exit the worker so descriptors/thread are never leaked.
                     return;
                 }
-                let open_res = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&path);
-                match open_res {
-                    Ok(f) => {
-                        fifo = Some(f);
-                        let _ = out_tx.send(WireKind::FifoMade {
-                            op,
-                            lease,
-                            path: path.display().to_string(),
-                        });
-                    }
-                    Err(e) => {
-                        // ADR §2 P1 #1: atomic rollback — unlink created path before OpFailed,
-                        // and exit worker so descriptors/thread are never leaked.
-                        let _ = std::fs::remove_file(&path);
-                        let _ = out_tx.send(WireKind::OpFailed {
-                            op,
-                            error: format!("open fifo: {e}"),
-                        });
-                        return;
-                    }
-                }
+                fifo = Some(File::from(fd));
+                let _ = out_tx.send(WireKind::FifoMade { op, lease });
             }
             FifoCmd::Put { op, n } => {
                 let Some(f) = fifo.as_mut() else {
@@ -315,9 +295,8 @@ fn run_lease_worker(
                     let _ = out_tx.send(WireKind::TokensTaken { op, lease, n: 0 });
                 }
             }
-            FifoCmd::Remove { op, path } => {
+            FifoCmd::Remove { op } => {
                 drop(fifo.take());
-                let _ = std::fs::remove_file(&path);
                 let _ = out_tx.send(WireKind::FifoRemoved { op, lease });
                 break;
             }

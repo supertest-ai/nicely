@@ -75,24 +75,6 @@ its off width. For compatible requests, it still runs the server's own binary wh
 its own; if a request uses a flag the supervised server predates, the wrapper refuses to run it and
 exits [`76`](#exit-codes).
 
-**System mode** (`/etc/nicely/config.toml`): a host-wide server, run by a system service, serves
-every user of the host. The file sets `socket` (an absolute path, for example
-`"/run/nicely/nicely.sock"`) and may set `supervised = true`. It is read before the per-user
-config, and nothing a user sets overrides it: every command uses its `socket`, `NICELY_SOCK` and
-`NICELY_SUPERVISED` are ignored with a one-line warning, and wrappers and `nicely ensure` behave as
-supervised. A wrapper judges the server alive only by connecting to the socket, and its "running
-ungoverned" warning names the socket and the system config. The server shares its runtime
-directory (`0750`) and socket (`0660`) with its group, writes its identity beside the socket, and
-deletes its monthly event files older than 90 days when it starts. It never uses an XDG path: its
-event record and replay input log go to the unit's `StateDirectory=` (`$STATE_DIRECTORY`, else
-`/var/lib/nicely`), and its jobserver FIFOs to
-its `RuntimeDirectory=` (`$RUNTIME_DIRECTORY`, else the socket's directory). It writes no legacy
-`server.json`. Clients (`nicely report`, `nicely bench`, a wrapper's load probe) look for the record
-in `/var/lib/nicely`, so the unit should name `StateDirectory=nicely`. Members of the group can
-read it: the documented unit makes the directory `0750`, and the server writes the event and input
-files `0640` whatever its umask. A system config without an
-absolute `socket`, or one that can't be read, is warned about and ignored.
-
 **Daemon telemetry cgroups (`daemon_cgroups`, Linux only):**
 
 Optional array of Linux cgroup v2 directory paths or single-segment glob patterns summed by
@@ -136,7 +118,7 @@ the line number on syntax errors) and is treated as absent, so a broken config n
 ## Task wrapper: `nicely [flags] -- CMD...`
 
 ```sh
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
 ```
 
 The task-side syntax and `{cpus}`, `{workers}`, `{mem}` placeholders are not yet frozen; after a
@@ -147,97 +129,20 @@ and refining these flags, see [Sizing Tasks](sizing.md).
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--cpus N\|A..B\|A..\|A..all` | `1` (`1..2` with `--provisional`) | Whole CPU count (`4`, rigid), bounded work-conserving range (`2..6`), or open-ended range (`1..`, `1..all`) whose ceiling resolves to the machine's available CPUs (at least `A` when `A` exceeds available CPUs, matching `A..A`). Choose a bounded top near a known scaling knee, or use an open-ended range when the task scales to the machine. |
+| `--cpus N\|A..B\|A..\|A..all` | `1` | Whole CPU count (`4`, rigid), bounded work-conserving range (`2..6`), or open-ended range (`1..`, `1..all`) whose ceiling resolves to the machine's available CPUs (at least `A` when `A` exceeds available CPUs, matching `A..A`). Choose a bounded top near a known scaling knee, or use an open-ended range when the task scales to the machine. |
 | `--off-cpus N` | the `--cpus` ceiling | Width when nicely isn't governing (governing off, or no server reachable), capped at the machine's available CPUs. Use it when a task also runs on ungoverned hosts such as CI and its width there should differ from the governed ceiling (`--cpus 1..all --off-cpus 2`). It may exceed the ceiling. Ignored when governed; never sent to the server. |
 | `--mem-per-worker SIZE` | `0` | Memory per worker. Granted workers are bounded by `min(CPUs, (free_mem − mem_fixed) / mem_per_worker)` (accounting for any `mem_cap_mb` ceiling and container memory budgets; see [Memory learning](how-it-works.md#memory-learning)). Measured history raises bookings above the declared floor at every width (including clamped `< lo` grants and `--off-cpus` fallbacks) and never lowers them. |
-| `--mem SIZE` | `0` (`512M` with `--provisional` and no history) | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises bookings above the declared floor and never lowers them. When both `--mem` and `--mem-per-worker` are omitted, history sizes bookings without enabling a hard memory cap, automatically fitting base + per-worker for ranged tasks (`lo < hi`, `≥ 0.9.2`) once clean runs span `≥ 2×` in width (sending the additive `mem_cap_mb=N` `WANT` key to hold bookings flat past `2·W` when `p > 0` and `2·W < hi`; older servers ignore it and remain uncapped) and falling back to flat `max × 1.25` otherwise (see [Memory learning](how-it-works.md#memory-learning)). |
+| `--mem SIZE` | `0` | Fixed memory for the whole task. Combined with `--mem-per-worker`, it represents the fixed portion alongside per-worker memory. Measured history raises bookings above the declared floor and never lowers them. When both `--mem` and `--mem-per-worker` are omitted, history sizes bookings without enabling a hard memory cap, automatically fitting base + per-worker for ranged tasks (`lo < hi`, `≥ 0.9.2`) once clean runs span `≥ 2×` in width (sending the additive `mem_cap_mb=N` `WANT` key to hold bookings flat past `2·W` when `p > 0` and `2·W < hi`; older servers ignore it and remain uncapped) and falling back to flat `max × 1.25` otherwise (see [Memory learning](how-it-works.md#memory-learning)). |
 | `--container-mem SIZE` | `0` | Fixed memory (`Cfix`) of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.14`). Combines with `--container-mem-per-worker` (`Cpw`) as `C(w) = Cfix + Cpw·w` at the granted width `w`; either may be given alone. On Linux, books `CMD`'s memory `client(w)` plus `C(w)` on the host budget. On macOS, books `client(w)` on the host budget and `C(w)` against the Docker VM budget (probed lazily on the first container-memory task; see [macOS VM budget](containers.md#lazy-docker-vm-probe-and-vm-budget-macos)). `{mem}` and `NICELY_MEM_MB` stay `CMD`'s own memory, and history learns `CMD`'s memory separately (see [Memory learning](how-it-works.md#memory-learning)). |
 | `--container-mem-per-worker SIZE` | `0` | Per-worker memory of the containers the task starts (same `SIZE` syntax as `--mem`, requires server ≥ `0.8.21`). Adds a slope to `--container-mem` so container memory scales with the granted width `w`: `C(w) = Cfix + Cpw·w`, acting as a floor at every width `1..=hi` (including clamped grants and `--off-cpus` fallbacks). Either flag may be given alone; on an older server the wrapper waits to replace it or exits `76` when waiting is unsafe (see [Exit codes](#exit-codes)). |
 | `--class C` | `NICELY_CLASS` or `background` | Queue priority class: `interactive`, `gate`, or `background`. Acts only in the server queue; never lowers OS priority (`nice` / QoS). |
 | `--unmeasured` | off | Marks daemon-only work whose real work runs outside `nicely`'s measurement (such as `docker build` / BuildKit, or containers without `--container-mem*` outside a Linux slice; do not pair with ranged `--container-mem*` tasks, which already book `C(w)` elastically). Granted the top of `--cpus` (rigid, waiting for all of it) and its declared memory, with no learned memory, width cap, or peak charging from history. While running, its booked CPUs (minus the thin wrapper's own measured CPU) offset `cores_outside` in `--feedback` so daemon work within booked cores is not double-counted, while daemon CPU bursts above booked cores still shrink `cpus_pool` (raw `cores_outside` and `cpus_outside` telemetry stay unchanged). Hard limits still apply to `CMD` when memory is declared (see [Floors, hard caps, and `--unmeasured`](sizing.md#floors-hard-caps-and---unmeasured)). Runs are recorded as `unmeasured` and never size measured runs. On Linux, when a `docker.service` cgroup is readable, the server records telemetry-only daemon deltas (not a sizing signal; see [`task` event fields](analysis.md#task-one-per-task-when-it-ends)). Takes precedence over `--provisional` if both are set. |
-| `--provisional` | off | Marks a declaration as an initial estimate (requires server ≥ `0.8.24`; on an older server the wrapper waits to replace it or exits `76` when waiting is unsafe). On a governed host (unless `--unmeasured` is set), the wrapper keeps any declared sizing flags and applies conservative defaults for omitted ones: `--cpus 1..2` whenever `--cpus` is omitted (regardless of whether history exists), and `512M` fixed memory without a hard kill cap when neither `--mem` nor `--mem-per-worker` is declared and no history estimate applies. Prints a one-run sizing proposal on stderr at exit unless `--unmeasured` or `NICELY_PROBE=0` is set. Combined with `--unmeasured`, `--unmeasured` wins. No effect when governing is off or no server is reachable. |
-| `--probe-json` | off | Emits the one-run advisory sizing proposal on stderr as a single compact JSON line instead of text (requires server ≥ `0.8.24`). Equivalent to setting `NICELY_PROBE_JSON=1` in the environment. Silenced when `NICELY_PROBE=0` is set. |
 | `--key K` | unset | Explicit history key (used for `$XDG_STATE_HOME/nicely/mem/`). For display/event labels (`task`), `MOON_TARGET` takes precedence if set, then `--key`, then the command's basename. For the history file key, `--key` takes precedence, then `MOON_TARGET`, then the full command string. |
 
 **Repeated flags:** Passing `--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
 `--container-mem-per-worker`, `--off-cpus`, `--key`, or `--class` more than once (in the task
 wrapper, `nicely bench`, or `nicely run`, including `=` forms) is a usage error: `nicely` exits
-`64` and names both values without running `CMD`. Boolean flags (`--unmeasured`, `--provisional`,
-`--probe-json`) are idempotent.
-
-### One-run advisory probe
-
-*(Reference details below; see [Sizing Tasks — Using `--provisional` and reading the probe](sizing.md#using---provisional-and-reading-the-probe)
-for how to use the probe when onboarding a task.)*
-
-When connected to a server (governed), not `--unmeasured`, and `NICELY_PROBE` is not `0`, `nicely`
-prints one advisory sizing line on stderr after `CMD` exits if either:
-
-1. `--provisional` was passed, or
-2. no sizing flag (`--cpus`, `--mem`, `--mem-per-worker`, `--container-mem`,
-   `--container-mem-per-worker`) was passed, a named key is set (`--key` or `MOON_TARGET`), and
-   that key had no prior measured history.
-
-Keyless undeclared invocations (neither `--key` nor `MOON_TARGET`, whose implicit history key is
-the full command string) do **not** auto-probe, so commands with varying arguments stay quiet; pass
-`--provisional` or `--key` to probe them. Set `NICELY_PROBE=0` to silence the probe completely
-(including for `--provisional`, `--probe-json`, and `NICELY_PROBE_JSON=1`). When governing is off
-or no server is reachable, the probe never runs.
-
-The probe never writes to stdout and never changes `CMD`'s exit code. Pass `--probe-json` or set
-`NICELY_PROBE_JSON=1` to emit the structured JSON form instead of text.
-
-**Text line format (stable; proposed flags follow `): `; see [Sizing Tasks](sizing.md#using---provisional-and-reading-the-probe)
-before copying `--mem` onto a ranged task):**
-
-```text
-nicely: provisional sizing (confidence medium): --cpus 1..4 --mem 500M --container-mem 1000M
-nicely: provisional sizing (confidence medium; cpu capped at 8): --cpus 1..8 --mem 500M --container-mem 1000M
-nicely: provisional sizing (confidence medium; container-mem not observable here): --cpus 1..4 --mem 640M
-nicely: provisional sizing (confidence low: short_run, suspected_cache_hit; container-mem not observable here): --cpus 1..2
-nicely: provisional sizing refused (containers_outside_slice): pass $NICELY_CONTAINER_ARGS so containers run inside the task slice
-```
-
-- CPU proposes `1..hi` where `hi = max(ceil(cpu_ms / dur_ms), ceil(peak_mc / 1000))`, floored at
-  `2` and capped at `8`. When the raw ceiling exceeds `8`, the text line adds `cpu capped at 8`
-  and the JSON sets `bounds.cpu_capped: true`.
-- Memory proposes fixed `--mem` from the client process-tree peak (`scope_peak` on sliced Linux,
-  or the process-tree peak elsewhere) × `1.25` (rounded up); it never proposes `--mem-per-worker`.
-  On sliced Linux, when the whole-group peak (`slice_peak`, covering the client scope and containers
-  measured in the user slice or rootful Docker's root-level slice, `≥ 0.9.3`) exceeds `scope_peak`,
-  it also proposes `--container-mem` from `(slice_peak − scope_peak)` × `1.25`. Outside sliced
-  Linux (macOS or unsliced Linux), container memory is reported as `not observable here` and never
-  proposed as `0`. Runs shorter than `400 ms` omit `--mem` and `--container-mem`.
-- Low-confidence reasons: `short_run` (`dur_ms < 400`), `throttled` (Linux cgroup
-  `throttled_ratio > 0.2`), `over_grant_peak` (macOS or uncapped run with
-  `peak_mc > grant × 1.25`), `noisy_host` (grant below requested ceiling, covering server sample
-  with outside cores `> max(1, machine_cpus / 8)`, or memory pressure), `suspected_cache_hit`
-  (`dur_ms < 2000`), and `containers_outside_slice` (refusal on sliced Linux only, when the command
-  word is `docker`, `docker-compose`, `podman`, `podman-compose`, or `nerdctl` — or `docker`/
-  `compose` at a command position in a `sh -c`/`bash -c` script — with `slice_peak == scope_peak`
-  and `used_cores < 0.1`; macOS and unsliced Linux never refuse and instead report
-  `container-mem not observable here`).
-
-**JSON format (`schema: 1`, single compact line on stderr):**
-
-```json
-{"schema":1,"kind":"sizing_proposal","source":"probe","key":"api:test","runs":1,"confidence":"medium","reasons":[],"refused":false,"refusal_reason":null,"advice":null,"proposed":{"cpus":"1..4","mem":"500M","mem_per_worker":null,"container_mem":"1000M","container_mem_per_worker":null,"flags":"--cpus 1..4 --mem 500M --container-mem 1000M"},"container_mem_observable":true,"container_mem_note":null,"bounds":{"cpu_floor":2,"cpu_cap":8,"cpu_capped":false,"headroom":1.25},"observed":{"granted_cpus":4,"dur_ms":5000,"cpu_ms":12000,"used_cores":2.4,"peak_mc":3600,"client_peak_mb":400,"slice_peak_mb":1200,"container_peak_mb":800,"throttled_usec":0,"throttled_ratio":0.0}}
-```
-
-- `source`: `"probe"` for a one-run advisory probe (`runs: 1`).
-- `confidence`: `"low"` or `"medium"`.
-- `refused`, `refusal_reason`, `advice`: when `refused` is `true`, `refusal_reason` gives the code
-  (such as `"containers_outside_slice"`) and `advice` carries a human-readable remediation hint
-  (for example, telling the author to pass `$NICELY_CONTAINER_ARGS`); otherwise `refusal_reason`
-  and `advice` are `null`.
-- `proposed`: `null` when `refused` is `true`; otherwise carries `cpus`, optional `mem`,
-  `mem_per_worker` (always `null` from the one-run probe), `container_mem`,
-  `container_mem_per_worker`, and the formatted `flags` string.
-- `container_mem_observable`: `true` on sliced Linux when client scope peak is observed; `false`
-  elsewhere, with `container_mem_note: "not observable here"` and `observed.container_peak_mb: null`.
-- `bounds`: clamping and headroom parameters (`cpu_floor`, `cpu_cap`, `headroom`) plus
-  `bounds.cpu_capped` (`true` when the raw CPU ceiling exceeded `cpu_cap` and was clamped, `false`
-  otherwise).
+`64` and names both values without running `CMD`. The boolean flag `--unmeasured` is idempotent.
 
 **Memory size syntax (`SIZE`):** `1.5G`, `450M`, `1024K`, or plain MB (`450`). Suffixes are
 case-insensitive (`G`/`g` = 1024 MB, `M`/`m` = 1 MB, `K`/`k` = 1/1024 MB), rounded to whole MB.
@@ -298,7 +203,7 @@ Wrappers start `nicely serve` automatically when needed, `nicely ensure` starts 
 or you can run it directly (for example in a terminal):
 
 ```sh
-nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--baseline B] \
+nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] \
   [--mem-budget MB] [--alone-grace SECS] [--sched fifo|easy|group] [--charge-rule whole|peak] \
   [--idle-exit SECS] [--status-http ADDR] [--supervised]
 ```
@@ -308,9 +213,8 @@ nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-
 | `--pool N` | Available CPUs | Nominal CPU pool size (must be `>= 1`). |
 | `--reserve R` | `max(pool / 8, 1)` | Extra credit CPUs that `interactive` tasks can borrow above the pool. |
 | `--feedback` | On | Dynamically shrink the governed CPU pool when outside processes compete for CPU while the host is saturated or under CPU pressure (never below half the nominal pool; gate in [how-it-works](how-it-works.md#4-machine-backstops)). Accepted explicitly for compatibility and to override an earlier `--no-feedback`. |
-| `--no-feedback` | Off | Disable CPU feedback pool shrinking. Cannot be combined with `--queue-aware-growth` or `--baseline` (exits `64`). |
+| `--no-feedback` | Off | Disable CPU feedback pool shrinking. Cannot be combined with `--queue-aware-growth` (exits `64`). |
 | `--queue-aware-growth` | Off | With feedback on (rejected with `--no-feedback`), add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
-| `--baseline B` | `0.0` | Competing outside cores ignored by CPU feedback as idle machine noise (rejected with `--no-feedback`). Measure with `nicely sample`. |
 | `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` under a cgroup v2 `memory.max`; on macOS, switches to `⌊75% × (physical RAM − Docker VM MemTotal)⌋` while a container-memory task is running) | Maximum host memory (MB) the server will reserve across concurrent tasks, also bounded by OS available memory (and any Linux ceiling cgroup's free memory). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime; on macOS, the server logs one warning if the Docker VM's total RAM (`MemTotal`) is at least that explicit budget. |
 | `--alone-grace SECS` | `NICELY_ALONE_GRACE_S`, else `alone_grace_s` in `config.toml`, else `600` | Seconds an oversize job waits without blocking smaller tasks before draining the machine to run alone (`0` drains immediately). |
 | `--sched MODE` | `group` | Queue policy: `group` (default, recommended for multi-agent / multi-run machines), `easy`, or `fifo`. |
@@ -403,7 +307,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
   - `cpus_outside`, `cpus_competing`: smoothed outside busy cores and the competing subset fed to
     the pool controller (excluding macOS background/maintenance QoS and active `--unmeasured`
     booked cores; gated by host saturation or CPU PSI, see
-    [how-it-works](how-it-works.md#4-machine-backstops)), both minus `--baseline`. Older servers
+    [how-it-works](how-it-works.md#4-machine-backstops)). Older servers
     omit `cpus_competing`; read `cpus_outside` as a fallback.
   - `cores_busy_peak`: the host's highest busy-core reading since the server started.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb`,
@@ -465,14 +369,22 @@ both `--jobserver-fds=R,W` and `--jobserver-auth=fifo:<path>`, `MFLAGS` removed,
 
 Key behavioral details:
 
-- **Top-level:** Connects directly to `nicely serve` (`REQ N CLASS`), enters the unified scheduling
-  queue alongside leaf tasks, and receives a server-managed token FIFO that can grow or reclaim idle
-  tokens dynamically. `nicely run` does **not** check `NICELY`/`config.toml` and does **not**
-  auto-start the server (exits `70` if no server is listening).
+- **Top-level:** If another `nicely` binary serves the socket, hands the request off to that
+  server's executable, as task wrappers do (exits `70` if that binary fails verification).
+  Otherwise connects to `nicely serve` (`REQ N CLASS proto=P`), enters the unified scheduling
+  queue alongside leaf tasks. It makes the jobserver FIFO itself (`0600`, `r<pid>.fifo` in its own
+  runtime directory), sends the server its descriptor with `REQ` over `SCM_RIGHTS`, and unlinks it
+  when `CMD` exits. The server keeps the token ledger and grows or reclaims idle tokens through
+  that descriptor; it refuses, with `ERR`, a `REQ` whose descriptor is missing, isn't a FIFO, or
+  isn't owned by the caller. `nicely run` does **not** check `NICELY`/`config.toml` and does **not**
+  auto-start the server (exits `70` if no server is listening). A server refuses a `nicely run`
+  older than `0.11.0`, which neither hands off nor says its protocol; that client exits `70`.
 - **Inside a live governed task:** If `NICELY_PARENT` points to a live enclosing task wrapper,
   `nicely run` creates a private jobserver FIFO pre-filled with `min(N, NICELY_CPUS) - 1` explicit
   tokens (the task's implicit slot makes `min(N, NICELY_CPUS)` total) and runs in the task's process
-  group without contacting the server. If `NICELY_PARENT` is stale, it logs a notice, clears
+  group without contacting the server. A parent is live only when its process start time matches
+  `NICELY_PARENT_START`. If `NICELY_PARENT` is stale or comes without `NICELY_PARENT_START` (a
+  wrapper older than 0.6.0), it logs a notice, clears
   `NICELY_PARENT`/`NICELY_PARENT_START`, and asks the server instead.
 
 ## Sizing tasks: `nicely bench`
@@ -661,27 +573,19 @@ Key behavioral details:
 
 ## Agent guidance
 
-`nicely agent install codex` adds a marked block to the active user-level `AGENTS.md` or
-`AGENTS.override.md` under `CODEX_HOME` (default `~/.codex`).
-`nicely agent install claude` adds it to `rules/nicely-agent-guidance.md` under
-`CLAUDE_CONFIG_DIR` (default `~/.claude`). Each command preserves other instructions.
-Run it again to refresh the block after an upgrade. To remove the guidance, remove the
-block between the two Nicely markers.
-
-Installing the guidance leaves your Nicely governing configuration alone. It applies to new
-sessions that load user instructions from the selected location. If you manage those files through
-dotfiles, add the guidance to their source so your next apply retains it. For any agent,
-`nicely agent print` prints the same [one-off command guidance](agent-guidance.md) for you to
-copy into its prompt, without writing any files.
+`nicely agent print` prints the [one-off command guidance](agent-guidance.md) as Markdown, without
+writing any files. Add it to the agent's user-level instructions (for example `AGENTS.md`, or a
+rule under `~/.claude/rules/`); if you manage those through dotfiles, add it to their source.
+Print it again after an upgrade to pick up changes. Agents that load skills can use the
+[`configuring-tasks` skill](../skills/configuring-tasks/SKILL.md), which points to the same guidance.
+`nicely agent install` was removed in 0.11.
 
 ## Diagnostics and offline tools
 
 | Command | Purpose |
 |---|---|
-| `nicely sample [SECS]` | Sample competing outside CPU cores once per second for `SECS` seconds (default `30`), printing `competing_cores`, `busy_cores`, `yielding_cores`, `psi_some10`, and final `median`, `p90`, `max`. Run while idle to choose `--baseline`. |
-| `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry, Replay & OpenTelemetry](analysis.md#offline-replay). |
+| `nicely replay PATH [--events] [--charge-rule whole\|peak]` | Replay a per-instance `inputs-*.jsonl` (or gzipped `.jsonl.gz`) trace deterministically through the pure engine, or pass `--events` to replay a historical `events-*.jsonl` file approximately (`--charge-rule` applies with `--events`). Prints a JSON `ReplayReport`. See [Telemetry & Replay](analysis.md#offline-replay). |
 | `nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json\|--csv]` | Fold one or more `events-*.jsonl` files offline into per-minute utilisation buckets, `queue>0` and `any running` p10/p50/p90 tables, wait-cause share, idle-while-queued share, and the ten worst hours. See [`nicely report`](#nicely-report). |
-| `nicely cpu ROOT_PID...` | Every 5 s, print `busy ours outside` CPU core rates for one or more root PIDs until their trees stop reporting CPU time. |
 | `nicely bench --key K [flags] -- CMD...` | Sweep task widths, bisect the scaling knee, fit fixed + per-worker memory, and print a JSON sizing report. See [Sizing tasks: `nicely bench`](#sizing-tasks-nicely-bench). |
 | `nicely --version` | Print `nicely X.Y.Z` (for example `nicely 0.9.4`). |
 
@@ -693,8 +597,7 @@ nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv
 
 Offline fold over one or more `events-*.jsonl` logs (no running server needed). When `PATH...` is
 omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_HOME/nicely/`
-(default `~/.local/state/nicely/`), or in system mode in the server's state directory (see
-[Files and directories](#files-and-directories)).
+(default `~/.local/state/nicely/`).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -737,8 +640,8 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or read an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
-| `69` | Host has a hard memory ceiling (Linux cgroup `memory.max`) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
-| `70` | Cannot reach server (`nicely status`/`run`), server refused the request, socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
+| `69` | Host has a hard memory ceiling (Linux cgroup `memory.max` above the server) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
+| `70` | Cannot reach server (`nicely status`/`run`), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call), or `nicely top --once` saw a protocol mismatch. |
 | `127` | Wrapped command could not be executed or spawned. |
@@ -751,11 +654,11 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
 | `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated fallback arguments for an auto-started `nicely serve` when `serve` is absent from `config.toml`. Ignored (with one stderr warning per server start when different after whitespace splitting) if `config.toml` sets `serve =`. |
 | `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`; an invalid value exits `64`). |
-| `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. Ignored in system mode. |
+| `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
-| `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). Ignored in system mode, where `/etc/nicely/config.toml` names the socket. |
+| `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
 | `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped`, and recorded with `unscoped: true` in its `task` event. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
@@ -764,17 +667,14 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY_CGROUP_PARENT` | Exported to `CMD` (Linux) | The task's systemd slice (`nicely_<pid>.slice`) for `docker run` / `docker create` containers and API callers (`HostConfig.CgroupParent`); ignored by embedded BuildKit (`docker build --cgroup-parent`), whose `RUN` steps stay outside the slice. Prefer `NICELY_CONTAINER_ARGS` in shell scripts. See "Docker and other daemons". |
 | `NICELY_WAIT_EVERY` | Wrapper | Seconds between stderr "waiting" updates while queued (default `15`). |
 | `NICELY_VERBOSE` | Wrapper, `run` | When set, prints the granted CPUs/memory or lease grant details to stderr. |
-| `NICELY_PROBE` | Wrapper | Set to `0` to silence the one-run advisory sizing probe on stderr completely (including for `--provisional`, `--probe-json`, and `NICELY_PROBE_JSON=1`). |
-| `NICELY_PROBE_JSON` | Wrapper | Set to `1` to emit the one-run advisory sizing probe on stderr as a single compact JSON line instead of text (equivalent to `--probe-json`). |
 | `NICELY_LOG` | Server | Optional file path where the server also appends live debug events (`want`, `grant`, `grant_end`, `oom`, `resize`, `state`). |
-| `NICELY_OTEL_TRACES_FILE` | Server | Opt-in path (`0600`) for writing OTLP-JSON lines for `engine.step` and `runtime.effect` spans. |
-| `NICELY_HANDOFF` | Wrapper, `status`, `top` | Internal marker set during binary handoff so the target binary does not hand off again; stripped before running `CMD`. |
+| `NICELY_HANDOFF` | Wrapper, `run`, `status`, `top` | Internal marker set during binary handoff to the version of the server handed off to. A handed-off wrapper or `run` hands off again only if that server has since been replaced by another version; a handed-off `status` or `top` never hands off again. Stripped before running `CMD`. |
 | `NICELY_REQUEUE` | Wrapper | Internal: the original arrival (epoch ms) a queued wrapper passes on when it hands off to a replacement server's binary, so the handed-off wrapper re-asks with `arrived_ms=` and keeps its place in the queue; stripped before running `CMD`. |
 | `NICELY_NO_JOB_CONTROL` | Wrapper | Internal marker set during macOS verified binary handoff when the outer wrapper lacks a job-control parent (for example, a session-leader PTY), so the handed-off wrapper does not mistake the outer handoff process for a job-control shell and deadlock on `raise(SIGSTOP)` (instead tearing down stopped children); stripped before running `CMD`. |
 | `NICELY_SERVE_ARGS_SOURCE` | Wrapper (autostart), `ensure`, `serve` | Internal marker naming where an auto-started server got its arguments (`config`, `env_fallback`, or `built_in`); set only in the server's environment. |
 | `NICELY_PARENT`, `NICELY_PARENT_START` | Wrapper, `run` | Exported by a governed wrapper to `CMD` so nested wrappers and `nicely run` subdivide the parent's grant safely. |
 | `NICELY_CPUS`, `NICELY_WORKERS`, `NICELY_MEM_MB`, `NICELY_GRANTED` | Exported to `CMD` | Granted resources exported to child processes (`NICELY_GRANTED` is set by `nicely run`). |
-| `T3CODE_THREAD_ID` | Wrapper | If set, recorded with the task and run in `top`, `status --json`, and local `events-*.jsonl` (never shipped by the OTel recipe). |
+| `T3CODE_THREAD_ID` | Wrapper | If set, recorded with the task and run in `top`, `status --json`, and local `events-*.jsonl`. |
 
 ## Files and directories
 
@@ -783,13 +683,10 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve`, `supervised`, `alone_grace_s`, and Linux `daemon_cgroups` defaults (default `~/.config/nicely/config.toml`). |
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
-| `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay` (pruned after 14 days). |
+| `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for `nicely replay`. A running server gzips it to `.jsonl.gz` once it is unmodified for over an hour and its writer is this server or has exited; it is deleted after 14 days unmodified. |
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
-| `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients by a per-user server; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
-| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and jobserver FIFOs. Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
-| `$STATE_DIRECTORY`, else `/var/lib/nicely/` (`0750`, files `0640`) | System mode: the server's `events-YYYY-MM.jsonl` (deleted after 90 days) and `inputs-*.jsonl`, in place of `$XDG_STATE_HOME/nicely/`. Clients look in `/var/lib/nicely/`. |
-| `$RUNTIME_DIRECTORY`, else the socket's directory (`0750`) | System mode: the server's jobserver FIFOs; the socket, its identity and its lock are where `/etc/nicely/config.toml` puts the socket. |
+| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, the server's identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
 
 For optional telemetry-only history tokens and all local-only `task` event fields, see
 [Memory learning](how-it-works.md#memory-learning) and

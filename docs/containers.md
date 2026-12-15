@@ -8,7 +8,7 @@ platform enforces, what stays outside `nicely`'s scope, and how to size containe
 - Looking for full CLI flags and environment variables? See [CLI, Config & Environment Reference](reference.md).
 - Want scheduler, history, and backstop internals? See [How nicely Works](how-it-works.md).
 - Want the rationale behind the current model, past approaches, and open proposals? See [Container Governing: Design History and Trade-offs](container-design-history.md).
-- Auditing peaks and wait reasons from `events-YYYY-MM.jsonl`? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+- Auditing peaks and wait reasons from `events-YYYY-MM.jsonl`? See [Telemetry & Replay](analysis.md).
 
 ## What nicely handles
 
@@ -136,7 +136,12 @@ Teardown behavior for processes and containers:
   slice directory's `(dev, ino)` against PID reuse, it writes `1` to `cgroup.kill` and runs
   `systemctl --user stop nicely_<pid>.slice`.
 - **Server restart:** On Linux startup, `nicely serve` spawns `sweep_stale_slices()` to kill and
-  stop any `nicely_<pid>.slice` whose wrapper process is gone. Tasks that were queued when the
+  stop any `nicely_<pid>.slice` whose wrapper is gone. A slice with a lock file in
+  `/run/user/<uid>/nicely/` is gone only if the sweep can take that lock, and it holds the lock
+  until the slice is stopped; this works from any pid namespace. A slice with no lock file (a wrapper
+  before 0.11) is gone only if its pid is no `nicely` process and every process in it is visible:
+  it is left alone if any `cgroup.procs` in its tree can't be read or lists `0` (a process in
+  another pid namespace, such as a host wrapper seen from a sandboxed server). Tasks that were queued when the
   server stopped retry against the replacement server up to 3 times. Tasks already running continue
   uncounted until they exit, and their wrappers tear down their slices on exit.
 
@@ -209,7 +214,8 @@ arrives.
   `memory.max` ceiling, derives the default `--mem-budget` from `75%` of `min(physical RAM,
   ceiling)`, bounds hard caps (slice `MemoryMax`, scope/watchdog, and non-sliced
   `NICELY_CONTAINER_ARGS --memory`) by that ceiling, and refuses impossible tasks immediately with
-  exit `69`. See [Machine backstops](how-it-works.md#4-machine-backstops).
+  exit `69`. See
+  [Machine backstops](how-it-works.md#4-machine-backstops).
 - **Oversize run-alone:** Tasks whose lowest-width booking exceeds `mem_budget_mb` or the macOS
   Docker VM budget wait non-blocking for `alone_grace_s` (default `600` s; configured via
   `--alone-grace`, `NICELY_ALONE_GRACE_S`, or `alone_grace_s` in `config.toml`), then drain the
@@ -434,7 +440,7 @@ so `nicely` sees both `CMD` and its containers in `peak_mb`.
 
 ### 1. Read measured whole-group peaks across widths
 
-From `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` (in system mode, `/var/lib/nicely/`) with DuckDB:
+From `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` with DuckDB:
 
 ```sql
 WITH ev AS (

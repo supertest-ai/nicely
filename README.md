@@ -144,17 +144,11 @@ for how to interpret results and container caveats, or
 
 ## Use Nicely with coding agents
 
-On a machine where you've enabled governing, install the shared **Be nice** guidance for
-the agent you use:
-
-```sh
-nicely agent install codex
-nicely agent install claude
-```
-
-Start a new session after installing. For other agents, use `nicely agent print` and copy
-the Markdown into their instructions. See the [agent commands](docs/reference.md#agent-guidance)
-for installation paths and updates.
+On a machine where you've enabled governing, give your agent the shared **Be nice** guidance:
+`nicely agent print` prints it as Markdown to add to the agent's instructions (for example a
+user-level `AGENTS.md` or a Claude Code rule). Agents that load skills can use the
+[`configuring-tasks` skill](skills/configuring-tasks/SKILL.md) instead. See
+[Agent guidance](docs/reference.md#agent-guidance).
 
 ## See what is queued or running
 
@@ -295,7 +289,8 @@ When governing is on:
    parent wrapper's socket (`NICELY_PARENT`) and subdivide the parent's grant instead of waiting on
    the machine pool, so nesting cannot deadlock.
 3. **Jobserver leases** (`nicely run -n N -- CMD`) share the same unified server queue and millicore
-   pool when run at top level, or create a private jobserver FIFO inside a live governed task.
+   pool when run at top level, handing off to the server's executable like a wrapper, or create a
+   private jobserver FIFO inside a live governed task.
 4. **Enforcement.** With a systemd user manager, each top-level Linux task runs in its own slice
    with `CPUQuota` and, for declared memory, `MemoryMax` with swap off. When the user manager is
    unavailable, the task still runs and prints a warning. The server marks the task `unscoped`
@@ -332,13 +327,13 @@ flowchart LR
 
 | Guide | What you will find |
 |---|---|
-| [Sizing Tasks](docs/sizing.md) | Ordered workflow for task authors: day-one leaf wrapping and `--provisional`, letting history size tasks, when to declare memory, when to run `nicely bench`, picking CPU knees, refining from telemetry, and container/build caveats. |
+| [Sizing Tasks](docs/sizing.md) | Ordered workflow for task authors: day-one leaf wrapping, letting history size tasks, when to declare memory, when to run `nicely bench`, picking CPU knees, refining from telemetry, and container/build caveats. |
 | [CLI, Config & Environment Reference](docs/reference.md) | Opt-in precedence, task wrapper flags and placeholders, `nicely serve` flags and defaults, `nicely bench`/`top`/`status`/`run`/`sample`/`replay`, environment variables, and file layout. |
 | [How nicely Works](docs/how-it-works.md) | Scheduling policies (`group`, `easy`, `fifo`), EASY backfilling, learned memory and CPU width caps, fractional peak charging (`v1_peak`), CPU/memory backstops, enforcement, the pure-step engine, known limits, and further reading. |
 | [Governing Containers](docs/containers.md) | Client integration guide for container workloads: Linux task slices, `NICELY_CONTAINER_ARGS` and `NICELY_CGROUP_PARENT`, `--container-mem` / `--container-mem-per-worker`, macOS Docker VM budgets, platform enforcement, known gaps, and sizing. |
 | [Container Governing: Design History and Trade-offs](docs/container-design-history.md) | Multi-release design history (`v0.8.8`–`v0.8.21`), client-reported experiments and BuildKit spikes, accepted trade-offs, planned fixes, and open proposals. |
 | [Versions, Handoff & Troubleshooting](docs/troubleshooting.md) | Running multiple versions on one machine, verified binary handoff, autostart and idle upgrades, and diagnosing common issues (ungoverned runs, OOM kills, queue waits, server handoff errors). |
-| [Telemetry, Replay & OpenTelemetry](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, deterministic offline replay (`nicely replay` and `--events`), OTLP-JSON engine span export, and the privacy-preserving OpenTelemetry Collector recipe. |
+| [Telemetry & Replay](docs/analysis.md) | Monthly `events-YYYY-MM.jsonl` field reference, DuckDB queries, and deterministic offline replay (`nicely replay` and `--events`). |
 | [ADR 0001: Pure-step server engine](docs/adr/0001-pure-step-engine.md) | Historical architecture design record for the 0.6.0 engine rewrite and token-ownership model. |
 | [Contributing](CONTRIBUTING.md) | Task syntax compatibility rule, cross-version invariants, and test workflow. |
 
@@ -346,18 +341,18 @@ flowchart LR
 
 - **Task syntax compatibility.** The task-side syntax (`--cpus`, `--off-cpus`,
   `--mem-per-worker`, `--mem`, `--container-mem`, `--container-mem-per-worker`, `--class`, `--key`,
-  `--unmeasured`, `--provisional`, `--probe-json`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
+  `--unmeasured`, `--`, and `{cpus}`, `{workers}`, `{mem}`) is
   not yet frozen: until a declared stabilisation point, a release may break a line when needed to
   get the API right (listed under **Breaking** in the release notes with the first enforcing
   version). After stabilisation, the syntax is additive-only. See
   [CONTRIBUTING.md](CONTRIBUTING.md#the-compatibility-rule).
-- **Per-user threat model.** `nicely` governs one user's own tasks; it is not a security boundary
-  against that user. Its safety focus is accident paths (killed wrappers, version mismatches, loaded
-  machines, crashed servers) and isolating per-user runtime resources (the `0700` runtime directory
-  for sockets and FIFOs, plus `0600` input traces and OTLP span files). Other state files under
-  `$XDG_STATE_HOME/nicely/` (such as `events-*.jsonl` and `mem/`) inherit your umask; `chmod 700`
-  that directory on multi-user hosts if you want task and branch labels private from other local
-  users.
+- **Per-user threat model.** A per-user server governs one user's own tasks; it is not a security
+  boundary against that user. Its safety focus is accident paths (killed wrappers, version
+  mismatches, loaded machines, crashed servers) and isolating per-user runtime resources (the `0700`
+  runtime directory for sockets and FIFOs, plus `0600` input traces). Other
+  state files under `$XDG_STATE_HOME/nicely/` (such as `events-*.jsonl` and `mem/`) inherit your
+  umask; `chmod 700` that directory on multi-user hosts if you want task and branch labels private
+  from other local users.
 
 ## Reviewing a change
 
@@ -375,8 +370,6 @@ mise run gate-evidence -- <n>         # check review approval, verify pass, CI s
 Routing and review rules live in [.review-workflow.toml](.review-workflow.toml) (read from the base
 branch `origin/main`). Coding agents running the standalone loop can follow
 [review-workflow's `skills/local-review-loop/SKILL.md`](https://github.com/supertest-ai/review-workflow/blob/3d52b0359dba0dcb25173a6432decaece43f9771/skills/local-review-loop/SKILL.md).
-`mise run verify` does not run CI's OpenTelemetry Collector job, which uses the pinned
-`otelcol-contrib` binary tested by `tests/otel/check.py`.
 
 ## License
 

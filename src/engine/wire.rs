@@ -54,10 +54,10 @@ pub enum WireKind {
         op: OpId,
         vm_mem_mb: Option<usize>,
     },
+    /// The lease's FIFO, from the descriptor its client sent with `REQ`, is held open.
     FifoMade {
         op: OpId,
         lease: LeaseId,
-        path: String,
     },
     TokensTaken {
         op: OpId,
@@ -113,6 +113,16 @@ pub enum ClientFrame {
         pgid: i32,
         leader_start_time: Option<u64>,
     },
+    /// `KILL_HANDLE <slice>`, with the slice's `cgroup.kill` descriptor passed over `SCM_RIGHTS`
+    /// (ADR 0002 §4). The socket edge checks the descriptor and keeps it; this carries only the
+    /// outcome: the validated slice directory, else why the descriptor was refused.
+    KillHandle {
+        slice: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cgroup: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refused: Option<String>,
+    },
     Done,
     Cpu {
         ms: u64,
@@ -150,9 +160,17 @@ pub enum ClientFrame {
     Watch,
     Status,
     ShutdownIfIdle,
-    /// Protocol mismatch detected on `WANT proto=...`.
+    /// Protocol mismatch detected on `WANT proto=...` or `REQ ... proto=...`.
     ProtocolMismatch {
         client_proto: String,
+    },
+    /// `REQ` without `proto=`: a `nicely run` older than [`crate::identity::RUN_MIN_CLIENT_VERSION`],
+    /// which connects to any server directly instead of handing off to its binary.
+    RunClientTooOld,
+    /// `REQ` without exactly one descriptor, or with one that isn't a FIFO owned by the peer
+    /// (ADR 0002 §4): refused at the socket boundary, before any lease exists.
+    FifoRefused {
+        reason: String,
     },
     /// Syntactically invalid `WANT` or `REQ` that warrants an `ERR bad request` reply.
     BadRequest,
@@ -178,6 +196,10 @@ pub struct WantFrame {
     /// invalid). Recorded on the task event only: nothing schedules, sizes or learns from them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
+    /// The checkout's lowercase `owner/name` from the additive `repo=` wire key (`None` when
+    /// absent or invalid). Recorded on the task event only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub pid: Option<i32>,
     pub enforce: Option<String>,
     pub hist_mb: Option<usize>,
@@ -336,9 +358,9 @@ pub enum ServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_pid: Option<i32>,
     },
+    /// The client's children reach the lease through the FIFO it made and passed (ADR 0002 §4).
     GrantLease {
         tokens: usize,
-        fifo_path: String,
     },
     Wait {
         line: String,
@@ -369,6 +391,11 @@ pub enum ServerFrame {
     },
     Err {
         message: String,
+    },
+    /// The reply to `KILL_HANDLE`: whether the server keeps the slice's kill handle. The wrapper
+    /// spawns its command only after it (ADR 0002 §4). Frozen with the frame (ADR 0002 §8).
+    KillHandle {
+        accepted: bool,
     },
 }
 
@@ -436,7 +463,7 @@ impl ServerFrame {
                 s.push('\n');
                 s
             }
-            Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
+            Self::GrantLease { tokens } => format!("GRANT {tokens}\n"),
             Self::Wait { line } => format!("WAIT {line}\n"),
             Self::DaemonStats {
                 peak_mb,
@@ -452,6 +479,8 @@ impl ServerFrame {
             Self::Supervised => "SUPERVISED\n".into(),
             Self::RefuseUnavailable { message } => format!("ERR unavailable {message}\n"),
             Self::Err { message } => format!("ERR {message}\n"),
+            Self::KillHandle { accepted: true } => "KILL_HANDLE ok\n".into(),
+            Self::KillHandle { accepted: false } => "KILL_HANDLE refused\n".into(),
         }
     }
 }
@@ -481,6 +510,16 @@ pub fn is_valid_task_id(s: &str) -> bool {
     s.len() == 16
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A `repo` value a wrapper can have derived: lowercase `owner/name`, two plain segments.
+pub fn is_valid_repo(s: &str) -> bool {
+    let plain = |p: &str| {
+        !matches!(p, "" | "." | "..")
+            && p.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
+    };
+    s.len() <= 200 && s.split_once('/').is_some_and(|(o, n)| plain(o) && plain(n))
 }
 
 /// Parses `NICELY_TAGS` (`k1=v1,k2=v2`): unique keys of 1-32 `[a-z0-9_.-]`, values of 0-128
@@ -555,6 +594,15 @@ pub fn dec_wire(s: &str) -> String {
 
 /// Parses a single client protocol line at Layer 0.
 /// For `REQ`, the caller supplies the request-time OS ancestry observation.
+fn parse_nested(json: &str) -> ClientFrame {
+    match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Object(fields)) => ClientFrame::Nested {
+            record: RawNested { fields },
+        },
+        _ => ClientFrame::Unknown,
+    }
+}
+
 pub fn parse_client_line(
     line: &str,
     expected_proto: u32,
@@ -562,19 +610,23 @@ pub fn parse_client_line(
 ) -> ClientFrame {
     let trimmed = line.trim_end_matches(['\r', '\n']);
     if let Some(json) = trimmed.strip_prefix("NESTED ") {
-        return match serde_json::from_str::<serde_json::Value>(json) {
-            Ok(serde_json::Value::Object(fields)) => ClientFrame::Nested {
-                record: RawNested { fields },
-            },
-            _ => ClientFrame::Unknown,
-        };
+        return parse_nested(json);
     }
 
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     match parts.as_slice() {
-        ["REQ", n, c] => match (n.parse::<usize>(), PriorityClass::parse(c)) {
-            (Ok(want), Some(class)) if want >= 1 => ClientFrame::Req(req_obs(want, class)),
-            _ => ClientFrame::BadRequest,
+        ["REQ", n, c, rest @ ..] => match rest.iter().find_map(|f| f.strip_prefix("proto=")) {
+            // Every `nicely run` that says its protocol hands off to the server's binary first.
+            None => ClientFrame::RunClientTooOld,
+            Some(p) if p.parse::<u32>().ok() != Some(expected_proto) => {
+                ClientFrame::ProtocolMismatch {
+                    client_proto: p.to_string(),
+                }
+            }
+            Some(_) => match (n.parse::<usize>(), PriorityClass::parse(c)) {
+                (Ok(want), Some(class)) if want >= 1 => ClientFrame::Req(req_obs(want, class)),
+                _ => ClientFrame::BadRequest,
+            },
         },
         ["REQ", ..] => ClientFrame::BadRequest,
         ["PGID", p] => match p.parse::<i32>() {
@@ -591,6 +643,11 @@ pub fn parse_client_line(
             },
             _ => ClientFrame::Unknown,
         },
+        ["KILL_HANDLE", slice] => ClientFrame::KillHandle {
+            slice: (*slice).to_string(),
+            cgroup: None,
+            refused: Some("no descriptor".into()),
+        },
         ["WANT", lo, hi, per, fixed, c, rest @ ..] => {
             let est_ms = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
             let group = rest.get(1).map_or_else(String::new, |g| (*g).to_string());
@@ -599,6 +656,7 @@ pub fn parse_client_line(
             let mut thread = None;
             let mut task_id = None;
             let mut tags = BTreeMap::new();
+            let mut repo = None;
             let mut pid = None;
             let mut enforce = None;
             let mut hist_mb = None;
@@ -621,6 +679,7 @@ pub fn parse_client_line(
                     "thread" => thread = Some(dec_wire(v)),
                     "task_id" => task_id = is_valid_task_id(v).then(|| v.to_string()),
                     "tags" => tags = parse_tags(&dec_wire(v)).unwrap_or_default(),
+                    "repo" => repo = is_valid_repo(v).then(|| v.to_string()),
                     "pid" => pid = v.parse().ok(),
                     "enforce" => enforce = Some(dec_wire(v)),
                     "hist" => hist_mb = v.parse().ok(),
@@ -673,6 +732,7 @@ pub fn parse_client_line(
                         thread,
                         task_id,
                         tags,
+                        repo,
                         pid,
                         enforce,
                         hist_mb,
@@ -788,6 +848,70 @@ mod tests {
                 client_proto: "99".into()
             }
         );
+    }
+
+    #[test]
+    fn a_kill_handle_line_alone_carries_no_descriptor_and_is_refused() {
+        let f = parse_client_line("KILL_HANDLE nicely_5.slice\n", 3, |_, _| unreachable!());
+        let ClientFrame::KillHandle {
+            slice,
+            cgroup,
+            refused,
+        } = f
+        else {
+            panic!("{f:?}");
+        };
+        assert_eq!(slice, "nicely_5.slice");
+        assert_eq!(cgroup, None);
+        assert!(refused.is_some());
+        // Anything else is a line this server doesn't know, ignored.
+        for line in ["KILL_HANDLE\n", "KILL_HANDLE a b\n"] {
+            assert_eq!(
+                parse_client_line(line, 3, |_, _| unreachable!()),
+                ClientFrame::Unknown
+            );
+        }
+    }
+
+    #[test]
+    fn req_says_its_protocol_and_one_that_does_not_is_an_old_nicely_run() {
+        let granted = ClientFrame::Req(dummy_obs(3, PriorityClass::Gate));
+        assert_eq!(
+            parse_client_line("REQ 3 gate proto=7", 7, dummy_obs),
+            granted
+        );
+        assert_eq!(
+            parse_client_line("REQ 3 gate proto=7 from_a_newer_version=1", 7, dummy_obs),
+            granted,
+            "later fields are additive"
+        );
+        assert_eq!(
+            parse_client_line("REQ 3 gate", 7, dummy_obs),
+            ClientFrame::RunClientTooOld
+        );
+        assert_eq!(
+            parse_client_line("REQ 0 gate", 7, dummy_obs),
+            ClientFrame::RunClientTooOld,
+            "an old client is told so before anything else"
+        );
+        assert_eq!(
+            parse_client_line("REQ 3 gate proto=6", 7, dummy_obs),
+            ClientFrame::ProtocolMismatch {
+                client_proto: "6".into()
+            }
+        );
+        for bad in [
+            "REQ 0 gate proto=7",
+            "REQ 3 nope proto=7",
+            "REQ x gate proto=7",
+            "REQ",
+        ] {
+            assert_eq!(
+                parse_client_line(bad, 7, dummy_obs),
+                ClientFrame::BadRequest,
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1199,6 +1323,39 @@ mod tests {
             too_long.join(","),
         ] {
             assert!(parse_tags(&bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn want_repo_is_additive_and_only_a_lowercase_owner_and_name_is_kept() {
+        let parse = |line: &str| match parse_client_line(line, 1, dummy_obs) {
+            ClientFrame::Want(w) => w.repo,
+            other => panic!("{other:?}"),
+        };
+        let line =
+            |repo: &str| format!("WANT 1 4 0 512 gate 0 g1 task=t run=ci repo={repo} proto=1");
+        assert_eq!(
+            parse(&line("supertest-ai/supertest")).as_deref(),
+            Some("supertest-ai/supertest")
+        );
+        assert_eq!(parse(&line("a.b_c-1/x.y")).as_deref(), Some("a.b_c-1/x.y"));
+        assert_eq!(
+            parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci proto=1"),
+            None
+        );
+        // A server never records what a wrapper could not have derived: a URL, a host, case.
+        for bad in [
+            "Supertest-AI/supertest",
+            "https%3A%2F%2Fgithub.com%2Fa%2Fb",
+            "github.com/a/b",
+            "a",
+            "a/",
+            "/b",
+            "../b",
+            "a/..",
+            "a%20b/c",
+        ] {
+            assert_eq!(parse(&line(bad)), None, "must drop {bad:?}");
         }
     }
 

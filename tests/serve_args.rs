@@ -4,7 +4,7 @@
 //! `handoff_older_idle_server`) and `nicely ensure`.
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,13 +16,6 @@ const MACHINE: &str = "cpus=8,mem_avail=16000";
 const GUARD: Duration = Duration::from_secs(30);
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-fn free_loopback_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
 
 fn until(what: &str, mut f: impl FnMut() -> bool) {
     let t = Instant::now();
@@ -164,6 +157,22 @@ impl Harness {
         out
     }
 
+    /// The last `nicely: serving` line in serve.log, once there is one. A server prints it once
+    /// its listeners accept connections. Stderr is unbuffered, so only a line with its newline is
+    /// complete.
+    fn serving_line(&self) -> String {
+        let mut line = None;
+        until("a server's serving line in serve.log", || {
+            line = fs::read_to_string(self.dir.join("state/nicely/serve.log"))
+                .unwrap_or_default()
+                .split_inclusive('\n')
+                .rfind(|l| l.starts_with("nicely: serving ") && l.ends_with('\n'))
+                .map(|l| l.trim_end().to_string());
+            line.is_some()
+        });
+        line.unwrap()
+    }
+
     fn copy_binary(&self, name: &str) -> PathBuf {
         let dst = self.dir.join(name);
         assert!(
@@ -259,42 +268,44 @@ struct CaseSpec {
     exp_sched: &'static str,
     exp_feedback: bool,
     exp_idle: u64,
-    exp_http: Option<SocketAddr>,
-    /// A status address the server must not bind (the ignored env's).
-    exp_not_http: Option<SocketAddr>,
+    /// The arguments the server must run with, whitespace normalised; `None` for the built-ins.
+    exp_args: Option<&'static str>,
+    exp_http: bool,
     exp_src: &'static str,
     exp_warn: usize,
 }
 
-fn spec(case: SourceCase, cfg_http: SocketAddr, env_http: SocketAddr) -> CaseSpec {
-    let cfg_args = format!("--sched easy --no-feedback --idle-exit 0 --status-http {cfg_http}");
-    let serve_cfg = format!("serve = \"{cfg_args}\"\n");
+/// The servers bind status port `127.0.0.1:0` themselves: a port picked here and released could
+/// be taken before a server binds it. A test reads the bound address from the serving line.
+fn spec(case: SourceCase) -> CaseSpec {
+    const CFG_ARGS: &str = "--sched easy --no-feedback --idle-exit 0 --status-http 127.0.0.1:0";
+    let serve_cfg = format!("serve = \"{CFG_ARGS}\"\n");
     let env_same_ws =
-        format!("  --sched   easy\t--no-feedback  --idle-exit 0 --status-http {cfg_http}  ");
-    let env_diff = format!("--sched fifo --no-feedback --idle-exit 120 --status-http {env_http}");
-    let from_cfg = |serve_toml: String, env_var: Option<String>, exp_not_http, exp_warn| CaseSpec {
+        "  --sched   easy\t--no-feedback  --idle-exit 0 --status-http 127.0.0.1:0  ".to_string();
+    const ENV_DIFF: &str = "--sched fifo --no-feedback --idle-exit 120 --status-http 127.0.0.1:0";
+    let from_cfg = |serve_toml: String, env_var: Option<String>, exp_warn| CaseSpec {
         serve_toml,
         env_var,
         exp_sched: "easy",
         exp_feedback: false,
         exp_idle: 0,
-        exp_http: Some(cfg_http),
-        exp_not_http,
+        exp_args: Some(CFG_ARGS),
+        exp_http: true,
         exp_src: "config",
         exp_warn,
     };
     match case {
-        SourceCase::ConfigOnly => from_cfg(serve_cfg, None, None, 0),
-        SourceCase::BothEqual => from_cfg(serve_cfg, Some(env_same_ws), None, 0),
-        SourceCase::BothDifferent => from_cfg(serve_cfg, Some(env_diff), Some(env_http), 1),
+        SourceCase::ConfigOnly => from_cfg(serve_cfg, None, 0),
+        SourceCase::BothEqual => from_cfg(serve_cfg, Some(env_same_ws), 0),
+        SourceCase::BothDifferent => from_cfg(serve_cfg, Some(ENV_DIFF.to_string()), 1),
         SourceCase::EnvOnly => CaseSpec {
             serve_toml: String::new(),
-            env_var: Some(env_diff),
+            env_var: Some(ENV_DIFF.to_string()),
             exp_sched: "fifo",
             exp_feedback: false,
             exp_idle: 120,
-            exp_http: Some(env_http),
-            exp_not_http: None,
+            exp_args: Some(ENV_DIFF),
+            exp_http: true,
             exp_src: "env_fallback",
             exp_warn: 0,
         },
@@ -304,20 +315,26 @@ fn spec(case: SourceCase, cfg_http: SocketAddr, env_http: SocketAddr) -> CaseSpe
             exp_sched: "group",
             exp_feedback: true,
             exp_idle: 600,
-            exp_http: None,
-            exp_not_http: None,
+            exp_args: None,
+            exp_http: false,
             exp_src: "built_in",
             exp_warn: 0,
         },
     }
 }
 
+/// The status address in a serving line.
+fn served_status_addr(serving: &str) -> SocketAddr {
+    let url = serving
+        .split_once("status http http://")
+        .unwrap_or_else(|| panic!("the server serves without HTTP status: {serving}"))
+        .1;
+    url.split_once('/').unwrap().0.parse().unwrap()
+}
+
 fn run_matrix_cell(path: StartPath, case: SourceCase) {
     let tag = format!("{path:?}-{case:?}").to_lowercase();
     let mut h = Harness::new(&tag);
-
-    let cfg_http = free_loopback_addr();
-    let env_http = free_loopback_addr();
 
     let CaseSpec {
         serve_toml,
@@ -325,11 +342,11 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
         exp_sched,
         exp_feedback,
         exp_idle,
+        exp_args,
         exp_http,
-        exp_not_http,
         exp_src,
         exp_warn,
-    } = spec(case, cfg_http, env_http);
+    } = spec(case);
     let config_toml = format!("govern = true\n{serve_toml}");
     let env_var = env_var.as_deref();
 
@@ -442,14 +459,20 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
     assert_eq!(s["idle_exit_s"], exp_idle, "{path:?}/{case:?}: {s}");
     assert_eq!(s["args_source"], exp_src, "{path:?}/{case:?}: {s}");
 
-    // The new server names its args and their source in one stderr line (serve.log).
-    let log = fs::read_to_string(h.dir.join("state/nicely/serve.log")).unwrap_or_default();
-    let serving = log.lines().rfind(|l| l.starts_with("nicely: serving"));
+    // The new server names its args and their source in one stderr line (serve.log). The
+    // predecessors here log elsewhere, so the line is the new server's.
+    let serving = h.serving_line();
     assert!(
-        serving.is_some_and(|l| l.contains(&format!("sched {exp_sched},"))
-            && l.ends_with(&format!(" from {exp_src})"))),
-        "{path:?}/{case:?}: {log}"
+        serving.contains(&format!("sched {exp_sched},"))
+            && serving.ends_with(&format!(" from {exp_src})")),
+        "{path:?}/{case:?}: {serving}"
     );
+    if let Some(args) = exp_args {
+        assert!(
+            serving.contains(&format!("args \"{args}\"")),
+            "{path:?}/{case:?}: {serving}"
+        );
+    }
 
     // Assert live status --json agrees on sched and args_source.
     let snap = h.status_json();
@@ -457,23 +480,14 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
     assert_eq!(snap["args_source"], exp_src, "{path:?}/{case:?}: {snap}");
 
     // Assert status-http binding matches effective config.
-    if let Some(addr) = exp_http {
-        until("status-http listening", || TcpStream::connect(addr).is_ok());
-        let http = get_http_status(addr);
+    if exp_http {
+        let http = get_http_status(served_status_addr(&serving));
         assert_eq!(http["sched"], exp_sched, "{path:?}/{case:?}: {http}");
         assert_eq!(http["args_source"], exp_src, "{path:?}/{case:?}: {http}");
-    }
-    if let Some(ignored_addr) = exp_not_http {
+    } else {
         assert!(
-            TcpStream::connect(ignored_addr).is_err(),
-            "{path:?}/{case:?}: ignored NICELY_SERVE_ARGS status-http port {ignored_addr} must not listen"
-        );
-    }
-    if exp_http.is_none() {
-        let log = fs::read_to_string(h.dir.join("state/nicely/serve.log")).unwrap_or_default();
-        assert!(
-            !log.contains("status http"),
-            "{path:?}/{case:?}: status-http should be off: {log}"
+            !serving.contains("status http"),
+            "{path:?}/{case:?}: status-http should be off: {serving}"
         );
     }
 
@@ -499,24 +513,16 @@ fn first_start_matrix() {
     }
 }
 
+/// Precedence itself is pinned in `config.rs`; each restart path need only show it resolves the
+/// args afresh, so it runs the case where config and env differ (config wins, one warning).
 #[test]
-fn idle_exit_restart_matrix() {
-    for case in ALL_CASES {
-        run_matrix_cell(StartPath::IdleExit, case);
-    }
-}
-
-#[test]
-fn crash_restart_matrix() {
-    for case in ALL_CASES {
-        run_matrix_cell(StartPath::CrashRestart, case);
-    }
-}
-
-#[test]
-fn handoff_older_idle_server_matrix() {
-    for case in ALL_CASES {
-        run_matrix_cell(StartPath::HandoffOlderIdle, case);
+fn every_restart_path_resolves_serve_args_afresh() {
+    for path in [
+        StartPath::IdleExit,
+        StartPath::CrashRestart,
+        StartPath::HandoffOlderIdle,
+    ] {
+        run_matrix_cell(path, SourceCase::BothDifferent);
     }
 }
 
@@ -524,8 +530,6 @@ fn handoff_older_idle_server_matrix() {
 fn ensure_precedence_and_once_per_start_warning() {
     for case in ALL_CASES {
         let h = Harness::new(&format!("ensure-{case:?}").to_lowercase());
-        let cfg_http = free_loopback_addr();
-        let env_http = free_loopback_addr();
         let CaseSpec {
             serve_toml,
             env_var,
@@ -536,7 +540,7 @@ fn ensure_precedence_and_once_per_start_warning() {
             exp_src,
             exp_warn,
             ..
-        } = spec(case, cfg_http, env_http);
+        } = spec(case);
         let env_var = env_var.as_deref();
         h.write_config(&serve_toml);
 
@@ -561,8 +565,8 @@ fn ensure_precedence_and_once_per_start_warning() {
         assert_eq!(s["feedback"], exp_feedback, "{case:?}: {s}");
         assert_eq!(s["idle_exit_s"], exp_idle, "{case:?}: {s}");
         assert_eq!(s["args_source"], exp_src, "{case:?}: {s}");
-        if let Some(addr) = exp_http {
-            until("ensure status-http", || TcpStream::connect(addr).is_ok());
+        if exp_http {
+            let addr = served_status_addr(&h.serving_line());
             assert_eq!(get_http_status(addr)["args_source"], exp_src);
         }
 
@@ -626,14 +630,12 @@ fn feedback_toggle_and_dependent_flags_contract() {
     // Dependent flags fail when --no-feedback is active (including overriding an earlier --feedback).
     for bad in [
         &["serve", "--no-feedback", "--queue-aware-growth"][..],
-        &["serve", "--no-feedback", "--baseline", "0.5"][..],
         &[
             "serve",
             "--feedback",
             "--no-feedback",
             "--queue-aware-growth",
         ][..],
-        &["serve", "--feedback", "--no-feedback", "--baseline", "0.5"][..],
     ] {
         let out = h.cmd(bad).output().unwrap();
         assert_eq!(
@@ -649,10 +651,10 @@ fn feedback_toggle_and_dependent_flags_contract() {
     for (tag, args, exp_fb, exp_qag, exp_base) in [
         (
             "qag-default",
-            &["--queue-aware-growth", "--baseline", "0.5"][..],
+            &["--queue-aware-growth"][..],
             true,
             Some(true),
-            0.5,
+            0.0,
         ),
         (
             "nofb-then-fb",

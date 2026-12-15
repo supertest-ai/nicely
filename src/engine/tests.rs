@@ -37,6 +37,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         thread: None,
         task_id: None,
         tags: Default::default(),
+        repo: None,
         pid: None,
         enforce: None,
         hist_mb: None,
@@ -81,16 +82,142 @@ fn request(
     peer: Option<ProcKey>,
     frame: ClientFrame,
 ) -> Vec<Effect> {
+    request_as(state, seq, conn, peer, None, frame)
+}
+
+fn request_as(
+    state: &mut EngineState,
+    seq: &mut u64,
+    conn: ConnId,
+    peer: Option<ProcKey>,
+    user: Option<UserId>,
+    frame: ClientFrame,
+) -> Vec<Effect> {
+    send(state, seq, WireKind::ConnOpened { conn, peer, user });
+    send(state, seq, WireKind::Frame { conn, frame })
+}
+
+fn lease_granted(effects: &[Effect], to: ConnId) -> bool {
+    effects.iter().any(|e| {
+        matches!(e, Effect::Send { conn, frame: ServerFrame::GrantLease { .. } } if *conn == to)
+    })
+}
+
+#[test]
+fn a_lease_never_borrows_from_another_users_task() {
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let (alice, bob) = (Some(UserId(1001)), Some(UserId(1002)));
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let want = want_frame(2, 2, PriorityClass::Gate, None);
+    request_as(&mut s, &mut seq, ConnId(1), Some(task), alice, want);
+
+    // Bob's process runs under alice's task, but her task's slots aren't his to use: the pool is
+    // full, so his lease waits.
+    let bobs = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let req = req_frame(2, PriorityClass::Gate, bobs, vec![task]);
+    let effects = request_as(&mut s, &mut seq, ConnId(2), Some(bobs), bob, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(!lease_granted(&effects, ConnId(2)), "{effects:?}");
+
+    // Alice's own lease under the same task borrows from it.
+    let alices = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    let req = req_frame(1, PriorityClass::Gate, alices, vec![task]);
+    let effects = request_as(&mut s, &mut seq, ConnId(3), Some(alices), alice, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(3)), "{effects:?}");
+}
+
+#[test]
+fn a_lease_never_borrows_from_another_users_lease() {
+    let mut cfg = EngineConfig::new(2, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let (alice, bob) = (Some(UserId(1001)), Some(UserId(1002)));
+    let outer = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let req = req_frame(2, PriorityClass::Gate, outer, vec![]);
+    let effects = request_as(&mut s, &mut seq, ConnId(1), Some(outer), alice, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(1)), "{effects:?}");
+
+    let bobs = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let req = req_frame(1, PriorityClass::Gate, bobs, vec![outer]);
+    let effects = request_as(&mut s, &mut seq, ConnId(2), Some(bobs), bob, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(!lease_granted(&effects, ConnId(2)), "{effects:?}");
+
+    let alices = ProcKey {
+        pid: 12,
+        start_time: 3,
+    };
+    let req = req_frame(1, PriorityClass::Gate, alices, vec![outer]);
+    let effects = request_as(&mut s, &mut seq, ConnId(3), Some(alices), alice, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    // The pool is full: only borrowing from her own outer lease can grant alice's inner one.
+    assert!(lease_granted(&effects, ConnId(3)), "{effects:?}");
+}
+
+#[test]
+fn a_crashed_task_never_cancels_another_users_lease_that_runs_under_it() {
+    let mut cfg = EngineConfig::new(4, 8_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0;
+    let (alice, bob) = (Some(UserId(1001)), Some(UserId(1002)));
+    let task = ProcKey {
+        pid: 10,
+        start_time: 1,
+    };
+    let want = want_frame(2, 2, PriorityClass::Gate, None);
+    request_as(&mut s, &mut seq, ConnId(1), Some(task), alice, want);
+    let bobs = ProcKey {
+        pid: 11,
+        start_time: 2,
+    };
+    let req = req_frame(2, PriorityClass::Gate, bobs, vec![task]);
+    let effects = request_as(&mut s, &mut seq, ConnId(2), Some(bobs), bob, req);
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    assert!(lease_granted(&effects, ConnId(2)), "{effects:?}");
+    let pgid = ClientFrame::Pgid {
+        pgid: bobs.pid,
+        leader_start_time: Some(bobs.start_time),
+    };
     send(
-        state,
-        seq,
-        WireKind::ConnOpened {
-            conn,
-            peer,
-            user: None,
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(2),
+            frame: pgid,
         },
     );
-    send(state, seq, WireKind::Frame { conn, frame })
+
+    // Alice's wrapper dies without DONE.
+    let effects = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    let effects = drive_fifo_effects(&mut s, &mut seq, effects);
+    let bob_touched = effects.iter().any(|e| match e {
+        Effect::Kill { pgid, .. } => *pgid == bobs.pid,
+        Effect::Send { conn, .. } => *conn == ConnId(2),
+        _ => false,
+    });
+    assert!(!bob_touched, "{effects:?}");
 }
 
 /// A run a batch started, as `(group, uid)`.
@@ -430,6 +557,51 @@ fn a_closing_task_owned_lease_keeps_its_slots_until_fifo_setup_settles() {
     )));
 }
 
+#[test]
+fn a_leases_fifo_is_the_one_its_own_connection_sent_even_when_admitted_later() {
+    let mut s = EngineState::new(EngineConfig::new(3, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let made_for = |effects: &[Effect]| -> Vec<ConnId> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::MakeFifo { conn, .. } => Some(*conn),
+                _ => None,
+            })
+            .collect()
+    };
+    let (a, b) = (
+        ProcKey {
+            pid: 21,
+            start_time: 1,
+        },
+        ProcKey {
+            pid: 22,
+            start_time: 2,
+        },
+    );
+    let first = request(
+        &mut s,
+        &mut seq,
+        ConnId(5),
+        Some(a),
+        req_frame(3, PriorityClass::Gate, a, vec![]),
+    );
+    assert_eq!(made_for(&first), vec![ConnId(5)]);
+    drive_fifo_effects(&mut s, &mut seq, first);
+    let queued = request(
+        &mut s,
+        &mut seq,
+        ConnId(9),
+        Some(b),
+        req_frame(3, PriorityClass::Gate, b, vec![]),
+    );
+    assert_eq!(made_for(&queued), vec![], "the pool is full");
+    let closed = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(5) });
+    let effects = drive_fifo_effects(&mut s, &mut seq, closed);
+    assert_eq!(made_for(&effects), vec![ConnId(9)]);
+}
+
 /// Drives MakeFifo / PutTokens / RemoveFifo effects synchronously in unit tests.
 fn drive_fifo_effects(state: &mut EngineState, seq: &mut u64, effects: Vec<Effect>) -> Vec<Effect> {
     let mut all = effects.clone();
@@ -440,15 +612,7 @@ fn drive_fifo_effects(state: &mut EngineState, seq: &mut u64, effects: Vec<Effec
             match eff {
                 Effect::MakeFifo { op, lease, .. } => {
                     *seq += 1;
-                    let p = make_pkt(
-                        *seq,
-                        *seq * 10,
-                        WireKind::FifoMade {
-                            op,
-                            lease,
-                            path: format!("/tmp/l{}.fifo", lease.0),
-                        },
-                    );
+                    let p = make_pkt(*seq, *seq * 10, WireKind::FifoMade { op, lease });
                     next.extend(step(state, &p));
                 }
                 Effect::PutTokens { op, lease, n } => {
@@ -1604,7 +1768,6 @@ fn eof_after_fifo_made_before_grant_suppresses_grant_and_holds_through_put_faile
             WireKind::FifoMade {
                 op: mk_op,
                 lease: LeaseId(1),
-                path: "/tmp/l1".into(),
             },
         ),
     );
@@ -9881,5 +10044,269 @@ fn group_mode_starts_tasks_of_one_run_in_arrival_order() {
         granted_conns(&freed),
         vec![ConnId(3)],
         "the long task starts once the short one ends"
+    );
+}
+
+fn task_granted(effects: &[Effect], to: ConnId) -> bool {
+    effects.iter().any(
+        |e| matches!(e, Effect::Send { conn, frame: ServerFrame::GrantTask { .. } } if *conn == to),
+    )
+}
+
+fn kill_handle_reply(effects: &[Effect], to: ConnId) -> Option<bool> {
+    effects.iter().find_map(|e| match e {
+        Effect::Send {
+            conn,
+            frame: ServerFrame::KillHandle { accepted },
+        } if *conn == to => Some(*accepted),
+        _ => None,
+    })
+}
+
+fn kill_handle(
+    s: &mut EngineState,
+    seq: &mut u64,
+    conn: ConnId,
+    cgroup: Option<&str>,
+) -> Vec<Effect> {
+    send(
+        s,
+        seq,
+        WireKind::Frame {
+            conn,
+            frame: ClientFrame::KillHandle {
+                slice: "nicely_1001.slice".into(),
+                cgroup: cgroup.map(str::to_string),
+                refused: cgroup
+                    .is_none()
+                    .then(|| "not on a cgroup v2 file system".into()),
+            },
+        },
+    )
+}
+
+fn slice_kills(effects: &[Effect]) -> Vec<(crate::engine::types::OpId, OwnerId, ConnId)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::KillSlice { op, target, conn } => Some((*op, *target, *conn)),
+            _ => None,
+        })
+        .collect()
+}
+
+const SLICE_DIR: &str =
+    "/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/nicely_1001.slice";
+
+#[test]
+fn a_running_tasks_kill_handle_is_acknowledged_and_any_other_is_refused_and_closed() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let peer = |pid| ProcKey { pid, start_time: 7 };
+    let granted = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some(peer(1001)),
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    assert!(task_granted(&granted, ConnId(1)));
+    // A task still queued behind it has no slice yet.
+    let queued = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(peer(1002)),
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    assert!(!task_granted(&queued, ConnId(2)));
+
+    let eff = kill_handle(&mut s, &mut seq, ConnId(2), Some(SLICE_DIR));
+    assert_eq!(kill_handle_reply(&eff, ConnId(2)), Some(false));
+    assert!(eff.contains(&Effect::DropKillHandle { conn: ConnId(2) }));
+
+    // A descriptor the edge refused is refused here too; nothing was kept to close.
+    let eff = kill_handle(&mut s, &mut seq, ConnId(1), None);
+    assert_eq!(kill_handle_reply(&eff, ConnId(1)), Some(false));
+    assert!(
+        !eff.iter()
+            .any(|e| matches!(e, Effect::DropKillHandle { .. }))
+    );
+
+    let eff = kill_handle(&mut s, &mut seq, ConnId(1), Some(SLICE_DIR));
+    assert_eq!(kill_handle_reply(&eff, ConnId(1)), Some(true));
+    assert!(
+        !eff.iter()
+            .any(|e| matches!(e, Effect::DropKillHandle { .. }))
+    );
+
+    // Sampling reads the validated slice, not one built from a uid.
+    let tick = send(&mut s, &mut seq, WireKind::Tick);
+    let cgroups = tick.iter().find_map(|e| match e {
+        Effect::SampleMachine { task_cgroups, .. } => Some(task_cgroups.clone()),
+        _ => None,
+    });
+    let task = s
+        .world
+        .tasks
+        .values()
+        .find(|t| t.conn == ConnId(1))
+        .unwrap()
+        .id;
+    assert_eq!(
+        cgroups,
+        Some(vec![(OwnerId::Task(task), SLICE_DIR.to_string())])
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn closing_a_task_with_a_kill_handle_kills_its_slice_and_holds_capacity_until_it_is_empty() {
+    // Clean (DONE first, leftover containers) and unclean closes alike.
+    for done_first in [true, false] {
+        let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+        let mut seq = 0;
+        let a = ProcKey {
+            pid: 1001,
+            start_time: 7,
+        };
+        request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            Some(a),
+            want_frame(2, 2, PriorityClass::Gate, None),
+        );
+        send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Pgid {
+                    pgid: 1005,
+                    leader_start_time: Some(9),
+                },
+            },
+        );
+        kill_handle(&mut s, &mut seq, ConnId(1), Some(SLICE_DIR));
+        let queued = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            Some(ProcKey {
+                pid: 1002,
+                start_time: 7,
+            }),
+            want_frame(2, 2, PriorityClass::Gate, None),
+        );
+        assert!(!task_granted(&queued, ConnId(2)));
+        if done_first {
+            send(
+                &mut s,
+                &mut seq,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: ClientFrame::Done,
+                },
+            );
+        }
+
+        let closed = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        let kills = slice_kills(&closed);
+        assert_eq!(kills.len(), 1, "done_first={done_first}: {closed:?}");
+        let (op, target, conn) = kills[0];
+        assert_eq!(conn, ConnId(1));
+        // The slice kill replaces the process-group kill.
+        assert!(
+            !closed.iter().any(|e| matches!(e, Effect::Kill { .. })),
+            "done_first={done_first}: {closed:?}"
+        );
+        assert!(
+            !task_granted(&closed, ConnId(2)),
+            "charge held while populated"
+        );
+        let tick = send(&mut s, &mut seq, WireKind::Tick);
+        assert!(
+            !task_granted(&tick, ConnId(2)),
+            "charge held while populated"
+        );
+
+        let empty = send(
+            &mut s,
+            &mut seq,
+            WireKind::KillDone {
+                op,
+                target,
+                killed: true,
+            },
+        );
+        assert!(
+            task_granted(&empty, ConnId(2)),
+            "done_first={done_first}: the charge goes once the slice is empty: {empty:?}"
+        );
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn a_task_without_a_kill_handle_closes_as_before() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        Some(ProcKey {
+            pid: 1001,
+            start_time: 7,
+        }),
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    send(
+        &mut s,
+        &mut seq,
+        WireKind::Frame {
+            conn: ConnId(1),
+            frame: ClientFrame::Done,
+        },
+    );
+    request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(ProcKey {
+            pid: 1002,
+            start_time: 7,
+        }),
+        want_frame(2, 2, PriorityClass::Gate, None),
+    );
+    let closed = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    assert!(slice_kills(&closed).is_empty());
+    assert!(task_granted(&closed, ConnId(2)));
+}
+
+#[test]
+fn a_req_without_its_protocol_is_refused_naming_the_minimum_nicely_run() {
+    let mut s = EngineState::new(EngineConfig::new(2, 8_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let frame =
+        crate::engine::wire::parse_client_line("REQ 1 gate", crate::identity::PROTOCOL, |_, _| {
+            unreachable!("an old client is refused before its request is observed")
+        });
+    let effects = request(&mut s, &mut seq, ConnId(1), None, frame);
+    let min = crate::identity::RUN_MIN_CLIENT_VERSION;
+    let refusal = effects.iter().find_map(|ef| match ef {
+        Effect::Send {
+            conn: ConnId(1),
+            frame,
+        } => Some(frame.to_wire()),
+        _ => None,
+    });
+    assert!(
+        refusal
+            .as_deref()
+            .is_some_and(|w| w.starts_with("ERR protocol")
+                && w.contains(&format!("use nicely {min} or later"))),
+        "expected a refusal naming nicely {min}, got {effects:?}"
     );
 }

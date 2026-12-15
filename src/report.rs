@@ -22,7 +22,7 @@ share, and the ten worst hours.
 
 Arguments:
   PATH...         Event log files to fold (defaults to the server's, in
-                  $XDG_STATE_HOME/nicely, or in system mode /var/lib/nicely).
+                  $XDG_STATE_HOME/nicely).
 
 Options:
   --since ISO     Include samples at or after this UTC ISO-8601 timestamp (inclusive).
@@ -321,7 +321,7 @@ pub fn main(args: &[String]) -> i32 {
     };
 
     let paths = if options.paths.is_empty() {
-        match discover_event_files(&crate::record_dir()) {
+        match discover_event_files(&crate::state_dir()) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("nicely report: {e}");

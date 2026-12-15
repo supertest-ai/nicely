@@ -12,9 +12,26 @@ const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 const GUARD: Duration = Duration::from_secs(30);
 
-fn free_loopback_addr() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap()
+/// The status address the server on `stderr` bound, from its `nicely: serving` line, printed once
+/// its listeners accept connections. Servers here bind `127.0.0.1:0` themselves: a port picked
+/// by the test and released could be taken before the server binds it. Stderr is unbuffered, so
+/// only a line with its newline is complete.
+fn served_status_addr(stderr: &std::path::Path) -> SocketAddr {
+    let mut line = None;
+    until("the server serves", || {
+        line = fs::read_to_string(stderr)
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .find(|l| l.starts_with("nicely: serving ") && l.ends_with('\n'))
+            .map(str::to_string);
+        line.is_some()
+    });
+    let line = line.unwrap();
+    let url = line
+        .split_once("status http http://")
+        .unwrap_or_else(|| panic!("the server serves without HTTP status: {line}"))
+        .1;
+    url.split_once('/').unwrap().0.parse().unwrap()
 }
 
 fn until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -59,8 +76,6 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("nh-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let addr = free_loopback_addr();
-        let addr_s = addr.to_string();
         let mut args = vec![
             "serve",
             "--no-feedback",
@@ -69,7 +84,7 @@ impl Env {
             "--sched",
             "group",
             "--status-http",
-            &addr_s,
+            "127.0.0.1:0",
         ];
         args.extend_from_slice(extra_args);
         let server = Command::new(NICELY)
@@ -79,17 +94,16 @@ impl Env {
             .env("XDG_STATE_HOME", &dir)
             .env("NICELY_LOG", dir.join("server.jsonl"))
             .env("NICELY_TEST_MACHINE", MACHINE)
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
             .spawn()
             .unwrap();
+        let addr = served_status_addr(&dir.join("server.stderr"));
         let env = Self {
             dir,
             addr,
             server,
             tasks: vec![],
         };
-        until("server unix socket", || env.dir.join("s").exists());
-        until("status http ready", || TcpStream::connect(env.addr).is_ok());
         fs::write(
             env.dir.join("hold"),
             "#!/bin/sh\nd=$(dirname \"$0\")\nwhile [ -e \"$d/hold\" ]; do sleep 0.02; done\n",
@@ -316,13 +330,11 @@ fn a_tasks_uid_is_in_local_status_and_its_events_but_never_in_v1_status() {
 
 #[test]
 fn shutdown_if_idle_releases_status_http_port_before_bye() {
+    // No request goes to the port first: on macOS a just-closed request socket's teardown can make
+    // a bind fail for a moment after the listener has gone. The server's serving line says it
+    // bound the port.
     let mut env = Env::new("leave", &[]);
     let addr = env.addr;
-
-    // Confirm port is actively served.
-    let first = get_status(addr);
-    assert_eq!(first["schema_version"], 2);
-    let first_pid = first["pid"].as_u64().unwrap();
 
     // Send SHUTDOWN_IF_IDLE over the Unix socket and read BYE.
     let mut sock = UnixStream::connect(env.dir.join("s")).expect("connect unix sock");
@@ -331,34 +343,15 @@ fn shutdown_if_idle_releases_status_http_port_before_bye() {
     let mut line = String::new();
     BufReader::new(sock).read_line(&mut line).unwrap();
     assert_eq!(line.trim(), "BYE");
+    // The address is free once BYE is read, while the server may still be exiting, so a
+    // replacement server can bind it.
+    let freed = TcpListener::bind(addr);
     let _ = env.server.wait();
-
-    // A replacement server started immediately on the exact same address must bind cleanly.
-    let addr_s = addr.to_string();
-    let mut replacement = Command::new(NICELY)
-        .args(["serve", "--pool", "8", "--status-http", &addr_s])
-        .env("NICELY_SOCK", env.dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &env.dir)
-        .env("XDG_STATE_HOME", &env.dir)
-        .env("NICELY_TEST_MACHINE", MACHINE)
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    until("replacement server socket", || env.dir.join("s").exists());
-    until("replacement status http ready", || {
-        TcpStream::connect(addr).is_ok()
-    });
-    let second = get_status(addr);
-    assert_eq!(second["schema_version"], 2);
-    assert_ne!(second["pid"].as_u64().unwrap(), first_pid);
-    let _ = replacement.kill();
-    let _ = replacement.wait();
+    assert!(freed.is_ok(), "{addr} still held after BYE: {freed:?}");
 }
 
 #[test]
 fn http_status_reports_container_budget_only_after_first_container_mem_task() {
-    use std::os::unix::fs::PermissionsExt;
-
     // Off: container_* fields omitted.
     let plain = Env::new("cbudget-off", &[]);
     let off = get_status(plain.addr);
@@ -371,33 +364,52 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     let script_dir = tempfile::tempdir().unwrap();
     let probe_marker = script_dir.path().join("probe-ran");
     let fake_docker = script_dir.path().join("fake-docker");
+    let source = script_dir.path().join("fake-docker.sh");
     fs::write(
-        &fake_docker,
+        &source,
         format!(
-            "#!/bin/sh\ntouch \"{}\"\necho \"8589934592 linux\"\n",
+            "#!/bin/sh\n[ -n \"$FAKE_DOCKER_WARM\" ] && exit 0\ntouch \"{}\"\necho \"8589934592 linux\"\n",
             probe_marker.display()
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+    // Installed by another process: an exec of a file this process wrote could find a write
+    // descriptor that another test's forked child inherited still open (ETXTBSY, Linux).
+    assert!(
+        Command::new("install")
+            .args(["-m", "755"])
+            .arg(&source)
+            .arg(&fake_docker)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // macOS assesses a new executable on its first exec, one at a time across the host, which
+    // under load takes tens of seconds. Pay it now, untimed; the warm run touches nothing.
+    assert!(
+        Command::new(&fake_docker)
+            .env("FAKE_DOCKER_WARM", "1")
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let dir = PathBuf::from("/tmp").join(format!("nh-cbudget-on-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let addr = free_loopback_addr();
-    let addr_s = addr.to_string();
     let mut server = Command::new(NICELY)
-        .args(["serve", "--pool", "8", "--status-http", &addr_s])
+        .args(["serve", "--pool", "8", "--status-http", "127.0.0.1:0"])
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", &dir)
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_TEST_MACHINE", MACHINE)
         .env("NICELY_TEST_DOCKER", &fake_docker)
-        .stderr(Stdio::null())
+        // The fake answers; a slow start under load mustn't read as docker timing out.
+        .env("NICELY_TEST_DOCKER_TIMEOUT_MS", "3600000")
+        .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
         .spawn()
         .unwrap();
-    until("server unix socket", || dir.join("s").exists());
-    until("status http ready", || TcpStream::connect(addr).is_ok());
+    let addr = served_status_addr(&dir.join("server.stderr"));
 
     let before = get_status(addr);
     assert_eq!(before["mem_budget_mb"], 12_000, "{before}");

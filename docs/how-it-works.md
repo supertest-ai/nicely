@@ -6,7 +6,7 @@ memory limits, handles nested tasks, and uses its pure-step engine.
 - Looking for flags, config, or environment variables? See [CLI, Config & Environment Reference](reference.md).
 - Picking and refining task flags in a client repository? See [Sizing Tasks](sizing.md).
 - Troubleshooting a running server or multiple versions? See [Versions, Handoff & Troubleshooting](troubleshooting.md).
-- Querying event logs or running offline replay? See [Telemetry, Replay & OpenTelemetry](analysis.md).
+- Querying event logs or running offline replay? See [Telemetry & Replay](analysis.md).
 
 ## 1. Enforcement and crash recovery
 
@@ -128,6 +128,19 @@ until it exits:
     period: resuming with `SIGCONT` within 30 s continues normally; holding the stop longer than
     30 s terminates the command (`SIGTERM` + `SIGCONT`, then `SIGKILL` after 500 ms), releases the
     grant, and exits `128 + stop_sig` (`147`/`148` on Linux, `145`/`146` on macOS).
+
+- **Signals and the terminal:** The wrapper passes the signals it receives on to `CMD`. When the
+  wrapper is in a terminal's foreground but can't give the terminal to `CMD`'s own process group
+  (it isn't its group's leader, as under a task runner or in a pipeline), `CMD` stays in the
+  wrapper's foreground group. The terminal's `Ctrl-C` (`SIGINT`) and `Ctrl-\` (`SIGQUIT`) then
+  reach `CMD` directly, and the wrapper doesn't pass them on a second time. To tell the terminal's
+  signals from a targeted `kill`, Linux uses `SI_KERNEL`. macOS reports no such flag, so there a
+  `SIGINT` or `SIGQUIT` counts as the terminal's when its sender is outside the wrapper's session
+  while the wrapper's group holds the terminal's foreground. **macOS limit:** a deliberate
+  `kill -INT` or `kill -QUIT` at such a wrapper from another session (another terminal window,
+  another tmux session, ssh) is therefore taken as the terminal's and does not reach `CMD`. Send it
+  to `CMD`'s pid, or from inside the wrapper's session. A `kill` from the wrapper's own session
+  (its shell or task runner), and every other signal, is still passed on.
 
 - **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
   Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` followed by `SIGCONT` to the
@@ -306,18 +319,6 @@ grants whole worker counts (`{cpus}`):
 - Under **`--charge-rule whole`** (`v0_whole`), every granted worker always charges `1000 mc`,
   matching v0.5.0 accounting.
 
-### Provisional declarations and one-run advisory probe
-
-On a governed host (unless `--unmeasured` is set), `--provisional` keeps any explicit sizing flags
-and has the wrapper apply conservative defaults for omitted dimensions: `--cpus 1..2` whenever
-`--cpus` is omitted (regardless of whether history exists), and `512 MB` uncapped fixed memory when
-neither `--mem` nor `--mem-per-worker` is declared and no history estimate applies. At exit,
-governed `--provisional` runs and undeclared history-less named keys print one advisory sizing line
-(or JSON with `--probe-json` / `NICELY_PROBE_JSON=1`) to stderr unless `NICELY_PROBE=0` is set. See
-[Sizing Tasks — Using `--provisional` and reading the probe](sizing.md#using---provisional-and-reading-the-probe)
-for workflow guidance and [One-run advisory probe](reference.md#one-run-advisory-probe) for trigger
-rules, formulas, and schemas.
-
 ## 3. Scheduling policies
 
 Leaf tasks (`nicely [flags] -- CMD`) and top-level jobserver leases (`nicely run -n N -- CMD`) share
@@ -465,7 +466,6 @@ must neither starve forever nor silently block the whole queue from the moment i
     as competing.
   - **Linux:** All outside CPU counts as competing (`nice` still takes a CPU share), minus any
     active `--unmeasured` offset above.
-  - **`--baseline B`:** Subtracts `B` cores of steady idle noise measured with `nicely sample`.
 - **Linux cgroup memory ceiling:** On Linux, `nicely serve` walks `/proc/self/cgroup` once at start
   to find the tightest ancestor cgroup v2 `memory.max` (for example `MemoryMax` on `user-<uid>.slice`
   or a container's root cgroup; ties keep the outer ancestor). On every sample it re-reads that
@@ -530,6 +530,8 @@ test calling `cargo build` via `nicely run`):
   client) is tracked by the server's token-ownership tree using `(pid, start_time)` process keys so
   the child immediately borrows the parent's implicit slot (1 token, zero extra pool charge) and can
   transfer spare explicit tokens from the parent's FIFO without deadlocking even on a 1-core pool.
+  A parent must belong to the same user (the connections' `SO_PEERCRED` uid): a `nicely run`
+  under another user's task or lease is a top-level lease of its own.
 
 ## 6. The pure-step engine and offline replay
 

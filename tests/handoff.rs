@@ -22,21 +22,9 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("nh-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("other")).unwrap();
-        let other = dir.join("other/nicely");
-        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests' children
-        // forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
-        assert!(
-            Command::new("cp")
-                .arg(NICELY)
-                .arg(&other)
-                .status()
-                .unwrap()
-                .success()
-        );
-        warm(Command::new(&other).arg("--version"));
         Env {
             dir,
-            other,
+            other: other_copy().to_path_buf(),
             server: None,
         }
     }
@@ -76,29 +64,29 @@ impl Env {
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+        serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
     }
 
-    /// Rewrites one field of the running server's identity, as another version's would read.
+    /// Rewrites one field of the running server's identity, as another version's would read,
+    /// without the loaded image's id, so the binary it names is run unverified.
     fn pretend(&self, field: &str, value: &str) {
         let mut id = self.identity().unwrap();
         id[field] = value.into();
-        fs::write(self.dir.join("nicely/server.json"), id.to_string()).unwrap();
+        let id = id.as_object_mut().unwrap();
+        id.remove("exe_dev");
+        id.remove("exe_ino");
+        fs::write(
+            self.dir.join("s.identity.json"),
+            serde_json::to_string(id).unwrap(),
+        )
+        .unwrap();
     }
 
-    /// Rewrites a JSON field in both per-socket and legacy identity files.
-    fn pretend_both(&self, field: &str, value: serde_json::Value) {
-        for p in [
-            self.dir.join("s.identity.json"),
-            self.dir.join("nicely/server.json"),
-        ] {
-            if let Ok(raw) = fs::read_to_string(&p)
-                && let Ok(mut id) = serde_json::from_str::<serde_json::Value>(&raw)
-            {
-                id[field] = value.clone();
-                fs::write(&p, id.to_string()).unwrap();
-            }
-        }
+    /// Rewrites one field of the running server's identity, keeping the loaded image's id.
+    fn pretend_verified(&self, field: &str, value: serde_json::Value) {
+        let mut id = self.identity().unwrap();
+        id[field] = value;
+        fs::write(self.dir.join("s.identity.json"), id.to_string()).unwrap();
     }
 
     fn server_pid(&self) -> i32 {
@@ -124,6 +112,29 @@ impl Drop for Env {
 /// (XProtect), one at a time across the host: with this suite's fresh copies and scripts under
 /// load, that one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines
 /// a test gives nicely.
+/// One copy of nicely shared by every test: only read, never replaced. A copy per test made macOS
+/// verify each new executable on first exec, one at a time, which dominated this suite's time.
+fn other_copy() -> &'static Path {
+    static OTHER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| {
+        let dir = PathBuf::from("/tmp").join(format!("nh-other-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("nicely");
+        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests'
+        // children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
+        assert!(
+            Command::new("cp")
+                .arg(NICELY)
+                .arg(&other)
+                .status()
+                .unwrap()
+                .success()
+        );
+        warm(Command::new(&other).arg("--version"));
+        other
+    })
+}
+
 fn warm(c: &mut Command) {
     assert!(c.stdout(Stdio::null()).status().unwrap().success());
 }
@@ -272,6 +283,178 @@ fn a_wrapper_already_handed_off_never_hands_off_again() {
     assert!(ok(&out).starts_with("a b||2|unset|"));
 }
 
+/// `nicely run` with a command that prints the hand-off marker it was left and its parent's (the
+/// `nicely run` process's) command line.
+fn run_show(e: &Env, exe: &Path) -> Command {
+    e.nicely(
+        exe,
+        &[
+            "run",
+            "-n",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|' \"${NICELY_HANDOFF-unset}\"; echo; ps -o args= -p $PPID",
+        ],
+    )
+}
+
+#[test]
+fn nicely_run_hands_its_request_to_the_servers_own_binary() {
+    let mut e = Env::new("run-to");
+    let other = e.other.clone();
+    e.serve(&other);
+    let out = ok(&run_show(&e, Path::new(NICELY)).output().unwrap());
+    let (marker, parent) = out.split_once('\n').unwrap();
+    assert_eq!(
+        marker, "unset|",
+        "the marker isn't left for the command: {out}"
+    );
+    assert!(
+        parent.contains(&*other.display().to_string()) && parent.contains(" run -n 1 -- sh"),
+        "the server's binary ran `nicely run` with our arguments: {out}"
+    );
+}
+
+#[test]
+fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
+    let mut e = Env::new("rehand");
+    let other = e.other.clone();
+    e.serve(&other);
+    let version = e.identity().unwrap()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let parent = |out: &str| out.split_once('\n').unwrap().1.to_string();
+    let ran_other = |out: &str| parent(out).contains(&*other.display().to_string());
+    // Our arguments, a grant of either width (an earlier request's lease may not be back yet), and
+    // no marker left for the command.
+    let governed = |out: &str| {
+        let args = out.split_once('\n').unwrap().0;
+        args.starts_with("a b||") && args.ends_with("|unset|")
+    };
+    // Handed off to a server of another version, which this one has since replaced: rediscover it.
+    let replaced = format!("{version}-replaced");
+    let wrapper = ok(&show(&e, Path::new(NICELY))
+        .env("NICELY_HANDOFF", &replaced)
+        .output()
+        .unwrap());
+    assert!(governed(&wrapper), "{wrapper}");
+    assert!(ran_other(&wrapper), "the wrapper hands on: {wrapper}");
+    let run = ok(&run_show(&e, Path::new(NICELY))
+        .env("NICELY_HANDOFF", &replaced)
+        .output()
+        .unwrap());
+    assert!(run.starts_with("unset|"), "{run}");
+    assert!(ran_other(&run), "`nicely run` hands on: {run}");
+    // Handed off to this very server, or by a binary that doesn't say to which: never again.
+    for marker in [version.as_str(), "1"] {
+        let wrapper = ok(&show(&e, Path::new(NICELY))
+            .env("NICELY_HANDOFF", marker)
+            .output()
+            .unwrap());
+        assert!(governed(&wrapper), "{wrapper}");
+        assert!(
+            !ran_other(&wrapper),
+            "{marker}: the wrapper stays: {wrapper}"
+        );
+        let run = ok(&run_show(&e, Path::new(NICELY))
+            .env("NICELY_HANDOFF", marker)
+            .output()
+            .unwrap());
+        assert!(run.starts_with("unset|"), "{run}");
+        assert!(!ran_other(&run), "{marker}: `nicely run` stays: {run}");
+    }
+}
+
+#[test]
+fn a_handed_off_wrapper_that_finds_no_server_hands_on_to_another_version_that_wins_the_start() {
+    use std::os::fd::AsRawFd;
+    let mut e = Env::new("rehand-start");
+    let other = e.other.clone();
+    // Hold the start lock, so the wrapper's start waits for us. A byte in it shows when the wrapper,
+    // having found no server, opens (and truncates) it to start one.
+    let lock = e.dir.join("s.start");
+    fs::write(&lock, "x").unwrap();
+    let held = fs::File::open(&lock).unwrap();
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let wrapper = show(&e, Path::new(NICELY))
+        .env("NICELY_HANDOFF", "0.0.1-replaced")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("the wrapper finds no server and goes to start one", || {
+        fs::metadata(&lock).is_ok_and(|m| m.len() == 0)
+    });
+    // Another version wins the start.
+    e.serve(&other);
+    drop(held);
+    let out = ok(&wrapper.wait_with_output().unwrap());
+    let (args, parent) = out.split_once('\n').unwrap();
+    assert!(
+        args.starts_with("a b||") && args.ends_with("|unset|"),
+        "{out}"
+    );
+    assert!(
+        parent.contains(&*other.display().to_string()),
+        "the wrapper hands on to the server that won: {out}"
+    );
+}
+
+#[test]
+fn nicely_run_leaves_no_marker_for_a_server_binary_whose_run_predates_handing_off() {
+    let mut e = Env::new("run-marker");
+    let other = e.other.clone();
+    e.serve(&other);
+    // The server's binary, as another version would be: it says which marker it was left.
+    let fake = e.dir.join("other/fake");
+    script(&fake, "#!/bin/sh\necho \"${NICELY_HANDOFF-unset}\"\n");
+    e.pretend("exe", &fake.display().to_string());
+    let run = || {
+        ok(&e
+            .nicely(Path::new(NICELY), &["run", "--", "true"])
+            .output()
+            .unwrap())
+    };
+    // A `run` that hands off itself takes the marker, and keeps it from its command.
+    e.pretend("version", "99.0.0");
+    assert_eq!(run(), "99.0.0");
+    // An older `run` would leave it for its command, whose wrappers would take it for their own.
+    e.pretend("version", "0.1.0");
+    assert_eq!(run(), "unset");
+    // 0.10.1 was released from a branch without the hand-off, so its `run` doesn't hand off either.
+    e.pretend("version", "0.10.1");
+    assert_eq!(run(), "unset");
+}
+
+#[test]
+fn nicely_run_refuses_a_server_binary_that_fails_verification() {
+    let mut e = Env::new("run-verify");
+    let other = e.other.clone();
+    e.serve(&other);
+    // Another file where the server's binary was: not the image the server runs.
+    let fake = e.dir.join("other/fake");
+    script(&fake, "#!/bin/sh\ntouch \"$PWD/fake-ran\"\n");
+    e.pretend_verified("exe", fake.display().to_string().into());
+    let out = e
+        .nicely(Path::new(NICELY), &["run", "-n", "1", "--", "touch", "ran"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{err}");
+    assert!(!e.dir.join("ran").exists(), "the command must not run");
+    assert!(
+        !e.dir.join("fake-ran").exists(),
+        "the unverified binary must not run"
+    );
+    assert!(
+        err.contains(&*fake.display().to_string()) && err.contains(&e.server_pid().to_string()),
+        "names the binary and the server: {err}"
+    );
+}
+
 #[test]
 fn a_missing_server_binary_is_a_loud_error_not_an_ungoverned_run() {
     let mut e = Env::new("missing");
@@ -360,12 +543,11 @@ fn a_stale_identity_is_ignored() {
     let e = Env::new("stale");
     let mut gone = Command::new("true").spawn().unwrap();
     gone.wait().unwrap();
-    fs::create_dir_all(e.dir.join("nicely")).unwrap();
     let stale = serde_json::json!({
         "pid": gone.id(), "version": "0.0.1", "protocol": 1,
         "exe": "/nonexistent/nicely", "sock": e.dir.join("s").display().to_string(),
     });
-    fs::write(e.dir.join("nicely/server.json"), stale.to_string()).unwrap();
+    fs::write(e.dir.join("s.identity.json"), stale.to_string()).unwrap();
     let out = show(&e, Path::new(NICELY)).output().unwrap();
     assert!(ok(&out).starts_with("a b||2|unset|"), "it ran governed");
     let id = e.identity().expect("a server it started");
@@ -402,13 +584,18 @@ fn status_and_top_handoff_respect_version_and_protocol() {
         "#!/bin/sh\nprintf 'server binary:'; printf ' %s' \"$@\" \"${NICELY_HANDOFF-unset}\"; echo\n",
     );
     e.pretend("exe", &fake.display().to_string());
+    // The marker a hand-off leaves names the version of the server it handed off to.
+    let version = e.identity().unwrap()["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
     for args in [
         &["status"][..],
         &["status", "--json"],
         &["status", "--brief"],
     ] {
         let out = ok(&e.nicely(Path::new(NICELY), args).output().unwrap());
-        assert_eq!(out, format!("server binary: {} 1", args.join(" ")));
+        assert_eq!(out, format!("server binary: {} {version}", args.join(" ")));
     }
 
     // A newer `top` stays in its own binary against a busy older server on the same protocol
@@ -432,7 +619,7 @@ fn status_and_top_handoff_respect_version_and_protocol() {
     // server's binary, whereas `top --once` stays in this binary on the same protocol.
     e.pretend("version", "99.0.0");
     let out = ok(&e.nicely(Path::new(NICELY), &["top"]).output().unwrap());
-    assert_eq!(out, "server binary: top 1");
+    assert_eq!(out, "server binary: top 99.0.0");
 
     let once_newer = ok(&e
         .nicely(Path::new(NICELY), &["top", "--once", "120x24"])
@@ -449,7 +636,7 @@ fn status_and_top_handoff_respect_version_and_protocol() {
 
     // When the server speaks another protocol, `top --once` does not hand off and prints a
     // clear one-line error.
-    e.pretend_both("protocol", serde_json::json!(99));
+    e.pretend_verified("protocol", serde_json::json!(99));
     let mismatch = e
         .nicely(Path::new(NICELY), &["top", "--once"])
         .output()
@@ -550,7 +737,7 @@ fn servers_on_two_sockets_can_share_a_state_dir() {
     until("both per-socket identities", || {
         e.dir.join("s1.identity.json").exists() && e.dir.join("s2.identity.json").exists()
     });
-    // Client on s1 connects cleanly without being confused by s2 overwriting server.json!
+    // Each client finds its own socket's server.
     let out1 = e
         .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "ok1"])
         .env("NICELY_SOCK", &s1)
@@ -619,98 +806,6 @@ fn a_default_nicely_newer_than_the_client_starts_the_server_and_hands_off() {
     assert_eq!(id["exe"], canonical(&e.other), "default binary served");
 }
 
-#[test]
-fn hung_helper_and_missing_home_fall_back_to_clients_own_binary() {
-    // 1. Hung mise is cut off at deadline; client starts its own binary.
-    {
-        let e = Env::new("mise-hang");
-        let home = e.dir.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let hung_mise = e.dir.join("hung-mise");
-        script(&hung_mise, "#!/bin/sh\nsleep 30\n");
-        let t0 = Instant::now();
-        let out = e
-            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own1"])
-            .env("HOME", &home)
-            .env("NICELY_TEST_MISE", &hung_mise)
-            .env("NICELY_TEST_DEADLINE_MS", "200")
-            .output()
-            .unwrap();
-        assert_eq!(ok(&out), "own1");
-        assert!(t0.elapsed() < Duration::from_secs(10));
-        assert_eq!(e.identity().unwrap()["exe"], canonical(Path::new(NICELY)));
-    }
-
-    // 2. Helper holding stdout after mise exits does not stall client.
-    {
-        let e = Env::new("mise-helper");
-        let home = e.dir.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let helper_mise = e.dir.join("helper-mise");
-        script(
-            &helper_mise,
-            "#!/bin/sh\nsleep 30 &\necho /nonexistent/nicely\n",
-        );
-        let t0 = Instant::now();
-        let out = e
-            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own2"])
-            .env("HOME", &home)
-            .env("NICELY_TEST_MISE", &helper_mise)
-            .output()
-            .unwrap();
-        assert_eq!(ok(&out), "own2");
-        assert!(
-            t0.elapsed() < Duration::from_secs(10),
-            "helper stalled probe: {:?}",
-            t0.elapsed()
-        );
-    }
-
-    // 3. Missing HOME does not invoke mise at all.
-    {
-        let e = Env::new("no-home");
-        let sentinel = e.dir.join("mise-ran");
-        let fake_mise = e.dir.join("fake-mise");
-        script(
-            &fake_mise,
-            &format!("#!/bin/sh\ntouch \"{}\"\n", sentinel.display()),
-        );
-        let out = e
-            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own3"])
-            .env_remove("HOME")
-            .env("NICELY_TEST_MISE", &fake_mise)
-            .output()
-            .unwrap();
-        assert_eq!(ok(&out), "own3");
-        assert!(!sentinel.exists(), "mise must not run without HOME");
-    }
-
-    // 4. Newer default that cannot serve falls back to client's own binary.
-    {
-        let e = Env::new("cand-fail");
-        let home = e.dir.join("home");
-        fs::create_dir_all(&home).unwrap();
-        let broken = e.dir.join("broken-default");
-        script(
-            &broken,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'nicely 99.0.0'; exit 0; fi\nexit 2\n",
-        );
-        let fake_mise = e.dir.join("fake-mise");
-        script(
-            &fake_mise,
-            &format!("#!/bin/sh\necho \"{}\"\n", broken.display()),
-        );
-        let out = e
-            .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "own4"])
-            .env("HOME", &home)
-            .env("NICELY_TEST_MISE", &fake_mise)
-            .output()
-            .unwrap();
-        assert_eq!(ok(&out), "own4");
-        assert_eq!(e.identity().unwrap()["exe"], canonical(Path::new(NICELY)));
-    }
-}
-
 /// Starts `exe` serving with `NICELY_TEST_VERSION=ver` and extra `serve` args, waiting until its
 /// identity and socket are ready.
 fn serve_version(e: &mut Env, exe: &Path, ver: &str, extra: &[&str]) -> i32 {
@@ -731,7 +826,7 @@ fn serve_version(e: &mut Env, exe: &Path, ver: &str, extra: &[&str]) -> i32 {
     pid
 }
 
-/// Installs a spy script as the running server's `exe` in `server.json` that logs its arguments
+/// Installs a spy script as the running server's `exe` in its identity that logs its arguments
 /// and exits 64, returning the log path.
 fn spy_exe(e: &Env) -> PathBuf {
     let handoff_log = e.dir.join("handoff.log");
@@ -1112,8 +1207,11 @@ fn a_wrapper_inside_a_nicely_run_lease_on_a_busy_old_server_refuses_instead_of_d
         inner_err.display(),
         inner_rc.display()
     );
+    // The outer `nicely run` is the server's own binary, already handed off to this server: it
+    // stays, and only the inner wrapper meets the spy.
     let outer = e
         .nicely(&other, &["run", "-n", "1", "--", "sh", "-c", &cmd])
+        .env("NICELY_HANDOFF", "0.8.13")
         .output()
         .unwrap();
     assert!(
@@ -1241,7 +1339,7 @@ fn a_server_predating_shutdown_if_idle_refuses_without_probing() {
     let sock = e.dir.join("s");
     let listener = UnixListener::bind(&sock).unwrap();
 
-    // Dummy live process whose PID appears in server.json; Env::drop kills and reaps it.
+    // Dummy live process whose PID appears in the identity; Env::drop kills and reaps it.
     let dummy = Command::new("sleep")
         .arg("60")
         .stdout(Stdio::null())
@@ -1251,7 +1349,6 @@ fn a_server_predating_shutdown_if_idle_refuses_without_probing() {
     let old_pid = dummy.id() as i32;
     e.server = Some(dummy);
 
-    fs::create_dir_all(e.dir.join("nicely")).unwrap();
     let id = serde_json::json!({
         "pid": old_pid,
         "version": "0.1.0",
@@ -1259,7 +1356,7 @@ fn a_server_predating_shutdown_if_idle_refuses_without_probing() {
         "exe": e.other.display().to_string(),
         "sock": sock.display().to_string(),
     });
-    fs::write(e.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    fs::write(e.dir.join("s.identity.json"), id.to_string()).unwrap();
     let handoff_log = spy_exe(&e);
 
     let out = e
@@ -1297,7 +1394,7 @@ fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probi
     let sock = e.dir.join("s");
     let listener = UnixListener::bind(&sock).unwrap();
 
-    // Dummy live process whose PID appears in server.json; Env::drop kills and reaps it.
+    // Dummy live process whose PID appears in the identity; Env::drop kills and reaps it.
     let dummy = Command::new("sleep")
         .arg("60")
         .stdout(Stdio::null())
@@ -1317,7 +1414,6 @@ fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probi
         ),
     );
 
-    fs::create_dir_all(e.dir.join("nicely")).unwrap();
     let id = serde_json::json!({
         "pid": old_pid,
         "version": "0.1.0",
@@ -1325,7 +1421,7 @@ fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probi
         "exe": fake_old.display().to_string(),
         "sock": sock.display().to_string(),
     });
-    fs::write(e.dir.join("nicely/server.json"), id.to_string()).unwrap();
+    fs::write(e.dir.join("s.identity.json"), id.to_string()).unwrap();
 
     let out = e
         .nicely(Path::new(NICELY), &["--cpus", "1", "--", "echo", "hi"])
@@ -1336,7 +1432,7 @@ fn a_compatible_request_to_a_pre_shutdown_if_idle_server_hands_off_without_probi
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "handed-off");
     assert_eq!(
         fs::read_to_string(&handoff_log).unwrap().trim(),
-        "1|--cpus 1 -- echo hi"
+        "0.1.0|--cpus 1 -- echo hi"
     );
 
     // Compatible hand-off to a pre-0.2.0 server skips the SHUTDOWN_IF_IDLE probe completely.
@@ -1355,7 +1451,7 @@ fn a_slow_shutdown_if_idle_reply_keeps_waiting_instead_of_refusing() {
 
     let mut e = Env::new("skew-slow");
     let sock = e.dir.join("s");
-    let id_path = e.dir.join("nicely/server.json");
+    let id_path = e.dir.join("s.identity.json");
     let listener = UnixListener::bind(&sock).unwrap();
 
     let dummy = Command::new("sleep")
@@ -1367,7 +1463,6 @@ fn a_slow_shutdown_if_idle_reply_keeps_waiting_instead_of_refusing() {
     let old_pid = dummy.id() as i32;
     e.server = Some(dummy);
 
-    fs::create_dir_all(e.dir.join("nicely")).unwrap();
     let id = serde_json::json!({
         "pid": old_pid,
         "version": "0.8.13",
@@ -1467,123 +1562,4 @@ fn a_slow_shutdown_if_idle_reply_keeps_waiting_instead_of_refusing() {
     let new_id = e.identity().expect("replacement server identity");
     assert_ne!(new_id["pid"], old_pid);
     assert_eq!(new_id["exe"], canonical(Path::new(NICELY)));
-}
-
-/// Reads `PROVISIONAL_MIN_VERSION` from `src/wrapper.rs` and returns `(min, prev)`.
-fn provisional_versions() -> (&'static str, String) {
-    let min = include_str!("../src/wrapper.rs")
-        .lines()
-        .find_map(|l| {
-            l.trim()
-                .strip_prefix("pub(crate) const PROVISIONAL_MIN_VERSION: &str = \"")?
-                .strip_suffix("\";")
-        })
-        .expect("PROVISIONAL_MIN_VERSION in src/wrapper.rs");
-    let parts: Vec<u64> = min.split('.').map(|p| p.parse().unwrap()).collect();
-    let prev = if parts[2] > 0 {
-        format!("{}.{}.{}", parts[0], parts[1], parts[2] - 1)
-    } else if parts[1] > 0 {
-        format!("{}.{}.99", parts[0], parts[1] - 1)
-    } else {
-        format!("{}.99.99", parts[0] - 1)
-    };
-    (min, prev)
-}
-
-#[test]
-fn supervised_older_server_exits_76_for_provisional() {
-    let (min_ver, older_ver) = provisional_versions();
-    let mut e = Env::new("skew-sup-prov");
-    let other = e.other.clone();
-    let old_pid = serve_version(&mut e, &other, &older_ver, &["--supervised"]);
-
-    let handoff_log = spy_exe(&e);
-
-    let out = e
-        .nicely(Path::new(NICELY), &["--provisional", "--", "touch", "ran"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(76), "{out:?}");
-    assert!(!e.dir.join("ran").exists(), "command must not run");
-    assert!(!handoff_log.exists(), "old binary must never receive argv");
-    assert!(alive(old_pid), "supervised server must stay running");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim(),
-        format!(
-            "nicely: server {old_pid} is {older_ver}, older than this request needs (--provisional ≥ {min_ver}); refusing"
-        )
-    );
-
-    // --probe-json is also gated at the same minimum version.
-    let out_json = e
-        .nicely(Path::new(NICELY), &["--probe-json", "--", "touch", "ran2"])
-        .output()
-        .unwrap();
-    assert_eq!(out_json.status.code(), Some(76), "{out_json:?}");
-    assert!(!e.dir.join("ran2").exists(), "command must not run");
-    assert_eq!(
-        String::from_utf8_lossy(&out_json.stderr).trim(),
-        format!(
-            "nicely: server {old_pid} is {older_ver}, older than this request needs (--probe-json ≥ {min_ver}); refusing"
-        )
-    );
-}
-
-#[test]
-fn busy_older_server_waits_for_idle_for_provisional() {
-    use std::io::{BufRead, BufReader, Read};
-
-    let (min_ver, older_ver) = provisional_versions();
-    let mut e = Env::new("skew-wait-prov");
-    let other = e.other.clone();
-    let old_pid = serve_version(&mut e, &other, &older_ver, &[]);
-
-    let holder = hold(&e, &other);
-    let handoff_log = spy_exe(&e);
-
-    let old = e.server.take().unwrap();
-    std::thread::spawn(move || {
-        let mut old = old;
-        old.wait()
-    });
-
-    let mut waiter = e
-        .nicely(
-            Path::new(NICELY),
-            &["--provisional", "--", "echo", "ran-provisional"],
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let mut err_reader = BufReader::new(waiter.stderr.take().unwrap());
-    let mut first_line = String::new();
-    err_reader.read_line(&mut first_line).unwrap();
-    assert_eq!(
-        first_line.trim(),
-        format!(
-            "nicely: server {old_pid} is {older_ver}, older than this request needs (--provisional ≥ {min_ver}); waiting for it to go idle to replace it"
-        ),
-        "unexpected waiting line: {first_line:?}"
-    );
-    assert!(!handoff_log.exists(), "old binary must never receive argv");
-    assert!(alive(old_pid), "busy old server must still be running");
-
-    fs::remove_file(e.dir.join("running")).unwrap();
-    assert!(holder.wait_with_output().unwrap().status.success());
-
-    let mut rest_err = String::new();
-    err_reader.read_to_string(&mut rest_err).unwrap();
-    let out = waiter.wait_with_output().unwrap();
-    assert!(out.status.success(), "rest stderr: {rest_err}");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "ran-provisional"
-    );
-    assert!(!handoff_log.exists());
-    until("the old server is gone", || !alive(old_pid));
-    let id = e.identity().expect("replacement server");
-    assert_ne!(id["pid"], old_pid);
-    assert_eq!(id["exe"], canonical(Path::new(NICELY)));
 }

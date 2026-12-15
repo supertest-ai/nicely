@@ -61,11 +61,6 @@ paths = ["src/events.rs", "src/snapshot.rs", "tests/events.rs"]
 specialists = ["compliance", "schema"]
 
 [[local_convergence.rules]]
-name = "otel recipe"
-paths = ["docs/otel/**", "tests/otel/**", "docs/analysis.md"]
-specialists = ["security", "compliance", "behavior", "tests", "coherence"]
-
-[[local_convergence.rules]]
 name = "repo tooling"
 paths = [".github/**", "tools/**", "mise.toml", ".review-workflow.toml"]
 specialists = ["security", "behavior", "runtime", "tests", "economy", "coherence"]
@@ -117,12 +112,6 @@ review_rules = '''
   is never demoted below ungoverned work.
 - Event record and status (CONTRIBUTING.md, docs/analysis.md): record fields
   are only ever added; `nicely status --json` changes carry a `schema` bump.
-- OTel recipe privacy (docs/analysis.md): only allowlisted attributes of the
-  documented types leave the machine; `task`, `run`, `group` and `host.name`
-  are sent only as salted SHA-256 hashes; the Collector refuses to start
-  without `NICELY_SALT`; the body (the raw line) is never sent; nothing logs a
-  plain label or the salt. A new record field is not shipped until it is added
-  to the allowlist and to `tests/otel/check.py`.
 - Tests (CONTRIBUTING.md): no test waits a fixed time for an ordering; it waits
   for a condition or injects the clock. A verdict depends only on the code:
   e2e servers run on `NICELY_TEST_MACHINE`. A scheduling change shows the
@@ -142,25 +131,23 @@ is not a boundary against that user.
   reach or hand off to the server.
 - Command or argument injection in `systemd-run`/`systemctl` invocations,
   placeholder substitution, or shell helpers in `tools/` and `.github/`.
-- Secrets (`NICELY_SALT`, tokens) or plain labels leaking into logs, the
-  Collector's output, CI logs, or widened CI workflow permissions.
+- Secrets (tokens) or plain labels leaking into logs, CI logs, or widened CI
+  workflow permissions.
 
 NOT YOURS TO FLAG:
 - The same user forging requests, editing state files, or running a command
   without nicely. The repository rules place those outside the threat model.
 
 If the diff does not touch file or socket creation, process signalling,
-subprocess invocation, the OTel recipe, or CI workflows, return no findings.'''
+subprocess invocation, or CI workflows, return no findings.'''
 
 [prompts.triage_concerns]
 security = '''
 Engage when the diff creates or changes the mode of a socket, fifo or state
 file; signals or kills processes, groups or scopes; invokes `systemd-run`,
-`systemctl` or a shell; changes what the OTel recipe sends or logs; or widens
-CI workflow permissions or token exposure. Do not engage for a same-user
+`systemctl` or a shell; or widens CI workflow permissions or token exposure. Do not engage for a same-user
 caller cheating, which the repository rules place outside the threat model.'''
 compliance = '''
-Engage when the diff adds or changes a field of the event record, the status
-JSON, or the OTel recipe's allowlist, hashing, salt handling, log level or
-exporters, or when it writes a label (task key, run label, branch, directory,
+Engage when the diff adds or changes a field of the event record or the status
+JSON, or when it writes a label (task key, run label, branch, directory,
 host name, thread id (`T3CODE_THREAD_ID`)) somewhere new.'''

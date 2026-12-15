@@ -2,12 +2,16 @@
 //! SHUTDOWN_IF_IDLE, which it honours only with nothing granted or waiting.
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+#[path = "support/lease.rs"]
+mod lease;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
@@ -26,14 +30,10 @@ impl Env {
 
     /// A server on the fixed machine `machine` (NICELY_TEST_MACHINE).
     fn on_machine(tag: &str, serve_args: &[&str], machine: &str) -> Env {
-        Self::start(tag, serve_args, machine, false)
-    }
-
-    fn start(tag: &str, serve_args: &[&str], machine: &str, trace: bool) -> Env {
         let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = spawn_server(&dir, serve_args, machine, trace);
+        let server = spawn_server(&dir, serve_args, machine);
         let e = Env { dir, server };
         e.listening();
         e
@@ -41,7 +41,7 @@ impl Env {
 
     /// Starts a replacement server on the same socket, as a waiting wrapper would.
     fn respawn(&mut self, serve_args: &[&str]) {
-        self.server = spawn_server(&self.dir, serve_args, MACHINE, false);
+        self.server = spawn_server(&self.dir, serve_args, MACHINE);
         self.listening();
     }
 
@@ -52,7 +52,12 @@ impl Env {
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
-        serde_json::from_str(&fs::read_to_string(self.dir.join("nicely/server.json")).ok()?).ok()
+        serde_json::from_str(&fs::read_to_string(self.dir.join("s.identity.json")).ok()?).ok()
+    }
+
+    /// The wire protocol the server says it speaks.
+    fn proto(&self) -> u64 {
+        self.identity().unwrap()["protocol"].as_u64().unwrap()
     }
 
     fn nicely(&self, args: &[&str]) -> Command {
@@ -107,7 +112,7 @@ impl Env {
 
     fn cleaned_up(&self) {
         assert!(
-            !self.dir.join("nicely/server.json").exists(),
+            !self.dir.join("s.identity.json").exists(),
             "identity left behind"
         );
         assert!(!self.dir.join("s").exists(), "socket left behind");
@@ -127,13 +132,8 @@ impl Drop for Env {
     }
 }
 
-fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, trace: bool) -> Child {
+fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str) -> Child {
     let mut command = Command::new(NICELY);
-    if trace {
-        command.env("NICELY_OTEL_TRACES_FILE", dir.join("spans.jsonl"));
-    } else {
-        command.env_remove("NICELY_OTEL_TRACES_FILE");
-    }
     let stderr = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -172,9 +172,12 @@ fn the_server_records_its_identity() {
     let id = e.identity().unwrap();
     assert_eq!(id["pid"], e.server.id());
     assert_eq!(id["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(id["protocol"], 1);
     assert_eq!(id["exe"], canonical(NICELY));
     assert_eq!(id["sock"], e.dir.join("s").display().to_string());
+    assert!(
+        !e.dir.join("nicely/server.json").exists(),
+        "the per-user identity for pre-0.6 clients is gone"
+    );
 }
 
 #[test]
@@ -276,7 +279,10 @@ fn retire_and_replace(tag: &str, status_http: bool) {
         }
         let ran = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
         assert!(ran.status.success(), "{ran:?}");
-        assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
+        // The wrapper's connection may still be closing: BUSY until the server sees it gone.
+        until(30, "the replacement retires once idle", || {
+            e.ask("SHUTDOWN_IF_IDLE") == "BYE"
+        });
         assert!(e.exited(30).success());
     }
 }
@@ -504,11 +510,25 @@ fn a_request_in_another_protocol_is_refused_loudly() {
         reply.contains("99") && reply.contains(env!("CARGO_PKG_VERSION")),
         "{reply}"
     );
-    // Our own protocol, and an old client that doesn't say (protocol 1), are served, each told
-    // its pid as the server sees it.
+    // Our own protocol is served, told its pid as the server sees it.
     let granted = format!("GRANT 1 0 host_pid={}", std::process::id());
-    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t proto=1"), granted);
-    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t"), granted);
+    let own = format!("WANT 1 1 0 0 background 0 g task=t proto={}", e.proto());
+    assert_eq!(e.ask(&own), granted);
+}
+
+#[test]
+fn a_nicely_run_that_does_not_say_its_protocol_is_refused_loudly() {
+    let e = Env::new("req-proto", &["--pool", "2"]);
+    // A `nicely run` from before it handed off to the server's binary and said its protocol.
+    let reply = e.ask("REQ 1 gate");
+    assert!(reply.starts_with("ERR protocol"), "{reply}");
+    assert!(reply.contains(env!("CARGO_PKG_VERSION")), "{reply}");
+    let reply = e.ask("REQ 1 gate proto=99");
+    assert!(reply.starts_with("ERR protocol"), "{reply}");
+    assert!(reply.contains("99"), "{reply}");
+    let fifo = lease::own_fifo(&e.dir.join("own.fifo"));
+    let (_s, reply) = lease::ask(&e.dir.join("s"), 1, e.proto(), Some(fifo.as_raw_fd()));
+    assert_eq!(reply, "GRANT 1");
 }
 
 #[test]
@@ -568,7 +588,7 @@ fn the_wrapper_says_which_protocol_it_speaks() {
     );
     let line = seen.join().unwrap();
     assert!(
-        line.starts_with("WANT ") && line.contains(" proto=1"),
+        line.starts_with("WANT ") && line.contains(&format!(" proto={} ", e.proto())),
         "{line}"
     );
 }
@@ -587,7 +607,7 @@ fn nested_records_keep_the_servers_kind_and_timestamp() {
         r#"NESTED {{"task":"inner","parent":"outer","width":1,"wait_by":{{"parent":5}},"t":0,"kind":"sample"}}"#
     )
     .unwrap();
-    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto=1").unwrap();
+    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto={}", e.proto()).unwrap();
     let mut reply = String::new();
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut reply)
@@ -652,7 +672,7 @@ fn a_lazily_started_server_outlives_its_callers_cgroup() {
         String::from_utf8_lossy(&out.stderr)
     );
     let id: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(dir.join("nicely/server.json")).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(dir.join("s.identity.json")).unwrap()).unwrap();
     let pid = id["pid"].as_i64().unwrap() as i32;
     let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
     // Stopping the caller's unit (if it's still there) kills what's in its cgroup.
@@ -779,74 +799,53 @@ fn a_malformed_test_machine_stops_the_server_with_why() {
 }
 
 #[test]
-fn a_failed_fifo_request_ends_and_the_next_lease_gets_the_pool() {
-    let e = Env::new("fifo-fail", &["--pool", "2", "--reserve", "0"]);
-    // A directory at the FIFO path makes creation fail even when running as root.
-    let runtime = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
-    fs::create_dir(runtime.join(format!("l{}-1.fifo", e.server.id()))).unwrap();
-
-    let request = || {
-        let mut stream = UnixStream::connect(e.dir.join("s")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        writeln!(stream, "REQ 2 gate").unwrap();
-        BufReader::new(stream)
-    };
-    let mut failed = request();
-    let mut reply = String::new();
-    failed
-        .read_line(&mut reply)
-        .expect("FIFO creation failure must reach the client");
-    assert!(reply.starts_with("ERR "), "{reply:?}");
-    reply.clear();
+fn a_req_without_a_fifo_of_its_own_is_refused_loudly_and_the_next_lease_gets_the_pool() {
+    let e = Env::new("fifo-refused", &["--pool", "2", "--reserve", "0"]);
+    let sock = e.dir.join("s");
+    let plain = fs::File::create(e.dir.join("plain")).unwrap();
+    for fd in [None, Some(plain.as_raw_fd())] {
+        let (_s, reply) = lease::ask(&sock, 2, e.proto(), fd);
+        assert!(
+            reply.starts_with("ERR ") && reply.contains("FIFO"),
+            "{reply:?}"
+        );
+    }
+    let mut fifo = lease::own_fifo(&e.dir.join("own.fifo"));
+    let (_s, reply) = lease::ask(&sock, 2, e.proto(), Some(fifo.as_raw_fd()));
+    assert_eq!(reply, "GRANT 2", "the refused leases held nothing");
     assert_eq!(
-        failed.read_line(&mut reply).unwrap(),
-        0,
-        "server closes failed lease"
+        lease::tokens_in(&mut fifo),
+        1,
+        "one token beside the implicit slot"
     );
-
-    let mut next = request();
-    next.read_line(&mut reply).unwrap();
-    assert!(reply.starts_with("GRANT 2 "), "{reply:?}");
 }
 
 #[test]
-fn servers_sharing_a_runtime_directory_keep_their_fifos_separate() {
-    let e = Env::new("fifo-shared", &["--pool", "2"]);
-    let command = e
-        .nicely(&["serve", "--pool", "2"])
-        .env("NICELY_SOCK", e.dir.join("other"))
-        .env_remove("NICELY_LOG")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut other = Env {
-        dir: e.dir.clone(),
-        server: command,
-    };
-    until(5, "the other server's socket", || {
-        e.dir.join("other").exists()
-    });
-    let lease = |socket| {
-        let mut stream = UnixStream::connect(e.dir.join(socket)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        writeln!(stream, "REQ 2 gate").unwrap();
-        let mut reply = String::new();
-        BufReader::new(&stream).read_line(&mut reply).unwrap();
-        let path = reply.trim().strip_prefix("GRANT 2 ").expect(&reply);
-        (stream, PathBuf::from(path))
-    };
-    let (_a, first) = lease("s");
-    let (b, second) = lease("other");
-    assert_ne!(first, second);
-    writeln!(&b, "DONE").unwrap();
-    until(5, "the second lease's FIFO is removed", || !second.exists());
-    assert!(first.exists(), "the other server's FIFO is still usable");
-    other.server.kill().unwrap();
-    other.server.wait().unwrap();
+fn a_lease_gets_its_tokens_through_the_fifo_its_client_made_and_unlinked() {
+    let e = Env::new("fifo-own", &["--pool", "4", "--reserve", "0"]);
+    let path = e.dir.join("own.fifo");
+    let mut fifo = lease::own_fifo(&path);
+    let s = UnixStream::connect(e.dir.join("s")).unwrap();
+    lease::send(
+        &s,
+        &format!("REQ 3 gate proto={}", e.proto()),
+        Some(fifo.as_raw_fd()),
+    );
+    // The client unlinks its FIFO as soon as it likes: the server holds the descriptor.
+    fs::remove_file(&path).unwrap();
+    let mut reply = String::new();
+    BufReader::new(&s).read_line(&mut reply).unwrap();
+    assert_eq!(reply.trim_end(), "GRANT 3");
+    assert_eq!(lease::tokens_in(&mut fifo), 2);
+    // While the lease is live: nothing under the runtime directory, the server's own included.
+    let rt = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    let fifos: Vec<_> = [&e.dir, &rt]
+        .iter()
+        .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_fifo()))
+        .map(|f| f.path())
+        .collect();
+    assert!(fifos.is_empty(), "the server makes no FIFO: {fifos:?}");
 }
 
 #[test]
@@ -917,7 +916,12 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     };
 
     let mut holder = BufReader::new(connect());
-    writeln!(holder.get_mut(), "WANT 1 1 0 0 gate").unwrap();
+    writeln!(
+        holder.get_mut(),
+        "WANT 1 1 0 0 gate 0 g proto={}",
+        e.proto()
+    )
+    .unwrap();
     let mut reply = String::new();
     holder.read_line(&mut reply).unwrap();
     assert!(reply.starts_with("GRANT "));
@@ -925,7 +929,12 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     let mut slow = connect();
     // The wait update includes the head's task label. Make it larger than a socket buffer.
     let label = "x".repeat(1024 * 1024);
-    writeln!(slow, "WANT 1 1 0 0 gate 0 g task={label} wait=1").unwrap();
+    writeln!(
+        slow,
+        "WANT 1 1 0 0 gate 0 g task={label} wait=1 proto={}",
+        e.proto()
+    )
+    .unwrap();
     slow.read_exact(&mut [0])
         .expect("server started sending the wait update");
 
@@ -936,83 +945,6 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
         .read_line(&mut reply)
         .expect("healthy client gets its status reply");
     assert!(reply.starts_with("pool="), "{reply:?}");
-}
-
-#[test]
-fn server_writes_step_and_effect_spans_to_the_configured_trace_file() {
-    let e = Env::start("trace-file", &[], MACHINE, true);
-    assert!(e.ask("STATUS").starts_with("pool="));
-    let path = e.dir.join("spans.jsonl");
-    let mut lines = Vec::new();
-    until(5, "step and effect spans in the local file", || {
-        let Ok(trace) = fs::read_to_string(&path) else {
-            return false;
-        };
-        let Some((complete, _)) = trace.rsplit_once('\n') else {
-            return false;
-        };
-        lines = complete
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        ["engine.step", "runtime.effect"].into_iter().all(|name| {
-            lines.iter().any(|line: &serde_json::Value| {
-                line["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"] == name
-            })
-        })
-    });
-    assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    for entry in lines {
-        let resource = &entry["resourceSpans"][0];
-        assert!(
-            resource["resource"]["attributes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|attr| {
-                    attr["key"] == "service.name" && attr["value"]["stringValue"] == "nicely"
-                })
-        );
-        let scope = &resource["scopeSpans"][0];
-        assert_eq!(scope["scope"]["name"], "nicely.engine");
-        for span in scope["spans"].as_array().unwrap() {
-            let start = span["startTimeUnixNano"]
-                .as_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            let end = span["endTimeUnixNano"]
-                .as_str()
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            assert!(start > 0 && end >= start, "{span}");
-            let attrs = span["attributes"].as_array().unwrap();
-            let names: &[&str] = if span["name"] == "engine.step" {
-                &["batch_id", "packets", "effects"]
-            } else {
-                &["batch_id"]
-            };
-            for key in names {
-                let value = attrs.iter().find(|attr| attr["key"] == *key).unwrap();
-                let count = value["value"]["stringValue"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap();
-                assert!(count > 0 || *key == "effects", "{span}");
-            }
-            for (key, len) in [("traceId", 32), ("spanId", 16)] {
-                let id = span[key].as_str().unwrap();
-                assert_eq!(id.len(), len, "{span}");
-                assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{span}");
-                assert!(id.bytes().any(|b| b != b'0'), "{span}");
-            }
-        }
-    }
 }
 
 #[test]
@@ -1051,6 +983,24 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
 /// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays
 /// pending. It writes its pid to `argv[2]` once ready, and on SIGUSR1 writes to `argv[1]` whether
 /// a SIGTERM is pending (`pending` or `none`).
+#[test]
+fn a_per_user_server_keeps_its_runtime_directory_private() {
+    let dir = PathBuf::from("/tmp").join(format!("nl-perm-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let rt = dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    fs::create_dir_all(&rt).unwrap();
+    fs::set_permissions(&rt, fs::Permissions::from_mode(0o755)).unwrap();
+    let e = Env {
+        server: spawn_server(&dir, &[], MACHINE),
+        dir,
+    };
+    e.listening();
+    assert_eq!(
+        fs::metadata(&rt).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
 const SIGTERM_PROBE_PY: &str = r#"
 import os, signal, sys, time
 os.setpgrp()
@@ -1100,7 +1050,7 @@ fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
     let bystander: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
 
     let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
-    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto=1").unwrap();
+    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto={}", e.proto()).unwrap();
     let mut reply = String::new();
     BufReader::new(s.try_clone().unwrap())
         .read_line(&mut reply)
@@ -1150,7 +1100,7 @@ def start_time(pid):
     return int(stat[stat.rindex(")") + 2:].split()[19])
 s = socket.socket(socket.AF_UNIX)
 s.connect(sock)
-s.sendall(b"WANT 1 1 0 0 background 0 g task=t proto=1\n")
+s.sendall(f"WANT 1 1 0 0 background 0 g task=t proto={os.environ['WIRE_PROTO']}\n".encode())
 assert s.makefile("rb").readline().startswith(b"GRANT ")
 pgid = subprocess.Popen([sys.executable, "-c", probe, report, ready]).pid
 while not os.path.exists(ready):
@@ -1168,6 +1118,7 @@ os._exit(0)
     let ready = e.dir.join("command");
     let mut client = Command::new("python3")
         .args(["-c", client_py])
+        .env("WIRE_PROTO", e.proto().to_string())
         .arg(e.dir.join("s"))
         .args([
             SIGTERM_PROBE_PY,

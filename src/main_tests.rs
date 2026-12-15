@@ -4,6 +4,7 @@ use std::fs::File;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 
 use crate::engine::EngineState;
 use crate::engine::effect::{Effect, EventRecord, build_snapshot};
@@ -82,11 +83,7 @@ impl Harness {
                 match eff {
                     Effect::MakeFifo { op, lease, .. } => {
                         self.fifo_tokens.insert(lease, 0);
-                        next.extend(self.step(WireKind::FifoMade {
-                            op,
-                            lease,
-                            path: format!("/tmp/l{}.fifo", lease.0),
-                        }));
+                        next.extend(self.step(WireKind::FifoMade { op, lease }));
                     }
                     Effect::PutTokens { op, lease, n } => {
                         *self.fifo_tokens.entry(lease).or_default() += n;
@@ -139,6 +136,7 @@ impl Harness {
                 thread: None,
                 task_id: None,
                 tags: Default::default(),
+                repo: None,
                 pid: None,
                 enforce: None,
                 hist_mb: None,
@@ -391,20 +389,6 @@ fn yielding_is_each_processs_background_cpu_over_the_interval() {
 }
 
 #[test]
-fn sample_and_feedback_measure_the_same_competing_load() {
-    let at = |busy, tree, y| CpuSample {
-        busy,
-        trees: [(9, (tree, 0))].into(),
-        yielding: [((7, 100), y)].into(),
-    };
-    let (busy, ours, yielding) = rates(&at(100.0, 20.0, 5.0), &at(120.0, 28.0, 11.0), 2.0);
-    assert_eq!((busy, ours, yielding), (10.0, 4.0, 3.0));
-    assert_eq!(competing(busy, ours, yielding), 3.0);
-    assert_eq!(competing(3.0, 0.0, 3.0), 0.0);
-    assert_eq!(competing(2.0, 1.5, 1.0), 0.0);
-}
-
-#[test]
 fn a_process_s_first_background_cpu_counts_from_a_zero_read() {
     let prev = yields_of([((7, 100), 0)], 0.25);
     let cur = yields_of([((7, 100), 4)], 0.25);
@@ -458,58 +442,6 @@ fn a_background_qos_process_counts_as_yielding() {
         cpu >= 0.2 && yields >= 0.9 * cpu,
         "cpu {cpu} yielding {yields}"
     );
-}
-
-#[test]
-fn cpu_counts_a_lease_tree_including_reaped_children() {
-    let out = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
-    let script = format!(
-        "yes > /dev/null & Y=$!; sleep 1; kill $Y; wait $Y 2>/dev/null; times > {o}.tmp; mv {o}.tmp {o}; \
-         while [ ! -e {o}.go ] && kill -0 {me} 2>/dev/null; do sleep 0.02; done",
-        o = out.display(),
-        me = std::process::id()
-    );
-    let mut child = Command::new("sh")
-        .args(["-c", &script])
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let root = child.id() as i32;
-    let a = cpu_sample(&[root]);
-    let t = Instant::now();
-    while !out.exists() {
-        assert!(
-            t.elapsed() < Duration::from_secs(30),
-            "hang guard: no times"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-    let b = cpu_sample(&[root]);
-    let ours = b.trees[&root].0 - a.trees.get(&root).map_or(0.0, |t| t.0);
-    let secs: f64 = std::fs::read_to_string(&out)
-        .unwrap()
-        .lines()
-        .last()
-        .unwrap()
-        .split_whitespace()
-        .map(|t| {
-            let (m, s) = t.trim_end_matches('s').split_once('m').unwrap();
-            m.parse::<f64>().unwrap() * 60.0 + s.parse::<f64>().unwrap()
-        })
-        .sum();
-    assert!(
-        secs > 0.05 && (ours - secs).abs() < 0.05 + secs * 0.15,
-        "tree {ours} vs times {secs}"
-    );
-    assert!(
-        b.busy - a.busy >= ours * 0.9,
-        "busy {} < tree {ours}",
-        b.busy - a.busy
-    );
-    std::fs::write(out.with_extension("go"), "").unwrap();
-    child.wait().unwrap();
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(out.with_extension("go"));
 }
 
 // ---------------- Lease & Unified Queue tests ----------------
@@ -704,6 +636,7 @@ fn easy_respects_priority_classes() {
                     thread: None,
                     task_id: None,
                     tags: Default::default(),
+                    repo: None,
                     pid: None,
                     enforce: None,
                     hist_mb: None,
@@ -737,6 +670,7 @@ fn easy_respects_priority_classes() {
                     thread: None,
                     task_id: None,
                     tags: Default::default(),
+                    repo: None,
                     pid: None,
                     enforce: None,
                     hist_mb: None,
@@ -1204,6 +1138,7 @@ fn a_signal_as_the_command_starts_is_passed_on() {
         },
         |_| {},
     );
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (128 + libc::SIGTERM, true));
     assert!(t.elapsed() < Duration::from_secs(20));
 }
@@ -1221,6 +1156,7 @@ fn a_signal_after_the_command_exits_does_not_mark_it_stopped() {
             }
         },
     );
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (0, false));
 }
 
@@ -1389,13 +1325,10 @@ fn water_fill_matches_fair_shares() {
 // ---------------- #41 client unit tests ----------------
 
 #[test]
-fn a_grant_names_its_fifo_with_the_rest_of_the_line() {
-    assert_eq!(
-        parse_grant_line("GRANT 4 /tmp/my runtime dir/l1.fifo\n"),
-        Some((4, "/tmp/my runtime dir/l1.fifo".into()))
-    );
-    assert_eq!(parse_grant_line("GRANT x /run/l1.fifo\n"), None);
-    assert_eq!(parse_grant_line("GRANT 0 /run/l1.fifo\n"), None);
+fn a_lease_grant_is_its_tokens_alone() {
+    assert_eq!(parse_grant_line("GRANT 4\n"), Some(4));
+    assert_eq!(parse_grant_line("GRANT x\n"), None);
+    assert_eq!(parse_grant_line("GRANT 0\n"), None);
     assert_eq!(parse_grant_line("ERR bad request\n"), None);
 }
 
@@ -1476,6 +1409,7 @@ fn done_is_said_only_once_the_command_has_really_exited() {
     );
     assert_eq!(calls, 2);
     assert!(saw_done);
+    let res = res.expect("CMD starts");
     assert_eq!((res.rc, res.cancelled), (7, false));
 }
 
@@ -1516,6 +1450,7 @@ fn a_cancelled_commands_group_is_signalled_before_its_leader_is_reaped() {
         },
     );
     let _ = std::fs::remove_file(&flag);
+    let res = res.expect("CMD starts");
     assert_eq!(res.rc, 128 + libc::SIGKILL);
     assert!(res.cancelled);
     assert!(

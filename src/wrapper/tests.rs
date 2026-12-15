@@ -1,3 +1,4 @@
+use super::slice::{pid_reused, reap_slice_if};
 use super::*;
 
 #[test]
@@ -569,6 +570,125 @@ fn run_label_is_nicely_label_else_branch_else_the_worktrees_name() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A checkout at `d/name` whose `.git/config` is `config`.
+fn checkout(d: &std::path::Path, name: &str, config: &str) -> std::path::PathBuf {
+    let repo = d.join(name);
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(repo.join(".git/config"), config).unwrap();
+    repo
+}
+
+fn config_with_origin(url: &str) -> String {
+    format!(
+        "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n"
+    )
+}
+
+#[test]
+fn repo_is_the_origin_remotes_owner_and_name_lowercased_and_never_the_url() {
+    use labels::repo;
+    let d = std::env::temp_dir().join(format!("nicely-repo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    // Every way a remote names Supertest-AI/Supertest, credentials, host and port included.
+    for (i, url) in [
+        "https://github.com/Supertest-AI/Supertest.git",
+        "https://x-access-token:ghs_SECRET@github.com/Supertest-AI/Supertest",
+        "ssh://git@github.com:22/Supertest-AI/Supertest.git",
+        "git@github.com:Supertest-AI/Supertest.git",
+        "https://github.com/Supertest-AI/Supertest.GIT",
+        "git@git.internal.example:Supertest-AI/Supertest/",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = checkout(&d, &format!("r{i}"), &config_with_origin(url));
+        assert_eq!(
+            repo(&r.join("apps/web")).as_deref(),
+            Some("supertest-ai/supertest"),
+            "{url}"
+        );
+    }
+    // Anything that isn't exactly owner/name records nothing.
+    for (i, url) in [
+        "https://gitlab.com/group/sub/name.git",
+        "/srv/git/name.git",
+        "file:///srv/git/owner/name.git",
+        "https://github.com/owner",
+        "https://github.com/own er/name",
+        "https://github.com/../name",
+        // A remote that names no host is a local path: never record it, whatever its shape.
+        "file:///home/alice",
+        "FILE:///home/alice.git",
+        "file:/home/alice",
+        "file:home/alice",
+        "ssh:///home/alice",
+        ":home/alice",
+        "./home/alice",
+        "home/alice",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = checkout(&d, &format!("bad{i}"), &config_with_origin(url));
+        assert_eq!(repo(&r), None, "{url}");
+    }
+    // No origin: the only remote, else nothing.
+    let one = checkout(
+        &d,
+        "one",
+        "[remote \"upstream\"]\n\turl = https://github.com/acme/tool.git\n",
+    );
+    assert_eq!(repo(&one).as_deref(), Some("acme/tool"));
+    let two = checkout(
+        &d,
+        "two",
+        "[remote \"a\"]\n\turl = https://github.com/acme/a\n[remote \"b\"]\n\turl = https://github.com/acme/b\n",
+    );
+    assert_eq!(repo(&two), None);
+    let none = checkout(&d, "none", "[core]\n\tbare = false\n");
+    assert_eq!(repo(&none), None);
+    // A worktree reads its main checkout's config through `commondir`.
+    let main = checkout(
+        &d,
+        "main",
+        &config_with_origin("https://github.com/acme/app.git"),
+    );
+    let gd = main.join(".git/worktrees/w2");
+    std::fs::create_dir_all(&gd).unwrap();
+    std::fs::write(gd.join("HEAD"), "ref: refs/heads/feat-x\n").unwrap();
+    std::fs::write(gd.join("commondir"), "../..\n").unwrap();
+    let wt = d.join("wt/w2");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
+    assert_eq!(repo(&wt).as_deref(), Some("acme/app"));
+    // A submodule records its own origin, from the superproject's `.git/modules/<sub>/config`.
+    let sup = checkout(
+        &d,
+        "sup",
+        &config_with_origin("https://github.com/acme/app.git"),
+    );
+    let md = sup.join(".git/modules/vendor/lib");
+    std::fs::create_dir_all(&md).unwrap();
+    std::fs::write(md.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        md.join("config"),
+        config_with_origin("git@github.com:Acme/Lib.git"),
+    )
+    .unwrap();
+    let sub = sup.join("vendor/lib");
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/vendor/lib\n").unwrap();
+    assert_eq!(repo(&sub.join("src")).as_deref(), Some("acme/lib"));
+    assert_eq!(repo(&sup.join("vendor")).as_deref(), Some("acme/app"));
+    // Not in git.
+    let plain = d.join("scratch-dir");
+    std::fs::create_dir_all(&plain).unwrap();
+    assert_eq!(repo(&plain), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn parses_sizes_and_ranges() {
     assert_eq!(size_mb("1.5G"), Some(1536));
@@ -683,6 +803,15 @@ fn a_probe_past_its_deadline_counts_for_nothing() {
 }
 
 #[test]
+fn a_probe_answers_when_its_process_exits_though_a_helper_keeps_stdout_open() {
+    let mut c = Command::new("sh");
+    c.args(["-c", "sleep 30 & echo /bin/true"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let out = run_bounded_probe(c, deadline, PROBE_MAX_BYTES);
+    assert_eq!(out.as_deref().map(str::trim), Some("/bin/true"));
+}
+
+#[test]
 fn a_probe_that_floods_its_output_is_cut_off() {
     let mut c = Command::new("python3");
     c.args(["-c", "import sys; sys.stdout.write('x' * 200000)"]);
@@ -719,25 +848,6 @@ fn ensure_starts_a_server_only_when_none_answers() {
     let gone = d.path().join("gone");
     let failed = ensure_with(&gone, || Err(io::Error::other("no server")));
     assert!(failed.is_err());
-}
-
-#[test]
-fn a_slice_is_stale_once_its_wrapper_is_gone() {
-    // 10: a live wrapper; 20: gone; 30: its pid now another program's.
-    let live = |pid| pid == 10;
-    let names = [
-        "nicely_10.slice",
-        "nicely_20.slice",
-        "nicely_30.slice",
-        "app.slice",
-        "nicely-40.scope",
-        "nicely_x.slice",
-        "nicely_0.slice",
-    ];
-    assert_eq!(
-        stale_slices(names, live),
-        ["nicely_20.slice", "nicely_30.slice"]
-    );
 }
 
 #[test]

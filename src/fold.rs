@@ -906,6 +906,7 @@ mod tests {
             task: "k".into(),
             task_id: None,
             tags: Default::default(),
+            repo: None,
             thread: None,
             group: "g".into(),
             class: "background".into(),

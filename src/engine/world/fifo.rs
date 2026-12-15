@@ -2,24 +2,13 @@
 use super::*;
 
 impl WorldState {
-    pub(super) fn apply_fifo_made(
-        &mut self,
-        op: OpId,
-        lease: LeaseId,
-        path: String,
-        delta: &mut WorldDelta,
-    ) {
+    pub(super) fn apply_fifo_made(&mut self, op: OpId, lease: LeaseId, delta: &mut WorldDelta) {
         let Some(PendingOp::MakeFifo { tokens, .. }) = self.pending_ops.remove(&op) else {
-            // Late FifoMade for an unknown/stale op: still clean up the created FIFO!
+            // Late FifoMade for an unknown/stale op: still close the adopted FIFO!
             let rm_op = self.alloc_op();
-            self.pending_ops.insert(
-                rm_op,
-                PendingOp::RemoveFifo {
-                    lease,
-                    path: path.clone(),
-                },
-            );
-            delta.immediate_remove_fifos.push((rm_op, lease, path));
+            self.pending_ops
+                .insert(rm_op, PendingOp::RemoveFifo { lease });
+            delta.immediate_remove_fifos.push((rm_op, lease));
             self.dropped_results += 1;
             return;
         };
@@ -29,14 +18,9 @@ impl WorldState {
             .map(|l| (l.phase.clone(), l.conn, l.owner));
         let Some((phase, conn, owner)) = phase_snap else {
             let rm_op = self.alloc_op();
-            self.pending_ops.insert(
-                rm_op,
-                PendingOp::RemoveFifo {
-                    lease,
-                    path: path.clone(),
-                },
-            );
-            delta.immediate_remove_fifos.push((rm_op, lease, path));
+            self.pending_ops
+                .insert(rm_op, PendingOp::RemoveFifo { lease });
+            delta.immediate_remove_fifos.push((rm_op, lease));
             return;
         };
 
@@ -45,21 +29,15 @@ impl WorldState {
                 // Rule 2: lease disconnected while MakeFifo was unresolved -> suppress GRANT,
                 // immediately emit RemoveFifo, and hold charge until FifoRemoved settles.
                 let rm_op = self.alloc_op();
-                self.pending_ops.insert(
-                    rm_op,
-                    PendingOp::RemoveFifo {
-                        lease,
-                        path: path.clone(),
-                    },
-                );
+                self.pending_ops
+                    .insert(rm_op, PendingOp::RemoveFifo { lease });
                 if let Some(l) = self.leases.get_mut(&lease)
                     && let LeasePhase::Closing(ref mut cs) = l.phase
                 {
                     cs.awaiting_make_fifo = None;
-                    cs.fifo_path = Some(path.clone());
                     cs.awaiting_remove_fifo = Some(rm_op);
                 }
-                delta.immediate_remove_fifos.push((rm_op, lease, path));
+                delta.immediate_remove_fifos.push((rm_op, lease));
             }
             LeasePhase::Opening {
                 op: expected_op, ..
@@ -68,10 +46,10 @@ impl WorldState {
                 if extra == 0 {
                     // 1-token lease: no initial PutTokens needed; send GRANT immediately.
                     if let Some(l) = self.leases.get_mut(&lease) {
-                        l.phase = LeasePhase::Active { path: path.clone() };
+                        l.phase = LeasePhase::Active;
                         l.grant_sent = true;
                     }
-                    delta.immediate_grants.push((conn, lease, 1, path));
+                    delta.immediate_grants.push((conn, lease, 1));
                 } else {
                     // Multi-token lease: enqueue initial PutTokens tracked in pending_ops.
                     let source = match owner {
@@ -91,7 +69,6 @@ impl WorldState {
                     if let Some(l) = self.leases.get_mut(&lease) {
                         l.phase = LeasePhase::SetupPut {
                             op: put_op,
-                            path,
                             target_tokens: tokens,
                         };
                     }
@@ -135,26 +112,22 @@ impl WorldState {
         let target_state = self.leases.get(&target).map(|l| l.phase.clone());
         match target_state {
             Some(LeasePhase::SetupPut {
-                op: expected_op,
-                path,
-                ..
+                op: expected_op, ..
             }) if expected_op == op => {
                 // Active initial setup completing: credit delivered bytes and send GRANT!
                 let granted_tokens = 1 + delivered;
                 if let Some(l) = self.leases.get_mut(&target) {
                     l.issued_explicit += delivered;
-                    l.phase = LeasePhase::Active { path: path.clone() };
+                    l.phase = LeasePhase::Active;
                     l.grant_sent = true;
                     let conn = l.conn;
-                    delta
-                        .immediate_grants
-                        .push((conn, target, granted_tokens, path));
+                    delta.immediate_grants.push((conn, target, granted_tokens));
                 }
                 self.credit_borrow_and_return_unwritten(
                     target, source, delivered, unwritten, delta,
                 );
             }
-            Some(LeasePhase::Active { .. }) => {
+            Some(LeasePhase::Active) => {
                 // Disjoint active branch (includes live spliced/reparented children and promoted roots).
                 if let Some(l) = self.leases.get_mut(&target) {
                     l.issued_explicit += delivered;

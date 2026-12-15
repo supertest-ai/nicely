@@ -19,8 +19,6 @@ pub(crate) struct ServeOptions {
     #[arg(long, allow_hyphen_values = true)]
     pub reserve: Option<f64>,
     #[arg(long, allow_hyphen_values = true)]
-    pub baseline: Option<f64>,
-    #[arg(long, allow_hyphen_values = true)]
     pub mem_budget: Option<f64>,
     #[arg(long, allow_hyphen_values = true)]
     pub idle_exit: Option<f64>,

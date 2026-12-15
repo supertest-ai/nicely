@@ -286,10 +286,16 @@ pub struct TaskState {
     pub last_blocked: Option<(BlockReason, String)>,
     /// Historical fact: admitted as a spare-using backfill while this queue entry was head.
     pub past_head: Option<QueueId>,
-    /// Legacy v0.4.1 nested leases currently borrowing slots from this task's width.
+    /// Nested leases found by process ancestry (env scrubbed of `NICELY_PARENT`) currently
+    /// borrowing slots from this task's width.
     pub legacy_children: BTreeMap<LeaseId, usize>,
     /// Owner-local FIFO queue for legacy nested leases waiting when task width is fully lent.
     pub local_queue: VecDeque<LeaseId>,
+    /// The task's slice directory, once its `cgroup.kill` handle was validated and kept (ADR 0002
+    /// §4): the runtime holds the descriptor under the task's connection. Sampling reads this
+    /// directory, and closing the connection kills the slice through the handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_cgroup: Option<String>,
 }
 
 impl TaskState {
@@ -402,13 +408,10 @@ pub enum LeasePhase {
     /// `MakeFifo` succeeded; initial `PutTokens` is in flight before `Send(GRANT)`.
     SetupPut {
         op: OpId,
-        path: String,
         target_tokens: usize,
     },
     /// `GRANT` has been sent; lease is live.
-    Active {
-        path: String,
-    },
+    Active,
     /// Closing: waiting on any required terminal ops before releasing charge.
     Closing(ClosingState),
 }
@@ -416,7 +419,6 @@ pub enum LeasePhase {
 /// Exact settlement tracker for the 6 terminal charge-release rules in ADR 0001 §3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosingState {
-    pub fifo_path: Option<String>,
     pub awaiting_make_fifo: Option<OpId>,
     pub awaiting_puts: BTreeSet<OpId>,
     pub awaiting_remove_fifo: Option<OpId>,
@@ -470,6 +472,9 @@ pub struct LeaseState {
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
     pub peer: Option<ProcKey>,
+    /// The connection's kernel-verified uid: a lease nests only under its own user's work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<UserId>,
     pub pgid: Option<i32>,
     pub leader_start_time: Option<u64>,
     pub phase: LeasePhase,
@@ -496,7 +501,7 @@ pub struct LeaseState {
 
 impl LeaseState {
     pub fn is_active(&self) -> bool {
-        matches!(self.phase, LeasePhase::Active { .. })
+        matches!(self.phase, LeasePhase::Active)
     }
 
     pub fn is_closing(&self) -> bool {
@@ -546,7 +551,6 @@ pub enum PendingOp {
     },
     RemoveFifo {
         lease: LeaseId,
-        path: String,
     },
     Kill {
         target: OwnerId,
@@ -678,10 +682,16 @@ pub struct WorldDelta {
     pub leave_requests: Vec<Option<ConnId>>,
     pub immediate_kills: Vec<(OpId, OwnerId, i32, Option<ProcKey>)>,
     pub immediate_slice_stops: Vec<ProcKey>,
-    pub immediate_remove_fifos: Vec<(OpId, LeaseId, String)>,
+    /// `(op, target, conn)`: kill a closed task's slice through the handle kept under `conn`.
+    pub immediate_slice_kills: Vec<(OpId, OwnerId, ConnId)>,
+    /// The reply to each `KILL_HANDLE` frame: kept, else refused and why.
+    pub kill_handle_replies: Vec<(ConnId, Result<(), String>)>,
+    /// Connections whose edge-kept kill handle the engine refused, to be closed.
+    pub dropped_kill_handles: Vec<ConnId>,
+    pub immediate_remove_fifos: Vec<(OpId, LeaseId)>,
     pub immediate_cancel_takers: Vec<LeaseId>,
     pub immediate_puts: Vec<(OpId, LeaseId, usize)>,
-    pub immediate_grants: Vec<(ConnId, LeaseId, usize, String)>,
+    pub immediate_grants: Vec<(ConnId, LeaseId, usize)>,
     pub taken_for_routing: Vec<(LeaseId, TakePurpose, usize)>,
     pub arrived_tasks: Vec<TaskId>,
     pub probe_container_vm: Option<OpId>,
@@ -1121,11 +1131,12 @@ impl WorldState {
         }
     }
 
-    /// Resolves the nearest eligible active owner (`!done` & active grant) for a `REQ` observation
-    /// by matching `ProcKey` against `ancestors` (nearest first, including PID 1) or
-    /// `pgrp_leader_parent`.
+    /// Resolves the nearest eligible active owner (`!done` & active grant) of `user`'s own for a
+    /// `REQ` observation by matching `ProcKey` against `ancestors` (nearest first, including PID 1)
+    /// or `pgrp_leader_parent`. Another user's task or lease is never an owner (ADR 0002 §3).
     pub fn resolve_owner(
         &self,
+        user: Option<UserId>,
         ancestors: &[ProcKey],
         pgrp_leader_parent: Option<ProcKey>,
     ) -> Option<OwnerId> {
@@ -1138,13 +1149,13 @@ impl WorldState {
         for key in candidates {
             // Check active tasks whose peer ProcKey matches.
             for t in self.tasks.values() {
-                if t.is_eligible_owner() && t.peer == Some(key) {
+                if t.is_eligible_owner() && t.peer == Some(key) && t.user == user {
                     return Some(OwnerId::Task(t.id));
                 }
             }
             // Check active leases whose peer ProcKey matches.
             for l in self.leases.values() {
-                if l.is_eligible_owner() && l.peer == Some(key) {
+                if l.is_eligible_owner() && l.peer == Some(key) && l.user == user {
                     return Some(OwnerId::Lease(l.id));
                 }
             }
@@ -1364,6 +1375,7 @@ impl WorldState {
                         past_head: None,
                         legacy_children: BTreeMap::new(),
                         local_queue: VecDeque::new(),
+                        kill_cgroup: None,
                     },
                 );
                 if has_cmem && !self.container_vm_probed && self.container_vm_probe_op.is_none() {
@@ -1385,6 +1397,34 @@ impl WorldState {
                 } else {
                     self.dropped_results += 1;
                 }
+            }
+            DomainFact::KillHandle {
+                conn,
+                task,
+                slice,
+                cgroup,
+                refused,
+            } => {
+                // Kept only for a running task's first handle; the frame comes once, after GRANT.
+                let t = task.and_then(|task| self.tasks.get_mut(&task)).filter(|t| {
+                    t.conn == conn && t.grant.is_some() && !t.done && t.kill_cgroup.is_none()
+                });
+                let reply = match (t, cgroup, refused) {
+                    (Some(t), Some(dir), _) => {
+                        t.kill_cgroup = Some(dir);
+                        Ok(())
+                    }
+                    (_, Some(_), _) => {
+                        // Validated and kept at the edge, but not this connection's to keep.
+                        delta.dropped_kill_handles.push(conn);
+                        Err(format!("{slice}: not a running task's first"))
+                    }
+                    (_, None, why) => Err(format!(
+                        "{slice}: {}",
+                        why.unwrap_or_else(|| "no descriptor".into())
+                    )),
+                };
+                delta.kill_handle_replies.push((conn, reply));
             }
             DomainFact::TaskDone { task } => {
                 // DONE immediately revokes owner eligibility while keeping capacity until EOF
@@ -1479,10 +1519,15 @@ impl WorldState {
             DomainFact::TaskClosed { task, .. } => {
                 self.close_task(task, delta);
             }
-            DomainFact::LeaseArrived { lease, conn, obs } => {
+            DomainFact::LeaseArrived {
+                lease,
+                conn,
+                user,
+                obs,
+            } => {
                 let seq = self.next_arrival_seq;
                 self.next_arrival_seq += 1;
-                let owner = self.resolve_owner(&obs.ancestors, obs.pgrp_leader_parent);
+                let owner = self.resolve_owner(user, &obs.ancestors, obs.pgrp_leader_parent);
                 self.leases.insert(
                     lease,
                     LeaseState {
@@ -1494,6 +1539,7 @@ impl WorldState {
                         arrival_mono_ms: self.now_mono_ms,
                         arrival_wall_ms: self.now_wall_ms,
                         peer: obs.peer,
+                        user,
                         pgid: None,
                         leader_start_time: None,
                         phase: LeasePhase::Waiting,
@@ -1618,8 +1664,8 @@ impl WorldState {
                     self.sync_host_mem_debt();
                 }
             }
-            DomainFact::FifoMade { op, lease, path } => {
-                self.apply_fifo_made(op, lease, path, delta);
+            DomainFact::FifoMade { op, lease } => {
+                self.apply_fifo_made(op, lease, delta);
             }
             DomainFact::TokensPut { op, lease, n } => {
                 self.apply_tokens_put(op, lease, n, delta);
@@ -1940,12 +1986,23 @@ impl WorldState {
                 other.past_head = None;
             }
         }
+        // A task with a kill handle: whenever its connection closes, even after DONE (leftover
+        // containers), its slice is killed through the handle, and its charge is held until the
+        // slice is empty (ADR 0002 §4).
+        let mut pending_cancel = t.kill_cgroup.is_some().then(|| {
+            let op = self.alloc_op();
+            delta
+                .immediate_slice_kills
+                .push((op, OwnerId::Task(task), t.conn));
+            (op, t.pgid.unwrap_or(0))
+        });
         // If task was running and disconnected without DONE, cancel its pgid and stop its slice.
-        let mut pending_cancel = None;
         let unclean = t.grant.is_some() && !t.done && !t.cancelled;
         if unclean {
             t.cancelled = true;
-            if let Some(pgid) = t.pgid {
+            if pending_cancel.is_none()
+                && let Some(pgid) = t.pgid
+            {
                 let leader = t.leader_start_time.map(|st| ProcKey {
                     pid: pgid,
                     start_time: st,
@@ -1968,10 +2025,17 @@ impl WorldState {
             }
         }
         // Promote any surviving legacy child leases to root leases, transferring the task's
-        // already-backed integer charge (exact conservation: sum_after <= sum_before!).
+        // already-backed integer charge (exact conservation: sum_after <= sum_before!). A task
+        // with a kill handle transfers none: its leases run in its slice, so the slice kill holds
+        // all of its charge until the slice is empty (ADR 0002 §4).
+        let sliced = t.kill_cgroup.is_some();
         let mut remaining_task_charge = t.charge_mc;
         for (&clid, &borrowed) in &t.legacy_children {
-            let transfer_mc = ((borrowed as u64) * 1000).min(remaining_task_charge);
+            let transfer_mc = if sliced {
+                0
+            } else {
+                ((borrowed as u64) * 1000).min(remaining_task_charge)
+            };
             remaining_task_charge = remaining_task_charge.saturating_sub(transfer_mc);
             if let Some(cl) = self.leases.get_mut(&clid) {
                 cl.owner = None;
@@ -2074,7 +2138,7 @@ impl WorldState {
         };
         match pending {
             PendingOp::MakeFifo { lease, .. } => {
-                // MakeFifo rolled back its path before posting OpFailed -> cleanly return any
+                // MakeFifo adopted no descriptor before posting OpFailed -> cleanly return any
                 // borrowed implicit slot / task slot / explicit funding back to owner, then release!
                 let already_closing = matches!(
                     self.leases.get(&lease).map(|l| &l.phase),

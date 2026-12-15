@@ -8,15 +8,16 @@ startup and binary handoff work, and how to diagnose common issues.
 Different repositories and git branches often pin different `nicely` versions (for example via
 `mise.toml`), while one shared server governs the machine.
 
-When `nicely serve` starts on a socket `SOCK`, it writes two identity files atomically:
+When `nicely serve` starts on a socket `SOCK`, it writes **`<SOCK>.identity.json`** atomically. It
+records `pid`, `version`, `protocol`, canonical `exe`, `sock`, and the server's loaded main
+executable image `(exe_dev, exe_ino)` captured directly from the OS without reopening the path. The
+file is removed when the server exits cleanly.
 
-1. **`<SOCK>.identity.json`** (authoritative): records `pid`, `version`, `protocol`,
-   canonical `exe`, `sock`, and the server's loaded main executable image `(exe_dev, exe_ino)`
-   captured directly from the OS without reopening the path.
-2. **`$XDG_STATE_HOME/nicely/server.json`**: legacy single-file identity kept updated for older
-   clients (per-user servers only; a system-mode server writes none).
-
-Both files are removed when the server exits cleanly.
+To see which server runs on the default socket, run `nicely status`, or read the file directly:
+`cat "$XDG_RUNTIME_DIR/nicely-$(id -u)/nicely.sock.identity.json"` (the runtime directory falls back
+to `$TMPDIR` or `/tmp`; see [Files and directories](reference.md#files-and-directories)). Releases before 0.11.0 also wrote
+`$XDG_STATE_HOME/nicely/server.json`; it is no longer written or read, and a leftover copy can be
+deleted.
 
 ### How a wrapper handles version differences
 
@@ -33,12 +34,13 @@ whether another live executable is serving the socket:
 3. **Different executable (same/older wrapper, or busy older server):**
    - **Compatible request:** When the request uses no flag newer than the running server's version,
      the client **hands off** to the server's executable with the exact same arguments and
-     `NICELY_HANDOFF=1` (stripped before `CMD` runs), so client and server always speak the exact
-     same wire protocol.
+     `NICELY_HANDOFF` set to the server's version (stripped before `CMD` runs), so client and
+     server always speak the exact same wire protocol. If that server has been replaced by another
+     version by the time the handed-off binary connects, it hands off again to the new one.
+     `nicely run` hands off the same way.
    - **Flag newer than the older server:** Some task-wrapper flags require a minimum server version:
      `--off-cpus` needs `0.8.6`, `--unmeasured` needs `0.8.9`, `--container-mem` needs `0.8.14`,
-     `--container-mem-per-worker` needs `0.8.21`, `--provisional` needs `0.8.24`, and
-     `--probe-json` needs `0.8.24`.
+     and `--container-mem-per-worker` needs `0.8.21`.
      If the running server is older than that version (or its version cannot be parsed), the wrapper
      **never hands off**, because the old binary would reject the flag with exit `64`. Instead, it
      prints a waiting notice to stderr:
@@ -97,7 +99,7 @@ flowchart TD
     flagSkew -- "Yes, safe to wait" --> waitIdle["Print notice (every 60 s), wait for idle, retire"]
     waitIdle --> lock
     flagSkew -- "Yes, unsafe (supervised / self-deadlock)" --> refuse["Print refusing and exit 76"]
-    verify -- "OK" --> handoff["Hand off with NICELY_HANDOFF=1"]
+    verify -- "OK" --> handoff["Hand off with NICELY_HANDOFF=<server version>"]
     verify -- "Missing or changed" --> fail["Exit 70 (never run ungoverned)"]
 ```
 
@@ -292,16 +294,11 @@ saturated or under CPU pressure (gate in [how-it-works](how-it-works.md#4-machin
 
 1. Check `nicely status --brief` or `nicely status --json` (`cpus_pool`, `cpus_nominal`,
    `cpus_outside`, `cpus_competing`).
-2. When the machine is idle (no governed tasks running), measure its background noise:
-
-   ```sh
-   nicely sample 30
-   ```
-
-3. Pass the measured baseline (typically around `median` or `p90`) via `--baseline B` in
-   `config.toml`'s `serve` line (or `NICELY_SERVE_ARGS` when `serve` is unset).
-4. If you previously measured `--baseline` on `nicely` 0.4.1 or earlier on macOS, measure it again:
-   0.4.2+ excludes macOS background/maintenance QoS from competing cores.
+2. If `cpus_competing` stays high while the machine looks idle, find the outside work (`top`, or
+   Activity Monitor) and stop or reschedule it.
+3. If that load is steady and you want the governed pool to ignore it, turn feedback off with
+   `--no-feedback` in `config.toml`'s `serve` line (or `NICELY_SERVE_ARGS` when `serve` is unset).
+   `--baseline` and `nicely sample` were removed in 0.11.
 
 ### Linux systemd scope issues
 

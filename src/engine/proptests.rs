@@ -309,8 +309,16 @@ fn action_strategy() -> impl Strategy<Value = Action> {
     ]
 }
 
+/// 64 cases a run, or `PROPTEST_CASES` (CI sets 200).
+fn cases() -> ProptestConfig {
+    let n = std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    ProptestConfig::with_cases(n.unwrap_or(64))
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    #![proptest_config(cases())]
 
     #[test]
     fn random_traces_preserve_all_safety_invariants_and_exact_replay(
@@ -392,6 +400,7 @@ proptest! {
                             thread: None,
                             task_id: None,
                             tags: Default::default(),
+                            repo: None,
                             pid: Some(pk.pid),
                             enforce: None,
                             hist_mb: None,
@@ -465,7 +474,6 @@ proptest! {
                                 PendingOp::MakeFifo { lease, .. } => WireKind::FifoMade {
                                     op: *op,
                                     lease: *lease,
-                                    path: format!("/tmp/p{}.fifo", lease.0),
                                 },
                                 PendingOp::PutTokens { target, requested, .. } => {
                                     let n = if partial && *requested > 1 { requested - 1 } else { *requested };
@@ -661,7 +669,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         WireKind::FifoMade {
             op: mk_op,
             lease: LeaseId(1),
-            path: "/tmp/p".into(),
         },
     );
     let put_op = e
@@ -730,7 +737,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         WireKind::FifoMade {
             op: c_mk,
             lease: LeaseId(2),
-            path: "/tmp/c".into(),
         },
     );
 
@@ -763,6 +769,7 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
                 thread: None,
                 task_id: None,
                 tags: Default::default(),
+                repo: None,
                 pid: None,
                 enforce: None,
                 hist_mb: None,
@@ -893,7 +900,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::FifoMade {
             op,
             lease: LeaseId(1),
-            path: "/tmp/p".into(),
         },
     );
     let op = e
@@ -962,7 +968,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::FifoMade {
             op: c_mk,
             lease: LeaseId(2),
-            path: "/tmp/c".into(),
         },
     );
     let e = run(
@@ -1032,7 +1037,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::FifoMade {
             op: g_mk,
             lease: LeaseId(3),
-            path: "/tmp/g".into(),
         },
     );
 
@@ -1094,7 +1098,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::FifoMade {
             op: h_mk,
             lease: LeaseId(4),
-            path: "/tmp/h".into(),
         },
     );
 
@@ -1186,6 +1189,7 @@ fn the_granted_width_follows_from_the_record_alone_in_v0_and_v1() {
                             thread: None,
                             task_id: None,
                             tags: Default::default(),
+                            repo: None,
                             pid: None,
                             enforce: None,
                             hist_mb: None,
@@ -1277,6 +1281,7 @@ fn displaced_and_restored_head_preserves_past_head_until_head_leaves_queue() {
             thread: None,
             task_id: None,
             tags: Default::default(),
+            repo: None,
             pid: None,
             enforce: None,
             hist_mb: None,
@@ -1446,6 +1451,7 @@ impl LeaseHarness {
                 thread: None,
                 task_id: None,
                 tags: Default::default(),
+                repo: None,
                 pid: Some(peer.pid),
                 enforce: None,
                 hist_mb: None,
@@ -1510,11 +1516,7 @@ impl LeaseHarness {
             let mut next = Vec::new();
             for (op, lease) in makes {
                 created_lease = Some(lease);
-                next.extend(self.run(WireKind::FifoMade {
-                    op,
-                    lease,
-                    path: format!("/tmp/l{}", lease.0),
-                }));
+                next.extend(self.run(WireKind::FifoMade { op, lease }));
             }
             for (op, lease, max) in takes {
                 next.extend(self.run(WireKind::TokensTaken { op, lease, n: max }));
@@ -1729,6 +1731,7 @@ fn simple_want(cpus: usize, mem_fixed: usize, est_ms: u64, group: &str, task: &s
         thread: None,
         task_id: None,
         tags: Default::default(),
+        repo: None,
         pid: None,
         enforce: None,
         hist_mb: None,
@@ -1776,7 +1779,7 @@ fn overrun_candidate_strategy() -> impl Strategy<Value = OverrunCandidateSpec> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(200))]
+    #![proptest_config(cases())]
 
     #[test]
     fn overrun_backfill_bounds_head_delay_and_prevents_short_task_starvation(
@@ -2161,4 +2164,67 @@ proptest! {
             sched
         );
     }
+}
+
+#[test]
+fn a_sliced_tasks_slots_lent_to_its_leases_stay_held_until_its_slice_is_empty() {
+    // T1 (3 CPUs) lends 2 to lease L, run inside T1's slice. T1's wrapper dies: L dies in the
+    // slice kill and settles first, but the slice may still hold processes until it reports
+    // empty, so none of T1's 3 CPUs may go before then (ADR 0002 §4).
+    let mut h = LeaseHarness::new(4);
+    let (t1_pk, l_pk) = (proc_key(501, 1), proc_key(502, 2));
+    let (t1_conn, t1) = h.open_task(t1_pk, 3, 3);
+    h.run(WireKind::Frame {
+        conn: t1_conn,
+        frame: ClientFrame::KillHandle {
+            slice: "nicely_501.slice".into(),
+            cgroup: Some("/sys/fs/cgroup/nicely_501.slice".into()),
+            refused: None,
+        },
+    });
+    let (l_conn, _l) = h.open_lease(l_pk, 2, &[t1_pk]);
+    assert_eq!(h.state.world.total_root_charge_mc(), 3_000);
+
+    let closed = h.run(WireKind::ConnClosed { conn: t1_conn });
+    let slice_op = closed
+        .iter()
+        .find_map(|e| match e {
+            Effect::KillSlice { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("a slice kill");
+    // Everything but the slice kill settles: the lease's kill, its FIFO, its tokens.
+    let mut effects = closed;
+    effects.extend(h.run(WireKind::ConnClosed { conn: l_conn }));
+    while !effects.is_empty() {
+        let mut next = Vec::new();
+        for ef in effects {
+            next.extend(match ef {
+                Effect::Kill { op, target, .. } => h.run(WireKind::KillDone {
+                    op,
+                    target,
+                    killed: true,
+                }),
+                Effect::RemoveFifo { op, lease } => h.run(WireKind::FifoRemoved { op, lease }),
+                Effect::TakeTokens { op, lease, max } => {
+                    h.run(WireKind::TokensTaken { op, lease, n: max })
+                }
+                Effect::PutTokens { op, lease, n } => h.run(WireKind::TokensPut { op, lease, n }),
+                _ => Vec::new(),
+            });
+        }
+        effects = next;
+    }
+    assert_eq!(
+        h.state.world.total_root_charge_mc(),
+        3_000,
+        "the lease's slots went before its slice was empty"
+    );
+
+    h.run(WireKind::KillDone {
+        op: slice_op,
+        target: OwnerId::Task(t1),
+        killed: true,
+    });
+    assert_eq!(h.state.world.total_root_charge_mc(), 0);
 }

@@ -132,6 +132,7 @@ pub enum DomainFact {
     LeaseArrived {
         lease: LeaseId,
         conn: ConnId,
+        user: Option<UserId>,
         obs: ReqObservation,
     },
     LeasePgid {
@@ -183,7 +184,6 @@ pub enum DomainFact {
     FifoMade {
         op: OpId,
         lease: LeaseId,
-        path: String,
     },
     TokensTaken {
         op: OpId,
@@ -203,6 +203,14 @@ pub enum DomainFact {
         op: OpId,
         target: OwnerId,
         killed: bool,
+    },
+    /// A `KILL_HANDLE` frame, on a task's connection (`task`) or any other (`None`: refused).
+    KillHandle {
+        conn: ConnId,
+        task: Option<TaskId>,
+        slice: String,
+        cgroup: Option<String>,
+        refused: Option<String>,
     },
     LeaveResult {
         op: OpId,
@@ -271,6 +279,21 @@ pub fn project_wire(
                         ),
                     });
                 }
+                ClientFrame::RunClientTooOld => {
+                    out.push(DomainFact::ProtocolError {
+                        conn: *conn,
+                        message: format!(
+                            "protocol not given: nicely run before {min} is not supported by this server, nicely {server_version} (protocol {server_protocol}); use nicely {min} or later",
+                            min = crate::identity::RUN_MIN_CLIENT_VERSION
+                        ),
+                    });
+                }
+                ClientFrame::FifoRefused { reason } => {
+                    out.push(DomainFact::ProtocolError {
+                        conn: *conn,
+                        message: format!("jobserver FIFO refused: {reason}"),
+                    });
+                }
                 ClientFrame::BadRequest => {
                     out.push(DomainFact::ProtocolError {
                         conn: *conn,
@@ -306,6 +329,7 @@ pub fn project_wire(
                         out.push(DomainFact::LeaseArrived {
                             lease,
                             conn: *conn,
+                            user: entry.user,
                             obs,
                         });
                     } else {
@@ -358,6 +382,20 @@ pub fn project_wire(
                     }),
                     _ => sessions.rejected_frames += 1,
                 },
+                ClientFrame::KillHandle {
+                    slice,
+                    cgroup,
+                    refused,
+                } => out.push(DomainFact::KillHandle {
+                    conn: *conn,
+                    task: match entry.role {
+                        ConnRole::Task(task) => Some(task),
+                        _ => None,
+                    },
+                    slice: slice.clone(),
+                    cgroup: cgroup.clone(),
+                    refused: refused.clone(),
+                }),
                 ClientFrame::Done => match entry.role {
                     ConnRole::Task(task) => out.push(DomainFact::TaskDone { task }),
                     ConnRole::Lease(lease) => out.push(DomainFact::LeaseDone { lease }),
@@ -434,10 +472,9 @@ pub fn project_wire(
             op: *op,
             vm_mem_mb: *vm_mem_mb,
         }),
-        WireKind::FifoMade { op, lease, path } => out.push(DomainFact::FifoMade {
+        WireKind::FifoMade { op, lease } => out.push(DomainFact::FifoMade {
             op: *op,
             lease: *lease,
-            path: path.clone(),
         }),
         WireKind::TokensTaken { op, lease, n } => out.push(DomainFact::TokensTaken {
             op: *op,
@@ -551,6 +588,7 @@ mod tests {
                     thread: None,
                     task_id: None,
                     tags: Default::default(),
+                    repo: None,
                     pid: None,
                     enforce: None,
                     hist_mb: None,

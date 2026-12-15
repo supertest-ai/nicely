@@ -4,7 +4,7 @@
 //! (`wrapper::handoff`). Implements the four-case terminal classification documented in
 //! `docs/how-it-works.md#1-enforcement-and-crash-recovery`.
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -112,12 +112,15 @@ pub(crate) fn should_create_own_pgrp() -> bool {
 /// Prepared foreground transfer registered on a `Command` before `spawn()`.
 ///
 /// If `spawn()` fails after `pre_exec` transferred foreground ownership to the failed child,
-/// dropping this guard restores the foreground to `caller_pgrp` once the child's process group
-/// is dead.
+/// dropping this guard restores the foreground to `caller_pgrp` while it is still the child's.
 pub(crate) struct PendingTtyForeground {
     tty: Option<File>,
     caller_pgrp: libc::pid_t,
     own_pgrp: bool,
+    /// The child writes its pid here once it has taken the foreground, so a failed spawn can tell
+    /// the child's group from anyone else's. Asking whether the group has died instead races the
+    /// kernel: macOS can still find a child in its group just after `spawn` has reaped it.
+    took_fg: Option<(io::PipeReader, io::PipeWriter)>,
 }
 
 impl PendingTtyForeground {
@@ -127,14 +130,24 @@ impl PendingTtyForeground {
     /// the foreground with fds 0, 1, and 2 all referring to `/dev/tty`).
     pub(crate) fn prepare(c: &mut Command) -> Self {
         let disp = classify_tty();
+        let mut took_fg = None;
         if let Some(ref f) = disp.tty {
             let tty_fd = f.as_raw_fd();
             let caller_pgrp = disp.caller_pgrp;
+            took_fg = io::pipe().ok();
+            let took_fg_fd = took_fg.as_ref().map_or(-1, |(_, w)| w.as_raw_fd());
             unsafe {
                 c.pre_exec(move || {
                     let pid = libc::getpid();
-                    if libc::tcgetpgrp(tty_fd) == caller_pgrp {
-                        tcsetpgrp_masked(tty_fd, pid);
+                    if libc::tcgetpgrp(tty_fd) == caller_pgrp
+                        && tcsetpgrp_masked(tty_fd, pid)
+                        && took_fg_fd >= 0
+                    {
+                        libc::write(
+                            took_fg_fd,
+                            (&raw const pid).cast(),
+                            std::mem::size_of::<libc::pid_t>(),
+                        );
                     }
                     Ok(())
                 });
@@ -144,6 +157,7 @@ impl PendingTtyForeground {
             tty: disp.tty,
             caller_pgrp: disp.caller_pgrp,
             own_pgrp: disp.own_pgrp,
+            took_fg,
         }
     }
 
@@ -179,13 +193,16 @@ impl PendingTtyForeground {
 
 impl Drop for PendingTtyForeground {
     fn drop(&mut self) {
-        if let Some(ref f) = self.tty {
-            let fd = f.as_raw_fd();
-            let fg = unsafe { libc::tcgetpgrp(fd) };
-            if fg > 0 && fg != self.caller_pgrp {
-                let dead = unsafe { libc::kill(-fg, 0) } < 0
-                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-                if dead {
+        if let Some(ref f) = self.tty
+            && let Some((mut took_fg, writer)) = self.took_fg.take()
+        {
+            // Unattached, so no child is running: the read ends once this last writer closes.
+            drop(writer);
+            let mut pid = [0u8; std::mem::size_of::<libc::pid_t>()];
+            if took_fg.read_exact(&mut pid).is_ok() {
+                let fd = f.as_raw_fd();
+                // The failed child led its own group; restore only if nobody has moved on since.
+                if unsafe { libc::tcgetpgrp(fd) } == libc::pid_t::from_ne_bytes(pid) {
                     let _ = unsafe { tcsetpgrp_masked(fd, self.caller_pgrp) };
                 }
             }

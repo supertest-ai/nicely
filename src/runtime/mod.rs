@@ -1,20 +1,20 @@
 //! Thin imperative shell around the pure-step engine (ADR 0001 §2, §5, §6).
 //!
 //! Owns OS sockets, `Door`/`Live`, serialized FIFO workers, dedicated OS sampler thread,
-//! per-instance `inputs-*.jsonl` logging, opt-in OTLP-JSON trace export, monthly
+//! per-instance `inputs-*.jsonl` logging, monthly
 //! `events-YYYY-MM.jsonl` persistence, and signal handling. Contains zero scheduling logic.
 pub mod fifo;
 pub mod http_status;
+mod kill_handle;
 pub mod replay;
 pub mod sampler;
-mod trace_file;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsFd, AsRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,11 +30,12 @@ use crate::engine::wire::{
 };
 use crate::engine::world::ServerLifecycle;
 use crate::engine::{self, EngineState};
+use crate::fdpass::FdLines;
 use crate::{events, identity, snapshot};
 
 use self::fifo::FifoManager;
 use self::http_status::StatusHttpServer;
-use self::replay::InputLogWriter;
+use self::replay::input_log::InputLogWriter;
 use self::sampler::{ContainerVmProbe, MemCeiling, Sampler};
 
 const MAX_BATCH: usize = 64;
@@ -86,7 +87,11 @@ struct SampleJob {
     roots: Vec<SampleRoot>,
     run_pids: Vec<RunId>,
     sample_daemon_mem: bool,
+    task_cgroups: Vec<(crate::engine::types::OwnerId, String)>,
 }
+
+/// Validated kill handles, by the task connection that passed them (ADR 0002 §4).
+type KillHandles = Arc<Mutex<HashMap<ConnId, kill_handle::KillHandle>>>;
 
 fn now_wall_ms() -> u64 {
     SystemTime::now()
@@ -100,7 +105,6 @@ pub(crate) fn serve(
     config: EngineConfig,
     sock: PathBuf,
     runtime_dir: PathBuf,
-    system: bool,
     state_dir: PathBuf,
     log_path: Option<PathBuf>,
     status_http: Option<SocketAddr>,
@@ -108,25 +112,12 @@ pub(crate) fn serve(
     container_vm: ContainerVmProbe,
     daemon_cgroups: crate::config::DaemonCgroups,
 ) -> Result<(), ServeError> {
-    let _trace_file = trace_file::install();
-
-    if system {
-        // Whatever the service's umask: the identity beside the socket and the event record are
-        // group-readable and nothing the server writes is group-writable (ADR 0002 §3, §7, §12).
-        unsafe { libc::umask(0o027) };
-    }
     std::fs::create_dir_all(&runtime_dir)?;
-    // System mode (ADR 0002 §3): the service's group is the access list.
-    let dir_mode = if system { 0o750 } else { 0o700 };
-    std::fs::set_permissions(&runtime_dir, PermissionsExt::from_mode(dir_mode))?;
+    std::fs::set_permissions(&runtime_dir, PermissionsExt::from_mode(0o700))?;
     if let Some(parent) = sock.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
-        // The socket's directory is the group's too, wherever the FIFOs live.
-        if system {
-            std::fs::set_permissions(parent, PermissionsExt::from_mode(dir_mode))?;
-        }
     }
 
     // One server per socket: exclusive non-blocking flock held for life.
@@ -143,13 +134,6 @@ pub(crate) fn serve(
     }
     lock.set_len(0)?;
     write!(lock, "{}", std::process::id())?;
-    if system {
-        crate::events::prune(
-            &state_dir,
-            now_wall_ms(),
-            crate::events::SYSTEM_RETENTION_DAYS,
-        );
-    }
     if cfg!(target_os = "linux") {
         thread::spawn(crate::wrapper::sweep_stale_slices);
     }
@@ -163,13 +147,13 @@ pub(crate) fn serve(
     let start_mono = Instant::now();
     let start_wall = now_wall_ms();
     let instance_id = format!("{}-{start_wall}", std::process::id());
-    let mut input_log =
-        InputLogWriter::new(&state_dir, if system { 0o640 } else { 0o600 }, instance_id);
+    let mut input_log = InputLogWriter::new(&state_dir, instance_id);
 
     let (tx, rx) = mpsc::channel::<RuntimeMsg>();
 
     // Wire-only bridge for handlers (FIFO, sampler, kill) that only emit `WireKind`.
     let (wire_tx, wire_rx) = mpsc::channel::<WireKind>();
+    let kill_handles: KillHandles = Arc::default();
     {
         let tx = tx.clone();
         thread::spawn(move || {
@@ -213,8 +197,10 @@ pub(crate) fn serve(
                         roots,
                         run_pids,
                         sample_daemon_mem,
+                        task_cgroups,
                     }) => {
-                        let sample = sampler.sample(&roots, &run_pids, sample_daemon_mem);
+                        let sample =
+                            sampler.sample(&roots, &run_pids, sample_daemon_mem, &task_cgroups);
                         WireKind::Sampled { op, sample }
                     }
                     SamplerMsg::ProbeContainerVm(op) => {
@@ -273,15 +259,7 @@ pub(crate) fn serve(
 
     // A successful connect must already have an identity for cross-version handoff.
     let identity = identity::mine(&sock, state.world.config.supervised)?;
-    let door = match identity::write(&identity)
-        .and_then(|()| Door::bind(&sock))
-        .and_then(|door| {
-            if system {
-                // Until this, only the server's own user can connect: others retry.
-                std::fs::set_permissions(&sock, PermissionsExt::from_mode(0o660))?;
-            }
-            Ok(door)
-        }) {
+    let door = match identity::write(&identity).and_then(|()| Door::bind(&sock)) {
         Ok(door) => door,
         Err(error) => {
             identity::remove_if_mine(&sock);
@@ -312,12 +290,15 @@ pub(crate) fn serve(
         state.world.config.baseline
     );
 
+    let received_fifos = fifo::ReceivedFifos::default();
     // Acceptor thread: sends `Opened` BEFORE spawning `client_thread` so connection registration
     // strictly precedes any client frame on the same `ConnId`.
     {
+        let received_fifos = received_fifos.clone();
         let tx = tx.clone();
         let door = door.clone();
         let wire_tx = wire_tx.clone();
+        let kill_handles = kill_handles.clone();
         thread::spawn(move || {
             let mut next_conn = 0u64;
             loop {
@@ -342,8 +323,19 @@ pub(crate) fn serve(
                             return;
                         }
                         let wtx = wire_tx.clone();
+                        let fifos = received_fifos.clone();
+                        let handles = kill_handles.clone();
                         thread::spawn(move || {
-                            client_reader_thread(conn, reader_stream, peer, wtx, live);
+                            client_reader_thread(
+                                conn,
+                                reader_stream,
+                                peer,
+                                user,
+                                wtx,
+                                &fifos,
+                                live,
+                                handles,
+                            );
                         });
                     }
                     Err(e) => {
@@ -355,7 +347,7 @@ pub(crate) fn serve(
         });
     }
 
-    let mut fifo_mgr = FifoManager::new(runtime_dir, wire_tx.clone());
+    let mut fifo_mgr = FifoManager::new(received_fifos, wire_tx.clone());
     let mut conns: HashMap<ConnId, UnixStream> = HashMap::new();
     let mut watchers: HashMap<WatcherId, mpsc::SyncSender<String>> = HashMap::new();
     let mut recent_events: VecDeque<String> = VecDeque::with_capacity(RECENT_EVENTS_CAP);
@@ -432,12 +424,6 @@ pub(crate) fn serve(
         }
 
         for eff in effects {
-            let eff_span = tracing::info_span!(
-                "runtime.effect",
-                batch_id = %batch_id,
-                kind = effect_name(&eff),
-            );
-            let _eff_guard = eff_span.enter();
             match eff {
                 Effect::Send { conn, frame } => {
                     #[cfg(target_os = "linux")]
@@ -468,6 +454,25 @@ pub(crate) fn serve(
                         let _ = wtx.send(WireKind::KillDone { op, target, killed });
                     });
                 }
+                Effect::KillSlice { op, target, conn } => {
+                    let handle = kill_handles.lock().unwrap().remove(&conn);
+                    let wtx = wire_tx.clone();
+                    thread::spawn(move || {
+                        let killed = handle.is_some();
+                        if let Some(h) = handle {
+                            kill_handle::kill_and_wait(h, |e| {
+                                eprintln!(
+                                    "nicely: warning: cannot read a closed task's slice ({e}); \
+                                     holding its charge and trying again"
+                                )
+                            });
+                        }
+                        let _ = wtx.send(WireKind::KillDone { op, target, killed });
+                    });
+                }
+                Effect::DropKillHandle { conn } => {
+                    kill_handles.lock().unwrap().remove(&conn);
+                }
                 Effect::StopSlice { peer } => {
                     if cfg!(target_os = "linux") && peer.pid > 0 {
                         let uid = unsafe { libc::getuid() };
@@ -478,8 +483,10 @@ pub(crate) fn serve(
                         }
                     }
                 }
-                Effect::MakeFifo { op, lease, .. } => {
-                    fifo_mgr.make_fifo(op, lease);
+                Effect::MakeFifo {
+                    op, lease, conn, ..
+                } => {
+                    fifo_mgr.make_fifo(op, lease, conn);
                 }
                 Effect::PutTokens { op, lease, n } => {
                     fifo_mgr.put_tokens(op, lease, n);
@@ -490,20 +497,22 @@ pub(crate) fn serve(
                 Effect::CancelTaker { lease } => {
                     fifo_mgr.cancel_taker(lease);
                 }
-                Effect::RemoveFifo { op, lease, path } => {
-                    fifo_mgr.remove_fifo(op, lease, path);
+                Effect::RemoveFifo { op, lease } => {
+                    fifo_mgr.remove_fifo(op, lease);
                 }
                 Effect::SampleMachine {
                     op,
                     snapshot_roots,
                     run_pids,
                     sample_daemon_mem,
+                    task_cgroups,
                 } => {
                     let _ = sample_tx.send(SamplerMsg::Sample(SampleJob {
                         op,
                         roots: snapshot_roots,
                         run_pids,
                         sample_daemon_mem,
+                        task_cgroups,
                     }));
                 }
                 Effect::ProbeContainerVm { op } => {
@@ -608,6 +617,7 @@ pub(crate) fn serve(
 
         for conn in closed_conns {
             conns.remove(&conn);
+            fifo_mgr.forget(conn);
         }
 
         if state.world.lifecycle == ServerLifecycle::Exited {
@@ -652,41 +662,22 @@ fn send_frame(conns: &mut HashMap<ConnId, UnixStream>, conn: ConnId, frame: Serv
     }
 }
 
-fn effect_name(eff: &Effect) -> &'static str {
-    match eff {
-        Effect::Send { .. } => "send",
-        Effect::Close { .. } => "close",
-        Effect::Kill { .. } => "kill",
-        Effect::StopSlice { .. } => "stop_slice",
-        Effect::MakeFifo { .. } => "make_fifo",
-        Effect::PutTokens { .. } => "put_tokens",
-        Effect::TakeTokens { .. } => "take_tokens",
-        Effect::CancelTaker { .. } => "cancel_taker",
-        Effect::RemoveFifo { .. } => "remove_fifo",
-        Effect::SampleMachine { .. } => "sample_machine",
-        Effect::ProbeContainerVm { .. } => "probe_container_vm",
-        Effect::Record { .. } => "record",
-        Effect::DebugLog { .. } => "debug_log",
-        Effect::Warn { .. } => "warn",
-        Effect::Publish { .. } => "publish",
-        Effect::StartWatch { .. } => "start_watch",
-        Effect::Leave { .. } => "leave",
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn client_reader_thread(
     conn: ConnId,
     stream: UnixStream,
     peer: Option<ProcKey>,
+    user: Option<UserId>,
     wire_tx: mpsc::Sender<WireKind>,
+    received_fifos: &fifo::ReceivedFifos,
     live: Live,
+    kill_handles: KillHandles,
 ) {
     let mut live = Some(live);
     // Read while the client surely lives, for its PGID report.
     let peer_depth = peer.and_then(|p| sampler::pid_ns_depth(p.pid));
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+    let mut reader = FdLines::new(stream);
+    while let Some(line) = reader.next_line() {
         let mut frame = parse_client_line(&line, identity::PROTOCOL, |want, class| {
             let (peer_pgid, ancestors, pgrp_leader_parent) = sampler::observe_req_ancestry(peer);
             crate::engine::wire::ReqObservation {
@@ -717,6 +708,52 @@ fn client_reader_thread(
                 None => ClientFrame::Unknown,
             };
         }
+        // A descriptor is kept only as a REQ's jobserver FIFO or a KILL_HANDLE's slice kill
+        // file; any other is closed here.
+        let fds = reader.take_fds();
+        if matches!(frame, ClientFrame::Req(_)) {
+            let checked = match fds.as_slice() {
+                [fd] => crate::fdpass::check_fifo(fd.as_fd(), user),
+                _ => Err(format!("REQ came with {} descriptors, not 1", fds.len())),
+            };
+            match checked {
+                Ok(()) => {
+                    let fd = fds.into_iter().next().expect("one descriptor");
+                    received_fifos.lock().unwrap().insert(conn, fd);
+                }
+                Err(reason) => {
+                    eprintln!("nicely: refused a lease's jobserver FIFO: {reason}");
+                    frame = ClientFrame::FifoRefused { reason };
+                }
+            }
+        } else if let ClientFrame::KillHandle { slice, .. } = &frame {
+            // Checked from the descriptor alone, and kept here: only the outcome is a frame.
+            let checked = match <[_; 1]>::try_from(fds) {
+                Ok([fd]) => kill_handle::validate(fd, user, peer.map(|p| p.pid), slice),
+                Err(fds) => Err(format!(
+                    "KILL_HANDLE came with {} descriptors, not 1",
+                    fds.len()
+                )),
+            };
+            let (cgroup, refused) = match checked {
+                Ok(handle) => match kill_handles.lock().unwrap().entry(conn) {
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        (None, Some("a second kill handle".into()))
+                    }
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let dir = handle.dir.display().to_string();
+                        v.insert(handle);
+                        (Some(dir), None)
+                    }
+                },
+                Err(why) => (None, Some(why)),
+            };
+            frame = ClientFrame::KillHandle {
+                slice: slice.clone(),
+                cgroup,
+                refused,
+            };
+        }
         if matches!(frame, ClientFrame::Watch | ClientFrame::ShutdownIfIdle) {
             // Watchers and SHUTDOWN_IF_IDLE callers do not keep an idle server alive.
             live.take();
@@ -724,7 +761,6 @@ fn client_reader_thread(
         if wire_tx.send(WireKind::Frame { conn, frame }).is_err() {
             return;
         }
-        line.clear();
     }
     let _ = wire_tx.send(WireKind::ConnClosed { conn });
 }

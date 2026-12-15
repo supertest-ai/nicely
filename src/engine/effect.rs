@@ -16,6 +16,9 @@ use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, Wo
 use crate::pool::{ChargeRule, DecideInput, Grant, PolicyBounds, is_zero_usize};
 use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
 
+mod snapshot_view;
+pub use snapshot_view::build_snapshot;
+
 /// Exhaustive set of IO intents executed by the thin runtime handlers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "effect", rename_all = "snake_case")]
@@ -36,9 +39,22 @@ pub enum Effect {
     StopSlice {
         peer: ProcKey,
     },
+    /// Kill a closed task's slice through the `cgroup.kill` handle kept under `conn`, then answer
+    /// `KillDone` once the slice is empty or gone (ADR 0002 §4).
+    KillSlice {
+        op: OpId,
+        target: OwnerId,
+        conn: ConnId,
+    },
+    /// Close any kill handle kept under `conn`: the engine refused it.
+    DropKillHandle {
+        conn: ConnId,
+    },
     MakeFifo {
         op: OpId,
         lease: LeaseId,
+        /// The lease's connection, which sent the FIFO's descriptor with its `REQ`.
+        conn: ConnId,
         tokens: usize,
     },
     PutTokens {
@@ -57,7 +73,6 @@ pub enum Effect {
     RemoveFifo {
         op: OpId,
         lease: LeaseId,
-        path: String,
     },
     SampleMachine {
         op: OpId,
@@ -65,6 +80,10 @@ pub enum Effect {
         run_pids: Vec<RunId>,
         #[serde(default)]
         sample_daemon_mem: bool,
+        /// Each task's validated slice directory, read instead of one built from a uid (ADR 0002
+        /// §6).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        task_cgroups: Vec<(OwnerId, String)>,
     },
     ProbeContainerVm {
         op: OpId,
@@ -252,7 +271,7 @@ pub struct RunStartRecord {
     #[serde(default)]
     pub group: String,
     /// The kernel-verified uid of the run's user. Stays on this host: never in `/v1/status`
-    /// and not shipped by OTel (ADR 0002 §7, §10).
+    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -269,7 +288,7 @@ pub struct RunFinishRecord {
     #[serde(default)]
     pub group: String,
     /// The kernel-verified uid of the run's user. Stays on this host: never in `/v1/status`
-    /// and not shipped by OTel (ADR 0002 §7, §10).
+    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -382,16 +401,20 @@ pub struct TaskRecord {
     /// (omitted for older wrappers; stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    /// Opaque `NICELY_TAGS` pairs (omitted when none). Stays local (not shipped by OTel); nothing
+    /// Opaque `NICELY_TAGS` pairs (omitted when none). Nothing
     /// schedules, sizes or learns from them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
+    /// The checkout's lowercase `owner/name` (omitted outside git). Nothing schedules, sizes or
+    /// learns from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default)]
     pub thread: Option<String>,
     #[serde(default)]
     pub group: String,
     /// The kernel-verified uid of the user who asked. Stays on this host: never in `/v1/status`
-    /// and not shipped by OTel (ADR 0002 §7, §10).
+    /// (ADR 0002 §7, §10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<UserId>,
     #[serde(default)]
@@ -405,7 +428,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub mem_fixed_mb: usize,
     /// Optional booking ceiling (MB) from the additive `mem_cap_mb=` WANT key for undeclared
-    /// ranged auto-fits; omitted when uncapped. Stays local (not shipped by OTel).
+    /// ranged auto-fits; omitted when uncapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_cap_mb: Option<usize>,
     #[serde(default)]
@@ -423,8 +446,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub enforce: Option<String>,
     /// True when a top-level Linux task ran without a systemd scope (no `systemd-run`, no user
-    /// bus, or `NICELY_CGROUP=0`), so no cgroup held it to its grant. Omitted otherwise. Stays
-    /// local (not shipped by OTel).
+    /// bus, or `NICELY_CGROUP=0`), so no cgroup held it to its grant. Omitted otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unscoped: bool,
     #[serde(default)]
@@ -434,7 +456,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub mem_mb: Option<usize>,
     /// True when `mem_cap_mb` strictly lowered `mem_mb` at the granted width (omitted when false
-    /// or ungranted). Stays local (not shipped by OTel).
+    /// or ungranted).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mem_cap_bound: bool,
     #[serde(default)]
@@ -478,11 +500,11 @@ pub struct TaskRecord {
     pub container_peak_mb: Option<u64>,
     /// Set to `"rootful-twin"` when Linux rootful Docker with the systemd cgroup driver placed
     /// containers in the root-level cgroup slice `/sys/fs/cgroup/nicely_<pid>.slice` and `nicely`
-    /// measured them there. Omitted otherwise. Stays local (not shipped by OTel).
+    /// measured them there. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_cgroup: Option<String>,
     /// True when containers placed in rootful Docker's root-level cgroup slice were still running
-    /// after the wrapped command exited (omitted when false). Stays local (not shipped by OTel).
+    /// after the wrapped command exited (omitted when false).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_left_running: bool,
     /// Max positive delta (MB) of the Linux Docker daemon cgroup over this `--unmeasured` task's
@@ -512,8 +534,7 @@ pub struct TaskRecord {
     #[serde(default)]
     pub reclaimed: bool,
     /// Signal name (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`) when the wrapper terminated a stopped
-    /// child to avoid holding a grant indefinitely. Omitted on normal runs. Stays local (not
-    /// shipped by OTel).
+    /// child to avoid holding a grant indefinitely. Omitted on normal runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_sig: Option<String>,
     // #45 decision context fields (all explicitly null when unknown / ungranted).
@@ -612,6 +633,13 @@ pub fn normalize_nested_record(t_ms: u64, user: Option<UserId>, raw: RawNested) 
     {
         fields.remove("task_id");
     }
+    if !fields
+        .get("repo")
+        .and_then(|v| v.as_str())
+        .is_some_and(crate::engine::wire::is_valid_repo)
+    {
+        fields.remove("repo");
+    }
     let tags = crate::engine::wire::tags_from_json(fields.get("tags"));
     if tags.is_empty() {
         fields.remove("tags");
@@ -637,13 +665,15 @@ fn container_status_fields(w: &WorldState) -> (Option<usize>, Option<usize>, Opt
     }
 }
 
-pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
-    let wait_by: BTreeMap<String, u64> = t
-        .wait
+fn wait_by(t: &TaskState) -> BTreeMap<String, u64> {
+    t.wait
         .by
         .iter()
         .map(|(k, &v)| (k.as_str().to_string(), v))
-        .collect();
+        .collect()
+}
+
+pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
     let start_ms = t.start_wall_ms();
     let duration_ms = t.start_mono_ms.map(|st| w.now_mono_ms.saturating_sub(st));
     let ctx = t.grant_ctx.as_ref();
@@ -654,6 +684,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         task: t.want.task.clone(),
         task_id: t.want.task_id.clone(),
         tags: t.want.tags.clone(),
+        repo: t.want.repo.clone(),
         thread: t.want.thread.clone(),
         group: t.want.group.clone(),
         class: t.want.class.as_str().to_string(),
@@ -687,7 +718,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
             t.orig_arrival_ms
                 .map_or(0, |o| t.arrival_wall_ms.saturating_sub(o)),
         ),
-        wait_by,
+        wait_by: wait_by(t),
         start_ms,
         duration_ms,
         peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
@@ -803,255 +834,6 @@ fn enc_wait(s: &str) -> String {
         }
     }
     out
-}
-
-/// Projects the current `WorldState` and ephemeral `SchedulePlan` into `snapshot::Snapshot`.
-pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
-    let now = w.now_mono_ms;
-    let queue_tasks: Vec<TaskId> = plan
-        .queue_order
-        .iter()
-        .filter_map(|&q| match q {
-            QueueId::Task(tid) if w.tasks.contains_key(&tid) && w.tasks[&tid].grant.is_none() => {
-                Some(tid)
-            }
-            _ => None,
-        })
-        .collect();
-
-    let head = plan.head.as_ref().and_then(|h| match h.id {
-        QueueId::Task(tid) if queue_tasks.contains(&tid) => Some(Head {
-            id: tid.0,
-            reservation_in_s: h
-                .reservation_mono_ms
-                .map(|r| r.saturating_sub(now) as f64 / 1000.0),
-        }),
-        _ => None,
-    });
-
-    let head_pos = head
-        .as_ref()
-        .and_then(|h| queue_tasks.iter().position(|t| t.0 == h.id));
-
-    let view = |tid: TaskId| -> TaskView {
-        let t = &w.tasks[&tid];
-        let (cpus, mem) = t
-            .grant
-            .map_or((0, 0), |g| (g.cpus, g.mem.saturating_add(t.cmem_host_mb)));
-        let cpu_ms = t
-            .final_cpu_ms
-            .or_else(|| (t.last_sampled_cpu_ms > 0).then_some(t.last_sampled_cpu_ms))
-            .filter(|_| t.grant.is_some());
-        let need = match t.grant {
-            Some(g) => Grant {
-                cpus: g.cpus,
-                mem: g.mem.saturating_add(t.cmem_host_mb),
-            },
-            None => {
-                let policy = match w.config.sched {
-                    SchedMode::Fifo => PolicyBounds::Fifo,
-                    SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
-                };
-                let lb = lowest_booking(w, t, policy);
-                Grant {
-                    cpus: lb.cpus,
-                    mem: lb.asked_host_mb,
-                }
-            }
-        };
-        let (start_in_s, start_at_least) = match (&head, head_pos) {
-            (Some(h), Some(hp)) if t.grant.is_none() => {
-                let pos = queue_tasks.iter().position(|&q| q == tid);
-                if pos.is_some_and(|p| p >= hp) {
-                    (h.reservation_in_s, h.id != tid.0)
-                } else {
-                    (None, false)
-                }
-            }
-            _ => (None, false),
-        };
-        let elapsed_ms = now.saturating_sub(t.start_mono_ms.unwrap_or(t.arrival_mono_ms));
-        let shown_w = match (t.grant, &plan.head) {
-            (Some(g), _) => g.cpus,
-            (None, Some(h)) if h.id == QueueId::Task(tid) => h.need_cpus,
-            _ => need.cpus,
-        };
-        let cores_now = t.grant.and(t.last_cpu_mc).map(|mc| mc as f64 / 1000.0);
-        let cores_peak = t
-            .grant
-            .and(t.last_cpu_mc)
-            .and(t.peak_mc_observed)
-            .map(|mc| mc as f64 / 1000.0);
-        let current_mb = t.grant.and(t.current_rss_mb);
-        let slice_nonreclaimable_current_mb = t.grant.and(t.slice_nonreclaimable_mb);
-        let slice_nonreclaimable_peak_mb = t.grant.and(t.slice_nonreclaimable_peak_mb);
-        let unmeasured = t.want.unmeasured.then_some(true);
-        let daemon_peak_mb = (t.grant.is_some() && t.want.unmeasured)
-            .then_some(t.daemon_peak_mb)
-            .flatten();
-        let daemon_current_mb = (t.grant.is_some() && t.want.unmeasured)
-            .then(|| Some(w.machine.daemon_mem_mb?.saturating_sub(t.daemon_base_mb?)))
-            .flatten();
-        let daemon_anon_peak_mb = (t.grant.is_some() && t.want.unmeasured)
-            .then_some(t.daemon_anon_peak_mb)
-            .flatten();
-        let daemon_anon_current_mb = (t.grant.is_some() && t.want.unmeasured)
-            .then(|| {
-                Some(
-                    w.machine
-                        .daemon_anon_mb?
-                        .saturating_sub(t.daemon_anon_base_mb?),
-                )
-            })
-            .flatten();
-        let daemon_shared = daemon_peak_mb
-            .or(daemon_anon_peak_mb)
-            .map(|_| t.daemon_shared_max.max(1));
-        TaskView {
-            id: tid.0,
-            uid: t.user.map(|u| u.0),
-            group: t.want.group.clone(),
-            run: t.want.run.clone(),
-            task: t.want.task.clone(),
-            class: t.want.class.as_str().to_string(),
-            want_cpus: format!("{}..{}", t.want.want.cpu_min, t.want.want.cpu_max),
-            want_mem: crate::pool::mem_for(&t.want.want, t.want.want.cpu_min),
-            mem_per_worker: t.want.want.mem_per_worker,
-            need_cpus: need.cpus,
-            need_mem: need.mem,
-            cpus,
-            mem,
-            container_mem_mb: (t.want.container_mem_mb > 0).then_some(t.want.container_mem_mb),
-            container_mem_per_worker_mb: (t.want.container_mem_per_worker_mb > 0)
-                .then_some(t.want.container_mem_per_worker_mb),
-            peak_mb: t.peak_mb.unwrap_or(t.sampled_rss_mb),
-            current_mb,
-            slice_nonreclaimable_current_mb,
-            slice_nonreclaimable_peak_mb,
-            cpu_ms,
-            cores: cpu_ms
-                .zip(t.start_mono_ms)
-                .map(|(ms, st)| ms as f64 / now.saturating_sub(st).max(1) as f64),
-            cores_now,
-            cores_peak,
-            unmeasured,
-            unscoped: t.want.unscoped.then_some(true),
-            daemon_current_mb,
-            daemon_peak_mb,
-            daemon_anon_current_mb,
-            daemon_anon_peak_mb,
-            daemon_shared,
-            elapsed_s: elapsed_ms as f64 / 1000.0,
-            est_s: expected_ms(t, shown_w).map(|ms| ms as f64 / 1000.0),
-            blocked: t.last_blocked.as_ref().map(|b| b.0.as_str().to_string()),
-            why: t.last_blocked.as_ref().map(|b| b.1.clone()),
-            start_in_s,
-            start_at_least,
-            pid: t.peer.map(|p| p.pid),
-            pgid: t.pgid,
-            enforce: t.want.enforce.clone(),
-            hist_mb: t.want.hist_mb,
-            hist_cores: t.want.hist_cores,
-            thread: t.want.thread.clone(),
-            task_id: t.want.task_id.clone(),
-        }
-    };
-
-    let mut running_ids: Vec<TaskId> = w
-        .tasks
-        .iter()
-        .filter(|(_, t)| t.grant.is_some())
-        .map(|(&id, _)| id)
-        .collect();
-    running_ids.sort_by_key(|id| (w.tasks[id].start_mono_ms, id.0));
-
-    let mut runs_list: Vec<_> = w
-        .runs
-        .values()
-        .filter(|r| {
-            now.saturating_sub(r.last_seen_mono_ms) < 120_000
-                || w.tasks.values().any(|t| t.run_id() == r.id)
-        })
-        .collect();
-    runs_list.sort_by_key(|r| r.first_seq);
-
-    let runs = runs_list
-        .into_iter()
-        .map(|r| {
-            let mine: Vec<&TaskState> = w.tasks.values().filter(|t| t.run_id() == r.id).collect();
-            let running = mine.iter().filter(|t| t.grant.is_some()).count();
-            let queued = mine.len().saturating_sub(running);
-            let eta_s = mine
-                .iter()
-                .filter_map(|t| {
-                    let est = expected_ms(t, t.grant.map_or(t.want.want.cpu_min, |g| g.cpus))?
-                        as f64
-                        / 1000.0;
-                    Some(match t.start_mono_ms {
-                        Some(st) => (est - now.saturating_sub(st) as f64 / 1000.0).max(0.0),
-                        None => {
-                            head.as_ref()
-                                .filter(|h| h.id == t.id.0)
-                                .and_then(|h| h.reservation_in_s)
-                                .unwrap_or(0.0)
-                                + est
-                        }
-                    })
-                })
-                .reduce(f64::max);
-            RunView {
-                group: r.id.group.clone(),
-                uid: r.id.user.map(|u| u.0),
-                label: r.label.clone(),
-                class: r.class.as_str().to_string(),
-                thread: r.thread.clone(),
-                done: r.done_count,
-                running,
-                queued,
-                eta_s,
-            }
-        })
-        .collect();
-
-    let running = running_ids.into_iter().map(&view).collect();
-    let queue = queue_tasks.iter().copied().map(&view).collect();
-    let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
-    let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
-        container_status_fields(w);
-    Snapshot {
-        schema: 3,
-        t: w.now_wall_ms,
-        sched: w.config.sched.as_str().to_string(),
-        nominal: w.config.cpus_nominal,
-        pool: w.pool_cpus,
-        outside: w.machine.outside_ema,
-        competing: Some(w.machine.competing_ema),
-        used: used_cpus,
-        mem_budget: w.host_mem_budget_mb(),
-        mem_reserved: w.reserved_mem_mb(),
-        mem_avail: w.machine.mem_avail_mb,
-        mem_ours_nonreclaimable_mb: w.machine.mem_ours_nonreclaimable_mb,
-        mem_ceiling_cgroup: w
-            .machine
-            .mem_ceiling_mb
-            .and_then(|_| w.config.mem_ceiling_cgroup.clone()),
-        mem_ceiling_mb: w.machine.mem_ceiling_mb,
-        container_budget_mb,
-        container_reserved_mb,
-        container_vm_mem_mb,
-        daemon_anon_mb: w.machine.daemon_anon_mb,
-        load1: w.machine.load1,
-        cores_busy_peak: w.machine.peak_busy_cores,
-        psi_cpu: w.machine.psi_cpu_pct,
-        pressure: w.machine.pressure_label.clone(),
-        mem_backstop: w.machine.mem_pressure,
-        supervised: w.config.supervised,
-        args_source: w.config.args_source.map(|s| s.as_str().to_string()),
-        head,
-        runs,
-        running,
-        queue,
-    }
 }
 
 /// Projects the current `WorldState` into the compact read-only HTTP `/v1/status` payload.
@@ -1279,26 +1061,38 @@ pub fn project_effects(
             leader: *leader,
         });
     }
+    for &(op, target, conn) in &delta.immediate_slice_kills {
+        effects.push(Effect::KillSlice { op, target, conn });
+    }
     for &peer in &delta.immediate_slice_stops {
         effects.push(Effect::StopSlice { peer });
     }
-    for (op, lease, path) in &delta.immediate_remove_fifos {
-        effects.push(Effect::RemoveFifo {
-            op: *op,
-            lease: *lease,
-            path: path.clone(),
+    for &conn in &delta.dropped_kill_handles {
+        effects.push(Effect::DropKillHandle { conn });
+    }
+    for (conn, reply) in &delta.kill_handle_replies {
+        if let Err(why) = reply {
+            effects.push(Effect::Warn {
+                line: format!("nicely: refused a kill handle for {why}"),
+            });
+        }
+        effects.push(Effect::Send {
+            conn: *conn,
+            frame: ServerFrame::KillHandle {
+                accepted: reply.is_ok(),
+            },
         });
+    }
+    for &(op, lease) in &delta.immediate_remove_fifos {
+        effects.push(Effect::RemoveFifo { op, lease });
     }
     for &(op, lease, n) in &delta.immediate_puts {
         effects.push(Effect::PutTokens { op, lease, n });
     }
-    for (conn, _lease, tokens, path) in &delta.immediate_grants {
+    for &(conn, _lease, tokens) in &delta.immediate_grants {
         effects.push(Effect::Send {
-            conn: *conn,
-            frame: ServerFrame::GrantLease {
-                tokens: *tokens,
-                fifo_path: path.clone(),
-            },
+            conn,
+            frame: ServerFrame::GrantLease { tokens },
         });
     }
 
@@ -1424,7 +1218,15 @@ pub fn project_effects(
         effects.push(Effect::Publish { line: watch_line });
     }
     for &(op, lease, tokens) in &commit.make_fifos {
-        effects.push(Effect::MakeFifo { op, lease, tokens });
+        // A lease just admitted is always known. Were it not, `ConnId(0)` names no connection
+        // (ids start at 1): the handler finds no descriptor and fails the op into its rollback.
+        let conn = w.leases.get(&lease).map_or(ConnId(0), |l| l.conn);
+        effects.push(Effect::MakeFifo {
+            op,
+            lease,
+            conn,
+            tokens,
+        });
     }
     for &(op, lease, max) in &commit.take_tokens {
         effects.push(Effect::TakeTokens { op, lease, max });
@@ -1558,6 +1360,12 @@ pub fn project_effects(
             let root_ids: Vec<OwnerId> = roots.iter().map(|r| r.id).collect();
             let run_pids: Vec<RunId> = w.runs.values().map(|r| r.id.clone()).collect();
             let sample_daemon_mem = w.has_running_unmeasured_task();
+            let task_cgroups = w
+                .tasks
+                .values()
+                .filter(|t| t.grant.is_some())
+                .filter_map(|t| Some((OwnerId::Task(t.id), t.kill_cgroup.clone()?)))
+                .collect();
             let op = w.alloc_op();
             w.last_sample_op = Some(op);
             w.pending_ops
@@ -1567,6 +1375,7 @@ pub fn project_effects(
                 snapshot_roots: roots,
                 run_pids,
                 sample_daemon_mem,
+                task_cgroups,
             });
         }
 
@@ -1780,6 +1589,7 @@ mod tests {
                 thread: thread.map(str::to_string),
                 task_id: None,
                 tags: Default::default(),
+                repo: None,
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,
@@ -1828,6 +1638,7 @@ mod tests {
             past_head: None,
             legacy_children: BTreeMap::new(),
             local_queue: VecDeque::new(),
+            kill_cgroup: None,
             orig_arrival_ms: None,
         };
 
@@ -2353,6 +2164,7 @@ mod tests {
                     thread: None,
                     task_id: None,
                     tags: Default::default(),
+                    repo: None,
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
@@ -2550,6 +2362,7 @@ mod tests {
                         thread: None,
                         task_id: None,
                         tags: Default::default(),
+                        repo: None,
                         container_mem_mb: 0,
                         container_mem_per_worker_mb: 0,
                         unmeasured,
