@@ -220,6 +220,13 @@ Declare `--mem` and/or `--mem-per-worker` only when one of these four cases appl
   verify `mem + mem_per_worker × w ≥ ceil(peak_mb × 1.25)` at every measured width `w`, not just at
   the top width. (By contrast, an undeclared ranged auto-fit has no declared floor and books
   `min(F + p·w, mem_cap_mb)` past `2·W`.)
+- **One measured width books for the worst case:** while a declared per-worker task's history
+  holds runs at only one width `w`, each worker's share is `(peak/w − F/max(hi, w)) × 1.25`, where
+  `F` is the declared `--mem`. One width can't tell fixed memory from per-worker memory. This share
+  is the lowest that stays at or above the measured peak scaled to every width up to `hi`,
+  whatever the real fixed part between `0` and `F`. So a task whose real fixed part is close to
+  `F` books well above its peak at wide grants (#168) until it runs at a second width and the
+  two-width fit takes over.
 - **Hard kill cap:** Declaring `--mem` or `--mem-per-worker` (or `--container-mem*` on a Linux task
   slice) turns on the hard limit:
 
