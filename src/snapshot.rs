@@ -217,7 +217,8 @@ pub struct TaskView {
     /// others (`start_at_least`) it's that reservation as a lower bound. None: no estimate.
     pub start_in_s: Option<f64>,
     pub start_at_least: bool,
-    /// Wrapper pid, the task's process group, how its memory is enforced (cgroup | watchdog),
+    /// Wrapper pid and the task's process group, both as the host sees them (from the kernel, not
+    /// the wrapper's own pid namespace), how its memory is enforced (cgroup | watchdog),
     /// its history's memory estimate, and the T3 thread it came from.
     pub pid: Option<i32>,
     pub pgid: Option<i32>,

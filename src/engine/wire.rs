@@ -317,6 +317,11 @@ pub enum ServerFrame {
         asked_client_mb: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mem_ceiling_mb: Option<usize>,
+        /// The wrapper's pid as the kernel gives it to the server (`SO_PEERCRED`). A wrapper in
+        /// another pid namespace (a sandbox) has another pid there; this one names its slice and
+        /// scope, so they can't collide with another namespace's and the server finds them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_pid: Option<i32>,
     },
     GrantLease {
         tokens: usize,
@@ -367,6 +372,7 @@ impl ServerFrame {
                 alone,
                 asked_client_mb,
                 mem_ceiling_mb,
+                host_pid,
             } => {
                 let mut s = format!("GRANT {cpus} {mem_mb}");
                 if *cmem_host_mb > 0 {
@@ -410,6 +416,9 @@ impl ServerFrame {
                 }
                 if let Some(ceil) = mem_ceiling_mb.filter(|&c| c > 0) {
                     s.push_str(&format!(" ceiling={ceil}"));
+                }
+                if let Some(pid) = host_pid {
+                    s.push_str(&format!(" host_pid={pid}"));
                 }
                 s.push('\n');
                 s
@@ -827,6 +836,7 @@ mod tests {
                 alone: None,
                 asked_client_mb: None,
                 mem_ceiling_mb: None,
+                host_pid: None,
             }
             .to_wire(),
             "GRANT 2 100\n"
@@ -840,6 +850,7 @@ mod tests {
                 alone: None,
                 asked_client_mb: None,
                 mem_ceiling_mb: None,
+                host_pid: None,
             }
             .to_wire(),
             "GRANT 2 100 cmem_host=300\n"
@@ -853,6 +864,7 @@ mod tests {
                 alone: None,
                 asked_client_mb: None,
                 mem_ceiling_mb: None,
+                host_pid: None,
             }
             .to_wire(),
             "GRANT 2 100 cmem_vm=2048\n"

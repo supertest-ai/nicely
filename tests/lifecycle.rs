@@ -504,12 +504,11 @@ fn a_request_in_another_protocol_is_refused_loudly() {
         reply.contains("99") && reply.contains(env!("CARGO_PKG_VERSION")),
         "{reply}"
     );
-    // Our own protocol, and an old client that doesn't say (protocol 1), are served.
-    assert_eq!(
-        e.ask("WANT 1 1 0 0 background 0 g task=t proto=1"),
-        "GRANT 1 0"
-    );
-    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t"), "GRANT 1 0");
+    // Our own protocol, and an old client that doesn't say (protocol 1), are served, each told
+    // its pid as the server sees it.
+    let granted = format!("GRANT 1 0 host_pid={}", std::process::id());
+    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t proto=1"), granted);
+    assert_eq!(e.ask("WANT 1 1 0 0 background 0 g task=t"), granted);
 }
 
 #[test]
@@ -1047,4 +1046,145 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
     assert!(output.status.success(), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(report["batches"].as_u64().is_some_and(|n| n > 0));
+}
+
+/// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays
+/// pending. It writes its pid to `argv[2]` once ready, and on SIGUSR1 writes to `argv[1]` whether
+/// a SIGTERM is pending (`pending` or `none`).
+const SIGTERM_PROBE_PY: &str = r#"
+import os, signal, sys, time
+os.setpgrp()
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+def report(*_):
+    with open(sys.argv[1] + ".tmp", "w") as f:
+        f.write("pending" if signal.SIGTERM in signal.sigpending() else "none")
+    os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+signal.signal(signal.SIGUSR1, report)
+with open(sys.argv[2] + ".tmp", "w") as f:
+    f.write(str(os.getpid()))
+os.rename(sys.argv[2] + ".tmp", sys.argv[2])
+while True:
+    signal.pause()
+"#;
+
+/// Whether the probe whose pid is `pid` had a SIGTERM pending; kills it.
+fn sigterm_pending(e: &Env, pid: i32) -> bool {
+    let report = e.dir.join("sigterm");
+    unsafe { libc::kill(pid, libc::SIGUSR1) };
+    until(10, "the probe reports", || report.exists());
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    fs::read_to_string(&report).unwrap() == "pending"
+}
+
+#[test]
+fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
+    // A client names a process group in PGID, and when it closes without DONE the server stops
+    // that group. A group that isn't led by the client's own child (here a bystander, and across
+    // pid namespaces any number the client's namespace uses) must never be signalled.
+    let e = Env::new("pgid-foreign", &["--pool", "2"]);
+    // The bystander is not the test's child.
+    let ready = e.dir.join("bystander");
+    Command::new("sh")
+        .args([
+            "-c",
+            r#"python3 -c "$0" "$1" "$2" </dev/null >/dev/null 2>&1 &"#,
+        ])
+        .args([
+            SIGTERM_PROBE_PY,
+            e.dir.join("sigterm").to_str().unwrap(),
+            ready.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    until(10, "the bystander is ready", || ready.exists());
+    let bystander: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
+
+    let mut s = UnixStream::connect(e.dir.join("s")).unwrap();
+    writeln!(s, "WANT 1 1 0 0 background 0 g task=t proto=1").unwrap();
+    let mut reply = String::new();
+    BufReader::new(s.try_clone().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    assert!(reply.starts_with("GRANT 1 "), "{reply}");
+    writeln!(s, "PGID {bystander}").unwrap();
+    drop(s); // no DONE: the server reclaims the grant and stops the task's process group
+    // The grant is held until the stop settles, so an idle server has already acted.
+    until(30, "the server reclaims the grant", || {
+        e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
+    });
+    assert!(
+        !sigterm_pending(&e, bystander),
+        "the server signalled a process group the client doesn't lead"
+    );
+}
+
+#[test]
+fn a_pgid_read_after_its_client_died_still_stops_the_clients_command() {
+    let e = Env::new("pgid-late", &["--pool", "2"]);
+    assert!(late_pgid_signals_group(&e, true));
+}
+
+#[test]
+fn a_pgid_without_a_start_time_read_after_its_client_died_is_not_signalled() {
+    let e = Env::new("pgid-late-no-start", &["--pool", "2"]);
+    assert!(
+        !late_pgid_signals_group(&e, false),
+        "the server signalled a late PGID without a reported start time"
+    );
+}
+
+fn late_pgid_signals_group(e: &Env, with_start: bool) -> bool {
+    // A wrapper killed just after it reports PGID has exited, and its command is reparented, by the
+    // time the server reads the line. A helper holding the connection writes it once the client
+    // has exited, and the client stays an unreaped zombie meanwhile.
+    let client_py = r#"
+import os, socket, subprocess, sys, time
+sock, probe, report, ready, with_start = sys.argv[1:]
+def start_time(pid):
+    if sys.platform == "darwin":
+        import ctypes
+        buf = ctypes.create_string_buffer(1024)
+        assert ctypes.CDLL(None).proc_pid_rusage(pid, 4, buf) == 0  # RUSAGE_INFO_V4
+        return int.from_bytes(buf.raw[80:88], "little")  # ri_proc_start_abstime
+    stat = open(f"/proc/{pid}/stat").read()
+    return int(stat[stat.rindex(")") + 2:].split()[19])
+s = socket.socket(socket.AF_UNIX)
+s.connect(sock)
+s.sendall(b"WANT 1 1 0 0 background 0 g task=t proto=1\n")
+assert s.makefile("rb").readline().startswith(b"GRANT ")
+pgid = subprocess.Popen([sys.executable, "-c", probe, report, ready]).pid
+while not os.path.exists(ready):
+    time.sleep(0.01)
+start = f" {start_time(pgid)}" if with_start == "1" else ""
+client = os.getpid()
+if os.fork() == 0:
+    while os.getppid() == client:
+        time.sleep(0.01)
+    s.sendall(f"PGID {pgid}{start}\n".encode())
+    open(ready + "-sent", "w").close()
+    os._exit(0)
+os._exit(0)
+"#;
+    let ready = e.dir.join("command");
+    let mut client = Command::new("python3")
+        .args(["-c", client_py])
+        .arg(e.dir.join("s"))
+        .args([
+            SIGTERM_PROBE_PY,
+            e.dir.join("sigterm").to_str().unwrap(),
+            ready.to_str().unwrap(),
+        ])
+        .arg(if with_start { "1" } else { "0" })
+        .spawn()
+        .unwrap();
+    until(30, "the helper sends the PGID", || {
+        e.dir.join("command-sent").exists()
+    });
+    until(30, "the server reclaims the grant", || {
+        e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
+    });
+    let command: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
+    let signalled = sigterm_pending(e, command);
+    assert!(client.wait().unwrap().success()); // reaped only now
+    signalled
 }

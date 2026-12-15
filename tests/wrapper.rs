@@ -1408,7 +1408,6 @@ fn status_json_shows_each_task_with_its_run_and_task_labels() {
     ] {
         assert!(snap.get(k).is_some(), "no {k:?} in {snap}");
     }
-    assert_eq!(snap["schema"], 1);
     assert_eq!(snap["sched"], "group");
     assert_eq!(
         (snap["cpus_nominal"].as_u64(), snap["cpus_used"].as_u64()),
@@ -4297,4 +4296,196 @@ fn wait_for_event_line(
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Whether this host can run a command in a pid namespace of its own as this user (`sudo -n
+/// unshare`, as unprivileged user namespaces are often blocked). Required in CI.
+#[cfg(target_os = "linux")]
+fn pid_namespaces_available(test: &str) -> bool {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let ok = Command::new("sudo")
+        .args([
+            "-n",
+            "unshare",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "setpriv",
+        ])
+        .args([format!("--reuid={uid}"), format!("--regid={gid}")])
+        .args(["--clear-groups", "--", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{test}: CI must run it: `sudo -n unshare --pid` is unavailable"
+        );
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED {test}: `sudo -n unshare --pid` is unavailable"
+        );
+    }
+    ok
+}
+
+/// A wrapper run as this user inside a new pid namespace, as a sandbox runs it: the namespace's
+/// init (`sh`, pid 1) starts the wrapper in the background, so every wrapper started this way has
+/// the same pid, 2, in its own namespace. CMD writes `$NICELY_CGROUP_PARENT` to `slice-<tag>` and
+/// holds until `go-<tag>`; init stays up until `done-<tag>`, so an orphaned CMD stays reparented
+/// to it rather than dying with the namespace.
+#[cfg(target_os = "linux")]
+fn wrapper_in_pid_namespace(e: &Env, tag: &str) -> Child {
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let hold = e.hold();
+    let script = format!(
+        concat!(
+            "{nicely} --cpus 1 --key pidns-{tag} -- sh -c ",
+            "'printf %s \"$NICELY_CGROUP_PARENT\" > slice-{tag}.tmp && mv slice-{tag}.tmp slice-{tag}; ",
+            "exec {hold} go-{tag}' & ",
+            "echo $! > wrapper-{tag}; wait; exec {hold} done-{tag}"
+        ),
+        nicely = NICELY,
+        tag = tag,
+        hold = hold,
+    );
+    let env = [
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("NICELY", "1".into()),
+        ("XDG_CONFIG_HOME", "/nonexistent".into()),
+        ("NICELY_SOCK", e.dir.join("s").display().to_string()),
+        ("XDG_RUNTIME_DIR", e.dir.display().to_string()),
+        ("XDG_STATE_HOME", e.dir.display().to_string()),
+        ("NICELY_CGROUP", "1".into()),
+        ("NICELY_TEST_MACHINE", e.machine.into()),
+    ];
+    Command::new("sudo")
+        .args([
+            "-n",
+            "unshare",
+            "--pid",
+            "--fork",
+            "--mount-proc",
+            "setpriv",
+        ])
+        .args([format!("--reuid={uid}"), format!("--regid={gid}")])
+        .args(["--clear-groups", "--", "env", "-i"])
+        .args(env.iter().map(|(k, v)| format!("{k}={v}")))
+        .args(["setsid", "sh", "-c", &script])
+        .current_dir(&e.dir)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The pids of `pid` in each pid namespace it is in, outermost (the reader's) first.
+#[cfg(target_os = "linux")]
+fn ns_pids(pid: i64) -> Vec<i64> {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))
+        .map(|v| {
+            v.split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `(ppid, state)` of a live process, from `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn ppid_and_state(pid: i64) -> Option<(i64, char)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut f = stat[stat.rfind(')')? + 2..].split(' ');
+    let state = f.next()?.chars().next()?;
+    Some((f.next()?.parse().ok()?, state))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() {
+    // Sandboxes (bubblewrap, a pid namespace per shell) run wrappers in a pid namespace of their
+    // own while the server runs on the host, so two wrappers can have the same pid. Each task's
+    // pid, process group and slice must be its own host process's, found by the server from the
+    // kernel, never the number a wrapper sees for itself.
+    let test = "wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks";
+    if !pid_namespaces_available(test) {
+        return;
+    }
+    let uid = unsafe { libc::getuid() };
+    if !Path::new(&format!("/run/user/{uid}/bus")).exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "{test}: CI requires a systemd user bus"
+        );
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "SKIPPED {test}: no systemd user bus");
+        return;
+    }
+    let e = Env::new(
+        "pidns",
+        &["--pool", "4", "--mem-budget", "4000", "--reserve", "0"],
+    );
+    let a = wrapper_in_pid_namespace(&e, "a");
+    wait_for(&e.dir.join("slice-a"));
+    let b = wrapper_in_pid_namespace(&e, "b");
+    wait_for(&e.dir.join("slice-b"));
+    // The same pid in each namespace.
+    assert_eq!(e.read("wrapper-a"), e.read("wrapper-b"));
+    let local: i64 = e.read("wrapper-a").parse().unwrap();
+
+    // Running, with its PGID report taken.
+    let task = |tag: &str| {
+        until(&format!("pidns-{tag} with a pgid"), || {
+            let t = until_listed(&e, "running", &format!("pidns-{tag}"));
+            t["pgid"].is_i64().then_some(t)
+        })
+    };
+    let ids = |t: &serde_json::Value| (t["pid"].as_i64().unwrap(), t["pgid"].as_i64().unwrap());
+    let (pid_a, pgid_a) = ids(&task("a"));
+    let (pid_b, pgid_b) = ids(&task("b"));
+    assert_ne!(pid_a, pid_b, "each task shows its own wrapper");
+    for (tag, pid, pgid) in [("a", pid_a, pgid_a), ("b", pid_b, pgid_b)] {
+        // The host pid of that namespace's wrapper.
+        assert_eq!(ns_pids(pid), [pid, local], "task {tag}'s pid");
+        // CMD's group, led by the wrapper's child.
+        assert_eq!(
+            ppid_and_state(pgid).map(|(ppid, _)| ppid),
+            Some(pid),
+            "task {tag}'s pgid"
+        );
+        assert_eq!(
+            e.read(&format!("slice-{tag}")),
+            format!("nicely_{pid}.slice")
+        );
+    }
+    // B starting left A's task alone.
+    task("a");
+
+    // A's wrapper dies without DONE: the server stops A's command, and only A's.
+    unsafe { libc::kill(pid_a as i32, libc::SIGKILL) };
+    until("task a's command stopped", || {
+        ppid_and_state(pgid_a)
+            .is_none_or(|(_, state)| state == 'Z')
+            .then_some(())
+    });
+    assert!(
+        ppid_and_state(pgid_b).is_some_and(|(_, state)| state != 'Z'),
+        "task b's command still runs"
+    );
+    task("b");
+
+    e.go("go-b");
+    until("task b finishes", || {
+        let running = status_json(&e)["running"].as_array()?.clone();
+        (!running.iter().any(|t| t["task"] == "pidns-b")).then_some(())
+    });
+    e.go("done-a");
+    e.go("done-b");
+    assert!(finish(a).success());
+    assert!(finish(b).success());
 }

@@ -58,6 +58,8 @@ until it exits:
 
   An auto-started server also runs in its own systemd user scope so stopping the caller's terminal
   or service unit does not kill the server. Set `NICELY_CGROUP=0` to disable systemd scopes.
+  With `NICELY_CGROUP=0` inside a separate PID namespace, a command can keep running after its
+  wrapper is killed if the server has yet to read its process-group report.
 
 - **macOS (200 ms watchdog):** macOS offers no unprivileged kernel memory limit (`EPERM` on
   `memorystatus_control` / `coalition_create`), so the wrapper polls the task's process tree and
@@ -129,6 +131,18 @@ until it exits:
   task's process group (when one was reported, using race-free `pidfd_send_signal` on Linux 6.9+,
   or `ProcKey` start-time revalidation before `killpg` elsewhere), and on Linux kills and stops the
   task's slice (`nicely_<pid>.slice`) after validating the wrapper's `ProcKey` start time.
+- **Pid namespaces (sandboxes):** A wrapper may run in a pid namespace of its own (bubblewrap, a
+  pid namespace per shell) while the server runs on the host, so its own pid and its `PGID` report
+  are another namespace's numbers. The server never uses them as given: it reads the wrapper's
+  host pid from the socket (`SO_PEERCRED`), keeps a reported process group only when the kernel
+  shows it led by the wrapper's own child (matched on `/proc/<pid>/status` `NSpid`), under that
+  child's host pid and start time, and signals no group without a verified leader. When a wrapper
+  exits before its `PGID` is read, the server requires the leader's reported start time and can
+  match the leader only in its own PID namespace.
+  The server sends the wrapper its host PID in the grant (`host_pid=`). The wrapper uses it to
+  name `nicely_<pid>.slice` and `nicely-<pid>.scope`, so server-granted tasks in different PID
+  namespaces get separate slices. Without a host PID in the grant, the wrapper uses its local PID.
+  The task `pid` in `nicely status --json` comes from the server's socket peer.
 
 ## 2. History, learned limits, and peak charging
 

@@ -670,7 +670,12 @@ fn supervise_inner(
     let tty = pending_tty.attach(child_pid);
     // Only report PGID when CMD owns its process group; never report the caller's group.
     if own_pgrp {
-        report(&format!("PGID {child_pid}"));
+        // With its start time, so a server that reads this after the wrapper died can still tell
+        // CMD from a process that took its pid since.
+        match crate::runtime::sampler::proc_key_of(child_pid) {
+            Some(k) => report(&format!("PGID {child_pid} {}", k.start_time)),
+            None => report(&format!("PGID {child_pid}")),
+        }
     }
     on_spawn(child_pid, own_pgrp);
 

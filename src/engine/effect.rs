@@ -910,7 +910,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             why: t.last_blocked.as_ref().map(|b| b.1.clone()),
             start_in_s,
             start_at_least,
-            pid: t.want.pid,
+            pid: t.peer.map(|p| p.pid),
             pgid: t.pgid,
             enforce: t.want.enforce.clone(),
             hist_mb: t.want.hist_mb,
@@ -999,7 +999,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);
     Snapshot {
-        schema: 1,
+        schema: 2,
         t: w.now_wall_ms,
         sched: w.config.sched.as_str().to_string(),
         nominal: w.config.cpus_nominal,
@@ -1364,6 +1364,7 @@ pub fn project_effects(
                 alone: gt.alone,
                 asked_client_mb: gt.asked_client_mb,
                 mem_ceiling_mb: w.machine.mem_ceiling_mb.filter(|&c| c > 0),
+                host_pid: w.tasks[&gt.task].peer.map(|p| p.pid),
             },
         });
         let t = &w.tasks[&gt.task];
