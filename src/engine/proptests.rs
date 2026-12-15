@@ -465,7 +465,6 @@ proptest! {
                                 PendingOp::MakeFifo { lease, .. } => WireKind::FifoMade {
                                     op: *op,
                                     lease: *lease,
-                                    path: format!("/tmp/p{}.fifo", lease.0),
                                 },
                                 PendingOp::PutTokens { target, requested, .. } => {
                                     let n = if partial && *requested > 1 { requested - 1 } else { *requested };
@@ -661,7 +660,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         WireKind::FifoMade {
             op: mk_op,
             lease: LeaseId(1),
-            path: "/tmp/p".into(),
         },
     );
     let put_op = e
@@ -730,7 +728,6 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
         WireKind::FifoMade {
             op: c_mk,
             lease: LeaseId(2),
-            path: "/tmp/c".into(),
         },
     );
 
@@ -893,7 +890,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::FifoMade {
             op,
             lease: LeaseId(1),
-            path: "/tmp/p".into(),
         },
     );
     let op = e
@@ -962,7 +958,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::FifoMade {
             op: c_mk,
             lease: LeaseId(2),
-            path: "/tmp/c".into(),
         },
     );
     let e = run(
@@ -1032,7 +1027,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::FifoMade {
             op: g_mk,
             lease: LeaseId(3),
-            path: "/tmp/g".into(),
         },
     );
 
@@ -1094,7 +1088,6 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
         WireKind::FifoMade {
             op: h_mk,
             lease: LeaseId(4),
-            path: "/tmp/h".into(),
         },
     );
 
@@ -1510,11 +1503,7 @@ impl LeaseHarness {
             let mut next = Vec::new();
             for (op, lease) in makes {
                 created_lease = Some(lease);
-                next.extend(self.run(WireKind::FifoMade {
-                    op,
-                    lease,
-                    path: format!("/tmp/l{}", lease.0),
-                }));
+                next.extend(self.run(WireKind::FifoMade { op, lease }));
             }
             for (op, lease, max) in takes {
                 next.extend(self.run(WireKind::TokensTaken { op, lease, n: max }));

@@ -611,15 +611,7 @@ fn drive_fifo_effects(state: &mut EngineState, seq: &mut u64, effects: Vec<Effec
             match eff {
                 Effect::MakeFifo { op, lease, .. } => {
                     *seq += 1;
-                    let p = make_pkt(
-                        *seq,
-                        *seq * 10,
-                        WireKind::FifoMade {
-                            op,
-                            lease,
-                            path: format!("/tmp/l{}.fifo", lease.0),
-                        },
-                    );
+                    let p = make_pkt(*seq, *seq * 10, WireKind::FifoMade { op, lease });
                     next.extend(step(state, &p));
                 }
                 Effect::PutTokens { op, lease, n } => {
@@ -1775,7 +1767,6 @@ fn eof_after_fifo_made_before_grant_suppresses_grant_and_holds_through_put_faile
             WireKind::FifoMade {
                 op: mk_op,
                 lease: LeaseId(1),
-                path: "/tmp/l1".into(),
             },
         ),
     );

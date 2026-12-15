@@ -82,11 +82,7 @@ impl Harness {
                 match eff {
                     Effect::MakeFifo { op, lease, .. } => {
                         self.fifo_tokens.insert(lease, 0);
-                        next.extend(self.step(WireKind::FifoMade {
-                            op,
-                            lease,
-                            path: format!("/tmp/l{}.fifo", lease.0),
-                        }));
+                        next.extend(self.step(WireKind::FifoMade { op, lease }));
                     }
                     Effect::PutTokens { op, lease, n } => {
                         *self.fifo_tokens.entry(lease).or_default() += n;
@@ -1389,13 +1385,10 @@ fn water_fill_matches_fair_shares() {
 // ---------------- #41 client unit tests ----------------
 
 #[test]
-fn a_grant_names_its_fifo_with_the_rest_of_the_line() {
-    assert_eq!(
-        parse_grant_line("GRANT 4 /tmp/my runtime dir/l1.fifo\n"),
-        Some((4, "/tmp/my runtime dir/l1.fifo".into()))
-    );
-    assert_eq!(parse_grant_line("GRANT x /run/l1.fifo\n"), None);
-    assert_eq!(parse_grant_line("GRANT 0 /run/l1.fifo\n"), None);
+fn a_lease_grant_is_its_tokens_alone() {
+    assert_eq!(parse_grant_line("GRANT 4\n"), Some(4));
+    assert_eq!(parse_grant_line("GRANT x\n"), None);
+    assert_eq!(parse_grant_line("GRANT 0\n"), None);
     assert_eq!(parse_grant_line("ERR bad request\n"), None);
 }
 

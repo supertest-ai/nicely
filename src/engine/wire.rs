@@ -54,10 +54,10 @@ pub enum WireKind {
         op: OpId,
         vm_mem_mb: Option<usize>,
     },
+    /// The lease's FIFO, from the descriptor its client sent with `REQ`, is held open.
     FifoMade {
         op: OpId,
         lease: LeaseId,
-        path: String,
     },
     TokensTaken {
         op: OpId,
@@ -157,6 +157,11 @@ pub enum ClientFrame {
     /// `REQ` without `proto=`: a `nicely run` older than [`crate::identity::RUN_MIN_CLIENT_VERSION`],
     /// which connects to any server directly instead of handing off to its binary.
     RunClientTooOld,
+    /// `REQ` without exactly one descriptor, or with one that isn't a FIFO owned by the peer
+    /// (ADR 0002 §4): refused at the socket boundary, before any lease exists.
+    FifoRefused {
+        reason: String,
+    },
     /// Syntactically invalid `WANT` or `REQ` that warrants an `ERR bad request` reply.
     BadRequest,
     /// Unknown line from a newer or older client: ignored per CONTRIBUTING.md.
@@ -339,9 +344,9 @@ pub enum ServerFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_pid: Option<i32>,
     },
+    /// The client's children reach the lease through the FIFO it made and passed (ADR 0002 §4).
     GrantLease {
         tokens: usize,
-        fifo_path: String,
     },
     Wait {
         line: String,
@@ -439,7 +444,7 @@ impl ServerFrame {
                 s.push('\n');
                 s
             }
-            Self::GrantLease { tokens, fifo_path } => format!("GRANT {tokens} {fifo_path}\n"),
+            Self::GrantLease { tokens } => format!("GRANT {tokens}\n"),
             Self::Wait { line } => format!("WAIT {line}\n"),
             Self::DaemonStats {
                 peak_mb,

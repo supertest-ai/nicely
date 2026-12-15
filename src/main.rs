@@ -419,31 +419,36 @@ fn connect() -> UnixStream {
     })
 }
 
-/// Parses `GRANT <tokens> <fifo path>` taking the path as the rest of the line (spaces included).
-pub(crate) fn parse_grant_line(line: &str) -> Option<(usize, String)> {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let rest = trimmed.strip_prefix("GRANT ")?;
-    let (g_str, path) = rest.split_once(' ')?;
-    let g = g_str.parse::<usize>().ok()?;
-    if g == 0 || path.is_empty() {
-        return None;
-    }
-    Some((g, path.to_string()))
+/// Parses a lease's `GRANT <tokens>`.
+pub(crate) fn parse_grant_line(line: &str) -> Option<usize> {
+    let g = line
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("GRANT ")?
+        .parse::<usize>()
+        .ok()?;
+    (g > 0).then_some(g)
 }
 
-/// Sends REQ and blocks until GRANT. Returns (stream, granted, fifo path).
-fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
-    let mut s = connect();
-    writeln!(s, "REQ {n} {class} proto={}", identity::PROTOCOL).unwrap();
+/// Sends `REQ` with the descriptor of `fifo`, which this client made, and blocks until `GRANT`
+/// (ADR 0002 §4). Returns the tokens granted, or the server's refusal.
+fn request(s: &UnixStream, n: usize, class: &str, fifo: &File) -> Result<usize, String> {
+    let req = format!("REQ {n} {class} proto={}\n", identity::PROTOCOL);
+    fdpass::send_with_fd(s, req.as_bytes(), std::os::fd::AsFd::as_fd(fifo))
+        .map_err(|e| e.to_string())?;
     let mut line = String::new();
-    BufReader::new(s.try_clone().unwrap())
+    BufReader::new(s)
         .read_line(&mut line)
-        .unwrap();
-    if let Some((g, path)) = parse_grant_line(&line) {
-        return (s, g, path);
-    }
-    eprintln!("nicely: server refused: {}", line.trim());
-    exit(70)
+        .map_err(|e| e.to_string())?;
+    parse_grant_line(&line).ok_or_else(|| line.trim().to_string())
+}
+
+/// This user's private runtime directory (`0700`), made if missing: no other user's process may
+/// reach what is in it (in system mode no server of ours makes it so).
+pub(crate) fn private_runtime_dir() -> io::Result<PathBuf> {
+    let dir = runtime_dir();
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(dir)
 }
 
 /// Creates a private jobserver FIFO at `path`, pre-filled with `tokens` bytes.
@@ -702,25 +707,46 @@ fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
     }
 
     let t0 = Instant::now();
-    let (s, granted, path) = request(n, class);
+    let s = connect();
+    // The lease's FIFO is ours, in our own runtime directory: the server gets only its
+    // descriptor, and we unlink it (ADR 0002 §4).
+    let made = private_runtime_dir().and_then(|dir| {
+        let path = dir.join(format!("r{}.fifo", std::process::id()));
+        token_fifo(&path, 0).map(|f| (path, f))
+    });
+    let (fifo_path, fifo) = match made {
+        Ok(made) => made,
+        Err(e) => {
+            eprintln!("nicely: cannot create jobserver fifo: {e}");
+            return 70;
+        }
+    };
+    // shortcut: a `nicely run` killed while it waits leaves this FIFO behind, in its own
+    // runtime directory (tmpfs, cleared at logout); sweep `r<pid>.fifo` if they pile up.
+    let _unlink = UnlinkOnDrop(fifo_path.clone());
+    let granted = match request(&s, n, class, &fifo) {
+        Ok(granted) => granted,
+        Err(refusal) => {
+            eprintln!("nicely: server refused: {refusal}");
+            return 70;
+        }
+    };
+    // The server holds its own copy of the descriptor.
+    drop(fifo);
     if std::env::var_os("NICELY_VERBOSE").is_some() {
         eprintln!(
-            "nicely: granted {granted}/{n} ({class}) after {:?}: {path}",
-            t0.elapsed()
+            "nicely: granted {granted}/{n} ({class}) after {:?}: {}",
+            t0.elapsed(),
+            fifo_path.display()
         );
     }
-    let fifo_path = PathBuf::from(&path);
     let mut c = Command::new(&cmd[0]);
     c.args(&cmd[1..]).env("NICELY_GRANTED", granted.to_string());
     let _fds = match attach_jobserver(&mut c, &fifo_path) {
-        Ok(fds) => Some(fds),
-        Err(_) => {
-            // Fallback if path cannot be opened directly.
-            let flags = format!("-j --jobserver-auth=fifo:{path}");
-            c.env("MAKEFLAGS", &flags)
-                .env("CARGO_MAKEFLAGS", &flags)
-                .env_remove("MFLAGS");
-            None
+        Ok(fds) => fds,
+        Err(e) => {
+            eprintln!("nicely: cannot open jobserver fifo: {e}");
+            return 70;
         }
     };
     let rc = supervise(
@@ -917,15 +943,12 @@ fn main() {
 
             let daemon_cgroups = config::daemon_cgroups();
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
-            // System mode: the unit's `RuntimeDirectory=`, else the socket's directory, shared
-            // with the group.
+            // System mode: the socket's directory, shared with the group. The server makes no
+            // FIFO there: each `nicely run` makes its own (ADR 0002 §4).
             let system = config::system().is_some();
             let sock = sock_path();
             let run_dir = system
-                .then(|| {
-                    systemd_dir("RUNTIME_DIRECTORY")
-                        .or_else(|| sock.parent().map(Path::to_path_buf))
-                })
+                .then(|| sock.parent().map(Path::to_path_buf))
                 .flatten()
                 .unwrap_or_else(runtime_dir);
             let serve = |cfg| {

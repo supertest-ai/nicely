@@ -402,13 +402,10 @@ pub enum LeasePhase {
     /// `MakeFifo` succeeded; initial `PutTokens` is in flight before `Send(GRANT)`.
     SetupPut {
         op: OpId,
-        path: String,
         target_tokens: usize,
     },
     /// `GRANT` has been sent; lease is live.
-    Active {
-        path: String,
-    },
+    Active,
     /// Closing: waiting on any required terminal ops before releasing charge.
     Closing(ClosingState),
 }
@@ -416,7 +413,6 @@ pub enum LeasePhase {
 /// Exact settlement tracker for the 6 terminal charge-release rules in ADR 0001 §3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosingState {
-    pub fifo_path: Option<String>,
     pub awaiting_make_fifo: Option<OpId>,
     pub awaiting_puts: BTreeSet<OpId>,
     pub awaiting_remove_fifo: Option<OpId>,
@@ -499,7 +495,7 @@ pub struct LeaseState {
 
 impl LeaseState {
     pub fn is_active(&self) -> bool {
-        matches!(self.phase, LeasePhase::Active { .. })
+        matches!(self.phase, LeasePhase::Active)
     }
 
     pub fn is_closing(&self) -> bool {
@@ -549,7 +545,6 @@ pub enum PendingOp {
     },
     RemoveFifo {
         lease: LeaseId,
-        path: String,
     },
     Kill {
         target: OwnerId,
@@ -681,10 +676,10 @@ pub struct WorldDelta {
     pub leave_requests: Vec<Option<ConnId>>,
     pub immediate_kills: Vec<(OpId, OwnerId, i32, Option<ProcKey>)>,
     pub immediate_slice_stops: Vec<ProcKey>,
-    pub immediate_remove_fifos: Vec<(OpId, LeaseId, String)>,
+    pub immediate_remove_fifos: Vec<(OpId, LeaseId)>,
     pub immediate_cancel_takers: Vec<LeaseId>,
     pub immediate_puts: Vec<(OpId, LeaseId, usize)>,
-    pub immediate_grants: Vec<(ConnId, LeaseId, usize, String)>,
+    pub immediate_grants: Vec<(ConnId, LeaseId, usize)>,
     pub taken_for_routing: Vec<(LeaseId, TakePurpose, usize)>,
     pub arrived_tasks: Vec<TaskId>,
     pub probe_container_vm: Option<OpId>,
@@ -1628,8 +1623,8 @@ impl WorldState {
                     self.sync_host_mem_debt();
                 }
             }
-            DomainFact::FifoMade { op, lease, path } => {
-                self.apply_fifo_made(op, lease, path, delta);
+            DomainFact::FifoMade { op, lease } => {
+                self.apply_fifo_made(op, lease, delta);
             }
             DomainFact::TokensPut { op, lease, n } => {
                 self.apply_tokens_put(op, lease, n, delta);
@@ -2084,7 +2079,7 @@ impl WorldState {
         };
         match pending {
             PendingOp::MakeFifo { lease, .. } => {
-                // MakeFifo rolled back its path before posting OpFailed -> cleanly return any
+                // MakeFifo adopted no descriptor before posting OpFailed -> cleanly return any
                 // borrowed implicit slot / task slot / explicit funding back to owner, then release!
                 let already_closing = matches!(
                     self.leases.get(&lease).map(|l| &l.phase),

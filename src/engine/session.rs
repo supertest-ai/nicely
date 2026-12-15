@@ -184,7 +184,6 @@ pub enum DomainFact {
     FifoMade {
         op: OpId,
         lease: LeaseId,
-        path: String,
     },
     TokensTaken {
         op: OpId,
@@ -279,6 +278,12 @@ pub fn project_wire(
                             "protocol not given: nicely run before {min} is not supported by this server, nicely {server_version} (protocol {server_protocol}); use nicely {min} or later",
                             min = crate::identity::RUN_MIN_CLIENT_VERSION
                         ),
+                    });
+                }
+                ClientFrame::FifoRefused { reason } => {
+                    out.push(DomainFact::ProtocolError {
+                        conn: *conn,
+                        message: format!("jobserver FIFO refused: {reason}"),
                     });
                 }
                 ClientFrame::BadRequest => {
@@ -445,10 +450,9 @@ pub fn project_wire(
             op: *op,
             vm_mem_mb: *vm_mem_mb,
         }),
-        WireKind::FifoMade { op, lease, path } => out.push(DomainFact::FifoMade {
+        WireKind::FifoMade { op, lease } => out.push(DomainFact::FifoMade {
             op: *op,
             lease: *lease,
-            path: path.clone(),
         }),
         WireKind::TokensTaken { op, lease, n } => out.push(DomainFact::TokensTaken {
             op: *op,

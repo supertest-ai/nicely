@@ -59,7 +59,6 @@ pub enum Effect {
     RemoveFifo {
         op: OpId,
         lease: LeaseId,
-        path: String,
     },
     SampleMachine {
         op: OpId,
@@ -1284,23 +1283,16 @@ pub fn project_effects(
     for &peer in &delta.immediate_slice_stops {
         effects.push(Effect::StopSlice { peer });
     }
-    for (op, lease, path) in &delta.immediate_remove_fifos {
-        effects.push(Effect::RemoveFifo {
-            op: *op,
-            lease: *lease,
-            path: path.clone(),
-        });
+    for &(op, lease) in &delta.immediate_remove_fifos {
+        effects.push(Effect::RemoveFifo { op, lease });
     }
     for &(op, lease, n) in &delta.immediate_puts {
         effects.push(Effect::PutTokens { op, lease, n });
     }
-    for (conn, _lease, tokens, path) in &delta.immediate_grants {
+    for &(conn, _lease, tokens) in &delta.immediate_grants {
         effects.push(Effect::Send {
-            conn: *conn,
-            frame: ServerFrame::GrantLease {
-                tokens: *tokens,
-                fifo_path: path.clone(),
-            },
+            conn,
+            frame: ServerFrame::GrantLease { tokens },
         });
     }
 
@@ -1426,10 +1418,13 @@ pub fn project_effects(
         effects.push(Effect::Publish { line: watch_line });
     }
     for &(op, lease, tokens) in &commit.make_fifos {
+        // A lease just admitted is always known. Were it not, `ConnId(0)` names no connection
+        // (ids start at 1): the handler finds no descriptor and fails the op into its rollback.
+        let conn = w.leases.get(&lease).map_or(ConnId(0), |l| l.conn);
         effects.push(Effect::MakeFifo {
             op,
             lease,
-            conn: ConnId(0),
+            conn,
             tokens,
         });
     }

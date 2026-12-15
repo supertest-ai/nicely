@@ -1,40 +1,154 @@
 //! Descriptors passed over the task socket with `SCM_RIGHTS` (ADR 0002 §4): a `nicely run` sends
 //! the jobserver FIFO it made with its `REQ`, and the server checks it at the boundary.
-use std::io;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use crate::engine::types::UserId;
 
-/// Sends `bytes` with one descriptor attached.
-pub fn send_with_fd(_sock: &UnixStream, _bytes: &[u8], _fd: BorrowedFd) -> io::Result<()> {
-    unimplemented!()
+/// The most descriptors kept from one read; the kernel closes any beyond them.
+const MAX_FDS: usize = 4;
+
+/// Sends `bytes` with one descriptor attached to the first of them.
+pub fn send_with_fd(sock: &UnixStream, bytes: &[u8], fd: BorrowedFd) -> io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    let space = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
+    let mut control = vec![0u8; space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = space as _;
+    unsafe {
+        let h = libc::CMSG_FIRSTHDR(&raw const msg);
+        (*h).cmsg_level = libc::SOL_SOCKET;
+        (*h).cmsg_type = libc::SCM_RIGHTS;
+        (*h).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(h).cast::<RawFd>(), fd.as_raw_fd());
+    }
+    let sent = loop {
+        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &raw const msg, 0) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    };
+    // The descriptor went with the first byte; the rest of a short send is plain bytes.
+    (&*sock).write_all(&bytes[sent..])
 }
 
 /// Newline-terminated lines read with `recvmsg`, keeping the descriptors that came with them.
+/// A plain `read` would discard them.
 pub struct FdLines {
-    _stream: UnixStream,
+    stream: UnixStream,
+    buf: Vec<u8>,
+    fds: Vec<OwnedFd>,
 }
 
 impl FdLines {
     pub fn new(stream: UnixStream) -> Self {
-        Self { _stream: stream }
+        Self {
+            stream,
+            buf: Vec::new(),
+            fds: Vec::new(),
+        }
     }
 
-    /// The next line, with its newline; `None` at EOF, on an error or on invalid UTF-8.
+    /// The next line, with its newline; `None` at EOF, on an error or on invalid UTF-8. A last
+    /// line without a newline is returned at EOF, as `BufRead::read_line` returns it.
     pub fn next_line(&mut self) -> Option<String> {
-        unimplemented!()
+        loop {
+            if let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=i).collect();
+                return String::from_utf8(line).ok();
+            }
+            match self.recv() {
+                Ok(0) if self.buf.is_empty() => return None,
+                Ok(0) => return String::from_utf8(std::mem::take(&mut self.buf)).ok(),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     /// Every descriptor received since the last call.
     pub fn take_fds(&mut self) -> Vec<OwnedFd> {
-        unimplemented!()
+        std::mem::take(&mut self.fds)
+    }
+
+    fn recv(&mut self) -> io::Result<usize> {
+        let mut data = [0u8; 4096];
+        let mut iov = libc::iovec {
+            iov_base: data.as_mut_ptr().cast(),
+            iov_len: data.len(),
+        };
+        let space = unsafe { libc::CMSG_SPACE((MAX_FDS * size_of::<RawFd>()) as u32) } as usize;
+        // u64 keeps the control buffer aligned for `cmsghdr`.
+        let mut control = vec![0u64; space.div_ceil(8)];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        let n = loop {
+            let n = unsafe { libc::recvmsg(self.stream.as_raw_fd(), &raw mut msg, flags) };
+            if n >= 0 {
+                break n as usize;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        };
+        unsafe {
+            let mut h = libc::CMSG_FIRSTHDR(&raw const msg);
+            while !h.is_null() {
+                if (*h).cmsg_level == libc::SOL_SOCKET && (*h).cmsg_type == libc::SCM_RIGHTS {
+                    let len = (*h).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    let p = libc::CMSG_DATA(h).cast::<RawFd>();
+                    for i in 0..len / size_of::<RawFd>() {
+                        let fd = std::ptr::read_unaligned(p.add(i));
+                        // Owned at once, so every received descriptor is closed when dropped.
+                        let owned = OwnedFd::from_raw_fd(fd);
+                        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                        self.fds.push(owned);
+                    }
+                }
+                h = libc::CMSG_NXTHDR(&raw const msg, h);
+            }
+        }
+        self.buf.extend_from_slice(&data[..n]);
+        Ok(n)
     }
 }
 
 /// A jobserver FIFO is kept only if it is one, and its owner is the peer (ADR 0001 boundary).
-pub fn check_fifo(_fd: BorrowedFd, _peer: Option<UserId>) -> Result<(), String> {
-    unimplemented!()
+pub fn check_fifo(fd: BorrowedFd, peer: Option<UserId>) -> Result<(), String> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(format!("fstat: {}", io::Error::last_os_error()));
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFIFO {
+        return Err("the descriptor is not a FIFO".into());
+    }
+    match peer {
+        None => Err("the peer's uid is unknown".into()),
+        Some(UserId(uid)) if uid != st.st_uid => Err(format!(
+            "the FIFO is owned by uid {}, not by the peer's uid {uid}",
+            st.st_uid
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 #[cfg(test)]

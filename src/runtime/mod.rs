@@ -11,10 +11,10 @@ mod trace_file;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsFd, AsRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +30,7 @@ use crate::engine::wire::{
 };
 use crate::engine::world::ServerLifecycle;
 use crate::engine::{self, EngineState};
+use crate::fdpass::FdLines;
 use crate::{events, identity, snapshot};
 
 use self::fifo::FifoManager;
@@ -312,9 +313,11 @@ pub(crate) fn serve(
         state.world.config.baseline
     );
 
+    let received_fifos = fifo::ReceivedFifos::default();
     // Acceptor thread: sends `Opened` BEFORE spawning `client_thread` so connection registration
     // strictly precedes any client frame on the same `ConnId`.
     {
+        let received_fifos = received_fifos.clone();
         let tx = tx.clone();
         let door = door.clone();
         let wire_tx = wire_tx.clone();
@@ -342,8 +345,17 @@ pub(crate) fn serve(
                             return;
                         }
                         let wtx = wire_tx.clone();
+                        let fifos = received_fifos.clone();
                         thread::spawn(move || {
-                            client_reader_thread(conn, reader_stream, peer, wtx, live);
+                            client_reader_thread(
+                                conn,
+                                reader_stream,
+                                peer,
+                                user,
+                                wtx,
+                                &fifos,
+                                live,
+                            );
                         });
                     }
                     Err(e) => {
@@ -355,7 +367,7 @@ pub(crate) fn serve(
         });
     }
 
-    let mut fifo_mgr = FifoManager::new(runtime_dir, wire_tx.clone());
+    let mut fifo_mgr = FifoManager::new(received_fifos, wire_tx.clone());
     let mut conns: HashMap<ConnId, UnixStream> = HashMap::new();
     let mut watchers: HashMap<WatcherId, mpsc::SyncSender<String>> = HashMap::new();
     let mut recent_events: VecDeque<String> = VecDeque::with_capacity(RECENT_EVENTS_CAP);
@@ -478,8 +490,10 @@ pub(crate) fn serve(
                         }
                     }
                 }
-                Effect::MakeFifo { op, lease, .. } => {
-                    fifo_mgr.make_fifo(op, lease);
+                Effect::MakeFifo {
+                    op, lease, conn, ..
+                } => {
+                    fifo_mgr.make_fifo(op, lease, conn);
                 }
                 Effect::PutTokens { op, lease, n } => {
                     fifo_mgr.put_tokens(op, lease, n);
@@ -490,8 +504,8 @@ pub(crate) fn serve(
                 Effect::CancelTaker { lease } => {
                     fifo_mgr.cancel_taker(lease);
                 }
-                Effect::RemoveFifo { op, lease, path } => {
-                    fifo_mgr.remove_fifo(op, lease, path);
+                Effect::RemoveFifo { op, lease } => {
+                    fifo_mgr.remove_fifo(op, lease);
                 }
                 Effect::SampleMachine {
                     op,
@@ -608,6 +622,7 @@ pub(crate) fn serve(
 
         for conn in closed_conns {
             conns.remove(&conn);
+            fifo_mgr.forget(conn);
         }
 
         if state.world.lifecycle == ServerLifecycle::Exited {
@@ -678,15 +693,16 @@ fn client_reader_thread(
     conn: ConnId,
     stream: UnixStream,
     peer: Option<ProcKey>,
+    user: Option<UserId>,
     wire_tx: mpsc::Sender<WireKind>,
+    received_fifos: &fifo::ReceivedFifos,
     live: Live,
 ) {
     let mut live = Some(live);
     // Read while the client surely lives, for its PGID report.
     let peer_depth = peer.and_then(|p| sampler::pid_ns_depth(p.pid));
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+    let mut reader = FdLines::new(stream);
+    while let Some(line) = reader.next_line() {
         let mut frame = parse_client_line(&line, identity::PROTOCOL, |want, class| {
             let (peer_pgid, ancestors, pgrp_leader_parent) = sampler::observe_req_ancestry(peer);
             crate::engine::wire::ReqObservation {
@@ -717,6 +733,24 @@ fn client_reader_thread(
                 None => ClientFrame::Unknown,
             };
         }
+        // A descriptor is kept only as a REQ's jobserver FIFO; any other is closed here.
+        let fds = reader.take_fds();
+        if matches!(frame, ClientFrame::Req(_)) {
+            let checked = match fds.as_slice() {
+                [fd] => crate::fdpass::check_fifo(fd.as_fd(), user),
+                _ => Err(format!("REQ came with {} descriptors, not 1", fds.len())),
+            };
+            match checked {
+                Ok(()) => {
+                    let fd = fds.into_iter().next().expect("one descriptor");
+                    received_fifos.lock().unwrap().insert(conn, fd);
+                }
+                Err(reason) => {
+                    eprintln!("nicely: refused a lease's jobserver FIFO: {reason}");
+                    frame = ClientFrame::FifoRefused { reason };
+                }
+            }
+        }
         if matches!(frame, ClientFrame::Watch | ClientFrame::ShutdownIfIdle) {
             // Watchers and SHUTDOWN_IF_IDLE callers do not keep an idle server alive.
             live.take();
@@ -724,7 +758,6 @@ fn client_reader_thread(
         if wire_tx.send(WireKind::Frame { conn, frame }).is_err() {
             return;
         }
-        line.clear();
     }
     let _ = wire_tx.send(WireKind::ConnClosed { conn });
 }

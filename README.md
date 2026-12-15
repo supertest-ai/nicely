@@ -369,6 +369,9 @@ flowchart LR
     it.
   - `NICELY_GROUP` runs and nested leases are scoped by user. Two users who pick the same group
     name don't share a run, and a `nicely run` never borrows from another user's task or lease.
+  - A `nicely run` makes its own jobserver FIFO (`0600`, in its own runtime directory) and passes
+    the server only its descriptor. The server keeps it only if it is a FIFO owned by the caller,
+    so it reaches no FIFO but the one each user handed it.
   - Any group member may read status and `WATCH`. Status shows every user's tasks and keys.
   - `SHUTDOWN_IF_IDLE` gets `SUPERVISED` in reply: no user can stop the shared server.
   - A user over-asking for their own resources is not defended against.
