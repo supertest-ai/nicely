@@ -808,6 +808,29 @@ mod tests {
     }
 
     #[test]
+    fn a_kill_handle_line_alone_carries_no_descriptor_and_is_refused() {
+        let f = parse_client_line("KILL_HANDLE nicely_5.slice\n", 3, |_, _| unreachable!());
+        let ClientFrame::KillHandle {
+            slice,
+            cgroup,
+            refused,
+        } = f
+        else {
+            panic!("{f:?}");
+        };
+        assert_eq!(slice, "nicely_5.slice");
+        assert_eq!(cgroup, None);
+        assert!(refused.is_some());
+        // Anything else is a line this server doesn't know, ignored.
+        for line in ["KILL_HANDLE\n", "KILL_HANDLE a b\n"] {
+            assert_eq!(
+                parse_client_line(line, 3, |_, _| unreachable!()),
+                ClientFrame::Unknown
+            );
+        }
+    }
+
+    #[test]
     fn req_says_its_protocol_and_one_that_does_not_is_an_old_nicely_run() {
         let granted = ClientFrame::Req(dummy_obs(3, PriorityClass::Gate));
         assert_eq!(

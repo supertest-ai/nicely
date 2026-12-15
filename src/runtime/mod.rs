@@ -5,6 +5,7 @@
 //! `events-YYYY-MM.jsonl` persistence, and signal handling. Contains zero scheduling logic.
 pub mod fifo;
 pub mod http_status;
+mod kill_handle;
 pub mod replay;
 pub mod sampler;
 mod trace_file;
