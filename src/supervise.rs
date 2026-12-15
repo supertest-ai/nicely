@@ -129,11 +129,18 @@ extern "C" fn siginfo_pipe_handler(
     let saved_errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
     let wfd = SIGINFO_PIPE_WFD.load(Ordering::Acquire);
     if wfd >= 0 {
+        // Linux: whether the kernel raised it. macOS: the sender's pid, which the forwarder
+        // classifies (`raised_by_terminal`).
         #[cfg(target_os = "linux")]
-        let kernel_gen = u8::from(!info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL);
+        let from = i32::from(!info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL);
         #[cfg(target_os = "macos")]
-        let kernel_gen = u8::from(!info.is_null() && unsafe { (*info).si_pid } == 0);
-        let buf = [sig as u8, kernel_gen];
+        let from = if info.is_null() {
+            -1
+        } else {
+            unsafe { (*info).si_pid }
+        };
+        let f = from.to_ne_bytes();
+        let buf = [sig as u8, f[0], f[1], f[2], f[3]];
         let _ = unsafe { libc::write(wfd, buf.as_ptr().cast(), buf.len()) };
     }
     set_errno(saved_errno);
@@ -148,6 +155,29 @@ fn set_errno(val: i32) {
     unsafe {
         *libc::__error() = val;
     }
+}
+
+/// macOS: whether a signal from `sender` (its `si_pid`) was raised by the terminal, so in Case 4
+/// it already reached CMD in the shared foreground process group. macOS sets neither `SI_KERNEL`
+/// nor `SI_USER`, and its `si_pid` for a terminal's Ctrl-C is the process whose write to the
+/// terminal raised it (an emulator, sshd, tmux): the terminal's side, never in its session. So a
+/// sender outside this session while this group holds the foreground is taken as the terminal.
+/// (A `kill` from another session at that moment is taken so too, and not passed on.)
+#[cfg(target_os = "macos")]
+fn raised_by_terminal(sender: libc::pid_t, foreground: bool) -> bool {
+    if sender == 0 {
+        return true;
+    }
+    let sid = unsafe { libc::getsid(sender) };
+    foreground && sender > 0 && sid >= 0 && sid != unsafe { libc::getsid(0) }
+}
+
+/// Whether this process's group is its controlling terminal's foreground group.
+#[cfg(target_os = "macos")]
+fn in_terminal_foreground() -> bool {
+    use std::os::fd::AsRawFd;
+    std::fs::File::open("/dev/tty")
+        .is_ok_and(|t| unsafe { libc::tcgetpgrp(t.as_raw_fd()) == libc::getpgrp() })
 }
 
 /// Installs signal interception before `spawn()` and starts forwarding once `child_pid` is known.
@@ -276,7 +306,7 @@ impl PendingSignals {
             }
             PendingSignalsInner::SharedPgrp { rfd, wfd, prev } => {
                 thread::spawn(move || {
-                    let mut buf = [0u8; 2];
+                    let mut buf = [0u8; 5];
                     loop {
                         let mut got = 0usize;
                         while got < buf.len() {
@@ -297,7 +327,11 @@ impl PendingSignals {
                             }
                         }
                         let sig = buf[0] as i32;
-                        let kernel_gen = buf[1] != 0;
+                        let from = i32::from_ne_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                        #[cfg(target_os = "linux")]
+                        let kernel_gen = from != 0;
+                        #[cfg(target_os = "macos")]
+                        let kernel_gen = raised_by_terminal(from, in_terminal_foreground());
                         told.store(true, Ordering::Relaxed);
                         fwd.store(sig, Ordering::Relaxed);
                         // In Case 4, CMD is in caller_pgrp (foreground), so kernel-generated
@@ -880,5 +914,47 @@ mod tests {
             WaitStep::Err(libc::ECHILD)
         );
         assert!(consumed.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_foreground_signal_from_outside_the_session_counts_as_the_terminals() {
+        use std::process::Stdio;
+        let sleeper = |new_session: bool| {
+            let mut c = Command::new("sleep");
+            c.arg("30").stdin(Stdio::null());
+            if new_session {
+                unsafe {
+                    c.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            c.spawn().unwrap()
+        };
+        // macOS names the process whose write to the terminal raised the signal: the terminal's
+        // side (an emulator, sshd, tmux), which is never in the terminal's own session.
+        let mut outside = sleeper(true);
+        let mut inside = sleeper(false);
+        let mut gone = sleeper(false);
+        let gone_pid = gone.id() as i32;
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+
+        assert!(raised_by_terminal(outside.id() as i32, true));
+        assert!(!raised_by_terminal(inside.id() as i32, true));
+        assert!(!raised_by_terminal(gone_pid, true));
+        assert!(raised_by_terminal(0, true));
+        // Out of the foreground, the terminal can't signal the wrapper: someone targeted it.
+        assert!(!raised_by_terminal(outside.id() as i32, false));
+        assert!(raised_by_terminal(0, false));
+
+        for c in [&mut outside, &mut inside] {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
     }
 }

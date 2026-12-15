@@ -129,6 +129,19 @@ until it exits:
     30 s terminates the command (`SIGTERM` + `SIGCONT`, then `SIGKILL` after 500 ms), releases the
     grant, and exits `128 + stop_sig` (`147`/`148` on Linux, `145`/`146` on macOS).
 
+- **Signals and the terminal:** The wrapper passes the signals it receives on to `CMD`. When the
+  wrapper is in a terminal's foreground but can't give the terminal to `CMD`'s own process group
+  (it isn't its group's leader, as under a task runner or in a pipeline), `CMD` stays in the
+  wrapper's foreground group. The terminal's `Ctrl-C` (`SIGINT`) and `Ctrl-\` (`SIGQUIT`) then
+  reach `CMD` directly, and the wrapper doesn't pass them on a second time. To tell the terminal's
+  signals from a targeted `kill`, Linux uses `SI_KERNEL`. macOS reports no such flag, so there a
+  `SIGINT` or `SIGQUIT` counts as the terminal's when its sender is outside the wrapper's session
+  while the wrapper's group holds the terminal's foreground. **macOS limit:** a deliberate
+  `kill -INT` or `kill -QUIT` at such a wrapper from another session (another terminal window,
+  another tmux session, ssh) is therefore taken as the terminal's and does not reach `CMD`. Send it
+  to `CMD`'s pid, or from inside the wrapper's session. A `kill` from the wrapper's own session
+  (its shell or task runner), and every other signal, is still passed on.
+
 - **Crash recovery:** If a wrapper is killed (for example `SIGKILL`), the server detects the closed
   Unix socket, reclaims the CPU and memory grant, sends `SIGTERM` followed by `SIGCONT` to the
   task's process group (when one was reported, using race-free `pidfd_send_signal` on Linux 6.9+,
