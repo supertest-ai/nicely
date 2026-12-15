@@ -881,4 +881,46 @@ mod tests {
         );
         assert!(consumed.is_empty());
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_foreground_signal_from_outside_the_session_counts_as_the_terminals() {
+        use std::process::Stdio;
+        let sleeper = |new_session: bool| {
+            let mut c = Command::new("sleep");
+            c.arg("30").stdin(Stdio::null());
+            if new_session {
+                unsafe {
+                    c.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            c.spawn().unwrap()
+        };
+        // macOS names the process whose write to the terminal raised the signal: the terminal's
+        // side (an emulator, sshd, tmux), which is never in the terminal's own session.
+        let mut outside = sleeper(true);
+        let mut inside = sleeper(false);
+        let mut gone = sleeper(false);
+        let gone_pid = gone.id() as i32;
+        gone.kill().unwrap();
+        gone.wait().unwrap();
+
+        assert!(raised_by_terminal(outside.id() as i32, true));
+        assert!(!raised_by_terminal(inside.id() as i32, true));
+        assert!(!raised_by_terminal(gone_pid, true));
+        assert!(raised_by_terminal(0, true));
+        // Out of the foreground, the terminal can't signal the wrapper: someone targeted it.
+        assert!(!raised_by_terminal(outside.id() as i32, false));
+        assert!(raised_by_terminal(0, false));
+
+        for c in [&mut outside, &mut inside] {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+    }
 }
