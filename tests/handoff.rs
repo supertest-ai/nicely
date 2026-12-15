@@ -358,6 +358,41 @@ fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
 }
 
 #[test]
+fn a_handed_off_wrapper_that_finds_no_server_hands_on_to_another_version_that_wins_the_start() {
+    use std::os::fd::AsRawFd;
+    let mut e = Env::new("rehand-start");
+    let other = e.other.clone();
+    // Hold the start lock, so the wrapper's start waits for us. A byte in it shows when the wrapper,
+    // having found no server, opens (and truncates) it to start one.
+    let lock = e.dir.join("s.start");
+    fs::write(&lock, "x").unwrap();
+    let held = fs::File::open(&lock).unwrap();
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let wrapper = show(&e, Path::new(NICELY))
+        .env("NICELY_HANDOFF", "0.0.1-replaced")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("the wrapper finds no server and goes to start one", || {
+        fs::metadata(&lock).is_ok_and(|m| m.len() == 0)
+    });
+    // Another version wins the start.
+    e.serve(&other);
+    drop(held);
+    let out = ok(&wrapper.wait_with_output().unwrap());
+    let (args, parent) = out.split_once('\n').unwrap();
+    assert!(
+        args.starts_with("a b||") && args.ends_with("|unset|"),
+        "{out}"
+    );
+    assert!(
+        parent.contains(&*other.display().to_string()),
+        "the wrapper hands on to the server that won: {out}"
+    );
+}
+
+#[test]
 fn nicely_run_leaves_no_marker_for_a_server_binary_whose_run_predates_handing_off() {
     let mut e = Env::new("run-marker");
     let other = e.other.clone();
