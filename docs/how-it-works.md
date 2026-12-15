@@ -58,6 +58,8 @@ until it exits:
 
   An auto-started server also runs in its own systemd user scope so stopping the caller's terminal
   or service unit does not kill the server. Set `NICELY_CGROUP=0` to disable systemd scopes.
+  With `NICELY_CGROUP=0` inside a separate PID namespace, a command can keep running after its
+  wrapper is killed if the server has yet to read its process-group report.
 
 - **macOS (200 ms watchdog):** macOS offers no unprivileged kernel memory limit (`EPERM` on
   `memorystatus_control` / `coalition_create`), so the wrapper polls the task's process tree and
@@ -135,9 +137,8 @@ until it exits:
   host pid from the socket (`SO_PEERCRED`), keeps a reported process group only when the kernel
   shows it led by the wrapper's own child (matched on `/proc/<pid>/status` `NSpid`), under that
   child's host pid and start time, and signals no group without a verified leader. When a wrapper
-  exits before its `PGID` is read, the server can match the leader in its own namespace by the
-  reported start time. Older clients can send a bare `PGID`; for those reports the server reads
-  the leader's start time itself only after confirming that the peer shares its PID namespace.
+  exits before its `PGID` is read, the server requires the leader's reported start time and can
+  match the leader only in its own PID namespace.
   The server sends the wrapper its host pid in the grant (`host_pid=`), which names the
   task's `nicely_<pid>.slice` and
   `nicely-<pid>.scope`, so two wrappers with the same pid in different namespaces never share a
