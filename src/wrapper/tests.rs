@@ -3440,7 +3440,10 @@ fn a_wider_kept_fit_wins_over_a_narrower_ring_fit() {
     let want = sized_from_file(&file);
     let (w29, peak, _, _) = INTEGRATION_API_B02[18];
     let booked = pool::mem_for(&want, w29);
-    assert!(booked as u64 >= peak, "w{w29} booked {booked} < real peak {peak}");
+    assert!(
+        booked as u64 >= peak,
+        "w{w29} booked {booked} < real peak {peak}"
+    );
     // Every run the ring still holds is booked at its own peak with headroom.
     for r in history::load_from(&file).iter().filter(|r| r.mb > 0) {
         let need = (r.mb as f64 * history::HEADROOM).ceil() as usize;

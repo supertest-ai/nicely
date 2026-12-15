@@ -3377,6 +3377,15 @@ pub(crate) mod history {
         })
     }
 
+    /// The ring's own 2x-span fit, unless a kept fit that still holds over the ring was built from
+    /// wider runs: then the kept one, so a slope seen at w29 isn't lost to one from w1..w3.
+    fn wider_fit(ring: Option<Fit>, kept: Option<Fit>, h: &[Run]) -> Option<Fit> {
+        match (ring, kept.filter(|k| k.holds(h))) {
+            (Some(r), Some(k)) if k.widest > r.widest => Some(k),
+            (r, k) => r.or(k),
+        }
+    }
+
     /// Drops runs without `rootful_twin` that precede the first `rootful_twin` run.
     fn drop_pre_twin_runs(runs: Vec<&Run>) -> Vec<&Run> {
         match runs.iter().position(|r| r.rootful_twin) {
@@ -3400,8 +3409,9 @@ pub(crate) mod history {
     ///   booking flat at the `2 * W` value beyond `2 * W` via `want.mem_cap` when `p > 0` and
     ///   `2 * W < hi`, while keeping `w >= W` at or above the flat figure and honouring every
     ///   active per-run floor.
-    /// - When an undeclared ranged task's ring spans less than 2x, uses the `kept` fit (from
-    ///   [`kept_fit`]) the same way, its widest width raised to the ring's widest clean width.
+    /// - When an undeclared ranged task's ring spans less than 2x, or its `kept` fit (from
+    ///   [`kept_fit`]) was built from wider runs and no run in the ring peaks above it, uses the
+    ///   kept fit the same way, its widest width raised to the ring's widest clean width.
     /// - Otherwise (declared fixed-only `--mem`, fixed-width undeclared `--cpus N`, fewer than two
     ///   distinct clean widths, or undeclared evidence spanning less than 2x with no kept fit),
     ///   falls back to [`estimate`] unchanged.
@@ -3521,11 +3531,14 @@ pub(crate) mod history {
                 // 2x, in the ring or in the fit kept from an earlier ring (which `record_to` drops
                 // once a run peaks above it); otherwise fall through to flat `estimate`.
                 let ring_widest = fit_points.iter().map(|&(w, _)| w).max().unwrap_or(0);
-                let fit = span_fit(&fit_points, client_only).or_else(|| {
-                    kept.filter(|k| k.client_only == client_only).map(|k| Fit {
-                        widest: k.widest.max(ring_widest),
-                        ..k
-                    })
+                let fit = wider_fit(
+                    span_fit(&fit_points, client_only),
+                    kept.filter(|k| k.client_only == client_only),
+                    h,
+                )
+                .map(|f| Fit {
+                    widest: f.widest.max(ring_widest),
+                    ..f
                 });
 
                 if let Some(fit) = fit {
@@ -3755,14 +3768,18 @@ pub(crate) mod history {
         )
     }
 
-    /// Appends `run`, keeps the last [`KEEP`] runs, and keeps the ring's 2x-span fit, or else the
-    /// fit kept before while no run in the ring peaks above it.
+    /// Appends `run`, keeps the last [`KEEP`] runs, and keeps the ring's 2x-span fit, or the fit
+    /// kept before while no run in the ring peaks above it and it was built from wider runs (or the
+    /// ring has no such fit).
     pub fn record_to(path: &std::path::Path, run: Run) {
         let mut h = load_from(path);
         h.push(run);
         let h = &h[h.len().saturating_sub(KEEP)..];
-        let fit = span_fit(&fit_points(&evidence(h, run.client_only)), run.client_only)
-            .or_else(|| kept_fit_from(path).filter(|k| k.holds(h)));
+        let fit = wider_fit(
+            span_fit(&fit_points(&evidence(h, run.client_only)), run.client_only),
+            kept_fit_from(path).filter(|k| k.client_only == run.client_only),
+            h,
+        );
         let body: String = h
             .iter()
             .map(format_line)
