@@ -840,17 +840,11 @@ fn enc_wait(s: &str) -> String {
 pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
     let mut running = 0usize;
-    let mut queued = 0usize;
-    let mut oldest_wait_ms = 0u64;
+    let (queued, oldest_wait_ms) = w.queued_demand();
     let mut threads = BTreeSet::new();
 
     for t in w.tasks.values() {
-        if t.grant.is_some() {
-            running += 1;
-        } else {
-            queued += 1;
-            oldest_wait_ms = oldest_wait_ms.max(w.now_mono_ms.saturating_sub(t.arrival_mono_ms));
-        }
+        running += usize::from(t.grant.is_some());
 
         let thread = t
             .want
