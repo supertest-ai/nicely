@@ -30,3 +30,11 @@ This file collects what the next release changes, so its notes are complete when
 - A server started with `--baseline` in its args exits `64` after upgrading (wrappers then run
   ungoverned until the flag is removed from the args).
 - A removed command or flag exits `64` and prints the usage, rather than running or being ignored.
+
+### Fixes
+
+- **A wrapper arriving while a server stops on a signal no longer runs ungoverned (#259).** Since
+  0.2.0, a server stopped by `SIGTERM`, `SIGINT` or `SIGHUP` removed its socket before freeing
+  `<sock>.lock`. The replacement a wrapper started then found the lock held and exited, and the
+  wrapper ran its command ungoverned after 30 s. A stopping server now waits for `<sock>.start` first,
+  as an idle exit does.
