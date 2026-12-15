@@ -1285,7 +1285,7 @@ fn linux_slice_nonreclaimable_tracks_anon_shmem_and_in_slice_work_while_excludin
             "-c",
             &format!(
                 "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus \
-                 exec systemd-run --user -q --wait --slice=\"$NICELY_CGROUP_PARENT\" -- \
+                 exec systemd-run --user -q --wait --collect --slice=\"$NICELY_CGROUP_PARENT\" -- \
                  python3 {} {}",
                 sib_script.display(),
                 stop_sib.display()
