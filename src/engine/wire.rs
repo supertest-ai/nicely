@@ -131,6 +131,8 @@ pub enum ClientFrame {
     RootfulTwin,
     /// Task's containers in rootful Docker's root-level slice were still running at command exit.
     ContainerLeftRunning,
+    /// The wrapper's command has ended; what the wrapper runs after it (systemctl) is its own.
+    CmdEnded,
     /// Wrapper terminated a stopped child to avoid holding a grant (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
     Stopped {
         sig: String,
@@ -508,6 +510,10 @@ pub fn is_valid_task_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// How a refusal for `require_scope` begins, so a wrapper can tell it from other refusals.
+pub const SCOPE_REQUIRED: &str =
+    "this host requires a systemd scope for every task (require_scope)";
+
 /// A `repo` value a wrapper can have derived: lowercase `owner/name`, two plain segments.
 pub fn is_valid_repo(s: &str) -> bool {
     let plain = |p: &str| {
@@ -748,6 +754,7 @@ pub fn parse_client_line(
         }
         ["CONTAINER_CGROUP", "rootful-twin"] => ClientFrame::RootfulTwin,
         ["CONTAINER_LEFT_RUNNING", "1"] => ClientFrame::ContainerLeftRunning,
+        ["CMD_ENDED"] => ClientFrame::CmdEnded,
         ["STOPPED", sig] if matches!(*sig, "SIGTTIN" | "SIGTTOU" | "SIGSTOP" | "SIGTSTP") => {
             ClientFrame::Stopped {
                 sig: (*sig).to_string(),

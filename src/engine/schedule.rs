@@ -1109,7 +1109,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         {
             plan.task_refusals.push((
                 tid,
-                format!("this host requires a systemd scope for every task (require_scope): {why}"),
+                format!("{}: {why}", crate::engine::wire::SCOPE_REQUIRED),
             ));
             continue;
         }

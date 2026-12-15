@@ -437,9 +437,10 @@ pub struct TaskRecord {
     /// `require_scope`: it ran and ended without a sample seeing it in its scope.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scope_unconfirmed: bool,
-    /// `require_scope`: why the server killed it for running outside its scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_violation: Option<String>,
+    /// `require_scope`: the server killed it for running outside its scope (it is then also
+    /// `unscoped`, and never `scope_unconfirmed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_violation: bool,
     #[serde(default)]
     pub ran: bool,
     #[serde(default)]
@@ -690,11 +691,12 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
-        unscoped: t.want.unscoped,
+        unscoped: t.unscoped(),
         scope_unconfirmed: w.config.require_scope
             && t.start_mono_ms.is_some()
-            && !t.scope_confirmed,
-        scope_violation: t.scope_violation.clone(),
+            && !t.scope_confirmed
+            && !t.scope_violation,
+        scope_violation: t.scope_violation,
         ran: t.grant.is_some(),
         width: t.grant.map(|g| g.cpus),
         mem_mb: t.grant.map(|g| g.mem),
@@ -960,7 +962,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             cores_now,
             cores_peak,
             unmeasured,
-            unscoped: t.want.unscoped.then_some(true),
+            unscoped: t.unscoped().then_some(true),
             daemon_current_mb,
             daemon_peak_mb,
             daemon_anon_current_mb,
@@ -1149,7 +1151,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         running_unscoped: w
             .tasks
             .values()
-            .filter(|t| t.grant.is_some() && t.want.unscoped)
+            .filter(|t| t.grant.is_some() && t.unscoped())
             .count(),
         unscoped_total: w.unscoped_total,
         require_scope: w.config.require_scope,
@@ -1867,7 +1869,9 @@ mod tests {
             local_queue: VecDeque::new(),
             orig_arrival_ms: None,
             scope_confirmed: false,
-            scope_violation: None,
+            scope_violation: false,
+            scope_outside_once: false,
+            cmd_ended: false,
         };
 
         // Two running tasks (one with explicit thread, one inheriting from RunState).

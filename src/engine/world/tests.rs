@@ -120,7 +120,9 @@ fn final_cpu_tail_credit_does_not_double_count_pending_sample_or_overlapping_roo
             local_queue: VecDeque::new(),
             orig_arrival_ms: None,
             scope_confirmed: false,
-            scope_violation: None,
+            scope_violation: false,
+            scope_outside_once: false,
+            cmd_ended: false,
         },
     );
     let op = w.alloc_op();

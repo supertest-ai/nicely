@@ -377,6 +377,7 @@ struct SystemFile {
     /// Accepted for clarity: system mode is always supervised.
     #[allow(dead_code)]
     supervised: Option<bool>,
+    require_scope: Option<bool>,
 }
 
 /// System mode: the system config names the host-wide server's socket.
@@ -385,6 +386,8 @@ pub struct System {
     pub socket: PathBuf,
     /// The system config file, named in warnings.
     pub file: PathBuf,
+    /// The host-wide server's `require_scope`, over the user config's.
+    pub require_scope: Option<bool>,
 }
 
 /// The system config at `p`: `None` when there is no file, an error when it has no absolute
@@ -402,6 +405,7 @@ fn system_at(p: &Path) -> Result<Option<System>, String> {
         Some(socket) if socket.is_absolute() => Ok(Some(System {
             socket,
             file: p.to_path_buf(),
+            require_scope: f.require_scope,
         })),
         Some(_) => Err("`socket` must be an absolute path".into()),
         None => Err("no `socket`".into()),
@@ -544,13 +548,16 @@ pub fn supervised() -> bool {
 }
 
 /// Whether the server refuses a task it can't hold to its grant (no systemd scope):
-/// NICELY_REQUIRE_SCOPE when set, else the file's `require_scope`, else off. The server's
+/// NICELY_REQUIRE_SCOPE when set, else the system config's `require_scope`, else the user
+/// config's, else off. The server's
 /// setting, not the wrapper's: every wrapper hands off to the server's binary. A safety setting
 /// fails closed: a value that isn't clearly on or off is an error, never "off".
 pub fn require_scope() -> Result<bool, String> {
     require_scope_from(
         std::env::var_os("NICELY_REQUIRE_SCOPE"),
-        load().require_scope,
+        system()
+            .and_then(|s| s.require_scope)
+            .or(load().require_scope),
     )
 }
 
@@ -567,13 +574,19 @@ fn require_scope_from(env: Option<OsString>, file: Option<bool>) -> Result<bool,
     }
 }
 
-/// The config file, for a supervised server: one it can't read or parse is an error naming it,
-/// not a warning and defaults, since its settings may be safety settings like `require_scope`.
+/// The config files, for a supervised server: one it can't read or parse is an error naming it,
+/// not a warning and defaults, since their settings may be safety settings like `require_scope`.
 pub fn check_strict() -> Result<(), String> {
-    let p = path();
-    read(&p)
+    check_strict_at(&path(), &system_path())
+}
+
+fn check_strict_at(user: &Path, system: &Path) -> Result<(), String> {
+    read(user)
         .map(drop)
-        .map_err(|e| format!("{}: {e}", p.display()))
+        .map_err(|e| format!("{}: {e}", user.display()))?;
+    system_at(system)
+        .map(drop)
+        .map_err(|e| format!("{}: {e}", system.display()))
 }
 
 fn alone_grace_s_from(env: Option<OsString>, file: Option<u64>) -> Result<u64, String> {
@@ -830,6 +843,7 @@ mod tests {
         let sys = System {
             socket: "/run/n/s".into(),
             file: "/etc/n.toml".into(),
+            require_scope: None,
         };
         assert_eq!(ignored_env_warning(&sys, |_| false), None);
         let both = ignored_env_warning(&sys, |_| true).unwrap();

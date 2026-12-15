@@ -924,7 +924,7 @@ mod tests {
             enforce: None,
             unscoped: false,
             scope_unconfirmed: false,
-            scope_violation: None,
+            scope_violation: false,
             ran: true,
             width: Some(4),
             mem_mb: Some(4096),

@@ -285,9 +285,17 @@ pub struct TaskState {
     /// `require_scope`: a sample saw its command in its scope. Never checked again once set.
     #[serde(default)]
     pub scope_confirmed: bool,
-    /// `require_scope`: why the server killed it for running outside its scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope_violation: Option<String>,
+    /// `require_scope`: the server killed it for running outside its scope.
+    #[serde(default)]
+    pub scope_violation: bool,
+    /// `require_scope`: the last sample saw it outside its scope past the grace; a second in a
+    /// row is a violation.
+    #[serde(default)]
+    pub scope_outside_once: bool,
+    /// The wrapper said its command ended (`CMD_ENDED`): what runs after is the wrapper's own
+    /// teardown, never checked.
+    #[serde(default)]
+    pub cmd_ended: bool,
     pub wait: WaitSplitMs,
     pub last_blocked: Option<(BlockReason, String)>,
     /// Historical fact: admitted as a spare-using backfill while this queue entry was head.
@@ -305,6 +313,11 @@ impl TaskState {
     }
 
     /// True when admitted via the oversize run-alone rule (exclusive machine occupancy).
+    /// No cgroup held it to its grant: it said so, or `require_scope` caught it outside one.
+    pub fn unscoped(&self) -> bool {
+        self.want.unscoped || self.scope_violation
+    }
+
     pub fn run_alone(&self) -> bool {
         self.alone_kind.is_some()
     }
@@ -569,6 +582,11 @@ pub enum PendingOp {
         container_mem_mb: usize,
         #[serde(default)]
         run_alone: bool,
+    },
+    /// `require_scope`'s kill of a group outside the task's scope. Holds no accounting: the task
+    /// keeps its grant until its wrapper goes.
+    ScopeKill {
+        target: OwnerId,
     },
     SampleMachine {
         roots: Vec<OwnerId>,
@@ -1238,7 +1256,8 @@ impl WorldState {
                     root_proc: t.peer,
                     check_scope: self.config.require_scope
                         && !t.scope_confirmed
-                        && t.scope_violation.is_none(),
+                        && !t.scope_violation
+                        && !t.cmd_ended,
                 });
             }
         }
@@ -1383,7 +1402,9 @@ impl WorldState {
                         legacy_children: BTreeMap::new(),
                         local_queue: VecDeque::new(),
                         scope_confirmed: false,
-                        scope_violation: None,
+                        scope_violation: false,
+                        scope_outside_once: false,
+                        cmd_ended: false,
                     },
                 );
                 if has_cmem && !self.container_vm_probed && self.container_vm_probe_op.is_none() {
@@ -1456,6 +1477,13 @@ impl WorldState {
             DomainFact::TaskRootfulTwin { task } => {
                 if let Some(t) = self.tasks.get_mut(&task) {
                     t.rootful_twin = true;
+                } else {
+                    self.dropped_results += 1;
+                }
+            }
+            DomainFact::TaskCmdEnded { task } => {
+                if let Some(t) = self.tasks.get_mut(&task) {
+                    t.cmd_ended = true;
                 } else {
                     self.dropped_results += 1;
                 }
@@ -1651,6 +1679,11 @@ impl WorldState {
                 self.apply_fifo_removed(op, lease, delta);
             }
             DomainFact::KillDone { op, target, .. } => {
+                if matches!(self.pending_ops.get(&op), Some(PendingOp::ScopeKill { target: t }) if *t == target)
+                {
+                    self.pending_ops.remove(&op);
+                    return;
+                }
                 let released_mem_mb = match self.pending_ops.get(&op) {
                     Some(PendingOp::Kill {
                         target: expected,
@@ -1718,53 +1751,50 @@ impl WorldState {
             let Some(t) = self.tasks.get_mut(&tid) else {
                 continue;
             };
-            if t.scope_confirmed || t.scope_violation.is_some() {
+            if t.scope_confirmed || t.scope_violation || t.cmd_ended {
                 continue;
             }
             let past_grace = t.start_mono_ms.is_some_and(|st| {
                 self.now_mono_ms.saturating_sub(st) >= self.config.scope_grace_ms
             });
-            let (why, leader) = match obs {
+            let leader = match obs {
                 ScopeObs::Confirmed => {
                     t.scope_confirmed = true;
+                    t.scope_outside_once = false;
                     continue;
                 }
-                ScopeObs::NoChildren => continue,
+                ScopeObs::NoChildren => {
+                    t.scope_outside_once = false;
+                    continue;
+                }
                 _ if !past_grace => continue,
-                ScopeObs::Outside { leader } => (
-                    format!(
-                        "a child of its wrapper ran outside nicely-{}.scope",
-                        t.peer.map_or(0, |p| p.pid)
-                    ),
-                    leader,
-                ),
-                ScopeObs::Unreadable => (
-                    "the server could not read its processes or their cgroups".to_string(),
-                    None,
-                ),
+                // Twice running: a CMD_ENDED written before the wrapper's helpers started can
+                // still reach the engine after a sample that saw them.
+                _ if !t.scope_outside_once => {
+                    t.scope_outside_once = true;
+                    continue;
+                }
+                ScopeObs::Outside { leader } => leader,
+                ScopeObs::Unreadable => None,
             };
             let leader = leader.or_else(|| {
                 t.pgid
                     .zip(t.leader_start_time)
                     .map(|(pid, start_time)| ProcKey { pid, start_time })
             });
-            t.scope_violation = Some(why);
+            t.scope_violation = true;
+            self.unscoped_total += 1;
             if let Some(l) = leader {
                 kills.push((tid, l));
             }
         }
         for (tid, l) in kills {
             let op = self.alloc_op();
+            // Not a cancellation: the task keeps its grant until its wrapper goes.
             self.pending_ops.insert(
                 op,
-                PendingOp::Kill {
+                PendingOp::ScopeKill {
                     target: OwnerId::Task(tid),
-                    pgid: l.pid,
-                    charge_mc: 0,
-                    mem_mb: 0,
-                    releasable_mem_mb: 0,
-                    container_mem_mb: 0,
-                    run_alone: false,
                 },
             );
             delta
@@ -2220,6 +2250,7 @@ impl WorldState {
                 }
                 self.try_finalize_closing_lease(lease, delta);
             }
+            PendingOp::ScopeKill { .. } => {}
             PendingOp::Kill {
                 target,
                 mem_mb,
