@@ -102,6 +102,7 @@ impl Env {
                 .unwrap()
                 .success()
         );
+        warm(Command::new(&other).arg("--version"));
         other
     }
 }
@@ -142,7 +143,20 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 /// Writes an executable script at `path`, from a child process (see `Env::other`).
+/// Runs a fixture executable once, untimed. macOS assesses every new executable on its first exec
+/// (XProtect), one at a time across the host: with fresh copies and scripts under load, that
+/// one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines a test gives
+/// nicely.
+fn warm(c: &mut Command) {
+    assert!(c.stdout(Stdio::null()).status().unwrap().success());
+}
+
+/// Writes an executable script through `sh`, so this process never holds a write descriptor that
+/// another test's fork could inherit (an exec of the script would fail with ETXTBSY, Linux), and
+/// [`warm`]s it: a guard after the shebang makes that run exit at once.
 fn script(path: &Path, body: &str) {
+    let (shebang, rest) = body.split_once('\n').unwrap();
+    let body = format!("{shebang}\n[ -n \"$ENSURE_TEST_WARM\" ] && exit 0\n{rest}");
     let mut c = Command::new("sh")
         .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
         .arg(path)
@@ -151,6 +165,7 @@ fn script(path: &Path, body: &str) {
         .unwrap();
     c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
     assert!(c.wait().unwrap().success());
+    warm(Command::new(path).env("ENSURE_TEST_WARM", "1"));
 }
 
 #[test]
