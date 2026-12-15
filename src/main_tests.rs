@@ -476,11 +476,8 @@ fn cpu_counts_a_lease_tree_including_reaped_children() {
     );
     // The shell blocks on `go` around a child it reaps that burns 0.3 s of its own CPU, so both
     // samples see the tree at rest and the CPU measured depends on neither load nor machine speed.
-    let script = format!(
-        "read _ < {go}; perl -e '1 while (times)[0] < 0.3'; times > {out}; read _ < {go}",
-        go = go.display(),
-        out = out.display(),
-    );
+    let script =
+        r#"read _ < "$1"; perl -e '1 while (times)[0] < 0.3'; times > "$2"; read _ < "$1""#;
     // Killed if the test panics; in the test's own process group, so an interrupt reaches it too.
     struct Reap(std::process::Child);
     impl Drop for Reap {
@@ -489,7 +486,13 @@ fn cpu_counts_a_lease_tree_including_reaped_children() {
             let _ = self.0.wait();
         }
     }
-    let mut child = Reap(Command::new("sh").args(["-c", &script]).spawn().unwrap());
+    let mut child = Reap(
+        Command::new("sh")
+            .args(["-c", script, "sh"])
+            .args([&go, &out])
+            .spawn()
+            .unwrap(),
+    );
     let root = child.0.id() as i32;
     // Opening a FIFO to write returns once the shell has opened it to read: the shell is waiting
     // until the writer is dropped.
