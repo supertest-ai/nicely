@@ -2810,6 +2810,7 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_without_restarting_the_s
 fn start_user_slice(name: &str) {
     let ok = |c: &mut Command| {
         c.env("DBUS_SESSION_BUS_ADDRESS", user_bus())
+            .stdout(Stdio::null())
             .status()
             .unwrap()
             .success()
@@ -2874,19 +2875,36 @@ fn a_wrapper_stops_its_users_empty_slices_no_wrapper_holds_and_no_other() {
         held.clone(),
         busy.clone(),
     ]);
+    // Every fixture is made under its lock, as a wrapper makes its slice: other tests' wrappers
+    // sweep this user's slices meanwhile.
     let take = |n: &str| {
-        let f = fs::File::create(lock(n)).unwrap();
-        f.lock().unwrap();
-        f
+        use std::os::unix::fs::MetadataExt;
+        loop {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(lock(n))
+                .unwrap();
+            f.lock().unwrap();
+            // A sweep that held it first removed the file: a lock on it guards nothing.
+            let held = f.metadata().unwrap();
+            if fs::metadata(lock(n)).is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino())) {
+                return f;
+            }
+        }
     };
 
     // A dead wrapper's empty slice, its lock file left behind.
-    fs::write(lock(&dead), "").unwrap();
+    let dead_lock = take(&dead);
     start_user_slice(&dead);
+    drop(dead_lock);
     // An empty slice with no lock file: an older wrapper's, which took none.
+    let older_lock = take(&older);
     start_user_slice(&older);
-    // A live wrapper's, empty while its CMD hasn't started. Locked before it's made, as a wrapper
-    // does, so no other test's sweep stops it either.
+    fs::remove_file(lock(&older)).unwrap();
+    drop(older_lock);
+    // A live wrapper's, empty while its CMD hasn't started.
     let _held = take(&held);
     start_user_slice(&held);
     // A dead wrapper's slice with work still in it.
