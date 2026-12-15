@@ -86,7 +86,8 @@ pub struct Snapshot {
     /// The effective `require_scope` (`false` from an older server).
     #[serde(default)]
     pub require_scope: bool,
-    /// `require_scope` tasks that ran and ended unconfirmed in their scope since the server started.
+    /// Tasks a server requiring a scope (`require_scope`) never saw running in one before they
+    /// ended, since the server started.
     #[serde(default)]
     pub scope_unconfirmed_total: u64,
     /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
@@ -319,7 +320,8 @@ pub struct HttpStatus {
     /// The effective `require_scope` (`false` from an older server).
     #[serde(default)]
     pub require_scope: bool,
-    /// `require_scope` tasks that ran and ended unconfirmed in their scope since the server started.
+    /// Tasks a server requiring a scope (`require_scope`) never saw running in one before they
+    /// ended, since the server started.
     #[serde(default)]
     pub scope_unconfirmed_total: u64,
     /// A supervisor owns the server (`nicely serve --supervised`).

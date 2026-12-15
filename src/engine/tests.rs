@@ -9984,6 +9984,8 @@ fn cgroup_want_frame() -> ClientFrame {
     }
 }
 
+/// A server requiring a scope. Its grace, `scope_grace_ms` (G in the docs), is how long after
+/// the grant a task may still be outside its scope without it counting.
 fn require_scope_state() -> EngineState {
     let mut cfg = EngineConfig::new(8, 16_000);
     cfg.require_scope = true;
@@ -10110,7 +10112,8 @@ fn scope_unconfirmed_totals(s: &EngineState) -> (u64, u64) {
 fn require_scope_refuses_what_it_cannot_observe_or_that_says_it_has_no_scope() {
     let cases: Vec<(&str, Option<ProcKey>, ClientFrame)> = vec![
         ("says unscoped", Some(WRAPPER), unscoped_want_frame()),
-        // A wrapper that thinks it is nested (a leaked NICELY_PARENT) or a hand-written WANT.
+        // A wrapper that thinks it runs inside another wrapper because NICELY_PARENT (the
+        // parent wrapper's socket) leaked into its environment, or a hand-written request.
         (
             "enforce=watchdog",
             Some(WRAPPER),
@@ -10401,7 +10404,8 @@ fn a_cmd_ended_arriving_after_one_outside_sample_still_saves_the_task() {
     granted_cgroup_task(&mut s, &mut seq);
     let grace = s.world.config.scope_grace_ms;
     let helper = Some(crate::engine::wire::ScopeObs::Outside { leader: None });
-    // A sample that saw a helper reaches the server before the line written ahead of it.
+    // A sample that saw a teardown helper reaches the engine before the CMD_ENDED line the
+    // wrapper wrote before starting that helper.
     let (_, e) = tick_and_sample(&mut s, &mut seq, 20 + grace + 1_000, helper);
     assert!(kills(&e).is_empty(), "{e:?}");
     cmd_ended(&mut s, &mut seq, 20 + grace + 1_100);

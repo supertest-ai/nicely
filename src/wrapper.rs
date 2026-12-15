@@ -1030,7 +1030,8 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
     let outcome = supervise(c, watch, |line| up.send(line));
-    // Before any helper of our own runs (systemctl, below): a require_scope server stops checking.
+    // Say the command ended before running any helper of our own (systemctl, below), so a server
+    // that requires a scope stops checking this task and never takes the helper for the command.
     up.send("CMD_ENDED");
     let mut rc = outcome.rc;
     let stopped = outcome.cancelled;

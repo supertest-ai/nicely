@@ -131,7 +131,8 @@ pub enum ClientFrame {
     RootfulTwin,
     /// Task's containers in rootful Docker's root-level slice were still running at command exit.
     ContainerLeftRunning,
-    /// The wrapper's command has ended; what the wrapper runs after it (systemctl) is its own.
+    /// The wrapper's command (the `CMD` after `--`) has ended. Processes the wrapper starts after
+    /// this, such as `systemctl` stopping the scope, are the wrapper's own teardown.
     CmdEnded,
     /// Wrapper terminated a stopped child to avoid holding a grant (`SIGTTIN`/`SIGTTOU`/`SIGSTOP`/`SIGTSTP`).
     Stopped {
@@ -253,7 +254,8 @@ pub struct SampleRoot {
     pub id: OwnerId,
     pub pgid: Option<i32>,
     pub root_proc: Option<ProcKey>,
-    /// `require_scope`: look at where this task's wrapper runs its command ([`ScopeObs`]).
+    /// The server requires every task to run in a systemd scope (`require_scope`): find out
+    /// whether this task's wrapper runs its command in one ([`ScopeObs`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_scope: bool,
 }

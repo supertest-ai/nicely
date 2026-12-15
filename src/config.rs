@@ -570,11 +570,11 @@ pub fn supervised() -> bool {
         .0
 }
 
-/// Whether the server refuses a task it can't hold to its grant (no systemd scope):
-/// NICELY_REQUIRE_SCOPE when set, else the system config's `require_scope`, else the user
-/// config's, else off. The server's
-/// setting, not the wrapper's: every wrapper hands off to the server's binary. A safety setting
-/// fails closed: a value that isn't clearly on or off is an error, never "off".
+/// Whether the server holds every task to a systemd scope, refusing a task that won't run in
+/// one: NICELY_REQUIRE_SCOPE when set, else the system config's `require_scope`, else the user
+/// config's, else off. It is the server's setting, not the wrapper's, since every wrapper hands
+/// off to the server's binary. A safety setting fails closed: a value that isn't clearly on or
+/// off is an error, never "off".
 pub fn require_scope() -> Result<bool, String> {
     require_scope_from(
         std::env::var_os("NICELY_REQUIRE_SCOPE"),

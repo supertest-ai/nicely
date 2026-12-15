@@ -312,12 +312,13 @@ impl TaskState {
         RunId::for_task(self.user, &self.want.group, self.id)
     }
 
-    /// True when admitted via the oversize run-alone rule (exclusive machine occupancy).
-    /// No cgroup held it to its grant: it said so, or `require_scope` caught it outside one.
+    /// No cgroup held it to its grant: its wrapper said it had no systemd scope, or a server
+    /// requiring one (`require_scope`) caught it running outside its scope.
     pub fn unscoped(&self) -> bool {
         self.want.unscoped || self.scope_violation
     }
 
+    /// True when admitted via the oversize run-alone rule (exclusive machine occupancy).
     pub fn run_alone(&self) -> bool {
         self.alone_kind.is_some()
     }
