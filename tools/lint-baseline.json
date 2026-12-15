@@ -9,7 +9,7 @@
   "src/engine/world.rs::close_task": [28],
   "src/engine/world/leases.rs::begin_close_lease": [68],
   "src/main.rs::main": [37],
-  "src/runtime/mod.rs::serve": [28],
+  "src/runtime/mod.rs::serve": [27],
   "src/wrapper.rs::main": [65]
  },
  "files": {
@@ -46,7 +46,7 @@
   "src/main.rs::main": [286],
   "src/main.rs::run": [114],
   "src/pool.rs::decide_fifo": [127],
-  "src/runtime/mod.rs::serve": [483],
+  "src/runtime/mod.rs::serve": [477],
   "src/runtime/replay.rs::convert_events_jsonl_to_trace": [409],
   "src/runtime/sampler.rs::sample": [143, 105],
   "src/supervise.rs::supervise_inner": [103],
