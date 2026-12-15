@@ -105,6 +105,31 @@ mod tests {
     }
 
     #[test]
+    fn the_input_logs_older_servers_wrote_are_removed_and_nothing_else() {
+        let d = tempfile::tempdir().unwrap();
+        for n in [
+            "inputs-2026-12-07-14495-1796663134086-1.jsonl",
+            "inputs-2026-12-15-87786-1797295542697-93500.jsonl",
+            "events-2026-12.jsonl",
+            "inputs-notes.txt",
+            "my-inputs-2026.jsonl",
+        ] {
+            std::fs::write(d.path().join(n), "x").unwrap();
+        }
+        remove_input_logs(d.path());
+        let mut left: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["events-2026-12.jsonl", "inputs-notes.txt", "my-inputs-2026.jsonl"]
+        );
+        remove_input_logs(&d.path().join("missing"));
+    }
+
+    #[test]
     fn days_from_civil_inverts_civil_from_days() {
         for days in [-1, 0, 59, 60, 11_016, 19_782, 20_454] {
             let (y, m, d) = civil_from_days(days);
