@@ -330,11 +330,11 @@ fn a_tasks_uid_is_in_local_status_and_its_events_but_never_in_v1_status() {
 
 #[test]
 fn shutdown_if_idle_releases_status_http_port_before_bye() {
+    // No request goes to the port first: on macOS a just-closed request socket's teardown can make
+    // a bind fail for a moment after the listener has gone. The server's serving line says it
+    // bound the port.
     let mut env = Env::new("leave", &[]);
     let addr = env.addr;
-
-    // Confirm port is actively served.
-    assert_eq!(get_status(addr)["schema_version"], 2);
 
     // Send SHUTDOWN_IF_IDLE over the Unix socket and read BYE.
     let mut sock = UnixStream::connect(env.dir.join("s")).expect("connect unix sock");
