@@ -22,21 +22,9 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("nh-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("other")).unwrap();
-        let other = dir.join("other/nicely");
-        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests' children
-        // forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
-        assert!(
-            Command::new("cp")
-                .arg(NICELY)
-                .arg(&other)
-                .status()
-                .unwrap()
-                .success()
-        );
-        warm(Command::new(&other).arg("--version"));
         Env {
             dir,
-            other,
+            other: other_copy().to_path_buf(),
             server: None,
         }
     }
@@ -124,6 +112,29 @@ impl Drop for Env {
 /// (XProtect), one at a time across the host: with this suite's fresh copies and scripts under
 /// load, that one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines
 /// a test gives nicely.
+/// One copy of nicely shared by every test: only read, never replaced. A copy per test made macOS
+/// verify each new executable on first exec, one at a time, which dominated this suite's time.
+fn other_copy() -> &'static Path {
+    static OTHER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    OTHER.get_or_init(|| {
+        let dir = PathBuf::from("/tmp").join(format!("nh-other-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("nicely");
+        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests'
+        // children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
+        assert!(
+            Command::new("cp")
+                .arg(NICELY)
+                .arg(&other)
+                .status()
+                .unwrap()
+                .success()
+        );
+        warm(Command::new(&other).arg("--version"));
+        other
+    })
+}
+
 fn warm(c: &mut Command) {
     assert!(c.stdout(Stdio::null()).status().unwrap().success());
 }
