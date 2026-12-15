@@ -1496,9 +1496,8 @@ pub fn project_effects(
         });
     }
     for t in &delta.sealed_tasks {
-        let rec = build_task_record(w, t);
         effects.push(Effect::Record {
-            record: Box::new(EventRecord::Task(Box::new(rec))),
+            record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
         });
         if let Some(g) = t.grant {
             let mut ev = serde_json::json!({

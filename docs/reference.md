@@ -44,8 +44,9 @@ unreadable, so a task still running 10 s after its grant is killed.
 Set it with `NICELY_REQUIRE_SCOPE=1` in the server's environment, or `require_scope = true` in
 the server's own `config.toml`; the environment wins. An unclear value stops `nicely serve` with
 exit `64`: in the environment anything but `1`/`true`/`yes` or `0`/`false`/`no`, in the file
-anything but `true` or `false`, or a file that names `require_scope` but doesn't parse. Every other
-fault in `config.toml` is still only a warning.
+anything but `true` or `false`, or a file that names `require_scope` but doesn't parse. That last
+check is a plain text search, so a comment mentioning `require_scope` in a file that doesn't parse
+counts too. Every other fault in `config.toml` is still only a warning.
 
 The server decides from what it can observe, not from what a client says about itself.
 
@@ -71,9 +72,7 @@ reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after 
   ended.
 - When the command ends, the wrapper says so (`CMD_ENDED`) before it runs any helper of its own,
   such as `systemctl` stopping the scope, so its teardown is never a violation. The server stops
-  checking a task once its wrapper reports that the command ended. A client can send
-  `CMD_ENDED` while its command still runs. It then keeps its grant and booking until it
-  disconnects, like any connected task, but is no longer checked.
+  checking a task once its wrapper reports that the command ended, even if it reports early.
 - From 10 s after the grant, two things count as violations: a child outside that scope, and
   processes the server can't read. A violation seen on **two samples in a row** gets a process
   group killed, once: the child's own group, or failing that the group the wrapper reported.
@@ -81,11 +80,10 @@ reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after 
   then has `unscoped: true` and `scope_violation: true`.
 - Before the scope exists, `systemd-run` itself is the wrapper's child, outside any scope. So a
   `systemd-run` still waiting on the user bus 10 s after the grant is killed: it fails closed.
-- The server never counts itself among a task's processes (a wrapper that started the server
-  keeps it as a child), and never signals its own process group.
 
 **Ended unconfirmed:** a task that ran and ended without any sample seeing it in its scope has
-`scope_unconfirmed: true` on its `task` event. That happens to a command shorter than a sample, or one that was killed.
+`scope_unconfirmed: true` on its `task` event. That happens to a command shorter than a sample,
+or one that was killed.
 
 Limits:
 

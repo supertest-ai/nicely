@@ -557,7 +557,8 @@ pub fn supervised() -> bool {
 /// Whether the server holds every task to a systemd scope, refusing a task that won't run in
 /// one: NICELY_REQUIRE_SCOPE when set, else the server's own `config.toml`, else off. It is the
 /// server's setting, not the wrapper's, since every wrapper hands off to the server's binary. A
-/// safety setting fails closed: a value that isn't clearly on or off is an error, never "off".
+/// value that isn't clearly on or off is an error, never "off"; a `config.toml` the server
+/// can't read at all leaves it off, with the warning every other key gets.
 pub fn require_scope() -> Result<bool, String> {
     require_scope_from(std::env::var_os("NICELY_REQUIRE_SCOPE"), || {
         file_require_scope(&path())
@@ -588,7 +589,9 @@ fn file_require_scope(p: &Path) -> Result<Option<bool>, String> {
     match read_toml::<toml::Table>(p) {
         Ok(t) => require_scope_value(t.get("require_scope")).map_err(named),
         Err(e) if std::fs::read_to_string(p).is_ok_and(|s| s.contains("require_scope")) => {
-            Err(named(e))
+            Err(named(format!(
+                "names require_scope but doesn't parse, so it can't be read: {e}"
+            )))
         }
         Err(_) => Ok(None),
     }
