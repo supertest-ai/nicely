@@ -4,6 +4,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::engine::types::UserId;
 
@@ -237,16 +238,67 @@ mod tests {
         assert!(validate(file, Some(me), Some(pid), &format!("nicely_{pid}.slice")).is_err());
     }
 
+    /// A handle on `dir` whose kill file is `dir/cgroup.kill`, so a test can see what was written.
+    fn handle_on(dir: &Path) -> KillHandle {
+        std::fs::create_dir_all(dir).unwrap();
+        let kill = std::fs::File::create(dir.join("cgroup.kill")).unwrap();
+        KillHandle {
+            kill: OwnedFd::from(kill),
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    fn killed(dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join("cgroup.kill")).unwrap_or_default() == "1"
+    }
+
     #[test]
     fn an_empty_or_vanished_cgroup_needs_no_kill() {
         let dir = tempfile::tempdir().unwrap();
-        let handle = |d: &Path| KillHandle {
-            kill: OwnedFd::from(tempfile::tempfile().unwrap()),
-            dir: d.to_path_buf(),
-        };
+        let empty = dir.path().join("empty");
+        let gone = dir.path().join("gone");
+        let empty_handle = handle_on(&empty);
+        std::fs::write(empty.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        let gone_handle = handle_on(&gone);
+        // Returns at once: neither waits on, or kills, a slice that has nothing in it.
+        kill_and_wait(empty_handle, |e| panic!("{e}"));
+        kill_and_wait(gone_handle, |e| panic!("{e}"));
+        assert!(!killed(&empty) && !killed(&gone));
+    }
+
+    #[test]
+    fn a_populated_slice_is_killed_and_waited_on_until_it_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice = dir.path().to_path_buf();
+        let handle = handle_on(&slice);
+        std::fs::write(slice.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let t = std::thread::spawn(move || kill_and_wait(handle, |e| panic!("{e}")));
+        while !killed(dir.path()) {
+            std::thread::yield_now();
+        }
+        assert!(!t.is_finished(), "returned while the slice was still populated");
         std::fs::write(dir.path().join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
-        // Returns at once: neither waits on a slice that has nothing to kill.
-        kill_and_wait(handle(dir.path()));
-        kill_and_wait(handle(&dir.path().join("gone")));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_cgroup_is_reported_and_retried_rather_than_taken_as_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice = dir.path().to_path_buf();
+        let handle = handle_on(&slice);
+        // A directory in place of the events file: open works, reading fails (EISDIR).
+        std::fs::create_dir(slice.join("cgroup.events")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            kill_and_wait(handle, |e| {
+                let _ = tx.send(e.to_string());
+            })
+        });
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("a read error was taken as an empty slice");
+        assert!(!t.is_finished(), "gave up on a slice it could not read");
+        std::fs::remove_dir(dir.path().join("cgroup.events")).unwrap();
+        std::fs::write(dir.path().join("cgroup.events"), "populated 0\n").unwrap();
+        t.join().unwrap();
     }
 }
