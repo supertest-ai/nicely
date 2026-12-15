@@ -24,8 +24,6 @@ pub fn utc_date_str(wall_ms: u64) -> String {
 /// Append-only input segments cut between scheduler batches.
 pub struct InputLogWriter {
     dir: PathBuf,
-    /// Mode of new segments: `0640` for a system server's group (ADR 0002 §7), else `0600`.
-    file_mode: u32,
     instance_id: String,
     active: Option<(File, PathBuf)>,
     segment_start_ms: u64,
@@ -36,11 +34,10 @@ pub struct InputLogWriter {
 }
 
 impl InputLogWriter {
-    pub fn new(dir: &Path, file_mode: u32, instance_id: String) -> Self {
+    pub fn new(dir: &Path, instance_id: String) -> Self {
         prune_old_inputs(dir, None, &instance_id);
         Self {
             dir: dir.to_path_buf(),
-            file_mode,
             instance_id,
             active: None,
             segment_start_ms: 0,
@@ -106,7 +103,7 @@ impl InputLogWriter {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(self.file_mode)
+            .mode(0o600)
             .open(&pending)?;
         let publish = file
             .write_all(&header)
@@ -219,7 +216,7 @@ mod tests {
             start_wall_ms: 1_700_000_000_000,
             config: cfg,
         };
-        let mut writer = InputLogWriter::new(&dir, 0o600, "test-1".into());
+        let mut writer = InputLogWriter::new(&dir, "test-1".into());
         let mut packets = vec![
             WirePacket {
                 seq: 1,
@@ -391,7 +388,7 @@ mod tests {
                 user: None,
             },
         };
-        let mut writer = InputLogWriter::new(dir.path(), 0o600, "test-gz".into());
+        let mut writer = InputLogWriter::new(dir.path(), "test-gz".into());
         writer.record_batch(&EngineState::from_header(&header), &[opened]);
         let closed = writer.active.take().unwrap().1;
         drop(writer);

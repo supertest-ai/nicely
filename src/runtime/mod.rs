@@ -150,7 +150,7 @@ pub(crate) fn serve(
     let start_mono = Instant::now();
     let start_wall = now_wall_ms();
     let instance_id = format!("{}-{start_wall}", std::process::id());
-    let mut input_log = InputLogWriter::new(&state_dir, 0o600, instance_id);
+    let mut input_log = InputLogWriter::new(&state_dir, instance_id);
 
     let (tx, rx) = mpsc::channel::<RuntimeMsg>();
 
