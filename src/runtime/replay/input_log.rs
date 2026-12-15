@@ -440,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_instances_old_segment_is_gzipped_and_a_live_ones_is_not() {
+    fn a_starting_server_gzips_a_dead_instances_old_segment_and_not_a_live_ones() {
         let dir = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let dead_pid = child.id();
@@ -458,10 +458,15 @@ mod tests {
         let dead = segment(dead_pid);
         let live = segment(std::process::id());
 
-        gzip_segments(&prune_old_inputs(dir.path(), None, "mine-1"));
+        let _writer = InputLogWriter::new(dir.path(), "mine-1".into());
+        let gz = PathBuf::from(format!("{}.gz", dead.display()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !gz.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
-            !dead.exists() && PathBuf::from(format!("{}.gz", dead.display())).exists(),
-            "an exited server's old segment is gzipped"
+            gz.exists() && !dead.exists(),
+            "a starting server gzips an exited server's old segment"
         );
         assert!(live.exists(), "a live server's segment stays plain");
     }
