@@ -185,6 +185,10 @@ pub struct TaskView {
     /// example in the Docker daemon), so wrapper CPU/memory figures are not the task's real use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmeasured: Option<bool>,
+    /// True for a top-level Linux task running without a systemd scope (no `systemd-run`, no user
+    /// bus, or `NICELY_CGROUP=0`): no cgroup holds it to its grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unscoped: Option<bool>,
     /// Running `--unmeasured` task (Linux, when the Docker daemon cgroup is observed): current
     /// positive delta (MB) of the daemon cgroup above the baseline taken when this task started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,6 +294,9 @@ pub struct HttpStatus {
     pub load1: f64,
     pub psi_cpu_pct: Option<f64>,
     pub active_threads: Vec<String>,
+    /// Running tasks marked `unscoped` (omitted when none).
+    #[serde(default, skip_serializing_if = "crate::pool::is_zero_usize")]
+    pub running_unscoped: usize,
     /// A supervisor owns the server (`nicely serve --supervised`).
     #[serde(default)]
     pub supervised: bool,

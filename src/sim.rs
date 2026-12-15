@@ -632,6 +632,7 @@ fn build_want_frame(run: usize, spec: &Spec, hist: &Histories) -> WantFrame {
         container_mem_mb: 0,
         container_mem_per_worker_mb: 0,
         unmeasured: false,
+        unscoped: false,
         arrived_ms: None,
     }
 }
@@ -1159,6 +1160,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                                 container_mem_mb: 0,
                                 container_mem_per_worker_mb: 0,
                                 unmeasured: false,
+                                unscoped: false,
                                 arrived_ms: None,
                             })),
                         },
@@ -1240,6 +1242,7 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
+                    unscoped: false,
                     arrived_ms: None,
                 })),
             },

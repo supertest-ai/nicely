@@ -46,6 +46,7 @@ fn want_frame(min: usize, max: usize, class: PriorityClass, peak_mc: Option<u64>
         container_mem_mb: 0,
         container_mem_per_worker_mb: 0,
         unmeasured: false,
+        unscoped: false,
         arrived_ms: None,
     }))
 }

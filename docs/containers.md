@@ -96,8 +96,8 @@ separate from `CMD`'s learned client memory:
 
 ### Linux task group and teardown
 
-On Linux, when `systemd-run` and `busctl` are on `PATH`, `NICELY_CGROUP` is not `0`, and the
-wrapper is top-level (not nested), `nicely` creates a transient systemd user slice
+On Linux, when `systemd-run` and `busctl` are on `PATH`, the systemd user bus is reachable,
+`NICELY_CGROUP` is not `0`, and the wrapper is top-level (not nested), `nicely` creates a transient systemd user slice
 `nicely_<wrapper_pid>.slice` and launches `CMD` in `nicely-<wrapper_pid>.scope` inside that slice
 (`<wrapper_pid>` comes from the server's host-PID grant, including for wrappers in a sandbox's PID
 namespace. If the grant lacks a host PID, the wrapper uses its local PID).
@@ -363,17 +363,20 @@ docker run -d $NICELY_CONTAINER_ARGS --label "client.run=$run_id" my-service
 
 ## Enforcement by platform
 
-Linux splits three ways. *Sliced* means `systemd-run` and `busctl` are present, `NICELY_CGROUP`
-is not `0`, and the task is top-level. nicely cannot tell rootless from rootful Docker, so a sliced
+Linux splits three ways. *Sliced* means `systemd-run` and `busctl` are present, the systemd user
+bus is reachable, `NICELY_CGROUP` is not `0`, and the task is top-level. A top-level task with no
+scope at all (`NICELY_CGROUP=0`, or no `systemd-run` or user bus) is *unscoped*: it still runs at
+its grant, warns once unless `NICELY_CGROUP=0` asked for it, and is marked `unscoped` in status
+and its record. nicely cannot tell rootless from rootful Docker, so a sliced
 task under rootful Docker still emits `--cgroup-parent` and no `--memory`.
 
-| Aspect | Linux, sliced, rootless Docker (systemd driver) | Linux, sliced, rootful Docker (systemd driver) | Linux, unsliced (`NICELY_CGROUP=0` or no `busctl`) | macOS (Docker VM) |
+| Aspect | Linux, sliced, rootless Docker (systemd driver) | Linux, sliced, rootful Docker (systemd driver) | Linux, unsliced (`NICELY_CGROUP=0`, no `busctl`, or unscoped) | macOS (Docker VM) |
 |---|---|---|---|---|
 | Host memory booking | `client(w) + C(w)` | `client(w) + C(w)` | `client(w) + C(w)` | `client(w)` only; default host budget stays `75%` of host RAM while no container task is booked and switches to `⌊75% × (host_RAM − V)⌋` while a container task is booked (see [macOS VM budget](#lazy-docker-vm-probe-and-vm-budget-macos)) |
 | VM container budget | None (host kernel) | None (host kernel) | None (host kernel) | `C(w)` booked against `75%` of VM `MemTotal` (lazy `docker info` probe); omitted when the VM is down or cold |
-| Client CPU cap | `CPUQuota = cpus * 100%` on the slice (unless `NICELY_CPU_LIMIT=none`; no `CPUWeight`) | Same as rootless: `CPUQuota` on the slice | `CPUQuota` on the scope when `NICELY_CGROUP` is not `0` and `systemd-run` is present (unless `NICELY_CPU_LIMIT=none`); none with `NICELY_CGROUP=0` | None |
+| Client CPU cap | `CPUQuota = cpus * 100%` on the slice (unless `NICELY_CPU_LIMIT=none`; no `CPUWeight`) | Same as rootless: `CPUQuota` on the slice | `CPUQuota` on the scope when `NICELY_CGROUP` is not `0` and `systemd-run` and the user bus are present (unless `NICELY_CPU_LIMIT=none`); none when unscoped | None |
 | Container CPU cap | Shares the slice `CPUQuota` with `CMD` (cgroup v2 hierarchical `cpu.max`) | None (measured, not limited): rootful `dockerd` places containers in an unlimited root-level twin `/sys/fs/cgroup/nicely_<pid>.slice` | None (no `--cpus` emitted) | None (no `--cpus` emitted) |
-| Client memory cap | Slice `MemoryMax = cap_mb(asked_client + C(w))`, `MemorySwapMax = 0` when **any** of `--mem`, `--mem-per-worker`, `--container-mem`, or `--container-mem-per-worker` is declared (bounded by the ancestor cgroup ceiling); none if no memory flag is declared | Same as rootless: slice `MemoryMax` on `CMD` | Scope `MemoryMax` (no `busctl`, `systemd-run` present) or the 200 ms watchdog (`NICELY_CGROUP=0`) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared (bounded by the ceiling) | 200 ms watchdog (`phys_footprint`) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared |
+| Client memory cap | Slice `MemoryMax = cap_mb(asked_client + C(w))`, `MemorySwapMax = 0` when **any** of `--mem`, `--mem-per-worker`, `--container-mem`, or `--container-mem-per-worker` is declared (bounded by the ancestor cgroup ceiling); none if no memory flag is declared | Same as rootless: slice `MemoryMax` on `CMD` | Scope `MemoryMax` (no `busctl`, `systemd-run` present) or the 200 ms watchdog (unscoped) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared (bounded by the ceiling) | 200 ms watchdog (`phys_footprint`) at `cap_mb(asked_client)`, only when `--mem` or `--mem-per-worker` is declared |
 | Container memory cap | Shares the slice `MemoryMax` + `MemorySwapMax = 0` with `CMD` | None (measured, not limited): `$NICELY_CONTAINER_ARGS` carries `--cgroup-parent`, not `--memory`, and the root-level twin has no `MemoryMax`. Set `NICELY_CGROUP=0` to get per-container `--memory` instead | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (`cap_mb(C(w))` if container memory is declared, else `cap_mb(asked_client)`, bounded by the ceiling) | Per-container `--memory=<cap>m --memory-swap=<cap>m` via `$NICELY_CONTAINER_ARGS` (same figure). Each container gets that cap individually, not as a shared group cap |
 | Container measurement | Included in slice `memory.peak`, `cpu.stat`, `memory.pressure`, and event `peak_mb`; when container memory is declared, history records `CMD`'s scope peak (`client_only`) plus telemetry-only [`cmb=`](how-it-works.md#memory-learning) | Measured through the root-level slice `/sys/fs/cgroup/nicely_<pid>.slice` (`≥ 0.9.3`): `nicely` takes `max(own memory.current + twin memory.current, own memory.peak)` per sample (keeping the run maximum) and adds the root-level slice's `cpu.stat` to the task's CPU time and governed CPU share, skipping any pre-existing scopes on a recycled PID. Events record `container_cgroup: "rootful-twin"` and history records `cg=rootful-twin`; when container memory is declared, history records `CMD`'s scope peak (`client_only`) plus [`cmb=`](how-it-works.md#memory-learning) | Not measured (book containers with `--container-mem*`; use `--unmeasured` only if container memory is not declared and containers do the real work; telemetry-only [`dmb=`/`danon=`/`dsh=`](how-it-works.md#memory-learning)) | Not measured inside the VM (client tree only; `cmb=`, `dmb=`, `danon=`, `dsh=` omitted) |
 | Container cleanup on exit / wrapper `SIGKILL` | Killed via `cgroup.kill` and stopped via `systemctl --user stop` | Not stopped by `nicely` (system slice requires root; containers keep running past the task if `CMD` leaves them). On exit with processes still in the twin, prints a one-line warning naming remaining container ID(s) and sets `container_left_running: true` on the `task` event | Not stopped by `nicely` | Not stopped by `nicely` |

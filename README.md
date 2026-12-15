@@ -296,17 +296,18 @@ When governing is on:
    the machine pool, so nesting cannot deadlock.
 3. **Jobserver leases** (`nicely run -n N -- CMD`) share the same unified server queue and millicore
    pool when run at top level, or create a private jobserver FIFO inside a live governed task.
-4. **Enforcement** keeps each task inside its grant: on Linux, each top-level task runs in a systemd
-   user slice of its own (`CPUQuota`, and `MemoryMax` with swap off for a task that declared
-   memory; history only sizes the charge of one that didn't). Scripts that start containers should
-   pass `$NICELY_CONTAINER_ARGS` unquoted (`docker run $NICELY_CONTAINER_ARGS …`); what it limits
-   on each OS is in [the reference](docs/reference.md). On macOS, a 200 ms watchdog enforces
-   the same memory cap (`max(⌊1.5·grant⌋, grant + 256)` MB), likewise only on declared memory. If a wrapper dies unexpectedly, the server reclaims its
-   grant when the socket closes and stops the task's process group (except when the task shares
-   its caller's terminal foreground group; see
-   [how it works](docs/how-it-works.md#1-enforcement-and-crash-recovery)). On Linux the server also kills
-   and stops the task's slice immediately, and `nicely serve` sweeps any stale slices at server
-   start. When
+4. **Enforcement.** With a systemd user manager, each top-level Linux task runs in its own slice
+   with `CPUQuota` and, for declared memory, `MemoryMax` with swap off. When the user manager is
+   unavailable, the task still runs and prints a warning. The server marks the task `unscoped`
+   in status and its event record. `NICELY_CGROUP=0` also runs unscoped and skips the warning. These
+   tasks have no CPU cap. A 200 ms watchdog enforces the declared client memory cap
+   (`max(⌊1.5·grant⌋, grant + 256)` MB), as on macOS. Scripts that start containers should pass
+   `$NICELY_CONTAINER_ARGS` unquoted (`docker run $NICELY_CONTAINER_ARGS …`). The
+   [reference](docs/reference.md) describes what it limits on each OS. If a wrapper dies
+   unexpectedly, the server reclaims its grant when the socket closes and stops the task's process
+   group (except when the task shares its caller's terminal foreground group). On Linux the
+   server also kills and stops any task slice immediately, and `nicely serve` sweeps stale slices
+   at start. See [how it works](docs/how-it-works.md#1-enforcement-and-crash-recovery). When
    the server itself runs under a Linux cgroup v2 `MemoryMax` (such as a user slice ceiling),
    `nicely` derives its default memory budget from that ceiling and caps available memory by the
    ceiling's non-reclaimable headroom. Tasks declaring `--container-mem` /

@@ -406,6 +406,11 @@ pub struct TaskRecord {
     pub est_mem_mb: Option<usize>,
     #[serde(default)]
     pub enforce: Option<String>,
+    /// True when a top-level Linux task ran without a systemd scope (no `systemd-run`, no user
+    /// bus, or `NICELY_CGROUP=0`), so no cgroup held it to its grant. Omitted otherwise. Stays
+    /// local (not shipped by OTel).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unscoped: bool,
     #[serde(default)]
     pub ran: bool,
     #[serde(default)]
@@ -635,6 +640,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         est_ms: t.want.est_ms,
         est_mem_mb: t.want.hist_mb,
         enforce: t.want.enforce.clone(),
+        unscoped: t.want.unscoped,
         ran: t.grant.is_some(),
         width: t.grant.map(|g| g.cpus),
         mem_mb: t.grant.map(|g| g.mem),
@@ -899,6 +905,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
             cores_now,
             cores_peak,
             unmeasured,
+            unscoped: t.want.unscoped.then_some(true),
             daemon_current_mb,
             daemon_peak_mb,
             daemon_anon_current_mb,
@@ -1103,6 +1110,11 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         mem_pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         running,
+        running_unscoped: w
+            .tasks
+            .values()
+            .filter(|t| t.grant.is_some() && t.want.unscoped)
+            .count(),
         queued,
         queue_oldest_age_s: oldest_wait_ms as f64 / 1000.0,
         load1: finite(w.machine.load1),
@@ -1757,6 +1769,7 @@ mod tests {
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,
+                unscoped: false,
                 arrived_ms: None,
             },
             arrival_mono_ms,
@@ -2325,6 +2338,7 @@ mod tests {
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
+                    unscoped: false,
                     arrived_ms: None,
                 })),
             },
@@ -2519,6 +2533,7 @@ mod tests {
                         container_mem_mb: 0,
                         container_mem_per_worker_mb: 0,
                         unmeasured,
+                        unscoped: false,
                         arrived_ms: None,
                     })),
                 },
