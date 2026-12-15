@@ -442,7 +442,11 @@ fn request(n: usize, class: &str) -> (UnixStream, usize, String) {
         return (s, g, path);
     }
     eprintln!("nicely: server refused: {}", line.trim());
-    exit(70)
+    exit(if line.starts_with("ERR unavailable ") {
+        69
+    } else {
+        70
+    })
 }
 
 /// Creates a private jobserver FIFO at `path`, pre-filled with `tokens` bytes.

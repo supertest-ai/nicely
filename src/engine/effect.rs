@@ -1406,6 +1406,16 @@ pub fn project_effects(
         });
     }
 
+    for (conn, message) in &commit.refused_leases {
+        effects.push(Effect::Send {
+            conn: *conn,
+            frame: ServerFrame::RefuseUnavailable {
+                message: message.clone(),
+            },
+        });
+        effects.push(Effect::Close { conn: *conn });
+    }
+
     // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).
     for gt in &commit.granted_tasks {
         effects.push(Effect::Send {

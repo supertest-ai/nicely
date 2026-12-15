@@ -135,6 +135,7 @@ pub struct SchedulePlan {
     pub head: Option<HeadView>,
     pub routed_takes: Vec<RoutedTakeAction>,
     pub task_refusals: Vec<(TaskId, String)>,
+    pub lease_refusals: Vec<(LeaseId, String)>,
     pub task_admits: Vec<PlannedTaskAdmit>,
     pub lease_admits: Vec<PlannedLeaseAdmit>,
     pub takes: Vec<PlannedTake>,
@@ -160,6 +161,7 @@ pub struct GrantedTask {
 pub struct CommitDelta {
     pub granted_tasks: Vec<GrantedTask>,
     pub refused_tasks: Vec<(ConnId, String, TaskState)>,
+    pub refused_leases: Vec<(ConnId, String)>,
     pub make_fifos: Vec<(OpId, LeaseId, usize)>,
     pub take_tokens: Vec<(OpId, LeaseId, usize)>,
     pub put_tokens: Vec<(OpId, LeaseId, usize)>,
@@ -1115,6 +1117,19 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             ));
             continue;
         }
+        // Only top-level leases queue here; one inside a task lives in that task's scope.
+        if let QueueId::Lease(lid) = q
+            && w.config.require_scope
+        {
+            plan.lease_refusals.push((
+                lid,
+                format!(
+                    "{}: this jobserver lease is not inside a scoped task",
+                    crate::engine::wire::SCOPE_REQUIRED
+                ),
+            ));
+            continue;
+        }
         if let QueueId::Task(tid) = q
             && let Some(ceiling) = w.machine.mem_ceiling_mb.filter(|&c| c > 0)
         {
@@ -1668,6 +1683,17 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             t.wait.charge(reason, now);
             let conn = t.conn;
             cdelta.refused_tasks.push((conn, message.clone(), t));
+        }
+    }
+    // A refused lease is still waiting: it holds no tokens, FIFO or charge.
+    for (lid, message) in &plan.lease_refusals {
+        if let Some(l) = w.leases.remove(lid) {
+            for other in w.tasks.values_mut() {
+                if other.past_head == Some(QueueId::Lease(*lid)) {
+                    other.past_head = None;
+                }
+            }
+            cdelta.refused_leases.push((l.conn, message.clone()));
         }
     }
 
