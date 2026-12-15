@@ -357,8 +357,6 @@ fn shutdown_if_idle_releases_status_http_port_before_bye() {
 
 #[test]
 fn http_status_reports_container_budget_only_after_first_container_mem_task() {
-    use std::os::unix::fs::PermissionsExt;
-
     // Off: container_* fields omitted.
     let plain = Env::new("cbudget-off", &[]);
     let off = get_status(plain.addr);
@@ -371,15 +369,35 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     let script_dir = tempfile::tempdir().unwrap();
     let probe_marker = script_dir.path().join("probe-ran");
     let fake_docker = script_dir.path().join("fake-docker");
+    let source = script_dir.path().join("fake-docker.sh");
     fs::write(
-        &fake_docker,
+        &source,
         format!(
-            "#!/bin/sh\ntouch \"{}\"\necho \"8589934592 linux\"\n",
+            "#!/bin/sh\n[ -n \"$FAKE_DOCKER_WARM\" ] && exit 0\ntouch \"{}\"\necho \"8589934592 linux\"\n",
             probe_marker.display()
         ),
     )
     .unwrap();
-    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+    // Installed by another process: an exec of a file this process wrote could find a write
+    // descriptor that another test's forked child inherited still open (ETXTBSY, Linux).
+    assert!(
+        Command::new("install")
+            .args(["-m", "755"])
+            .arg(&source)
+            .arg(&fake_docker)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // macOS assesses a new executable on its first exec, one at a time across the host, which
+    // under load takes tens of seconds. Pay it now, untimed; the warm run touches nothing.
+    assert!(
+        Command::new(&fake_docker)
+            .env("FAKE_DOCKER_WARM", "1")
+            .status()
+            .unwrap()
+            .success()
+    );
 
     let dir = PathBuf::from("/tmp").join(format!("nh-cbudget-on-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
