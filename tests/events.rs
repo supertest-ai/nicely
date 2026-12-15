@@ -17,6 +17,25 @@ struct Env {
     server: Child,
 }
 
+/// `nicely serve ARGS` in `dir`, and the only way this file starts a server. Only what a test
+/// sets reaches it: never the host's environment (NICELY_REQUIRE_SCOPE, NICELY_SOCK), its config
+/// or /etc/nicely. A test overrides what it needs after.
+fn serve_cmd(dir: &std::path::Path, args: &[&str]) -> Command {
+    let mut c = Command::new(NICELY);
+    c.arg("serve")
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("NICELY_TEST_SYSTEM_CONFIG", dir.join("no-system-config"))
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_STATE_HOME", dir)
+        .env("NICELY_TEST_MACHINE", MACHINE);
+    c
+}
+
 impl Env {
     fn new(tag: &str, serve_args: &[&str]) -> Env {
         Self::new_with_env(tag, serve_args, &[])
@@ -26,19 +45,8 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("ne-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let mut cmd = Command::new(NICELY);
-        // Only what a test sets: never the host's NICELY_REQUIRE_SCOPE, its config or /etc/nicely.
-        cmd.args(["serve", "--no-feedback"])
-            .args(serve_args)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &dir)
-            .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("NICELY_TEST_SYSTEM_CONFIG", dir.join("no-system-config"))
-            .env("NICELY_SOCK", dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &dir)
-            .env("XDG_STATE_HOME", &dir)
-            .env("NICELY_TEST_MACHINE", MACHINE)
+        let mut cmd = serve_cmd(&dir, &["--no-feedback"]);
+        cmd.args(serve_args)
             .stderr(fs::File::create(dir.join("server.stderr")).unwrap());
         for (k, v) in extra_env {
             cmd.env(k, v);
@@ -2442,30 +2450,31 @@ fn require_scope_in_the_system_config_is_honoured_and_a_broken_one_stops_the_ser
     fs::create_dir_all(&dir).unwrap();
     let sys = dir.join("system.toml");
     let sock = dir.join("s");
-    let cmd = |args: &[&str]| {
-        let mut c = Command::new(NICELY);
-        c.args(args)
-            .env("NICELY_TEST_SYSTEM_CONFIG", &sys)
-            .env("XDG_RUNTIME_DIR", &dir)
-            .env("XDG_STATE_HOME", &dir)
-            .env("XDG_CONFIG_HOME", "/nonexistent")
-            .env("NICELY_TEST_MACHINE", MACHINE)
-            .env_remove("NICELY_REQUIRE_SCOPE")
+    // System mode: the system config names the socket.
+    let serve = || {
+        let mut c = serve_cmd(&dir, &["--no-feedback", "--pool", "2", "--supervised"]);
+        c.env("NICELY_TEST_SYSTEM_CONFIG", &sys)
             .env_remove("NICELY_SOCK")
-            .env_remove("NICELY_SUPERVISED")
-            .env_remove("NICELY_PARENT")
             .stderr(std::process::Stdio::piped());
         c
     };
-    let serve = ["serve", "--no-feedback", "--pool", "2", "--supervised"];
     fs::write(
         &sys,
         format!("socket = \"{}\"\nrequire_scope = true\n", sock.display()),
     )
     .unwrap();
-    let mut server = cmd(&serve).spawn().unwrap();
+    let mut server = serve().spawn().unwrap();
     until(10, "the server listens", || sock.exists());
-    let out = cmd(&["status", "--json"]).output().unwrap();
+    let out = Command::new(NICELY)
+        .args(["status", "--json"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NICELY_TEST_SYSTEM_CONFIG", &sys)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env("XDG_STATE_HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .output()
+        .unwrap();
     let _ = server.kill();
     let _ = server.wait();
     let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
@@ -2477,7 +2486,7 @@ fn require_scope_in_the_system_config_is_honoured_and_a_broken_one_stops_the_ser
         format!("socket = \"{}\"\nrequire_scope = tru\n", sock.display()),
     )
     .unwrap();
-    let out = cmd(&serve).output().unwrap();
+    let out = serve().output().unwrap();
     assert_eq!(out.status.code(), Some(64), "{out:?}");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("system.toml"),
@@ -2493,16 +2502,8 @@ fn check_config_runs_the_servers_config_checks_and_starts_nothing() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("cfg/nicely")).unwrap();
     let check = |env: &[(&str, &str)]| {
-        let mut c = Command::new(NICELY);
-        c.args(["serve", "--supervised", "--check-config"])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("NICELY_SOCK", dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &dir)
-            .env("XDG_STATE_HOME", &dir)
-            .env("XDG_CONFIG_HOME", dir.join("cfg"))
-            .env("NICELY_TEST_SYSTEM_CONFIG", dir.join("no-system-config"))
-            .env("NICELY_TEST_MACHINE", MACHINE);
+        let mut c = serve_cmd(&dir, &["--supervised", "--check-config"]);
+        c.env("XDG_CONFIG_HOME", dir.join("cfg"));
         for (k, v) in env {
             c.env(k, v);
         }
@@ -2526,6 +2527,29 @@ fn check_config_runs_the_servers_config_checks_and_starts_nothing() {
         Some(64),
         "an empty value is unclear too: {env:?}"
     );
+    // It agrees with `serve` on every check made before binding, not only the config files.
+    for args in [
+        &["--status-http", "0.0.0.0:9448"][..],
+        &["--no-feedback", "--baseline", "1"][..],
+        &["--pool", "0"][..],
+    ] {
+        let flagged = serve_cmd(&dir, &["--supervised", "--check-config"])
+            .args(args)
+            .env("XDG_CONFIG_HOME", dir.join("cfg"))
+            .output()
+            .unwrap();
+        let served = serve_cmd(&dir, &["--supervised"])
+            .args(args)
+            .env("XDG_CONFIG_HOME", dir.join("cfg"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            flagged.status.code(),
+            served.status.code(),
+            "{args:?}: {flagged:?}"
+        );
+        assert_ne!(flagged.status.code(), Some(0), "{args:?}");
+    }
     // Nothing listened, nothing was recorded.
     assert!(!dir.join("s").exists());
     assert!(!dir.join("nicely").exists());
@@ -2555,13 +2579,7 @@ fn require_scope_on_a_host_that_cannot_scope_refuses_every_task_and_says_why() {
 fn an_unclear_nicely_require_scope_stops_the_server_from_starting() {
     let dir = PathBuf::from("/tmp").join(format!("ne-rs-bad-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(NICELY)
-        .args(["serve", "--no-feedback", "--pool", "2"])
-        .env("NICELY_SOCK", dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &dir)
-        .env("XDG_STATE_HOME", &dir)
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("NICELY_TEST_MACHINE", MACHINE)
+    let out = serve_cmd(&dir, &["--no-feedback", "--pool", "2"])
         .env("NICELY_REQUIRE_SCOPE", "enabled")
         .output()
         .unwrap();
@@ -2577,17 +2595,11 @@ fn a_supervised_server_with_a_malformed_config_does_not_start() {
     fs::create_dir_all(dir.join("cfg/nicely")).unwrap();
     fs::write(dir.join("cfg/nicely/config.toml"), "require_scope = tru\n").unwrap();
     let serve = |supervised: bool| {
-        let mut c = Command::new(NICELY);
-        c.args(["serve", "--no-feedback", "--pool", "2"]);
+        let mut c = serve_cmd(&dir, &["--no-feedback", "--pool", "2"]);
         if supervised {
             c.arg("--supervised");
         }
-        c.env("NICELY_SOCK", dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &dir)
-            .env("XDG_STATE_HOME", &dir)
-            .env("XDG_CONFIG_HOME", dir.join("cfg"))
-            .env("NICELY_TEST_MACHINE", MACHINE)
-            .env_remove("NICELY_REQUIRE_SCOPE")
+        c.env("XDG_CONFIG_HOME", dir.join("cfg"))
             .stderr(std::process::Stdio::piped());
         c
     };
