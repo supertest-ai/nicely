@@ -83,14 +83,13 @@ impl Env {
         c
     }
 
-    /// Starts `nicely serve --supervised --pool 3` as the system unit would, and waits until it
-    /// answers on `sock`.
+    /// Starts `nicely serve --supervised --pool 3` as the system unit would, under a umask that
+    /// keeps everything from the group, and waits until it answers on `sock`.
     fn serve(&mut self, sock: &Path) {
-        let child = self
-            .nicely(Path::new(NICELY), &["serve", "--supervised", "--pool", "3"])
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut c = self.nicely(Path::new("sh"), &[]);
+        c.args(["-c", "umask 077; exec \"$0\" \"$@\"", NICELY])
+            .args(["serve", "--supervised", "--pool", "3"]);
+        let child = c.stderr(Stdio::null()).spawn().unwrap();
         self.servers.push(child);
         until("the server answers", || UnixStream::connect(sock).is_ok());
     }
@@ -250,14 +249,21 @@ fn in_system_mode_no_wrapper_or_ensure_starts_a_server_and_the_warning_names_the
 fn the_system_server_shares_its_runtime_directory_and_socket_with_its_group() {
     let mut e = Env::new("perm", true);
     fs::set_permissions(e.dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
+    // A wrapper's own runtime directory, which no server of its user makes private here.
+    let own = e.dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
+    fs::create_dir_all(&own).unwrap();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o775)).unwrap();
     e.serve(&e.sock());
     assert_eq!(mode(&e.dir.join("run")), 0o750);
-    assert_eq!(mode(&e.sock()), 0o660);
-    let id: serde_json::Value = serde_json::from_slice(
-        &fs::read(e.dir.join("run/nicely.sock.identity.json")).expect("identity beside the socket"),
-    )
-    .unwrap();
+    until("the socket is the group's", || mode(&e.sock()) == 0o660);
+    let identity = e.dir.join("run/nicely.sock.identity.json");
+    assert_eq!(mode(&identity), 0o640, "group-readable, whatever the umask");
+    let id: serde_json::Value =
+        serde_json::from_slice(&fs::read(&identity).expect("identity beside the socket")).unwrap();
     assert_eq!(id["sock"], e.sock().display().to_string());
+
+    assert_eq!(e.task().0, "3");
+    assert_eq!(mode(&own), 0o700, "the wrapper's own directory is private");
 }
 
 #[test]

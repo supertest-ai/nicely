@@ -51,6 +51,7 @@ use clap::Parser;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -685,7 +686,10 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
 
     // Nested wrappers subdivide this grant; their records go up the way this grant came down.
-    let _ = std::fs::create_dir_all(&dir);
+    // The directory is private: no other user's process may reach this grant (in system mode no
+    // server of ours makes it so).
+    let _ = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)));
     let _ = std::fs::remove_file(&sub);
     sweep_private_fifos(&sub);
     let nested_cmem_mb = cmem_host_mb.max(cmem_vm_mb);

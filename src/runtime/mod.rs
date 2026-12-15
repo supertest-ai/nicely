@@ -109,6 +109,11 @@ pub(crate) fn serve(
 ) -> Result<(), ServeError> {
     let _trace_file = trace_file::install();
 
+    if system {
+        // Whatever the service's umask: the identity beside the socket is group-readable and
+        // nothing the server writes is group-writable (ADR 0002 §3, §12).
+        unsafe { libc::umask(0o027) };
+    }
     std::fs::create_dir_all(&runtime_dir)?;
     // System mode (ADR 0002 §3): the service's group is the access list.
     let dir_mode = if system { 0o750 } else { 0o700 };
@@ -263,8 +268,14 @@ pub(crate) fn serve(
     // A successful connect must already have an identity for cross-version handoff.
     let identity = identity::mine(&sock, state.world.config.supervised)?;
     let door = match identity::write(&identity)
-        .and_then(|()| Door::bind(&sock, system.then_some(0o660)))
-    {
+        .and_then(|()| Door::bind(&sock))
+        .and_then(|door| {
+            if system {
+                // Until this, only the server's own user can connect: others retry.
+                std::fs::set_permissions(&sock, PermissionsExt::from_mode(0o660))?;
+            }
+            Ok(door)
+        }) {
         Ok(door) => door,
         Err(error) => {
             identity::remove_if_mine(&sock);
@@ -805,25 +816,9 @@ impl Drop for Live {
 }
 
 impl Door {
-    /// Listens on `sock`. With a `mode`, the socket gets it before it appears at `sock`, so no
-    /// client ever finds it with another.
-    pub(crate) fn bind(sock: &Path, mode: Option<u32>) -> io::Result<Arc<Door>> {
-        let err = |e: io::Error| io::Error::new(e.kind(), format!("bind {}: {e}", sock.display()));
-        let listener = match mode {
-            None => UnixListener::bind(sock).map_err(err)?,
-            Some(mode) => {
-                let tmp = PathBuf::from(format!("{}.{}.tmp", sock.display(), std::process::id()));
-                let _ = std::fs::remove_file(&tmp);
-                let listener = UnixListener::bind(&tmp).map_err(err)?;
-                let placed = std::fs::set_permissions(&tmp, PermissionsExt::from_mode(mode))
-                    .and_then(|()| std::fs::rename(&tmp, sock));
-                if let Err(e) = placed {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(err(e));
-                }
-                listener
-            }
-        };
+    pub(crate) fn bind(sock: &Path) -> io::Result<Arc<Door>> {
+        let listener = UnixListener::bind(sock)
+            .map_err(|e| io::Error::new(e.kind(), format!("bind {}: {e}", sock.display())))?;
         // Accepting polls first, so it never blocks while holding the gate.
         listener.set_nonblocking(true)?;
         Ok(Arc::new(Door {
