@@ -395,13 +395,17 @@ mod tests {
                 .unwrap();
         };
         age(&closed, 2 * 3600);
-        let fresh = dir.path().join("inputs-fresh.jsonl");
+        let fresh = dir.path().join("inputs-2026-01-01-test-gz-9.jsonl");
         std::fs::write(&fresh, "{}\n").unwrap();
+        // Another live server sharing the directory may still be writing its segment.
+        let other = dir.path().join("inputs-2026-01-01-other-1.jsonl");
+        std::fs::write(&other, "{}\n").unwrap();
+        age(&other, 2 * 3600);
         let ancient = dir.path().join("inputs-ancient.jsonl.gz");
         std::fs::write(&ancient, "").unwrap();
         age(&ancient, (INPUT_RETENTION_DAYS + 1) * 86_400);
 
-        gzip_segments(&prune_old_inputs(dir.path(), None));
+        gzip_segments(&prune_old_inputs(dir.path(), None, "test-gz"));
         assert!(
             !ancient.exists(),
             "gzipped segments past retention are pruned"
@@ -411,6 +415,7 @@ mod tests {
             gz.exists() && !closed.exists(),
             "a segment closed over an hour ago is gzipped"
         );
+        assert!(other.exists(), "another instance's segment stays plain");
         assert!(
             fresh.exists(),
             "a segment closed within the hour stays plain"
