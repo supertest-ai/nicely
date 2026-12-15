@@ -1,6 +1,6 @@
 # ADR 0002: one host-wide server for several Unix users
 
-Status: withdrawn in 0.11. System mode (§1) shipped opt-in and no host adopted it, so it was removed. The per-connection uid, user-scoped runs and slice kill handles stay.
+Status: withdrawn in 0.11, superseded by [ADR 0003](0003-shared-server-host-config.md). System mode (§1) shipped opt-in and no host adopted it, so it was removed. The per-connection uid, user-scoped runs and slice kill handles stay.
 
 ## Context
 
