@@ -2048,7 +2048,10 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
         let mut c = e.nicely(&[
             "--cpus", "1", "--key", "grace-ok", "--", "sh", "-c", &script,
         ]);
-        c.env("NICELY_TEST_STOP_GRACE_MS", "3000")
+        // Longer than this test's own bound on its stop-to-resume step (`wait_for_stopped`), so the
+        // resume always lands within grace, however slow the machine.
+        let grace = HANG_TIMEOUT * 3;
+        c.env("NICELY_TEST_STOP_GRACE_MS", grace.as_millis().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -2108,7 +2111,8 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
             "-c",
             &script,
         ]);
-        c.env("NICELY_TEST_STOP_GRACE_MS", "300")
+        let grace = Duration::from_millis(300);
+        c.env("NICELY_TEST_STOP_GRACE_MS", grace.as_millis().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(err_file));
@@ -2127,14 +2131,20 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
             .trim()
             .parse()
             .unwrap();
+        // No wait for the stopped state here: the wrapper may tear CMD down before a poll sees it.
+        let stopped_at = Instant::now();
         assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
-        wait_for_stopped(cmd_pid);
 
         let st = wait_bounded(
             &mut wrapper,
             None,
             Duration::from_secs(5),
             "sigstop held past grace",
+        );
+        assert!(
+            stopped_at.elapsed() >= grace,
+            "torn down {:?} after the stop, before the {grace:?} grace",
+            stopped_at.elapsed()
         );
         assert_eq!(
             st.code(),
