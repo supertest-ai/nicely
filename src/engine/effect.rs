@@ -382,6 +382,10 @@ pub struct TaskRecord {
     /// (omitted for older wrappers; stays local).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// Opaque `NICELY_TAGS` pairs (omitted when none). Stays local (not shipped by OTel); nothing
+    /// schedules, sizes or learns from them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
     #[serde(default)]
     pub thread: Option<String>,
     #[serde(default)]
@@ -608,6 +612,12 @@ pub fn normalize_nested_record(t_ms: u64, user: Option<UserId>, raw: RawNested) 
     {
         fields.remove("task_id");
     }
+    let tags = crate::engine::wire::tags_from_json(fields.get("tags"));
+    if tags.is_empty() {
+        fields.remove("tags");
+    } else {
+        fields.insert("tags".into(), serde_json::json!(tags));
+    }
     for &k in NESTED_NULL_FILL_KEYS {
         fields
             .entry(k.to_string())
@@ -643,6 +653,7 @@ pub fn build_task_record(w: &WorldState, t: &TaskState) -> TaskRecord {
         run: t.want.run.clone(),
         task: t.want.task.clone(),
         task_id: t.want.task_id.clone(),
+        tags: t.want.tags.clone(),
         thread: t.want.thread.clone(),
         group: t.want.group.clone(),
         class: t.want.class.as_str().to_string(),
@@ -1768,6 +1779,7 @@ mod tests {
                 wait_updates: false,
                 thread: thread.map(str::to_string),
                 task_id: None,
+                tags: Default::default(),
                 container_mem_mb: 0,
                 container_mem_per_worker_mb: 0,
                 unmeasured: false,
@@ -2340,6 +2352,7 @@ mod tests {
                     wait_updates: false,
                     thread: None,
                     task_id: None,
+                    tags: Default::default(),
                     container_mem_mb: 0,
                     container_mem_per_worker_mb: 0,
                     unmeasured: false,
@@ -2536,6 +2549,7 @@ mod tests {
                         wait_updates: false,
                         thread: None,
                         task_id: None,
+                        tags: Default::default(),
                         container_mem_mb: 0,
                         container_mem_per_worker_mb: 0,
                         unmeasured,

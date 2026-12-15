@@ -1,6 +1,8 @@
 //! Layer 0 — Edge / Wire packets.
 //! Every external byte or OS observation is parsed once into strongly typed `WirePacket`s.
 //! Only `WirePacket` crosses the dispatcher FIFO and gets logged to `inputs-*.jsonl`.
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::engine::types::{
@@ -172,6 +174,10 @@ pub struct WantFrame {
     /// and `--label=nicely.task=<id>`), `None` when omitted by an older wrapper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// Opaque `NICELY_TAGS` pairs from the additive `tags=` wire key (empty when absent or
+    /// invalid). Recorded on the task event only: nothing schedules, sizes or learns from them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
     pub pid: Option<i32>,
     pub enforce: Option<String>,
     pub hist_mb: Option<usize>,
@@ -477,6 +483,56 @@ pub fn is_valid_task_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Parses `NICELY_TAGS` (`k1=v1,k2=v2`): unique keys of 1-32 `[a-z0-9_.-]`, values of 0-128
+/// printable ASCII without a comma, at most 16 pairs and 1 KiB in all. Empty means no tags.
+pub fn parse_tags(s: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut tags = BTreeMap::new();
+    if s.is_empty() {
+        return Ok(tags);
+    }
+    if s.len() > 1024 {
+        return Err(format!("{} bytes is over 1024", s.len()));
+    }
+    for pair in s.split(',') {
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("{pair:?} is not k=v"))?;
+        if k.is_empty()
+            || k.len() > 32
+            || !k
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+        {
+            return Err(format!("key {k:?} is not 1-32 of [a-z0-9_.-]"));
+        }
+        if v.len() > 128 || !v.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+            return Err(format!("value of {k:?} is not 0-128 printable ASCII"));
+        }
+        if tags.insert(k.to_string(), v.to_string()).is_some() {
+            return Err(format!("key {k:?} repeats"));
+        }
+    }
+    if tags.len() > 16 {
+        return Err(format!("{} pairs is over 16", tags.len()));
+    }
+    Ok(tags)
+}
+
+/// Tags read back from a record (a nested line or the event log), kept only if `parse_tags`
+/// would have accepted them.
+pub fn tags_from_json(v: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    let Some(map) =
+        v.and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+    else {
+        return BTreeMap::new();
+    };
+    let joined: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    parse_tags(&joined.join(","))
+        .ok()
+        .filter(|t| *t == map)
+        .unwrap_or_default()
+}
+
 /// Decodes `%XX`-encoded values used on `WANT` lines.
 pub fn dec_wire(s: &str) -> String {
     let b = s.as_bytes();
@@ -542,6 +598,7 @@ pub fn parse_client_line(
             let mut run = String::new();
             let mut thread = None;
             let mut task_id = None;
+            let mut tags = BTreeMap::new();
             let mut pid = None;
             let mut enforce = None;
             let mut hist_mb = None;
@@ -563,6 +620,7 @@ pub fn parse_client_line(
                     "run" => run = dec_wire(v),
                     "thread" => thread = Some(dec_wire(v)),
                     "task_id" => task_id = is_valid_task_id(v).then(|| v.to_string()),
+                    "tags" => tags = parse_tags(&dec_wire(v)).unwrap_or_default(),
                     "pid" => pid = v.parse().ok(),
                     "enforce" => enforce = Some(dec_wire(v)),
                     "hist" => hist_mb = v.parse().ok(),
@@ -614,6 +672,7 @@ pub fn parse_client_line(
                         run,
                         thread,
                         task_id,
+                        tags,
                         pid,
                         enforce,
                         hist_mb,
@@ -1099,5 +1158,60 @@ mod tests {
         ] {
             assert_eq!(parse_client_line(bad, 1, dummy_obs), ClientFrame::Unknown);
         }
+    }
+
+    #[test]
+    fn tags_parse_within_their_limits_and_reject_everything_else() {
+        let ok = parse_tags("job=123,pr=45,wf.name=CI build 100%=ok,empty=").unwrap();
+        assert_eq!(
+            ok.iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("empty", ""),
+                ("job", "123"),
+                ("pr", "45"),
+                ("wf.name", "CI build 100%=ok")
+            ]
+        );
+        assert!(parse_tags("").unwrap().is_empty());
+
+        let k32 = "k".repeat(32);
+        let v128 = "v".repeat(128);
+        assert!(parse_tags(&format!("{k32}={v128}")).is_ok());
+        let sixteen: Vec<String> = (0..16).map(|i| format!("k{i}=v")).collect();
+        assert!(parse_tags(&sixteen.join(",")).is_ok());
+
+        let seventeen: Vec<String> = (0..17).map(|i| format!("k{i}=v")).collect();
+        let too_long: Vec<String> = (0..9).map(|i| format!("k{i}={v128}")).collect();
+        for bad in [
+            "Job=1".to_string(),
+            "a=1,a=2".into(),
+            "novalue".into(),
+            "=v".into(),
+            "a=1,".into(),
+            "a b=1".into(),
+            "k=x\u{1}y".into(),
+            "k=caf\u{e9}".into(),
+            format!("{k32}k=v"),
+            format!("k={v128}v"),
+            seventeen.join(","),
+            too_long.join(","),
+        ] {
+            assert!(parse_tags(&bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn want_tags_are_additive_and_invalid_ones_are_dropped() {
+        let parse = |line: &str| match parse_client_line(line, 1, dummy_obs) {
+            ClientFrame::Want(w) => w.tags,
+            other => panic!("{other:?}"),
+        };
+        let tags = parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci tags=job=1,wf=CI%20build proto=1");
+        assert_eq!(tags.get("wf").map(String::as_str), Some("CI build"));
+        assert_eq!(tags.get("job").map(String::as_str), Some("1"));
+        assert!(parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci proto=1").is_empty());
+        assert!(parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci tags=BAD=1 proto=1").is_empty());
     }
 }

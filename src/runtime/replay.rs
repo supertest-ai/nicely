@@ -600,6 +600,7 @@ pub fn convert_events_jsonl_to_trace(
                             .and_then(|x| x.as_str())
                             .filter(|s| crate::engine::wire::is_valid_task_id(s))
                             .map(str::to_string),
+                        tags: crate::engine::wire::tags_from_json(ev.v.get("tags")),
                         pid: None,
                         enforce: ev
                             .v
@@ -917,6 +918,7 @@ mod tests {
                         run: "r1".into(),
                         thread: None,
                         task_id: None,
+                        tags: Default::default(),
                         pid: None,
                         enforce: None,
                         hist_mb: None,
@@ -1481,5 +1483,57 @@ mod tests {
             run_checked_replay(EngineState::from_header(&header), &packets, true, &truth);
         assert!(report.deterministic);
         assert!(report.invariant_violations.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn events_replay_keeps_tags_and_an_old_log_without_tags_still_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let ev_path = dir.path().join("events-tags.jsonl");
+        let base = |task: &str, t: u64| {
+            serde_json::json!({
+                "t": t, "kind": "task",
+                "run": "r", "task": task, "group": task, "class": "gate",
+                "cpus_min": 1, "cpus_max": 1, "mem_per_worker_mb": 0, "mem_fixed_mb": 0,
+                "width": 1, "wait_ms": 0, "duration_ms": 1_000, "start_ms": t - 1_000,
+                "est_ms": 1_000, "cpu_ms": 500, "exit": 0, "peak_mb": 100
+            })
+        };
+        let old = base("old", 1_700_000_005_000);
+        let mut tagged = base("tagged", 1_700_000_007_000);
+        tagged["tags"] = serde_json::json!({"job": "7", "pr": "12"});
+        let mut bad = base("bad", 1_700_000_009_000);
+        bad["tags"] = serde_json::json!({"BAD KEY": "x"});
+        std::fs::write(
+            &ev_path,
+            [old, tagged, bad]
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+
+        let (_, packets, _) = convert_events_jsonl_to_trace(&ev_path, None).unwrap();
+        let tags: Vec<(String, Vec<(String, String)>)> = packets
+            .iter()
+            .filter_map(|p| match &p.kind {
+                WireKind::Frame {
+                    frame: ClientFrame::Want(w),
+                    ..
+                } => Some((
+                    w.task.clone(),
+                    w.tags.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let kv = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            tags,
+            vec![
+                ("old".into(), vec![]),
+                ("tagged".into(), vec![kv("job", "7"), kv("pr", "12")]),
+                ("bad".into(), vec![]),
+            ]
+        );
     }
 }
