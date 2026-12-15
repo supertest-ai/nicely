@@ -45,8 +45,8 @@ until it exits:
   exits the wrapper stops the user slice (and everything in it). If the wrapper disconnects
   uncleanly (for example `SIGKILL`), the server kills and stops that task's user slice immediately
   without waiting for a server restart; `nicely serve` also sweeps any stale slices whose wrapper is
-  gone at server start (only its own user's: see
-  [ADR 0003](adr/0003-shared-server-host-config.md) for a server shared by several users). Without `busctl` the limits
+  gone at server start, as does each task as it starts, for its own user (a server shared by
+  several users can't stop their slices: see [ADR 0003](adr/0003-shared-server-host-config.md)). Without `busctl` the limits
   go on the scope (covering only the client's own declared memory, while `$NICELY_CONTAINER_ARGS`
   caps containers separately). `nicely` also hides the user D-Bus session bus from the
   command (`DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent`) so tools like Chromium cannot move

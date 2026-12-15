@@ -11,8 +11,15 @@ use std::sync::{Condvar, Mutex};
 
 /// Where `slice`'s lifetime lock lives: the user's own runtime directory, beside the bus, so the
 /// user's sweep finds it from any pid namespace and whatever a caller's `XDG_RUNTIME_DIR` says.
-pub(super) fn lock_path(slice: &str) -> PathBuf {
+fn lock_path(slice: &str) -> PathBuf {
     lock_dir().join(format!("{slice}.lock"))
+}
+
+/// Takes `slice`'s lock, and meanwhile sweeps this user's stale slices: a server run by another
+/// user (ADR 0003) can't stop them.
+pub(super) fn lock_and_sweep(slice: &str) -> Option<SliceLock> {
+    std::thread::spawn(sweep_stale_slices);
+    SliceLock::take(&lock_path(slice)).ok()
 }
 
 fn lock_dir() -> PathBuf {
