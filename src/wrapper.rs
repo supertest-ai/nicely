@@ -130,20 +130,6 @@ fn cpu_range(v: &str) -> Option<CpuRange> {
 /// Must match the release version this flag ships in.
 pub(crate) const CONTAINER_MEM_PER_WORKER_MIN_VERSION: &str = "0.8.21";
 
-/// Minimum server version required for `--provisional` (and `--probe-json`).
-/// Must match the release version these flags ship in.
-pub(crate) const PROVISIONAL_MIN_VERSION: &str = "0.8.24";
-
-/// Conservative default CPU range booked for a `--provisional` task with no `--cpus` declaration.
-const PROVISIONAL_DEFAULT_CPUS: CpuRange = CpuRange {
-    min: 1,
-    max: Some(2),
-};
-
-/// Conservative default fixed memory (MB) booked for a `--provisional` task with no memory
-/// declaration and no prior measured history (booked without enabling a hard kill cap).
-pub(crate) const PROVISIONAL_DEFAULT_MEM_MB: usize = 512;
-
 /// Declared container memory (MB) at `width`: `C(w) = fixed + per_worker * w`.
 pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) -> usize {
     fixed.saturating_add(width.saturating_mul(per_worker))
@@ -151,7 +137,7 @@ pub(crate) fn container_mem_at(fixed: usize, per_worker: usize, width: usize) ->
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD... ({{cpus}} {{workers}} {{mem}})"
+        "usage: nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class interactive|gate|background] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})"
     );
     64
 }
@@ -285,14 +271,6 @@ struct TaskOptions {
     /// granted its declaration at its whole width, and its history sizes nothing.
     #[arg(long)]
     unmeasured: bool,
-    /// Marks a declaration as an initial estimate (distinct from `--unmeasured`, which takes
-    /// precedence if both are set): uses conservative defaults when governed with no prior
-    /// measured history and prints a one-run sizing proposal on stderr at exit.
-    #[arg(long)]
-    provisional: bool,
-    /// Emits the one-run sizing proposal as a single compact JSON line on stderr.
-    #[arg(long)]
-    probe_json: bool,
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
@@ -315,8 +293,6 @@ impl TaskOptions {
             class: _,
             key: _,
             unmeasured,
-            provisional,
-            probe_json,
             command: _,
         } = self;
         let flags = [
@@ -328,8 +304,6 @@ impl TaskOptions {
                 "--container-mem-per-worker",
                 CONTAINER_MEM_PER_WORKER_MIN_VERSION,
             ),
-            (*probe_json, "--probe-json", PROVISIONAL_MIN_VERSION),
-            (*provisional, "--provisional", PROVISIONAL_MIN_VERSION),
         ];
         flags
             .into_iter()
@@ -404,14 +378,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
         return run_off(&want, off_cpus, machine_cpus, cmd);
     }
     let unmeasured = options.unmeasured;
-    let provisional = options.provisional;
-    let probe_disabled = std::env::var("NICELY_PROBE").as_deref() == Ok("0");
-    let probe_json = options.probe_json || std::env::var("NICELY_PROBE_JSON").as_deref() == Ok("1");
-    let any_sizing_declared = options.cpus.is_some()
-        || options.mem_fixed.is_some()
-        || options.mem_per_worker.is_some()
-        || options.container_mem.is_some()
-        || options.container_mem_per_worker.is_some();
     if unmeasured {
         want.cpu_min = want.cpu_max;
     }
@@ -419,7 +385,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // CMD, which may be older versions that read only NICELY. (No threads yet.)
     unsafe { std::env::set_var("NICELY", "1") };
     let moon_target = std::env::var("MOON_TARGET").ok();
-    let has_named_key = key.is_some() || moon_target.as_deref().is_some_and(|t| !t.is_empty());
     let task_label = labels::task_label(moon_target.as_deref(), key.as_deref(), cmd);
     let run_label = labels::run_label(
         std::env::var("NICELY_LABEL").ok().as_deref(),
@@ -436,24 +401,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     } else {
         hist.iter().filter(|r| !r.unmeasured).copied().collect()
     };
-    let had_measured_history = !measured.is_empty();
-    let hist_cap = history::cap(&measured);
-    // Keep unmutated declared/fallback wants so a no-server fallback does not apply --provisional
-    // defaults. When both --provisional and --unmeasured are passed, --unmeasured wins.
     let declared = want;
     let kept_fit = (!unmeasured).then(|| history::kept_fit(&key)).flatten();
-    let (fallback_want, _) =
-        history::size_memory(&measured, kept_fit, declared, container_mem_declared);
-    if provisional && !unmeasured && options.cpus.is_none() {
-        let (pmin, pmax) = PROVISIONAL_DEFAULT_CPUS.resolve(machine_cpus);
-        want.cpu_min = pmin;
-        want.cpu_max = pmax.min(machine_cpus.max(1));
-    }
     let hist_mb;
     (want, hist_mb) = history::size_memory(&measured, kept_fit, want, container_mem_declared);
-    if provisional && !unmeasured && !client_mem_declared && hist_mb.is_none() {
-        want.mem_fixed = PROVISIONAL_DEFAULT_MEM_MB;
-    }
+    let fallback_want = want;
 
     let group = std::env::var("NICELY_GROUP")
         .ok()
@@ -994,7 +946,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     }
     let reaped_before = reaped_peak_mb();
     let reaped_cpu_before = reaped_cpu_ms();
-    let run_start_wall_ms = now_ms() as u64;
     let started = std::time::Instant::now();
     // This wrapper and its descendants write complete lines to the same connection.
     let Some(outcome) = supervise(
@@ -1013,7 +964,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let stopped = outcome.cancelled;
     let stopped_sig = outcome.stopped_sig;
     let dur_ms = started.elapsed().as_millis() as u64;
-    let run_end_wall_ms = now_ms() as u64;
     // Before this wrapper reaps any child of its own (systemctl, below).
     let reaped_cpu = reaped_cpu_ms().saturating_sub(reaped_cpu_before);
     // Nested wrappers have exited with the task: let their records go up before this one closes.
@@ -1142,7 +1092,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     );
     let workers = grant.cpus;
     // A run torn down because CMD stopped (SIGTTIN/SIGTTOU/SIGSTOP/SIGTSTP) must never feed
-    // sizing: omit it from the memory history ring, width fit, duration estimate, and probe.
+    // sizing: omit it from the memory history ring, width fit, and duration estimate.
     if stopped_sig.is_none() {
         history::record(
             &key,
@@ -1163,54 +1113,6 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
                 rootful_twin: twin_detected,
             },
         );
-        if crate::probe::should_probe(crate::probe::ProbeGate {
-            governed,
-            probe_disabled,
-            provisional,
-            unmeasured,
-            any_sizing_declared,
-            has_named_key,
-            had_measured_history,
-        }) {
-            let platform = if cfg!(target_os = "macos") {
-                crate::probe::ProbePlatform::MacOs
-            } else if sliced {
-                crate::probe::ProbePlatform::LinuxSliced
-            } else {
-                crate::probe::ProbePlatform::LinuxUnsliced
-            };
-            let requested_cpus_max = hist_cap.map_or(want.cpu_max, |c| {
-                want.cpu_max.min((c.ceil() as usize).max(want.cpu_min))
-            });
-            let (outside_cores, mem_pressure) = crate::probe::recent_sample_load(
-                &crate::record_dir(),
-                run_start_wall_ms,
-                run_end_wall_ms,
-            );
-            let proposal = crate::probe::evaluate(&crate::probe::ProbeInput {
-                key,
-                cmd: cmd.clone(),
-                platform,
-                machine_cpus,
-                requested_cpus_max,
-                granted_cpus: grant.cpus,
-                dur_ms,
-                cpu_ms,
-                peak_mc,
-                slice_peak_mb: peak,
-                scope_peak_mb: if sliced { scope_peak_mb } else { peak },
-                throttled_usec: throttled_seen
-                    .load(Relaxed)
-                    .then(|| throttled_usec.load(Relaxed)),
-                outside_cores,
-                mem_pressure,
-            });
-            if probe_json {
-                eprintln!("{}", proposal.format_json());
-            } else {
-                eprintln!("{}", proposal.format_text());
-            }
-        }
     }
     rc
 }

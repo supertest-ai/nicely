@@ -12,11 +12,10 @@ and memory so everyone can keep working. It works when everyone participates.
 - Choose a stable `--key` for the task. If its worker count can vary, start with floor `1`
   (`--cpus 1..N`) and pass `{cpus}` to its worker flag. Leave memory undeclared by default so
   history sizes it without a hard kill cap—ranged tasks auto-fit base + per-worker once runs span
-  `≥ 2×` in width (`≥ 0.9.2`). Add `--provisional` for a first-run sizing line, but do **not**
-  paste its fixed `--mem` onto a ranged task (that disables auto-fit and turns on `MemoryMax`).
-  Declare memory only when first runs must not overshoot, a hard cap is needed, or a ranged task
-  needs width-proportional bookings from run one (`--unmeasured` is **not** exempt from `MemoryMax`
-  / watchdog when memory is declared, and its OOM kills never auto-double):
+  `≥ 2×` in width (`≥ 0.9.2`). Declare memory only when first runs must not overshoot, a hard
+  cap is needed, or a ranged task needs width-proportional bookings from run one (`--unmeasured`
+  is **not** exempt from `MemoryMax` / watchdog when memory is declared, and its OOM kills never
+  auto-double):
 
   ```sh
   nicely --cpus 1..8 --key myproject:rust-tests -- cargo test -j '{cpus}' -- --test-threads='{cpus}'

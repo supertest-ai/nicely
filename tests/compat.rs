@@ -196,28 +196,6 @@ const CORPUS: &[(&[&str], &[&str], Expected)] = &[
         &["echo", "{cpus}", "{mem}"],
         Stdout("3 600"),
     ),
-    (
-        &["--provisional"],
-        &["echo", "{cpus}", "{workers}", "{mem}"],
-        Stdout("1 1 0"),
-    ),
-    (
-        &[
-            "--provisional",
-            "--provisional",
-            "--cpus",
-            "1..4",
-            "--mem",
-            "1G",
-        ],
-        &["echo", "{cpus}", "{workers}", "{mem}"],
-        Stdout("4 4 1024"),
-    ),
-    (
-        &["--provisional", "--probe-json", "--probe-json"],
-        &["echo", "{cpus}", "{workers}", "{mem}"],
-        Stdout("1 1 0"),
-    ),
 ];
 
 #[test]

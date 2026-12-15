@@ -16,7 +16,7 @@ enforcing version); after stabilisation, it becomes additive-only (see
 [CONTRIBUTING.md](https://github.com/supertest-ai/nicely/blob/main/CONTRIBUTING.md#the-compatibility-rule)):
 
 ```
-nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] [--provisional] [--probe-json] -- CMD...
+nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD...
 ```
 
 - In CMD, `{cpus}` and `{workers}` become the granted CPUs and `{mem}` the granted MB, anywhere in
@@ -34,8 +34,9 @@ nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem 
 - **Breaking changes to watch:**
   - **≥ `0.8.24`:** Repeating any value flag (`--cpus`, `--mem`, `--mem-per-worker`,
     `--container-mem`, `--container-mem-per-worker`, `--off-cpus`, `--key`, `--class`, including
-    `=` forms) exits `64`. Boolean flags (`--unmeasured`, `--provisional`, `--probe-json`) remain
-    idempotent.
+    `=` forms) exits `64`. The boolean flag `--unmeasured` remains idempotent.
+  - **≥ `0.11.0`:** `--provisional` and `--probe-json` are gone; a line that passes either exits
+    `64`.
   - **≥ `0.8.25`:** `nicely bench` exits `1` when a ranged sweep cannot verify a memory fit
     (`mem.fit: "failed"`, `mem.advice` on stderr and in JSON).
 
@@ -92,8 +93,7 @@ To make a repository's tasks play nicely, when asked to:
 4. **Choose `--cpus`** from the knob: a knob takes `--cpus 1..N` (floor `1`, or the lowest width
    that passes reliably) with `{cpus}` passed to it (`1..` or `1..all` when no lower ceiling is
    known); `none` takes `--cpus 1`.
-5. **Leave memory undeclared by default.** Let history size most tasks (add `--provisional` for a
-   first-run sizing line if you want to inspect peaks right away). Declare memory only when first
+5. **Leave memory undeclared by default.** Let history size most tasks. Declare memory only when first
    runs must not overshoot, a hard cap is required, containers need `--container-mem*`, or a ranged
    task needs width-proportional bookings from run one (see [Choosing memory](#choosing-memory) and
    [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md)).
@@ -126,18 +126,7 @@ To make a repository's tasks play nicely, when asked to:
 - **Default: declare no memory.** Without `--mem` or `--mem-per-worker`, history sizes bookings from
   the last 10 runs without turning on a hard OOM kill cap: ranged tasks automatically fit base +
   per-worker once clean runs span `≥ 2×` in width (`≥ 0.9.2`, capped at `2·W` when `p > 0` and
-  `2·W < hi`), falling back to flat `max × 1.25` otherwise; fixed-width tasks stay flat. For a
-  first-run sizing reading on a new task, add `--provisional`:
-
-  ```sh
-  nicely --provisional --cpus 1..8 --key api:new-check -- pytest -n {cpus}
-  ```
-
-  Once the first run looks reasonable, remove `--provisional` and let history handle sizing. **Do
-  not paste the probe's fixed `--mem` onto a ranged task** — it disables undeclared ranged auto-fit,
-  locks in a floor, and turns on `MemoryMax` / watchdog from a single run (copy `--mem` only when
-  you intentionally want a fixed run-one floor and kill cap). See
-  [docs/sizing.md](https://github.com/supertest-ai/nicely/blob/main/docs/sizing.md#using---provisional-and-reading-the-probe).
+  `2·W < hi`), falling back to flat `max × 1.25` otherwise; fixed-width tasks stay flat.
 - **When to declare memory:** declare `--mem` and/or `--mem-per-worker` only when first runs must
   not overshoot, the lane needs a hard OOM cap (`max(⌊1.5·grant⌋, grant + 256)` MB), `{mem}`
   is read ungoverned, or a ranged task needs width-proportional bookings from run one (or over a
