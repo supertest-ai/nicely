@@ -288,6 +288,17 @@ pub(crate) enum DaemonCgroups {
     Configured(Vec<DaemonCgroupEntry>),
 }
 
+impl DaemonCgroups {
+    /// Configured normalized cgroup patterns, or `None` when using default `docker.service`-only
+    /// discovery.
+    pub(crate) fn configured_patterns(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Default => None,
+            Self::Configured(entries) => Some(entries.iter().map(|e| e.normalized_key()).collect()),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct Config {
     pub govern: Option<bool>,
@@ -1061,6 +1072,31 @@ mod tests {
                 source: ServeArgsSource::BuiltIn,
                 ignored_env_warning: None,
             }
+        );
+    }
+
+    #[test]
+    fn daemon_cgroups_configured_patterns_distinguishes_default_empty_and_normalized() {
+        assert_eq!(DaemonCgroups::Default.configured_patterns(), None);
+
+        let (empty, empty_warns) = validate_daemon_cgroups(Some(&[]));
+        assert!(empty_warns.is_empty());
+        assert_eq!(empty.configured_patterns(), Some(Vec::new()));
+
+        let raw = vec![
+            "/system.slice/docker.service/".to_string(),
+            "system.slice/docker.service".to_string(),
+            "../escape".to_string(),
+            "user.slice/docker-*.scope".to_string(),
+        ];
+        let (configured, warns) = validate_daemon_cgroups(Some(&raw));
+        assert_eq!(warns.len(), 2);
+        assert_eq!(
+            configured.configured_patterns(),
+            Some(vec![
+                "system.slice/docker.service".to_string(),
+                "user.slice/docker-*.scope".to_string(),
+            ])
         );
     }
 }

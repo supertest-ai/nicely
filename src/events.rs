@@ -49,7 +49,7 @@ pub fn prune(dir: &Path, now_ms: u64, days: i64) {
 }
 
 /// `(year, month)` of a month file's name, `events-YYYY-MM.jsonl`.
-fn month_of(name: &str) -> Option<(i64, u32)> {
+pub(crate) fn month_of(name: &str) -> Option<(i64, u32)> {
     let (y, m) = name
         .strip_prefix("events-")?
         .strip_suffix(".jsonl")?

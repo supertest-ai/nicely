@@ -1,15 +1,27 @@
-//! Offline fold over [`EventRecord`]s into per-minute utilisation summaries and reports.
+//! Offline fold over [`EventRecord`]s into per-minute utilisation summaries, the 10-second
+//! scheduler scorecard, and per-key task sizing reports.
+mod scorecard;
+mod tasks;
+
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::engine::effect::{EventRecord, SampleRecord, TaskRecord};
+use crate::engine::effect::{EventRecord, SampleRecord, ServerStartRecord, TaskRecord};
 use crate::events::civil_from_days;
 
+pub use scorecard::{CapacityTakeaway, CapacityVerdict, EffectiveCapSource, PackingScore};
+pub use tasks::{HoldReason, MemFlagKind, TaskFoldConfig, TaskFoldState, TaskSummary, TasksReport};
+
 pub const MINUTE_MS: u64 = 60_000;
-const FALLBACK_MEM_BUDGET_MB: f64 = 18_432.0;
-const FALLBACK_CPUS_NOMINAL: f64 = 32.0;
-const MIB_PER_GIB: f64 = 1024.0;
+pub const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+pub const DEFAULT_MIN_RUNS: usize = 3;
+pub const DEFAULT_TOP: usize = 10;
+pub(crate) const FALLBACK_MEM_BUDGET_MB: f64 = 18_432.0;
+pub(crate) const FALLBACK_CPUS_NOMINAL: f64 = 32.0;
+pub(crate) const MIB_PER_GIB: f64 = 1024.0;
+pub(crate) const SAMPLE_DEFAULT_SPAN_MS: u64 = 10_000;
+pub(crate) const SAMPLE_MAX_SPAN_MS: u64 = 15_000;
 const IDLE_THRESHOLD: f64 = 0.75;
 
 /// Time-window filter for [`FoldState`]: samples satisfy `since_ms <= t < until_ms`.
@@ -85,11 +97,15 @@ struct WaitSpan {
     shares: Vec<(String, f64)>,
 }
 
-/// Pure observer folding [`EventRecord`]s into per-minute utilisation buckets.
+/// Pure observer folding [`EventRecord`]s into per-minute utilisation buckets and the 10-second
+/// scheduler scorecard.
 #[derive(Clone, Debug)]
 pub struct FoldState {
     config: FoldConfig,
     samples: BTreeMap<u64, SampleMinuteAccum>,
+    server_start_entries: Vec<ServerStartEntry>,
+    scorecard_samples: Vec<scorecard::ScorecardSample>,
+    scorecard_tasks: Vec<scorecard::ScorecardTask>,
     run_spans: Vec<RunSpan>,
     wait_spans: Vec<WaitSpan>,
     skipped_lines: u64,
@@ -101,6 +117,9 @@ impl FoldState {
         Self {
             config,
             samples: BTreeMap::new(),
+            server_start_entries: Vec::new(),
+            scorecard_samples: Vec::new(),
+            scorecard_tasks: Vec::new(),
             run_spans: Vec::new(),
             wait_spans: Vec::new(),
             skipped_lines: 0,
@@ -123,14 +142,22 @@ impl FoldState {
         self.skipped_lines
     }
 
+    pub(crate) fn has_server_start_at_or_before(&self, t_ms: u64) -> bool {
+        self.server_start_entries.iter().any(|ss| ss.t <= t_ms)
+    }
+
     /// Fold one [`EventRecord`] into the observer state.
     pub fn fold_record(&mut self, record: &EventRecord) {
         match record {
             EventRecord::Sample(sample) => self.fold_sample(sample),
             EventRecord::Task(task) => self.fold_task(task),
-            EventRecord::ServerStart(s) => {
-                if (self.config.since_ms..self.config.until_ms).contains(&s.t) {
-                    let src = s.args_source.as_deref().unwrap_or("unknown");
+            EventRecord::ServerStart(ss) => {
+                if ss.t < self.config.until_ms {
+                    self.server_start_entries
+                        .push(ServerStartEntry::from_record(ss));
+                }
+                if (self.config.since_ms..self.config.until_ms).contains(&ss.t) {
+                    let src = ss.args_source.as_deref().unwrap_or("unknown");
                     *self.server_starts.entry(src.to_string()).or_default() += 1;
                 }
             }
@@ -141,7 +168,13 @@ impl FoldState {
     }
 
     fn fold_sample(&mut self, s: &SampleRecord) {
-        if s.t < self.config.since_ms || s.t >= self.config.until_ms {
+        if self.config.since_ms >= self.config.until_ms || s.t >= self.config.until_ms {
+            return;
+        }
+        let in_window = s.t >= self.config.since_ms;
+        self.scorecard_samples
+            .push(scorecard::ScorecardSample::from_record(s, in_window));
+        if !in_window {
             return;
         }
         let minute = s.t / MINUTE_MS;
@@ -249,6 +282,16 @@ impl FoldState {
                     });
                 }
             }
+        }
+
+        if t.t >= self.config.since_ms && t.t < self.config.until_ms {
+            let sc_arr = if arr > 0 && q_end > arr {
+                arr
+            } else {
+                q_end.saturating_sub(t.wait_ms)
+            };
+            self.scorecard_tasks
+                .push(scorecard::ScorecardTask::from_record(t, sc_arr, q_end));
         }
     }
 
@@ -453,6 +496,13 @@ impl FoldState {
             total_minutes,
         };
 
+        let scorecard = scorecard::compute_scheduler_scorecard(
+            self.config.since_ms,
+            &self.server_start_entries,
+            &self.scorecard_samples,
+            &self.scorecard_tasks,
+        );
+
         FoldReport {
             schema: 1,
             host,
@@ -460,6 +510,7 @@ impl FoldState {
             memory_source,
             skipped_lines: self.skipped_lines,
             server_starts: self.server_starts.clone(),
+            scorecard,
             queued,
             any_running,
             wait_cause_share,
@@ -579,6 +630,7 @@ pub struct FoldReport {
     pub skipped_lines: u64,
     /// `server_start` events in the window by `args_source` (`unknown` for older servers).
     pub server_starts: BTreeMap<String, u64>,
+    pub scorecard: scorecard::SchedulerScorecard,
     pub queued: BucketSummary,
     pub any_running: BucketSummary,
     pub wait_cause_share: Vec<WaitCauseShare>,
@@ -634,12 +686,24 @@ fn summarize_bucket(rows: &[&MinuteRow]) -> BucketSummary {
     }
 }
 
-fn sorted_quantile(sorted: &[f64], p: f64) -> f64 {
+pub(crate) fn sorted_quantile(sorted: &[f64], p: f64) -> f64 {
     let idx = ((p * (sorted.len() - 1) as f64) + 0.5).floor() as usize;
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn quantiles(vals: &mut [f64]) -> Quantiles {
+pub(crate) fn quantile_opt(vals: &mut [f64], p: f64) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    Some(sorted_quantile(vals, p))
+}
+
+pub(crate) fn median_opt(vals: &mut [f64]) -> Option<f64> {
+    quantile_opt(vals, 0.5)
+}
+
+pub(crate) fn quantiles(vals: &mut [f64]) -> Quantiles {
     if vals.is_empty() {
         return Quantiles {
             p10: None,
@@ -848,12 +912,207 @@ fn parse_tz_offset(tz: &str) -> Option<i64> {
     Some(sign * (h * 3600 + m * 60))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::effect::{NestedTaskLine, SampleRecord, TaskRecord};
+/// Format epoch ms as UTC date `YYYY-MM-DD`.
+pub(crate) fn format_utc_date(t_ms: u64) -> String {
+    let days = (t_ms / 86_400_000) as i64;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
 
-    fn base_sample(t: u64, queued: usize) -> SampleRecord {
+/// Format epoch ms as UTC `YYYY-MM-DD HH:MM`.
+pub fn format_utc_datetime(t_ms: u64) -> String {
+    let minute_epoch = t_ms / MINUTE_MS;
+    let days = (minute_epoch / 1440) as i64;
+    let rem = minute_epoch % 1440;
+    let hour = rem / 60;
+    let min = rem % 60;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+/// Shared `server_start` timeline entry used by both the scheduler scorecard and `--tasks` fold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServerStartEntry {
+    pub t: u64,
+    pub version: String,
+    pub mem_phys_mb: Option<usize>,
+    pub mem_ceiling_mb: Option<usize>,
+    pub daemon_cgroups: Option<Vec<String>>,
+}
+
+impl ServerStartEntry {
+    pub(crate) fn from_record(ss: &ServerStartRecord) -> Self {
+        Self {
+            t: ss.t,
+            version: ss.version.clone(),
+            mem_phys_mb: ss.mem_phys_mb.filter(|&m| m > 0),
+            mem_ceiling_mb: ss.mem_ceiling_mb.filter(|&m| m > 0),
+            daemon_cgroups: ss.daemon_cgroups.clone(),
+        }
+    }
+
+    /// True when the server version predates explicit `TaskRecord.unmeasured` emission (`< 0.11.0`),
+    /// so legacy stand-in heuristics should be consulted when `unmeasured` is absent.
+    pub(crate) fn uses_legacy_unmeasured_fallback(&self) -> bool {
+        match crate::identity::parse_version(&self.version) {
+            Some(ver) => ver < (0, 11, 0),
+            None => true,
+        }
+    }
+}
+
+/// Deterministic, order-independent timeline of `server_start` records.
+pub(crate) struct ServerStartTimeline {
+    entries: Vec<ServerStartEntry>,
+}
+
+impl ServerStartTimeline {
+    pub(crate) fn new(mut entries: Vec<ServerStartEntry>) -> Self {
+        entries.sort_by(|a, b| {
+            a.t.cmp(&b.t)
+                .then_with(|| a.version.cmp(&b.version))
+                .then_with(|| a.mem_phys_mb.cmp(&b.mem_phys_mb))
+                .then_with(|| a.mem_ceiling_mb.cmp(&b.mem_ceiling_mb))
+                .then_with(|| a.daemon_cgroups.cmp(&b.daemon_cgroups))
+        });
+        Self { entries }
+    }
+
+    /// Latest `server_start` at or before `t_ms`.
+    pub(crate) fn active_at(&self, t_ms: u64) -> Option<&ServerStartEntry> {
+        let idx = self.entries.partition_point(|e| e.t <= t_ms);
+        (idx > 0).then(|| &self.entries[idx - 1])
+    }
+
+    /// Latest `server_start` strictly before `until_ms`.
+    pub(crate) fn latest_before(&self, until_ms: u64) -> Option<&ServerStartEntry> {
+        let idx = self.entries.partition_point(|e| e.t < until_ms);
+        (idx > 0).then(|| &self.entries[idx - 1])
+    }
+
+    /// True when no `server_start` at or before `t_ms` proves the server emits `TaskRecord.unmeasured`.
+    pub(crate) fn legacy_unmeasured_at(&self, t_ms: u64) -> bool {
+        self.active_at(t_ms)
+            .is_none_or(ServerStartEntry::uses_legacy_unmeasured_fallback)
+    }
+}
+
+/// Compute the coverage interval `[lo, hi]` for a 10 s sample at `hi` given previous sample `prev_t`.
+pub(crate) fn sample_interval_bounds(hi: u64, prev_t: Option<u64>) -> (u64, u64) {
+    let lo = match prev_t {
+        Some(p) => p.max(hi.saturating_sub(SAMPLE_MAX_SPAN_MS)),
+        None => hi.saturating_sub(SAMPLE_DEFAULT_SPAN_MS),
+    };
+    (lo, hi)
+}
+
+/// True when any Linux daemon cgroup telemetry field was recorded on a task.
+pub(crate) fn has_any_daemon_field(t: &TaskRecord) -> bool {
+    t.daemon_peak_mb.is_some()
+        || t.daemon_anon_peak_mb.is_some()
+        || t.daemon_shared.is_some()
+        || t.daemon_base_mb.is_some()
+        || t.daemon_anon_base_mb.is_some()
+}
+
+/// True when `--container-mem*` was booked or declared without Linux slice-level container peak
+/// measurement (`container_peak_mb` absent, e.g. unsliced Linux or macOS).
+pub(crate) fn has_unmeasured_container_mem(t: &TaskRecord) -> bool {
+    (t.container_mem_mb > 0
+        || t.container_mem_per_worker_mb > 0
+        || t.container_mem_host_mb > 0
+        || t.container_mem_vm_mb > 0)
+        && t.container_peak_mb.is_none()
+}
+
+/// Shared predicate identifying `--unmeasured` stand-in tasks whose real work runs outside the
+/// wrapper (for example `docker build` / BuildKit). When `legacy_fallback` is true (logs from
+/// servers predating explicit `TaskRecord.unmeasured` emission), infers legacy stand-ins from
+/// daemon telemetry or their fixed-width, history-free low-peak profile.
+pub(crate) fn is_unmeasured_task(t: &TaskRecord, legacy_fallback: bool) -> bool {
+    match t.unmeasured {
+        Some(b) => b,
+        None if legacy_fallback => {
+            has_any_daemon_field(t)
+                || (t.cpus_min == t.cpus_max
+                    && t.est_ms > 0
+                    && t.est_mem_mb.is_none()
+                    && t.hist_peak_mc.is_none()
+                    && t.mem_fixed_mb >= 1024
+                    && t.peak_mb <= 256)
+        }
+        None => false,
+    }
+}
+
+/// Host-pool memory booked by a task (`client_mem + container_mem_host_mb`).
+pub(crate) fn task_host_booked_mb(t: &TaskRecord) -> usize {
+    let w = t.width.unwrap_or_else(|| t.cpus_min.max(1));
+    let client_mem = t.mem_mb.unwrap_or_else(|| {
+        t.mem_fixed_mb
+            .saturating_add(w.saturating_mul(t.mem_per_worker_mb))
+    });
+    let host_container = if t.container_mem_host_mb > 0 {
+        t.container_mem_host_mb
+    } else if !t.ran && t.container_mem_vm_mb == 0 {
+        t.container_mem_mb
+            .saturating_add(w.saturating_mul(t.container_mem_per_worker_mb))
+    } else {
+        0
+    };
+    client_mem.saturating_add(host_container)
+}
+
+/// Total memory booked across host RAM and any separate macOS container VM pool (`container_mem_vm_mb`).
+pub(crate) fn task_total_booked_mb(t: &TaskRecord) -> usize {
+    task_host_booked_mb(t).saturating_add(t.container_mem_vm_mb)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::engine::effect::{NestedTaskLine, SampleRecord, ServerStartRecord, TaskRecord};
+
+    pub(crate) fn base_server_start(
+        t: u64,
+        daemon_cgroups: Option<Vec<String>>,
+    ) -> ServerStartRecord {
+        ServerStartRecord {
+            t,
+            version: "0.9.6".into(),
+            protocol: 1,
+            pid: 100,
+            sched: "group".into(),
+            charge_rule: crate::pool::ChargeRule::V1Peak,
+            feedback: true,
+            queue_aware_growth: None,
+            supervised: None,
+            status_http_error: None,
+            args_source: None,
+            reserve: 1,
+            baseline: 0.0,
+            mem_budget_mb: 18_432,
+            mem_phys_mb: None,
+            mem_budget_explicit: None,
+            mem_ceiling_cgroup: None,
+            mem_ceiling_mb: None,
+            daemon_cgroups,
+            container_budget_mb: None,
+            container_reserved_mb: None,
+            container_vm_mem_mb: None,
+            cpus_nominal: 32,
+            cpus_pool: 32,
+            pool_reason: "nominal".into(),
+            governed_share_floor: 16,
+            idle_exit_s: 300,
+            shrink_dwell: 5,
+            grow_dwell: 15,
+            band: 2,
+            ema_alpha: 0.095,
+        }
+    }
+
+    pub(crate) fn base_sample(t: u64, queued: usize) -> SampleRecord {
         SampleRecord {
             t,
             cpus_nominal: 32,
@@ -890,7 +1149,7 @@ mod tests {
         }
     }
 
-    fn base_task(
+    pub(crate) fn base_task(
         t: u64,
         arrival_ms: u64,
         start_ms: u64,
@@ -945,6 +1204,7 @@ mod tests {
             container_peak_mb: None,
             container_cgroup: None,
             container_left_running: false,
+            unmeasured: None,
             daemon_peak_mb: None,
             daemon_anon_peak_mb: None,
             daemon_shared: None,

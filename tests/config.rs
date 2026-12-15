@@ -291,6 +291,36 @@ fn status_reports_where_governing_comes_from() {
     let _ = server.wait();
 }
 
+fn read_server_start_record(dir: &Dir) -> serde_json::Value {
+    let state_dir = dir.0.join("nicely");
+    let mut event_files: Vec<PathBuf> = fs::read_dir(&state_dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", state_dir.display()))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl"))
+        })
+        .collect();
+    event_files.sort();
+    assert!(
+        !event_files.is_empty(),
+        "expected events-*.jsonl in {}",
+        state_dir.display()
+    );
+    let content = fs::read_to_string(&event_files[0]).unwrap();
+    for line in content.lines() {
+        let val: serde_json::Value = serde_json::from_str(line).unwrap();
+        if val.get("kind").and_then(|k| k.as_str()) == Some("server_start") {
+            return val;
+        }
+    }
+    panic!(
+        "no server_start record found in {}",
+        event_files[0].display()
+    );
+}
+
 #[test]
 fn serve_validates_daemon_cgroups_and_warns_once_per_bad_entry() {
     let d = Dir::new(
@@ -329,5 +359,38 @@ fn serve_validates_daemon_cgroups_and_warns_once_per_bad_entry() {
     assert!(
         bad_lines[2].contains("duplicate") && bad_lines[2].contains("/system.slice/docker.service"),
         "{bad_lines:?}"
+    );
+
+    // server_start in events-*.jsonl records the normalized, deduplicated patterns.
+    let ss_cfg = read_server_start_record(&d);
+    assert_eq!(
+        ss_cfg.get("daemon_cgroups"),
+        Some(&serde_json::json!([
+            "system.slice/docker.service",
+            "user.slice/docker-*.scope"
+        ]))
+    );
+
+    // Explicitly empty `daemon_cgroups = []` records `[]` in server_start.
+    let d_empty = Dir::new("daemon-cgroups-empty", "daemon_cgroups = []\n");
+    let mut s_empty = d_empty.serve(&["--pool", "2"]);
+    let (w_empty, err_empty) = d_empty.width(d_empty.cmd(&[]).env("NICELY", "1"));
+    assert_eq!(w_empty, "2", "server must grant work: {err_empty}");
+    let _ = s_empty.kill();
+    let _ = s_empty.wait();
+    let ss_empty = read_server_start_record(&d_empty);
+    assert_eq!(ss_empty.get("daemon_cgroups"), Some(&serde_json::json!([])));
+
+    // Default config (daemon_cgroups omitted) omits `daemon_cgroups` from server_start.
+    let d_default = Dir::new("daemon-cgroups-default", "");
+    let mut s_default = d_default.serve(&["--pool", "2"]);
+    let (w_default, err_default) = d_default.width(d_default.cmd(&[]).env("NICELY", "1"));
+    assert_eq!(w_default, "2", "server must grant work: {err_default}");
+    let _ = s_default.kill();
+    let _ = s_default.wait();
+    let ss_default = read_server_start_record(&d_default);
+    assert!(
+        ss_default.get("daemon_cgroups").is_none(),
+        "default config must omit daemon_cgroups from server_start: {ss_default}"
     );
 }
