@@ -22,7 +22,7 @@
   "src/runtime/mod.rs": [896],
   "src/runtime/sampler.rs": [1897],
   "src/top.rs": [1940],
-  "src/wrapper.rs": [3040]
+  "src/wrapper.rs": [2924]
  },
  "too_many_lines": {
   "src/bench.rs::analyze": [223],

@@ -1,3 +1,4 @@
+use super::slice::{pid_reused, reap_slice_if, stale_slices};
 use super::*;
 
 #[test]
