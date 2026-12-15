@@ -4343,7 +4343,7 @@ fn wrapper_in_pid_namespace(e: &Env, tag: &str) -> Child {
             "{nicely} --cpus 1 --key pidns-{tag} -- sh -c ",
             "'printf %s \"$NICELY_CGROUP_PARENT\" > slice-{tag}.tmp && mv slice-{tag}.tmp slice-{tag}; ",
             "exec {hold} go-{tag}' & ",
-            "echo $! > wrapper-{tag}; wait; exec {hold} done-{tag}"
+            "echo $! > wrapper-{tag}.tmp && mv wrapper-{tag}.tmp wrapper-{tag}; wait; exec {hold} done-{tag}"
         ),
         nicely = NICELY,
         tag = tag,
@@ -4432,8 +4432,9 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
     let b = wrapper_in_pid_namespace(&e, "b");
     wait_for(&e.dir.join("slice-b"));
     // The same pid in each namespace.
-    assert_eq!(e.read("wrapper-a"), e.read("wrapper-b"));
-    let local: i64 = e.read("wrapper-a").parse().unwrap();
+    let local = e.pid("wrapper-a");
+    assert_eq!(e.pid("wrapper-b"), local);
+    let local = i64::from(local);
 
     // Running, with its PGID report taken.
     let task = |tag: &str| {
