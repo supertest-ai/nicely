@@ -1203,6 +1203,35 @@ mod tests {
     }
 
     #[test]
+    fn want_repo_is_additive_and_only_a_lowercase_owner_and_name_is_kept() {
+        let parse = |line: &str| match parse_client_line(line, 1, dummy_obs) {
+            ClientFrame::Want(w) => w.repo,
+            other => panic!("{other:?}"),
+        };
+        let line = |repo: &str| format!("WANT 1 4 0 512 gate 0 g1 task=t run=ci repo={repo} proto=1");
+        assert_eq!(
+            parse(&line("supertest-ai/supertest")).as_deref(),
+            Some("supertest-ai/supertest")
+        );
+        assert_eq!(parse(&line("a.b_c-1/x.y")).as_deref(), Some("a.b_c-1/x.y"));
+        assert_eq!(parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci proto=1"), None);
+        // A server never records what a wrapper could not have derived: a URL, a host, case.
+        for bad in [
+            "Supertest-AI/supertest",
+            "https%3A%2F%2Fgithub.com%2Fa%2Fb",
+            "github.com/a/b",
+            "a",
+            "a/",
+            "/b",
+            "../b",
+            "a/..",
+            "a%20b/c",
+        ] {
+            assert_eq!(parse(&line(bad)), None, "must drop {bad:?}");
+        }
+    }
+
+    #[test]
     fn want_tags_are_additive_and_invalid_ones_are_dropped() {
         let parse = |line: &str| match parse_client_line(line, 1, dummy_obs) {
             ClientFrame::Want(w) => w.tags,
