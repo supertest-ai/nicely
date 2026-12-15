@@ -579,6 +579,12 @@ fn status_json_leaves_out_cpus_competing_when_an_older_server_does() {
     let l = std::os::unix::net::UnixListener::bind(&fake).unwrap();
     std::thread::spawn(move || {
         let (mut c, _) = l.accept().unwrap();
+        // Read the request first, as a server does: a reply sent and closed before the client
+        // has written `WATCH` makes that write fail with EPIPE.
+        let mut line = String::new();
+        BufReader::new(c.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
         writeln!(c, "{old}").unwrap();
     });
     let out = e
