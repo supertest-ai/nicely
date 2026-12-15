@@ -79,12 +79,12 @@ mod tests {
         // A live run, which holds its lock.
         let _live = SliceLock::take(&lock_of(&p("r2.fifo"))).unwrap();
         drop(token_fifo(&p("r2.fifo"), 0).unwrap());
-        // A dead run's FIFO still open, by its make left running or by an older run that took no
-        // lock.
+        // A dead run's FIFO still open, by the make it left running.
         let _open = token_fifo(&p("r3.fifo"), 0).unwrap();
+        std::fs::write(lock_of(&p("r3.fifo")), "").unwrap();
         // A run killed before it made its FIFO.
         std::fs::write(lock_of(&p("r4.fifo")), "").unwrap();
-        // A killed older run's FIFO, with no lock file and nothing holding it.
+        // An older run's FIFO, which has no lock file: unopened between its `mkfifo` and `open`.
         drop(token_fifo(&p("r6.fifo"), 0).unwrap());
         // A nested task's FIFO and socket: not a run's.
         drop(token_fifo(&p("n5.sock-r1.fifo"), 0).unwrap());
@@ -95,7 +95,7 @@ mod tests {
         assert!(p("r2.fifo").exists() && lock_of(&p("r2.fifo")).exists());
         assert!(p("r3.fifo").exists());
         assert!(!lock_of(&p("r4.fifo")).exists());
-        assert!(!p("r6.fifo").exists() && !lock_of(&p("r6.fifo")).exists());
+        assert!(p("r6.fifo").exists() && !lock_of(&p("r6.fifo")).exists());
         assert!(p("n5.sock-r1.fifo").exists() && p("n5.sock").exists());
     }
 }
