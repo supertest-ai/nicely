@@ -1106,20 +1106,20 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
 /// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays
 /// pending. It writes its pid to `argv[2]` once ready, and on SIGUSR1 writes to `argv[1]` whether
 /// a SIGTERM is pending (`pending` or `none`).
+// SIGUSR1 is blocked and taken with sigwait: a handler with `pause()` loses one that lands
+// between the handler's check and the `pause()` call, as a probe preempted under load can.
 const SIGTERM_PROBE_PY: &str = r#"
-import os, signal, sys, time
+import os, signal, sys
 os.setpgrp()
-signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-def report(*_):
-    with open(sys.argv[1] + ".tmp", "w") as f:
-        f.write("pending" if signal.SIGTERM in signal.sigpending() else "none")
-    os.rename(sys.argv[1] + ".tmp", sys.argv[1])
-signal.signal(signal.SIGUSR1, report)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGUSR1})
 with open(sys.argv[2] + ".tmp", "w") as f:
     f.write(str(os.getpid()))
 os.rename(sys.argv[2] + ".tmp", sys.argv[2])
 while True:
-    signal.pause()
+    signal.sigwait({signal.SIGUSR1})
+    with open(sys.argv[1] + ".tmp", "w") as f:
+        f.write("pending" if signal.SIGTERM in signal.sigpending() else "none")
+    os.rename(sys.argv[1] + ".tmp", sys.argv[1])
 "#;
 
 /// Whether the probe whose pid is `pid` had a SIGTERM pending; kills it.
