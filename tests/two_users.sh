@@ -78,7 +78,12 @@ is_listed() { listed "$1" | grep -qx "$2"; }
 cleanup() {
 	pkill -9 -u alice || true
 	pkill -9 -u bob || true
-	[ -n "${server:-}" ] && kill "$server" 2>/dev/null || true
+	if [ -n "${server:-}" ]; then
+		kill "$server" 2>/dev/null || true
+		# sudo exits once the server has: the next run, waiting on the lock, then finds no old
+		# server that could still remove its socket.
+		wait "$server" 2>/dev/null || true
+	fi
 }
 trap cleanup EXIT
 
