@@ -791,6 +791,39 @@ mod tests {
     }
 
     #[test]
+    fn req_says_its_protocol_and_one_that_does_not_is_an_old_nicely_run() {
+        let granted = ClientFrame::Req(dummy_obs(3, PriorityClass::Gate));
+        assert_eq!(parse_client_line("REQ 3 gate proto=7", 7, dummy_obs), granted);
+        assert_eq!(
+            parse_client_line("REQ 3 gate proto=7 from_a_newer_version=1", 7, dummy_obs),
+            granted,
+            "later fields are additive"
+        );
+        assert_eq!(
+            parse_client_line("REQ 3 gate", 7, dummy_obs),
+            ClientFrame::RunClientTooOld
+        );
+        assert_eq!(
+            parse_client_line("REQ 0 gate", 7, dummy_obs),
+            ClientFrame::RunClientTooOld,
+            "an old client is told so before anything else"
+        );
+        assert_eq!(
+            parse_client_line("REQ 3 gate proto=6", 7, dummy_obs),
+            ClientFrame::ProtocolMismatch {
+                client_proto: "6".into()
+            }
+        );
+        for bad in ["REQ 0 gate proto=7", "REQ 3 nope proto=7", "REQ x gate proto=7", "REQ"] {
+            assert_eq!(
+                parse_client_line(bad, 7, dummy_obs),
+                ClientFrame::BadRequest,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_and_malformed_nested_lines_are_ignored() {
         assert_eq!(
             parse_client_line("FROM_A_NEWER_VERSION x=1", 1, dummy_obs),

@@ -21,6 +21,14 @@ enum Expected {
 
 use Expected::{Exit, Stdout};
 
+/// The wire protocol the server on `sock` says it speaks, from its identity beside the socket.
+fn proto(sock: &Path) -> u64 {
+    let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
+    serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"]
+        .as_u64()
+        .unwrap()
+}
+
 /// (flags before `--`, the command after it, expected outcome when off).
 const CORPUS: &[(&[&str], &[&str], Expected)] = &[
     (
@@ -1004,7 +1012,8 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         let mut s = UnixStream::connect(&sock).unwrap();
         writeln!(
             s,
-            "WANT 1 1 0 0 background 0 g task=wire-stopped run=compat pid=1 enforce=watchdog wait=1 proto=1"
+            "WANT 1 1 0 0 background 0 g task=wire-stopped run=compat pid=1 enforce=watchdog wait=1 proto={}",
+            proto(&sock)
         )
         .unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
@@ -1023,7 +1032,8 @@ fn verify_stopped_wire_against_server(server_bin: &Path, tag: &str, expect_stopp
         let mut s = UnixStream::connect(&sock).unwrap();
         writeln!(
             s,
-            "WANT 1 1 0 0 background 0 g task=wire-unknown run=compat pid=1 enforce=watchdog wait=1 proto=1"
+            "WANT 1 1 0 0 background 0 g task=wire-unknown run=compat pid=1 enforce=watchdog wait=1 proto={}",
+            proto(&sock)
         )
         .unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
@@ -1281,7 +1291,8 @@ fn first_granted_after_a_requeue(server_bin: &Path, tag: &str) -> &'static str {
         let mut s = UnixStream::connect(&sock).unwrap();
         writeln!(
             s,
-            "WANT 1 1 0 0 gate 0 {name} task={name} run=compat pid=1 enforce=watchdog wait=1 proto=1{extra}"
+            "WANT 1 1 0 0 gate 0 {name} task={name} run=compat pid=1 enforce=watchdog wait=1 proto={}{extra}",
+            proto(&sock)
         )
         .unwrap();
         s

@@ -327,6 +327,22 @@ fn in_system_mode_a_server_is_alive_when_its_socket_answers_whatever_its_recorde
 }
 
 #[test]
+fn in_system_mode_nicely_run_hands_off_to_the_live_servers_binary() {
+    let mut e = Env::new("liverun", true);
+    e.serve(&e.sock());
+    pretend_dead_pid_and_other_binary(&e, &e.sock());
+    let out = e
+        .nicely(Path::new(NICELY), &["run", "-n", "1", "--", "echo", "own"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ok(&out)).trim(),
+        "handed-off",
+        "handed to the live server's binary"
+    );
+}
+
+#[test]
 fn a_per_user_server_with_a_dead_recorded_pid_is_not_handed_off_to() {
     let mut e = Env::new("liveu", false);
     e.serve(&e.env_sock());

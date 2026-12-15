@@ -9,6 +9,14 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+/// The wire protocol the server on `sock` says it speaks, from its identity beside the socket.
+fn proto(sock: &Path) -> u64 {
+    let id = fs::read_to_string(format!("{}.identity.json", sock.display())).unwrap();
+    serde_json::from_str::<serde_json::Value>(&id).unwrap()["protocol"]
+        .as_u64()
+        .unwrap()
+}
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
@@ -405,7 +413,8 @@ fn hold_pool(e: &Env) -> UnixStream {
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     writeln!(
         s,
-        "WANT 3 3 0 0 gate 0 hold task=hold run=hold pid=1 enforce=watchdog wait=1 proto=1"
+        "WANT 3 3 0 0 gate 0 hold task=hold run=hold pid=1 enforce=watchdog wait=1 proto={}",
+        proto(&e.sock())
     )
     .unwrap();
     let mut reply = String::new();

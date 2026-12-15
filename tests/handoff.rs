@@ -272,6 +272,99 @@ fn a_wrapper_already_handed_off_never_hands_off_again() {
     assert!(ok(&out).starts_with("a b||2|unset|"));
 }
 
+/// `nicely run` with a command that prints the hand-off marker it was left and its parent's (the
+/// `nicely run` process's) command line.
+fn run_show(e: &Env, exe: &Path) -> Command {
+    e.nicely(
+        exe,
+        &[
+            "run",
+            "-n",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|' \"${NICELY_HANDOFF-unset}\"; echo; ps -o args= -p $PPID",
+        ],
+    )
+}
+
+#[test]
+fn nicely_run_hands_its_request_to_the_servers_own_binary() {
+    let mut e = Env::new("run-to");
+    let other = e.other.clone();
+    e.serve(&other);
+    let out = ok(&run_show(&e, Path::new(NICELY)).output().unwrap());
+    let (marker, parent) = out.split_once('\n').unwrap();
+    assert_eq!(marker, "unset|", "the marker isn't left for the command: {out}");
+    assert!(
+        parent.contains(&*other.display().to_string()) && parent.contains(" run -n 1 -- sh"),
+        "the server's binary ran `nicely run` with our arguments: {out}"
+    );
+}
+
+#[test]
+fn a_handed_off_request_hands_on_only_when_the_server_changed_version_since() {
+    let mut e = Env::new("rehand");
+    let other = e.other.clone();
+    e.serve(&other);
+    let version = e.identity().unwrap()["version"].as_str().unwrap().to_string();
+    let parent = |out: &str| out.split_once('\n').unwrap().1.to_string();
+    let ran_other = |out: &str| parent(out).contains(&*other.display().to_string());
+    // Handed off to a server of another version, which this one has since replaced: rediscover it.
+    let replaced = format!("{version}-replaced");
+    let wrapper = ok(&show(&e, Path::new(NICELY))
+        .env("NICELY_HANDOFF", &replaced)
+        .output()
+        .unwrap());
+    assert!(wrapper.starts_with("a b||2|unset|"), "{wrapper}");
+    assert!(ran_other(&wrapper), "the wrapper hands on: {wrapper}");
+    let run = ok(&run_show(&e, Path::new(NICELY))
+        .env("NICELY_HANDOFF", &replaced)
+        .output()
+        .unwrap());
+    assert!(run.starts_with("unset|"), "{run}");
+    assert!(ran_other(&run), "`nicely run` hands on: {run}");
+    // Handed off to this very server, or by a binary that doesn't say to which: never again.
+    for marker in [version.as_str(), "1"] {
+        let wrapper = ok(&show(&e, Path::new(NICELY))
+            .env("NICELY_HANDOFF", marker)
+            .output()
+            .unwrap());
+        assert!(wrapper.starts_with("a b||2|unset|"), "{wrapper}");
+        assert!(!ran_other(&wrapper), "{marker}: the wrapper stays: {wrapper}");
+        let run = ok(&run_show(&e, Path::new(NICELY))
+            .env("NICELY_HANDOFF", marker)
+            .output()
+            .unwrap());
+        assert!(run.starts_with("unset|"), "{run}");
+        assert!(!ran_other(&run), "{marker}: `nicely run` stays: {run}");
+    }
+}
+
+#[test]
+fn nicely_run_refuses_a_server_binary_that_fails_verification() {
+    let mut e = Env::new("run-verify");
+    let other = e.other.clone();
+    e.serve(&other);
+    // Another file where the server's binary was: not the image the server runs.
+    let fake = e.dir.join("other/fake");
+    script(&fake, "#!/bin/sh\ntouch \"$PWD/fake-ran\"\n");
+    e.pretend_both("exe", fake.display().to_string().into());
+    let out = e
+        .nicely(Path::new(NICELY), &["run", "-n", "1", "--", "touch", "ran"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(70), "{err}");
+    assert!(!e.dir.join("ran").exists(), "the command must not run");
+    assert!(!e.dir.join("fake-ran").exists(), "the unverified binary must not run");
+    assert!(
+        err.contains(&*fake.display().to_string()) && err.contains(&e.server_pid().to_string()),
+        "names the binary and the server: {err}"
+    );
+}
+
 #[test]
 fn a_missing_server_binary_is_a_loud_error_not_an_ungoverned_run() {
     let mut e = Env::new("missing");
@@ -402,13 +495,15 @@ fn status_and_top_handoff_respect_version_and_protocol() {
         "#!/bin/sh\nprintf 'server binary:'; printf ' %s' \"$@\" \"${NICELY_HANDOFF-unset}\"; echo\n",
     );
     e.pretend("exe", &fake.display().to_string());
+    // The marker a hand-off leaves names the version of the server it handed off to.
+    let version = e.identity().unwrap()["version"].as_str().unwrap().to_string();
     for args in [
         &["status"][..],
         &["status", "--json"],
         &["status", "--brief"],
     ] {
         let out = ok(&e.nicely(Path::new(NICELY), args).output().unwrap());
-        assert_eq!(out, format!("server binary: {} 1", args.join(" ")));
+        assert_eq!(out, format!("server binary: {} {version}", args.join(" ")));
     }
 
     // A newer `top` stays in its own binary against a busy older server on the same protocol
@@ -432,7 +527,7 @@ fn status_and_top_handoff_respect_version_and_protocol() {
     // server's binary, whereas `top --once` stays in this binary on the same protocol.
     e.pretend("version", "99.0.0");
     let out = ok(&e.nicely(Path::new(NICELY), &["top"]).output().unwrap());
-    assert_eq!(out, "server binary: top 1");
+    assert_eq!(out, "server binary: top 99.0.0");
 
     let once_newer = ok(&e
         .nicely(Path::new(NICELY), &["top", "--once", "120x24"])
