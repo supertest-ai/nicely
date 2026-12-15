@@ -688,7 +688,10 @@ fn supervise_inner(
     c.env_remove(NO_JOB_CONTROL_ENV);
     let pending_tty = PendingTtyForeground::prepare(&mut c);
     let own_pgrp = pending_tty.own_pgrp();
-    // Caught from before spawn, so a signal while it starts is passed on, not lost.
+    // Caught from before spawn, so a signal while it starts is passed on once CMD exists. The
+    // exception: when CMD shares the wrapper's foreground group, a terminal's Ctrl-C or Ctrl-\ in
+    // that window is lost, on Linux and macOS alike. The forwarder never passes on the terminal's
+    // signals there, since once CMD runs they reach it directly.
     let pending_signals = PendingSignals::install(own_pgrp).unwrap();
     if own_pgrp {
         c.process_group(0);
