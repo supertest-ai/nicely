@@ -60,9 +60,11 @@ reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after 
 - A wrapper with no child is never a violation. Either its command hasn't started yet or it has
   ended.
 - When the command ends, the wrapper says so (`CMD_ENDED`) before it runs any helper of its own,
-  such as `systemctl` stopping the scope. The server stops checking the task at that moment. That
-  isn't a client vouching for itself: a client that says its command ended gains nothing an
-  ungoverned process doesn't already have, and its task can no longer be confirmed.
+  such as `systemctl` stopping the scope, so its teardown is never a violation. The server stops
+  checking a task once its wrapper reports that the command ended. A client that reports this
+  early keeps its grant and booking until it disconnects, like any connected task, and is no
+  longer checked; it is recorded `scope_unconfirmed` unless it was confirmed first. Any process on
+  the host can already run outside nicely without a scope; this setting does not stop that.
 - From 10 s after the grant, two things count as violations: a child outside that scope, and
   processes the server can't read. One on **two samples in a row** gets a process group killed,
   once. That's the child's own group, or failing that the group the wrapper reported. The `task`
