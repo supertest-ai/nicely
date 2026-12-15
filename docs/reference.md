@@ -69,11 +69,9 @@ reads each one's `/proc/<pid>/cgroup`. Here "the command" means the `CMD` after 
   the host can already run outside nicely without a scope; this setting does not stop that.
 - From 10 s after the grant, two things count as violations: a child outside that scope, and
   processes the server can't read. One on **two samples in a row** gets a process group killed,
-  once. Two samples narrow a race rather than close it: the wrapper's `CMD_ENDED` and the samples
-  reach the server's engine separately, so a server that takes more than a sample to read a line
-  that has already arrived could still judge the wrapper's teardown. That's the child's own group, or failing that the group the wrapper reported. The `task`
-  event then has `unscoped: true` and `scope_violation: true`, and the task is counted in
-  `unscoped_total`.
+  once: the child's own group, or failing that the group the wrapper reported. A kill needs two
+  samples in a row, so it can come up to a second after the 10 s. The `task` event then has
+  `unscoped: true` and `scope_violation: true`, and the task is counted in `unscoped_total`.
 - Before the scope exists, `systemd-run` itself is the wrapper's child, outside any scope. So a
   `systemd-run` still waiting on the user bus 10 s after the grant is killed: it fails closed.
 - The server never counts itself among a task's processes (a wrapper that started the server
@@ -197,9 +195,8 @@ relative to `/sys/fs/cgroup` and may carry a leading `/` or `/sys/fs/cgroup/` pr
 **Config file resilience:** Unknown keys in `config.toml` are ignored so older binaries can read
 newer config files. For a wrapper or an unsupervised server, a malformed or unreadable file
 prints a single warning line to stderr (including the line number on syntax errors) and is treated
-as absent, so it never breaks a build. A supervised server (`nicely serve --supervised`, and every
-server in system mode) exits `64` instead; see [Requiring a scope](#requiring-a-scope) for exactly
-when.
+as absent, so it never breaks a build. A server started with `nicely serve --supervised` exits `64`
+instead; see [Requiring a scope](#requiring-a-scope) for exactly when.
 
 > [!NOTE]
 > Setting `NICELY=1` only in a project `mise.local.toml` works only in shells that load `mise`'s

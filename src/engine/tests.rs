@@ -9943,16 +9943,9 @@ fn require_scope_grants_a_cgroup_task_it_can_see_and_counts_nothing_unscoped() {
 
 #[test]
 fn without_require_scope_an_unscoped_task_runs_and_unscoped_total_counts_it_for_good() {
-    use crate::engine::effect::{build_http_status, build_snapshot};
-    use crate::engine::schedule::SchedulePlan;
     let mut s = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
     let mut seq = 0u64;
-    let total = |s: &EngineState| {
-        let http = build_http_status(&s.world, "h").unscoped_total;
-        let snap = build_snapshot(&s.world, &SchedulePlan::default()).unscoped_total;
-        assert_eq!(http, snap, "both views agree");
-        http
-    };
+    let total = unscoped_total;
     assert_eq!(total(&s), 0);
     let e = request(&mut s, &mut seq, ConnId(1), None, unscoped_want_frame());
     assert_eq!(granted_conns(&e), vec![ConnId(1)]);
