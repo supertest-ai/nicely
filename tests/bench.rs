@@ -198,6 +198,7 @@ fn bench_exits_nonzero_and_still_prints_json_when_a_run_fails() {
 /// A stand-in for the `nicely` wrapper that `nicely bench` runs (`NICELY_TEST_BENCH_EXE`). It
 /// records one run of the `--cpus` width it is given, taking 4 s at width 1 and 1.5 s wider, and a
 /// quiet sample after it, as a server would. Real runs take what the machine's load makes them.
+#[cfg(debug_assertions)]
 const FAKE_WRAPPER: &str = r#"
 import json, os, sys, time
 args = sys.argv[1:]
@@ -218,6 +219,8 @@ with open(os.path.join(d, time.strftime("events-%Y-%m.jsonl", time.gmtime(start 
     f.write(json.dumps(task) + "\n" + json.dumps(sample) + "\n")
 "#;
 
+// NICELY_TEST_BENCH_EXE is read only by debug builds.
+#[cfg(debug_assertions)]
 #[test]
 fn bench_adds_width_one_and_bisects_midpoint_between_passing_and_failing_widths() {
     let dir = PathBuf::from("/tmp").join(format!("nb-bisect-{}", std::process::id()));
