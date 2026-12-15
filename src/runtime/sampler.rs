@@ -1835,24 +1835,16 @@ pub(crate) fn sample_daemon_mem(
     )
 }
 
-/// ADR 0002 §6: a system-mode server budgets the host's memory. Its own cgroup ancestors
-/// (`system.slice`) cap none of the developers' work, so they never cap its budget.
-fn ancestors_cap_budget() -> bool {
-    crate::config::system().is_none()
-}
-
 /// The `NICELY_TEST_MACHINE` ceiling, standing in for the one [`discover_mem_ceiling`] finds.
 pub fn fixed_mem_ceiling() -> Option<usize> {
-    machine::fixed()?
-        .mem_ceiling
-        .filter(|_| ancestors_cap_budget())
+    machine::fixed()?.mem_ceiling
 }
 
 /// Discovers the tightest Linux cgroup v2 ancestor `memory.max` once at server start.
-/// Returns `None` on non-Linux, under `NICELY_TEST_MACHINE`, in system mode, or when
+/// Returns `None` on non-Linux, under `NICELY_TEST_MACHINE`, or when
 /// uncapped/unreadable.
 pub fn discover_mem_ceiling() -> Option<(MemCeiling, usize)> {
-    if machine::fixed().is_some() || !ancestors_cap_budget() {
+    if machine::fixed().is_some() {
         return None;
     }
     #[cfg(target_os = "linux")]

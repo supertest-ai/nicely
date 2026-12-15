@@ -27,37 +27,6 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + (doe as i64) - 719_468
 }
 
-/// How long a system-mode server keeps its event record (ADR 0002 §7): it ties task keys and
-/// timings to people, and they can't delete the service user's files themselves.
-pub const SYSTEM_RETENTION_DAYS: i64 = 90;
-
-/// Deletes the month files in `dir` whose every record is at least `days` older than `now_ms`.
-pub fn prune(dir: &Path, now_ms: u64, days: i64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let cutoff = (now_ms / 86_400_000) as i64 - days;
-    for entry in entries.flatten() {
-        let Some((y, m)) = entry.file_name().to_str().and_then(month_of) else {
-            continue;
-        };
-        let (next_y, next_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-        if days_from_civil(next_y, next_m, 1) <= cutoff {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// `(year, month)` of a month file's name, `events-YYYY-MM.jsonl`.
-fn month_of(name: &str) -> Option<(i64, u32)> {
-    let (y, m) = name
-        .strip_prefix("events-")?
-        .strip_suffix(".jsonl")?
-        .split_once('-')?;
-    let m: u32 = m.parse().ok()?;
-    ((1..=12).contains(&m) && y.len() == 4).then_some((y.parse().ok()?, m))
-}
-
 /// The month file for a time (epoch ms, UTC).
 pub fn month_path(dir: &Path, t_ms: u64) -> PathBuf {
     let (y, m, _) = civil_from_days((t_ms / 86_400_000) as i64);
@@ -67,42 +36,6 @@ pub fn month_path(dir: &Path, t_ms: u64) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn prune_drops_only_months_wholly_older_than_the_window() {
-        let d = tempfile::tempdir().unwrap();
-        let names = [
-            "events-2025-12.jsonl",
-            "events-2026-01.jsonl",
-            "events-2026-02.jsonl",
-            "events-2026-04.jsonl",
-            "events-13-99.jsonl",
-            "inputs-2020-01.jsonl",
-            "events-2020-01.jsonl.bak",
-        ];
-        for n in names {
-            std::fs::write(d.path().join(n), "").unwrap();
-        }
-        // 2026-04-30T12:00Z: 90 days back is 2026-01-30, so January is still in the window.
-        let now = days_from_civil(2026, 4, 30) as u64 * 86_400_000 + 43_200_000;
-        prune(d.path(), now, 90);
-        let mut left: Vec<String> = std::fs::read_dir(d.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        assert_eq!(
-            left,
-            [
-                "events-13-99.jsonl",
-                "events-2020-01.jsonl.bak",
-                "events-2026-01.jsonl",
-                "events-2026-02.jsonl",
-                "events-2026-04.jsonl",
-                "inputs-2020-01.jsonl",
-            ]
-        );
-    }
 
     #[test]
     fn days_from_civil_inverts_civil_from_days() {

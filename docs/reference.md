@@ -75,26 +75,6 @@ its off width. For compatible requests, it still runs the server's own binary wh
 its own; if a request uses a flag the supervised server predates, the wrapper refuses to run it and
 exits [`76`](#exit-codes).
 
-**System mode** (`/etc/nicely/config.toml`): a host-wide server, run by a system service, serves
-every user of the host. The file sets `socket` (an absolute path, for example
-`"/run/nicely/nicely.sock"`) and may set `supervised = true`. It is read before the per-user
-config, and nothing a user sets overrides it: every command uses its `socket`, `NICELY_SOCK` and
-`NICELY_SUPERVISED` are ignored with a one-line warning, and wrappers and `nicely ensure` behave as
-supervised. A wrapper judges the server alive only by connecting to the socket, and its "running
-ungoverned" warning names the socket and the system config. The server shares its runtime
-directory (`0750`) and socket (`0660`) with its group, writes its identity beside the socket, and
-deletes its monthly event files older than 90 days when it starts. It never uses an XDG path: its
-event record and replay input log go to the unit's `StateDirectory=` (`$STATE_DIRECTORY`, else
-`/var/lib/nicely`). It makes no jobserver FIFO: each `nicely run` makes its own. It writes no legacy
-`server.json`. Its memory budget is the host's (`--mem-budget`, default 75% of `MemTotal`), never
-capped by its own cgroup ancestors, and one user may be granted all of it: there is no per-user
-cap, so a host must not set `MemoryMax` on developers' user slices. Clients (`nicely report`,
-`nicely bench`, a wrapper's load probe) look for the record
-in `/var/lib/nicely`, so the unit should name `StateDirectory=nicely`. Members of the group can
-read it: the documented unit makes the directory `0750`, and the server writes the event and input
-files `0640` whatever its umask. A system config without an
-absolute `socket`, or one that can't be read, is warned about and ignored.
-
 **Daemon telemetry cgroups (`daemon_cgroups`, Linux only):**
 
 Optional array of Linux cgroup v2 directory paths or single-segment glob patterns summed by
@@ -236,7 +216,7 @@ nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-
 | `--no-feedback` | Off | Disable CPU feedback pool shrinking. Cannot be combined with `--queue-aware-growth` or `--baseline` (exits `64`). |
 | `--queue-aware-growth` | Off | With feedback on (rejected with `--no-feedback`), add one core when nominal capacity minus smoothed competing CPU load targets a pool one or two cores larger for ten consecutive samples, outside CPU load leaves room, memory pressure is clear, and a waiting task could use the extra core. Ordinary growth and shrink rules still apply. |
 | `--baseline B` | `0.0` | Competing outside cores ignored by CPU feedback as idle machine noise (rejected with `--no-feedback`). Measure with `nicely sample`. |
-| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` under a cgroup v2 `memory.max`, except in system mode, where the server's own cgroup ancestors never cap the budget; on macOS, switches to `⌊75% × (physical RAM − Docker VM MemTotal)⌋` while a container-memory task is running) | Maximum host memory (MB) the server will reserve across concurrent tasks, also bounded by OS available memory (and any Linux ceiling cgroup's free memory). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime; on macOS, the server logs one warning if the Docker VM's total RAM (`MemTotal`) is at least that explicit budget. |
+| `--mem-budget MB` | 75% of physical RAM (on Linux, 75% of `min(physical RAM, ceiling memory.max)` under a cgroup v2 `memory.max`; on macOS, switches to `⌊75% × (physical RAM − Docker VM MemTotal)⌋` while a container-memory task is running) | Maximum host memory (MB) the server will reserve across concurrent tasks, also bounded by OS available memory (and any Linux ceiling cgroup's free memory). An explicit `--mem-budget` always wins and stays fixed for the server's lifetime; on macOS, the server logs one warning if the Docker VM's total RAM (`MemTotal`) is at least that explicit budget. |
 | `--alone-grace SECS` | `NICELY_ALONE_GRACE_S`, else `alone_grace_s` in `config.toml`, else `600` | Seconds an oversize job waits without blocking smaller tasks before draining the machine to run alone (`0` drains immediately). |
 | `--sched MODE` | `group` | Queue policy: `group` (default, recommended for multi-agent / multi-run machines), `easy`, or `fifo`. |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted upward on live bursts and, for measured tasks, decayed after a warm-up; see [how-it-works](how-it-works.md#fractional-peak-cpu-charging-v1_peak)) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
@@ -624,8 +604,7 @@ nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv
 
 Offline fold over one or more `events-*.jsonl` logs (no running server needed). When `PATH...` is
 omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_HOME/nicely/`
-(default `~/.local/state/nicely/`), or in system mode in the server's state directory (see
-[Files and directories](#files-and-directories)).
+(default `~/.local/state/nicely/`).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -668,7 +647,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or read an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
-| `69` | Host has a hard memory ceiling (Linux cgroup `memory.max` above a per-user server; never in system mode) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
+| `69` | Host has a hard memory ceiling (Linux cgroup `memory.max` above the server) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, or self-deadlocking nested call), or `nicely top --once` saw a protocol mismatch. |
@@ -682,11 +661,11 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
 | `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated fallback arguments for an auto-started `nicely serve` when `serve` is absent from `config.toml`. Ignored (with one stderr warning per server start when different after whitespace splitting) if `config.toml` sets `serve =`. |
 | `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`; an invalid value exits `64`). |
-| `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. Ignored in system mode. |
+| `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |
 | `NICELY_CLASS` | Wrapper | Default priority class when `--class` is omitted (`interactive`, `gate`, or `background`). |
 | `NICELY_LABEL` | Wrapper | Run label shown in `top`/`status` and event records (default: current git branch, else repo/cwd basename). |
 | `NICELY_GROUP` | Wrapper | Run group ID for `--sched group` (default: nearest `moon` ancestor PID, else wrapper PID). Exported to `CMD`. |
-| `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). Ignored in system mode, where `/etc/nicely/config.toml` names the socket. |
+| `NICELY_SOCK` | All commands | Unix socket path (default: `$XDG_RUNTIME_DIR/nicely-<uid>/nicely.sock`, falling back to `$TMPDIR` then `/tmp`). |
 | `NICELY_CGROUP` | Wrapper, `ensure` (Linux) | Set to `0` to disable systemd user scopes for tasks (falls back to the watchdog) and for auto-started servers. Without it, a task that can't get a scope (no `systemd-run` on `PATH`, or no user bus at `/run/user/<uid>/bus`) still asks the server and runs at its grant, and prints one warning saying why; with `NICELY_CGROUP=0` it does so without the warning. Either way the task is marked `unscoped` in `nicely status --json`, counted in `/v1/status` `running_unscoped`, and recorded with `unscoped: true` in its `task` event. |
 | `NICELY_CPU_LIMIT` | Wrapper (Linux) | Set to `none` to omit `CPUQuota` on task slices (relying on worker counts alone). |
 | `NICELY_CONTAINER_ARGS` | Exported to `CMD` | Docker flags for the task's containers, for unquoted `docker run $NICELY_CONTAINER_ARGS ...`. See "Docker and other daemons". |
@@ -716,9 +695,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
 | `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients by a per-user server; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
-| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`, in system mode too). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
-| `$STATE_DIRECTORY`, else `/var/lib/nicely/` (`0750`, files `0640`) | System mode: the server's `events-YYYY-MM.jsonl` (deleted after 90 days) and `inputs-*.jsonl`, in place of `$XDG_STATE_HOME/nicely/`. Clients look in `/var/lib/nicely/`. |
-| The socket's directory (`0750`) | System mode: the socket, its identity and its lock, where `/etc/nicely/config.toml` puts the socket. |
+| `$XDG_RUNTIME_DIR/nicely-<uid>/` (`0700`) | Runtime socket `nicely.sock`, authoritative per-socket identity `nicely.sock.identity.json`, lock files (`nicely.lock`, `nicely.start`), nested wrapper sockets (`n<pid>.sock`), and the jobserver FIFOs each `nicely run` makes (`r<pid>.fifo`). Falls back to `$TMPDIR/nicely-<uid>/` or `/tmp/nicely-<uid>/`. |
 
 For optional telemetry-only history tokens and all local-only `task` event fields, see
 [Memory learning](how-it-works.md#memory-learning) and

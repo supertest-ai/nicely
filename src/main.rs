@@ -347,46 +347,9 @@ pub(crate) fn state_dir() -> PathBuf {
         .join("nicely")
 }
 
-/// Where a client finds the server's record: per-user `state_dir()`; in system mode the FHS
-/// `/var/lib/nicely` (`StateDirectory=nicely`), never XDG. `$STATE_DIRECTORY` is the service's own,
-/// so a client never reads it: in another unit it names that unit's directory.
-pub(crate) fn record_dir() -> PathBuf {
-    if config::system().is_none() {
-        return state_dir();
-    }
-    PathBuf::from("/var/lib/nicely")
-}
-
-/// Where `nicely serve` keeps its persistent state (event record, replay input log): in system
-/// mode its unit's `$STATE_DIRECTORY`, else `record_dir()`.
-fn server_state_dir() -> PathBuf {
-    config::system()
-        .and_then(|_| systemd_dir("STATE_DIRECTORY"))
-        .unwrap_or_else(record_dir)
-}
-
-/// A directory systemd.exec(5) passes in `$var`: a colon-separated list, one entry per directory
-/// the unit names. Ours is the one named `nicely`, else the first.
-fn systemd_dir(var: &str) -> Option<PathBuf> {
-    let list = std::env::var_os(var)?;
-    let dirs: Vec<PathBuf> = std::env::split_paths(&list)
-        .filter(|p| p.is_absolute())
-        .collect();
-    let ours = dirs
-        .iter()
-        .position(|p| p.file_name() == Some("nicely".as_ref()));
-    dirs.into_iter().nth(ours.unwrap_or(0))
-}
-
-/// The server's socket: the system config's, else NICELY_SOCK, else the per-user default.
+/// The server's socket: NICELY_SOCK, else the per-user default.
 pub(crate) fn sock_path() -> PathBuf {
-    config::system().map_or_else(
-        || {
-            std::env::var_os("NICELY_SOCK")
-                .map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
-        },
-        |sys| sys.socket.clone(),
-    )
+    std::env::var_os("NICELY_SOCK").map_or_else(|| runtime_dir().join("nicely.sock"), PathBuf::from)
 }
 
 /// (admission rank, weight) of a priority class.
@@ -442,7 +405,7 @@ fn request(s: &UnixStream, n: usize, class: &str, fifo: &File) -> Result<usize, 
 }
 
 /// This user's private runtime directory (`0700`), made if missing: no other user's process may
-/// reach what is in it (in system mode no server of ours makes it so).
+/// reach what is in it.
 pub(crate) fn private_runtime_dir() -> io::Result<PathBuf> {
     let dir = runtime_dir();
     std::fs::create_dir_all(&dir)?;
@@ -944,21 +907,13 @@ fn main() {
 
             let daemon_cgroups = config::daemon_cgroups();
             let log_path = std::env::var_os("NICELY_LOG").map(PathBuf::from);
-            // System mode: the socket's directory, shared with the group. The server makes no
-            // FIFO there: each `nicely run` makes its own (ADR 0002 §4).
-            let system = config::system().is_some();
             let sock = sock_path();
-            let run_dir = system
-                .then(|| sock.parent().map(Path::to_path_buf))
-                .flatten()
-                .unwrap_or_else(runtime_dir);
             let serve = |cfg| {
                 runtime::serve(
                     cfg,
                     sock.clone(),
-                    run_dir.clone(),
-                    system,
-                    server_state_dir(),
+                    runtime_dir(),
+                    state_dir(),
                     log_path.clone(),
                     options.status_http,
                     ceiling.clone(),
