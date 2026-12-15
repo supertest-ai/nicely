@@ -2135,8 +2135,12 @@ fn a_server_that_requires_a_scope_refuses_a_task_it_cannot_scope_and_nothing_run
     );
     // The same arguments and environment, from another binary.
     let c = e.nicely(&run("handed-off"));
+    // Only what `Env::nicely` sets: nothing ambient (a NICELY_PARENT from a wrapper running the
+    // tests would make this a nested task of that wrapper).
     let out = Command::new(&other)
         .args(c.get_args())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .envs(c.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
         .current_dir(&e.dir)
         .output()
