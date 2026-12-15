@@ -616,6 +616,15 @@ fn repo_is_the_origin_remotes_owner_and_name_lowercased_and_never_the_url() {
         "https://github.com/owner",
         "https://github.com/own er/name",
         "https://github.com/../name",
+        // A remote that names no host is a local path: never record it, whatever its shape.
+        "file:///home/alice",
+        "FILE:///home/alice.git",
+        "file:/home/alice",
+        "file:home/alice",
+        "ssh:///home/alice",
+        ":home/alice",
+        "./home/alice",
+        "home/alice",
     ]
     .iter()
     .enumerate()
@@ -648,6 +657,17 @@ fn repo_is_the_origin_remotes_owner_and_name_lowercased_and_never_the_url() {
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
     assert_eq!(repo(&wt).as_deref(), Some("acme/app"));
+    // A submodule records its own origin, from the superproject's `.git/modules/<sub>/config`.
+    let sup = checkout(&d, "sup", &origin("https://github.com/acme/app.git"));
+    let md = sup.join(".git/modules/vendor/lib");
+    std::fs::create_dir_all(&md).unwrap();
+    std::fs::write(md.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(md.join("config"), origin("git@github.com:Acme/Lib.git")).unwrap();
+    let sub = sup.join("vendor/lib");
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(sub.join(".git"), "gitdir: ../../.git/modules/vendor/lib\n").unwrap();
+    assert_eq!(repo(&sub.join("src")).as_deref(), Some("acme/lib"));
+    assert_eq!(repo(&sup.join("vendor")).as_deref(), Some("acme/app"));
     // Not in git.
     let plain = d.join("scratch-dir");
     std::fs::create_dir_all(&plain).unwrap();
