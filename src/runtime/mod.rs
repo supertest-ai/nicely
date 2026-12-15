@@ -111,8 +111,8 @@ pub(crate) fn serve(
     let _trace_file = trace_file::install();
 
     if system {
-        // Whatever the service's umask: the identity beside the socket is group-readable and
-        // nothing the server writes is group-writable (ADR 0002 §3, §12).
+        // Whatever the service's umask: the identity beside the socket and the event record are
+        // group-readable and nothing the server writes is group-writable (ADR 0002 §3, §7, §12).
         unsafe { libc::umask(0o027) };
     }
     std::fs::create_dir_all(&runtime_dir)?;
@@ -163,7 +163,8 @@ pub(crate) fn serve(
     let start_mono = Instant::now();
     let start_wall = now_wall_ms();
     let instance_id = format!("{}-{start_wall}", std::process::id());
-    let mut input_log = InputLogWriter::new(&state_dir, instance_id);
+    let mut input_log =
+        InputLogWriter::new(&state_dir, if system { 0o640 } else { 0o600 }, instance_id);
 
     let (tx, rx) = mpsc::channel::<RuntimeMsg>();
 
