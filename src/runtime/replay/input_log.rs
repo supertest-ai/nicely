@@ -154,8 +154,8 @@ impl InputLogWriter {
     }
 }
 
-/// Deletes segments past retention and returns this instance's plain ones closed over an hour
-/// ago: another live server sharing `dir` may still be writing its own.
+/// Deletes segments past retention and returns plain ones closed over an hour ago that are this
+/// instance's or an exited server's: another live server sharing `dir` may still be writing its own.
 fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> Vec<PathBuf> {
     let cutoff = SystemTime::now()
         .checked_sub(Duration::from_secs(INPUT_RETENTION_DAYS * 86_400))
@@ -175,13 +175,25 @@ fn prune_old_inputs(dir: &Path, active_path: Option<&Path>, instance: &str) -> V
                 let _ = std::fs::remove_file(entry.path());
             } else if modified < hour_ago
                 && s.ends_with(".jsonl")
-                && s.contains(&format!("-{instance}-"))
+                && (s.contains(&format!("-{instance}-")) || writer_exited(&s))
             {
                 closed.push(entry.path());
             }
         }
     }
     closed
+}
+
+/// True when the pid that starts the instance id in `inputs-YYYY-MM-DD-<pid>-…` no longer exists.
+/// A reused pid reads as alive, which only leaves the segment plain.
+fn writer_exited(name: &str) -> bool {
+    let pid = name
+        .get(18..)
+        .and_then(|r| r.split('-').next()?.parse::<i32>().ok());
+    pid.is_some_and(|p| {
+        (unsafe { libc::kill(p, 0) }) != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
 }
 
 /// Gzips closed segments with the system `gzip`, under `nice`; if that fails they stay plain.

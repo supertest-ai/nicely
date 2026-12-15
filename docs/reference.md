@@ -691,7 +691,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_H
 | `$XDG_CONFIG_HOME/nicely/config.toml` | Per-user `govern`, `serve`, `supervised`, `alone_grace_s`, and Linux `daemon_cgroups` defaults (default `~/.config/nicely/config.toml`). |
 | `$XDG_STATE_HOME/nicely/mem/` | Per-task rolling history (last 10 runs per task key; default base `~/.local/state/nicely/`). |
 | `$XDG_STATE_HOME/nicely/events-YYYY-MM.jsonl` | Monthly UTC append-only event record (`server_start`, `run_start`, `run_finish`, `task`, `sample`). |
-| `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for independent `nicely replay`: gzipped (`.jsonl.gz`) an hour after it closes, pruned after 14 days. |
+| `$XDG_STATE_HOME/nicely/inputs-YYYY-MM-DD-<instance>-<seq>.jsonl` | Checkpointed `0600` input segment for `nicely replay`. A running server gzips it to `.jsonl.gz` once it is unmodified for over an hour and its writer is this server or has exited; it is deleted after 14 days unmodified. |
 | `$XDG_STATE_HOME/nicely/serve.log` | Stderr output of an auto-started server. |
 | `$XDG_STATE_HOME/nicely/server.json` | Legacy server identity file kept updated for older clients by a per-user server; removed on clean server exit. |
 | `$XDG_STATE_HOME/nicely/autostart-fail-*.marker` | Short-lived (15 s TTL) autostart failure markers preventing repeated probe delays under concurrent wrappers. |
