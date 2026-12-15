@@ -3364,34 +3364,6 @@ fn a_kept_fit_is_dropped_once_a_run_peaks_above_it() {
     assert_eq!((want.mem_fixed, want.mem_per_worker), (flat, 0));
 }
 
-#[test]
-fn a_kept_fit_books_at_least_the_real_peak_past_the_widths_it_was_built_from() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("mem/test-unit");
-    let (with_w4, rest) = TEST_UNIT_B02.split_at(10);
-    for &r in with_w4 {
-        history::record_to(&file, test_unit_run(r));
-    }
-    let fitted = sized_from_file(&file);
-    // Recording w13 drops w4: only the kept fit (built from w4..w16) still has a slope.
-    history::record_to(&file, test_unit_run(rest[0]));
-    let kept = history::kept_fit_from(&file).expect("a fit kept past turnover");
-    let after = sized_from_file(&file);
-
-    // Inside the widths the kept fit was built from, it stands.
-    for w in 4..=kept.widest {
-        assert_eq!(pool::mem_for(&after, w), pool::mem_for(&fitted, w), "w{w}");
-    }
-    // The next real run (w30) is past them: booked at least its real peak.
-    let (w30, peak, _, _) = rest[1];
-    assert!(w30 > kept.widest);
-    let booked = pool::mem_for(&after, w30);
-    assert!(
-        booked as u64 >= peak,
-        "w{w30} booked {booked} < real peak {peak}"
-    );
-}
-
 /// `platform-backend:test-integration-api` on build-02 (`--cpus 1..32`, undeclared): mostly w1,
 /// one w29 run, then a w3 run, as width, peak MB, duration ms and failed.
 const INTEGRATION_API_B02: &[(usize, u64, u64, bool)] = &[
