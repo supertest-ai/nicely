@@ -35,7 +35,8 @@ pub struct InputLogWriter {
 
 impl InputLogWriter {
     pub fn new(dir: &Path, instance_id: String) -> Self {
-        prune_old_inputs(dir, None, &instance_id);
+        let closed = prune_old_inputs(dir, None, &instance_id);
+        let _ = std::thread::Builder::new().spawn(move || gzip_segments(&closed));
         Self {
             dir: dir.to_path_buf(),
             instance_id,
