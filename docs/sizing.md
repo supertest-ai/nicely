@@ -153,8 +153,10 @@ width**:
 
 - **Activation threshold:** Activates once clean `≥ 400 ms` runs in the 10-run window span at least
   `2×` in width (`widest ≥ 2 × narrowest`, even two runs such as widths `2` and `4`). Fixed-width
-  undeclared tasks (`--cpus N`) and ranged tasks whose clean history spans `< 2×` stay at flat
-  `ceil(max(peak_mb) × 1.25)`.
+  undeclared tasks (`--cpus N`) and ranged tasks whose clean history has never spanned `2×` stay at
+  flat `ceil(max(peak_mb) × 1.25)`.
+- **Kept fit:** The history file keeps the last `2×`-span fit, so the slope survives the narrow run
+  ageing out of the window. It is dropped once a run in the window peaks above it at its own width.
 - **Upper-envelope fit:** Fits `F + p·w` (`F ≥ 0`, `p ≥ 0`) with `1.25×` headroom, anchored at
   `(W, max(flat, ceil(fit(W))))` where `W` is the widest clean evidence width, using the steepest
   integer slope `p ≤ floor(p_fit)` that still clears every active floor run at `w_r < W`

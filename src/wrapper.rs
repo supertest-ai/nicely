@@ -438,14 +438,16 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // Keep unmutated declared/fallback wants so a no-server fallback does not apply --provisional
     // defaults. When both --provisional and --unmeasured are passed, --unmeasured wins.
     let declared = want;
-    let (fallback_want, _) = sized(declared, &measured, container_mem_declared);
+    let kept_fit = (!unmeasured).then(|| history::kept_fit(&key)).flatten();
+    let (fallback_want, _) =
+        history::size_memory(&measured, kept_fit, declared, container_mem_declared);
     if provisional && !unmeasured && options.cpus.is_none() {
         let (pmin, pmax) = PROVISIONAL_DEFAULT_CPUS.resolve(machine_cpus);
         want.cpu_min = pmin;
         want.cpu_max = pmax.min(machine_cpus.max(1));
     }
     let hist_mb;
-    (want, hist_mb) = sized(want, &measured, container_mem_declared);
+    (want, hist_mb) = history::size_memory(&measured, kept_fit, want, container_mem_declared);
     if provisional && !unmeasured && !client_mem_declared && hist_mb.is_none() {
         want.mem_fixed = PROVISIONAL_DEFAULT_MEM_MB;
     }
@@ -1161,9 +1163,11 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
 /// (`--container-mem` declared), only runs with `client_only == true` size memory so containers
 /// are not double-counted. Otherwise only runs with `client_only == false` size memory so
 /// undeclared containers are not under-booked. Also returns the history estimate itself, or `None`
-/// when no matching history exists.
+/// when no matching history exists. Uses no kept fit ([`history::kept_fit`]): for tests and the
+/// simulator; the wrapper calls `history::size_memory` with the key's kept fit.
+#[cfg(test)]
 pub(crate) fn sized(want: Want, h: &[history::Run], client_only: bool) -> (Want, Option<usize>) {
-    history::size_memory(h, want, client_only)
+    history::size_memory(h, None, want, client_only)
 }
 
 /// The WANT line's optional booking ceiling key: `" mem_cap_mb=N"`, or nothing when uncapped.
@@ -3071,7 +3075,8 @@ fn nested_record(want: &str, parent: &str, d: &Done) -> serde_json::Value {
 }
 
 /// Measured memory per task: a flat file per task key, one "workers peak_mb" line per run, the last
-/// 10 kept, under $XDG_STATE_HOME/nicely/mem (default ~/.local/state).
+/// 10 kept, and the last 2x-span fit (a `fit` line), under $XDG_STATE_HOME/nicely/mem (default
+/// ~/.local/state).
 pub(crate) mod history {
     use crate::pool::Want;
     use std::collections::BTreeMap;
@@ -3186,6 +3191,55 @@ pub(crate) mod history {
         load_from(&path(key))
     }
 
+    /// The raw upper-envelope fit `fixed + per_worker * w` (before headroom) of the last ring whose
+    /// clean evidence spanned at least 2x in width, `widest` its widest clean width. Kept so an
+    /// undeclared ranged task keeps its slope after the narrow run ages out of the ring, until a
+    /// run in the ring peaks above it at its own width.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Fit {
+        pub fixed: f64,
+        pub per_worker: f64,
+        pub widest: usize,
+        pub client_only: bool,
+    }
+
+    impl Fit {
+        /// No measured run of its `client_only` kind peaked above it at its own width.
+        fn holds(&self, h: &[Run]) -> bool {
+            evidence(h, self.client_only)
+                .iter()
+                .all(|r| r.mb as f64 <= self.fixed + self.per_worker * r.workers.max(1) as f64)
+        }
+    }
+
+    /// A line: "fit fixed per_worker widest [client_only]". Its first field is not a number, so
+    /// [`parse`] (and an older reader) skips it.
+    fn parse_fit(l: &str) -> Option<Fit> {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.first() != Some(&"fit") {
+            return None;
+        }
+        Some(Fit {
+            fixed: f.get(1)?.parse().ok()?,
+            per_worker: f.get(2)?.parse().ok()?,
+            widest: f.get(3)?.parse().ok()?,
+            client_only: f.contains(&"client_only"),
+        })
+    }
+
+    /// The fit kept in `path`, if any.
+    pub fn kept_fit_from(path: &std::path::Path) -> Option<Fit> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .find_map(parse_fit)
+    }
+
+    /// The fit kept for `key`, if any.
+    pub fn kept_fit(key: &str) -> Option<Fit> {
+        kept_fit_from(&path(key))
+    }
+
     /// Expected run time (ms) for a scheduler's reservations when it can't model one: the longest
     /// recent run that finished (a killed run says little about how long it would have taken); 0 =
     /// unknown.
@@ -3287,6 +3341,42 @@ pub(crate) mod history {
         Some(best)
     }
 
+    /// Measured runs with the same `client_only` flag, dropping entries before any rootful-twin
+    /// sighting.
+    fn evidence(h: &[Run], client_only: bool) -> Vec<&Run> {
+        drop_pre_twin_runs(
+            h.iter()
+                .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
+                .collect(),
+        )
+    }
+
+    /// `(width, peak)` of the clean runs long enough to show their peak.
+    fn fit_points(eligible: &[&Run]) -> Vec<(usize, u64)> {
+        eligible
+            .iter()
+            .filter(|r| !r.killed && !r.failed && r.dur_ms >= MIN_MEM_EVIDENCE_MS)
+            .map(|r| (r.workers.max(1), r.mb))
+            .collect()
+    }
+
+    /// The upper-envelope fit of `points` when they span at least 2x in width (`widest >= 2 *
+    /// narrowest`, which also implies at least two distinct widths).
+    fn span_fit(points: &[(usize, u64)], client_only: bool) -> Option<Fit> {
+        let w_min = points.iter().map(|&(w, _)| w).min()?;
+        let widest = points.iter().map(|&(w, _)| w).max()?;
+        if widest < w_min.saturating_mul(2) {
+            return None;
+        }
+        let (fixed, per_worker) = fit_upper_envelope(points)?;
+        Some(Fit {
+            fixed,
+            per_worker,
+            widest,
+            client_only,
+        })
+    }
+
     /// Drops runs without `rootful_twin` that precede the first `rootful_twin` run.
     fn drop_pre_twin_runs(runs: Vec<&Run>) -> Vec<&Run> {
         match runs.iter().position(|r| r.rootful_twin) {
@@ -3310,9 +3400,11 @@ pub(crate) mod history {
     ///   booking flat at the `2 * W` value beyond `2 * W` via `want.mem_cap` when `p > 0` and
     ///   `2 * W < hi`, while keeping `w >= W` at or above the flat figure and honouring every
     ///   active per-run floor.
+    /// - When an undeclared ranged task's ring spans less than 2x, uses the `kept` fit (from
+    ///   [`kept_fit`]) the same way, its widest width raised to the ring's widest clean width.
     /// - Otherwise (declared fixed-only `--mem`, fixed-width undeclared `--cpus N`, fewer than two
-    ///   distinct clean widths, or undeclared evidence spanning less than 2x), falls back to
-    ///   [`estimate`] unchanged.
+    ///   distinct clean widths, or undeclared evidence spanning less than 2x with no kept fit),
+    ///   falls back to [`estimate`] unchanged.
     ///
     /// **Hard invariant:** at every width `w` in `1..=hi` (covering both the declared range
     /// `lo..=hi` and any grant clamped below `lo` by the server, a nested parent, or `--off-cpus`),
@@ -3323,27 +3415,24 @@ pub(crate) mod history {
     /// booking extrapolates linearly with non-negative slope `mem_per_worker` (flat when
     /// `mem_per_worker == 0`, and held flat past `2 * W` for undeclared ranged fits when
     /// `2 * W < hi`), so it never falls below `(widest observed peak) * 1.25`.
-    pub fn size_memory(h: &[Run], mut want: Want, client_only: bool) -> (Want, Option<usize>) {
+    pub fn size_memory(
+        h: &[Run],
+        kept: Option<Fit>,
+        mut want: Want,
+        client_only: bool,
+    ) -> (Want, Option<usize>) {
         want.mem_cap = None;
         let lo = want.cpu_min.max(1);
         let hi = want.cpu_max.max(lo);
         let undeclared_ranged = want.mem_fixed == 0 && want.mem_per_worker == 0 && hi > lo;
 
         if want.mem_per_worker > 0 || undeclared_ranged {
-            let eligible: Vec<&Run> = drop_pre_twin_runs(
-                h.iter()
-                    .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
-                    .collect(),
-            );
+            let eligible = evidence(h, client_only);
 
             // shortcut: `history::Run` does not record host `mem_pressure` (only the server
             // sampler and monthly event log observe it), so runs under non-OOM memory pressure are
             // not excluded from the fit. OOM-killed runs are marked `killed` and excluded below.
-            let fit_points: Vec<(usize, u64)> = eligible
-                .iter()
-                .filter(|r| !r.killed && !r.failed && r.dur_ms >= MIN_MEM_EVIDENCE_MS)
-                .map(|r| (r.workers.max(1), r.mb))
-                .collect();
+            let fit_points = fit_points(&eligible);
 
             let settled = |i: usize| {
                 eligible[i + 1..]
@@ -3429,21 +3518,20 @@ pub(crate) mod history {
                 }
             } else {
                 // Only fit a slope for undeclared ranged memory when clean evidence spans at least
-                // 2x (`widest >= 2 * narrowest`, which also implies at least two distinct widths);
-                // narrower spans fall through to flat `estimate`.
-                let span_ok = match (
-                    fit_points.iter().map(|&(w, _)| w).min(),
-                    fit_points.iter().map(|&(w, _)| w).max(),
-                ) {
-                    (Some(w_min), Some(w_max)) if w_max >= w_min.saturating_mul(2) => Some(w_max),
-                    _ => None,
-                };
+                // 2x, in the ring or in the fit kept from an earlier ring (which `record_to` drops
+                // once a run peaks above it); otherwise fall through to flat `estimate`.
+                let ring_widest = fit_points.iter().map(|&(w, _)| w).max().unwrap_or(0);
+                let fit = span_fit(&fit_points, client_only).or_else(|| {
+                    kept.filter(|k| k.client_only == client_only).map(|k| Fit {
+                        widest: k.widest.max(ring_widest),
+                        ..k
+                    })
+                });
 
-                if let Some(w_max) = span_ok
-                    && let Some((f_raw, p_raw)) = fit_upper_envelope(&fit_points)
-                {
-                    let f_fit = f_raw * HEADROOM;
-                    let p_fit = p_raw * HEADROOM;
+                if let Some(fit) = fit {
+                    let w_max = fit.widest;
+                    let f_fit = fit.fixed * HEADROOM;
+                    let p_fit = fit.per_worker * HEADROOM;
                     let fit_w_max = f_fit + p_fit * w_max as f64;
 
                     let active: Vec<(usize, usize)> = eligible
@@ -3514,11 +3602,7 @@ pub(crate) mod history {
         client_only: bool,
     ) -> Option<usize> {
         let (per_worker, declared) = if per > 0 { (true, per) } else { (false, fixed) };
-        let h: Vec<&Run> = drop_pre_twin_runs(
-            h.iter()
-                .filter(|r| !r.unmeasured && r.mb > 0 && r.client_only == client_only)
-                .collect(),
-        ); // measured runs with the same client_only flag, dropping entries before any rootful-twin sighting
+        let h = evidence(h, client_only);
         // Without a finished run or a kill, what failed runs used (they may have stopped early)
         // only ever raises its declaration.
         let floor_only = h.iter().all(|r| r.failed);
@@ -3671,12 +3755,26 @@ pub(crate) mod history {
         )
     }
 
+    /// Appends `run`, keeps the last [`KEEP`] runs, and keeps the ring's 2x-span fit, or else the
+    /// fit kept before while no run in the ring peaks above it.
     pub fn record_to(path: &std::path::Path, run: Run) {
         let mut h = load_from(path);
         h.push(run);
-        let body: String = h[h.len().saturating_sub(KEEP)..]
+        let h = &h[h.len().saturating_sub(KEEP)..];
+        let fit = span_fit(&fit_points(&evidence(h, run.client_only)), run.client_only)
+            .or_else(|| kept_fit_from(path).filter(|k| k.holds(h)));
+        let body: String = h
             .iter()
             .map(format_line)
+            .chain(fit.map(|f| {
+                format!(
+                    "fit {} {} {}{}\n",
+                    f.fixed,
+                    f.per_worker,
+                    f.widest,
+                    if f.client_only { " client_only" } else { "" }
+                )
+            }))
             .collect();
         let _ = std::fs::create_dir_all(path.parent().unwrap())
             .and_then(|_| std::fs::write(path, body));
