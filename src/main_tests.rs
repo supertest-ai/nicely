@@ -122,7 +122,11 @@ impl Harness {
         group: &str,
     ) -> Vec<Effect> {
         let conn = ConnId(id);
-        self.step(WireKind::ConnOpened { conn, peer: None });
+        self.step(WireKind::ConnOpened {
+            conn,
+            peer: None,
+            user: None,
+        });
         self.step(WireKind::Frame {
             conn,
             frame: ClientFrame::Want(Box::new(WantFrame {
@@ -166,7 +170,11 @@ impl Harness {
 
     fn add_lease(&mut self, id: u64, class: PriorityClass, want: usize) -> Vec<Effect> {
         let conn = ConnId(id);
-        self.step(WireKind::ConnOpened { conn, peer: None });
+        self.step(WireKind::ConnOpened {
+            conn,
+            peer: None,
+            user: None,
+        });
         self.step_and_settle_fifos(WireKind::Frame {
             conn,
             frame: ClientFrame::Req(ReqObservation {
@@ -669,10 +677,12 @@ fn easy_respects_priority_classes() {
     h.step(WireKind::ConnOpened {
         conn: ConnId(1),
         peer: None,
+        user: None,
     });
     h.step(WireKind::ConnOpened {
         conn: ConnId(2),
         peer: None,
+        user: None,
     });
     h.batch_id += 1;
     let b = vec![
@@ -1035,7 +1045,7 @@ fn runs_are_recorded_when_they_start_and_when_they_finish() {
             pressure_label: "normal".into(),
             load1: 0.0,
             psi_cpu_pct: None,
-            run_liveness: vec![(RunId("4242".into()), false)],
+            run_liveness: vec![(RunId::for_task(None, "4242", TaskId(0)), false)],
             slice_mem_supported: false,
         },
     });
@@ -1074,7 +1084,11 @@ fn a_supervised_server_never_idle_exits_whatever_its_idle_time() {
 /// Asks an idle server to shut down: what it sends back, and whether it starts to leave.
 fn ask_to_shut_down(h: &mut Harness) -> (Vec<ServerFrame>, bool) {
     let conn = ConnId(77);
-    h.step(WireKind::ConnOpened { conn, peer: None });
+    h.step(WireKind::ConnOpened {
+        conn,
+        peer: None,
+        user: None,
+    });
     let effs = h.step(WireKind::Frame {
         conn,
         frame: ClientFrame::ShutdownIfIdle,

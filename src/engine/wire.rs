@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::engine::types::{
-    ConnId, LeaseId, OpId, OversizeKind, OwnerId, PriorityClass, ProcKey, RunId,
+    ConnId, LeaseId, OpId, OversizeKind, OwnerId, PriorityClass, ProcKey, RunId, UserId,
 };
 use crate::pool::Want;
 
@@ -28,6 +28,9 @@ pub enum WireKind {
     ConnOpened {
         conn: ConnId,
         peer: Option<ProcKey>,
+        /// The peer's uid from `SO_PEERCRED` (absent from a trace recorded before it was read).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<UserId>,
     },
     Frame {
         conn: ConnId,

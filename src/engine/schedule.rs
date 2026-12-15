@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::types::{
     BackfillKind, BlockReason, ConnId, LeaseId, OpId, OversizeKind, OwnerId, PriorityClass,
-    QueueId, RunId, SchedMode, TaskId,
+    QueueId, SchedMode, TaskId,
 };
 use crate::engine::world::{
     GrantContext, ImplicitSlot, LeasePhase, LeaseState, PendingOp, TakePurpose, TaskState,
@@ -529,14 +529,6 @@ fn block_remaining_behind_alone(
     }
 }
 
-fn task_run_id(t: &TaskState) -> RunId {
-    RunId(if t.want.group.is_empty() {
-        format!("task-{}", t.id.0)
-    } else {
-        t.want.group.clone()
-    })
-}
-
 /// Queue order within a class: arrival time, then arrival sequence.
 fn task_arrival(w: &WorldState, t: &TaskState) -> (u64, u64) {
     (w.arrival_ms(t.arrival_mono_ms, t.orig_arrival_ms), t.seq)
@@ -548,7 +540,7 @@ fn lease_arrival(w: &WorldState, l: &LeaseState) -> (u64, u64) {
 
 fn task_run_arrival(w: &WorldState, t: &TaskState) -> (u64, u64) {
     w.runs
-        .get(&task_run_id(t))
+        .get(&t.run_id())
         .map_or_else(|| task_arrival(w, t), |r| (r.first_arrival_ms, r.first_seq))
 }
 

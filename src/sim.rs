@@ -384,7 +384,11 @@ fn scenario_fed(
                         batch_id,
                         mono_ms,
                         wall_ms,
-                        kind: WireKind::ConnOpened { conn, peer: None },
+                        kind: WireKind::ConnOpened {
+                            conn,
+                            peer: None,
+                            user: None,
+                        },
                     });
                     seq += 1;
                     batch.push(WirePacket {
@@ -778,6 +782,7 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
                     kind: WireKind::ConnOpened {
                         conn: ConnId(1),
                         peer: None,
+                        user: None,
                     },
                 };
                 seq += 1;
@@ -803,6 +808,7 @@ fn widths_over_runs(runs: &[(Model, bool)]) -> Vec<usize> {
                 kind: WireKind::ConnOpened {
                     conn: ConnId(2),
                     peer: None,
+                    user: None,
                 },
             };
             seq += 1;
@@ -1125,7 +1131,11 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
                         batch_id: id * 2 - 1,
                         mono_ms: 0,
                         wall_ms: 1_700_000_000_000,
-                        kind: WireKind::ConnOpened { conn, peer: None },
+                        kind: WireKind::ConnOpened {
+                            conn,
+                            peer: None,
+                            user: None,
+                        },
                     },
                     WirePacket {
                         seq: seq + 1,
@@ -1206,7 +1216,11 @@ fn sim_v1_peak_packs_low_peak_tasks_and_ratchets_burst_debt() {
             batch_id: *bid,
             mono_ms,
             wall_ms: 1_700_000_000_000 + mono_ms,
-            kind: WireKind::ConnOpened { conn, peer: None },
+            kind: WireKind::ConnOpened {
+                conn,
+                peer: None,
+                user: None,
+            },
         };
         *seq += 1;
         let p2 = WirePacket {

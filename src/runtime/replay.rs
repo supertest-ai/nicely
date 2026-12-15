@@ -560,6 +560,7 @@ pub fn convert_events_jsonl_to_trace(
                 WireKind::ConnOpened {
                     conn: cid,
                     peer: None,
+                    user: None,
                 },
             ));
             timeline.push((
@@ -883,6 +884,7 @@ mod tests {
                 kind: WireKind::ConnOpened {
                     conn: ConnId(1),
                     peer: None,
+                    user: None,
                 },
             },
             WirePacket {
@@ -954,6 +956,7 @@ mod tests {
         opened.kind = WireKind::ConnOpened {
             conn: ConnId(2),
             peer: None,
+            user: None,
         };
         for (offset, mut packet) in [opened, request, disconnect].into_iter().enumerate() {
             packet.seq = 5 + offset as u64;

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::session::DomainFact;
 use crate::engine::types::{
     BackfillKind, BlockReason, ConnId, EngineConfig, LeaseId, OpId, OversizeKind, OwnerId,
-    PoolReason, PriorityClass, ProcKey, QueueId, RunId, TaskId, WatcherId,
+    PoolReason, PriorityClass, ProcKey, QueueId, RunId, TaskId, UserId, WatcherId,
 };
 use crate::engine::wire::{LeaveOutcome, MachineSample, RawNested, WantFrame};
 use crate::pool::{CapReason, ChargeRule, DecideInput, Grant, ceil50};
@@ -195,6 +195,9 @@ pub struct TaskState {
     pub conn: ConnId,
     pub seq: u64,
     pub peer: Option<ProcKey>,
+    /// The connection's kernel-verified uid. The scheduler ignores it for now (ADR 0002 §11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<UserId>,
     pub want: WantFrame,
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
@@ -290,6 +293,11 @@ pub struct TaskState {
 }
 
 impl TaskState {
+    /// The run this task belongs to.
+    pub fn run_id(&self) -> RunId {
+        RunId::for_task(self.user, &self.want.group, self.id)
+    }
+
     /// True when admitted via the oversize run-alone rule (exclusive machine occupancy).
     pub fn run_alone(&self) -> bool {
         self.alone_kind.is_some()
@@ -717,6 +725,8 @@ pub struct WorldState {
     pub machine: MachineFacts,
     pub tasks: BTreeMap<TaskId, TaskState>,
     pub leases: BTreeMap<LeaseId, LeaseState>,
+    /// Serialized as a list: a JSON map's keys must be strings.
+    #[serde(with = "runs_as_list")]
     pub runs: BTreeMap<RunId, RunState>,
     pub watchers: BTreeMap<WatcherId, ConnId>,
     pub pending_ops: BTreeMap<OpId, PendingOp>,
@@ -1260,6 +1270,7 @@ impl WorldState {
                 task,
                 conn,
                 peer,
+                user,
                 want,
             } => {
                 let seq = self.next_arrival_seq;
@@ -1275,11 +1286,7 @@ impl WorldState {
                     })
                     .map(|a| a.min(self.now_wall_ms));
                 let arrival_ms = self.arrival_ms(self.now_mono_ms, orig_arrival_ms);
-                let run_id = RunId(if want.group.is_empty() {
-                    format!("task-{}", task.0)
-                } else {
-                    want.group.clone()
-                });
+                let run_id = RunId::for_task(user, &want.group, task);
                 let mut is_new_run = false;
                 let run_entry = self.runs.entry(run_id.clone()).or_insert_with(|| {
                     is_new_run = true;
@@ -1312,6 +1319,7 @@ impl WorldState {
                         conn,
                         seq,
                         peer,
+                        user,
                         want: *want,
                         arrival_mono_ms: self.now_mono_ms,
                         arrival_wall_ms: self.now_wall_ms,
@@ -1905,17 +1913,7 @@ impl WorldState {
         delta.accepted_sample = true;
 
         // Check run liveness for deterministic `run_finish`.
-        let live_runs: BTreeSet<RunId> = self
-            .tasks
-            .values()
-            .map(|t| {
-                RunId(if t.want.group.is_empty() {
-                    format!("task-{}", t.id.0)
-                } else {
-                    t.want.group.clone()
-                })
-            })
-            .collect();
+        let live_runs: BTreeSet<RunId> = self.tasks.values().map(TaskState::run_id).collect();
         let gone_map: BTreeMap<RunId, bool> = sample.run_liveness.into_iter().collect();
         self.runs.retain(|rid, r| {
             if live_runs.contains(rid) {
@@ -2055,11 +2053,7 @@ impl WorldState {
         }
 
         // Update run stats and seal task record.
-        let run_id = RunId(if t.want.group.is_empty() {
-            format!("task-{}", t.id.0)
-        } else {
-            t.want.group.clone()
-        });
+        let run_id = t.run_id();
         if let Some(r) = self.runs.get_mut(&run_id) {
             r.done_count += usize::from(t.grant.is_some());
             r.last_wall_ms = self.now_wall_ms;
@@ -2341,3 +2335,25 @@ impl WorldState {
 
 #[cfg(test)]
 mod tests;
+
+/// `WorldState::runs` as a list of its runs, each of which carries its own id.
+mod runs_as_list {
+    use super::{BTreeMap, RunId, RunState};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        runs: &BTreeMap<RunId, RunState>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(runs.values())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<RunId, RunState>, D::Error> {
+        Ok(Vec::<RunState>::deserialize(d)?
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect())
+    }
+}

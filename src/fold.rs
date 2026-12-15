@@ -901,6 +901,7 @@ mod tests {
     ) -> TaskRecord {
         TaskRecord {
             t,
+            uid: None,
             run: "r".into(),
             task: "k".into(),
             task_id: None,

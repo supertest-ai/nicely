@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::config::DaemonCgroups;
 #[cfg(any(target_os = "linux", test))]
 use crate::config::{CgroupSegment, DaemonCgroupEntry};
-use crate::engine::types::{ProcKey, RunId};
+use crate::engine::types::{ProcKey, RunId, UserId};
 use crate::engine::wire::{MachineSample, RootUsage, SampleRoot};
 use crate::machine;
 
@@ -490,6 +490,33 @@ pub fn peer_pid(stream: &UnixStream) -> Option<i32> {
     }
 }
 
+/// Reads the peer's uid from a connected `UnixStream` (`getpeereid` / `SO_PEERCRED`).
+pub fn peer_user(stream: &UnixStream) -> Option<UserId> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    {
+        let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+        let rc = unsafe { libc::getpeereid(fd, &raw mut uid, &raw mut gid) };
+        (rc == 0).then_some(UserId(uid))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &raw mut len,
+            )
+        };
+        (rc == 0).then_some(UserId(cred.uid))
+    }
+}
+
 /// Fresh request-time ancestry observation (walks parent PIDs all the way through **PID 1**,
 /// cycle-guarded, plus `pgrp_leader_parent` for reparented children in a governed process group).
 pub fn observe_req_ancestry(peer: Option<ProcKey>) -> (Option<i32>, Vec<ProcKey>, Option<ProcKey>) {
@@ -587,7 +614,7 @@ impl Sampler {
         let now = Instant::now();
         let run_liveness: Vec<(RunId, bool)> = run_pids
             .iter()
-            .map(|rid| (rid.clone(), !pid_gone(&rid.0)))
+            .map(|rid| (rid.clone(), !pid_gone(&rid.group)))
             .collect();
 
         let cur_busy = crate::machine_busy();

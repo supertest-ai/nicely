@@ -125,6 +125,9 @@ pub struct RunView {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct TaskView {
     pub id: u64,
+    /// The uid of the user who asked, from the kernel. Absent from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
     /// Its run's key in `runs`.
     pub group: String,
     pub run: String,

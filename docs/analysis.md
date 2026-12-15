@@ -52,6 +52,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 | Field | Meaning |
 |---|---|
 | `run`, `task`, `thread`, `group` | Labels: `run` (`NICELY_LABEL`, else git branch, else directory basename), `task` (`MOON_TARGET`, else `--key`, else command basename), `thread` (`T3CODE_THREAD_ID` if set; stays local), and `group` (`NICELY_GROUP`, else nearest `moon` ancestor PID, else wrapper PID). |
+| `uid` | The kernel-verified uid (`SO_PEERCRED`) of the user who asked. Also on `run_start` and `run_finish`, where runs from `NICELY_GROUP` are scoped by it. Omitted by older servers. Stays local (not shipped by OTel). |
 | `task_id` | Optional unique per-task identifier matching `NICELY_TASK_ID`, `--label=nicely.task=<id>`, and `nicely status --json` (`task_id`). Nested tasks carry their parent's `task_id`. Omitted when sent by an older wrapper. Stays local (not shipped by OTel). |
 | `parent` | Nested tasks only: the task label of the wrapper whose grant it ran inside. Absent on top-level tasks. Stays local (not shipped by OTel). |
 | `class` | `interactive`, `gate`, or `background`. |
@@ -87,7 +88,7 @@ forces `kind: "task"`, and null-fills missing top-level decision fields.
 
 A run corresponds to a scheduling group (one `moon run` or one `NICELY_GROUP`):
 
-- **`run_start`:** `t`, `kind`, `group`, `run`, `class`, `thread`.
+- **`run_start`:** `t`, `kind`, `group`, `uid`, `run`, `class`, `thread`.
 - **`run_finish`:** adds `tasks` (how many ran), `start_ms`, `finish_ms` (its last task's end), and
   `duration_ms`. Emitted when nothing in the run is queued or running and either its `moon` PID has
   exited or the run has been idle for 10 minutes.
@@ -356,14 +357,14 @@ so plain labels cannot leak through unexpected fields. Every field marked "Stays
 OTel in the tables above is stripped by [`docs/otel/collector.yaml`](otel/collector.yaml):
 
 - **`task`:** ships the documented fields **except** the local-only fields: labels and decision
-  debug (`thread`, `parent`, `task_id`, `decision`, `model`), undeclared auto-fit cap (`mem_cap_mb`,
+  debug (`uid`, `thread`, `parent`, `task_id`, `decision`, `model`), undeclared auto-fit cap (`mem_cap_mb`,
   `mem_cap_bound`), container booking and telemetry (`container_mem_mb`,
   `container_mem_per_worker_mb`, `container_mem_host_mb`, `container_mem_vm_mb`,
   `container_peak_mb`, `container_cgroup`, `container_left_running`), Linux CPU throttling
   (`throttled_usec`), stopped-child teardowns (`stopped_sig`), Linux task-slice non-reclaimable
   memory (`slice_nonreclaimable_peak_mb`), and Linux daemon telemetry (`daemon_peak_mb`,
   `daemon_shared`, `daemon_base_mb`).
-- **`run_start` and `run_finish`:** ship the documented fields **except** `thread`.
+- **`run_start` and `run_finish`:** ship the documented fields **except** `thread` and `uid`.
 - **`sample`:** ships the documented fields **except** the local-only replay helpers
   (`mem_budget_base_mb`, `mem_budget_explicit`, `mem_phys_mb`), macOS container VM fields
   (`container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`), and measured memory

@@ -36,10 +36,54 @@ id_type!(
     "Monotonic identifier for an asynchronous stateful effect."
 );
 
-/// Logical run identifier (usually the parent group string from `WANT`, or a synthetic lease run).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// The kernel-verified uid of a connection's peer (`SO_PEERCRED`), read once at the socket edge
+/// (ADR 0002 §3). Never a value a client reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct RunId(pub String);
+pub struct UserId(pub u32);
+
+/// Logical run identifier: the `WANT`'s group, else a run of the task's own, scoped by the user
+/// who asked, so two users who pick the same group don't share a run (ADR 0002 §3).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(from = "RunIdRepr")]
+pub struct RunId {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<UserId>,
+    pub group: String,
+}
+
+impl RunId {
+    /// The run of a task with this `WANT` group (empty: none) from `user`.
+    pub fn for_task(user: Option<UserId>, group: &str, task: TaskId) -> Self {
+        let group = if group.is_empty() {
+            format!("task-{}", task.0)
+        } else {
+            group.to_string()
+        };
+        RunId { user, group }
+    }
+}
+
+/// A trace from before runs were scoped by user names a run by its group alone.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RunIdRepr {
+    Group(String),
+    Scoped {
+        #[serde(default)]
+        user: Option<UserId>,
+        group: String,
+    },
+}
+
+impl From<RunIdRepr> for RunId {
+    fn from(r: RunIdRepr) -> Self {
+        match r {
+            RunIdRepr::Group(group) => RunId { user: None, group },
+            RunIdRepr::Scoped { user, group } => RunId { user, group },
+        }
+    }
+}
 
 /// Process identity resistant to PID reuse: `(pid, start_time_ticks)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -1,7 +1,8 @@
 use super::*;
 use crate::engine::effect::EventRecord;
 use crate::engine::types::{
-    ConnId, LeaseId, OwnerId, PriorityClass, ProcKey, SchedMode, TRACE_SCHEMA_VERSION, TaskId,
+    ConnId, LeaseId, OwnerId, PriorityClass, ProcKey, RunId, SchedMode, TRACE_SCHEMA_VERSION,
+    TaskId, UserId,
 };
 use crate::engine::wire::{
     ClientFrame, RawNested, ReqObservation, ServerFrame, WantFrame, WireKind,
@@ -79,8 +80,87 @@ fn request(
     peer: Option<ProcKey>,
     frame: ClientFrame,
 ) -> Vec<Effect> {
-    send(state, seq, WireKind::ConnOpened { conn, peer });
+    send(
+        state,
+        seq,
+        WireKind::ConnOpened {
+            conn,
+            peer,
+            user: None,
+        },
+    );
     send(state, seq, WireKind::Frame { conn, frame })
+}
+
+/// A run a batch started, as `(group, uid)`.
+type RunStarted = (String, Option<UserId>);
+
+/// The runs a batch of effects started, and the uid of each task it sealed.
+fn run_starts_and_task_uids(effects: &[Effect]) -> (Vec<RunStarted>, Vec<Option<UserId>>) {
+    let (mut runs, mut tasks) = (Vec::new(), Vec::new());
+    for e in effects {
+        if let Effect::Record { record } = e {
+            match record.as_ref() {
+                EventRecord::RunStart(r) => runs.push((r.group.clone(), r.uid)),
+                EventRecord::Task(t) => tasks.push(t.uid),
+                _ => {}
+            }
+        }
+    }
+    (runs, tasks)
+}
+
+#[test]
+fn users_who_pick_the_same_group_get_runs_of_their_own_and_tasks_record_their_uid() {
+    let mut s = EngineState::new(EngineConfig::new(8, 16_000), 1_700_000_000_000);
+    let mut seq = 0;
+    let (alice, bob) = (Some(UserId(1001)), Some(UserId(1002)));
+    let mut ask = |s: &mut EngineState, conn: u64, user: Option<UserId>| {
+        let conn = ConnId(conn);
+        send(
+            s,
+            &mut seq,
+            WireKind::ConnOpened {
+                conn,
+                peer: None,
+                user,
+            },
+        );
+        let frame = want_frame(1, 1, PriorityClass::Gate, None);
+        run_starts_and_task_uids(&send(s, &mut seq, WireKind::Frame { conn, frame })).0
+    };
+    assert_eq!(ask(&mut s, 1, alice), [("g".to_string(), alice)]);
+    assert_eq!(
+        ask(&mut s, 2, bob),
+        [("g".to_string(), bob)],
+        "bob's own run"
+    );
+    assert!(
+        ask(&mut s, 3, alice).is_empty(),
+        "alice's second task joins her run"
+    );
+    assert_eq!(s.world.runs.len(), 2);
+
+    // A checkpoint keeps both runs apart.
+    let back: crate::engine::world::WorldState =
+        serde_json::from_value(serde_json::to_value(&s.world).unwrap()).unwrap();
+    assert_eq!(back.runs, s.world.runs);
+
+    seq += 1;
+    let closed = step(
+        &mut s,
+        &make_pkt(seq, seq * 10, WireKind::ConnClosed { conn: ConnId(2) }),
+    );
+    assert_eq!(run_starts_and_task_uids(&closed).1, [bob]);
+}
+
+#[test]
+fn a_run_id_from_a_trace_before_users_is_its_group_alone() {
+    let old: RunId = serde_json::from_str("\"4242\"").unwrap();
+    assert_eq!(old, RunId::for_task(None, "4242", TaskId(1)));
+    let scoped = RunId::for_task(Some(UserId(7)), "4242", TaskId(1));
+    let back: RunId = serde_json::from_value(serde_json::to_value(&scoped).unwrap()).unwrap();
+    assert_eq!(back, scoped);
 }
 
 #[test]
@@ -753,6 +833,7 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: Some(p_key),
+                user: None,
             },
         ),
     );
@@ -788,6 +869,7 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
             WireKind::ConnOpened {
                 conn: ConnId(2),
                 peer: Some(c_key),
+                user: None,
             },
         ),
     );
@@ -827,6 +909,7 @@ fn nested_one_token_chain_never_deadlocks_and_conserves_charge() {
             WireKind::ConnOpened {
                 conn: ConnId(3),
                 peer: Some(g_key),
+                user: None,
             },
         ),
     );
@@ -931,6 +1014,7 @@ fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: Some(p_key),
+                user: None,
             },
         ),
     );
@@ -958,6 +1042,7 @@ fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
             WireKind::ConnOpened {
                 conn: ConnId(2),
                 peer: Some(c1_key),
+                user: None,
             },
         ),
     );
@@ -984,6 +1069,7 @@ fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
             WireKind::ConnOpened {
                 conn: ConnId(3),
                 peer: Some(c2_key),
+                user: None,
             },
         ),
     );
@@ -1013,6 +1099,7 @@ fn rolling_nested_children_never_starve_a_queued_two_cpu_gate() {
             WireKind::ConnOpened {
                 conn: ConnId(4),
                 peer: None,
+                user: None,
             },
         ),
     );
@@ -1065,6 +1152,7 @@ fn orphan_promotion_from_fractional_task_backs_charge_at_lend_time_and_never_inf
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: Some(t_key),
+                user: None,
             },
         ),
     );
@@ -1092,6 +1180,7 @@ fn orphan_promotion_from_fractional_task_backs_charge_at_lend_time_and_never_inf
             WireKind::ConnOpened {
                 conn: ConnId(2),
                 peer: Some(l_key),
+                user: None,
             },
         ),
     );
@@ -1150,6 +1239,7 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: Some(p_key),
+                user: None,
             },
         ),
     );
@@ -1177,6 +1267,7 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
             WireKind::ConnOpened {
                 conn: ConnId(2),
                 peer: Some(g_key),
+                user: None,
             },
         ),
     );
@@ -1241,6 +1332,7 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
             WireKind::ConnOpened {
                 conn: ConnId(3),
                 peer: None,
+                user: None,
             },
         ),
     );
@@ -1265,6 +1357,7 @@ fn root_promotion_rebases_pending_put_to_pool_root_and_releases_unwritten_byte()
             WireKind::ConnOpened {
                 conn: ConnId(4),
                 peer: None,
+                user: None,
             },
         ),
     );
@@ -1337,7 +1430,15 @@ fn nested_lease_keeps_pending_tokens_reserved_when_its_owners_finish() {
         step(state, &make_pkt(*seq, *seq * 10, kind))
     };
     let connect = |state: &mut EngineState, seq: &mut u64, conn, peer, frame| {
-        send(state, seq, WireKind::ConnOpened { conn, peer });
+        send(
+            state,
+            seq,
+            WireKind::ConnOpened {
+                conn,
+                peer,
+                user: None,
+            },
+        );
         send(state, seq, WireKind::Frame { conn, frame })
     };
     connect(
@@ -1464,6 +1565,7 @@ fn eof_after_fifo_made_before_grant_suppresses_grant_and_holds_through_put_faile
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: None,
+                user: None,
             },
         ),
     );
@@ -1598,6 +1700,7 @@ fn nested_record_serializes_as_kind_task_with_explicit_nulls_and_replay_matches_
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: None,
+                user: None,
             },
         ),
         make_pkt(
@@ -2348,6 +2451,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
         WireKind::ConnOpened {
             conn: ConnId(1),
             peer: None,
+            user: None,
         },
     );
     let e1 = push(
@@ -2392,6 +2496,7 @@ fn folded_container_mem_oversize_runs_alone_and_toggling_vm_replays_deterministi
         WireKind::ConnOpened {
             conn: ConnId(2),
             peer: None,
+            user: None,
         },
     );
     let e2 = push(
@@ -2528,6 +2633,7 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
         WireKind::ConnOpened {
             conn: ConnId(1),
             peer: None,
+            user: None,
         },
     );
     push(
@@ -2544,6 +2650,7 @@ fn container_budget_refresh_changes_admission_and_replays_deterministically() {
         WireKind::ConnOpened {
             conn: ConnId(2),
             peer: None,
+            user: None,
         },
     );
     let e2 = push(
@@ -2689,6 +2796,7 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
         WireKind::ConnOpened {
             conn: ConnId(1),
             peer: None,
+            user: None,
         },
     );
     let e1 = push(
@@ -2723,6 +2831,7 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
         WireKind::ConnOpened {
             conn: ConnId(2),
             peer: None,
+            user: None,
         },
     );
     let e2 = push(
@@ -2759,6 +2868,7 @@ fn lazy_container_vm_probe_triggers_on_first_cmem_task_and_replays_deterministic
         WireKind::ConnOpened {
             conn: ConnId(3),
             peer: None,
+            user: None,
         },
     );
     let e3 = push(
@@ -4111,6 +4221,7 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: None,
+                user: None,
             },
         );
         let e1 = at(
@@ -4130,6 +4241,7 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             WireKind::ConnOpened {
                 conn: ConnId(2),
                 peer: None,
+                user: None,
             },
         );
         let e2 = at(
@@ -4164,6 +4276,7 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             WireKind::ConnOpened {
                 conn: ConnId(3),
                 peer: None,
+                user: None,
             },
         );
         let e3 = at(
@@ -4199,6 +4312,7 @@ fn oversize_waits_without_blocking_during_grace_then_drains_and_runs_alone() {
             WireKind::ConnOpened {
                 conn: ConnId(4),
                 peer: None,
+                user: None,
             },
         );
         let e4 = at(
@@ -4745,6 +4859,7 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: None,
+                user: None,
             },
         );
         let e1 = at(
@@ -4763,6 +4878,7 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             WireKind::ConnOpened {
                 conn: ConnId(2),
                 peer: None,
+                user: None,
             },
         );
         let e2 = at(
@@ -4796,6 +4912,7 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             WireKind::ConnOpened {
                 conn: ConnId(3),
                 peer: None,
+                user: None,
             },
         );
         let e3 = at(
@@ -4819,6 +4936,7 @@ fn container_mem_per_worker_lowest_booking_drives_oversize_run_alone_and_ceiling
             WireKind::ConnOpened {
                 conn: ConnId(4),
                 peer: None,
+                user: None,
             },
         );
         let e4 = at(
@@ -6250,7 +6368,11 @@ fn request_at(
         state,
         seq,
         mono_ms,
-        WireKind::ConnOpened { conn, peer: None },
+        WireKind::ConnOpened {
+            conn,
+            peer: None,
+            user: None,
+        },
     );
     send_at(state, seq, mono_ms, WireKind::Frame { conn, frame })
 }
@@ -9513,6 +9635,7 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
             WireKind::ConnOpened {
                 conn: ConnId(1),
                 peer: Some(t_key),
+                user: None,
             },
         ),
     );
@@ -9540,6 +9663,7 @@ fn v1_peak_charge_decay_floors_at_lent_legacy_child_slots_and_preserves_root_pro
             WireKind::ConnOpened {
                 conn: ConnId(2),
                 peer: Some(l_key),
+                user: None,
             },
         ),
     );
