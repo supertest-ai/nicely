@@ -2024,10 +2024,17 @@ impl WorldState {
             }
         }
         // Promote any surviving legacy child leases to root leases, transferring the task's
-        // already-backed integer charge (exact conservation: sum_after <= sum_before!).
+        // already-backed integer charge (exact conservation: sum_after <= sum_before!). A task
+        // with a kill handle transfers none: its leases run in its slice, so the slice kill holds
+        // all of its charge until the slice is empty (ADR 0002 §4).
+        let sliced = t.kill_cgroup.is_some();
         let mut remaining_task_charge = t.charge_mc;
         for (&clid, &borrowed) in &t.legacy_children {
-            let transfer_mc = ((borrowed as u64) * 1000).min(remaining_task_charge);
+            let transfer_mc = if sliced {
+                0
+            } else {
+                ((borrowed as u64) * 1000).min(remaining_task_charge)
+            };
             remaining_task_charge = remaining_task_charge.saturating_sub(transfer_mc);
             if let Some(cl) = self.leases.get_mut(&clid) {
                 cl.owner = None;
