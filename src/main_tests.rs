@@ -461,10 +461,14 @@ fn a_background_qos_process_counts_as_yielding() {
 fn cpu_counts_a_lease_tree_including_reaped_children() {
     let dir = std::env::temp_dir().join(format!("nicely-times-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    // Owner-only, and refused if it is still there, so no other user can reach the FIFOs.
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&dir)
+        .unwrap();
     let (go, out) = (dir.join("go"), dir.join("out"));
     assert!(
         Command::new("mkfifo")
+            .args(["-m", "600"])
             .args([&go, &out])
             .status()
             .unwrap()
@@ -477,12 +481,16 @@ fn cpu_counts_a_lease_tree_including_reaped_children() {
         go = go.display(),
         out = out.display(),
     );
-    let mut child = Command::new("sh")
-        .args(["-c", &script])
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let root = child.id() as i32;
+    // Killed if the test panics; in the test's own process group, so an interrupt reaches it too.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = Reap(Command::new("sh").args(["-c", &script]).spawn().unwrap());
+    let root = child.0.id() as i32;
     // Opening a FIFO to write returns once the shell has opened it to read: the shell is waiting
     // until the writer is dropped.
     let blocked = || std::fs::OpenOptions::new().write(true).open(&go).unwrap();
@@ -493,7 +501,7 @@ fn cpu_counts_a_lease_tree_including_reaped_children() {
     let held = blocked();
     let b = cpu_sample(&[root]);
     drop(held);
-    child.wait().unwrap();
+    child.0.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let ours = b.trees[&root].0 - a.trees.get(&root).map_or(0.0, |t| t.0);
     let secs: f64 = times
