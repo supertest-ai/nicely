@@ -2018,11 +2018,16 @@ impl ContainerVmProbe {
         } else {
             Some(OsString::from("docker"))
         };
-        Self::new_lazy(
-            docker_cmd,
-            DOCKER_INFO_TIMEOUT,
-            CONTAINER_VM_REFRESH_INTERVAL,
-        )
+        // A test's fake docker answers, but under load its start alone can outlast the real bound,
+        // and the timeout would decide the test, not the code under it.
+        #[cfg(debug_assertions)]
+        let timeout = std::env::var("NICELY_TEST_DOCKER_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(DOCKER_INFO_TIMEOUT, Duration::from_millis);
+        #[cfg(not(debug_assertions))]
+        let timeout = DOCKER_INFO_TIMEOUT;
+        Self::new_lazy(docker_cmd, timeout, CONTAINER_VM_REFRESH_INTERVAL)
     }
 
     /// True if this server has a docker command configured for lazy probing.
@@ -2055,6 +2060,15 @@ impl ContainerVmProbe {
     /// Runs the initial `docker info` probe on the first `--container-mem` task and arms
     /// subsequent 60 s refreshes.
     pub fn probe_initial(&mut self, now: Instant) -> Option<usize> {
+        self.probe_initial_with(now, probe_docker_vm_mem_mb)
+    }
+
+    /// [`Self::probe_initial`], with `probe` standing in for `docker info`.
+    fn probe_initial_with(
+        &mut self,
+        now: Instant,
+        probe: impl FnOnce(&OsStr, Duration) -> DockerProbeResult,
+    ) -> Option<usize> {
         self.active = true;
         self.last_checked = Some(now);
         self.consecutive_failures = 0;
@@ -2062,7 +2076,7 @@ impl ContainerVmProbe {
             self.cached_vm_mem_mb = None;
             return None;
         };
-        match probe_docker_vm_mem_mb(cmd, self.timeout) {
+        match probe(cmd, self.timeout) {
             DockerProbeResult::Ok(mb) => {
                 self.cached_vm_mem_mb = Some(mb);
                 self.logged_off = false;
@@ -2120,9 +2134,12 @@ impl ContainerVmProbe {
         }
     }
 
-    fn refresh_if_due_inner(
+    /// Refreshes like [`Self::refresh_if_due`], with `probe` standing in for `docker info`, and
+    /// says whether the gate switched.
+    fn refresh_if_due_with(
         &mut self,
         now: Instant,
+        probe: impl FnOnce(&OsStr, Duration) -> DockerProbeResult,
     ) -> (Option<usize>, Option<ContainerVmTransition>) {
         if !self.active {
             return (None, None);
@@ -2137,7 +2154,7 @@ impl ContainerVmProbe {
             return (self.cached_vm_mem_mb, None);
         }
         self.last_checked = Some(now);
-        let res = probe_docker_vm_mem_mb(cmd, self.timeout);
+        let res = probe(cmd, self.timeout);
         let transition = self.apply_refresh(res);
         match transition {
             Some(ContainerVmTransition::SwitchedOff) => {
@@ -2157,7 +2174,7 @@ impl ContainerVmProbe {
 
     /// Refreshes the cached VM memory if active and `refresh_interval` has elapsed since `last_checked`.
     pub fn refresh_if_due(&mut self, now: Instant) -> Option<usize> {
-        self.refresh_if_due_inner(now).0
+        self.refresh_if_due_with(now, probe_docker_vm_mem_mb).0
     }
 }
 
@@ -3132,6 +3149,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
         let good = make_script("docker-ok", "#!/bin/sh\necho \"8589934592 linux\"\n");
         let fail = make_script("docker-fail", "#!/bin/sh\nexit 1\n");
+        let bad = make_script("docker-bad", "#!/bin/sh\necho not-valid-output\n");
         let hang_pid = tmp.path().join("hang.pid");
         let hang = make_script(
             "docker-hang",
@@ -3141,23 +3159,22 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
             ),
         );
 
+        // A probe that answers returns as soon as it exits; an hour's bound only keeps a slow
+        // start on a loaded machine from reading as a timeout.
+        let answered = Duration::from_secs(3600);
         // Working docker -> Ok(VM MB).
         assert_eq!(
-            probe_docker_vm_mem_mb(good.as_os_str(), Duration::from_secs(10)),
+            probe_docker_vm_mem_mb(good.as_os_str(), answered),
             DockerProbeResult::Ok(8192)
         );
-        // Non-zero exit or missing binary -> Failed.
-        assert_eq!(
-            probe_docker_vm_mem_mb(fail.as_os_str(), Duration::from_secs(10)),
-            DockerProbeResult::Failed
-        );
-        assert_eq!(
-            probe_docker_vm_mem_mb(
-                tmp.path().join("no-such-docker").as_os_str(),
-                Duration::from_secs(10)
-            ),
-            DockerProbeResult::Failed
-        );
+        // Non-zero exit, unparseable output or missing binary -> Failed.
+        for cmd in [fail, bad, tmp.path().join("no-such-docker")] {
+            assert_eq!(
+                probe_docker_vm_mem_mb(cmd.as_os_str(), answered),
+                DockerProbeResult::Failed,
+                "{cmd:?}"
+            );
+        }
         // Hanging docker -> TimedOut and process group killed.
         assert_eq!(
             probe_docker_vm_mem_mb(hang.as_os_str(), Duration::from_millis(200)),
@@ -3174,143 +3191,127 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         }
     }
 
+    /// A `docker info` stand-in that always answers `res`. The probe's timing and process
+    /// handling are [`docker_probe_handles_success_failure_and_timeout`]'s; these tests check
+    /// what the gate does with each answer, so they never race a real timeout.
+    fn answers(res: DockerProbeResult) -> impl FnOnce(&OsStr, Duration) -> DockerProbeResult {
+        move |_, _| res
+    }
+
     #[test]
     fn container_vm_probe_stays_dormant_until_initial_probe_then_refreshes_on_interval() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state_file = tmp.path().join("vm-bytes");
-        let marker = tmp.path().join("ran");
-        std::fs::write(&state_file, "4294967296 linux\n").unwrap();
-        let docker = tmp.path().join("docker-dyn");
-        script(
-            &docker,
-            &format!(
-                "#!/bin/sh\ntouch \"{}\"\ncat \"{}\"\n",
-                marker.display(),
-                state_file.display()
-            ),
-        );
-
         let t0 = Instant::now();
         let mut probe = ContainerVmProbe::new_lazy(
-            Some(docker.into_os_string()),
-            Duration::from_secs(2),
+            Some("docker".into()),
+            DOCKER_INFO_TIMEOUT,
             Duration::from_secs(60),
         );
+        let mut ran = false;
         assert_eq!(probe.vm_mem_mb(), None);
-        // Before probe_initial, refresh_if_due never executes docker even after the interval.
-        assert_eq!(probe.refresh_if_due(t0 + Duration::from_secs(120)), None);
-        assert!(!marker.exists(), "dormant probe must not invoke docker");
+        // Before probe_initial, a refresh never executes docker even after the interval.
+        assert_eq!(
+            probe.refresh_if_due_with(t0 + Duration::from_secs(120), |_, _| {
+                ran = true;
+                DockerProbeResult::Ok(4096)
+            }),
+            (None, None)
+        );
+        assert!(!ran, "dormant probe must not invoke docker");
 
         // First --container-mem task triggers probe_initial.
-        assert_eq!(probe.probe_initial(t0), Some(4096));
-        assert!(marker.exists());
-        assert_eq!(probe.vm_mem_mb(), Some(4096));
-
-        // Update underlying value; before 60 s elapses, cached value stays.
-        std::fs::write(&state_file, "8589934592 linux\n").unwrap();
         assert_eq!(
-            probe.refresh_if_due(t0 + Duration::from_secs(30)),
+            probe.probe_initial_with(t0, answers(DockerProbeResult::Ok(4096))),
             Some(4096)
         );
+        assert_eq!(probe.vm_mem_mb(), Some(4096));
+
+        // Before 60 s elapses, the cached value stays and docker isn't asked.
+        assert_eq!(
+            probe.refresh_if_due_with(t0 + Duration::from_secs(30), |_, _| {
+                ran = true;
+                DockerProbeResult::Ok(8192)
+            }),
+            (Some(4096), None)
+        );
+        assert!(!ran, "a refresh before the interval must not invoke docker");
 
         // Once 60 s has elapsed, probe refreshes and picks up 8192 MB.
         assert_eq!(
-            probe.refresh_if_due(t0 + Duration::from_secs(60)),
-            Some(8192)
+            probe.refresh_if_due_with(
+                t0 + Duration::from_secs(60),
+                answers(DockerProbeResult::Ok(8192))
+            ),
+            (Some(8192), None)
         );
     }
 
     #[test]
     fn container_vm_probe_keeps_budget_through_timeouts_and_requires_three_fast_failures() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mode_file = tmp.path().join("mode");
-        let docker = tmp.path().join("docker-resilient");
-        script(
-            &docker,
-            &format!(
-                "#!/bin/sh\nIFS= read -r mode < \"{}\"\ncase \"$mode\" in\n  timeout) exec sleep 30 ;;\n  fail) exit 1 ;;\n  bad) echo \"not-valid-output\" ;;\n  *) echo \"$mode\" ;;\nesac\n",
-                mode_file.display()
-            ),
-        );
-
+        use DockerProbeResult::{Failed, Ok, TimedOut};
         let t0 = Instant::now();
         let interval = Duration::from_secs(60);
-        let timeout = Duration::from_millis(300);
+        let lazy =
+            || ContainerVmProbe::new_lazy(Some("docker".into()), DOCKER_INFO_TIMEOUT, interval);
 
         // Initial probe with no prior value stays off on fast failure or timeout.
-        std::fs::write(&mode_file, "fail\n").unwrap();
-        let mut startup_fail =
-            ContainerVmProbe::new_lazy(Some(docker.clone().into_os_string()), timeout, interval);
-        assert_eq!(startup_fail.probe_initial(t0), None);
-        assert_eq!(startup_fail.vm_mem_mb(), None);
-
-        std::fs::write(&mode_file, "timeout\n").unwrap();
-        let mut startup_timeout =
-            ContainerVmProbe::new_lazy(Some(docker.clone().into_os_string()), timeout, interval);
-        assert_eq!(startup_timeout.probe_initial(t0), None);
-        assert_eq!(startup_timeout.vm_mem_mb(), None);
+        for res in [Failed, TimedOut] {
+            let mut startup = lazy();
+            assert_eq!(
+                startup.probe_initial_with(t0, answers(res)),
+                None,
+                "{res:?}"
+            );
+            assert_eq!(startup.vm_mem_mb(), None, "{res:?}");
+        }
 
         // Initial probe healthy at 8192 MB.
-        std::fs::write(&mode_file, "8589934592 linux\n").unwrap();
-        let mut probe =
-            ContainerVmProbe::new_lazy(Some(docker.into_os_string()), timeout, interval);
-        assert_eq!(probe.probe_initial(t0), Some(8192));
+        let mut probe = lazy();
+        assert_eq!(probe.probe_initial_with(t0, answers(Ok(8192))), Some(8192));
         assert_eq!(probe.vm_mem_mb(), Some(8192));
 
         let mut step = 0u64;
-        let mut next_due = || {
+        let mut refresh = |res| {
             step += 1;
-            t0 + Duration::from_secs(60 * step)
+            probe.refresh_if_due_with(t0 + interval * step as u32, answers(res))
         };
 
         // Repeated timeouts keep the last good value and never switch off or log off.
-        std::fs::write(&mode_file, "timeout\n").unwrap();
         for _ in 0..4 {
-            assert_eq!(probe.refresh_if_due_inner(next_due()), (Some(8192), None));
+            assert_eq!(refresh(TimedOut), (Some(8192), None));
         }
 
-        // One or two fast failures (non-zero exit or unparseable output) keep the last good value.
-        std::fs::write(&mode_file, "fail\n").unwrap();
-        assert_eq!(probe.refresh_if_due_inner(next_due()), (Some(8192), None));
-        std::fs::write(&mode_file, "bad\n").unwrap();
-        assert_eq!(probe.refresh_if_due_inner(next_due()), (Some(8192), None));
+        // One or two fast failures keep the last good value.
+        assert_eq!(refresh(Failed), (Some(8192), None));
+        assert_eq!(refresh(Failed), (Some(8192), None));
 
         // A timeout breaks the fast-failure streak and keeps the last good value.
-        std::fs::write(&mode_file, "timeout\n").unwrap();
-        assert_eq!(probe.refresh_if_due_inner(next_due()), (Some(8192), None));
+        assert_eq!(refresh(TimedOut), (Some(8192), None));
 
         // Three consecutive fast failures finally switch off the gate and log once.
-        std::fs::write(&mode_file, "fail\n").unwrap();
-        assert_eq!(probe.refresh_if_due_inner(next_due()), (Some(8192), None));
-        std::fs::write(&mode_file, "bad\n").unwrap();
-        assert_eq!(probe.refresh_if_due_inner(next_due()), (Some(8192), None));
-        std::fs::write(&mode_file, "fail\n").unwrap();
+        assert_eq!(refresh(Failed), (Some(8192), None));
+        assert_eq!(refresh(Failed), (Some(8192), None));
         assert_eq!(
-            probe.refresh_if_due_inner(next_due()),
+            refresh(Failed),
             (None, Some(ContainerVmTransition::SwitchedOff))
         );
 
         // Further failures stay off and do not log again.
-        assert_eq!(probe.refresh_if_due_inner(next_due()), (None, None));
+        assert_eq!(refresh(Failed), (None, None));
 
         // Recovery restores the gate with the new VM size and logs once.
-        std::fs::write(&mode_file, "4294967296 linux\n").unwrap();
         assert_eq!(
-            probe.refresh_if_due_inner(next_due()),
+            refresh(Ok(4096)),
             (Some(4096), Some(ContainerVmTransition::SwitchedOn(4096)))
         );
         // Steady healthy refresh does not log again.
-        assert_eq!(probe.refresh_if_due_inner(next_due()), (Some(4096), None));
+        assert_eq!(refresh(Ok(4096)), (Some(4096), None));
 
         // Two fast failures followed by success reset the failure counter.
-        std::fs::write(&mode_file, "fail\n").unwrap();
-        assert_eq!(probe.refresh_if_due(next_due()), Some(4096));
-        assert_eq!(probe.refresh_if_due(next_due()), Some(4096));
-        std::fs::write(&mode_file, "8589934592 linux\n").unwrap();
-        assert_eq!(probe.refresh_if_due_inner(next_due()), (Some(8192), None));
-        std::fs::write(&mode_file, "fail\n").unwrap();
-        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
-        assert_eq!(probe.refresh_if_due(next_due()), Some(8192));
+        assert_eq!(refresh(Failed), (Some(4096), None));
+        assert_eq!(refresh(Failed), (Some(4096), None));
+        assert_eq!(refresh(Ok(8192)), (Some(8192), None));
+        assert_eq!(refresh(Failed), (Some(8192), None));
+        assert_eq!(refresh(Failed), (Some(8192), None));
     }
 
     #[test]

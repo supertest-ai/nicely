@@ -393,6 +393,8 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
         .env("XDG_STATE_HOME", &dir)
         .env("NICELY_TEST_MACHINE", MACHINE)
         .env("NICELY_TEST_DOCKER", &fake_docker)
+        // The fake answers; a slow start under load mustn't read as docker timing out.
+        .env("NICELY_TEST_DOCKER_TIMEOUT_MS", "3600000")
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
