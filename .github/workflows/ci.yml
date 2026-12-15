@@ -34,8 +34,7 @@ jobs:
           systemd-run --user --scope -q true
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      # No production function or file may grow past its size limit or its baseline entry
-      # (functions are checked on Linux only, where clippy sees the Linux code).
+      # Size limits and baseline: see CONTRIBUTING.md.
       - name: Size ratchet
         run: python3 tests/lint_ratchet_test.py && tools/lint-ratchet
       - run: cargo test

@@ -67,7 +67,8 @@ def offenders(clippy_json_lines):
         if lint not in found:
             continue
         span = next(s for s in msg["spans"] if s["is_primary"])
-        name = re.search(r"\bfn\s+(\w+)", span["text"][0]["text"]).group(1)
+        fn = re.search(r"\bfn\s+(\w+)", span["text"][0]["text"])
+        name = fn.group(1) if fn else "<closure>"
         value = int(re.search(r"\((\d+)/\d+\)", msg["message"]).group(1))
         found[lint].setdefault(span["file_name"] + "::" + name, []).append(value)
     for sizes in found.values():
@@ -83,8 +84,8 @@ def compare(what, base, now):
         b, n = base.get(key, []), now.get(key, [])
         if b == n:
             continue
-        # shortcut: two same-named functions in one file are matched by size order, so one
-        # growing while the other goes away reads as a shrink; key by impl if that bites.
+        # shortcut: same-named functions in one file are compared largest first, so one that
+        # grows while another disappears is reported as a shrink; key by impl if that happens.
         if len(n) > len(b) or any(x > y for x, y in zip(n, b)):
             problems.append("%s %s is %s, baseline %s: new or grown, split it" % (what, key, n, b))
         else:
@@ -92,7 +93,7 @@ def compare(what, base, now):
     return problems
 
 
-def file_sizes():
+def big_files():
     sizes, test_files = {}, set()
     for d, _, names in os.walk(os.path.join(ROOT, "src")):
         for f in names:
@@ -112,10 +113,10 @@ def file_sizes():
 
 
 def main(update):
-    now = {"files": file_sizes()}
+    now = {"files": big_files()}
     if sys.platform == "linux":
         clippy = ["cargo", "clippy", "--bins", "--message-format=json", "--", "-A", "clippy::all"]
-        out = subprocess.run(clippy + [a for lint in LINTS for a in ("-W", "clippy::" + lint)], cwd=ROOT,
+        out = subprocess.run(clippy + [a for lint in LINTS for a in ("--force-warn", "clippy::" + lint)], cwd=ROOT,
                              stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout
         now.update(offenders(out.splitlines()))
     with open(BASELINE, encoding="utf-8") as fh:
