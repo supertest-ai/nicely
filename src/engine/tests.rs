@@ -3992,21 +3992,9 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
         KillDone,
         OpFailed,
     }
-    for (row, pgid, settle, close_msg, settle_msg) in [
-        (
-            "kill_done",
-            4242,
-            Settle::KillDone,
-            "small task must not bypass helpable head while Kill is pending",
-            "small task must not bypass helpable head on KillDone before next sample",
-        ),
-        (
-            "op_failed",
-            4243,
-            Settle::OpFailed,
-            "small task must stay blocked while Kill is pending",
-            "small task must not bypass helpable head on Kill OpFailed before next sample",
-        ),
+    for (row, settle) in [
+        ("kill_done", Settle::KillDone),
+        ("op_failed", Settle::OpFailed),
     ] {
         for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
             let invariants = |s: &EngineState| {
@@ -4039,7 +4027,7 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
                 WireKind::Frame {
                     conn: ConnId(1),
                     frame: ClientFrame::Pgid {
-                        pgid,
+                        pgid: 4242,
                         leader_start_time: None,
                     },
                 },
@@ -4090,7 +4078,7 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
                 .unwrap_or_else(|| panic!("{row} {sched:?}: unclean disconnect emits Kill"));
             assert!(
                 granted_conns(&e_close).is_empty(),
-                "{row} {sched:?}: {close_msg}"
+                "{row} {sched:?}: small task must not bypass helpable head while Kill is pending"
             );
             invariants(&s);
 
@@ -4109,7 +4097,7 @@ fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post
             let e_settled = send(&mut s, &mut seq, settled);
             assert!(
                 granted_conns(&e_settled).is_empty(),
-                "{row} {sched:?}: {settle_msg}"
+                "{row} {sched:?}: small task must not bypass helpable head when the Kill settles before the next sample"
             );
             invariants(&s);
 
