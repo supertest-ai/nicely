@@ -2358,119 +2358,82 @@ mod tests {
     }
 
     #[test]
-    fn linux_backstop_suppresses_sibling_memory_high_noise_when_host_ram_is_ample() {
-        // Orchestra live incident: host PSI 92.34% from sibling app-t3code.slice MemoryHigh,
-        // MemAvailable 10.4 GB / 32.6 GB (32% free >= 20% reserve), active nicely scope PSI 0%.
-        let (backstop, label) =
-            linux_mem_pressure_decision(Some(92.34), Some(0.0), 32_600, 10_400, None);
-        assert!(!backstop);
-        assert_eq!(label, "psi 92.34%");
-
-        // Same when no active scopes exist yet.
-        let (backstop, label) =
-            linux_mem_pressure_decision(Some(92.34), None, 32_600, 10_400, None);
-        assert!(!backstop);
-        assert_eq!(label, "psi 92.34%");
-    }
-
-    #[test]
-    fn linux_backstop_trips_on_host_psi_with_real_host_scarcity() {
-        // Host PSI >= 20% AND MemAvailable < 20% of MemTotal -> trips even with 0% scope PSI.
-        let (backstop, label) =
-            linux_mem_pressure_decision(Some(25.0), Some(0.0), 32_600, 5_000, None);
-        assert!(backstop);
-        assert_eq!(label, "psi 25.00%");
-
-        // Exact boundaries: 20.0% PSI and 19.99% free trips; exact 20.0% free does not.
-        assert!(linux_mem_pressure_decision(Some(20.0), Some(0.0), 10_000, 1_999, None).0);
-        assert!(!linux_mem_pressure_decision(Some(20.0), Some(0.0), 10_000, 2_000, None).0);
-        assert!(!linux_mem_pressure_decision(Some(19.99), Some(0.0), 10_000, 1_000, None).0);
-    }
-
-    #[test]
-    fn linux_backstop_does_not_trip_on_low_free_ram_without_stall_pressure() {
-        // Low MemAvailable without PSI stalls: free_mem_mb() already caps grants by mem_avail_mb.
-        let (backstop, label) =
-            linux_mem_pressure_decision(Some(5.0), Some(0.0), 32_600, 2_000, None);
-        assert!(!backstop);
-        assert_eq!(label, "psi 5.00%");
-    }
-
-    #[test]
-    fn linux_backstop_ignores_nicely_scope_pressure_when_host_and_ceiling_ram_are_ample() {
-        // One task stalling against its own MemoryMax while host RAM is ample must not trip
-        // the global backstop, while still surfacing the scope PSI in the label.
-        let (backstop, label) =
-            linux_mem_pressure_decision(Some(4.5), Some(32.5), 32_600, 16_000, None);
-        assert!(!backstop);
-        assert_eq!(label, "psi 32.50%");
-
-        // Same when host PSI is missing and an enclosing cgroup ceiling also has ample headroom.
-        let ample_ceiling = Some(CeilingSample {
-            limit_mb: 24 * 1024,
-            avail_mb: 10 * 1024,
-        });
-        let (backstop, label) =
-            linux_mem_pressure_decision(None, Some(85.0), 32_600, 16_000, ample_ceiling);
-        assert!(!backstop);
-        assert_eq!(label, "psi 85.00%");
-
-        // Exact 20.0% free boundary with scope PSI at 20.0% is not scarce -> does not trip.
-        assert!(!linux_mem_pressure_decision(Some(0.0), Some(20.0), 10_000, 2_000, None).0);
-        let boundary_ceiling = Some(CeilingSample {
-            limit_mb: 10_000,
-            avail_mb: 2_000,
-        });
-        assert!(!linux_mem_pressure_decision(None, Some(20.0), 32_600, 16_000, boundary_ceiling).0);
-    }
-
-    #[test]
-    fn linux_backstop_trips_on_nicely_scope_pressure_when_memory_is_scarce() {
-        // Host scarce (< 20% free) with low or missing host PSI and scope PSI >= 20% -> trips.
-        let (backstop, label) =
-            linux_mem_pressure_decision(Some(5.0), Some(20.0), 10_000, 1_999, None);
-        assert!(backstop);
-        assert_eq!(label, "psi 20.00%");
-
-        let (backstop, label) = linux_mem_pressure_decision(None, Some(22.0), 32_600, 5_000, None);
-        assert!(backstop);
-        assert_eq!(label, "psi 22.00%");
-
-        // Scope PSI below the 20% threshold stays false even under scarcity.
-        assert!(!linux_mem_pressure_decision(Some(5.0), Some(19.99), 10_000, 1_999, None).0);
-        assert!(!linux_mem_pressure_decision(None, Some(19.99), 32_600, 5_000, None).0);
-
-        // Host ample, but enclosing cgroup ceiling is scarce (4 GiB / 24 GiB = 16.7% < 20%).
-        let tight_ceiling = Some(CeilingSample {
-            limit_mb: 24 * 1024,
-            avail_mb: 4 * 1024,
-        });
-        let (backstop, label) =
-            linux_mem_pressure_decision(Some(0.0), Some(25.0), 32_600, 16_000, tight_ceiling);
-        assert!(backstop);
-        assert_eq!(label, "psi 25.00%");
-        assert!(
-            !linux_mem_pressure_decision(Some(0.0), Some(19.99), 32_600, 16_000, tight_ceiling).0
+    fn linux_backstop_decision_table() {
+        let ceiling = |limit_mb, avail_mb| Some(CeilingSample { limit_mb, avail_mb });
+        // 24 GiB ceilings: 4 GiB avail = 16.7% (scarce), 10 GiB = 42% and 20 GiB = 83% (ample).
+        let tight = ceiling(24 * 1024, 4 * 1024);
+        let ample = ceiling(24 * 1024, 10 * 1024);
+        let loose = ceiling(24 * 1024, 20 * 1024);
+        // (name, host psi, scope psi, MemTotal, MemAvailable, ceiling, trips, label)
+        type Row<'a> = (
+            &'a str,
+            Option<f64>,
+            Option<f64>,
+            usize,
+            usize,
+            Option<CeilingSample>,
+            bool,
+            Option<&'a str>,
         );
-
-        // MemTotal == 0 fail-safe: scope PSI >= 20% trips, 19.99% stays false.
-        assert!(linux_mem_pressure_decision(None, Some(25.0), 0, 0, None).0);
-        assert!(linux_mem_pressure_decision(Some(5.0), Some(25.0), 0, 10_000, None).0);
-        assert!(!linux_mem_pressure_decision(None, Some(19.99), 0, 0, None).0);
-    }
-
-    #[test]
-    fn linux_backstop_handles_mem_total_zero_and_missing_psi_safely() {
-        // mem_total == 0 fails safe: cannot prove ample free RAM, so host PSI >= 20% still trips.
-        assert!(linux_mem_pressure_decision(Some(25.0), None, 0, 0, None).0);
-        assert!(linux_mem_pressure_decision(Some(25.0), Some(0.0), 0, 10_000, None).0);
-        // Host PSI below threshold stays false even when mem_total == 0.
-        assert!(!linux_mem_pressure_decision(Some(10.0), None, 0, 0, None).0);
-
-        // Both PSI sources missing -> false + "unknown".
-        let (backstop, label) = linux_mem_pressure_decision(None, None, 32_600, 1_000, None);
-        assert!(!backstop);
-        assert_eq!(label, "unknown");
+        #[rustfmt::skip]
+        let rows: [Row; 27] = [
+            // Orchestra live incident: host PSI 92.34% from sibling app-t3code.slice MemoryHigh,
+            // MemAvailable 10.4 GB / 32.6 GB (32% free >= 20% reserve), active nicely scope PSI 0%.
+            ("sibling MemoryHigh noise, host ample", Some(92.34), Some(0.0), 32_600, 10_400, None, false, Some("psi 92.34%")),
+            ("sibling noise, no active scopes yet", Some(92.34), None, 32_600, 10_400, None, false, Some("psi 92.34%")),
+            // Host PSI >= 20% AND MemAvailable < 20% of MemTotal -> trips even with 0% scope PSI.
+            ("host psi with host scarcity", Some(25.0), Some(0.0), 32_600, 5_000, None, true, Some("psi 25.00%")),
+            // Exact boundaries: 20.0% PSI and 19.99% free trips; exact 20.0% free does not.
+            ("host psi 20.0%, 19.99% free", Some(20.0), Some(0.0), 10_000, 1_999, None, true, None),
+            ("host psi 20.0%, exact 20.0% free", Some(20.0), Some(0.0), 10_000, 2_000, None, false, None),
+            ("host psi 19.99%, 10% free", Some(19.99), Some(0.0), 10_000, 1_000, None, false, None),
+            // Low MemAvailable without PSI stalls: free_mem_mb() already caps grants by mem_avail_mb.
+            ("low free ram, no stall pressure", Some(5.0), Some(0.0), 32_600, 2_000, None, false, Some("psi 5.00%")),
+            // One task stalling against its own MemoryMax while host RAM is ample must not trip
+            // the global backstop, while still surfacing the scope PSI in the label.
+            ("scope psi, host ample", Some(4.5), Some(32.5), 32_600, 16_000, None, false, Some("psi 32.50%")),
+            // Same when host PSI is missing and an enclosing cgroup ceiling also has ample headroom.
+            ("scope psi, no host psi, ceiling ample", None, Some(85.0), 32_600, 16_000, ample, false, Some("psi 85.00%")),
+            // Exact 20.0% free boundary with scope PSI at 20.0% is not scarce -> does not trip.
+            ("scope psi 20.0%, exact 20.0% host free", Some(0.0), Some(20.0), 10_000, 2_000, None, false, None),
+            ("scope psi 20.0%, exact 20.0% ceiling free", None, Some(20.0), 32_600, 16_000, ceiling(10_000, 2_000), false, None),
+            // Host scarce (< 20% free) with low or missing host PSI and scope PSI >= 20% -> trips.
+            ("scope psi 20.0%, host scarce", Some(5.0), Some(20.0), 10_000, 1_999, None, true, Some("psi 20.00%")),
+            ("scope psi 22.0%, no host psi, host scarce", None, Some(22.0), 32_600, 5_000, None, true, Some("psi 22.00%")),
+            // Scope PSI below the 20% threshold stays false even under scarcity.
+            ("scope psi 19.99%, host scarce", Some(5.0), Some(19.99), 10_000, 1_999, None, false, None),
+            ("scope psi 19.99%, no host psi, host scarce", None, Some(19.99), 32_600, 5_000, None, false, None),
+            // Host ample, but enclosing cgroup ceiling is scarce (4 GiB / 24 GiB = 16.7% < 20%).
+            ("scope psi 25%, ceiling scarce", Some(0.0), Some(25.0), 32_600, 16_000, tight, true, Some("psi 25.00%")),
+            ("scope psi 19.99%, ceiling scarce", Some(0.0), Some(19.99), 32_600, 16_000, tight, false, None),
+            // MemTotal == 0 fail-safe: scope PSI >= 20% trips, 19.99% stays false.
+            ("mem_total 0, scope psi 25%", None, Some(25.0), 0, 0, None, true, None),
+            ("mem_total 0, scope psi 25%, host psi 5%", Some(5.0), Some(25.0), 0, 10_000, None, true, None),
+            ("mem_total 0, scope psi 19.99%", None, Some(19.99), 0, 0, None, false, None),
+            // mem_total == 0 fails safe: cannot prove ample free RAM, so host PSI >= 20% still trips.
+            ("mem_total 0, host psi 25%", Some(25.0), None, 0, 0, None, true, None),
+            ("mem_total 0, host psi 25%, scope 0%", Some(25.0), Some(0.0), 0, 10_000, None, true, None),
+            // Host PSI below threshold stays false even when mem_total == 0.
+            ("mem_total 0, host psi 10%", Some(10.0), None, 0, 0, None, false, None),
+            // Both PSI sources missing -> false + "unknown".
+            ("both psi missing", None, None, 32_600, 1_000, None, false, Some("unknown")),
+            // Host RAM is ample (9 GiB / 29 GiB = 31%), but ceiling is scarce (4 GiB / 24 GiB = 16.7%):
+            // host PSI >= 20% must trip the backstop.
+            ("host psi, host ample, ceiling scarce", Some(25.0), Some(0.0), 29 * 1024, 9 * 1024, tight, true, None),
+            // Both host (31%) and ceiling (42%) have ample headroom: sibling MemoryHigh PSI stays ignored.
+            ("sibling noise, host and ceiling ample", Some(92.34), Some(0.0), 29 * 1024, 9 * 1024, ample, false, None),
+            // Host itself is scarce (5 GiB / 29 GiB = 17.2%) even though ceiling is ample (20 / 24 GiB):
+            // host PSI >= 20% still trips.
+            ("host psi, host scarce, ceiling ample", Some(25.0), Some(0.0), 29 * 1024, 5 * 1024, loose, true, None),
+        ];
+        for (name, host_psi, scope_psi, total, avail, ceiling, trips, label) in rows {
+            let (backstop, got) =
+                linux_mem_pressure_decision(host_psi, scope_psi, total, avail, ceiling);
+            assert_eq!(backstop, trips, "{name}");
+            if let Some(label) = label {
+                assert_eq!(got, label, "{name}");
+            }
+        }
     }
 
     #[test]
@@ -3319,32 +3282,6 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
         assert_eq!(refresh(Ok(8192)), (Some(8192), None));
         assert_eq!(refresh(Failed), (Some(8192), None));
         assert_eq!(refresh(Failed), (Some(8192), None));
-    }
-
-    #[test]
-    fn linux_backstop_uses_ceiling_relative_scarcity_when_ceiling_exists() {
-        // Host RAM is ample (9 GiB / 29 GiB = 31%), but ceiling is scarce (4 GiB / 24 GiB = 16.7%):
-        // host PSI >= 20% must trip the backstop.
-        let tight = Some(CeilingSample {
-            limit_mb: 24 * 1024,
-            avail_mb: 4 * 1024,
-        });
-        assert!(linux_mem_pressure_decision(Some(25.0), Some(0.0), 29 * 1024, 9 * 1024, tight).0);
-
-        // Both host (31%) and ceiling (42%) have ample headroom: sibling MemoryHigh PSI stays ignored.
-        let ample = Some(CeilingSample {
-            limit_mb: 24 * 1024,
-            avail_mb: 10 * 1024,
-        });
-        assert!(!linux_mem_pressure_decision(Some(92.34), Some(0.0), 29 * 1024, 9 * 1024, ample).0);
-
-        // Host itself is scarce (5 GiB / 29 GiB = 17.2%) even though ceiling is ample (20 / 24 GiB):
-        // host PSI >= 20% still trips.
-        let loose = Some(CeilingSample {
-            limit_mb: 24 * 1024,
-            avail_mb: 20 * 1024,
-        });
-        assert!(linux_mem_pressure_decision(Some(25.0), Some(0.0), 29 * 1024, 5 * 1024, loose).0);
     }
 
     #[test]
