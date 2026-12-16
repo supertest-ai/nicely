@@ -42,9 +42,9 @@ ungoverned.
   that user out of the shared queue: their wrappers use or start a server at the old path. Restart
   the session to pick up the new environment.
 - The server stops slices and sweeps stale ones only for its own user, `nicely`. When a developer's
-  wrapper dies, the kill handle still kills its work, but the empty `nicely_<pid>.slice` unit stays
-  in that developer's user manager. Work whose wrapper died while the server was down keeps
-  running, outside the new server's accounting.
+  wrapper dies, the kill handle still kills its work, and that developer's next task sweeps the
+  empty slice unit it leaves. Work whose wrapper died while the server was down runs on, outside
+  the new server's accounting, until that developer's next task.
 
 ## Consequences
 

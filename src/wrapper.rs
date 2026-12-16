@@ -684,9 +684,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     let slice = format!("nicely_{unit_pid}.slice");
     // Held from before the slice is made until it is torn down: the user's sweep stops only a slice
     // whose lock it can take (ADR 0002 §5).
-    let slice_lock = scoped
-        .then(|| slice::SliceLock::take(&slice::lock_path(&slice)).ok())
-        .flatten();
+    let slice_lock = scoped.then(|| slice::lock_and_sweep(&slice)).flatten();
     let sliced = slice_lock.is_some() && start_slice(&slice, grant.cpus, slice_cap, cpu_limit);
     // No command runs before the server holds the slice's kill handle, and CMD starts through a
     // launch gate, so a wrapper that dies first leaves nothing to start late (ADR 0002 §4).
@@ -948,7 +946,7 @@ pub fn main(args: &[String], nproc: usize) -> i32 {
     // The slice outlives CMD: read it last, then stop it, and with it any work left in it (a
     // container still running would go on using a grant that's been given back). On an unclean
     // close (e.g. SIGKILL), the server stops the slice immediately (reap_task_slice), and a
-    // starting server also sweeps any leftovers (sweep_stale_slices).
+    // starting server and this user's next sliced wrapper sweep any leftovers (sweep_stale_slices).
     let (slice_oom, twin_detected, container_left_running) = if sliced {
         let cg = cgroup(true, unit_pid);
         let (ms, mb, thr, detected, leftovers) = {
