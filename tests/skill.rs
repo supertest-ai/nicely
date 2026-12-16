@@ -81,14 +81,6 @@ fn every_range_in_the_skill_passes_its_width_to_the_command() {
     }
 }
 
-#[test]
-fn an_unknown_placeholder_is_found() {
-    assert_eq!(unfilled("pytest -n {cpu}"), Some("{cpu}"));
-    assert_eq!(unfilled("pytest -n 4"), None);
-    assert_eq!(unfilled("awk '{ print }'"), None);
-    assert_eq!(unfilled("awk '{ print }' -j {jobs}"), Some("{jobs}"));
-}
-
 const FIND_TASKS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/skills/configuring-tasks/scripts/find-tasks"
@@ -111,20 +103,11 @@ fn fixture_rows() -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn the_finders_unit_tests_pass() {
-    let out = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/find_tasks_test.py"
-        ))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn an_unknown_placeholder_is_found() {
+    assert_eq!(unfilled("pytest -n {cpu}"), Some("{cpu}"));
+    assert_eq!(unfilled("pytest -n 4"), None);
+    assert_eq!(unfilled("awk '{ print }'"), None);
+    assert_eq!(unfilled("awk '{ print }' -j {jobs}"), Some("{jobs}"));
 }
 
 #[test]

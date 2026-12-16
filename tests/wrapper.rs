@@ -548,40 +548,96 @@ fn when_governed_the_off_width_is_ignored() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "2");
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn an_oom_kill_in_the_scope_is_reported_and_fails_the_task() {
-    let e = Env::new("oom", &["--pool", "2", "--mem-budget", "1000"]);
-    // Granted 100 MB (cap 150 MB, no swap); allocates 400 MB.
-    let out = e
-        .nicely(&[
-            "--cpus",
-            "1",
-            "--mem",
-            "100M",
-            "--",
-            "python3",
-            "-c",
-            "b = bytearray(400 << 20); b[::4096] = b'x' * len(b[::4096])",
-        ])
-        .env("NICELY_CGROUP", "1")
-        // A caller that hid the session bus (to keep Chromium in its cgroup) must still get a scope.
-        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{err}");
-    assert!(
-        err.contains("nicely: killed, exceeded memory grant 100 MB"),
-        "{err}"
-    );
-}
-
 /// A python one-liner that keeps MB megabytes resident (touched), then holds them for SECS.
 fn hog(mb: u32, secs: f32) -> String {
     format!(
         "import time; b = bytearray({mb} << 20); b[::4096] = b'x' * len(b[::4096]); time.sleep({secs})"
     )
+}
+
+#[test]
+fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
+    let hog600 = format!("exec python3 -c \"{}\"", hog(600, 10.0));
+    // The hog is double-forked: its parent exits, so it leaves the tree, but not the process group.
+    let orphan = format!(
+        "(python3 -c \"{}\" & echo $! > pid) ; sleep 10",
+        hog(600, 10.0)
+    );
+    // (row, wrapper env, CMD). Every row is granted 100 MB (cap max(1.5x, +256 MB) = 356 MB).
+    #[allow(unused_mut)]
+    let mut rows = vec![
+        // No cgroup (macOS, or NICELY_CGROUP=0): the wrapper polls the task's tree.
+        ("watchdog", vec![("NICELY_CGROUP", "0")], hog600),
+        (
+            "watchdog, reparented hog",
+            vec![("NICELY_CGROUP", "0")],
+            orphan,
+        ),
+    ];
+    #[cfg(target_os = "linux")]
+    rows.extend([
+        (
+            "oom in the scope",
+            // A caller that hid the session bus (to keep Chromium in its cgroup) must still get a scope.
+            vec![
+                ("NICELY_CGROUP", "1"),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"),
+            ],
+            format!("exec python3 -c \"{}\"", hog(400, 0.0)),
+        ),
+        (
+            "oom in the cgroup parent",
+            vec![("NICELY_CGROUP", "1")],
+            in_cgroup_parent(
+                "/usr/bin/env python3 -c 'b = bytearray(600 << 20); b[::4096] = b\"x\" * len(b[::4096])'",
+                true,
+            ),
+        ),
+    ]);
+    for (i, (row, env, cmd)) in rows.into_iter().enumerate() {
+        let e = Env::new(&format!("oom{i}"), &["--pool", "2", "--mem-budget", "4000"]);
+        let out = e
+            .nicely(&[
+                "--cpus", "1", "--mem", "100M", "--key", "oom", "--", "sh", "-c", &cmd,
+            ])
+            .envs(env)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{row}: {err}");
+        assert!(
+            err.contains("nicely: killed, exceeded memory grant 100 MB"),
+            "{row}: {err}"
+        );
+        if row.starts_with("watchdog") {
+            // It told the server, with the peak it saw (over the cap, or it wouldn't have been
+            // killed). The server logs it once it has read the report, maybe after the wrapper exits.
+            let oom = until("an oom event in the server's log", || {
+                e.read("server.jsonl")
+                    .lines()
+                    .filter(|l| l.contains("\"ev\":\"oom\""))
+                    .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            });
+            assert_eq!(oom["grant_mb"], 100, "{row}: {oom}");
+            assert!(
+                oom["peak_mb"].as_u64().is_some_and(|p| p > 356),
+                "{row}: {oom}"
+            );
+            // And the history records a killed run, so the next run asks for more.
+            let h = history(&e, "oom");
+            assert!(
+                h.len() == 1 && h[0].ends_with(" killed"),
+                "{row}: history: {h:?}"
+            );
+        }
+        if row.contains("reparented") {
+            let pid = e.pid("pid");
+            // It holds its memory for 10 s, past the guard's reach only if nothing killed it.
+            until("the reparented hog killed", || {
+                (unsafe { libc::kill(pid, 0) } != 0).then_some(())
+            });
+        }
+    }
 }
 
 /// Runs `nicely --cpus 1 --mem-per-worker DECLARED --key KEY -- sh -c 'echo {mem} >> m-KEY; <hog MB>'`
@@ -655,47 +711,6 @@ fn memory_history_raises_the_declaration_but_never_lowers_it() {
         r[3].0.abs_diff(r[2].0) * 5 <= r[2].0 && (600..=1000).contains(&r[3].0),
         "converged on the measured peak: {r:?}"
     );
-}
-
-#[test]
-fn the_watchdog_kills_a_task_over_its_memory_cap_and_says_so() {
-    // No cgroup (macOS, or NICELY_CGROUP=0): the wrapper polls the task's tree.
-    let e = Env::new("wd", &["--pool", "2", "--mem-budget", "4000"]);
-    let out = e
-        .nicely(&[
-            "--cpus",
-            "1",
-            "--mem",
-            "100M",
-            "--key",
-            "wd",
-            "--",
-            "python3",
-            "-c",
-            &hog(600, 10.0),
-        ])
-        .env("XDG_STATE_HOME", &e.dir)
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{err}");
-    assert!(
-        err.contains("nicely: killed, exceeded memory grant 100 MB"),
-        "{err}"
-    );
-    // It told the server, with the peak it saw (over the 356 MB cap, or it wouldn't have been killed).
-    // The server logs it once it has read the report, maybe after the wrapper exits.
-    let oom = until("an oom event in the server's log", || {
-        e.read("server.jsonl")
-            .lines()
-            .filter(|l| l.contains("\"ev\":\"oom\""))
-            .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-    });
-    assert_eq!(oom["grant_mb"], 100, "{oom}");
-    assert!(oom["peak_mb"].as_u64().is_some_and(|p| p > 356), "{oom}");
-    // And the history records a killed run, so the next run asks for more.
-    let h = history(&e, "wd");
-    assert!(h.len() == 1 && h[0].ends_with(" killed"), "history: {h:?}");
 }
 
 #[test]
@@ -808,30 +823,6 @@ fn history(e: &Env, key: &str) -> Vec<String> {
         .lines()
         .map(String::from)
         .collect()
-}
-
-#[test]
-fn the_watchdog_also_catches_a_reparented_descendant() {
-    let e = Env::new("orphan", &["--pool", "2", "--mem-budget", "4000"]);
-    // The hog is double-forked: its parent exits, so it leaves the tree, but not the process group.
-    let script = format!(
-        "(python3 -c \"{}\" & echo $! > pid) ; sleep 10",
-        hog(600, 10.0)
-    );
-    let out = e
-        .nicely(&["--cpus", "1", "--mem", "100M", "--", "sh", "-c", &script])
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("nicely: killed, exceeded memory grant"),
-        "{err}"
-    );
-    let pid = e.pid("pid");
-    // It holds its memory for 10 s, past the guard's reach only if nothing killed it.
-    until("the reparented hog killed", || {
-        (unsafe { libc::kill(pid, 0) } != 0).then_some(())
-    });
 }
 
 #[test]
@@ -1724,31 +1715,6 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
 }
 
 #[test]
-fn nicely_run_whose_parent_gives_no_start_time_is_not_nested() {
-    // Wrappers older than 0.6.0 export no NICELY_PARENT_START; such a parent is not trusted.
-    let e = Env::new("no-start", &["--pool", "2", "--mem-budget", "4000"]);
-    let out = e
-        .nicely(&[
-            "--cpus",
-            "1",
-            "--",
-            "sh",
-            "-c",
-            r#"unset NICELY_PARENT_START; "$1" run -n 1 -- true"#,
-            "sh",
-            NICELY,
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("no task serves NICELY_PARENT="),
-        "stderr: {stderr}"
-    );
-}
-
-#[test]
 fn a_top_level_nicely_run_unlinks_its_fifo_when_its_command_cannot_start() {
     let e = Env::new("run-miss", &["--pool", "4", "--mem-budget", "4000"]);
     let out = Command::new(NICELY)
@@ -1800,32 +1766,56 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
 }
 
 #[test]
-fn nicely_run_with_a_parent_that_is_gone_leases_from_the_server_and_says_so() {
-    let e = Env::new("stale-par", &["--pool", "4", "--mem-budget", "4000"]);
+fn nicely_run_with_an_untrusted_parent_leases_from_the_server_and_says_so() {
+    let e = Env::new("untrusted", &["--pool", "4", "--mem-budget", "4000"]);
     let stale = e.dir.join("n999999.sock");
-    let out = Command::new(NICELY)
-        .args([
-            "run",
-            "-n",
-            "4",
-            "--",
-            "sh",
-            "-c",
-            r#"printf "%s|%s\n" "$NICELY_GRANTED" "${NICELY_PARENT:-unset}""#,
-        ])
-        .env("NICELY_SOCK", e.dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &e.dir)
-        .env("NICELY_PARENT", &stale)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let expected = format!(
-        "nicely: no task serves NICELY_PARENT={}: asking the server instead",
-        stale.display()
-    );
-    assert!(stderr.contains(&expected), "stderr: {stderr}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4|unset");
+    let print = r#"printf "%s|%s\n" "$NICELY_GRANTED" "${NICELY_PARENT:-unset}""#;
+    let rows: [(&str, &[&str], _, _, _); 2] = [
+        (
+            "parent gone",
+            &["run", "-n", "4", "--", "sh", "-c", print],
+            Some(&stale),
+            format!(
+                "nicely: no task serves NICELY_PARENT={}: asking the server instead",
+                stale.display()
+            ),
+            "4|unset",
+        ),
+        (
+            // Wrappers older than 0.6.0 export no NICELY_PARENT_START; such a parent is not trusted.
+            "parent without start time",
+            &[
+                "--cpus",
+                "1",
+                "--",
+                "sh",
+                "-c",
+                r#"unset NICELY_PARENT_START; "$1" run -n 1 -- sh -c "$2""#,
+                "sh",
+                NICELY,
+                print,
+            ],
+            None,
+            "no task serves NICELY_PARENT=".to_string(),
+            "1|unset",
+        ),
+    ];
+    for (row, args, parent, said, printed) in rows {
+        let mut c = e.nicely(args);
+        if let Some(p) = parent {
+            c.env("NICELY_PARENT", p);
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{row}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&said), "{row}: stderr: {stderr}");
+        // The leased command never sees the untrusted parent.
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            printed,
+            "{row}"
+        );
+    }
 }
 
 #[test]
@@ -2512,7 +2502,7 @@ fn times_ms(times: &str) -> u64 {
 #[cfg(target_os = "linux")]
 fn in_cgroup_parent(script: &str, wait: bool) -> String {
     format!(
-        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus exec systemd-run --user -q {} --slice=\"$NICELY_CGROUP_PARENT\" -- {script}",
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus exec systemd-run --user -q --collect {} --slice=\"$NICELY_CGROUP_PARENT\" -- {script}",
         if wait { "--wait" } else { "" }
     )
 }
@@ -2599,36 +2589,6 @@ fn work_in_the_tasks_cgroup_parent_is_capped_counted_and_attributed_to_the_task(
 
 #[cfg(target_os = "linux")]
 #[test]
-fn an_oom_kill_in_the_tasks_cgroup_parent_fails_the_task() {
-    let e = Env::new("cgp-oom", &["--pool", "2", "--mem-budget", "1000"]);
-    // Granted 100 MB (cap max(1.5x, +256 MB) = 356 MB, no swap); the service allocates 600 MB.
-    let out = e
-        .nicely(&[
-            "--cpus",
-            "1",
-            "--mem",
-            "100M",
-            "--",
-            "sh",
-            "-c",
-            &in_cgroup_parent(
-                "/usr/bin/env python3 -c 'b = bytearray(600 << 20); b[::4096] = b\"x\" * len(b[::4096])'",
-                true,
-            ),
-        ])
-        .env("NICELY_CGROUP", "1")
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{err}");
-    assert!(
-        err.contains("nicely: killed, exceeded memory grant 100 MB"),
-        "{err}"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
 fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
     // A container still running when CMD exits would otherwise keep using a grant that's been
     // given back.
@@ -2666,7 +2626,8 @@ fn work_left_in_the_tasks_cgroup_parent_stops_with_the_task() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_without_restarting_the_server() {
+fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_without_restarting_the_server()
+ {
     // When a wrapper is SIGKILLed on Linux, the server must immediately kill and stop that
     // task's slice (including any sibling scope/container placed in it) without restarting the
     // server, while leaving a concurrent second task's slice untouched.
@@ -2763,6 +2724,27 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_without_restarting_the_s
         "sibling scope must be in its own process group so pgid SIGTERM alone cannot stop it"
     );
     until_listed(&e, "running", "slice-reap-2");
+    // C needs the CPUs A holds. Once granted, it records whether A's slice still held anything:
+    // A's charge must not go while its escaped, TERM-ignoring sibling still runs.
+    let c_cmd = format!(
+        "cat {}/cgroup.events > seen 2>/dev/null || echo gone > seen",
+        slice1_dir.display()
+    );
+    let c = e
+        .nicely(&[
+            "--cpus",
+            "3",
+            "--key",
+            "slice-reap-3",
+            "--",
+            "sh",
+            "-c",
+            &c_cmd,
+        ])
+        .env("NICELY_CGROUP", "1")
+        .spawn()
+        .unwrap();
+    until_listed(&e, "queue", "slice-reap-3");
 
     // SIGKILL the first wrapper: no DONE, no wrapper cleanup. Reap must happen without any
     // server restart (and even before the test reaps the dead wrapper process).
@@ -2790,6 +2772,12 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_without_restarting_the_s
         },
     );
     let _ = a.wait();
+    assert!(finish(c).success());
+    let seen = e.read("seen");
+    assert!(
+        seen == "gone" || seen.lines().any(|l| l == "populated 0"),
+        "A's charge went while its slice still ran: {seen}"
+    );
 
     // Server stayed running the whole time (no restart).
     assert!(
@@ -3318,58 +3306,6 @@ fn oversize_wrapper_warns_with_figures_and_uses_asked_cap_not_clamped() {
     assert!(
         stderr.contains("300") && stderr.contains("100") && stderr.contains("alone"),
         "wrapper stderr must warn with asked (300), budget (100), and running alone: {stderr:?}"
-    );
-}
-
-#[test]
-fn ceiling_refusal_wrapper_exits_69_with_message() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
-
-    let d = PathBuf::from("/tmp").join(format!("lw-ceil-refuse-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    let sock = d.join("s");
-    let listener = UnixListener::bind(&sock).unwrap();
-
-    let server = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let mut r = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            let _ = r.read_line(&mut line);
-            let _ = writeln!(
-                stream,
-                "ERR unavailable needs 26000 MB at lowest width, exceeds this host's 24000 MB memory ceiling"
-            );
-        }
-    });
-
-    let out = Command::new(NICELY)
-        .args(["--cpus", "1", "--mem", "26000M", "--", "true"])
-        .env("NICELY", "1")
-        .env("NICELY_SOCK", &sock)
-        .env("NICELY_CGROUP", "0")
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_PARENT_START")
-        .env_remove("NICELY_SUPERVISED")
-        .env("XDG_CONFIG_HOME", &d)
-        .env("XDG_STATE_HOME", &d)
-        .env("XDG_RUNTIME_DIR", &d)
-        .output()
-        .unwrap();
-    server.join().unwrap();
-    let _ = fs::remove_dir_all(&d);
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(69),
-        "ceiling refusal must exit 69 (EX_UNAVAILABLE), got {:?}; stderr={stderr:?}",
-        out.status.code()
-    );
-    assert!(
-        stderr.contains("26000") && stderr.contains("24000"),
-        "ceiling refusal message must name asked (26000) and ceiling (24000): {stderr:?}"
     );
 }
 
@@ -4547,46 +4483,9 @@ fn wrappers_with_the_same_pid_in_separate_pid_namespaces_keep_their_own_tasks() 
 }
 
 #[test]
-fn nicely_tags_land_on_the_task_record_and_nested_tasks_inherit_them() {
-    let e = Env::new("tags", &["--pool", "4", "--mem-budget", "4000"]);
+fn a_task_record_carries_its_tags_and_repo_and_nested_tasks_inherit_them() {
+    let e = Env::new("record", &["--pool", "4", "--mem-budget", "4000"]);
     let tags = "job=123,pr=45,wf.name=CI build 100%=ok";
-    let out = e
-        .nicely(&[
-            "--cpus",
-            "2",
-            "--key",
-            "tagged-outer",
-            "--",
-            "sh",
-            "-c",
-            &format!(
-                "printf '%s\\n' \"$NICELY_TAGS\"; {NICELY} --cpus 1 --key tagged-inner -- true"
-            ),
-        ])
-        .env("NICELY_TAGS", tags)
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stderr}");
-    assert!(
-        !stderr.contains("NICELY_TAGS"),
-        "valid tags must not warn: {stderr}"
-    );
-    // CMD still sees NICELY_TAGS, so a nested wrapper can inherit it.
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), tags);
-
-    let want = serde_json::json!({"job": "123", "pr": "45", "wf.name": "CI build 100%=ok"});
-    for task in ["tagged-outer", "tagged-inner"] {
-        let ev = until(&format!("task event for {task}"), || {
-            task_events(&e.dir).into_iter().find(|v| v["task"] == task)
-        });
-        assert_eq!(ev["tags"], want, "{task}: {ev}");
-    }
-}
-
-#[test]
-fn a_task_in_a_git_checkout_records_its_repo_and_never_the_remote_url() {
-    let e = Env::new("repo", &["--pool", "4", "--mem-budget", "4000"]);
     let url = "https://x-access-token:ghs_SECRET@git.internal.example/Acme-Co/Widget.git";
     let checkout = e.dir.join("widget");
     fs::create_dir_all(checkout.join(".git")).unwrap();
@@ -4602,36 +4501,44 @@ fn a_task_in_a_git_checkout_records_its_repo_and_never_the_remote_url() {
             "--cpus",
             "2",
             "--key",
-            "repo-outer",
+            "outer",
             "--",
             "sh",
             "-c",
-            &format!("{NICELY} --cpus 1 --key repo-inner -- true"),
+            &format!("printf '%s\\n' \"$NICELY_TAGS\"; {NICELY} --cpus 1 --key inner -- true"),
         ])
+        .env("NICELY_TAGS", tags)
         .current_dir(checkout.join("pkg"))
         .output()
         .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        !stderr.contains("NICELY_TAGS"),
+        "valid tags must not warn: {stderr}"
     );
+    // CMD still sees NICELY_TAGS, so a nested wrapper can inherit it.
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), tags);
     let out = e
-        .nicely(&["--cpus", "1", "--key", "repo-outside", "--", "true"])
+        .nicely(&["--cpus", "1", "--key", "outside", "--", "true"])
         .output()
         .unwrap();
     assert!(out.status.success());
 
-    let ev = |task: &str| {
-        until(&format!("task event for {task}"), || {
+    let want = serde_json::json!({"job": "123", "pr": "45", "wf.name": "CI build 100%=ok"});
+    let repo = serde_json::json!("acme-co/widget");
+    // (task, tags, repo); outside: no NICELY_TAGS and not in a git checkout.
+    for (task, tags, repo) in [
+        ("outer", Some(&want), Some(&repo)),
+        ("inner", Some(&want), Some(&repo)),
+        ("outside", None, None),
+    ] {
+        let ev = until(&format!("task event for {task}"), || {
             task_events(&e.dir).into_iter().find(|v| v["task"] == task)
-        })
-    };
-    for task in ["repo-outer", "repo-inner"] {
-        assert_eq!(ev(task)["repo"], "acme-co/widget", "{task}");
+        });
+        assert_eq!(ev.get("tags"), tags, "{task}: {ev}");
+        assert_eq!(ev.get("repo"), repo, "{task}: {ev}");
     }
-    let outside = ev("repo-outside");
-    assert!(outside.get("repo").is_none(), "outside git: {outside}");
     // Neither the credential nor the host is written anywhere the server keeps.
     for f in fs::read_dir(e.dir.join("nicely")).unwrap().flatten() {
         if f.path().is_file() {
@@ -4724,59 +4631,6 @@ fn a_launch_gate_starts_the_command_on_go_without_passing_it_the_gate() {
         !dir.path().join("leaked").exists(),
         "the command got the gate"
     );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_killed_wrappers_escaped_orphan_dies_with_its_slice_before_its_charge_goes() {
-    let e = Env::new(
-        "kh-orphan",
-        &["--pool", "2", "--mem-budget", "4000", "--reserve", "0"],
-    );
-    let uid = unsafe { libc::getuid() };
-    // A leftover that leaves CMD's process group and ignores SIGTERM, as a daemon would: only a
-    // kill of the whole slice reaches it.
-    let a_cmd = format!(
-        concat!(
-            "printf '%s' \"$NICELY_CGROUP_PARENT\" > slice.tmp && mv slice.tmp slice; ",
-            "setsid sh -c 'trap \"\" TERM; echo $$ > orphan.tmp && mv orphan.tmp orphan.pid; ",
-            "exec sleep 300' </dev/null >/dev/null 2>&1 & exec {} a"
-        ),
-        e.hold()
-    );
-    let mut a = e
-        .nicely(&["--cpus", "2", "--key", "kh-a", "--", "sh", "-c", &a_cmd])
-        .env("NICELY_CGROUP", "1")
-        .current_dir(&e.dir)
-        .spawn()
-        .unwrap();
-    let orphan = e.pid("orphan.pid");
-    wait_for(&e.dir.join("slice"));
-    let slice_dir = format!(
-        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{}",
-        e.read("slice")
-    );
-    // B needs the whole pool. Once granted, it records whether A's slice still held anything.
-    let b_cmd = format!("cat {slice_dir}/cgroup.events > seen 2>/dev/null || echo gone > seen");
-    let b = e
-        .nicely(&["--cpus", "2", "--key", "kh-b", "--", "sh", "-c", &b_cmd])
-        .env("NICELY_CGROUP", "1")
-        .current_dir(&e.dir)
-        .spawn()
-        .unwrap();
-    until_listed(&e, "queue", "kh-b");
-
-    a.kill().unwrap();
-    a.wait().unwrap();
-    assert!(finish(b).success());
-    let seen = e.read("seen");
-    assert!(
-        seen == "gone" || seen.lines().any(|l| l == "populated 0"),
-        "A's charge went while its slice still ran: {seen}"
-    );
-    until("the orphan killed with its slice", || {
-        (unsafe { libc::kill(orphan, 0) } != 0).then_some(())
-    });
 }
 
 #[cfg(target_os = "linux")]

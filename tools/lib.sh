@@ -9,7 +9,7 @@ review_workflow() {
 
 # Directory for clean-checkout verify runs and per-tree pass stamps.
 # mise run verify writes a stamp under passed-v1/<tree-sha> after CI's test job
-# (cargo fmt --check, clippy -D warnings, cargo test) succeeds; mise run
+# (cargo fmt --check, clippy -D warnings, the find-tasks python tests, cargo test) succeeds; mise run
 # gate-evidence reads it.
 verify_cache="${XDG_CACHE_HOME:-$HOME/.cache}/nicely-verify"
 verify_pass_path() { echo "$verify_cache/passed-v1/$1"; }

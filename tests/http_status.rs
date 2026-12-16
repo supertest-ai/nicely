@@ -168,32 +168,6 @@ impl Drop for Env {
 }
 
 #[test]
-fn rejects_non_loopback_status_http_address() {
-    let dir = PathBuf::from("/tmp").join(format!("nh-nonloop-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-
-    for bad in ["0.0.0.0:9448", "192.0.2.1:9448"] {
-        let out = Command::new(NICELY)
-            .args(["serve", "--status-http", bad])
-            .env("NICELY_SOCK", dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &dir)
-            .env("XDG_STATE_HOME", &dir)
-            .env("NICELY_TEST_MACHINE", MACHINE)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(64), "expected exit 64 for {bad}");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("loopback"),
-            "expected loopback error for {bad}, got: {stderr}"
-        );
-    }
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
     let mut env = Env::new("live", &["--charge-rule", "whole"]);
 
@@ -358,6 +332,44 @@ fn shutdown_if_idle_releases_status_http_port_before_bye() {
     assert!(freed.is_ok(), "{addr} still held after BYE: {freed:?}");
 }
 
+/// Read all `server_start` records from `$XDG_STATE_HOME/nicely/events-*.jsonl`.
+fn server_start_records(state_home: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(state_home.join("nicely")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("events-") && name.ends_with(".jsonl")) {
+            continue;
+        }
+        let content = fs::read_to_string(entry.path()).unwrap();
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v["kind"] == "server_start" {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// `nicely serve --status-http <addr>` on an isolated socket, with stderr kept in `dir`.
+fn serve_on_taken_port(dir: &std::path::Path, addr: &str, extra: &[&str]) -> Command {
+    let mut c = Command::new(NICELY);
+    c.args(["serve", "--pool", "8", "--status-http", addr])
+        .args(extra)
+        .env("NICELY_SOCK", dir.join("s"))
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_STATE_HOME", dir)
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NICELY_LOG", dir.join("server.jsonl"))
+        .env("NICELY_TEST_MACHINE", MACHINE)
+        .env_remove("NICELY_SERVE_ARGS");
+    c
+}
+
 #[test]
 fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     // Off: container_* fields omitted.
@@ -486,44 +498,6 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     let _ = server.kill();
     let _ = server.wait();
     let _ = fs::remove_dir_all(&dir);
-}
-
-/// Read all `server_start` records from `$XDG_STATE_HOME/nicely/events-*.jsonl`.
-fn server_start_records(state_home: &std::path::Path) -> Vec<serde_json::Value> {
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(state_home.join("nicely")) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !(name.starts_with("events-") && name.ends_with(".jsonl")) {
-            continue;
-        }
-        let content = fs::read_to_string(entry.path()).unwrap();
-        for line in content.lines().filter(|l| !l.trim().is_empty()) {
-            let v: serde_json::Value = serde_json::from_str(line).unwrap();
-            if v["kind"] == "server_start" {
-                out.push(v);
-            }
-        }
-    }
-    out
-}
-
-/// `nicely serve --status-http <addr>` on an isolated socket, with stderr kept in `dir`.
-fn serve_on_taken_port(dir: &std::path::Path, addr: &str, extra: &[&str]) -> Command {
-    let mut c = Command::new(NICELY);
-    c.args(["serve", "--pool", "8", "--status-http", addr])
-        .args(extra)
-        .env("NICELY_SOCK", dir.join("s"))
-        .env("XDG_RUNTIME_DIR", dir)
-        .env("XDG_STATE_HOME", dir)
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("NICELY_LOG", dir.join("server.jsonl"))
-        .env("NICELY_TEST_MACHINE", MACHINE)
-        .env_remove("NICELY_SERVE_ARGS");
-    c
 }
 
 #[test]

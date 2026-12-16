@@ -55,28 +55,22 @@ impl Env {
     }
 
     fn nicely(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(NICELY);
-        c.args(args)
-            .env("NICELY", "1")
-            .env("XDG_CONFIG_HOME", "/nonexistent")
-            .env("NICELY_SOCK", self.dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &self.dir)
-            .env("NICELY_CGROUP", "0")
-            .env("XDG_STATE_HOME", &self.dir)
-            .env_remove("NICELY_PARENT")
-            .env_remove("NICELY_CLASS")
-            .env_remove("NICELY_GROUP")
-            .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
-            .current_dir(&self.dir);
+        let mut c = self.command(NICELY);
+        c.args(args);
         c
     }
 
     fn python_controller(&self, script: &str, extra_args: &[&Path]) -> Command {
-        let mut c = Command::new("python3");
-        c.args(["-c", script, NICELY]).arg(&self.dir);
-        for arg in extra_args {
-            c.arg(arg);
-        }
+        let mut c = self.command("python3");
+        c.args(["-c", script, NICELY])
+            .arg(&self.dir)
+            .args(extra_args);
+        c
+    }
+
+    /// `program` with this server's nicely environment, run in the test dir.
+    fn command(&self, program: &str) -> Command {
+        let mut c = Command::new(program);
         c.env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
@@ -922,88 +916,77 @@ fn pty_session_leader_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit
 }
 
 #[test]
-fn pipeline_sibling_in_same_pgrp_keeps_foreground() {
-    let e = Env::new("pipe-sibling");
-    let (mut master, slave) = open_pty();
-    let drain = PtyDrain::start(master.try_clone().unwrap());
-
-    let result_path = e.dir.join("pipe.txt");
+fn wrappers_in_callers_fg_pgrp_never_take_foreground_by_stdio_shape() {
+    // Rows: `nicely ... | x` (stdout a pipe), `x | nicely ...` (stdin a pipe), and two
+    // tty-attached wrappers started by one non-shell parent in its pgrp (`make -j` recipes).
     let script = r#"
 import os, signal, subprocess, sys, time
 
-nicely, work, result_path = sys.argv[1:4]
+nicely, work, row, result_path = sys.argv[1:5]
 job_pgrp = os.getpgrp()
-assert os.tcgetpgrp(0) == job_pgrp
+assert os.tcgetpgrp(0) == job_pgrp, row
+hold = os.path.join(work, "hold")
+shapes = {"stdout-pipe": ["stdout"], "stdin-pipe": ["stdin"], "two-siblings": [None, None]}[row]
 
-procs = []
+def read_pid(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+procs, ends = [], []
 try:
-    # Case A: `nicely ... | sibling` (stdout is a pipe; sibling in job_pgrp reads /dev/tty).
-    ready_a = os.path.join(work, "pipe-a-ready")
-    go_a = os.path.join(work, "pipe-a-go")
-    r_fd, w_fd = os.pipe()
-    p_left = subprocess.Popen(
-        [
-            nicely, "--cpus", "1", "--", "sh", "-c",
-            f"touch '{ready_a}'; sh '{os.path.join(work, 'hold')}' pipe-a-go; echo from-left"
-        ],
-        stdout=w_fd,
-    )
-    os.close(w_fd)
-    procs.append(p_left)
+    for i, piped in enumerate(shapes):
+        name = os.path.join(work, f"{row}{i}")
+        r, w = os.pipe()
+        procs.append(subprocess.Popen(
+            [
+                nicely, "--cpus", "1", "--", "sh", "-c",
+                f"echo $$ > '{name}.pid'; touch '{name}.ready'; sh '{hold}' {row}{i}; echo from-{row}{i}"
+            ],
+            **({"stdout": w} if piped == "stdout" else {"stdin": r} if piped == "stdin" else {}),
+        ))
+        if piped != "stdout":
+            os.close(r)
+        if piped != "stdin":
+            os.close(w)
+        ends.append((name, r if piped == "stdout" else w if piped == "stdin" else None, piped))
 
-    while not os.path.exists(ready_a):
-        assert p_left.poll() is None, f"left stage exited early: {p_left.returncode}"
+    while not all(os.path.exists(f"{name}.ready") for name, _, _ in ends):
+        for i, p in enumerate(procs):
+            assert p.poll() is None, f"{row}: wrapper {i} exited early: {p.returncode}"
         time.sleep(0.02)
 
-    # Sibling in job_pgrp must still own foreground and be able to read from the tty without SIGTTIN.
-    assert os.tcgetpgrp(0) == job_pgrp, f"pipeline left stole fg: {os.tcgetpgrp(0)} != {job_pgrp}"
-    # WUNTRACED: a sibling stopped by SIGTTIN fails here at once rather than hanging.
-    sib = subprocess.Popen(["sh", "-c", "read line; echo sib:$line"])
+    assert os.tcgetpgrp(0) == job_pgrp, f"{row}: wrapper stole fg: {os.tcgetpgrp(0)} != {job_pgrp}"
+    # A sibling in job_pgrp reads the tty. WUNTRACED: one stopped by SIGTTIN fails here at once.
+    sib = subprocess.Popen(["sh", "-c", f"read line; echo sib-{row}:$line"])
     _, st = os.waitpid(sib.pid, os.WUNTRACED)
-    assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"sibling failed reading tty: st={st}"
+    assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"{row}: sibling failed reading tty: st={st}"
 
-    open(go_a, "w").close()
-    data = os.read(r_fd, 4096)
-    os.close(r_fd)
-    assert p_left.wait() == 0
-    procs.remove(p_left)
-    assert b"from-left" in data, f"unexpected pipe data: {data!r}"
-    assert os.tcgetpgrp(0) == job_pgrp
-
-    # Case B: `producer | nicely ...` (stdin is a pipe; stdout/stderr are the tty).
-    ready_b = os.path.join(work, "pipe-b-ready")
-    go_b = os.path.join(work, "pipe-b-go")
-    r_fd2, w_fd2 = os.pipe()
-    p_right = subprocess.Popen(
-        [
-            nicely, "--cpus", "1", "--", "sh", "-c",
-            f"touch '{ready_b}'; exec sh '{os.path.join(work, 'hold')}' pipe-b-go"
-        ],
-        stdin=r_fd2,
-    )
-    os.close(r_fd2)
-    procs.append(p_right)
-
-    while not os.path.exists(ready_b):
-        assert p_right.poll() is None, f"right stage exited early: {p_right.returncode}"
-        time.sleep(0.02)
-
-    assert os.tcgetpgrp(0) == job_pgrp, f"pipeline right stole fg: {os.tcgetpgrp(0)} != {job_pgrp}"
-    os.close(w_fd2)
-    open(go_b, "w").close()
-    assert p_right.wait() == 0
-    procs.remove(p_right)
-    assert os.tcgetpgrp(0) == job_pgrp
+    for i, (name, fd, piped) in enumerate(ends):
+        if piped == "stdin":
+            os.close(fd)
+        open(os.path.join(work, f"{row}{i}"), "w").close()
+    for i, (name, fd, piped) in enumerate(ends):
+        if piped == "stdout":
+            data = os.read(fd, 4096)
+            os.close(fd)
+            assert f"from-{row}{i}".encode() in data, f"{row}: unexpected pipe data: {data!r}"
+    for i, p in enumerate(procs):
+        assert p.wait() == 0, f"{row}: wrapper {i} exited {p.returncode}"
+    procs.clear()
+    assert os.tcgetpgrp(0) == job_pgrp, f"{row}: fg not job_pgrp after exit: {os.tcgetpgrp(0)}"
 
     with open(result_path, "w") as f:
         f.write("ok\n")
 finally:
-    fg = os.tcgetpgrp(0)
-    if fg > 0 and fg != job_pgrp:
-        try:
-            os.killpg(fg, signal.SIGKILL)
-        except OSError:
-            pass
+    for pg in [read_pid(f"{name}.pid") for name, _, _ in ends] + [os.tcgetpgrp(0)]:
+        if pg and pg > 0 and pg != job_pgrp:
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except OSError:
+                pass
     for p in procs:
         try:
             p.kill()
@@ -1011,30 +994,360 @@ finally:
         except Exception:
             pass
 "#;
+    let e = Env::new("same-pgrp");
+    for row in ["stdout-pipe", "stdin-pipe", "two-siblings"] {
+        let (mut master, slave) = open_pty();
+        let drain = PtyDrain::start(master.try_clone().unwrap());
+        let result_path = e.dir.join(format!("{row}.txt"));
+        let mut c = e.python_controller(script, &[Path::new(row), &result_path]);
+        attach_as_pty_session_leader(&mut c, &slave);
+        let mut child = c.spawn().unwrap();
+        drop(slave);
 
-    let mut c = e.python_controller(script, &[&result_path]);
-    attach_as_pty_session_leader(&mut c, &slave);
-    let mut child = c.spawn().unwrap();
-    drop(slave);
+        // Queued on the tty until the sibling reads it.
+        master.write_all(b"tty-input\n").unwrap();
+        master.flush().unwrap();
 
-    master.write_all(b"sibling-input\n").unwrap();
-    master.flush().unwrap();
+        let status = wait_bounded(&mut child, Some(&master), HANG_TIMEOUT, row);
+        drop(master);
+        let output = drain.finish();
 
-    let status = wait_bounded(
-        &mut child,
-        Some(&master),
+        assert!(
+            status.success(),
+            "{row}: status={status:?}\noutput:\n{output}"
+        );
+        assert_eq!(
+            fs::read_to_string(&result_path).unwrap().trim(),
+            "ok",
+            "{row}"
+        );
+        assert!(
+            output.contains(&format!("sib-{row}:tty-input")),
+            "{row}: expected sibling to read from tty, got:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn ctrl_z_stops_whole_job_and_fg_resumes_it_by_topology() {
+    // Rows: "nested", a wrapper inside a wrapper's CMD, which must never take fg; and "case4",
+    // stderr redirected to a file, where wrapper and CMD share the job's fg pgrp.
+    let script = r#"
+import os, signal, subprocess, sys, termios, time
+
+nicely, work, row, send_ctrl_z, result_path, err_path = sys.argv[1:7]
+
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+attrs = termios.tcgetattr(0)
+attrs[3] |= termios.ISIG
+attrs[6][termios.VSUSP] = b"\x1a"
+termios.tcsetattr(0, termios.TCSANOW, attrs)
+
+shell_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == shell_pgrp, row
+
+def job_setup():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+
+def read_pid(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+sh_pid_file = os.path.join(work, f"{row}-sh.pid")
+cmd_pid_file = os.path.join(work, f"{row}-cmd.pid")
+ready = os.path.join(work, f"{row}-ready")
+hold = os.path.join(work, "hold")
+# No `exec` once ready: macOS can drop a stop signal that lands while CMD is in execve.
+body = f"echo \\$\\$ > '{cmd_pid_file}'; touch '{ready}'; sh '{hold}' {row}-go"
+if row == "nested":
+    argv = [nicely, "--cpus", "2", "--", "sh", "-c",
+            f"echo $$ > '{sh_pid_file}'; '{nicely}' --cpus 1 -- sh -c \"{body}\"; echo {row}-resumed"]
+else:
+    argv = [nicely, "--cpus", "1", "--", "sh", "-c", body.replace("\\$", "$") + f"; echo {row}-resumed"]
+
+proc = None
+job_pgrp = None
+try:
+    with open(err_path, "wb") as err_f:
+        proc = subprocess.Popen(argv, preexec_fn=job_setup, stderr=err_f if row == "case4" else None)
+    job_pgrp = proc.pid
+
+    while not os.path.exists(ready):
+        assert proc.poll() is None, f"{row}: wrapper exited early: {proc.returncode}"
+        time.sleep(0.02)
+    cmd_pid = read_pid(cmd_pid_file)
+    # The nested row's fg belongs to the outer CMD's pgrp, never the inner CMD's; Case 4 never moves it.
+    expected_fg = read_pid(sh_pid_file) if row == "nested" else job_pgrp
+    assert expected_fg is not None and cmd_pid is not None, row
+    assert row != "nested" or cmd_pid != expected_fg, f"{row}: inner CMD {cmd_pid} is the outer CMD"
+    fg_before = os.tcgetpgrp(0)
+
+    # Trigger a real Ctrl-Z (\x1a) on the PTY master.
+    open(send_ctrl_z, "w").close()
+
+    # The job must stop cleanly instead of freezing the terminal on an inner pgrp.
+    wpid, st = os.waitpid(proc.pid, os.WUNTRACED)
+    assert wpid == proc.pid and os.WIFSTOPPED(st), (
+        f"{row}: expected wrapper stopped on Ctrl-Z, got wpid={wpid} st={st}"
+    )
+    assert fg_before == expected_fg, (
+        f"{row}: wrapper moved fg before Ctrl-Z: fg={fg_before}, expected={expected_fg}, cmd={cmd_pid}"
+    )
+    assert os.tcgetpgrp(0) == job_pgrp, (
+        f"{row}: expected fg restored to wrapper {job_pgrp}, got {os.tcgetpgrp(0)}"
+    )
+    if row == "case4":
+        # CMD in the same foreground job_pgrp must ALSO be stopped.
+        while not subprocess.check_output(["ps", "-o", "state=", "-p", str(cmd_pid)], text=True).strip().startswith("T"):
+            time.sleep(0.02)
+
+    # Parent shell regains foreground control, then resumes the job (`fg`).
+    os.tcsetpgrp(0, shell_pgrp)
+    assert os.tcgetpgrp(0) == shell_pgrp, row
+    os.tcsetpgrp(0, job_pgrp)
+    os.killpg(job_pgrp, signal.SIGCONT)
+
+    open(os.path.join(work, f"{row}-go"), "w").close()
+    wpid, st = os.waitpid(proc.pid, 0)
+    proc = None
+    assert wpid == job_pgrp and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"{row}: bad exit st={st}"
+    assert os.tcgetpgrp(0) == job_pgrp, (
+        f"{row}: expected fg restored on exit to {job_pgrp}, got {os.tcgetpgrp(0)}"
+    )
+
+    os.tcsetpgrp(0, shell_pgrp)
+    with open(result_path, "w") as f:
+        f.write("ok\n")
+finally:
+    for pg in (read_pid(cmd_pid_file), read_pid(sh_pid_file), job_pgrp, os.tcgetpgrp(0)):
+        if pg and pg > 0 and pg != shell_pgrp:
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except OSError:
+                pass
+    if proc is not None:
+        try:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+    try:
+        os.tcsetpgrp(0, shell_pgrp)
+    except OSError:
+        pass
+"#;
+    let e = Env::new("ctrlz");
+    for row in ["nested", "case4"] {
+        let (mut master, slave) = open_pty();
+        let drain = PtyDrain::start(master.try_clone().unwrap());
+        let send_ctrl_z = e.dir.join(format!("{row}-send-ctrl-z"));
+        let result_path = e.dir.join(format!("{row}.txt"));
+        let err_path = e.dir.join(format!("{row}.err"));
+        let mut c = e.python_controller(
+            script,
+            &[Path::new(row), &send_ctrl_z, &result_path, &err_path],
+        );
+        attach_as_pty_session_leader(&mut c, &slave);
+        let mut child = c.spawn().unwrap();
+        drop(slave);
+
+        let t = Instant::now();
+        let mut early_status = None;
+        while !send_ctrl_z.exists() {
+            if let Some(st) = child.try_wait().unwrap() {
+                early_status = Some(st);
+                break;
+            }
+            if t.elapsed() >= HANG_TIMEOUT {
+                break;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        if send_ctrl_z.exists() {
+            let _ = master.write_all(b"\x1a");
+            let _ = master.flush();
+        }
+
+        let status = match early_status {
+            Some(st) => {
+                if !st.success() {
+                    kill_pty_tree(child.id() as i32, Some(&master));
+                }
+                st
+            }
+            None => wait_bounded(&mut child, Some(&master), HANG_TIMEOUT, row),
+        };
+        drop(master);
+        let output = drain.finish();
+
+        assert!(
+            status.success(),
+            "{row}: status={status:?}\noutput:\n{output}"
+        );
+        assert_eq!(
+            fs::read_to_string(&result_path).unwrap().trim(),
+            "ok",
+            "{row}"
+        );
+        assert!(
+            output.contains(&format!("{row}-resumed")),
+            "{row}: expected the job to finish after fg, got:\n{output}"
+        );
+        let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+        assert!(
+            !stderr.contains("stopped by SIGTSTP"),
+            "{row}: Ctrl-Z/fg should not emit a spurious stop warning, got:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn cmd_calling_tcsetattr_does_not_stop_on_sigttou_by_launch_shape() {
+    // CMD runs `stty`, which calls `tcsetattr(0, ...)` portably across Linux and macOS and raises
+    // SIGTTOU if CMD is ever backgrounded. Rows, each a PTY session leader:
+    // - "stderr-redirected": `nicely -- python -c 'import readline' 2>/dev/null` (and pytest's
+    //   `_readline_workaround` under libedit / python-build-standalone).
+    // - "shared-pgrp": `sh -c 'a && nicely ... && b'`, a wrapper in the PTY's fg pgrp that does
+    //   not lead it.
+    // - "timeout-pgrp": GNU `timeout`'s model, portably: it leads its own fg pgrp and spawns
+    //   nicely inside that pgrp without setpgid.
+    // - "gnu-timeout": real `timeout N nicely ...`, when `timeout` is on PATH (Linux).
+    let timeout_mimic = r#"
+import os, signal, subprocess, sys
+
+nicely, work, cmd = sys.argv[1:4]
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+shell_pgrp = os.getpgrp()
+assert os.tcgetpgrp(0) == shell_pgrp
+
+def timeout_pgrp():
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+
+inner = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import subprocess, sys; sys.exit(subprocess.call([sys.argv[1], '--cpus', '1', '--', 'sh', '-c', sys.argv[2]]))",
+        nicely,
+        cmd,
+    ],
+    preexec_fn=timeout_pgrp,
+)
+rc = inner.wait()
+os.tcsetpgrp(0, shell_pgrp)
+assert rc == 0, f"timeout-mimic failed: rc={rc}"
+"#;
+    let has_timeout = Command::new("sh")
+        .args(["-c", "command -v timeout >/dev/null 2>&1"])
+        .status()
+        .is_ok_and(|s| s.success());
+    // Longer than the wait below, so that wait (not `timeout`) is what bounds a hang.
+    let limit = (HANG_TIMEOUT * 2).as_secs().to_string();
+    let e = Env::new("ttou");
+    for row in [
+        "stderr-redirected",
+        "shared-pgrp",
+        "timeout-pgrp",
+        "gnu-timeout",
+    ] {
+        let cmd = format!("stty -echo; stty echo; echo {row}-ok");
+        let mut c = match row {
+            "stderr-redirected" => e.nicely(&["--cpus", "1", "--", "sh", "-c", &cmd]),
+            "shared-pgrp" => {
+                let mut c = e.command("sh");
+                c.args([
+                    "-c",
+                    &format!("true && '{NICELY}' --cpus 1 -- sh -c '{cmd}' && true"),
+                ]);
+                c
+            }
+            "timeout-pgrp" => e.python_controller(timeout_mimic, &[Path::new(&cmd)]),
+            _ if has_timeout => {
+                let mut c = e.command("timeout");
+                c.args([&limit, NICELY, "--cpus", "1", "--", "sh", "-c", &cmd]);
+                c
+            }
+            _ => continue,
+        };
+        let (master, slave) = open_pty();
+        let drain = PtyDrain::start(master.try_clone().unwrap());
+        attach_as_pty_session_leader(&mut c, &slave);
+        if row == "stderr-redirected" {
+            c.stderr(Stdio::null());
+        }
+        let mut child = c.spawn().unwrap();
+        drop(slave);
+
+        let status = wait_bounded(&mut child, Some(&master), HANG_TIMEOUT, row);
+        drop(master);
+        let output = drain.finish();
+
+        assert!(
+            status.success(),
+            "{row}: status={status:?}\noutput:\n{output}"
+        );
+        assert!(
+            output.contains(&format!("{row}-ok")),
+            "{row}: expected cmd to complete tcsetattr without SIGTTOU stop, got:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn sigterm_to_wrapper_wakes_and_kills_stopped_child() {
+    // SIGTERM sent to nicely must wake a stopped child via SIGTERM + SIGCONT and exit promptly
+    // instead of hanging.
+    let e = Env::new("term-stopped");
+    let cmd_pid_path = e.dir.join("term-stopped.pid");
+    let ready = e.dir.join("term-stopped.ready");
+    let stop_script = format!(
+        // No `exec` once ready: macOS can drop a SIGSTOP that lands while CMD is in execve.
+        "echo $$ > '{}'; touch '{}'; sh '{}' term-stopped-go",
+        cmd_pid_path.display(),
+        ready.display(),
+        e.dir.join("hold").display()
+    );
+    let mut sc = e.nicely(&["--cpus", "1", "--", "sh", "-c", &stop_script]);
+    sc.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    unsafe {
+        sc.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut sw = sc.spawn().unwrap();
+    let stderr = Lines::start(sw.stderr.take().unwrap());
+    wait_for(&ready);
+    let cmd_pid: i32 = fs::read_to_string(&cmd_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
+    // The wrapper reports CMD stopped once it is waiting on it, so SIGTERM finds it stopped.
+    stderr.wait_for("stopped by SIGSTOP");
+
+    assert_eq!(unsafe { libc::kill(sw.id() as i32, libc::SIGTERM) }, 0);
+    let st = wait_bounded(
+        &mut sw,
+        None,
         HANG_TIMEOUT,
-        "pipeline sibling foreground test",
+        "wrapper receiving SIGTERM while child is stopped",
     );
-    drop(master);
-    let output = drain.finish();
-
-    assert!(status.success(), "status={status:?}\noutput:\n{output}");
-    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
-    assert!(
-        output.contains("sib:sibling-input"),
-        "expected sibling to read from tty, got:\n{output}"
-    );
+    assert_eq!(st.code(), Some(128 + libc::SIGTERM), "status={st:?}");
+    e.wait_for_idle_status();
 }
 
 #[test]
@@ -1115,556 +1428,6 @@ finally:
 
     assert!(status.success(), "status={status:?}\noutput:\n{output}");
     assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
-}
-
-#[test]
-fn nested_wrapper_does_not_steal_foreground_and_ctrl_z_stops_outer_job() {
-    let e = Env::new("nested-ctrlz");
-    let (mut master, slave) = open_pty();
-    let drain = PtyDrain::start(master.try_clone().unwrap());
-
-    let send_ctrl_z = e.dir.join("send-ctrl-z");
-    let result_path = e.dir.join("nested.txt");
-    let script = r#"
-import os, signal, subprocess, sys, termios, time
-
-nicely, work, send_ctrl_z, result_path = sys.argv[1:5]
-
-signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-attrs = termios.tcgetattr(0)
-attrs[3] |= termios.ISIG
-attrs[6][termios.VSUSP] = b"\x1a"
-termios.tcsetattr(0, termios.TCSANOW, attrs)
-
-shell_pgrp = os.getpgrp()
-assert os.tcgetpgrp(0) == shell_pgrp
-
-def child_setup():
-    os.setpgid(0, 0)
-    os.tcsetpgrp(0, os.getpid())
-    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
-
-
-def read_pid(path):
-    try:
-        with open(path) as f:
-            return int(f.read().strip())
-    except Exception:
-        return None
-
-outer_sh_pid_file = os.path.join(work, "outer-sh.pid")
-inner_cmd_pid_file = os.path.join(work, "inner-cmd.pid")
-inner_ready = os.path.join(work, "inner-ready")
-inner_go = os.path.join(work, "inner-go")
-hold = os.path.join(work, "hold")
-
-proc = None
-outer_pgrp = None
-outer_sh_pgrp = None
-inner_cmd_pgrp = None
-try:
-    outer_cmd = (
-        f"echo $$ > '{outer_sh_pid_file}'; "
-        f"'{nicely}' --cpus 1 -- sh -c "
-        f"\"echo \\$\\$ > '{inner_cmd_pid_file}'; touch '{inner_ready}'; exec sh '{hold}' inner-go\"; "
-        f"echo after"
-    )
-    proc = subprocess.Popen(
-        [nicely, "--cpus", "2", "--", "sh", "-c", outer_cmd],
-        preexec_fn=child_setup,
-    )
-    outer_pgrp = proc.pid
-
-    while not os.path.exists(inner_ready):
-        assert proc.poll() is None, f"outer wrapper exited early: {proc.returncode}"
-        time.sleep(0.02)
-
-    outer_sh_pgrp = read_pid(outer_sh_pid_file)
-    inner_cmd_pgrp = read_pid(inner_cmd_pid_file)
-    assert outer_sh_pgrp is not None and inner_cmd_pgrp is not None
-    assert inner_cmd_pgrp != outer_sh_pgrp
-
-    fg_before = os.tcgetpgrp(0)
-
-    # Trigger a real Ctrl-Z (\x1a) on the PTY master.
-    open(send_ctrl_z, "w").close()
-
-    # The outer job must stop cleanly instead of freezing the terminal on the inner CMD's pgrp.
-    wpid, st = os.waitpid(proc.pid, os.WUNTRACED)
-    assert wpid == proc.pid and os.WIFSTOPPED(st), (
-        f"expected outer wrapper stopped on Ctrl-Z, got wpid={wpid} st={st}"
-    )
-    assert fg_before == outer_sh_pgrp, (
-        f"inner nested wrapper stole foreground before Ctrl-Z: "
-        f"fg={fg_before}, outer_sh={outer_sh_pgrp}, inner_cmd={inner_cmd_pgrp}"
-    )
-    assert os.tcgetpgrp(0) == outer_pgrp, (
-        f"expected fg restored to outer wrapper {outer_pgrp}, got {os.tcgetpgrp(0)}"
-    )
-
-    # Parent shell regains foreground control, then resumes the job (`fg`).
-    os.tcsetpgrp(0, shell_pgrp)
-    assert os.tcgetpgrp(0) == shell_pgrp
-    os.tcsetpgrp(0, outer_pgrp)
-    os.killpg(outer_pgrp, signal.SIGCONT)
-
-    open(inner_go, "w").close()
-    wpid, st = os.waitpid(proc.pid, 0)
-    proc = None
-    assert wpid == outer_pgrp and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"bad exit st={st}"
-    assert os.tcgetpgrp(0) == outer_pgrp, (
-        f"expected fg restored on exit to {outer_pgrp}, got {os.tcgetpgrp(0)}"
-    )
-
-    os.tcsetpgrp(0, shell_pgrp)
-    with open(result_path, "w") as f:
-        f.write("ok\n")
-finally:
-    for pg in (
-        inner_cmd_pgrp,
-        read_pid(inner_cmd_pid_file),
-        outer_sh_pgrp,
-        read_pid(outer_sh_pid_file),
-        outer_pgrp,
-        os.tcgetpgrp(0),
-    ):
-        if pg and pg > 0 and pg != shell_pgrp:
-            try:
-                os.killpg(pg, signal.SIGKILL)
-            except OSError:
-                pass
-    if proc is not None:
-        try:
-            proc.kill()
-            proc.wait(timeout=2.0)
-        except Exception:
-            pass
-    try:
-        os.tcsetpgrp(0, shell_pgrp)
-    except OSError:
-        pass
-"#;
-
-    let mut c = e.python_controller(script, &[&send_ctrl_z, &result_path]);
-    attach_as_pty_session_leader(&mut c, &slave);
-    let mut child = c.spawn().unwrap();
-    drop(slave);
-
-    let t = Instant::now();
-    let mut early_status = None;
-    while !send_ctrl_z.exists() {
-        if let Some(st) = child.try_wait().unwrap() {
-            early_status = Some(st);
-            break;
-        }
-        if t.elapsed() >= HANG_TIMEOUT {
-            break;
-        }
-        sleep(Duration::from_millis(20));
-    }
-    if send_ctrl_z.exists() {
-        let _ = master.write_all(b"\x1a");
-        let _ = master.flush();
-    }
-
-    let status = match early_status {
-        Some(st) => {
-            if !st.success() {
-                kill_pty_tree(child.id() as i32, Some(&master));
-            }
-            st
-        }
-        None => wait_bounded(
-            &mut child,
-            Some(&master),
-            HANG_TIMEOUT,
-            "nested Ctrl-Z job-control test",
-        ),
-    };
-    drop(master);
-    let output = drain.finish();
-
-    assert!(status.success(), "status={status:?}\noutput:\n{output}");
-    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
-    assert!(
-        output.contains("after"),
-        "expected outer shell to finish after resume, got:\n{output}"
-    );
-}
-
-#[test]
-fn same_group_sibling_wrappers_do_not_steal_foreground() {
-    let e = Env::new("same-pgrp-sib");
-    let (mut master, slave) = open_pty();
-    let drain = PtyDrain::start(master.try_clone().unwrap());
-
-    let ready_read = e.dir.join("ready-read");
-    let result_path = e.dir.join("sib.txt");
-    let script = r#"
-import os, signal, subprocess, sys, time
-
-nicely, work, ready_read, result_path = sys.argv[1:5]
-parent_pgrp = os.getpgrp()
-assert os.tcgetpgrp(0) == parent_pgrp
-
-def read_pid(path):
-    try:
-        with open(path) as f:
-            return int(f.read().strip())
-    except Exception:
-        return None
-
-hold = os.path.join(work, "hold")
-pid1_file = os.path.join(work, "p1.pid")
-pid2_file = os.path.join(work, "p2.pid")
-ready1 = os.path.join(work, "p1.ready")
-ready2 = os.path.join(work, "p2.ready")
-go1 = os.path.join(work, "go1")
-go2 = os.path.join(work, "go2")
-
-procs = []
-try:
-    # Two wrappers started by one non-shell parent in its own process group (like `make -j` recipes).
-    p1 = subprocess.Popen([
-        nicely, "--cpus", "1", "--", "sh", "-c",
-        f"echo $$ > '{pid1_file}'; touch '{ready1}'; exec sh '{hold}' go1"
-    ])
-    procs.append(p1)
-    p2 = subprocess.Popen([
-        nicely, "--cpus", "1", "--", "sh", "-c",
-        f"echo $$ > '{pid2_file}'; touch '{ready2}'; exec sh '{hold}' go2"
-    ])
-    procs.append(p2)
-
-    while not (os.path.exists(ready1) and os.path.exists(ready2)):
-        for idx, p in enumerate((p1, p2), 1):
-            assert p.poll() is None, f"sibling wrapper {idx} exited early: {p.returncode}"
-        time.sleep(0.02)
-
-    assert os.tcgetpgrp(0) == parent_pgrp, (
-        f"same-group sibling wrapper stole foreground: fg={os.tcgetpgrp(0)} != parent={parent_pgrp}"
-    )
-
-    # Another sibling in parent_pgrp must still be able to read the controlling tty without SIGTTIN.
-    open(ready_read, "w").close()
-    # WUNTRACED: a sibling stopped by SIGTTIN fails here at once rather than hanging.
-    sib = subprocess.Popen(["sh", "-c", "read line; echo sib:$line"])
-    _, st = os.waitpid(sib.pid, os.WUNTRACED)
-    assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"sibling in parent_pgrp failed reading tty: st={st}"
-
-    open(go1, "w").close()
-    open(go2, "w").close()
-    assert p1.wait() == 0
-    procs.remove(p1)
-    assert p2.wait() == 0
-    procs.remove(p2)
-    assert os.tcgetpgrp(0) == parent_pgrp
-
-    with open(result_path, "w") as f:
-        f.write("ok\n")
-finally:
-    for pg in (read_pid(pid1_file), read_pid(pid2_file), os.tcgetpgrp(0)):
-        if pg and pg > 0 and pg != parent_pgrp:
-            try:
-                os.killpg(pg, signal.SIGKILL)
-            except OSError:
-                pass
-    for p in procs:
-        try:
-            p.kill()
-            p.wait(timeout=2.0)
-        except Exception:
-            pass
-"#;
-
-    let mut c = e.python_controller(script, &[&ready_read, &result_path]);
-    attach_as_pty_session_leader(&mut c, &slave);
-    let mut child = c.spawn().unwrap();
-    drop(slave);
-
-    let t = Instant::now();
-    let mut early_status = None;
-    while !ready_read.exists() {
-        if let Some(st) = child.try_wait().unwrap() {
-            early_status = Some(st);
-            break;
-        }
-        if t.elapsed() >= HANG_TIMEOUT {
-            break;
-        }
-        sleep(Duration::from_millis(20));
-    }
-    if ready_read.exists() {
-        let _ = master.write_all(b"parent-group-ok\n");
-        let _ = master.flush();
-    }
-
-    let status = match early_status {
-        Some(st) => {
-            if !st.success() {
-                kill_pty_tree(child.id() as i32, Some(&master));
-            }
-            st
-        }
-        None => wait_bounded(
-            &mut child,
-            Some(&master),
-            HANG_TIMEOUT,
-            "same-group sibling wrappers test",
-        ),
-    };
-    drop(master);
-    let output = drain.finish();
-
-    assert!(status.success(), "status={status:?}\noutput:\n{output}");
-    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
-    assert!(
-        output.contains("sib:parent-group-ok"),
-        "expected sibling in parent group to read tty, got:\n{output}"
-    );
-}
-
-#[test]
-fn redirected_stderr_cmd_calling_tcsetattr_does_not_stop_on_sigttou() {
-    // Minimal PTY repro of `nicely -- python -c 'import readline' 2>/dev/null` (and pytest's
-    // `_readline_workaround` under libedit / python-build-standalone) with stderr redirected away
-    // from the controlling terminal. `stty` calls `tcsetattr(0, ...)` portably across Linux and
-    // macOS, raising SIGTTOU if CMD is ever backgrounded.
-    let e = Env::new("ttou-redir");
-    let (master, slave) = open_pty();
-    let drain = PtyDrain::start(master.try_clone().unwrap());
-
-    let mut c = e.nicely(&[
-        "--cpus",
-        "1",
-        "--",
-        "sh",
-        "-c",
-        "stty -echo; stty echo; echo tty-ok",
-    ]);
-    attach_as_pty_session_leader(&mut c, &slave);
-    c.stderr(Stdio::null());
-    let mut child = c.spawn().unwrap();
-    drop(slave);
-
-    let status = wait_bounded(
-        &mut child,
-        Some(&master),
-        HANG_TIMEOUT,
-        "redirected-stderr cmd calling tcsetattr on pty",
-    );
-    drop(master);
-    let output = drain.finish();
-
-    assert!(status.success(), "status={status:?}\noutput:\n{output}");
-    assert!(
-        output.contains("tty-ok"),
-        "expected cmd to complete tcsetattr without SIGTTOU stop, got:\n{output}"
-    );
-}
-
-#[test]
-fn shared_pgrp_cmd_calling_tcsetattr_does_not_stop_on_sigttou() {
-    // Minimal PTY repro of `bash -c 'a && nicely ... && b'` and `timeout N nicely ...`:
-    // the wrapper is in the PTY's foreground process group but is not its process-group leader
-    // (`getpgrp() != getpid()`).
-    let e = Env::new("ttou-shared-pgrp");
-    let (master, slave) = open_pty();
-    let drain = PtyDrain::start(master.try_clone().unwrap());
-
-    let cmd = format!(
-        "true && '{NICELY}' --cpus 1 -- sh -c 'stty -echo; stty echo; echo tty-ok' && true"
-    );
-    let mut c = Command::new("sh");
-    c.args(["-c", &cmd])
-        .env("NICELY", "1")
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("NICELY_SOCK", e.dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &e.dir)
-        .env("NICELY_CGROUP", "0")
-        .env("XDG_STATE_HOME", &e.dir)
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_CLASS")
-        .env_remove("NICELY_GROUP")
-        .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
-        .current_dir(&e.dir);
-    attach_as_pty_session_leader(&mut c, &slave);
-    let mut child = c.spawn().unwrap();
-    drop(slave);
-
-    let status = wait_bounded(
-        &mut child,
-        Some(&master),
-        HANG_TIMEOUT,
-        "non-leader wrapper cmd calling tcsetattr on pty",
-    );
-    drop(master);
-    let output = drain.finish();
-
-    assert!(status.success(), "status={status:?}\noutput:\n{output}");
-    assert!(
-        output.contains("tty-ok"),
-        "expected cmd under shared-pgrp wrapper to complete tcsetattr without SIGTTOU stop, got:\n{output}"
-    );
-}
-
-#[test]
-fn timeout_wrapper_trigger_completes_tcsetattr_and_sigterm_wakes_stopped_child() {
-    let e = Env::new("timeout-trigger");
-    let (master, slave) = open_pty();
-    let drain = PtyDrain::start(master.try_clone().unwrap());
-
-    // Part 1 (portable across Linux and macOS): mimic GNU `timeout`'s exact process-group model
-    // (timeout leads its own foreground pgrp and spawns nicely inside that pgrp without setpgid).
-    let result_path = e.dir.join("timeout.txt");
-    let script = r#"
-import os, signal, subprocess, sys
-
-nicely, work, result_path = sys.argv[1:4]
-signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-shell_pgrp = os.getpgrp()
-assert os.tcgetpgrp(0) == shell_pgrp
-
-# Mimic GNU timeout: run in a dedicated foreground pgrp and spawn nicely inside the same pgrp.
-def timeout_pgrp():
-    os.setpgid(0, 0)
-    os.tcsetpgrp(0, os.getpid())
-    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
-
-inner = subprocess.Popen(
-    [
-        sys.executable,
-        "-c",
-        (
-            "import subprocess, sys; "
-            "rc = subprocess.call([sys.argv[1], '--cpus', '1', '--', 'sh', '-c', "
-            "'stty -echo; stty echo; echo timeout-mimic-ok']); "
-            "sys.exit(rc)"
-        ),
-        nicely,
-    ],
-    preexec_fn=timeout_pgrp,
-)
-rc = inner.wait()
-os.tcsetpgrp(0, shell_pgrp)
-assert rc == 0, f"timeout-mimic failed: rc={rc}"
-with open(result_path, "w") as f:
-    f.write("ok\n")
-"#;
-    let mut c = e.python_controller(script, &[&result_path]);
-    attach_as_pty_session_leader(&mut c, &slave);
-    let mut child = c.spawn().unwrap();
-    drop(slave);
-
-    let status = wait_bounded(
-        &mut child,
-        Some(&master),
-        HANG_TIMEOUT,
-        "timeout-mimic foreground pgrp test",
-    );
-    drop(master);
-    let output = drain.finish();
-    assert!(status.success(), "status={status:?}\noutput:\n{output}");
-    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
-    assert!(
-        output.contains("timeout-mimic-ok"),
-        "expected timeout-mimic output, got:\n{output}"
-    );
-
-    // Part 2: if real GNU `timeout` is available on PATH (Linux CI & Linux hosts), test it too.
-    let has_timeout = Command::new("sh")
-        .args(["-c", "command -v timeout >/dev/null 2>&1"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if has_timeout {
-        let (master2, slave2) = open_pty();
-        let drain2 = PtyDrain::start(master2.try_clone().unwrap());
-        let mut tc = Command::new("timeout");
-        // Longer than the wait below, so that wait (not `timeout`) is what bounds a hang.
-        let limit = (HANG_TIMEOUT * 2).as_secs().to_string();
-        tc.args([
-            &limit,
-            NICELY,
-            "--cpus",
-            "1",
-            "--",
-            "sh",
-            "-c",
-            "stty -echo; stty echo; echo real-timeout-ok",
-        ])
-        .env("NICELY", "1")
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("NICELY_SOCK", e.dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &e.dir)
-        .env("NICELY_CGROUP", "0")
-        .env("XDG_STATE_HOME", &e.dir)
-        .env_remove("NICELY_PARENT")
-        .env_remove("NICELY_CLASS")
-        .env_remove("NICELY_GROUP")
-        .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
-        .current_dir(&e.dir);
-        attach_as_pty_session_leader(&mut tc, &slave2);
-        let mut tchild = tc.spawn().unwrap();
-        drop(slave2);
-        let tstatus = wait_bounded(
-            &mut tchild,
-            Some(&master2),
-            HANG_TIMEOUT,
-            "real timeout N nicely on pty",
-        );
-        drop(master2);
-        let toutput = drain2.finish();
-        assert!(tstatus.success(), "status={tstatus:?}\noutput:\n{toutput}");
-        assert!(
-            toutput.contains("real-timeout-ok"),
-            "expected real-timeout-ok, got:\n{toutput}"
-        );
-    }
-
-    // Part 3 (secondary compounding bug): SIGTERM sent to nicely must wake a stopped child via
-    // SIGTERM + SIGCONT and exit promptly instead of hanging.
-    let cmd_pid_path = e.dir.join("term-stopped.pid");
-    let ready = e.dir.join("term-stopped.ready");
-    let stop_script = format!(
-        // No `exec` once ready: macOS can drop a SIGSTOP that lands while CMD is in execve.
-        "echo $$ > '{}'; touch '{}'; sh '{}' term-stopped-go",
-        cmd_pid_path.display(),
-        ready.display(),
-        e.dir.join("hold").display()
-    );
-    let mut sc = e.nicely(&["--cpus", "1", "--", "sh", "-c", &stop_script]);
-    sc.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    unsafe {
-        sc.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut sw = sc.spawn().unwrap();
-    let stderr = Lines::start(sw.stderr.take().unwrap());
-    wait_for(&ready);
-    let cmd_pid: i32 = fs::read_to_string(&cmd_pid_path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert_eq!(unsafe { libc::kill(cmd_pid, libc::SIGSTOP) }, 0);
-    // The wrapper reports CMD stopped once it is waiting on it, so SIGTERM finds it stopped.
-    stderr.wait_for("stopped by SIGSTOP");
-
-    assert_eq!(unsafe { libc::kill(sw.id() as i32, libc::SIGTERM) }, 0);
-    let st = wait_bounded(
-        &mut sw,
-        None,
-        HANG_TIMEOUT,
-        "wrapper receiving SIGTERM while child is stopped",
-    );
-    assert_eq!(st.code(), Some(128 + libc::SIGTERM), "status={st:?}");
-    e.wait_for_idle_status();
 }
 
 #[test]
@@ -1878,160 +1641,6 @@ with open(result_path, "w") as f:
         hits.len(),
         1,
         "Ctrl-C under Case 4 must reach CMD exactly once, got {hits:?}"
-    );
-}
-
-#[test]
-fn case4_ctrl_z_and_fg_stops_and_resumes_whole_job() {
-    let e = Env::new("case4-ctrlz");
-    let (mut master, slave) = open_pty();
-    let drain = PtyDrain::start(master.try_clone().unwrap());
-
-    let send_ctrl_z = e.dir.join("send-ctrl-z");
-    let result_path = e.dir.join("case4-ctrlz.txt");
-    let err_path = e.dir.join("case4-ctrlz.err");
-    let script = r#"
-import os, signal, subprocess, sys, termios, time
-
-nicely, work, send_ctrl_z, result_path, err_path = sys.argv[1:6]
-
-signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-attrs = termios.tcgetattr(0)
-attrs[3] |= termios.ISIG
-attrs[6][termios.VSUSP] = b"\x1a"
-termios.tcsetattr(0, termios.TCSANOW, attrs)
-
-shell_pgrp = os.getpgrp()
-assert os.tcgetpgrp(0) == shell_pgrp
-
-def job_setup():
-    os.setpgid(0, 0)
-    os.tcsetpgrp(0, os.getpid())
-    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
-
-
-def proc_state(pid):
-    out = subprocess.check_output(["ps", "-o", "state=", "-p", str(pid)], text=True)
-    return out.strip()
-
-cmd_pid_file = os.path.join(work, "cmd.pid")
-ready = os.path.join(work, "ready")
-go = os.path.join(work, "go")
-hold = os.path.join(work, "hold")
-proc = None
-job_pgrp = None
-try:
-    # Redirect stderr to a file -> Case 4 (foreground pgrp, own_pgrp=false).
-    with open(err_path, "wb") as err_f:
-        proc = subprocess.Popen(
-            [
-                nicely, "--cpus", "1", "--", "sh", "-c",
-                f"echo $$ > '{cmd_pid_file}'; touch '{ready}'; sh '{hold}' go; echo case4-resumed"
-            ],
-            preexec_fn=job_setup,
-            stderr=err_f,
-        )
-    job_pgrp = proc.pid
-
-    while not os.path.exists(ready):
-        assert proc.poll() is None, f"wrapper exited early: {proc.returncode}"
-        time.sleep(0.02)
-    with open(cmd_pid_file) as f:
-        cmd_pid = int(f.read().strip())
-
-    # Foreground must stay job_pgrp (Case 4 never stole/moved pgrp).
-    assert os.tcgetpgrp(0) == job_pgrp
-
-    # Send real Ctrl-Z (\x1a) on the PTY master.
-    open(send_ctrl_z, "w").close()
-
-    # Wrapper stops on SIGTSTP from the kernel.
-    wpid, st = os.waitpid(proc.pid, os.WUNTRACED)
-    assert wpid == proc.pid and os.WIFSTOPPED(st), f"expected wrapper stopped, got wpid={wpid} st={st}"
-
-    # CMD in the same foreground job_pgrp must ALSO be stopped!
-    while not proc_state(cmd_pid).startswith("T"):
-        time.sleep(0.02)
-
-    # Shell reclaims foreground, then mimics `fg`: gives fg back to job_pgrp and SIGCONTs the whole job.
-    os.tcsetpgrp(0, shell_pgrp)
-    os.tcsetpgrp(0, job_pgrp)
-    os.killpg(job_pgrp, signal.SIGCONT)
-
-    open(go, "w").close()
-    wpid, st = os.waitpid(proc.pid, 0)
-    proc = None
-    assert wpid == job_pgrp and os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, f"bad exit st={st}"
-
-    os.tcsetpgrp(0, shell_pgrp)
-    with open(result_path, "w") as f:
-        f.write("ok\n")
-finally:
-    if job_pgrp and job_pgrp != shell_pgrp:
-        try:
-            os.killpg(job_pgrp, signal.SIGKILL)
-        except OSError:
-            pass
-    if proc is not None:
-        try:
-            proc.kill()
-            proc.wait(timeout=2.0)
-        except Exception:
-            pass
-    try:
-        os.tcsetpgrp(0, shell_pgrp)
-    except OSError:
-        pass
-"#;
-
-    let mut c = e.python_controller(script, &[&send_ctrl_z, &result_path, &err_path]);
-    attach_as_pty_session_leader(&mut c, &slave);
-    let mut child = c.spawn().unwrap();
-    drop(slave);
-
-    let t = Instant::now();
-    let mut early_status = None;
-    while !send_ctrl_z.exists() {
-        if let Some(st) = child.try_wait().unwrap() {
-            early_status = Some(st);
-            break;
-        }
-        if t.elapsed() >= HANG_TIMEOUT {
-            break;
-        }
-        sleep(Duration::from_millis(20));
-    }
-    if send_ctrl_z.exists() {
-        let _ = master.write_all(b"\x1a");
-        let _ = master.flush();
-    }
-
-    let status = match early_status {
-        Some(st) => {
-            if !st.success() {
-                kill_pty_tree(child.id() as i32, Some(&master));
-            }
-            st
-        }
-        None => wait_bounded(
-            &mut child,
-            Some(&master),
-            HANG_TIMEOUT,
-            "case 4 Ctrl-Z/fg test",
-        ),
-    };
-    drop(master);
-    let output = drain.finish();
-    assert!(status.success(), "status={status:?}\noutput:\n{output}");
-    assert_eq!(fs::read_to_string(&result_path).unwrap().trim(), "ok");
-    assert!(
-        output.contains("case4-resumed"),
-        "expected cmd output after fg, got:\n{output}"
-    );
-    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
-    assert!(
-        !stderr.contains("stopped by SIGTSTP"),
-        "Ctrl-Z/fg in Case 4 should not emit spurious stop warning, got:\n{stderr}"
     );
 }
 

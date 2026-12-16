@@ -48,8 +48,8 @@ wire-protocol change needs no compatibility code on either side, only a bump of
 `identity::PROTOCOL`. See `README.md` for how wrappers locate and hand off to the server. Keep
 these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
 
-- `server.json` keeps its fields (`pid`, `version`, `protocol`, `exe`, `sock`), so any version can
-  find the server's binary;
+- `<sock>.identity.json` keeps its fields (`pid`, `version`, `protocol`, `exe`, `sock`), so any
+  version can find the server's binary;
 - `SHUTDOWN_IF_IDLE` is honoured only with nothing granted or waiting and no other client
   connected or connecting (a `WATCH`er doesn't count);
 - for compatible requests, a wrapper or `nicely run` hands off with its arguments unchanged and

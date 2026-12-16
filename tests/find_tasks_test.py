@@ -1,7 +1,7 @@
 """Unit tests for skills/configuring-tasks/scripts/find-tasks: python3 tests/find_tasks_test.py
 
 Stdlib only, and runs on Python 3.9 (macOS's /usr/bin/python3) as the script must.
-tests/skill.rs runs this file, so `cargo test` covers it.
+CI and tools/verify.sh run this file directly.
 """
 
 import importlib.machinery

@@ -35,20 +35,48 @@ impl Env {
         fs::create_dir_all(&dir).unwrap();
         let server = spawn_server(&dir, serve_args, machine);
         let e = Env { dir, server };
-        e.listening();
+        e.listening(0);
         e
     }
 
     /// Starts a replacement server on the same socket, as a waiting wrapper would.
     fn respawn(&mut self, serve_args: &[&str]) {
+        let before = self.serving_lines().len();
         self.server = spawn_server(&self.dir, serve_args, MACHINE);
-        self.listening();
+        self.listening(before);
     }
 
-    fn listening(&self) {
-        until(30, "the server listens with an identity", || {
-            self.identity().is_some() && self.dir.join("s").exists()
+    /// The server's `nicely: serving` lines so far. It prints one once its socket listens, after
+    /// it has written its identity. The socket file exists before then, and a connection to it
+    /// is refused, so its existence is no sign of a listening server. A probe connection would
+    /// count as a client and delay an idle exit, so the line is the sign. Stderr is unbuffered,
+    /// so only a line with its newline is complete.
+    fn serving_lines(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("server.stderr"))
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .filter(|l| l.starts_with("nicely: serving ") && l.ends_with('\n'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Waits for the server started after `before` serving lines to listen.
+    fn listening(&self, before: usize) {
+        until(30, "the server listens", || {
+            self.serving_lines().len() > before
         });
+    }
+
+    /// Asks the server to shut down once it's idle. The server counts a client until it has read
+    /// the end of its connection, which may come after the client has exited, so it answers BUSY
+    /// until then.
+    fn retire(&self) {
+        let mut reply = String::new();
+        until(30, "the server sees its last client go", || {
+            reply = self.ask("SHUTDOWN_IF_IDLE");
+            reply != "BUSY"
+        });
+        assert_eq!(reply, "BYE");
     }
 
     fn identity(&self) -> Option<serde_json::Value> {
@@ -198,6 +226,67 @@ fn a_server_started_with_the_retired_floor_flag_still_starts() {
     assert!(e.identity().is_some());
 }
 
+/// The wrapper's side of `start_server`: wait on `<sock>.start`, then the server lock must be
+/// free, or a replacement it spawns now would find a server "already running" (exit 75).
+fn start_lock_implies_server_lock_free(sock: &Path) {
+    let start = fs::File::create(sock.with_extension("start")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&start), libc::LOCK_EX) },
+        0
+    );
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(sock.with_extension("lock"))
+        .unwrap();
+    let free = unsafe {
+        libc::flock(
+            std::os::fd::AsRawFd::as_raw_fd(&lock),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+    } == 0;
+    assert!(free, "<sock>.start was released while <sock>.lock was held");
+}
+
+fn retire_and_replace(tag: &str, status_http: bool) {
+    for round in 0..5 {
+        // The server binds its own status port: one picked here and released could be taken
+        // before the server binds it.
+        let mut args = vec!["--pool", "2"];
+        if status_http {
+            args.extend(["--status-http", "127.0.0.1:0"]);
+        }
+        let mut e = Env::new(&format!("{tag}{round}"), &args);
+        e.retire();
+        start_lock_implies_server_lock_free(&e.dir.join("s"));
+        assert!(e.exited(30).success());
+
+        // The replacement a waiting wrapper spawns comes up governing. (That a retiring server
+        // frees its status address for it is `shutdown_if_idle_releases_status_http_port_before_bye`
+        // in tests/http_status.rs.)
+        e.respawn(&args);
+        if status_http {
+            // It serves status over HTTP, at the address its serving line gives.
+            let serving = e.serving_lines().pop().unwrap();
+            let addr = serving
+                .split_once("status http http://")
+                .and_then(|(_, url)| url.split_once('/'))
+                .unwrap_or_else(|| panic!("serving without HTTP status: {serving}"))
+                .0;
+            let mut http = std::net::TcpStream::connect(addr).unwrap();
+            http.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(http, "GET /v1/status HTTP/1.0\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            http.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        }
+        let ran = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
+        assert!(ran.status.success(), "{ran:?}");
+        e.retire();
+        assert!(e.exited(30).success());
+    }
+}
+
 #[test]
 fn sigterm_is_a_clean_exit() {
     let mut e = Env::new("term", &[]);
@@ -231,60 +320,6 @@ fn a_socket_that_cannot_be_bound_is_named_in_the_error() {
         stderr.contains(&sock.display().to_string()),
         "the bind error doesn't name the socket: {stderr}"
     );
-}
-
-/// The wrapper's side of `start_server`: wait on `<sock>.start`, then the server lock must be
-/// free, or a replacement it spawns now would find a server "already running" (exit 75).
-fn start_lock_implies_server_lock_free(sock: &Path) {
-    let start = fs::File::create(sock.with_extension("start")).unwrap();
-    assert_eq!(
-        unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&start), libc::LOCK_EX) },
-        0
-    );
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .open(sock.with_extension("lock"))
-        .unwrap();
-    let free = unsafe {
-        libc::flock(
-            std::os::fd::AsRawFd::as_raw_fd(&lock),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )
-    } == 0;
-    assert!(free, "<sock>.start was released while <sock>.lock was held");
-}
-
-fn retire_and_replace(tag: &str, status_http: bool) {
-    for round in 0..5 {
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
-        let mut args = vec!["--pool", "2"];
-        if status_http {
-            args.extend(["--status-http", addr.as_str()]);
-        }
-        let mut e = Env::new(&format!("{tag}{round}"), &args);
-        assert_eq!(e.ask("SHUTDOWN_IF_IDLE"), "BYE");
-        start_lock_implies_server_lock_free(&e.dir.join("s"));
-        assert!(e.exited(30).success());
-
-        // The replacement a waiting wrapper spawns comes up governing, on the same address.
-        e.respawn(&args);
-        if status_http {
-            until(30, "replacement status http", || {
-                std::net::TcpStream::connect(&addr).is_ok()
-            });
-        }
-        let ran = e.nicely(&["--cpus", "1", "--", "true"]).output().unwrap();
-        assert!(ran.status.success(), "{ran:?}");
-        // The wrapper's connection may still be closing: BUSY until the server sees it gone.
-        until(30, "the replacement retires once idle", || {
-            e.ask("SHUTDOWN_IF_IDLE") == "BYE"
-        });
-        assert!(e.exited(30).success());
-    }
 }
 
 #[test]
@@ -493,10 +528,8 @@ fn shutdown_if_idle_is_honoured_only_when_nothing_is_granted_or_waiting() {
 
     fs::write(e.dir.join("go"), "").unwrap();
     assert!(hold.wait_with_output().unwrap().status.success());
-    // The grant is returned when the wrapper's socket closes; ask until the server sees it.
-    until(30, "the server is idle", || {
-        e.ask("SHUTDOWN_IF_IDLE") != "BUSY"
-    });
+    // The grant is returned when the wrapper's socket closes.
+    e.retire();
     assert!(e.exited(30).success());
     e.cleaned_up();
 }
@@ -542,6 +575,12 @@ fn status_json_leaves_out_cpus_competing_when_an_older_server_does() {
     let l = std::os::unix::net::UnixListener::bind(&fake).unwrap();
     std::thread::spawn(move || {
         let (mut c, _) = l.accept().unwrap();
+        // Read the request first, as a server does: a reply sent and closed before the client
+        // has written `WATCH` makes that write fail with EPIPE.
+        let mut line = String::new();
+        BufReader::new(c.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
         writeln!(c, "{old}").unwrap();
     });
     let out = e
@@ -927,6 +966,10 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     assert!(reply.starts_with("GRANT "));
 
     let mut slow = connect();
+    // The server sends a queued task's wait update on its next 1 s tick, which load can delay well
+    // past 5 s. Wait longer, but still fail rather than hang if the update never comes.
+    slow.set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
     // The wait update includes the head's task label. Make it larger than a socket buffer.
     let label = "x".repeat(1024 * 1024);
     writeln!(
@@ -980,9 +1023,6 @@ fn queue_aware_growth_is_reported_by_an_opted_in_server_and_its_trace_replays() 
     assert!(report["batches"].as_u64().is_some_and(|n| n > 0));
 }
 
-/// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays
-/// pending. It writes its pid to `argv[2]` once ready, and on SIGUSR1 writes to `argv[1]` whether
-/// a SIGTERM is pending (`pending` or `none`).
 #[test]
 fn a_per_user_server_keeps_its_runtime_directory_private() {
     let dir = PathBuf::from("/tmp").join(format!("nl-perm-{}", std::process::id()));
@@ -994,27 +1034,30 @@ fn a_per_user_server_keeps_its_runtime_directory_private() {
         server: spawn_server(&dir, &[], MACHINE),
         dir,
     };
-    e.listening();
+    e.listening(0);
     assert_eq!(
         fs::metadata(&rt).unwrap().permissions().mode() & 0o777,
         0o700
     );
 }
 
+/// A process that leads a group of its own and blocks SIGTERM, so a SIGTERM sent to it stays
+/// pending. It writes its pid to `argv[2]` once ready, and on SIGUSR1 writes to `argv[1]` whether
+/// a SIGTERM is pending (`pending` or `none`).
+// SIGUSR1 is blocked and taken with sigwait: a handler with `pause()` loses one that lands
+// between the handler's check and the `pause()` call, as a probe preempted under load can.
 const SIGTERM_PROBE_PY: &str = r#"
-import os, signal, sys, time
+import os, signal, sys
 os.setpgrp()
-signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-def report(*_):
-    with open(sys.argv[1] + ".tmp", "w") as f:
-        f.write("pending" if signal.SIGTERM in signal.sigpending() else "none")
-    os.rename(sys.argv[1] + ".tmp", sys.argv[1])
-signal.signal(signal.SIGUSR1, report)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGUSR1})
 with open(sys.argv[2] + ".tmp", "w") as f:
     f.write(str(os.getpid()))
 os.rename(sys.argv[2] + ".tmp", sys.argv[2])
 while True:
-    signal.pause()
+    signal.sigwait({signal.SIGUSR1})
+    with open(sys.argv[1] + ".tmp", "w") as f:
+        f.write("pending" if signal.SIGTERM in signal.sigpending() else "none")
+    os.rename(sys.argv[1] + ".tmp", sys.argv[1])
 "#;
 
 /// Whether the probe whose pid is `pid` had a SIGTERM pending; kills it.

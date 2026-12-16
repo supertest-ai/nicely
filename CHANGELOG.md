@@ -29,6 +29,10 @@ This file collects what the next release changes, so its notes are complete when
   server's identity is `<sock>.identity.json`.
 - A server started with `--baseline` in its args exits `64` after upgrading (wrappers then run
   ungoverned until the flag is removed from the args).
+- **A build of the default branch calls itself 0.11.0 (#226).** It ranks above released 0.10.x, so
+  against a 0.10.x server it retires and replaces it instead of handing off, autostart picks it,
+  and a released 0.10.x wrapper treats its server as newer. Run such a build only with its own
+  state directory and socket, or it replaces the machine's server.
 - A removed command or flag exits `64` and prints the usage, rather than running or being ignored.
 
 ### Fixes

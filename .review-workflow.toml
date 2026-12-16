@@ -99,7 +99,7 @@ review_rules = '''
   outcome. With `NICELY` unset or
   not `1`, nicely `execv`s the command at the capped width with the same pid
   and exit code, and uses no server, socket, output or history.
-- Versions (CONTRIBUTING.md): `server.json` keeps `pid`, `version`,
+- Versions (CONTRIBUTING.md): `<sock>.identity.json` keeps `pid`, `version`,
   `protocol`, `exe` and `sock`. A new wire line is safe for an older hop to
   ignore, or it bumps `identity::PROTOCOL`. A wrapper never runs ungoverned
   when it cannot hand off. `SHUTDOWN_IF_IDLE` is honoured only with nothing

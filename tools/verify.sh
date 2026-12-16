@@ -2,7 +2,7 @@
 # Build and test a commit in a clean checkout, once per tree.
 #   mise run verify [-- <commit>]   (default HEAD)
 # Runs CI's test job: cargo fmt --check, cargo clippy --all-targets -- -D warnings,
-# the size ratchet (tools/lint-ratchet), cargo test.
+# the size ratchet (tools/lint-ratchet), the find-tasks python tests, cargo test.
 # A pass is recorded per tree (tools/lib.sh), so identical content is never
 # verified twice. The checkout is a detached worktree reused across runs: tracked
 # files match the commit exactly and untracked files are wiped except target/,
@@ -48,6 +48,7 @@ if (
   cargo fmt --check &&
   cargo clippy --all-targets -- -D warnings &&
   python3 tests/lint_ratchet_test.py &&
+  python3 tests/find_tasks_test.py &&
   tools/lint-ratchet &&
   cargo test
 ) 9>&- >"$log" 2>&1; then

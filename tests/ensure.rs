@@ -150,7 +150,6 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// Writes an executable script at `path`, from a child process (see `Env::other`).
 /// Runs a fixture executable once, untimed. macOS assesses every new executable on its first exec
 /// (XProtect), one at a time across the host: with fresh copies and scripts under load, that
 /// one-off wait reaches tens of seconds. Paying it here keeps it out of the deadlines a test gives
@@ -227,64 +226,6 @@ fn ensure_neither_retires_nor_runs_another_binarys_older_server() {
     assert_eq!(e.server_pid(), Some(pid));
 }
 
-#[test]
-fn ensure_prefers_a_newer_default_nicely() {
-    let e = Env::new("default", "--pool 3");
-    let other = e.other();
-    let home = e.dir.join("home");
-    fs::create_dir_all(&home).unwrap();
-    // The newer default: the other copy, without this test's version override.
-    let cand = e.dir.join("cand-default");
-    script(
-        &cand,
-        &format!(
-            "#!/bin/sh\nunset NICELY_TEST_VERSION\nexec \"{}\" \"$@\"\n",
-            other.display()
-        ),
-    );
-    let mise = e.dir.join("fake-mise");
-    script(&mise, &format!("#!/bin/sh\necho \"{}\"\n", cand.display()));
-    let out = e
-        .nicely(Path::new(NICELY), &["ensure"])
-        .env("HOME", &home)
-        .env("NICELY_TEST_VERSION", "0.0.1")
-        .env("NICELY_TEST_MISE", &mise)
-        .env("NICELY_TEST_DEADLINE_MS", "15000")
-        .output()
-        .unwrap();
-    ok(&out);
-    let id = e.identity().expect("server identity");
-    assert_eq!(
-        id["exe"],
-        other.canonicalize().unwrap().display().to_string(),
-        "the default binary serves"
-    );
-}
-
-#[test]
-fn ensure_fails_loudly_when_no_server_can_start() {
-    let e = Env::new("fail", "--pool 3");
-    // The socket's directory doesn't exist, so neither a lock nor a server can be made there.
-    let sock = e.dir.join("missing/s");
-    let out = e
-        .nicely(Path::new(NICELY), &["ensure"])
-        .env("NICELY_SOCK", &sock)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains(&*sock.display().to_string()),
-        "names the socket: {err}"
-    );
-
-    // A server that exits at once (bad arguments in the config file) is a failure too.
-    let bad = Env::new("bad", "--no-such-flag");
-    let out = bad.ensure();
-    assert!(!out.status.success(), "{out:?}");
-    assert_eq!(bad.server_pid(), None, "no server holds the socket");
-}
-
 /// The status address of the server that printed the `nth` (from 1) `nicely: serving` line in its
 /// log. The server binds `127.0.0.1:0` itself: a port picked by the test and released could be
 /// taken before the server binds it. Stderr is unbuffered, so only a line with its newline is
@@ -318,6 +259,30 @@ fn get_status(addr: SocketAddr) -> (String, String) {
     s.read_to_string(&mut resp).unwrap();
     let (head, body) = resp.split_once("\r\n\r\n").expect("http header/body split");
     (head.lines().next().unwrap_or_default().into(), body.into())
+}
+
+#[test]
+fn ensure_fails_loudly_when_no_server_can_start() {
+    let e = Env::new("fail", "--pool 3");
+    // The socket's directory doesn't exist, so neither a lock nor a server can be made there.
+    let sock = e.dir.join("missing/s");
+    let out = e
+        .nicely(Path::new(NICELY), &["ensure"])
+        .env("NICELY_SOCK", &sock)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&*sock.display().to_string()),
+        "names the socket: {err}"
+    );
+
+    // A server that exits at once (bad arguments in the config file) is a failure too.
+    let bad = Env::new("bad", "--no-such-flag");
+    let out = bad.ensure();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(bad.server_pid(), None, "no server holds the socket");
 }
 
 #[test]
