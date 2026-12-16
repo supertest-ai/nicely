@@ -1020,16 +1020,10 @@ fn outside_scenarios(seed: u64, arm: Arm, quiet: bool) -> Vec<(&'static str, Out
         .collect()
 }
 
-/// Seeds the outside-load scenarios run over.
-const QUICK_SEEDS: u64 = 3;
-
+/// Every outside-load scenario over three seeds: prints their medians and asserts the bounds.
 #[test]
 fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machine_would() {
-    outside_load(QUICK_SEEDS);
-}
-
-/// Every outside-load scenario over `seeds` seeds: prints their medians and asserts the bounds.
-fn outside_load(seeds: u64) {
+    let seeds: u64 = 3;
     let runs = |arm, quiet| -> Vec<_> {
         (1..=seeds)
             .map(|seed| outside_scenarios(seed, arm, quiet))
