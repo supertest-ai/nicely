@@ -119,8 +119,14 @@ impl Env {
 
     fn spawn_held(&mut self, group: &str, task: &str, cpus: &str, thread_id: &str) {
         let hold = self.dir.join("hold").display().to_string();
+        let args = ["--cpus", cpus, "--mem", "300M", "--key", task, "--", &hold];
+        self.spawn(&args, group, thread_id);
+    }
+
+    /// `nicely ARGS` against this server, from `group` and `thread_id`.
+    fn spawn(&mut self, args: &[&str], group: &str, thread_id: &str) {
         let child = Command::new(NICELY)
-            .args(["--cpus", cpus, "--mem", "300M", "--key", task, "--", &hold])
+            .args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent")
             .env("NICELY_SOCK", self.dir.join("s"))
@@ -202,22 +208,24 @@ fn status_http_serves_live_running_queued_threads_and_read_only_methods() {
         s["running"] == 2 && s["cpus_used"] == 8
     });
 
+    // A `nicely run` lease waiting for CPUs is queued demand, and its wait ages the queue.
+    env.spawn(&["run", "-n", "2", "--", "true"], "g4", "thread:alpha");
+    until("the waiting lease counts as queued and ages", || {
+        let s = get_status(env.addr);
+        s["running"] == 2 && s["queued"] == 1 && s["queue_oldest_age_s"].as_f64().unwrap() > 0.0
+    });
+
     env.spawn_held("g3", "t3", "4", "thread:alpha");
     until(
-        "1 queued task with deduplicated sorted active_threads",
+        "a queued task and lease with deduplicated sorted active_threads",
         || {
             let s = get_status(env.addr);
             s["running"] == 2
-                && s["queued"] == 1
+                && s["queued"] == 2
                 && s["mem_reserved_mb"].as_u64().unwrap() >= 600
                 && s["active_threads"] == serde_json::json!(["thread:alpha", "thread:beta"])
         },
     );
-
-    // Advance past a tick so queue_oldest_age_s becomes > 0.
-    until("queue_oldest_age_s advances", || {
-        get_status(env.addr)["queue_oldest_age_s"].as_f64().unwrap() > 0.0
-    });
 
     // Release tasks -> returns to idle with empty active_threads.
     env.release_all();

@@ -2,6 +2,21 @@
 use super::*;
 
 impl WorldState {
+    /// How many wait for the pool, and the longest wait (ms): waiting tasks and root leases (a
+    /// nested lease waits on its owner, not the pool).
+    pub fn queued_demand(&self) -> (usize, u64) {
+        let tasks = self.tasks.values().filter(|t| t.grant.is_none());
+        let leases = self
+            .leases
+            .values()
+            .filter(|l| l.is_waiting() && l.owner.is_none());
+        (tasks.map(|t| t.arrival_mono_ms))
+            .chain(leases.map(|l| l.arrival_mono_ms))
+            .fold((0, 0), |(n, oldest), a| {
+                (n + 1, oldest.max(self.now_mono_ms.saturating_sub(a)))
+            })
+    }
+
     /// Initiates closing a lease following ADR §3's mutually exclusive splicing, root promotion,
     /// recursive cancellation, and 6 terminal charge-release rules.
     pub fn begin_close_lease(&mut self, lease: LeaseId, cancelled: bool, delta: &mut WorldDelta) {

@@ -221,7 +221,7 @@ nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted upward on live bursts and, for measured tasks, decayed after a warm-up; see [how-it-works](how-it-works.md#fractional-peak-cpu-charging-v1_peak)) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
 | `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. |
-| `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`"schema_version": 2`; `HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. If the address can't be bound (for example it's in use), a `--supervised` server exits with an error naming it; any other server warns once, records `status_http_error` in its `server_start` event, and keeps governing without HTTP status. |
+| `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`"schema_version": 2`; `HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Its `queued` and `queue_oldest_age_s` count both tasks and `nicely run` leases that wait for the pool. Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. If the address can't be bound (for example it's in use), a `--supervised` server exits with an error naming it; any other server warns once, records `status_http_error` in its `server_start` event, and keeps governing without HTTP status. |
 
 > [!TIP]
 > The deprecated `--floor` flag is accepted for compatibility and ignored with a warning; the
@@ -596,8 +596,9 @@ nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv
 ```
 
 Offline fold over one or more `events-*.jsonl` logs (no running server needed). When `PATH...` is
-omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_HOME/nicely/`
-(default `~/.local/state/nicely/`).
+omitted, `nicely report` folds all `events-*.jsonl` files in the running server's state directory
+(a server shared by several users keeps its own), or with no server running, in
+`$XDG_STATE_HOME/nicely/` (default `~/.local/state/nicely/`).
 
 | Flag | Default | Meaning |
 |---|---|---|

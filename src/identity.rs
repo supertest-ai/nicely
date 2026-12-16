@@ -31,6 +31,9 @@ pub struct Identity {
     /// Run by a supervisor (`nicely serve --supervised`). Absent (false) from an older server.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supervised: bool,
+    /// Its state directory, where its events are. Absent from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// Per-socket identity path (`<sock>.identity.json`).
@@ -175,6 +178,7 @@ pub fn mine(sock: &Path, supervised: bool) -> std::io::Result<Identity> {
         exe_dev: img.map(|(d, _)| d),
         exe_ino: img.map(|(_, i)| i),
         supervised,
+        state: Some(crate::state_dir().display().to_string()),
     })
 }
 

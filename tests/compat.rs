@@ -448,7 +448,7 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         (&["serve", "--baseline", "0.5"], usage),
     ];
     for &(args, says) in rows {
-        let mut child = Command::new(NICELY)
+        let out = Command::new(NICELY)
             .args(args)
             .env_remove("NICELY")
             .env_remove("NICELY_SERVE_ARGS")
@@ -462,15 +462,8 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
             .env("NICELY_SOCK", home.join("s"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .output()
             .unwrap();
-        // A line that runs anyway (a server, a sampler) is a failure, not a hang.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-            sleep(Duration::from_millis(20));
-        }
-        let _ = child.kill();
-        let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(64), "{args:?}: {out:?}");
         assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
         let err = String::from_utf8_lossy(&out.stderr);
