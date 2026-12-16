@@ -915,30 +915,43 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_malformed_nested_lines_are_ignored() {
-        assert_eq!(
-            parse_client_line("FROM_A_NEWER_VERSION x=1", 1, dummy_obs),
-            ClientFrame::Unknown
-        );
-        assert_eq!(
-            parse_client_line("NESTED not json", 1, dummy_obs),
-            ClientFrame::Unknown
-        );
-        assert!(matches!(
-            parse_client_line(r#"NESTED {"task":"inner","width":1}"#, 1, dummy_obs),
-            ClientFrame::Nested { .. }
-        ));
-    }
-
-    #[test]
-    fn throttled_usec_parses_as_additive_metric_frame() {
-        assert_eq!(
-            parse_client_line("THROTTLED_USEC 250000", 1, dummy_obs),
-            ClientFrame::ThrottledUsec { us: 250_000 }
-        );
-        assert_eq!(
-            parse_client_line("THROTTLED_USEC nope", 1, dummy_obs),
-            ClientFrame::Unknown
+    fn single_line_frames_parse_to_their_client_frame_or_unknown() {
+        let stopped = |sig: &str| ClientFrame::Stopped {
+            sig: sig.to_string(),
+        };
+        for (line, expected) in [
+            ("FROM_A_NEWER_VERSION x=1", ClientFrame::Unknown),
+            ("NESTED not json", ClientFrame::Unknown),
+            (
+                "THROTTLED_USEC 250000",
+                ClientFrame::ThrottledUsec { us: 250_000 },
+            ),
+            ("THROTTLED_USEC nope", ClientFrame::Unknown),
+            ("CONTAINER_CGROUP rootful-twin", ClientFrame::RootfulTwin),
+            ("CONTAINER_CGROUP unknown-kind", ClientFrame::Unknown),
+            (
+                "CONTAINER_LEFT_RUNNING 1",
+                ClientFrame::ContainerLeftRunning,
+            ),
+            ("CONTAINER_LEFT_RUNNING 0", ClientFrame::Unknown),
+            ("STOPPED SIGTTIN", stopped("SIGTTIN")),
+            ("STOPPED SIGTTOU", stopped("SIGTTOU")),
+            ("STOPPED SIGSTOP", stopped("SIGSTOP")),
+            ("STOPPED SIGTSTP", stopped("SIGTSTP")),
+            ("STOPPED", ClientFrame::Unknown),
+            ("STOPPED SIGTERM", ClientFrame::Unknown),
+            ("STOPPED BOGUS", ClientFrame::Unknown),
+            ("STOPPED SIGTTOU extra", ClientFrame::Unknown),
+        ] {
+            assert_eq!(parse_client_line(line, 1, dummy_obs), expected, "{line}");
+        }
+        let nested = r#"NESTED {"task":"inner","width":1}"#;
+        assert!(
+            matches!(
+                parse_client_line(nested, 1, dummy_obs),
+                ClientFrame::Nested { .. }
+            ),
+            "{nested}"
         );
     }
 
@@ -1250,46 +1263,6 @@ mod tests {
                 }
                 other => panic!("unexpected frame for {bad:?}: {other:?}"),
             }
-        }
-    }
-
-    #[test]
-    fn container_cgroup_and_left_running_parse_as_additive_frames() {
-        assert_eq!(
-            parse_client_line("CONTAINER_CGROUP rootful-twin", 1, dummy_obs),
-            ClientFrame::RootfulTwin
-        );
-        assert_eq!(
-            parse_client_line("CONTAINER_CGROUP unknown-kind", 1, dummy_obs),
-            ClientFrame::Unknown
-        );
-        assert_eq!(
-            parse_client_line("CONTAINER_LEFT_RUNNING 1", 1, dummy_obs),
-            ClientFrame::ContainerLeftRunning
-        );
-        assert_eq!(
-            parse_client_line("CONTAINER_LEFT_RUNNING 0", 1, dummy_obs),
-            ClientFrame::Unknown
-        );
-    }
-
-    #[test]
-    fn stopped_parses_known_stop_signals_and_ignores_unknown() {
-        for sig in ["SIGTTIN", "SIGTTOU", "SIGSTOP", "SIGTSTP"] {
-            assert_eq!(
-                parse_client_line(&format!("STOPPED {sig}"), 1, dummy_obs),
-                ClientFrame::Stopped {
-                    sig: sig.to_string()
-                }
-            );
-        }
-        for bad in [
-            "STOPPED",
-            "STOPPED SIGTERM",
-            "STOPPED BOGUS",
-            "STOPPED SIGTTOU extra",
-        ] {
-            assert_eq!(parse_client_line(bad, 1, dummy_obs), ClientFrame::Unknown);
         }
     }
 
