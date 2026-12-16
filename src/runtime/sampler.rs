@@ -2786,155 +2786,103 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
     }
 
     #[test]
-    fn ceiling_is_found_at_an_ancestor_cgroup() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cg = tmp.path();
-        let gib = 1024u64 * 1024 * 1024;
-        let proc_cgroup = "12:pids:/user.slice/ignored\n\
-            0::/user.slice/user-900.slice/user@900.service/app.slice/nicely.service\n";
-
-        write_cg(cg, "/user.slice", "memory.max", "max\n");
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice",
-            "memory.max",
-            &format!("{}\n", 24 * gib),
-        );
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice/user@900.service",
-            "memory.max",
-            "max\n",
-        );
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice/user@900.service/app.slice",
-            "memory.max",
-            "max\n",
-        );
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service",
-            "memory.max",
-            "max\n",
-        );
-
-        let (ceiling, limit_mb) =
-            discover_mem_ceiling_from_str(proc_cgroup, cg).expect("ancestor ceiling found");
-        assert_eq!(ceiling.cgroup, "/user.slice/user-900.slice");
-        assert_eq!(ceiling.dir, cg.join("user.slice/user-900.slice"));
-        assert_eq!(limit_mb, 24 * 1024);
-
-        // A container with its own cgroup namespace sees `0::/` and memory.max at the root.
-        let ns_tmp = tempfile::tempdir().unwrap();
-        write_cg(ns_tmp.path(), "/", "memory.max", &format!("{}\n", 8 * gib));
-        let (ns_ceiling, ns_mb) =
-            discover_mem_ceiling_from_str("0::/\n", ns_tmp.path()).expect("root ceiling found");
-        assert_eq!(ns_ceiling.cgroup, "/");
-        assert_eq!(ns_ceiling.dir, ns_tmp.path());
-        assert_eq!(ns_mb, 8 * 1024);
-    }
-
-    #[test]
-    fn tightest_ancestor_memory_max_wins_and_ties_prefer_outer_ancestor() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cg = tmp.path();
-        let gib = 1024u64 * 1024 * 1024;
-        let proc_cgroup =
+    fn mem_ceiling_discovery_over_cgroup_trees() {
+        const A: &str = "/user.slice";
+        const B: &str = "/user.slice/user-900.slice";
+        const C: &str = "/user.slice/user-900.slice/user@900.service";
+        const D: &str = "/user.slice/user-900.slice/user@900.service/app.slice";
+        const E: &str = "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service";
+        const NICELY: &str =
             "0::/user.slice/user-900.slice/user@900.service/app.slice/nicely.service\n";
-
-        write_cg(cg, "/user.slice", "memory.max", &format!("{}\n", 28 * gib));
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice",
-            "memory.max",
-            &format!("{}\n", 24 * gib),
+        // memory.max per ancestor A..E, in GiB; None writes "max".
+        let chain = |max: [Option<usize>; 5]| [A, B, C, D, E].into_iter().zip(max).collect();
+        let all_max = || chain([None; 5]);
+        // (name, /proc/self/cgroup, memory.max writes, root subdir, expected (cgroup, GiB))
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            Vec<(&'a str, Option<usize>)>,
+            &'a str,
+            Option<(&'a str, usize)>,
         );
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice/user@900.service",
-            "memory.max",
-            &format!("{}\n", 18 * gib),
-        );
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice/user@900.service/app.slice",
-            "memory.max",
-            &format!("{}\n", 20 * gib),
-        );
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service",
-            "memory.max",
-            "max\n",
-        );
-
-        let (ceiling, limit_mb) =
-            discover_mem_ceiling_from_str(proc_cgroup, cg).expect("tightest ceiling found");
-        assert_eq!(
-            ceiling.cgroup,
-            "/user.slice/user-900.slice/user@900.service"
-        );
-        assert_eq!(limit_mb, 18 * 1024);
-
-        // Tie: same memory.max on parent and child keeps the outer ancestor (it accounts for siblings).
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice",
-            "memory.max",
-            &format!("{}\n", 18 * gib),
-        );
-        let (tied, tied_mb) =
-            discover_mem_ceiling_from_str(proc_cgroup, cg).expect("tied ceiling found");
-        assert_eq!(tied.cgroup, "/user.slice/user-900.slice");
-        assert_eq!(tied_mb, 18 * 1024);
-
-        // Server's own cgroup wins if strictly tighter than every ancestor.
-        write_cg(
-            cg,
-            "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service",
-            "memory.max",
-            &format!("{}\n", 12 * gib),
-        );
-        let (own, own_mb) =
-            discover_mem_ceiling_from_str(proc_cgroup, cg).expect("own ceiling found");
-        assert_eq!(
-            own.cgroup,
-            "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service"
-        );
-        assert_eq!(own_mb, 12 * 1024);
-    }
-
-    #[test]
-    fn all_max_or_unreadable_cgroup_preserves_host_behaviour() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cg = tmp.path();
-        let proc_cgroup =
-            "0::/user.slice/user-900.slice/user@900.service/app.slice/nicely.service\n";
-
-        for rel in [
-            "/user.slice",
-            "/user.slice/user-900.slice",
-            "/user.slice/user-900.slice/user@900.service",
-            "/user.slice/user-900.slice/user@900.service/app.slice",
-            "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service",
-        ] {
-            write_cg(cg, rel, "memory.max", "max\n");
+        let rows: Vec<Row> = vec![
+            (
+                "ceiling at an ancestor; v1 lines ignored",
+                "12:pids:/user.slice/ignored\n\
+                 0::/user.slice/user-900.slice/user@900.service/app.slice/nicely.service\n",
+                chain([None, Some(24), None, None, None]),
+                "",
+                Some((B, 24)),
+            ),
+            // A container with its own cgroup namespace sees `0::/` and memory.max at the root.
+            (
+                "own cgroup namespace root",
+                "0::/\n",
+                vec![("/", Some(8))],
+                "",
+                Some(("/", 8)),
+            ),
+            (
+                "tightest ancestor memory.max wins",
+                NICELY,
+                chain([Some(28), Some(24), Some(18), Some(20), None]),
+                "",
+                Some((C, 18)),
+            ),
+            // Tie: same memory.max on parent and child keeps the outer ancestor (it accounts for siblings).
+            (
+                "tie prefers the outer ancestor",
+                NICELY,
+                chain([Some(28), Some(18), Some(18), Some(20), None]),
+                "",
+                Some((B, 18)),
+            ),
+            // Server's own cgroup wins if strictly tighter than every ancestor.
+            (
+                "own cgroup strictly tighter",
+                NICELY,
+                chain([Some(28), Some(18), Some(18), Some(20), Some(12)]),
+                "",
+                Some((E, 12)),
+            ),
+            ("all max", NICELY, all_max(), "", None),
+            ("missing cgroup root", NICELY, all_max(), "missing", None),
+            (
+                "v1 memory line",
+                "12:memory:/user.slice\n",
+                all_max(),
+                "",
+                None,
+            ),
+            (
+                "dot-dot traversal",
+                "0::/user.slice/../etc\n",
+                all_max(),
+                "",
+                None,
+            ),
+        ];
+        for (name, proc_cgroup, max_gib, sub, want) in rows {
+            let tmp = tempfile::tempdir().unwrap();
+            let cg = tmp.path();
+            for (rel, gib) in max_gib {
+                let max = gib.map_or("max\n".to_string(), |g| format!("{}\n", g << 30));
+                write_cg(cg, rel, "memory.max", &max);
+            }
+            let found = discover_mem_ceiling_from_str(proc_cgroup, &cg.join(sub));
+            let Some((cgroup, gib)) = want else {
+                assert_eq!(found, None, "{name}");
+                continue;
+            };
+            let (ceiling, limit_mb) = found.unwrap_or_else(|| panic!("{name}: ceiling found"));
+            assert_eq!(ceiling.cgroup, cgroup, "{name}");
+            assert_eq!(
+                ceiling.dir,
+                cg.join(cgroup.trim_start_matches('/')),
+                "{name}"
+            );
+            assert_eq!(limit_mb, gib * 1024, "{name}");
         }
-
-        assert_eq!(discover_mem_ceiling_from_str(proc_cgroup, cg), None);
-        assert_eq!(
-            discover_mem_ceiling_from_str(proc_cgroup, &cg.join("missing")),
-            None
-        );
-        assert_eq!(
-            discover_mem_ceiling_from_str("12:memory:/user.slice\n", cg),
-            None
-        );
-        assert_eq!(
-            discover_mem_ceiling_from_str("0::/user.slice/../etc\n", cg),
-            None
-        );
 
         assert_eq!(effective_mem_mb(18_000, None), (18_000, None));
         assert_eq!(default_mem_budget_mb(29_696, None, None), 29_696 * 3 / 4);
