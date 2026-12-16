@@ -273,6 +273,8 @@ fn retire_and_replace(tag: &str, status_http: bool) {
                 .unwrap_or_else(|| panic!("serving without HTTP status: {serving}"))
                 .0;
             let mut http = std::net::TcpStream::connect(addr).unwrap();
+            http.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
             write!(http, "GET /v1/status HTTP/1.0\r\n\r\n").unwrap();
             let mut reply = String::new();
             http.read_to_string(&mut reply).unwrap();
@@ -964,9 +966,10 @@ fn a_client_that_stops_reading_wait_updates_cannot_stop_other_requests() {
     assert!(reply.starts_with("GRANT "));
 
     let mut slow = connect();
-    // The server sends a queued task's wait update on its next 1 s tick, however late load makes
-    // that, so wait for it without a deadline.
-    slow.set_read_timeout(None).unwrap();
+    // The server sends a queued task's wait update on its next 1 s tick, which load can delay well
+    // past 5 s. Wait longer, but still fail rather than hang if the update never comes.
+    slow.set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
     // The wait update includes the head's task label. Make it larger than a socket buffer.
     let label = "x".repeat(1024 * 1024);
     writeln!(

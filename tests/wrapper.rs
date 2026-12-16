@@ -1775,7 +1775,10 @@ fn nicely_run_with_an_untrusted_parent_leases_from_the_server_and_says_so() {
             "parent gone",
             &["run", "-n", "4", "--", "sh", "-c", print],
             Some(&stale),
-            format!("no task serves NICELY_PARENT={}:", stale.display()),
+            format!(
+                "nicely: no task serves NICELY_PARENT={}: asking the server instead",
+                stale.display()
+            ),
             "4|unset",
         ),
         (
