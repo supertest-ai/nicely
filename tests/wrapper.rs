@@ -4604,41 +4604,33 @@ fn gated(dir: &Path, script: impl Fn(i32) -> String) -> (Child, std::os::unix::n
 }
 
 #[test]
-fn a_launch_gate_starts_its_command_in_place_only_on_go_and_never_passes_it_the_gate() {
+fn a_launch_gate_whose_wrapper_goes_away_never_starts_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let (child, gate) = gated(dir.path(), |_| "touch ran".into());
+    // The wrapper dies here: no go.
+    drop(gate);
+    assert!(!finish(child).success());
+    assert!(!dir.path().join("ran").exists());
+}
+
+#[test]
+fn a_launch_gate_starts_the_command_on_go_without_passing_it_the_gate() {
     use std::io::Write;
-    for row in ["no go", "go"] {
-        let dir = tempfile::tempdir().unwrap();
-        let (child, mut gate) = gated(dir.path(), |fd| {
-            format!("echo $$ > pid; if [ -e /dev/fd/{fd} ]; then touch leaked; fi; exit 7")
-        });
-        let launcher = child.id().to_string();
-        let go = row == "go";
-        if go {
-            gate.write_all(b"g").unwrap();
-        } else {
-            drop(gate); // The wrapper dies here.
-        }
-        let status = finish(child);
-        let pid = fs::read_to_string(dir.path().join("pid")).ok();
-        // On go the command is the launcher's own process (exec); without it, it never starts.
-        assert_eq!(
-            pid.as_deref().map(str::trim),
-            go.then_some(launcher.as_str()),
-            "{row}"
-        );
-        assert!(
-            if go {
-                status.code() == Some(7)
-            } else {
-                !status.success()
-            },
-            "{row}: {status:?}"
-        );
-        assert!(
-            !dir.path().join("leaked").exists(),
-            "{row}: the command got the gate"
-        );
-    }
+    let dir = tempfile::tempdir().unwrap();
+    // The command is the launcher's own process (exec), and the gate's descriptor is closed.
+    let (child, mut gate) = gated(dir.path(), |fd| {
+        format!("echo $$ > pid; if [ -e /dev/fd/{fd} ]; then touch leaked; fi; touch ran; exit 7")
+    });
+    let launcher = child.id();
+    gate.write_all(b"g").unwrap();
+    assert_eq!(finish(child).code(), Some(7));
+    assert!(dir.path().join("ran").exists());
+    let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
+    assert_eq!(pid.trim(), launcher.to_string());
+    assert!(
+        !dir.path().join("leaked").exists(),
+        "the command got the gate"
+    );
 }
 
 #[cfg(target_os = "linux")]
