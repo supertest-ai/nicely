@@ -1109,7 +1109,7 @@ mod tests {
                 |row, w| assert_eq!(w.want.mem_cap, None, "{row} must parse as uncapped"),
             ));
         }
-        // A server never records what a wrapper could not have derived: a URL, a host, case.
+        // The server drops a repo no wrapper would derive, such as a URL, a host or capitals.
         for bad in [
             "Supertest-AI/supertest",
             "https%3A%2F%2Fgithub.com%2Fa%2Fb",

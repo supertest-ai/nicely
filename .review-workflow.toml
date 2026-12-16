@@ -40,7 +40,8 @@ name = "rust"
 paths = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "rust-toolchain"]
 specialists = ["behavior", "runtime", "tests", "economy", "coherence", "architecture"]
 
-# Task-side syntax, the off path, the wire protocol, <sock>.identity.json and hand-off.
+# What old and new versions must agree on: task flags, running with governing off, the wire
+# protocol, <sock>.identity.json and hand-off.
 [[local_convergence.rules]]
 name = "compatibility and versions"
 paths = [

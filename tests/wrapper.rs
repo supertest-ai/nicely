@@ -284,7 +284,9 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     wait_for(&e.dir.join("worker-stopped"));
 }
 
-// Only this catches main()'s Nested seed from the real grant (a +2 over-seed), the NICELY_PARENT export and the serve_nested accept loop (it misses the +1 seed: issue #272).
+// The only test where a nested wrapper's pool must start at its parent's real grant (one 2 CPUs
+// too big fails it; one 1 CPU too big does not: issue #272), where NICELY_PARENT is exported, and
+// where the nested server accepts its children.
 #[test]
 fn nested_wrappers_subdivide_the_parent_grant_without_deadlock() {
     let e = Env::new("nest", &["--pool", "4", "--mem-budget", "4000"]);
@@ -3873,7 +3875,8 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
     );
 }
 
-// Only this catches main()'s `free_mem: grant.mem` seed (a `+ nested_cmem_mb` mutant) and real --mem/--container-mem parsing through the server's GRANT.
+// The only test where a nested pool's free memory must start at the parent's granted memory
+// alone (not plus its container memory), and where --mem and --container-mem reach the server.
 #[test]
 fn nested_parent_container_mem_does_not_meter_or_expand_child_client_pool() {
     let e = Env::with_machine(

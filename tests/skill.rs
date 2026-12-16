@@ -1,6 +1,6 @@
 //! The task-configuration skill's examples: every `nicely --…` line in a fenced block of
 //! skills/configuring-tasks/SKILL.md has ` -- CMD`, and a range passes its width to CMD. Its
-//! find-tasks script's suggested wraps run through nicely with their knob filled.
+//! find-tasks script's suggested `nicely` lines run, with their `{cpus}`-style placeholder filled.
 use std::process::Command;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");

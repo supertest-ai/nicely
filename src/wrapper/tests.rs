@@ -2720,9 +2720,9 @@ fn undeclared_width_cap_holds_flat_past_2w_only_when_2w_is_below_hi() {
         clean_run(4, 2195, 10_000),
         clean_run(5, 2175, 10_000),
     ];
-    // Range 1..32: clean W=5 => 2*W=10 < 32, so the slope holds flat beyond w=10 instead of
-    // extrapolating linearly to 5,069 MB at w=32. The exact boundary 2*W == hi (hi=10) and
-    // 2*W > hi (hi=8): no cap, identical to uncapped.
+    // W is the widest clean run (5) and hi the top of the task's range. When 2*W is below hi
+    // (hi = 32), the booking holds flat past w = 2*W = 10 instead of growing to 5,069 MB at
+    // w = 32. When 2*W is at or above hi (hi = 10 or 8), there is no cap.
     for hi in [32usize, 10, 8] {
         let want = Want {
             cpu_min: 1,

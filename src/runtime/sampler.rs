@@ -2787,15 +2787,21 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
 
     #[test]
     fn mem_ceiling_discovery_over_cgroup_trees() {
-        const A: &str = "/user.slice";
-        const B: &str = "/user.slice/user-900.slice";
-        const C: &str = "/user.slice/user-900.slice/user@900.service";
-        const D: &str = "/user.slice/user-900.slice/user@900.service/app.slice";
-        const E: &str = "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service";
+        const USER_SLICE: &str = "/user.slice";
+        const USER_900: &str = "/user.slice/user-900.slice";
+        const USER_MANAGER: &str = "/user.slice/user-900.slice/user@900.service";
+        const APP_SLICE: &str = "/user.slice/user-900.slice/user@900.service/app.slice";
+        const SERVICE: &str =
+            "/user.slice/user-900.slice/user@900.service/app.slice/nicely.service";
         const NICELY: &str =
             "0::/user.slice/user-900.slice/user@900.service/app.slice/nicely.service\n";
-        // memory.max per ancestor A..E, in GiB; None writes "max".
-        let chain = |max: [Option<usize>; 5]| [A, B, C, D, E].into_iter().zip(max).collect();
+        // memory.max per ancestor from USER_SLICE down to SERVICE, in GiB; None writes "max".
+        let chain = |max: [Option<usize>; 5]| {
+            [USER_SLICE, USER_900, USER_MANAGER, APP_SLICE, SERVICE]
+                .into_iter()
+                .zip(max)
+                .collect()
+        };
         let all_max = || chain([None; 5]);
         // (name, /proc/self/cgroup, memory.max writes, root subdir, expected (cgroup, GiB))
         type Row<'a> = (
@@ -2812,7 +2818,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                  0::/user.slice/user-900.slice/user@900.service/app.slice/nicely.service\n",
                 chain([None, Some(24), None, None, None]),
                 "",
-                Some((B, 24)),
+                Some((USER_900, 24)),
             ),
             // A container with its own cgroup namespace sees `0::/` and memory.max at the root.
             (
@@ -2827,7 +2833,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 NICELY,
                 chain([Some(28), Some(24), Some(18), Some(20), None]),
                 "",
-                Some((C, 18)),
+                Some((USER_MANAGER, 18)),
             ),
             // Tie: same memory.max on parent and child keeps the outer ancestor (it accounts for siblings).
             (
@@ -2835,7 +2841,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 NICELY,
                 chain([Some(28), Some(18), Some(18), Some(20), None]),
                 "",
-                Some((B, 18)),
+                Some((USER_900, 18)),
             ),
             // Server's own cgroup wins if strictly tighter than every ancestor.
             (
@@ -2843,7 +2849,7 @@ some avg10=0.00 avg60=0.00 avg300=0.00 total=0
                 NICELY,
                 chain([Some(28), Some(18), Some(18), Some(20), Some(12)]),
                 "",
-                Some((E, 12)),
+                Some((SERVICE, 12)),
             ),
             ("all max", NICELY, all_max(), "", None),
             ("missing cgroup root", NICELY, all_max(), "missing", None),
