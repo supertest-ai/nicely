@@ -53,7 +53,7 @@ fn removed_commands_and_the_baseline_flag_exit_64_with_usage() {
         vec!["agent", "install", "claude"],
         vec!["serve", "--baseline", "0.5"],
     ] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nicely"))
+        let out = Command::new(env!("CARGO_BIN_EXE_nicely"))
             .args(&args)
             .env("HOME", home)
             .env("CODEX_HOME", home.join("codex"))
@@ -66,17 +66,8 @@ fn removed_commands_and_the_baseline_flag_exit_64_with_usage() {
             .env("NICELY_SOCK", home.join("s"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .spawn()
+            .output()
             .unwrap();
-        // A removed command stops at once; one that still runs (a server, a sampler) is a failure.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if child.try_wait().unwrap().is_none() {
-            let _ = child.kill();
-        }
-        let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(64), "nicely {args:?}: {out:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.starts_with("usage: "), "nicely {args:?}: {err}");
