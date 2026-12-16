@@ -2727,7 +2727,8 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
     );
     until_listed(&e, "running", "slice-reap-2");
     // C needs the CPUs A holds. Once granted, it records whether A's slice still held anything:
-    // A's charge must not go while its escaped, TERM-ignoring sibling still runs.
+    // The server must not release A's CPUs and memory while its escaped, TERM-ignoring sibling
+    // still runs.
     let c_cmd = format!(
         "cat {}/cgroup.events > seen 2>/dev/null || echo gone > seen",
         slice1_dir.display()

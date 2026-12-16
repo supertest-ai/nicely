@@ -40,7 +40,7 @@ name = "rust"
 paths = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "rust-toolchain"]
 specialists = ["behavior", "runtime", "tests", "economy", "coherence", "architecture"]
 
-# Task-side syntax, the off path, the wire protocol, server.json and hand-off.
+# Task-side syntax, the off path, the wire protocol, <sock>.identity.json and hand-off.
 [[local_convergence.rules]]
 name = "compatibility and versions"
 paths = [
@@ -122,7 +122,7 @@ security = '''
 Focus exclusively on accidental safety boundaries in changed code, within
 nicely's threat model (the repository rules): it governs one user's tasks and
 is not a boundary against that user.
-- Other users reaching this user's socket, fifos, server.json, history or event
+- Other users reaching this user's socket, fifos, <sock>.identity.json, history or event
   record: a directory or file created with a wider mode, or under a shared path
   without the uid in it.
 - Signals or kills reaching the wrong process: a stale pid, a process group
