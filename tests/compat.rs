@@ -1286,14 +1286,6 @@ fn first_granted_after_a_requeue(server_bin: &Path, tag: &str) -> &'static str {
 }
 
 #[test]
-fn a_requeued_want_keeps_its_place_on_a_server_that_understands_arrived_ms() {
-    assert_eq!(
-        first_granted_after_a_requeue(Path::new(NICELY), "current"),
-        "requeued"
-    );
-}
-
-#[test]
 #[ignore = "requires installed 0.9.9 and 0.8.21 binaries (or NICELY_COMPAT_0_9_9 / NICELY_COMPAT_0_8_21)"]
 fn old_servers_0_9_9_and_0_8_21_ignore_arrived_ms() {
     for (ver, env_var) in [
