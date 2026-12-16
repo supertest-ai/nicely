@@ -365,6 +365,22 @@ pub fn load() -> &'static Config {
 /// `nicely serve` process so the server records where its arguments came from.
 pub const SERVE_ARGS_SOURCE_ENV: &str = "NICELY_SERVE_ARGS_SOURCE";
 
+/// A command for a server, which outlives the session that starts it: it gets only what the server
+/// reads (paths, `NICELY_*`) and what its `docker`, `gzip` and `nice` need, never the session's
+/// tokens. Set anything else, such as systemd-run's bus, on the command afterwards.
+pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let keep = |k: &str| {
+        ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "TZ"].contains(&k)
+            || ["LC_", "XDG_", "NICELY_", "DOCKER_"]
+                .iter()
+                .any(|p| k.starts_with(p))
+    };
+    let mut c = std::process::Command::new(program);
+    c.env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| keep(&k.to_string_lossy())));
+    c
+}
+
 /// Resolved arguments for an auto-started `nicely serve` process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedServeArgs {
