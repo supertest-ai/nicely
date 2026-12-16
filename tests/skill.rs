@@ -1,7 +1,7 @@
-//! The task-configuration skill's examples: every `nicely --…` line in a fenced block of
-//! skills/configuring-tasks/SKILL.md has ` -- CMD`, and a range passes its width to CMD. The
-//! `nicely` lines that the skill's find-tasks script suggests also run, once their `{cpus}`-style
-//! placeholder is filled in.
+//! The task-configuration skill's examples must be lines nicely accepts and fills in: every
+//! `nicely --…` line in a fenced block of skills/configuring-tasks/SKILL.md has ` -- CMD`, parses,
+//! and leaves no placeholder unfilled (governing off, on a fixed machine, so this checks only the
+//! public task syntax).
 use std::process::Command;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
@@ -36,6 +36,34 @@ fn unfilled(s: &str) -> Option<&str> {
         (!inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
             .then(|| &s[start..=start + len])
     })
+}
+
+#[test]
+fn every_nicely_line_in_the_skill_parses_and_fills_its_placeholders() {
+    for (flags, cmd) in examples() {
+        let args: Vec<String> = format!("--{flags}")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let out = Command::new(NICELY)
+            .args(&args)
+            .args(["--", "echo"])
+            .args(cmd.split_whitespace())
+            // What the parser and the off path read, so the caller's settings can't change the verdict.
+            .env_remove("NICELY")
+            .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+            .env_remove("NICELY_CLASS")
+            .env("NICELY_TEST_MACHINE", "cpus=4,mem_avail=8000")
+            .output()
+            .unwrap();
+        let echoed = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "nicely {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(unfilled(&echoed), None, "nicely {args:?} -- {cmd}");
+    }
 }
 
 #[test]
