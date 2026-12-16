@@ -596,8 +596,9 @@ nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv
 ```
 
 Offline fold over one or more `events-*.jsonl` logs (no running server needed). When `PATH...` is
-omitted, `nicely report` folds all `events-*.jsonl` files found in `$XDG_STATE_HOME/nicely/`
-(default `~/.local/state/nicely/`).
+omitted, `nicely report` folds all `events-*.jsonl` files in the running server's state directory
+(a server shared by several users keeps its own), or with no server running, in
+`$XDG_STATE_HOME/nicely/` (default `~/.local/state/nicely/`).
 
 | Flag | Default | Meaning |
 |---|---|---|

@@ -321,7 +321,9 @@ pub fn main(args: &[String]) -> i32 {
     };
 
     let paths = if options.paths.is_empty() {
-        match discover_event_files(&crate::state_dir()) {
+        // The running server's events, wherever it keeps them: a shared server's aren't ours.
+        let server_state = crate::identity::live(&crate::sock_path()).and_then(|id| id.state);
+        match discover_event_files(&server_state.map_or_else(crate::state_dir, PathBuf::from)) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("nicely report: {e}");

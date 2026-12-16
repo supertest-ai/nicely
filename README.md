@@ -309,8 +309,8 @@ NICELY_SUPERVISED=1
 NICELY=1
 ```
 
-Everyone in group `nicely` sees every task. The events log is in `/var/lib/nicely/nicely/`; read it
-with `XDG_STATE_HOME=/var/lib/nicely nicely report`.
+Everyone in group `nicely` sees every task. The events log is in `/var/lib/nicely/nicely/`, and
+`nicely report` reads it.
 
 ## How jobs reach the shared governor
 
