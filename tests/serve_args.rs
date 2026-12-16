@@ -470,9 +470,14 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
     assert_eq!(s["args_source"], exp_src, "{path:?}/{case:?}: {s}");
     // It outlives its starter, so it keeps none of the starter's secrets, but still its HOME.
     let env = server_env(h.server_pid().unwrap());
+    let names: Vec<_> = env
+        .split([' ', '\0'])
+        .filter_map(|w| w.split_once('='))
+        .map(|(k, _)| k)
+        .collect();
     assert!(
-        !env.contains("SESSION_TOKEN=") && env.contains("HOME="),
-        "{path:?}/{case:?}: {env}"
+        !names.contains(&"SESSION_TOKEN") && names.contains(&"HOME"),
+        "{path:?}/{case:?}: server environment names {names:?}"
     );
 
     // The new server names its args and their source in one stderr line (serve.log). The

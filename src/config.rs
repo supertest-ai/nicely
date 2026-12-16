@@ -370,10 +370,24 @@ pub const SERVE_ARGS_SOURCE_ENV: &str = "NICELY_SERVE_ARGS_SOURCE";
 /// tokens. Set anything else, such as systemd-run's bus, on the command afterwards.
 pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let keep = |k: &str| {
-        ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "TZ"].contains(&k)
-            || ["LC_", "XDG_", "NICELY_", "DOCKER_"]
-                .iter()
-                .any(|p| k.starts_with(p))
+        // The docker CLI's connection settings by name: never DOCKER_PASSWORD-style secrets.
+        [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "LANG",
+            "TZ",
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_CERT_PATH",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_API_VERSION",
+        ]
+        .contains(&k)
+            || ["LC_", "XDG_", "NICELY_"].iter().any(|p| k.starts_with(p))
     };
     let mut c = std::process::Command::new(program);
     c.env_clear()
