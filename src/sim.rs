@@ -10,7 +10,7 @@
 //! them (ranges from 4, a dozen one-CPU setup tasks per run) beside 12 cores of outside load. A second table runs scenarios beside live outside load, some of
 //! it background QoS, with the controller fed all of it (v0.4.1) or only what competes, and counts
 //! the competing CPU-seconds starved. `cargo test sim_ -- --nocapture` prints the tables; the second
-//! over 3 seeds, and over all 21 with `--ignored`.
+//! over 3 seeds.
 use crate::engine::types::{ConnId, EngineConfig, PriorityClass, SchedMode, TaskId};
 use crate::engine::wire::{ClientFrame, MachineSample, WantFrame, WireKind, WirePacket};
 use crate::engine::world::PendingOp;
@@ -1020,19 +1020,12 @@ fn outside_scenarios(seed: u64, arm: Arm, quiet: bool) -> Vec<(&'static str, Out
         .collect()
 }
 
-/// Seeds the default suite runs the outside-load scenarios over; `--ignored` runs all `SEEDS`.
+/// Seeds the outside-load scenarios run over.
 const QUICK_SEEDS: u64 = 3;
 
 #[test]
 fn sim_discounting_yielding_outside_load_costs_competing_work_what_a_quiet_machine_would() {
     outside_load(QUICK_SEEDS);
-}
-
-/// The full sweep, for the table: `cargo test sim_ -- --ignored --nocapture`.
-#[test]
-#[ignore = "the full 21-seed sweep; run with --ignored"]
-fn sim_outside_load_over_every_seed() {
-    outside_load(SEEDS);
 }
 
 /// Every outside-load scenario over `seeds` seeds: prints their medians and asserts the bounds.

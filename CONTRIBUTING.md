@@ -89,8 +89,7 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
   e2e tests against a real server.
 - A change to scheduling shows its effect on the simulated benchmark (`src/sim.rs`): `cargo test
   sim_ -- --nocapture` prints its table, before and after the change. The outside-load scenarios
-  run over 3 seeds by default, to keep the suite fast; their full 21-seed sweep is an ignored test,
-  run with `cargo test sim_ -- --ignored --nocapture`.
+  run over 3 seeds, to keep the suite fast.
 - The macOS background-QoS probe (`a_background_qos_process_counts_as_yielding`) checks what the
   host's scheduler and counters report, so a loaded machine can fail it: it's ignored by default,
   and the macOS CI job runs it alone with `--ignored`. A runner too busy to give it 0.2 s of CPU
