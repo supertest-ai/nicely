@@ -284,6 +284,7 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     wait_for(&e.dir.join("worker-stopped"));
 }
 
+// Only this catches main()'s Nested seed from the real grant (a +2 over-seed), the NICELY_PARENT export and the serve_nested accept loop (it misses the +1 seed: issue #272).
 #[test]
 fn nested_wrappers_subdivide_the_parent_grant_without_deadlock() {
     let e = Env::new("nest", &["--pool", "4", "--mem-budget", "4000"]);
@@ -713,6 +714,7 @@ fn memory_history_raises_the_declaration_but_never_lowers_it() {
     );
 }
 
+// Only this runs real enforcement (watchdog or MemoryMax) on an undeclared task over its history and checks it isn't killed.
 #[test]
 fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_it() {
     // A `docker build` measures only the client: its history may say a few MB while the build it
@@ -3870,6 +3872,7 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
     );
 }
 
+// Only this catches main()'s `free_mem: grant.mem` seed (a `+ nested_cmem_mb` mutant) and real --mem/--container-mem parsing through the server's GRANT.
 #[test]
 fn nested_parent_container_mem_does_not_meter_or_expand_child_client_pool() {
     let e = Env::with_machine(
