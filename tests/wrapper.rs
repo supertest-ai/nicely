@@ -284,6 +284,9 @@ fn a_killed_wrapper_gives_its_grant_back_and_its_command_is_stopped() {
     wait_for(&e.dir.join("worker-stopped"));
 }
 
+// The only test where a nested wrapper's pool must start at its parent's real grant (one 2 CPUs
+// too big fails it; one 1 CPU too big does not: issue #272), where NICELY_PARENT is exported, and
+// where the nested server accepts its children.
 #[test]
 fn nested_wrappers_subdivide_the_parent_grant_without_deadlock() {
     let e = Env::new("nest", &["--pool", "4", "--mem-budget", "4000"]);
@@ -559,9 +562,10 @@ fn hog(mb: u32, secs: f32) -> String {
 fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
     let hog600 = format!("exec python3 -c \"{}\"", hog(600, 10.0));
     // The hog is double-forked: its parent exits, so it leaves the tree, but not the process group.
+    // It holds past GUARD and off the test's pipes, so only a kill ends it before the check below.
     let orphan = format!(
-        "(python3 -c \"{}\" & echo $! > pid) ; sleep 10",
-        hog(600, 10.0)
+        "(python3 -c \"{}\" </dev/null >/dev/null 2>&1 & echo $! > pid) ; sleep 10",
+        hog(600, 60.0)
     );
     // (row, wrapper env, CMD). Every row is granted 100 MB (cap max(1.5x, +256 MB) = 356 MB).
     #[allow(unused_mut)]
@@ -632,7 +636,6 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
         }
         if row.contains("reparented") {
             let pid = e.pid("pid");
-            // It holds its memory for 10 s, past the guard's reach only if nothing killed it.
             until("the reparented hog killed", || {
                 (unsafe { libc::kill(pid, 0) } != 0).then_some(())
             });
@@ -713,6 +716,7 @@ fn memory_history_raises_the_declaration_but_never_lowers_it() {
     );
 }
 
+// Only this runs real enforcement (watchdog or MemoryMax) on an undeclared task over its history and checks it isn't killed.
 #[test]
 fn a_task_that_declared_no_memory_is_charged_from_history_but_never_killed_for_it() {
     // A `docker build` measures only the client: its history may say a few MB while the build it
@@ -2724,8 +2728,9 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
         "sibling scope must be in its own process group so pgid SIGTERM alone cannot stop it"
     );
     until_listed(&e, "running", "slice-reap-2");
-    // C needs the CPUs A holds. Once granted, it records whether A's slice still held anything:
-    // A's charge must not go while its escaped, TERM-ignoring sibling still runs.
+    // C needs the CPUs A holds, so it is granted only once the server releases them. It then
+    // records whether A's slice still held anything: the server must not release A's CPUs and
+    // memory while A's escaped, TERM-ignoring sibling still runs.
     let c_cmd = format!(
         "cat {}/cgroup.events > seen 2>/dev/null || echo gone > seen",
         slice1_dir.display()
@@ -3870,6 +3875,8 @@ fn container_mem_per_worker_alone_marks_client_only_and_isolates_shape_fit() {
     );
 }
 
+// The only test where a nested pool's free memory must start at the parent's granted memory
+// alone (not plus its container memory), and where --mem and --container-mem reach the server.
 #[test]
 fn nested_parent_container_mem_does_not_meter_or_expand_child_client_pool() {
     let e = Env::with_machine(

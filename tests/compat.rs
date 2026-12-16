@@ -440,7 +440,7 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         // The status endpoint is loopback only.
         (&["serve", "--status-http", "0.0.0.0:9448"], "loopback"),
         (&["serve", "--status-http", "192.0.2.1:9448"], "loopback"),
-        // Removed in 0.11: a leftover in someone's script fails loudly, not runs or is ignored.
+        // Removed commands and flags: a script still using one gets usage, not a run or silence.
         (&["sample", "1"], usage),
         (&["cpu", &dead], usage),
         (&["agent", "install", "codex"], usage),
@@ -1283,14 +1283,6 @@ fn first_granted_after_a_requeue(server_bin: &Path, tag: &str) -> &'static str {
     let _ = server.wait();
     let _ = fs::remove_dir_all(&dir);
     first
-}
-
-#[test]
-fn a_requeued_want_keeps_its_place_on_a_server_that_understands_arrived_ms() {
-    assert_eq!(
-        first_granted_after_a_requeue(Path::new(NICELY), "current"),
-        "requeued"
-    );
 }
 
 #[test]

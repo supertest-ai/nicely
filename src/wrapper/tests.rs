@@ -2713,70 +2713,17 @@ fn fixed_width_undeclared_tasks_keep_pre_change_booking() {
 }
 
 #[test]
-fn undeclared_width_cap_holds_flat_past_2w_on_infra_interview_check_shape() {
-    // Build-01 `infra-interview:check` shape: runs at w=1/4/5 with peaks 1995/2195/2175 MB,
-    // range 1..32. Clean W=5 => 2*W=10 < 32, so the slope holds flat beyond w=10 instead of
-    // extrapolating linearly to 5,069 MB at w=32.
-    let want = Want {
-        cpu_min: 1,
-        cpu_max: 32,
-        mem_fixed: 0,
-        mem_per_worker: 0,
-        mem_cap: None,
-    };
+fn undeclared_width_cap_holds_flat_past_2w_only_when_2w_is_below_hi() {
+    // Build-01 `infra-interview:check` shape: runs at w=1/4/5 with peaks 1995/2195/2175 MB.
     let ring = [
         clean_run(1, 1995, 10_000),
         clean_run(4, 2195, 10_000),
         clean_run(5, 2175, 10_000),
     ];
-    let (got, _) = sized(want, &ring, false);
-    assert_eq!(got.mem_fixed, 2413);
-    assert_eq!(got.mem_per_worker, 83);
-    let line_at_10 = 2413 + 83 * 10;
-    assert_eq!(line_at_10, 3243);
-    assert_eq!(got.mem_cap, Some(line_at_10));
-    assert_eq!(mem_cap_key(&got), " mem_cap_mb=3243");
-
-    // At or below 2*W = 10, the cap never lowers the booking and never binds.
-    for w in 1..=10 {
-        let uncapped = got.mem_fixed + w * got.mem_per_worker;
-        assert_eq!(
-            booking(got, w),
-            uncapped,
-            "cap must not lower booking at w={w} <= 2*W=10"
-        );
-        assert!(
-            !pool::mem_cap_bound(&got, w),
-            "cap must not report bound at w={w} <= 2*W=10"
-        );
-    }
-
-    // Beyond 2*W = 10, the booking holds flat at line(10) and reports bound.
-    let flat_need = (2195.0 * history::HEADROOM).ceil() as usize;
-    for w in 11..=32 {
-        assert_eq!(
-            booking(got, w),
-            line_at_10,
-            "booking at w={w} > 2*W=10 must hold flat at line(10)={line_at_10}"
-        );
-        assert!(booking(got, w) >= flat_need);
-        assert!(
-            pool::mem_cap_bound(&got, w),
-            "cap must report bound at w={w} > 2*W=10"
-        );
-    }
-}
-
-#[test]
-fn undeclared_width_cap_absent_when_2w_reaches_hi() {
-    let ring = [
-        clean_run(1, 1995, 10_000),
-        clean_run(4, 2195, 10_000),
-        clean_run(5, 2175, 10_000),
-    ];
-
-    // Exact boundary 2*W == hi (W=5, hi=10) and 2*W > hi (W=5, hi=8): no cap, identical to uncapped.
-    for hi in [8usize, 10] {
+    // W is the widest clean run (5) and hi the top of the task's range. When 2*W is below hi
+    // (hi = 32), the booking holds flat past w = 2*W = 10 instead of growing to 5,069 MB at
+    // w = 32. When 2*W is at or above hi (hi = 10 or 8), there is no cap.
+    for hi in [32usize, 10, 8] {
         let want = Want {
             cpu_min: 1,
             cpu_max: hi,
@@ -2787,11 +2734,51 @@ fn undeclared_width_cap_absent_when_2w_reaches_hi() {
         let (got, _) = sized(want, &ring, false);
         assert_eq!(got.mem_fixed, 2413, "hi={hi}");
         assert_eq!(got.mem_per_worker, 83, "hi={hi}");
-        assert_eq!(got.mem_cap, None, "2*W >= hi={hi} must emit no cap");
-        assert!(mem_cap_key(&got).is_empty(), "hi={hi}");
-        for w in 1..=hi {
-            assert_eq!(booking(got, w), got.mem_fixed + w * got.mem_per_worker);
-            assert!(!pool::mem_cap_bound(&got, w));
+        if hi <= 10 {
+            assert_eq!(got.mem_cap, None, "2*W >= hi={hi} must emit no cap");
+            assert!(mem_cap_key(&got).is_empty(), "hi={hi}");
+            for w in 1..=hi {
+                assert_eq!(
+                    booking(got, w),
+                    got.mem_fixed + w * got.mem_per_worker,
+                    "hi={hi} w={w}"
+                );
+                assert!(!pool::mem_cap_bound(&got, w), "hi={hi} w={w}");
+            }
+            continue;
+        }
+        let line_at_10 = 2413 + 83 * 10;
+        assert_eq!(line_at_10, 3243, "hi={hi}");
+        assert_eq!(got.mem_cap, Some(line_at_10), "hi={hi}");
+        assert_eq!(mem_cap_key(&got), " mem_cap_mb=3243", "hi={hi}");
+
+        // At or below 2*W = 10, the cap never lowers the booking and never binds.
+        for w in 1..=10 {
+            let uncapped = got.mem_fixed + w * got.mem_per_worker;
+            assert_eq!(
+                booking(got, w),
+                uncapped,
+                "hi={hi}: cap must not lower booking at w={w} <= 2*W=10"
+            );
+            assert!(
+                !pool::mem_cap_bound(&got, w),
+                "hi={hi}: cap must not report bound at w={w} <= 2*W=10"
+            );
+        }
+
+        // Beyond 2*W = 10, the booking holds flat at line(10) and reports bound.
+        let flat_need = (2195.0 * history::HEADROOM).ceil() as usize;
+        for w in 11..=hi {
+            assert_eq!(
+                booking(got, w),
+                line_at_10,
+                "hi={hi}: booking at w={w} > 2*W=10 must hold flat at line(10)={line_at_10}"
+            );
+            assert!(booking(got, w) >= flat_need, "hi={hi} w={w}");
+            assert!(
+                pool::mem_cap_bound(&got, w),
+                "hi={hi}: cap must report bound at w={w} > 2*W=10"
+            );
         }
     }
 }

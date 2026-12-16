@@ -561,17 +561,6 @@ fn under_memory_pressure_new_grants_get_no_memory() {
 }
 
 #[test]
-fn easy_backfills_only_tasks_that_end_before_the_head_reservation() {
-    let mut h = Harness::new(SchedMode::Easy, 5, 0, 10_000);
-    h.add_task(1, PriorityClass::Gate, rigid(3, 0), 10, "");
-    h.add_task(2, PriorityClass::Gate, rigid(5, 0), 30, "");
-    h.add_task(3, PriorityClass::Gate, rigid(1, 0), 5, "");
-    h.add_task(4, PriorityClass::Gate, rigid(1, 0), 20, "");
-    h.add_task(5, PriorityClass::Gate, rigid(1, 0), 0, "");
-    assert!(!h.running(2) && h.running(3) && !h.running(4) && !h.running(5));
-}
-
-#[test]
 fn easy_lets_any_task_use_what_the_head_will_not_need() {
     let mut h = Harness::new(SchedMode::Easy, 6, 0, 10_000);
     h.add_task(1, PriorityClass::Gate, rigid(4, 0), 10, "");

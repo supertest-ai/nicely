@@ -915,106 +915,222 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_malformed_nested_lines_are_ignored() {
-        assert_eq!(
-            parse_client_line("FROM_A_NEWER_VERSION x=1", 1, dummy_obs),
-            ClientFrame::Unknown
+    fn single_line_frames_parse_to_their_client_frame_or_unknown() {
+        let stopped = |sig: &str| ClientFrame::Stopped {
+            sig: sig.to_string(),
+        };
+        for (line, expected) in [
+            ("FROM_A_NEWER_VERSION x=1", ClientFrame::Unknown),
+            ("NESTED not json", ClientFrame::Unknown),
+            (
+                "THROTTLED_USEC 250000",
+                ClientFrame::ThrottledUsec { us: 250_000 },
+            ),
+            ("THROTTLED_USEC nope", ClientFrame::Unknown),
+            ("CONTAINER_CGROUP rootful-twin", ClientFrame::RootfulTwin),
+            ("CONTAINER_CGROUP unknown-kind", ClientFrame::Unknown),
+            (
+                "CONTAINER_LEFT_RUNNING 1",
+                ClientFrame::ContainerLeftRunning,
+            ),
+            ("CONTAINER_LEFT_RUNNING 0", ClientFrame::Unknown),
+            ("STOPPED SIGTTIN", stopped("SIGTTIN")),
+            ("STOPPED SIGTTOU", stopped("SIGTTOU")),
+            ("STOPPED SIGSTOP", stopped("SIGSTOP")),
+            ("STOPPED SIGTSTP", stopped("SIGTSTP")),
+            ("STOPPED", ClientFrame::Unknown),
+            ("STOPPED SIGTERM", ClientFrame::Unknown),
+            ("STOPPED BOGUS", ClientFrame::Unknown),
+            ("STOPPED SIGTTOU extra", ClientFrame::Unknown),
+        ] {
+            assert_eq!(parse_client_line(line, 1, dummy_obs), expected, "{line}");
+        }
+        let nested = r#"NESTED {"task":"inner","width":1}"#;
+        assert!(
+            matches!(
+                parse_client_line(nested, 1, dummy_obs),
+                ClientFrame::Nested { .. }
+            ),
+            "{nested}"
         );
-        assert_eq!(
-            parse_client_line("NESTED not json", 1, dummy_obs),
-            ClientFrame::Unknown
-        );
-        assert!(matches!(
-            parse_client_line(r#"NESTED {"task":"inner","width":1}"#, 1, dummy_obs),
-            ClientFrame::Nested { .. }
-        ));
     }
 
     #[test]
-    fn throttled_usec_parses_as_additive_metric_frame() {
-        assert_eq!(
-            parse_client_line("THROTTLED_USEC 250000", 1, dummy_obs),
-            ClientFrame::ThrottledUsec { us: 250_000 }
-        );
-        assert_eq!(
-            parse_client_line("THROTTLED_USEC nope", 1, dummy_obs),
-            ClientFrame::Unknown
-        );
-    }
-
-    #[test]
-    fn want_parses_additive_cmem_and_defaults_to_zero() {
-        let with_cmem = parse_client_line(
-            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci cmem=2048 proto=1",
-            1,
-            dummy_obs,
-        );
-        match with_cmem {
-            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 2048),
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        let without_cmem = parse_client_line(
-            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci proto=1",
-            1,
-            dummy_obs,
-        );
-        match without_cmem {
-            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 0),
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        let bad_cmem = parse_client_line(
-            "WANT 1 4 100 50 gate 2500 g1 task=check run=ci cmem=bogus proto=1",
-            1,
-            dummy_obs,
-        );
-        match bad_cmem {
-            ClientFrame::Want(w) => assert_eq!(w.container_mem_mb, 0),
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        let with_cmem_pw = parse_client_line(
-            "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem=400 cmem_pw=600 proto=1",
-            1,
-            dummy_obs,
-        );
-        match with_cmem_pw {
-            ClientFrame::Want(w) => {
-                assert_eq!(w.container_mem_mb, 400);
-                assert_eq!(w.container_mem_per_worker_mb, 600);
-                assert!(w.has_container_mem());
-                assert_eq!(w.container_mem_at(6), 4000);
+    fn want_additive_keys_parse_and_bad_values_fall_back() {
+        type Check = fn(&str, &WantFrame);
+        fn capped_want() -> Want {
+            Want {
+                cpu_min: 1,
+                cpu_max: 32,
+                mem_per_worker: 83,
+                mem_fixed: 2413,
+                mem_cap: Some(3243),
             }
-            other => panic!("unexpected frame: {other:?}"),
+        }
+        let capped = capped_want();
+        let capped_line = format!(
+            "WANT {} {} {} {} gate 5000 g1 task=check run=ci proto=1{}",
+            capped.cpu_min,
+            capped.cpu_max,
+            capped.mem_per_worker,
+            capped.mem_fixed,
+            crate::wrapper::mem_cap_key(&capped)
+        );
+        let repo_line =
+            |repo: &str| format!("WANT 1 4 0 512 gate 0 g1 task=t run=ci repo={repo} proto=1");
+
+        let mut rows: Vec<(&str, String, Check)> = vec![
+            (
+                "cmem=2048",
+                "WANT 1 4 100 50 gate 2500 g1 task=check run=ci cmem=2048 proto=1".into(),
+                |row, w| assert_eq!(w.container_mem_mb, 2048, "{row}"),
+            ),
+            (
+                "cmem absent",
+                "WANT 1 4 100 50 gate 2500 g1 task=check run=ci proto=1".into(),
+                |row, w| assert_eq!(w.container_mem_mb, 0, "{row}"),
+            ),
+            (
+                "cmem=bogus",
+                "WANT 1 4 100 50 gate 2500 g1 task=check run=ci cmem=bogus proto=1".into(),
+                |row, w| assert_eq!(w.container_mem_mb, 0, "{row}"),
+            ),
+            (
+                "cmem=400 cmem_pw=600",
+                "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem=400 cmem_pw=600 proto=1"
+                    .into(),
+                |row, w| {
+                    assert_eq!(w.container_mem_mb, 400, "{row}");
+                    assert_eq!(w.container_mem_per_worker_mb, 600, "{row}");
+                    assert!(w.has_container_mem(), "{row}");
+                    assert_eq!(w.container_mem_at(6), 4000, "{row}");
+                },
+            ),
+            (
+                "cmem_pw=500 only",
+                "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem_pw=500 proto=1".into(),
+                |row, w| {
+                    assert_eq!(w.container_mem_mb, 0, "{row}");
+                    assert_eq!(w.container_mem_per_worker_mb, 500, "{row}");
+                    assert!(w.has_container_mem(), "{row}");
+                    assert_eq!(w.container_mem_at(3), 1500, "{row}");
+                },
+            ),
+            (
+                "cmem_pw=bogus",
+                "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem_pw=bogus proto=1".into(),
+                |row, w| {
+                    assert_eq!(w.container_mem_per_worker_mb, 0, "{row}");
+                    assert!(!w.has_container_mem(), "{row}");
+                },
+            ),
+            // Newer wrapper -> newer server: task_id is parsed and preserved.
+            (
+                "task_id=deadbeef01234567",
+                "WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id=deadbeef01234567 proto=1".into(),
+                |row, w| assert_eq!(w.task_id.as_deref(), Some("deadbeef01234567"), "{row}"),
+            ),
+            // Older wrapper -> newer server: absent task_id defaults to None.
+            (
+                "task_id absent",
+                "WANT 1 4 0 512 gate 0 g1 task=test run=ci proto=1".into(),
+                |row, w| assert_eq!(w.task_id, None, "{row}"),
+            ),
+            (
+                "empty task_id is treated as absent",
+                "WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id= proto=1".into(),
+                |row, w| assert_eq!(w.task_id, None, "{row}"),
+            ),
+            // Newer wrapper -> older server behavior: unknown k=v tokens on WANT are ignored.
+            (
+                "unknown_future_key is ignored",
+                "WANT 1 4 0 512 gate 0 g1 task=test run=ci unknown_future_key=abc123 proto=1"
+                    .into(),
+                |row, w| {
+                    assert_eq!(w.task, "test", "{row}");
+                    assert_eq!(w.run, "ci", "{row}");
+                    assert_eq!(w.task_id, None, "{row}");
+                },
+            ),
+            ("mem_cap_mb from mem_cap_key", capped_line, |row, w| {
+                assert_eq!(w.want, capped_want(), "{row}")
+            }),
+            // Old WANT line without mem_cap_mb parses as uncapped (None).
+            (
+                "mem_cap_mb absent",
+                "WANT 1 32 83 2413 gate 5000 g1 task=check run=ci proto=1".into(),
+                |row, w| {
+                    assert_eq!(w.want.mem_cap, None, "{row}");
+                    assert_eq!(w.want.mem_fixed, 2413, "{row}");
+                    assert_eq!(w.want.mem_per_worker, 83, "{row}");
+                },
+            ),
+            (
+                "repo=supertest-ai/supertest",
+                repo_line("supertest-ai/supertest"),
+                |row, w| assert_eq!(w.repo.as_deref(), Some("supertest-ai/supertest"), "{row}"),
+            ),
+            ("repo=a.b_c-1/x.y", repo_line("a.b_c-1/x.y"), |row, w| {
+                assert_eq!(w.repo.as_deref(), Some("a.b_c-1/x.y"), "{row}")
+            }),
+            (
+                "repo absent",
+                "WANT 1 4 0 512 gate 0 g1 task=t run=ci proto=1".into(),
+                |row, w| assert_eq!(w.repo, None, "{row}"),
+            ),
+            (
+                "tags=job=1,wf=CI%20build",
+                "WANT 1 4 0 512 gate 0 g1 task=t run=ci tags=job=1,wf=CI%20build proto=1".into(),
+                |row, w| {
+                    assert_eq!(
+                        w.tags.get("wf").map(String::as_str),
+                        Some("CI build"),
+                        "{row}"
+                    );
+                    assert_eq!(w.tags.get("job").map(String::as_str), Some("1"), "{row}");
+                },
+            ),
+            (
+                "tags absent",
+                "WANT 1 4 0 512 gate 0 g1 task=t run=ci proto=1".into(),
+                |row, w| assert!(w.tags.is_empty(), "{row}"),
+            ),
+            (
+                "tags=BAD=1",
+                "WANT 1 4 0 512 gate 0 g1 task=t run=ci tags=BAD=1 proto=1".into(),
+                |row, w| assert!(w.tags.is_empty(), "{row}"),
+            ),
+        ];
+        // Zero or malformed mem_cap_mb values are treated as uncapped.
+        for bad in ["mem_cap_mb=0", "mem_cap_mb=bogus", "mem_cap_mb="] {
+            rows.push((
+                bad,
+                format!("WANT 1 32 83 2413 gate 5000 g1 task=check run=ci {bad} proto=1"),
+                |row, w| assert_eq!(w.want.mem_cap, None, "{row} must parse as uncapped"),
+            ));
+        }
+        // The server drops a repo no wrapper would derive, such as a URL, a host or capitals.
+        for bad in [
+            "Supertest-AI/supertest",
+            "https%3A%2F%2Fgithub.com%2Fa%2Fb",
+            "github.com/a/b",
+            "a",
+            "a/",
+            "/b",
+            "../b",
+            "a/..",
+            "a%20b/c",
+        ] {
+            rows.push((bad, repo_line(bad), |row, w| {
+                assert_eq!(w.repo, None, "must drop {row:?}")
+            }));
         }
 
-        let pw_only_and_bad = parse_client_line(
-            "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem_pw=500 proto=1",
-            1,
-            dummy_obs,
-        );
-        match pw_only_and_bad {
-            ClientFrame::Want(w) => {
-                assert_eq!(w.container_mem_mb, 0);
-                assert_eq!(w.container_mem_per_worker_mb, 500);
-                assert!(w.has_container_mem());
-                assert_eq!(w.container_mem_at(3), 1500);
+        for (row, line, check) in rows {
+            match parse_client_line(&line, 1, dummy_obs) {
+                ClientFrame::Want(w) => check(row, &w),
+                other => panic!("{row}: unexpected frame: {other:?}"),
             }
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        let bad_pw = parse_client_line(
-            "WANT 1 6 100 50 gate 2500 g1 task=check run=ci cmem_pw=bogus proto=1",
-            1,
-            dummy_obs,
-        );
-        match bad_pw {
-            ClientFrame::Want(w) => {
-                assert_eq!(w.container_mem_per_worker_mb, 0);
-                assert!(!w.has_container_mem());
-            }
-            other => panic!("unexpected frame: {other:?}"),
         }
     }
 
@@ -1114,53 +1230,6 @@ mod tests {
     }
 
     #[test]
-    fn want_task_id_is_additive_and_unknown_kv_fields_are_ignored() {
-        // Newer wrapper -> newer server: task_id is parsed and preserved.
-        match parse_client_line(
-            "WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id=deadbeef01234567 proto=1",
-            1,
-            dummy_obs,
-        ) {
-            ClientFrame::Want(w) => assert_eq!(w.task_id.as_deref(), Some("deadbeef01234567")),
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        // Older wrapper -> newer server: absent task_id defaults to None.
-        match parse_client_line(
-            "WANT 1 4 0 512 gate 0 g1 task=test run=ci proto=1",
-            1,
-            dummy_obs,
-        ) {
-            ClientFrame::Want(w) => assert_eq!(w.task_id, None),
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        // Empty task_id is treated as absent.
-        match parse_client_line(
-            "WANT 1 4 0 512 gate 0 g1 task=test run=ci task_id= proto=1",
-            1,
-            dummy_obs,
-        ) {
-            ClientFrame::Want(w) => assert_eq!(w.task_id, None),
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        // Newer wrapper -> older server behavior: unknown k=v tokens on WANT are ignored.
-        match parse_client_line(
-            "WANT 1 4 0 512 gate 0 g1 task=test run=ci unknown_future_key=abc123 proto=1",
-            1,
-            dummy_obs,
-        ) {
-            ClientFrame::Want(w) => {
-                assert_eq!(w.task, "test");
-                assert_eq!(w.run, "ci");
-                assert_eq!(w.task_id, None);
-            }
-            other => panic!("unexpected frame: {other:?}"),
-        }
-    }
-
-    #[test]
     fn task_id_validator_and_wire_parser_reject_malformed_values() {
         assert!(is_valid_task_id("0123456789abcdef"));
         assert!(is_valid_task_id("fedcba9876543210"));
@@ -1194,93 +1263,6 @@ mod tests {
                 }
                 other => panic!("unexpected frame for {bad:?}: {other:?}"),
             }
-        }
-    }
-
-    #[test]
-    fn want_parses_mem_cap_mb_and_defaults_to_none_when_absent() {
-        let capped_want = Want {
-            cpu_min: 1,
-            cpu_max: 32,
-            mem_per_worker: 83,
-            mem_fixed: 2413,
-            mem_cap: Some(3243),
-        };
-        let line = format!(
-            "WANT {} {} {} {} gate 5000 g1 task=check run=ci proto=1{}",
-            capped_want.cpu_min,
-            capped_want.cpu_max,
-            capped_want.mem_per_worker,
-            capped_want.mem_fixed,
-            crate::wrapper::mem_cap_key(&capped_want)
-        );
-        match parse_client_line(&line, 1, dummy_obs) {
-            ClientFrame::Want(w) => {
-                assert_eq!(w.want, capped_want);
-            }
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        // Old WANT line without mem_cap_mb parses as uncapped (None).
-        let old_line = "WANT 1 32 83 2413 gate 5000 g1 task=check run=ci proto=1";
-        match parse_client_line(old_line, 1, dummy_obs) {
-            ClientFrame::Want(w) => {
-                assert_eq!(w.want.mem_cap, None);
-                assert_eq!(w.want.mem_fixed, 2413);
-                assert_eq!(w.want.mem_per_worker, 83);
-            }
-            other => panic!("unexpected frame: {other:?}"),
-        }
-
-        // Zero or malformed mem_cap_mb values are treated as uncapped.
-        for bad in ["mem_cap_mb=0", "mem_cap_mb=bogus", "mem_cap_mb="] {
-            let line = format!("WANT 1 32 83 2413 gate 5000 g1 task=check run=ci {bad} proto=1");
-            match parse_client_line(&line, 1, dummy_obs) {
-                ClientFrame::Want(w) => {
-                    assert_eq!(w.want.mem_cap, None, "{bad} must parse as uncapped");
-                }
-                other => panic!("unexpected frame for {bad}: {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn container_cgroup_and_left_running_parse_as_additive_frames() {
-        assert_eq!(
-            parse_client_line("CONTAINER_CGROUP rootful-twin", 1, dummy_obs),
-            ClientFrame::RootfulTwin
-        );
-        assert_eq!(
-            parse_client_line("CONTAINER_CGROUP unknown-kind", 1, dummy_obs),
-            ClientFrame::Unknown
-        );
-        assert_eq!(
-            parse_client_line("CONTAINER_LEFT_RUNNING 1", 1, dummy_obs),
-            ClientFrame::ContainerLeftRunning
-        );
-        assert_eq!(
-            parse_client_line("CONTAINER_LEFT_RUNNING 0", 1, dummy_obs),
-            ClientFrame::Unknown
-        );
-    }
-
-    #[test]
-    fn stopped_parses_known_stop_signals_and_ignores_unknown() {
-        for sig in ["SIGTTIN", "SIGTTOU", "SIGSTOP", "SIGTSTP"] {
-            assert_eq!(
-                parse_client_line(&format!("STOPPED {sig}"), 1, dummy_obs),
-                ClientFrame::Stopped {
-                    sig: sig.to_string()
-                }
-            );
-        }
-        for bad in [
-            "STOPPED",
-            "STOPPED SIGTERM",
-            "STOPPED BOGUS",
-            "STOPPED SIGTTOU extra",
-        ] {
-            assert_eq!(parse_client_line(bad, 1, dummy_obs), ClientFrame::Unknown);
         }
     }
 
@@ -1324,51 +1306,5 @@ mod tests {
         ] {
             assert!(parse_tags(&bad).is_err(), "must reject {bad:?}");
         }
-    }
-
-    #[test]
-    fn want_repo_is_additive_and_only_a_lowercase_owner_and_name_is_kept() {
-        let parse = |line: &str| match parse_client_line(line, 1, dummy_obs) {
-            ClientFrame::Want(w) => w.repo,
-            other => panic!("{other:?}"),
-        };
-        let line =
-            |repo: &str| format!("WANT 1 4 0 512 gate 0 g1 task=t run=ci repo={repo} proto=1");
-        assert_eq!(
-            parse(&line("supertest-ai/supertest")).as_deref(),
-            Some("supertest-ai/supertest")
-        );
-        assert_eq!(parse(&line("a.b_c-1/x.y")).as_deref(), Some("a.b_c-1/x.y"));
-        assert_eq!(
-            parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci proto=1"),
-            None
-        );
-        // A server never records what a wrapper could not have derived: a URL, a host, case.
-        for bad in [
-            "Supertest-AI/supertest",
-            "https%3A%2F%2Fgithub.com%2Fa%2Fb",
-            "github.com/a/b",
-            "a",
-            "a/",
-            "/b",
-            "../b",
-            "a/..",
-            "a%20b/c",
-        ] {
-            assert_eq!(parse(&line(bad)), None, "must drop {bad:?}");
-        }
-    }
-
-    #[test]
-    fn want_tags_are_additive_and_invalid_ones_are_dropped() {
-        let parse = |line: &str| match parse_client_line(line, 1, dummy_obs) {
-            ClientFrame::Want(w) => w.tags,
-            other => panic!("{other:?}"),
-        };
-        let tags = parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci tags=job=1,wf=CI%20build proto=1");
-        assert_eq!(tags.get("wf").map(String::as_str), Some("CI build"));
-        assert_eq!(tags.get("job").map(String::as_str), Some("1"));
-        assert!(parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci proto=1").is_empty());
-        assert!(parse("WANT 1 4 0 512 gate 0 g1 task=t run=ci tags=BAD=1 proto=1").is_empty());
     }
 }

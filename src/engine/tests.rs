@@ -3986,202 +3986,130 @@ fn in_flight_sample_race_protects_helpable_head_until_fresh_post_exit_sample_set
 }
 
 #[test]
-fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_through_kill_done() {
-    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
-        let mut cfg = EngineConfig::new(8, 12_000);
-        cfg.sched = sched;
-        cfg.reserve = 0;
-        cfg.initial_mem_avail_mb = 12_000;
-        let mut s = EngineState::new(cfg, 1_700_000_000_000);
-        let mut seq = 0u64;
-
-        // Undeclared task 1 (grant.mem = 0) with registered pgid consumes 5000M RSS, dropping
-        // mem_avail from 12000M to 7000M.
-        let mut runner = want_frame_mem(1, 1, PriorityClass::Gate, 0);
-        if let ClientFrame::Want(w) = &mut runner {
-            w.est_ms = 0;
-            w.group = "g-run".into();
-        }
-        assert_eq!(
-            granted_conns(&request(&mut s, &mut seq, ConnId(1), None, runner)),
-            vec![ConnId(1)]
-        );
-        send(
-            &mut s,
-            &mut seq,
-            WireKind::Frame {
-                conn: ConnId(1),
-                frame: ClientFrame::Pgid {
-                    pgid: 4242,
-                    leader_start_time: None,
-                },
-            },
-        );
-        sample_mem(
-            &mut s,
-            &mut seq,
-            7_000,
-            false,
-            vec![crate::engine::wire::RootUsage {
-                id: OwnerId::Task(TaskId(1)),
-                cpu_ms: 500,
-                rss_kb: 5_000 * 1024,
-                slice_nonreclaimable_kb: None,
-                overlaps_surviving_root: false,
-            }],
-        );
-
-        // Helpable head needs 11500M (7000 + 5000 = 12000 >= 11500), blocking small (2000M).
-        let mut head = want_frame_mem(2, 2, PriorityClass::Gate, 11_500);
-        if let ClientFrame::Want(w) = &mut head {
-            w.est_ms = 30_000;
-            w.group = "g-head".into();
-        }
-        assert!(granted_conns(&request(&mut s, &mut seq, ConnId(2), None, head)).is_empty());
-
-        let mut small = want_frame_mem(1, 1, PriorityClass::Gate, 2_000);
-        if let ClientFrame::Want(w) = &mut small {
-            w.est_ms = 0;
-            w.group = "g-small".into();
-        }
-        assert!(granted_conns(&request(&mut s, &mut seq, ConnId(3), None, small)).is_empty());
-
-        // Task 1 disconnects uncleanly -> PendingOp::Kill must preserve the 5000M releasable figure.
-        let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
-        let (kill_op, kill_target) = e_close
-            .iter()
-            .find_map(|ef| match ef {
-                Effect::Kill { op, target, .. } => Some((*op, *target)),
-                _ => None,
-            })
-            .expect("unclean disconnect emits Kill");
-        assert!(
-            granted_conns(&e_close).is_empty(),
-            "{sched:?}: small task must not bypass helpable head while Kill is pending"
-        );
-        s.world.check_invariants().unwrap();
-
-        // KillDone settles before the next sample -> released memory keeps head helpable.
-        let e_killed = send(
-            &mut s,
-            &mut seq,
-            WireKind::KillDone {
-                op: kill_op,
-                target: kill_target,
-                killed: true,
-            },
-        );
-        assert!(
-            granted_conns(&e_killed).is_empty(),
-            "{sched:?}: small task must not bypass helpable head on KillDone before next sample"
-        );
-        s.world.check_invariants().unwrap();
-
-        // Fresh post-exit sample sees 12000M available -> head wins ahead of small.
-        let e_rec = sample_mem(&mut s, &mut seq, 12_000, false, vec![]);
-        assert_eq!(
-            granted_conns(&e_rec),
-            vec![ConnId(2)],
-            "{sched:?}: head must be admitted once post-exit sample sees freed memory"
-        );
-        s.world.check_invariants().unwrap();
+fn unclean_disconnect_of_undeclared_high_rss_task_keeps_head_helpable_until_post_exit_sample() {
+    // Rows differ only in how the unclean disconnect's Kill settles before the next sample.
+    enum Settle {
+        KillDone,
+        OpFailed,
     }
-}
+    for (row, settle) in [
+        ("kill_done", Settle::KillDone),
+        ("op_failed", Settle::OpFailed),
+    ] {
+        for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+            let invariants = |s: &EngineState| {
+                if let Err(e) = s.world.check_invariants() {
+                    panic!("{row} {sched:?}: invariants: {e}");
+                }
+            };
+            let mut cfg = EngineConfig::new(8, 12_000);
+            cfg.sched = sched;
+            cfg.reserve = 0;
+            cfg.initial_mem_avail_mb = 12_000;
+            let mut s = EngineState::new(cfg, 1_700_000_000_000);
+            let mut seq = 0u64;
 
-#[test]
-fn unclean_disconnect_kill_op_failed_keeps_head_helpable_until_post_exit_sample() {
-    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
-        let mut cfg = EngineConfig::new(8, 12_000);
-        cfg.sched = sched;
-        cfg.reserve = 0;
-        cfg.initial_mem_avail_mb = 12_000;
-        let mut s = EngineState::new(cfg, 1_700_000_000_000);
-        let mut seq = 0u64;
-
-        let mut runner = want_frame_mem(1, 1, PriorityClass::Gate, 0);
-        if let ClientFrame::Want(w) = &mut runner {
-            w.est_ms = 0;
-            w.group = "g-run".into();
-        }
-        assert_eq!(
-            granted_conns(&request(&mut s, &mut seq, ConnId(1), None, runner)),
-            vec![ConnId(1)]
-        );
-        send(
-            &mut s,
-            &mut seq,
-            WireKind::Frame {
-                conn: ConnId(1),
-                frame: ClientFrame::Pgid {
-                    pgid: 4243,
-                    leader_start_time: None,
+            // Undeclared task 1 (grant.mem = 0) with registered pgid consumes 5000M RSS,
+            // dropping mem_avail from 12000M to 7000M.
+            let mut runner = want_frame_mem(1, 1, PriorityClass::Gate, 0);
+            if let ClientFrame::Want(w) = &mut runner {
+                w.est_ms = 0;
+                w.group = "g-run".into();
+            }
+            assert_eq!(
+                granted_conns(&request(&mut s, &mut seq, ConnId(1), None, runner)),
+                vec![ConnId(1)],
+                "{row} {sched:?}: runner granted"
+            );
+            send(
+                &mut s,
+                &mut seq,
+                WireKind::Frame {
+                    conn: ConnId(1),
+                    frame: ClientFrame::Pgid {
+                        pgid: 4242,
+                        leader_start_time: None,
+                    },
                 },
-            },
-        );
-        sample_mem(
-            &mut s,
-            &mut seq,
-            7_000,
-            false,
-            vec![crate::engine::wire::RootUsage {
-                id: OwnerId::Task(TaskId(1)),
-                cpu_ms: 500,
-                rss_kb: 5_000 * 1024,
-                slice_nonreclaimable_kb: None,
-                overlaps_surviving_root: false,
-            }],
-        );
+            );
+            sample_mem(
+                &mut s,
+                &mut seq,
+                7_000,
+                false,
+                vec![crate::engine::wire::RootUsage {
+                    id: OwnerId::Task(TaskId(1)),
+                    cpu_ms: 500,
+                    rss_kb: 5_000 * 1024,
+                    slice_nonreclaimable_kb: None,
+                    overlaps_surviving_root: false,
+                }],
+            );
 
-        let mut head = want_frame_mem(2, 2, PriorityClass::Gate, 11_500);
-        if let ClientFrame::Want(w) = &mut head {
-            w.est_ms = 30_000;
-            w.group = "g-head".into();
+            // Helpable head needs 11500M (7000 + 5000 = 12000 >= 11500), blocking small (2000M).
+            let mut head = want_frame_mem(2, 2, PriorityClass::Gate, 11_500);
+            if let ClientFrame::Want(w) = &mut head {
+                w.est_ms = 30_000;
+                w.group = "g-head".into();
+            }
+            assert!(
+                granted_conns(&request(&mut s, &mut seq, ConnId(2), None, head)).is_empty(),
+                "{row} {sched:?}: head blocked"
+            );
+
+            let mut small = want_frame_mem(1, 1, PriorityClass::Gate, 2_000);
+            if let ClientFrame::Want(w) = &mut small {
+                w.est_ms = 0;
+                w.group = "g-small".into();
+            }
+            assert!(
+                granted_conns(&request(&mut s, &mut seq, ConnId(3), None, small)).is_empty(),
+                "{row} {sched:?}: small blocked behind head"
+            );
+
+            // Task 1 disconnects uncleanly -> PendingOp::Kill must preserve the 5000M releasable figure.
+            let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+            let (kill_op, kill_target) = e_close
+                .iter()
+                .find_map(|ef| match ef {
+                    Effect::Kill { op, target, .. } => Some((*op, *target)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{row} {sched:?}: unclean disconnect emits Kill"));
+            assert!(
+                granted_conns(&e_close).is_empty(),
+                "{row} {sched:?}: small task must not bypass helpable head while Kill is pending"
+            );
+            invariants(&s);
+
+            // The Kill settles before the next sample -> released memory keeps head helpable.
+            let settled = match settle {
+                Settle::KillDone => WireKind::KillDone {
+                    op: kill_op,
+                    target: kill_target,
+                    killed: true,
+                },
+                Settle::OpFailed => WireKind::OpFailed {
+                    op: kill_op,
+                    error: "ESRCH".into(),
+                },
+            };
+            let e_settled = send(&mut s, &mut seq, settled);
+            assert!(
+                granted_conns(&e_settled).is_empty(),
+                "{row} {sched:?}: small task must not bypass helpable head when the Kill settles before the next sample"
+            );
+            invariants(&s);
+
+            // Fresh post-exit sample sees 12000M available -> head wins ahead of small.
+            let e_rec = sample_mem(&mut s, &mut seq, 12_000, false, vec![]);
+            assert_eq!(
+                granted_conns(&e_rec),
+                vec![ConnId(2)],
+                "{row} {sched:?}: head must be admitted once post-exit sample sees freed memory"
+            );
+            invariants(&s);
         }
-        assert!(granted_conns(&request(&mut s, &mut seq, ConnId(2), None, head)).is_empty());
-
-        let mut small = want_frame_mem(1, 1, PriorityClass::Gate, 2_000);
-        if let ClientFrame::Want(w) = &mut small {
-            w.est_ms = 0;
-            w.group = "g-small".into();
-        }
-        assert!(granted_conns(&request(&mut s, &mut seq, ConnId(3), None, small)).is_empty());
-
-        let e_close = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
-        let kill_op = e_close
-            .iter()
-            .find_map(|ef| match ef {
-                Effect::Kill { op, .. } => Some(*op),
-                _ => None,
-            })
-            .expect("unclean disconnect emits Kill");
-        assert!(
-            granted_conns(&e_close).is_empty(),
-            "{sched:?}: small task must stay blocked while Kill is pending"
-        );
-
-        // Kill fails (e.g. ESRCH) before next sample -> head still stays helpable until sample.
-        let e_fail = send(
-            &mut s,
-            &mut seq,
-            WireKind::OpFailed {
-                op: kill_op,
-                error: "ESRCH".into(),
-            },
-        );
-        assert!(
-            granted_conns(&e_fail).is_empty(),
-            "{sched:?}: small task must not bypass helpable head on Kill OpFailed before next sample"
-        );
-        s.world.check_invariants().unwrap();
-
-        // Post-exit sample sees 12000M available -> head wins.
-        let e_rec = sample_mem(&mut s, &mut seq, 12_000, false, vec![]);
-        assert_eq!(
-            granted_conns(&e_rec),
-            vec![ConnId(2)],
-            "{sched:?}: head must be admitted once post-exit sample sees freed memory"
-        );
-        s.world.check_invariants().unwrap();
     }
 }
 
