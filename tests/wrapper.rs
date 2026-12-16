@@ -560,9 +560,10 @@ fn hog(mb: u32, secs: f32) -> String {
 fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
     let hog600 = format!("exec python3 -c \"{}\"", hog(600, 10.0));
     // The hog is double-forked: its parent exits, so it leaves the tree, but not the process group.
+    // It holds past GUARD and off the test's pipes, so only a kill ends it before the check below.
     let orphan = format!(
-        "(python3 -c \"{}\" & echo $! > pid) ; sleep 10",
-        hog(600, 10.0)
+        "(python3 -c \"{}\" </dev/null >/dev/null 2>&1 & echo $! > pid) ; sleep 10",
+        hog(600, 60.0)
     );
     // (row, wrapper env, CMD). Every row is granted 100 MB (cap max(1.5x, +256 MB) = 356 MB).
     #[allow(unused_mut)]
@@ -633,7 +634,6 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
         }
         if row.contains("reparented") {
             let pid = e.pid("pid");
-            // It holds its memory for 10 s, past the guard's reach only if nothing killed it.
             until("the reparented hog killed", || {
                 (unsafe { libc::kill(pid, 0) } != 0).then_some(())
             });
