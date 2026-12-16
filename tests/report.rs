@@ -4,7 +4,8 @@
 //! 2026-12-10T04:30:00Z..06:30:00Z from a 32-CPU Linux build host with task/run names anonymized).
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
@@ -18,6 +19,8 @@ fn run_report(args: &[&str], xdg_state_home: &std::path::Path) -> Output {
         .args(args)
         .env("XDG_STATE_HOME", xdg_state_home)
         .env("HOME", xdg_state_home)
+        // No server: a live one on this machine would be the place to look.
+        .env("NICELY_SOCK", xdg_state_home.join("no-server.sock"))
         .output()
         .expect("run nicely report")
 }
@@ -228,6 +231,49 @@ fn measured_sample_memory_fields_are_preferred_over_peak_sum() {
     assert!((real - 3072.0 / 16384.0).abs() < 1e-9);
     assert_eq!(doc["queued"]["daemon_mem_gib"]["sampled_minutes"], 1);
     assert!((doc["queued"]["daemon_mem_gib"]["max"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn with_no_paths_it_reads_the_running_servers_events_where_the_server_keeps_them() {
+    // As on a shared host (ADR 0003): the server's state directory is not the user's.
+    let tmp = tempfile::tempdir().unwrap();
+    let (server_state, sock) = (tmp.path().join("server"), tmp.path().join("s"));
+    let mut server = Command::new(NICELY)
+        .args(["serve", "--no-feedback"])
+        .env("NICELY_SOCK", &sock)
+        .env("XDG_RUNTIME_DIR", tmp.path())
+        .env("XDG_STATE_HOME", &server_state)
+        .env("NICELY_TEST_MACHINE", "cpus=2,mem_avail=4000")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let has_events = || {
+        fs::read_dir(server_state.join("nicely")).is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("events-"))
+        })
+    };
+    while !(has_events() && sock.exists()) {
+        assert!(Instant::now() < deadline, "the server never wrote events");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let user_state = tmp.path().join("user");
+    let out = Command::new(NICELY)
+        .args(["report", "--json"])
+        .env("XDG_STATE_HOME", &user_state)
+        .env("HOME", &user_state)
+        .env("NICELY_SOCK", &sock)
+        .output()
+        .unwrap();
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
