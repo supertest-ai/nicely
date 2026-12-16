@@ -766,11 +766,7 @@ impl Sampler {
             os_mem_pressure_and_label(roots, host_total_mb, host_avail_mb, ceiling_sample);
         let load1 = os_load1();
         let psi_cpu_pct = crate::psi_some10();
-        #[cfg(target_os = "linux")]
-        let slice_mem_supported =
-            user_slice_memory_delegated(Path::new("/sys/fs/cgroup"), unsafe { libc::getuid() });
-        #[cfg(not(target_os = "linux"))]
-        let slice_mem_supported = false;
+        let slice_mem_supported = slice_memory_delegated(task_cgroups);
 
         MachineSample {
             dt_ms,
@@ -1387,12 +1383,17 @@ fn parse_proc_cgroup_v2_nicely_scope(cgroup_text: &str, cgroup_root: &Path) -> O
     None
 }
 
-/// Whether the user's systemd manager delegates the memory controller, so task slices have a
-/// readable `memory.stat`.
-#[cfg(target_os = "linux")]
-fn user_slice_memory_delegated(cgroup_root: &Path, uid: u32) -> bool {
-    let manager = task_slice_dir(cgroup_root, uid, 0).with_file_name("cgroup.subtree_control");
-    std::fs::read_to_string(manager).is_ok_and(|s| s.split_whitespace().any(|c| c == "memory"))
+/// Whether a user's systemd manager delegates the memory controller, so task slices have a
+/// readable `memory.stat`: the server's own user's, or a running task's (`task_cgroups`), since
+/// a shared server's own user runs no tasks (ADR 0003).
+fn slice_memory_delegated(task_cgroups: &[(crate::engine::types::OwnerId, String)]) -> bool {
+    let own = task_slice_dir(Path::new("/sys/fs/cgroup"), unsafe { libc::getuid() }, 0);
+    let delegated = |slice: &Path| {
+        let manager = slice.with_file_name("cgroup.subtree_control");
+        std::fs::read_to_string(manager).is_ok_and(|s| s.split_whitespace().any(|c| c == "memory"))
+    };
+    cfg!(target_os = "linux")
+        && (delegated(&own) || task_cgroups.iter().any(|(_, d)| delegated(Path::new(d))))
 }
 
 /// The cgroup directory of the task slice the wrapper with pid `wrapper_pid` makes, under the user's

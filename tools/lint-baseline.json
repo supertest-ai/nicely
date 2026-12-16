@@ -48,7 +48,7 @@
   "src/pool.rs::decide_fifo": [127],
   "src/runtime/mod.rs::serve": [477],
   "src/runtime/replay.rs::convert_events_jsonl_to_trace": [409],
-  "src/runtime/sampler.rs::sample": [143, 105],
+  "src/runtime/sampler.rs::sample": [139, 105],
   "src/supervise.rs::supervise_inner": [103],
   "src/top.rs::detail": [171],
   "src/top.rs::render": [137],
