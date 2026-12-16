@@ -9,6 +9,8 @@ sock=/run/nicely/nicely.sock
 t=$(mktemp -d)
 chmod 0777 "$t"
 
+# Tasks still running at exit would hold the output open, and a failed run would never end.
+trap 'pkill -u alice,bob' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # wait_for WHAT CMD...: polls CMD until it succeeds, for up to 60 s.
 wait_for() {
@@ -77,6 +79,9 @@ wait_for "bob's second task to queue" count "[.queue[] | select(.uid == $(uid bo
   fail "alice's client did not hand off to the server's binary"
 http=$(curl -sf http://127.0.0.1:9448/v1/status)
 [ "$(jq '[.running, .queued]' -c <<<"$http")" = "[2,1]" ] || fail "/v1/status: $http"
+# The host's governed memory covers both users' task slices.
+wait_for "both users' slice memory in /v1/status" bash -c \
+  "curl -sf http://127.0.0.1:9448/v1/status | jq -e '.mem_ours_nonreclaimable_mb != null' >/dev/null"
 
 # bob's lease inside alice's task must not borrow alice's spare CPUs.
 touch "$t/lease.go"
@@ -103,4 +108,5 @@ done
 # The events log is the group's: alice reads bob's task's record.
 wait_for "alice to read bob's task's record" \
   as alice grep -qs shared-b1 /var/lib/nicely/nicely/events-*.jsonl
+as alice nicely report --json >/dev/null || fail "alice's report did not find the server's events"
 echo "PASS"
