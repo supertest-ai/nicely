@@ -2728,9 +2728,9 @@ fn a_killed_wrappers_slice_and_sibling_scope_are_reaped_before_its_charge_goes_w
         "sibling scope must be in its own process group so pgid SIGTERM alone cannot stop it"
     );
     until_listed(&e, "running", "slice-reap-2");
-    // C needs the CPUs A holds. Once granted, it records whether A's slice still held anything:
-    // The server must not release A's CPUs and memory while its escaped, TERM-ignoring sibling
-    // still runs.
+    // C needs the CPUs A holds, so it is granted only once the server releases them. It then
+    // records whether A's slice still held anything: the server must not release A's CPUs and
+    // memory while A's escaped, TERM-ignoring sibling still runs.
     let c_cmd = format!(
         "cat {}/cgroup.events > seen 2>/dev/null || echo gone > seen",
         slice1_dir.display()
