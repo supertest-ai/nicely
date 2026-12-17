@@ -1154,11 +1154,9 @@ pub fn project_effects(
             },
         });
         effects.push(Effect::Close { conn: *conn });
-        if let Some(t) = t {
-            effects.push(Effect::Record {
-                record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
-            });
-        }
+        effects.extend(t.iter().map(|t| Effect::Record {
+            record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
+        }));
     }
 
     // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).

@@ -245,6 +245,11 @@ impl WorldState {
             })
     }
 
+    /// Host memory (MB) booked by `nicely run` leases.
+    pub fn lease_mem_mb(&self) -> usize {
+        self.leases.values().map(LeaseState::reserved_mem_mb).sum()
+    }
+
     /// Initiates closing a lease following ADR §3's mutually exclusive splicing, root promotion,
     /// recursive cancellation, and 6 terminal charge-release rules.
     pub fn begin_close_lease(&mut self, lease: LeaseId, cancelled: bool, delta: &mut WorldDelta) {

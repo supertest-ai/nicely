@@ -7,6 +7,7 @@
 //! synchronously inside `step_batch` before Layer 4 emits effects.
 mod grow;
 mod policies;
+mod refuse;
 
 use self::grow::{lease_room, plan_grow};
 #[cfg(test)]
@@ -907,28 +908,6 @@ fn build_grant_ctx(
     }
 }
 
-/// The reason `q` can never run on this host, or `None`. A task can never run when its lowest
-/// booking exceeds the host's hard memory ceiling, because the kernel would OOM-kill it even
-/// running alone. A lease can never run when its first token's memory exceeds the memory budget,
-/// because a lease never runs alone.
-fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Option<String> {
-    match q {
-        QueueId::Task(tid) => {
-            let ceiling = w.machine.mem_ceiling_mb.filter(|&c| c > 0)?;
-            let need = lowest_booking(w, &w.tasks[&tid], policy).asked_host_mb;
-            (need > ceiling).then(|| {
-                format!("needs {need} MB at lowest width, exceeds this host's {ceiling} MB memory ceiling")
-            })
-        }
-        QueueId::Lease(lid) => {
-            let (need, budget) = (w.leases[&lid].mem_at(1), w.config.mem_budget_mb);
-            (need > budget).then(|| {
-                format!("needs {need} MB for its first token, exceeds this server's {budget} MB memory budget")
-            })
-        }
-    }
-}
-
 /// True if `head` could fit once every running nicely task, root lease's CPUs, and pending task
 /// cancellation released what it holds. A lease's memory stays booked, because a lease has no
 /// expected end.
@@ -1120,7 +1099,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
 
     let mut queue = Vec::with_capacity(raw_queue.len());
     for q in raw_queue {
-        match refusal(w, q, sched_policy) {
+        match refuse::refusal(w, q, sched_policy) {
             Some(why) => plan.refusals.push((q, why)),
             None => queue.push(q),
         }
@@ -1600,23 +1579,7 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
     }
 
     // 2b. Commit refusals. Refused work leaves the world now, so it never stays queued.
-    for (q, message) in &plan.refusals {
-        let refused = match *q {
-            QueueId::Task(tid) => w.tasks.remove(&tid).map(|mut t| {
-                let reason = t.last_blocked.as_ref().map(|b| b.0);
-                t.wait.charge(reason, now);
-                (t.conn, Some(t))
-            }),
-            QueueId::Lease(lid) => w.leases.remove(&lid).map(|l| (l.conn, None)),
-        };
-        let Some((conn, t)) = refused else { continue };
-        for other in w.tasks.values_mut() {
-            if other.past_head == Some(*q) {
-                other.past_head = None;
-            }
-        }
-        cdelta.refused.push((conn, message.clone(), t));
-    }
+    refuse::commit_refusals(w, &plan.refusals, now, &mut cdelta);
 
     // 3. Commit task admissions.
     let prev_host_budget = w.host_mem_budget_mb();

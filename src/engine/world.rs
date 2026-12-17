@@ -868,11 +868,6 @@ impl WorldState {
             .saturating_add(self.released_during_sample_mb)
     }
 
-    /// Host memory (MB) booked by `nicely run` leases.
-    pub fn lease_mem_mb(&self) -> usize {
-        self.leases.values().map(LeaseState::reserved_mem_mb).sum()
-    }
-
     fn record_released_mem(&mut self, mem_mb: usize) {
         if mem_mb == 0 {
             return;
@@ -891,8 +886,8 @@ impl WorldState {
     /// When all tasks finish, `reserved_mem_mb()` drops to the leases' bookings. OS `mem_avail_mb`
     /// rises by at most `releasable_host_mem_mb()`.
     pub fn max_free_mem_if_drained_mb(&self) -> usize {
-        let budget = self.config.mem_budget_mb;
-        budget.saturating_sub(self.lease_mem_mb()).min(
+        let leases = self.lease_mem_mb();
+        self.config.mem_budget_mb.saturating_sub(leases).min(
             self.machine
                 .mem_avail_mb
                 .saturating_add(self.releasable_host_mem_mb()),
