@@ -195,6 +195,42 @@ fn a_supervised_server_refuses_to_shut_down_and_says_it_is_supervised() {
 }
 
 #[test]
+fn a_supervised_server_asked_to_retire_finishes_its_task_then_exits() {
+    let mut e = Env::new("retire", SUPERVISED);
+    let pid = e.serve(Path::new(NICELY), &["--supervised", "--pool", "3"]);
+    let go = e.dir.join("go");
+    let wait_for_go = format!("while [ ! -f {} ]; do sleep 0.02; done", go.display());
+    let task = e
+        .nicely(
+            Path::new(NICELY),
+            &["--cpus", "1", "--", "sh", "-c", &wait_for_go],
+        )
+        .env("NICELY", "1")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until("the task is granted", || {
+        e.status()["running"]
+            .as_array()
+            .is_some_and(|r| r.len() == 1)
+    });
+
+    let out = e
+        .nicely(Path::new(NICELY), &["retire", "--when-idle"])
+        .output()
+        .unwrap();
+    ok(&out);
+    assert!(alive(pid), "left with a task granted");
+    assert!(e.status()["retire_requested_ms"].is_u64(), "status says so");
+
+    fs::write(&go, "").unwrap();
+    assert!(task.wait_with_output().unwrap().status.success());
+    let server = e.servers.last_mut().unwrap();
+    until("the server exits", || server.try_wait().unwrap().is_some());
+    assert!(server.wait().unwrap().success(), "a clean exit");
+}
+
+#[test]
 fn an_unsupervised_server_says_it_is_not_supervised() {
     let mut e = Env::new("plain", "");
     e.serve(Path::new(NICELY), &["--pool", "3"]);

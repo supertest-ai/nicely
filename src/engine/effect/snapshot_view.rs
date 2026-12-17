@@ -1,6 +1,18 @@
 //! The status snapshot `top`, `status` and WATCH read, projected from the world and the plan.
 use super::*;
 
+/// Granted tasks, first started first.
+fn running_in_start_order(w: &WorldState) -> Vec<TaskId> {
+    let mut ids: Vec<TaskId> = w
+        .tasks
+        .iter()
+        .filter(|(_, t)| t.grant.is_some())
+        .map(|(&id, _)| id)
+        .collect();
+    ids.sort_by_key(|id| (w.tasks[id].start_mono_ms, id.0));
+    ids
+}
+
 /// Projects the current `WorldState` and ephemeral `SchedulePlan` into `snapshot::Snapshot`.
 pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let now = w.now_mono_ms;
@@ -153,14 +165,6 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         }
     };
 
-    let mut running_ids: Vec<TaskId> = w
-        .tasks
-        .iter()
-        .filter(|(_, t)| t.grant.is_some())
-        .map(|(&id, _)| id)
-        .collect();
-    running_ids.sort_by_key(|id| (w.tasks[id].start_mono_ms, id.0));
-
     let mut runs_list: Vec<_> = w
         .runs
         .values()
@@ -209,7 +213,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         })
         .collect();
 
-    let running = running_ids.into_iter().map(&view).collect();
+    let running = running_in_start_order(w).into_iter().map(&view).collect();
     let queue = queue_tasks.iter().copied().map(&view).collect();
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);
@@ -241,6 +245,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         pressure: w.machine.pressure_label.clone(),
         mem_backstop: w.machine.mem_pressure,
         supervised: w.config.supervised,
+        retire_requested_ms: w.retire_requested_ms,
         args_source: w.config.args_source.map(|s| s.as_str().to_string()),
         head,
         runs,

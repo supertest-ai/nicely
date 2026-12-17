@@ -160,6 +160,9 @@ pub enum ClientFrame {
     Watch,
     Status,
     ShutdownIfIdle,
+    /// `RETIRE_WHEN_IDLE`: leave at the first moment `SHUTDOWN_IF_IDLE` would be honoured, for a
+    /// supervisor to start the new binary. Older servers ignore the line.
+    RetireWhenIdle,
     /// Protocol mismatch detected on `WANT proto=...` or `REQ ... proto=...`.
     ProtocolMismatch {
         client_proto: String,
@@ -431,6 +434,8 @@ pub enum ServerFrame {
     /// `SHUTDOWN_IF_IDLE` refused: a supervisor owns this server. Older wrappers read any reply
     /// but `BYE` as "the server stays".
     Supervised,
+    /// `RETIRE_WHEN_IDLE` accepted: the server leaves at its first idle moment.
+    Retiring,
     /// Refusal for an unavailable host resource (for example, lowest-width booking exceeds the
     /// Linux cgroup hard memory ceiling). Serializes as `ERR unavailable <message>\n`: new
     /// wrappers exit 69 (EX_UNAVAILABLE); older wrappers treat any non-WAIT/non-GRANT line as
@@ -526,11 +531,30 @@ impl ServerFrame {
             Self::Bye => "BYE\n".into(),
             Self::Busy => "BUSY\n".into(),
             Self::Supervised => "SUPERVISED\n".into(),
+            Self::Retiring => "RETIRING\n".into(),
             Self::RefuseUnavailable { message } => format!("ERR unavailable {message}\n"),
             Self::Err { message } => format!("ERR {message}\n"),
             Self::KillHandle { accepted: true } => "KILL_HANDLE ok\n".into(),
             Self::KillHandle { accepted: false } => "KILL_HANDLE refused\n".into(),
         }
+    }
+}
+
+fn leave_request(word: &str) -> ClientFrame {
+    if word == "RETIRE_WHEN_IDLE" {
+        ClientFrame::RetireWhenIdle
+    } else {
+        ClientFrame::ShutdownIfIdle
+    }
+}
+
+impl ClientFrame {
+    /// Watchers and leave requesters don't keep an idle server alive (v0.5.0 contract).
+    pub fn spares_idle(&self) -> bool {
+        matches!(
+            self,
+            Self::Watch | Self::ShutdownIfIdle | Self::RetireWhenIdle
+        )
     }
 }
 
@@ -849,7 +873,7 @@ pub fn parse_client_line(
         },
         ["WATCH"] => ClientFrame::Watch,
         ["STATUS"] => ClientFrame::Status,
-        ["SHUTDOWN_IF_IDLE"] => ClientFrame::ShutdownIfIdle,
+        [w @ ("SHUTDOWN_IF_IDLE" | "RETIRE_WHEN_IDLE")] => leave_request(w),
         _ => ClientFrame::Unknown,
     }
 }

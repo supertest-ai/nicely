@@ -162,8 +162,10 @@ pub enum DomainFact {
     StatusRequested {
         conn: ConnId,
     },
+    /// `SHUTDOWN_IF_IDLE`, or `RETIRE_WHEN_IDLE` when `when_idle`.
     ShutdownIfIdleRequested {
         conn: ConnId,
+        when_idle: bool,
     },
     ProtocolError {
         conn: ConnId,
@@ -223,6 +225,23 @@ pub enum DomainFact {
 }
 
 /// Projects one Layer 0 `WirePacket` through Layer 1 (`SessionState`) into 0..N `DomainFact`s.
+/// `SHUTDOWN_IF_IDLE`, or `RETIRE_WHEN_IDLE` when `when_idle`, on a connection that has said
+/// nothing else yet: it becomes a requester, which doesn't keep an idle server up.
+fn leave_requested(
+    entry: &mut ConnEntry,
+    conn: ConnId,
+    when_idle: bool,
+    rejected_frames: &mut u64,
+    out: &mut Vec<DomainFact>,
+) {
+    if entry.role == ConnRole::Unbound {
+        entry.role = ConnRole::ShutdownIfIdle;
+        out.push(DomainFact::ShutdownIfIdleRequested { conn, when_idle });
+    } else {
+        *rejected_frames += 1;
+    }
+}
+
 pub fn project_wire(
     sessions: &mut SessionState,
     pkt: &WirePacket,
@@ -357,13 +376,10 @@ pub fn project_wire(
                         sessions.rejected_frames += 1;
                     }
                 }
-                ClientFrame::ShutdownIfIdle => {
-                    if entry.role == ConnRole::Unbound {
-                        entry.role = ConnRole::ShutdownIfIdle;
-                        out.push(DomainFact::ShutdownIfIdleRequested { conn: *conn });
-                    } else {
-                        sessions.rejected_frames += 1;
-                    }
+                ClientFrame::ShutdownIfIdle | ClientFrame::RetireWhenIdle => {
+                    let when_idle = matches!(frame, ClientFrame::RetireWhenIdle);
+                    let rejected = &mut sessions.rejected_frames;
+                    leave_requested(entry, *conn, when_idle, rejected, &mut out);
                 }
                 // Role-specific frames: strictly typed by connection role.
                 ClientFrame::Pgid {

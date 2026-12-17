@@ -16,6 +16,7 @@ use crate::engine::world::{PendingOp, ServerLifecycle, TaskState, WorldDelta, Wo
 use crate::pool::{ChargeRule, DecideInput, Grant, PolicyBounds, is_zero_usize};
 use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
 
+mod leave;
 mod snapshot_view;
 pub use snapshot_view::build_snapshot;
 use snapshot_view::container_status_fields;
@@ -337,6 +338,10 @@ pub struct SampleRecord {
     /// the feedback controller (#164). Telemetry only; absent from older servers' logs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmeasured_credit: Option<f64>,
+    /// When `nicely retire --when-idle` asked the server to leave at its first idle moment (Unix
+    /// ms). Present only while a retire is pending; absent from older servers' logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_requested_ms: Option<u64>,
     #[serde(default)]
     pub mem_budget_mb: usize,
     /// Unadjusted base host memory budget (`config.mem_budget_mb`), emitted only when a container
@@ -791,6 +796,7 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         cores_yielding: w.machine.yielding_cores,
         cores_competing_ema: w.machine.competing_ema,
         unmeasured_credit: Some(w.machine.unmeasured_credit_cores),
+        retire_requested_ms: w.retire_requested_ms,
         mem_budget_mb: w.host_mem_budget_mb(),
         mem_budget_base_mb: w
             .machine
@@ -904,6 +910,7 @@ pub fn build_http_status(w: &WorldState, host: &str) -> HttpStatus {
         psi_cpu_pct: w.machine.psi_cpu_pct.filter(|v| v.is_finite()),
         active_threads: threads.into_iter().collect(),
         supervised: w.config.supervised,
+        retire_requested_ms: w.retire_requested_ms,
         args_source: w.config.args_source.map(|s| s.as_str().to_string()),
     }
 }
@@ -930,8 +937,12 @@ pub fn format_status_text(w: &WorldState) -> String {
         .args_source
         .map(|s| format!(" args_source={}", s.as_str()))
         .unwrap_or_default();
+    let retire = w
+        .retire_requested_ms
+        .map(|ms| format!(" retire_requested_ms={ms}"))
+        .unwrap_or_default();
     format!(
-        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}{}{}\n",
+        "pool={} nominal={} free={} granted_leases={} tasks_running={} tasks_waiting={} mem_reserved={} mem_budget={}{}{}{}{}\n",
         w.pool_cpus,
         w.config.cpus_nominal,
         free_cpus,
@@ -947,6 +958,7 @@ pub fn format_status_text(w: &WorldState) -> String {
             ""
         },
         args_src,
+        retire,
     )
 }
 
@@ -1448,45 +1460,8 @@ pub fn project_effects(
         }
     }
 
-    // 8. Explicit `SHUTDOWN_IF_IDLE` requests (atomic Leave tied to OpId + requester).
-    for &req_conn in &delta.leave_requests {
-        if w.config.supervised {
-            if let Some(conn) = req_conn {
-                effects.push(Effect::Send {
-                    conn,
-                    frame: ServerFrame::Supervised,
-                });
-            }
-        } else if w.is_idle() && sessions.non_exempt_count() == 0 && w.leave_in_flight.is_none() {
-            let op = w.alloc_op();
-            w.leave_in_flight = Some(op);
-            w.pending_ops.insert(
-                op,
-                PendingOp::Leave {
-                    requester: req_conn,
-                },
-            );
-            effects.push(Effect::Leave {
-                op,
-                requester: req_conn,
-                missing_socket_only: false,
-            });
-        } else if let Some(conn) = req_conn {
-            effects.push(Effect::Send {
-                conn,
-                frame: ServerFrame::Busy,
-            });
-        }
-    }
-
-    // 9. Draining completion after a failed socket restore: exit once all work drains.
-    if w.lifecycle == ServerLifecycle::Draining
-        && w.is_idle()
-        && sessions.non_exempt_count() == 0
-        && w.pending_ops.is_empty()
-    {
-        w.lifecycle = ServerLifecycle::Exited;
-    }
+    // 8-9. Leave requests, a pending retire, and draining.
+    leave::leave_effects(w, sessions, delta, &mut effects);
 
     effects
 }

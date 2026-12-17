@@ -20,6 +20,7 @@ mod lease;
 mod machine;
 mod pool;
 mod report;
+mod retire;
 mod runtime;
 #[cfg(test)]
 mod sim;
@@ -326,6 +327,21 @@ fn connect() -> UnixStream {
     })
 }
 
+/// The server's current snapshot: the first line a `WATCH`er gets. Exits 70 on any other reply.
+fn watch_snapshot() -> snapshot::Snapshot {
+    let mut s = connect();
+    writeln!(s, "WATCH").unwrap();
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).unwrap();
+    match serde_json::from_str(&line) {
+        Ok(snapshot::Line::Snapshot(snap)) => *snap,
+        _ => {
+            eprintln!("nicely: unexpected reply: {}", line.trim());
+            exit(70)
+        }
+    }
+}
+
 /// Parses a lease's `GRANT <tokens>`.
 pub(crate) fn parse_grant_line(line: &str) -> Option<usize> {
     let g = line
@@ -450,7 +466,7 @@ pub(crate) fn is_served_by_parent(
 
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely retire --when-idle\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
 }
@@ -744,38 +760,17 @@ fn main() {
             exit(top::main(once));
         }
         Some("status") if args.get(1).map(String::as_str) == Some("--json") => {
-            let mut s = connect();
-            writeln!(s, "WATCH").unwrap();
-            let mut line = String::new();
-            BufReader::new(s).read_line(&mut line).unwrap();
-            match serde_json::from_str(&line) {
-                Ok(snapshot::Line::Snapshot(snap)) => {
-                    let mut snap = serde_json::to_value(&snap).unwrap();
-                    snap["governing"] = config::report().0;
-                    println!("{}", serde_json::to_string_pretty(&snap).unwrap())
-                }
-                _ => {
-                    eprintln!("nicely: unexpected reply: {}", line.trim());
-                    exit(70)
-                }
-            }
+            let mut snap = serde_json::to_value(watch_snapshot()).unwrap();
+            snap["governing"] = config::report().0;
+            println!("{}", serde_json::to_string_pretty(&snap).unwrap())
         }
         Some("status") if args.get(1).map(String::as_str) == Some("--brief") => {
-            let mut s = connect();
-            writeln!(s, "WATCH").unwrap();
-            let mut line = String::new();
-            BufReader::new(s).read_line(&mut line).unwrap();
-            match serde_json::from_str(&line) {
-                Ok(snapshot::Line::Snapshot(snap)) => print!("{}", snapshot::brief(&snap)),
-                _ => {
-                    eprintln!("nicely: unexpected reply: {}", line.trim());
-                    exit(70)
-                }
-            }
+            print!("{}", snapshot::brief(&watch_snapshot()))
         }
         // For a supervisor: never hands off, whatever serves the socket, and whether or not
         // this user governs; a server must be there for the status endpoint either way.
         Some("ensure") if args.len() == 1 => exit(wrapper::ensure(&sock_path())),
+        Some("retire") => exit(retire::main(&args[1..], &sock_path())),
         Some("status") => {
             let mut s = connect();
             writeln!(s, "STATUS").unwrap();

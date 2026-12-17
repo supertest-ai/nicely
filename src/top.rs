@@ -2226,6 +2226,7 @@ mod tests {
                 pressure: "psi 0%".into(),
                 mem_backstop: false,
                 supervised: false,
+                retire_requested_ms: None,
                 args_source: None,
                 head: Some(Head {
                     id: 13,
