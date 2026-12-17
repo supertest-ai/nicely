@@ -250,7 +250,9 @@ Fix:
 
 - `nicely status` does **not** auto-start a server. Start one explicitly with `nicely serve`, or
   run any governed task wrapper or `nicely run` first. A governed `nicely run` starts a server as a
-  task wrapper does, and exits `70` only when no server starts.
+  task wrapper does. It exits `70` when no server starts or answers, when the socket path is too
+  long, when the server refuses the request, or when a hand-off to the server's binary fails
+  verification.
 - Check whether `NICELY_SOCK` points to a custom socket path that does not match the running server.
 - Inspect `$XDG_STATE_HOME/nicely/serve.log` if an auto-started server failed to come up.
 - If you see `socket path ... is N bytes (limit is ... bytes)`, shorten `XDG_RUNTIME_DIR`, `TMPDIR`,
