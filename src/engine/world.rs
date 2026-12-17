@@ -862,7 +862,6 @@ impl WorldState {
                 self.pending_task_cancellations()
                     .map(|(_, _, releasable, _)| releasable),
             )
-            .chain(self.leases.values().map(LeaseState::reserved_mem_mb))
             .sum();
         active
             .saturating_add(self.released_before_sample_mb)
@@ -881,13 +880,14 @@ impl WorldState {
     }
 
     /// The most free host memory (MB) available for admission if every running and cancelling
-    /// nicely task ended and released what it holds.
+    /// nicely task ended and released what the task holds. A `nicely run` lease has no expected
+    /// end, so the memory a lease books stays booked.
     ///
-    /// When all tasks finish, `reserved_mem_mb()` drops to `0` (lifting the
-    /// `mem_pressure && reserved > 0` backstop) and OS `mem_avail_mb` rises by at most
-    /// `releasable_host_mem_mb()`.
+    /// When all tasks finish, `reserved_mem_mb()` drops to the leases' bookings. OS `mem_avail_mb`
+    /// rises by at most `releasable_host_mem_mb()`.
     pub fn max_free_mem_if_drained_mb(&self) -> usize {
-        self.config.mem_budget_mb.min(
+        let leases = self.lease_mem_mb();
+        self.config.mem_budget_mb.saturating_sub(leases).min(
             self.machine
                 .mem_avail_mb
                 .saturating_add(self.releasable_host_mem_mb()),

@@ -332,6 +332,15 @@ fn served_status_addr(serving: &str) -> SocketAddr {
     url.split_once('/').unwrap().0.parse().unwrap()
 }
 
+/// A process's environment as text: `/proc` on Linux, `ps -E` (own processes) on macOS.
+fn server_env(pid: i32) -> String {
+    if cfg!(target_os = "linux") {
+        return String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/environ")).unwrap()).into();
+    }
+    let ps = ["-E", "-ww", "-o", "command=", "-p", &pid.to_string()];
+    String::from_utf8_lossy(&Command::new("ps").args(ps).output().unwrap().stdout).into()
+}
+
 fn run_matrix_cell(path: StartPath, case: SourceCase) {
     let tag = format!("{path:?}-{case:?}").to_lowercase();
     let mut h = Harness::new(&tag);
@@ -420,6 +429,7 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
 
     // Wrapper call #1: triggers server start (or retires older idle server and starts replacement).
     let mut c1 = h.cmd(&["--cpus", "1..4", "--", "sh", "-c", "echo ok"]);
+    c1.env("SESSION_TOKEN", "starter-secret");
     if let Some(v) = env_var {
         c1.env("NICELY_SERVE_ARGS", v);
     }
@@ -458,6 +468,18 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
     assert_eq!(s["feedback"], exp_feedback, "{path:?}/{case:?}: {s}");
     assert_eq!(s["idle_exit_s"], exp_idle, "{path:?}/{case:?}: {s}");
     assert_eq!(s["args_source"], exp_src, "{path:?}/{case:?}: {s}");
+    // The autostarted server outlives its starter, the client process that started it. So the
+    // server must not inherit the starter's secrets, but it must still inherit the starter's HOME.
+    let env = server_env(h.server_pid().unwrap());
+    let names: Vec<_> = env
+        .split([' ', '\0'])
+        .filter_map(|w| w.split_once('='))
+        .map(|(k, _)| k)
+        .collect();
+    assert!(
+        !names.contains(&"SESSION_TOKEN") && names.contains(&"HOME"),
+        "{path:?}/{case:?}: server environment names {names:?}"
+    );
 
     // The new server names its args and their source in one stderr line (serve.log). The
     // predecessors here log elsewhere, so the line is the new server's.

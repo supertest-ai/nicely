@@ -159,10 +159,7 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
     let _unlink = UnlinkOnDrop(fifo_path.clone());
     let granted = match request(&s, n, options, &fifo) {
         Ok(granted) => granted,
-        Err(refusal) => {
-            eprintln!("nicely: server refused: {refusal}");
-            return 70;
-        }
+        Err(refusal) => return refused(&refusal),
     };
     // The server holds its own copy of the descriptor.
     drop(fifo);
@@ -230,6 +227,16 @@ fn reach_server(handed: Option<&str>, mem_flag: Option<&'static str>) -> Result<
         Some(id) => Err(wrapper::hand_off_run(&id, mem_flag)),
         None => Ok(s),
     }
+}
+
+/// The exit code for a server's refusal. The code is 69 when the server can never serve the
+/// request, as for a task, and 70 for any other refusal.
+fn refused(refusal: &str) -> i32 {
+    if refusal.starts_with("ERR unavailable ") {
+        return wrapper::unavailable(refusal);
+    }
+    eprintln!("nicely: server refused: {refusal}");
+    70
 }
 
 /// Sends `REQ` with the descriptor of `fifo`, which this client made, and blocks until `GRANT`

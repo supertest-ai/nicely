@@ -19,6 +19,17 @@ This file collects what the next release changes, so its notes are complete when
   width, instead of exiting `70`; with governing on and no server listening, it starts one (or
   waits for a supervised one). A task moved from `nicely --cpus …` to `nicely run …` now works as
   the first task after login and on machines with Nicely turned off.
+- **A lease that can never fit is refused.** A `nicely run` whose `mem + mem-per-worker` exceeds the
+  server's memory budget exits `69`, as a task over the memory ceiling does. Before this change,
+  such a lease waited forever without a word.
+- **Memory a lease books stays booked when the scheduler plans ahead.** A lease has no expected end.
+  Work that fits now passes a head that waits on lease-held memory, and the head's reason names
+  the lease's memory. That head can wait for the lease's whole life.
+
+### Changes
+
+- **`nicely status --json` is `schema` 4.** The new `leases` field is the only change. A reader
+  that pins `schema` to 3 must accept 4.
 
 ## 0.11.0
 

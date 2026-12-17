@@ -3816,14 +3816,94 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
             _ => None,
         })
         .expect("the lease's idle tokens are reclaimed");
+    let releasable = s.world.releasable_host_mem_mb();
     let e = send(
         &mut s,
         &mut seq,
         WireKind::TokensTaken { op, lease, n: max },
     );
     assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
+    // Until the next sample shows it, the memory released counts as coming back.
+    assert_eq!(s.world.releasable_host_mem_mb() - releasable, 4_000);
     assert_eq!(granted_conns(&e), vec![ConnId(3)]);
     s.world.check_invariants().unwrap();
+}
+
+#[test]
+fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
+    for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 10_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // A lease with no expected end holds 6000 of the 10000 MB.
+        let peer = ProcKey {
+            pid: 500,
+            start_time: 1,
+        };
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(1),
+            Some(peer),
+            req_frame_mem(1, peer, 6_000, 0),
+        );
+        drive_fifo_effects(&mut s, &mut seq, e);
+        assert_eq!(s.world.leases[&LeaseId(1)].reserved_mem_mb(), 6_000);
+
+        // The head fits only once the lease ends. A small task behind the head fits now.
+        let e_head = request(
+            &mut s,
+            &mut seq,
+            ConnId(2),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Gate, 6_000),
+        );
+        assert!(granted_conns(&e_head).is_empty());
+        let e_small = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            None,
+            want_frame_mem(1, 1, PriorityClass::Background, 1_000),
+        );
+        assert_eq!(
+            granted_conns(&e_small),
+            vec![ConnId(3)],
+            "{sched:?}: a task that fits now waits behind a head only the lease's end can help"
+        );
+        // The head neither runs nor is refused. The head waits until the lease ends, and its
+        // blocked reason names the lease's memory.
+        let head = |s: &EngineState| {
+            let t = s.world.tasks.values().find(|t| t.conn == ConnId(2));
+            t.map(|t| {
+                (
+                    t.grant.is_some(),
+                    t.last_blocked.clone().map(|b| b.1).unwrap_or_default(),
+                )
+            })
+        };
+        let (granted, why) = head(&s).expect("the head is still queued");
+        assert!(!granted, "{sched:?}");
+        assert!(
+            why.contains("6000 MB held by nicely run leases"),
+            "{sched:?}: {why}"
+        );
+        let e = send(
+            &mut s,
+            &mut seq,
+            WireKind::Frame {
+                conn: ConnId(1),
+                frame: ClientFrame::Done,
+            },
+        );
+        drive_fifo_effects(&mut s, &mut seq, e);
+        send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        assert_eq!(head(&s).map(|h| h.0), Some(true), "{sched:?}");
+        s.world.check_invariants().unwrap();
+    }
 }
 
 #[test]

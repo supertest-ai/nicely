@@ -214,7 +214,7 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);
     Snapshot {
-        schema: 3,
+        schema: 4,
         t: w.now_wall_ms,
         sched: w.config.sched.as_str().to_string(),
         nominal: w.config.cpus_nominal,

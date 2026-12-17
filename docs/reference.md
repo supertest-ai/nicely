@@ -296,7 +296,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
     queued #1 api:test 4 cpu / 1.2G waited 12s, blocked by cpu: needs 4 CPUs, 2 free; starts ~1m15s
   ```
 
-- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 3`). Key fields:
+- **`nicely status --json`** prints a versioned JSON snapshot (`"schema": 4`). Key fields:
   - `governing`: `{"on": true|false, "from": "env"|"config"|"default"}` — computed by the caller
     (not the server) for the current shell.
   - `args_source`: where `nicely serve` got its arguments (`"config"`, `"env_fallback"`,
@@ -310,7 +310,7 @@ one-line error (exiting `76`) if the server speaks another protocol.
     [how-it-works](how-it-works.md#4-machine-backstops)). Older servers
     omit `cpus_competing`; read `cpus_outside` as a fallback.
   - `cores_busy_peak`: the host's highest busy-core reading since the server started.
-  - `leases`: top-level `nicely run` leases holding tokens, oldest first, with the fields of the
+  - `leases` (new in schema 4): top-level `nicely run` leases holding tokens, oldest first, with the fields of the
     `sample` event's `leases` ([analysis](analysis.md#event-record-kinds-events-yyyy-mmjsonl));
     omitted when none and by older servers.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb`,
@@ -391,8 +391,10 @@ Key behavioral details:
 - **Memory:** With `--mem` or `--mem-per-worker`, the lease books host memory the way a leaf task
   does, against the same budget, OS available memory and memory-pressure backstop. It starts only
   when `mem + mem-per-worker` fits, and grows by a token only when that token's memory fits too; a
-  token the server reclaims releases its memory. A lease whose first token can't fit even with
-  nothing else running waits without blocking the queue. Its command can read the tokens it may
+  token the server reclaims releases its memory. A lease whose `mem + mem-per-worker` exceeds the
+  server's memory budget is refused with exit `69` (a lease never runs alone); one whose first token
+  can't fit even with every task drained, because of memory outside `nicely` or held by other
+  leases, waits without blocking the queue. Its command can read the tokens it may
   use from the jobserver alone: the memory is the server's bookkeeping, not a limit on the
   command. A server older than `0.11.1` predates these flags: `nicely run` refuses it with exit
   `76` instead of handing off, since it never replaces a running server.
@@ -662,7 +664,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 | `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or read an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
-| `69` | Host has a hard memory ceiling (Linux cgroup `memory.max` above the server) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. |
+| `69` | Host has a hard memory ceiling (Linux cgroup `memory.max` above the server) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. Also a `nicely run` whose first token's memory exceeds the server's memory budget. |
 | `70` | Cannot reach server (`nicely status`, or a `nicely run` that couldn't start one), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, self-deadlocking nested call, or a `nicely run --mem`/`--mem-per-worker` meeting a server older than `0.11.1`), or `nicely top --once` saw a protocol mismatch. |
