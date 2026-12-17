@@ -8,18 +8,18 @@ This file collects what the next release changes, so its notes are complete when
 ### Features
 
 - **`nicely run --mem SIZE --mem-per-worker SIZE` books a lease's memory.** A lease holding `n`
-  jobserver tokens books `mem + mem-per-worker × n` against the server's memory budget: it starts
-  when its first token fits and grows by a token only when that token's memory fits too, under the
-  same budget, available-memory and pressure checks as leaf tasks. A runner can scale its own
-  workers inside one governed lease without pushing the host into swap. A top-level lease is now a
-  row in `nicely top` and carried in `nicely status --json` and each `sample` event (`leases`).
-  Against a server older than these flags, `nicely run` exits `76`.
-- **A lease that can never fit is refused.** A `nicely run` whose `mem + mem-per-worker` exceeds the
-  server's memory budget exits `69`, as a task over the memory ceiling does. Before this change,
-  such a lease waited forever without a word.
-- **Memory a lease books stays booked when the scheduler plans ahead.** A lease has no expected end.
-  Work that fits now passes a head that waits on lease-held memory, and the head's reason names
-  the lease's memory. That head can wait for the lease's whole life.
+  jobserver tokens books `mem + mem-per-worker × n` against the server's memory budget. The lease
+  starts when its first token fits. The lease grows by a token only when that token's memory fits
+  too, under the same budget, available-memory and pressure checks as leaf tasks. A runner can
+  scale its own workers inside one governed lease without pushing the host into swap.
+  - A lease whose `mem + mem-per-worker` exceeds the server's memory budget can never fit, so
+    `nicely run` exits `69`, as a task over the memory ceiling does.
+  - A lease has no expected end, so the memory a lease books stays booked when the scheduler plans
+    ahead. Work that fits now passes a task that waits on lease-held memory. The waiting task's
+    reason names the lease's memory, and that task can wait for the lease's whole life.
+  - A top-level lease is a row in `nicely top`, and appears in `nicely status --json` and in each
+    `sample` event (`leases`).
+  - Against a server older than these flags, `nicely run` exits `76`.
 
 ### Changes
 
