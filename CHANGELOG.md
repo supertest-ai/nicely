@@ -22,6 +22,12 @@ This file collects what the next release changes, so its notes are complete when
   - A `nicely run --mem` or `--mem-per-worker` exits `76` against a server older than these flags.
     That includes an older server still running from the same path after an upgrade in place.
 
+### Known limits
+
+- While a memory-limited lease is below its fair share, other leases stop at their fair share.
+  The pool's spare CPUs can then sit idle until the memory-limited lease reaches its share or ends
+  ([#283](https://github.com/supertest-ai/nicely/issues/283)).
+
 ### Changes
 
 - **`nicely status --json` is `schema` 4.** The new `leases` field is the only change. A reader
