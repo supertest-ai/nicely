@@ -132,9 +132,10 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
             "nicely: no task serves NICELY_PARENT={}: asking the server instead",
             parent_path.display()
         );
-        // Neither the command nor the server's binary, when this request is handed to it, sees
-        // NICELY_PARENT or NICELY_PARENT_START. Changing the environment is safe here because this process has no
-        // threads yet.
+        // This removes NICELY_PARENT and NICELY_PARENT_START from the environment. The command
+        // does not see these variables. The server's binary does not see these variables either
+        // when this request is handed to that binary. Removing environment variables is safe here
+        // because this process has no threads yet.
         unsafe {
             std::env::remove_var("NICELY_PARENT");
             std::env::remove_var("NICELY_PARENT_START");

@@ -9,6 +9,8 @@ pub(super) fn lease_room(l: &LeaseState, mc: i64, mem: usize) -> usize {
 
 impl Guard {
     /// Takes a backfilled lease's CPUs and memory from what this guard point leaves.
+    /// This helper keeps `plan_easy_walk` under the size ratchet's cap. Inlining this helper puts
+    /// `plan_easy_walk` 4 lines over that cap.
     pub(super) fn debit(&mut self, mc: u64, mem: usize) {
         self.spare_mc = self.spare_mc.saturating_sub(mc);
         self.unused_mc = self.unused_mc.saturating_sub(mc);
@@ -18,7 +20,8 @@ impl Guard {
 }
 
 /// Returns the CPUs and memory the head's reservation leaves unused at every guard point. Lease
-/// growth may take that capacity.
+/// growth may take that capacity. This helper keeps `plan_easy_walk` under the size ratchet's
+/// cap. Inlining this helper puts `plan_easy_walk` 1 line over that cap.
 pub(super) fn unused(guards: &[Guard]) -> (u64, usize) {
     let mc = guards.iter().map(|gd| gd.unused_mc).min().unwrap_or(0);
     (mc, guards.iter().map(|gd| gd.unused_mem).min().unwrap_or(0))

@@ -236,8 +236,8 @@ impl LeaseState {
 }
 
 impl WorldState {
-    /// How many wait for the pool, and the longest wait (ms): waiting tasks and root leases (a
-    /// nested lease waits on its owner, not the pool).
+    /// The count of waiting tasks and root leases, and the longest wait among them in ms. These
+    /// are the requests that wait for the pool. A nested lease waits on its owner instead.
     pub fn queued_demand(&self) -> (usize, u64) {
         let tasks = self.tasks.values().filter(|t| t.grant.is_none());
         let leases = self

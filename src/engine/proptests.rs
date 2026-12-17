@@ -220,8 +220,8 @@ enum Action {
         want: usize,
         class: PriorityClass,
         nest_under_idx: Option<usize>,
-        /// The `nicely run --mem-per-worker` value in MB. The generated lease uses the same value
-        /// for `--mem`.
+        /// The `nicely run --mem-per-worker` value in MB. The generated lease's `--mem` is half
+        /// this value.
         mem_pw: usize,
     },
     SendDone {

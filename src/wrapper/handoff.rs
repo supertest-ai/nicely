@@ -361,37 +361,25 @@ fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     hand_to(id, strips.then(|| handoff_marker(id)))
 }
 
-/// Decides who serves a top-level `nicely run` before this process speaks to the server on
-/// `sock`. A server gets the request refused with [`EXIT_SERVER_TOO_OLD`] when the server is older
-/// than this binary and older than the minimum version for `mem_flag`. The refusal holds even when
-/// that server runs this binary's path. An upgrade in place replaces the binary at that path but
-/// leaves the old server running. That old server would serve the request without booking its
-/// memory. A server of this binary's own version books memory as this binary does. This check
-/// never refuses that server. Otherwise [`exec_server_binary_for_run`] hands the request to another
-/// server's binary when one serves `sock`. `None` means this process serves the request itself.
-/// `nicely run` never retires a server. A `nicely run` therefore never waits for an older server
-/// to exit.
+/// Hands a top-level `nicely run` to the running server's own binary when that binary differs
+/// from this one. With a memory flag set and a server too old to book memory, returns
+/// [`EXIT_SERVER_TOO_OLD`] instead. `None` means this process serves the request itself.
 pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static str>) -> Option<i32> {
     if let Some(id) = crate::identity::live(sock)
         && crate::identity::newer(&crate::identity::current_version(), &id.version)
-        && let Some(req) = server_too_old_for_run(&id, mem_flag)
+        && let Some(req) = incompatible_flag(
+            mem_flag.map(|flag| MinServerVersion {
+                flag,
+                version: RUN_MEM_MIN_VERSION,
+            }),
+            &id.version,
+        )
     {
         let skew = skew_message(id.pid, &id.version, req.flag, req.version, true);
         eprintln!("{skew}");
         return Some(EXIT_SERVER_TOO_OLD);
     }
     server_to_hand_to(sock, handed).map(|id| exec_server_binary_for_run(&id))
-}
-
-fn server_too_old_for_run(
-    id: &crate::identity::Identity,
-    mem_flag: Option<&'static str>,
-) -> Option<MinServerVersion> {
-    let required = mem_flag.map(|flag| MinServerVersion {
-        flag,
-        version: RUN_MEM_MIN_VERSION,
-    });
-    incompatible_flag(required, &id.version)
 }
 
 /// Runs the current request using the server's binary, with `NICELY_HANDOFF` set to the server's
