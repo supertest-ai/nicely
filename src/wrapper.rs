@@ -1578,7 +1578,7 @@ fn spawn_and_wait(
     source: crate::engine::types::ServeArgsSource,
 ) -> io::Result<UnixStream> {
     let mut c = if server_scope() {
-        let mut c = Command::new("systemd-run");
+        let mut c = crate::config::server_command("systemd-run");
         c.args(["--user", "--scope", "-q", "--collect", "--unit"])
             .arg(format!("nicely-serve-{}", std::process::id()))
             .arg("--")
@@ -1586,7 +1586,7 @@ fn spawn_and_wait(
             .env("DBUS_SESSION_BUS_ADDRESS", user_bus());
         c
     } else {
-        Command::new(exe)
+        crate::config::server_command(exe)
     };
     let stderr_file = OpenOptions::new().create(true).append(true).open(log)?;
     c.arg("serve")
