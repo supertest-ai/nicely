@@ -1,3 +1,6 @@
+[tools]
+"pypi:git+https://github.com/supertest-ai/review-workflow.git" = { version = "c3484bf760b8126d808cccd2a03b81fca2f21356", python = "3.13" }
+
 [tasks.review]
 description = "Run a local tree-bound review of the current branch"
 run = "review-workflow local run"
