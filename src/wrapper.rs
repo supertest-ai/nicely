@@ -41,9 +41,7 @@
 mod handoff;
 mod slice;
 use handoff::hand_off;
-pub use handoff::{
-    exec_server_binary, exec_server_binary_for_run, other_server, server_to_hand_to,
-};
+pub use handoff::{exec_server_binary, other_server, route_run, server_to_hand_to};
 pub(crate) use slice::{GATE_ARG, launch as launch_gate, reap_task_slice, sweep_stale_slices};
 
 use crate::pool::{self, Grant, Want};
@@ -2420,7 +2418,7 @@ fn reconnect(
 /// cgroup memory ceiling). Matches BSD `EX_UNAVAILABLE` (69).
 pub(crate) const EXIT_UNAVAILABLE: i32 = 69;
 
-fn unavailable(line: &str) -> i32 {
+pub(crate) fn unavailable(line: &str) -> i32 {
     let msg = line
         .trim()
         .strip_prefix("ERR unavailable ")

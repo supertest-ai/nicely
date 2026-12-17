@@ -2,9 +2,10 @@ use super::*;
 use crate::supervise::supervise_with_waiter;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::engine::EngineState;
 use crate::engine::effect::{Effect, EventRecord, build_snapshot};
@@ -183,6 +184,9 @@ impl Harness {
                 peer_pgid: None,
                 ancestors: Vec::new(),
                 pgrp_leader_parent: None,
+                mem_fixed_mb: 0,
+                mem_per_worker_mb: 0,
+                task: String::new(),
             }),
         })
     }

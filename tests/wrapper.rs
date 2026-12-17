@@ -614,8 +614,10 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
             "{row}: {err}"
         );
         if row.starts_with("watchdog") {
-            // It told the server, with the peak it saw (over the cap, or it wouldn't have been
-            // killed). The server logs it once it has read the report, maybe after the wrapper exits.
+            // The wrapper reports `peak.max(cap)` to the server. The sampler kills the task before
+            // the sampler records that sample's peak. The reported peak can therefore equal the
+            // cap. The server writes the oom event when the report arrives. That can happen after
+            // the wrapper exits.
             let oom = until("an oom event in the server's log", || {
                 e.read("server.jsonl")
                     .lines()
@@ -624,7 +626,7 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
             });
             assert_eq!(oom["grant_mb"], 100, "{row}: {oom}");
             assert!(
-                oom["peak_mb"].as_u64().is_some_and(|p| p > 356),
+                oom["peak_mb"].as_u64().is_some_and(|p| p >= 356),
                 "{row}: {oom}"
             );
             // And the history records a killed run, so the next run asks for more.
@@ -1707,7 +1709,9 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
             "--",
             "sh",
             "-c",
-            r#""$1" run -n 2 -- python3 "$2" && "$1" run -n 8 -- python3 "$2""#,
+            // Inside a task, `nicely run` accepts memory flags. The flags change nothing because
+            // the task already booked its memory.
+            r#""$1" run -n 2 -- python3 "$2" && "$1" run -n 8 --mem-per-worker 900M -- python3 "$2""#,
             "sh",
             NICELY,
             probe.to_str().unwrap(),
@@ -1770,6 +1774,35 @@ fn nicely_run_leaves_no_fifo_when_its_command_cannot_start() {
 }
 
 #[test]
+fn nicely_run_books_its_memory_with_the_server() {
+    let e = Env::new("run-mem", &["--pool", "4", "--mem-budget", "4000"]);
+    let hold = "while [ ! -e go ]; do sleep 0.02; done";
+    let run = [
+        "run",
+        "-n",
+        "2",
+        "--mem",
+        "300M",
+        "--mem-per-worker",
+        "100M",
+    ];
+    let c = e
+        .nicely(&[&run[..], &["--", "sh", "-c", hold]].concat())
+        .spawn()
+        .unwrap();
+    // Two tokens book 300 + 2 × 100 MB.
+    let status = until("the lease holding both tokens", || {
+        let s = status_json(&e);
+        let held = s["leases"].as_array()?.first()?["tokens"] == 2;
+        held.then_some(s)
+    });
+    e.go("go");
+    assert!(finish(c).success());
+    assert_eq!(status["leases"][0]["mem_mb"], 500, "{status}");
+    assert_eq!(status["mem_reserved_mb"], 500, "{status}");
+}
+
+#[test]
 fn nicely_run_with_an_untrusted_parent_leases_from_the_server_and_says_so() {
     let e = Env::new("untrusted", &["--pool", "4", "--mem-budget", "4000"]);
     let stale = e.dir.join("n999999.sock");
@@ -1777,7 +1810,17 @@ fn nicely_run_with_an_untrusted_parent_leases_from_the_server_and_says_so() {
     let rows: [(&str, &[&str], _, _, _); 2] = [
         (
             "parent gone",
-            &["run", "-n", "4", "--", "sh", "-c", print],
+            &[
+                "run",
+                "-n",
+                "4",
+                "--mem-per-worker",
+                "100M",
+                "--",
+                "sh",
+                "-c",
+                print,
+            ],
             Some(&stale),
             format!(
                 "nicely: no task serves NICELY_PARENT={}: asking the server instead",
@@ -3323,21 +3366,42 @@ fn real_server_with_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_
         "cpus=4,mem_avail=1000,mem_ceiling=2000",
     );
 
-    // Asking 2500 MB (> 2000 MB ceiling) must be refused with exit 69 naming 2500 and 2000.
-    let refused = e
-        .nicely(&["--cpus", "1", "--mem", "2500M", "--", "true"])
-        .output()
-        .unwrap();
-    let refused_err = String::from_utf8_lossy(&refused.stderr);
-    assert_eq!(
-        refused.status.code(),
-        Some(69),
-        "expected exit 69 for above-ceiling request; stderr={refused_err:?}"
-    );
-    assert!(
-        refused_err.contains("2500") && refused_err.contains("2000"),
-        "expected asked (2500) and ceiling (2000) in stderr: {refused_err:?}"
-    );
+    // A task asking 2500 MB exceeds the 2000 MB ceiling. A lease whose first token asks 1800 MB
+    // exceeds the 1500 MB budget. A lease never runs alone. Each request is refused with exit 69.
+    // Each refusal names the memory asked and the limit.
+    let rows: [(&[&str], &str, &str); 2] = [
+        (
+            &["--cpus", "1", "--mem", "2500M", "--", "true"],
+            "2500",
+            "2000",
+        ),
+        (
+            &[
+                "run",
+                "--mem",
+                "1000M",
+                "--mem-per-worker",
+                "800M",
+                "--",
+                "true",
+            ],
+            "1800",
+            "1500",
+        ),
+    ];
+    for (args, asked, limit) in rows {
+        let refused = e.nicely(args).output().unwrap();
+        let refused_err = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(
+            refused.status.code(),
+            Some(69),
+            "{args:?}: expected exit 69; stderr={refused_err:?}"
+        );
+        assert!(
+            refused_err.contains(asked) && refused_err.contains(limit),
+            "{args:?}: expected asked ({asked}) and limit ({limit}) in stderr: {refused_err:?}"
+        );
+    }
 
     // Asking 1800 MB (above 1500 MB budget, within 2000 MB ceiling, even with mem_avail=1000)
     // runs alone at lowest width with the warning line.

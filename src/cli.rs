@@ -66,10 +66,34 @@ pub(crate) struct ReplayOptions {
 pub(crate) struct RunOptions {
     #[arg(short = 'n')]
     pub n: Option<usize>,
+    /// Fixed memory the server books for this lease while it runs. The flag works like the task
+    /// wrapper's `--mem`.
+    #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| crate::wrapper::size_mb(v).ok_or("expected a memory size"))]
+    pub mem_fixed: Option<usize>,
+    /// Memory each token books. The implicit slot books this memory too. The implicit slot is the
+    /// one job a jobserver client may run without holding a token. The flag works like the task
+    /// wrapper's `--mem-per-worker`.
+    #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| crate::wrapper::size_mb(v).ok_or("expected a memory size"))]
+    pub mem_per_worker: Option<usize>,
     #[arg(long = "class", allow_hyphen_values = true, default_value = "gate")]
     pub class: String,
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
+}
+
+impl RunOptions {
+    /// The memory flag given, if any. A server older than `RUN_MEM_MIN_VERSION` refuses a memory
+    /// flag.
+    pub fn mem_flag(&self) -> Option<&'static str> {
+        match (self.mem_fixed, self.mem_per_worker) {
+            (_, Some(_)) => Some("--mem-per-worker"),
+            (Some(_), None) => Some("--mem"),
+            (None, None) => None,
+        }
+    }
+
+    /// The flags `nicely run` accepts at most once.
+    pub const ONCE: &[&str] = &["--class", "--mem", "--mem-per-worker"];
 }
 
 #[derive(Parser)]

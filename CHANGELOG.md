@@ -3,7 +3,37 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
-## Unreleased (0.11.0)
+## Unreleased
+
+### Features
+
+- **`nicely run --mem SIZE --mem-per-worker SIZE` books a lease's memory.** A lease holding `n`
+  jobserver tokens books `mem + mem-per-worker × n` against the server's memory budget. The lease
+  starts when its first token fits. The lease grows by a token only when that token's memory fits
+  too. Leases face the same budget, available-memory and pressure checks as leaf tasks. A runner
+  can scale its own workers inside one lease without pushing the host into swap.
+  - A lease whose `mem + mem-per-worker` exceeds the server's memory budget can never fit. Such a
+    lease exits `69`. A task over the memory ceiling exits `69` too.
+  - A lease has no expected end. The memory a lease books therefore stays booked when the scheduler
+    plans ahead. Work that fits now passes a task that waits on lease-held memory. The waiting
+    task's reason names the lease's memory. That task can wait for the lease's whole life.
+  - A top-level lease is a row in `nicely top`. The lease also appears in `nicely status --json`
+    and in each `sample` event (`leases`).
+  - A `nicely run --mem` or `--mem-per-worker` exits `76` against a server older than these flags.
+    That includes an older server still running from the same path after an upgrade in place.
+
+### Known limits
+
+- While a memory-limited lease is below its fair share, other leases stop at their fair share.
+  The pool's spare CPUs can then sit idle until the memory-limited lease reaches its share or ends
+  ([#283](https://github.com/supertest-ai/nicely/issues/283)).
+
+### Changes
+
+- **`nicely status --json` is `schema` 4.** The new `leases` field is the only change. A reader
+  that pins `schema` to 3 must accept 4.
+
+## 0.11.0
 
 ### Breaking changes
 

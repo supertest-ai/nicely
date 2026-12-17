@@ -5,8 +5,11 @@
 //! is ever carried in `WorldState`. Immediately after projection, `commit_plan` applies the
 //! plan's commitments (grants, pending `OpId`s, `past_head`, `GrantContext`, `wait_by`)
 //! synchronously inside `step_batch` before Layer 4 emits effects.
+mod grow;
 mod policies;
+mod refuse;
 
+use self::grow::{lease_room, plan_grow};
 #[cfg(test)]
 pub(crate) use self::policies::OVERRUN_SHADOW_HORIZON_MS;
 use self::policies::{plan_easy_walk, plan_fifo_walk};
@@ -134,7 +137,7 @@ pub struct SchedulePlan {
     pub queue_order: Vec<QueueId>,
     pub head: Option<HeadView>,
     pub routed_takes: Vec<RoutedTakeAction>,
-    pub task_refusals: Vec<(TaskId, String)>,
+    pub refusals: Vec<(QueueId, String)>,
     pub task_admits: Vec<PlannedTaskAdmit>,
     pub lease_admits: Vec<PlannedLeaseAdmit>,
     pub takes: Vec<PlannedTake>,
@@ -159,7 +162,9 @@ pub struct GrantedTask {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommitDelta {
     pub granted_tasks: Vec<GrantedTask>,
-    pub refused_tasks: Vec<(ConnId, String, TaskState)>,
+    /// Each refusal's connection, reason and task. A refused lease has no task, so its entry holds
+    /// `None`.
+    pub refused: Vec<(ConnId, String, Option<TaskState>)>,
     pub make_fifos: Vec<(OpId, LeaseId, usize)>,
     pub take_tokens: Vec<(OpId, LeaseId, usize)>,
     pub put_tokens: Vec<(OpId, LeaseId, usize)>,
@@ -903,8 +908,9 @@ fn build_grant_ctx(
     }
 }
 
-/// True if `head` could fit once every running nicely task, root lease, and pending task
-/// cancellation released what it holds.
+/// True if `head` could fit once every running nicely task and pending task cancellation released
+/// what each holds, and every root lease released its CPUs. A lease's memory stays booked. A
+/// lease has no expected end.
 ///
 /// Checks CPU (`w.pool_mc()`), host memory (`w.max_free_mem_if_drained_mb()`), and container VM
 /// memory (`reserved_cmem == 0`). While the one-time lazy `ProbeContainerVm` op is in flight,
@@ -940,23 +946,30 @@ pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBo
                 0
             };
             let avail_tokens = ((w.pool_mc() + credit_mc).max(0) / 1000) as usize;
-            avail_tokens >= 1
+            avail_tokens >= 1 && l.tokens_fitting_mem(0, w.max_free_mem_if_drained_mb()) >= 1
         }
     }
 }
 
 fn unhelpable_mem_why(w: &WorldState, need_host_mem: usize, free_mem_mb: usize) -> String {
     let budget = w.config.mem_budget_mb;
-    let outside_mb = budget.saturating_sub(w.max_free_mem_if_drained_mb());
-    if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
-        format!(
-            "needs {need_host_mem} MB, {free_mem_mb} MB free; {outside_mb} MB of {budget} MB budget used outside nicely; memory pressure"
-        )
+    let leases_mb = w.lease_mem_mb();
+    let outside_mb = budget
+        .saturating_sub(w.max_free_mem_if_drained_mb())
+        .saturating_sub(leases_mb);
+    let leases = if leases_mb > 0 {
+        format!("; {leases_mb} MB held by nicely run leases")
     } else {
-        format!(
-            "needs {need_host_mem} MB, {free_mem_mb} MB free; {outside_mb} MB of {budget} MB budget used outside nicely"
-        )
-    }
+        String::new()
+    };
+    let pressure = if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
+        "; memory pressure"
+    } else {
+        ""
+    };
+    format!(
+        "needs {need_host_mem} MB, {free_mem_mb} MB free; {outside_mb} MB of {budget} MB budget used outside nicely{leases}{pressure}"
+    )
 }
 
 /// Shortfall explanation for a task that cannot be helped even if every running nicely task ends.
@@ -1084,27 +1097,12 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
     };
 
-    // Hard-ceiling refusal: if a waiting task's lowest-width host booking exceeds the host's hard
-    // memory ceiling, running alone would be OOM-killed for certain. Refuse immediately.
     let mut queue = Vec::with_capacity(raw_queue.len());
     for q in raw_queue {
-        if let QueueId::Task(tid) = q
-            && let Some(ceiling) = w.machine.mem_ceiling_mb.filter(|&c| c > 0)
-        {
-            let t = &w.tasks[&tid];
-            let lb = lowest_booking(w, t, sched_policy);
-            if lb.asked_host_mb > ceiling {
-                plan.task_refusals.push((
-                    tid,
-                    format!(
-                        "needs {} MB at lowest width, exceeds this host's {ceiling} MB memory ceiling",
-                        lb.asked_host_mb
-                    ),
-                ));
-                continue;
-            }
+        match refuse::refusal(w, q, sched_policy) {
+            Some(why) => plan.refusals.push((q, why)),
+            None => queue.push(q),
         }
-        queue.push(q);
     }
 
     plan.queue_order = queue.clone();
@@ -1414,7 +1412,9 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     // Sub-pass 2: Unified Queue Walk (run-alone exclusivity, draining oversize head,
     //             then FIFO vs. EASY / group).
     // ------------------------------------------------------------------
-    let mut grow_cap_mc: Option<u64> = None; // None = unlimited (no blocked head); Some(c) = cap.
+    // `None` means lease growth is unlimited because no head is blocked. `Some((mc, mem))` holds
+    // the CPUs and memory lease growth may take.
+    let mut grow_cap: Option<(u64, usize)> = None;
     if w.has_run_alone_active() {
         let alone_end_mono_ms = w.tasks.values().find_map(|t| {
             let g = t.grant.filter(|_| t.run_alone())?;
@@ -1431,7 +1431,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             room,
             &mut plan,
         );
-        grow_cap_mc = Some(0);
+        grow_cap = Some((0, 0));
     } else if let Some((drain_idx, drain_tid, drain_lb, drain_kind)) =
         queue.iter().enumerate().find_map(|(idx, &q)| {
             let QueueId::Task(tid) = q else {
@@ -1501,71 +1501,20 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                 }
             }
         }
-        grow_cap_mc = Some(0);
+        grow_cap = Some((0, 0));
     } else {
         match w.config.sched {
             SchedMode::Fifo => {
-                plan_fifo_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
+                plan_fifo_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap);
             }
             SchedMode::Easy | SchedMode::Group => {
-                plan_easy_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
+                plan_easy_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap);
             }
         }
     }
 
-    // ------------------------------------------------------------------
     // Sub-pass 3: Grow (already-running root leases only, after queue walk, respecting head cap).
-    // ------------------------------------------------------------------
-    let mut grow_room_mc = room.free_mc.max(0) as u64;
-    if let Some(cap) = grow_cap_mc {
-        grow_room_mc = grow_room_mc.min(cap);
-    }
-    let mut grow_tokens = (grow_room_mc / 1000) as usize;
-    if grow_tokens > 0 {
-        let mut active_roots: Vec<(u8, u64, LeaseId)> = w
-            .leases
-            .values()
-            .filter(|l| l.owner.is_none() && l.is_active())
-            .map(|l| (l.class.rank(), l.seq, l.id))
-            .collect();
-        active_roots.sort_unstable();
-
-        // Pass 1: bring active roots up to their fair target; Pass 2: beyond share up to `want`.
-        for beyond_share in [false, true] {
-            if grow_tokens == 0 {
-                break;
-            }
-            if beyond_share
-                && active_roots.iter().any(|&(_, _, lid)| {
-                    w.subtree_tokens(lid) < targets.get(&lid).copied().unwrap_or(0)
-                })
-            {
-                break;
-            }
-            for &(_, _, lid) in &active_roots {
-                if grow_tokens == 0 {
-                    break;
-                }
-                let l = &w.leases[&lid];
-                let cur = w.subtree_tokens(lid);
-                let goal = if beyond_share {
-                    l.want
-                } else {
-                    targets.get(&lid).copied().unwrap_or(l.want).min(l.want)
-                };
-                if cur < goal {
-                    let add = (goal - cur).min(grow_tokens);
-                    plan.puts.push(PlannedPut {
-                        target: lid,
-                        source: TokenSource::PoolRoot(lid),
-                        n: add,
-                    });
-                    grow_tokens -= add;
-                }
-            }
-        }
-    }
-
+    plan_grow(w, &targets, room, grow_cap, &mut plan);
     plan
 }
 
@@ -1630,20 +1579,8 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         }
     }
 
-    // 2b. Commit hard-ceiling task refusals (remove immediately so refused tasks don't stay idle/queued).
-    for (tid, message) in &plan.task_refusals {
-        if let Some(mut t) = w.tasks.remove(tid) {
-            for other in w.tasks.values_mut() {
-                if other.past_head == Some(QueueId::Task(*tid)) {
-                    other.past_head = None;
-                }
-            }
-            let reason = t.last_blocked.as_ref().map(|b| b.0);
-            t.wait.charge(reason, now);
-            let conn = t.conn;
-            cdelta.refused_tasks.push((conn, message.clone(), t));
-        }
-    }
+    // 2b. Commit refusals. Refused work leaves the world now, so it never stays queued.
+    refuse::commit_refusals(w, &plan.refusals, now, &mut cdelta);
 
     // 3. Commit task admissions.
     let prev_host_budget = w.host_mem_budget_mb();
@@ -1682,9 +1619,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 other.past_head = None;
             }
         }
-    }
-    if w.host_mem_budget_mb() < prev_host_budget {
-        w.sync_host_mem_debt();
     }
     if admitted_unmeasured {
         let active_unmeasured = w
@@ -1805,6 +1739,13 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             rl.root_charge_mc = rl.root_charge_mc.saturating_add((put.n as u64) * 1000);
         }
         cdelta.put_tokens.push((op, put.target, put.n));
+    }
+
+    // The host memory debt syncs after every booking this pass made. Lease admissions and lease
+    // growth are among those bookings. A budget that stepped down this pass must count them all,
+    // or a lease booked after the sync could push reservations past the budget.
+    if w.host_mem_budget_mb() < prev_host_budget {
+        w.sync_host_mem_debt();
     }
 
     // 7. Update blocked reasons for waiting tasks.

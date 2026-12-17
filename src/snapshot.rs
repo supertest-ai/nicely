@@ -91,9 +91,68 @@ pub struct Snapshot {
     pub running: Vec<TaskView>,
     /// In admission order.
     pub queue: Vec<TaskView>,
+    /// `nicely run` leases holding tokens, oldest first. Absent from an older server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leases: Vec<LeaseView>,
+}
+
+/// A top-level `nicely run` lease and what the lease holds now. The lease's tokens grow and shrink
+/// as the server grants and reclaims tokens. The `sample` event record carries this view too.
+/// Successive samples record how the lease scaled.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LeaseView {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    /// The lease's label. The label is `MOON_TARGET` when set, else the command's name.
+    pub task: String,
+    pub class: String,
+    /// Jobserver tokens the lease holds. The lease's implicit slot counts as one token. `want` is
+    /// the most tokens the lease asked for (`-n`).
+    pub tokens: usize,
+    pub want: usize,
+    /// Memory (MB) the lease books at `tokens`. `mem_per_worker_mb` is the memory each token books
+    /// (`--mem-per-worker`).
+    pub mem_mb: usize,
+    pub mem_per_worker_mb: usize,
+    /// Seconds since the lease asked.
+    pub elapsed_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
 }
 
 impl Snapshot {
+    /// The leases as running rows, for `top`. A lease row's CPUs are the tokens the lease holds now.
+    /// A lease row's id is the lease id with the top bit set. Lease ids and task ids are numbered
+    /// separately, so lease 3 and task 3 would otherwise share a row id.
+    pub fn with_lease_rows(mut self) -> Self {
+        let rows = self.leases.drain(..).map(|l| TaskView {
+            id: l.id | 1 << 63,
+            uid: l.uid,
+            task: format!(
+                "{} [run]",
+                if l.task.is_empty() {
+                    "nicely run"
+                } else {
+                    &l.task
+                }
+            ),
+            class: l.class,
+            want_cpus: format!("1..{}", l.want),
+            want_mem: l.mem_mb,
+            mem_per_worker: l.mem_per_worker_mb,
+            need_cpus: l.tokens,
+            need_mem: l.mem_mb,
+            cpus: l.tokens,
+            mem: l.mem_mb,
+            elapsed_s: l.elapsed_s,
+            pid: l.pid,
+            ..Default::default()
+        });
+        self.running.extend(rows.collect::<Vec<_>>());
+        self
+    }
+
     /// The outside load the pool is sized by (smoothed): `cpus_competing`, else `cpus_outside`.
     pub fn competing(&self) -> f64 {
         self.competing.unwrap_or(self.outside)

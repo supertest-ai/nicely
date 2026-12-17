@@ -16,6 +16,7 @@ mod events;
 mod fdpass;
 mod fold;
 mod identity;
+mod lease;
 mod machine;
 mod pool;
 mod report;
@@ -34,13 +35,11 @@ use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, exit};
+use std::process::exit;
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -317,7 +316,7 @@ pub(crate) fn now_ms() -> u128 {
 
 // ---------------------------------------------------------------- client
 
-fn connect() -> UnixStream {
+pub(crate) fn connect() -> UnixStream {
     UnixStream::connect(sock_path()).unwrap_or_else(|e| {
         eprintln!(
             "nicely: cannot reach server at {}: {e}",
@@ -335,19 +334,6 @@ pub(crate) fn parse_grant_line(line: &str) -> Option<usize> {
         .parse::<usize>()
         .ok()?;
     (g > 0).then_some(g)
-}
-
-/// Sends `REQ` with the descriptor of `fifo`, which this client made, and blocks until `GRANT`
-/// (ADR 0002 §4). Returns the tokens granted, or the server's refusal.
-fn request(s: &UnixStream, n: usize, class: &str, fifo: &File) -> Result<usize, String> {
-    let req = format!("REQ {n} {class} proto={}\n", identity::PROTOCOL);
-    fdpass::send_with_fd(s, req.as_bytes(), std::os::fd::AsFd::as_fd(fifo))
-        .map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    BufReader::new(s)
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    parse_grant_line(&line).ok_or_else(|| line.trim().to_string())
 }
 
 /// This user's private runtime directory (`0700`), made if missing: no other user's process may
@@ -462,184 +448,9 @@ pub(crate) fn is_served_by_parent(
     false
 }
 
-/// Validates whether `NICELY_PARENT` names a live enclosing task wrapper (non-blocking, safe
-/// against PID reuse via `NICELY_PARENT_START`; a parent without it is not trusted).
-fn parent_is_live(path: &Path, expected_start: Option<u64>) -> bool {
-    let Some(parent_pid) = parent_socket_pid(path) else {
-        return false;
-    };
-    let my_pid = std::process::id() as i32;
-    let full = runtime::sampler::full_proc_table();
-    let table: HashMap<i32, (i32, i32)> = full
-        .values()
-        .map(|e| (e.key.pid, (e.ppid, e.pgid)))
-        .collect();
-    if !is_served_by_parent(my_pid, parent_pid, &table) {
-        return false;
-    }
-    let Some(actual_key) = runtime::sampler::proc_key_of(parent_pid) else {
-        return false;
-    };
-    expected_start == Some(actual_key.start_time)
-}
-
-struct UnlinkOnDrop(PathBuf);
-impl Drop for UnlinkOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn attach_jobserver(c: &mut Command, path: &Path) -> io::Result<(File, File)> {
-    let (r_file, w_file) = open_jobserver_fds(path)?;
-    let (r_fd, w_fd) = (r_file.as_raw_fd(), w_file.as_raw_fd());
-    let flags = jobserver_flags(r_fd, w_fd, path);
-    c.env("MAKEFLAGS", &flags)
-        .env("CARGO_MAKEFLAGS", &flags)
-        .env_remove("MFLAGS");
-    // Clear FD_CLOEXEC only in the forked child before exec (race-free in multi-threaded callers).
-    unsafe {
-        c.pre_exec(move || {
-            libc::fcntl(r_fd, libc::F_SETFD, 0);
-            libc::fcntl(w_fd, libc::F_SETFD, 0);
-            Ok(())
-        });
-    }
-    Ok((r_file, w_file))
-}
-
-fn run(n: usize, class: &str, machine_cpus: usize, cmd: &[String]) -> i32 {
-    // The hand-off markers are for this process alone, not for the command. (No threads yet.)
-    let handed = std::env::var_os("NICELY_HANDOFF").map(|v| v.to_string_lossy().into_owned());
-    unsafe {
-        std::env::remove_var("NICELY_HANDOFF");
-        crate::supervise::take_handoff_no_job_control();
-    }
-    if let Some(parent_os) = std::env::var_os("NICELY_PARENT") {
-        let parent_path = PathBuf::from(&parent_os);
-        let expected_start = std::env::var("NICELY_PARENT_START")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok());
-        if parent_is_live(&parent_path, expected_start) {
-            let bound = std::env::var("NICELY_CPUS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&c| c >= 1)
-                .unwrap_or(machine_cpus);
-            let granted = n.min(bound).max(1);
-            let fifo_path = PathBuf::from(format!(
-                "{}-r{}.fifo",
-                parent_path.display(),
-                std::process::id()
-            ));
-            let _keeper = match token_fifo(&fifo_path, granted.saturating_sub(1)) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("nicely: cannot create private jobserver fifo: {e}");
-                    return 70;
-                }
-            };
-            let _unlink = UnlinkOnDrop(fifo_path.clone());
-            let mut c = Command::new(&cmd[0]);
-            c.args(&cmd[1..]).env("NICELY_GRANTED", granted.to_string());
-            let _fds = match attach_jobserver(&mut c, &fifo_path) {
-                Ok(fds) => fds,
-                Err(e) => {
-                    eprintln!("nicely: cannot open private jobserver fifo: {e}");
-                    return 70;
-                }
-            };
-            // Inside a live task: stay in the task's process group and leave signals to the kernel.
-            let mut child = match c.spawn() {
-                Ok(ch) => ch,
-                Err(e) => {
-                    eprintln!("nicely: {:?}: {e}", c.get_program());
-                    return 127;
-                }
-            };
-            drop(_fds);
-            let status = child.wait().unwrap();
-            return match (status.code(), status.signal()) {
-                (Some(code), _) => code,
-                (None, Some(sig)) => 128 + sig,
-                _ => 1,
-            };
-        }
-        eprintln!(
-            "nicely: no task serves NICELY_PARENT={}: asking the server instead",
-            parent_path.display()
-        );
-        // Neither the command nor a binary this request is handed to sees it. (No threads yet.)
-        unsafe {
-            std::env::remove_var("NICELY_PARENT");
-            std::env::remove_var("NICELY_PARENT_START");
-        }
-    }
-
-    // The running server's own binary takes every request it serves (ADR 0002 §12).
-    if let Some(id) = wrapper::server_to_hand_to(&sock_path(), handed.as_deref()) {
-        return wrapper::exec_server_binary_for_run(&id);
-    }
-
-    let t0 = Instant::now();
-    let s = connect();
-    // The lease's FIFO is ours, in our own runtime directory: the server gets only its
-    // descriptor, and we unlink it (ADR 0002 §4).
-    let made = private_runtime_dir().and_then(|dir| {
-        let path = dir.join(format!("r{}.fifo", std::process::id()));
-        token_fifo(&path, 0).map(|f| (path, f))
-    });
-    let (fifo_path, fifo) = match made {
-        Ok(made) => made,
-        Err(e) => {
-            eprintln!("nicely: cannot create jobserver fifo: {e}");
-            return 70;
-        }
-    };
-    // shortcut: a `nicely run` killed while it waits leaves this FIFO behind, in its own
-    // runtime directory (tmpfs, cleared at logout); sweep `r<pid>.fifo` if they pile up.
-    let _unlink = UnlinkOnDrop(fifo_path.clone());
-    let granted = match request(&s, n, class, &fifo) {
-        Ok(granted) => granted,
-        Err(refusal) => {
-            eprintln!("nicely: server refused: {refusal}");
-            return 70;
-        }
-    };
-    // The server holds its own copy of the descriptor.
-    drop(fifo);
-    if std::env::var_os("NICELY_VERBOSE").is_some() {
-        eprintln!(
-            "nicely: granted {granted}/{n} ({class}) after {:?}: {}",
-            t0.elapsed(),
-            fifo_path.display()
-        );
-    }
-    let mut c = Command::new(&cmd[0]);
-    c.args(&cmd[1..]).env("NICELY_GRANTED", granted.to_string());
-    let _fds = match attach_jobserver(&mut c, &fifo_path) {
-        Ok(fds) => fds,
-        Err(e) => {
-            eprintln!("nicely: cannot open jobserver fifo: {e}");
-            return 70;
-        }
-    };
-    let rc = supervise(
-        c,
-        |_, _| {},
-        |line| {
-            let _ = writeln!(&s, "{line}");
-        },
-    )
-    // CMD that can't start still unlinks the FIFO, on return.
-    .map_or(127, |outcome| outcome.rc);
-    drop(_fds);
-    rc
-}
-
 fn usage() -> ! {
     eprintln!(
-        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
+        "usage: nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-growth] [--mem-budget MB] [--sched fifo|easy|group] [--charge-rule whole|peak] [--idle-exit SECS] [--alone-grace SECS] [--status-http ADDR] [--supervised]\n       nicely [--cpus N|A..B|A..|A..all] [--off-cpus N] [--mem-per-worker SIZE] [--mem SIZE] [--container-mem SIZE] [--container-mem-per-worker SIZE] [--class C] [--key K] [--unmeasured] -- CMD... ({{cpus}} {{workers}} {{mem}})\n       nicely ensure\n       nicely top [--once [WxH]]\n       nicely status [--json|--brief]\n       nicely run [-n N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD...\n       nicely replay PATH [--events] [--charge-rule whole|peak]\n       nicely report [PATH...] [--since ISO] [--until ISO] [--host LABEL] [--json|--csv]\n       nicely bench --key K [--widths 1,2,4,8|auto] [--repeat N] [--knee-eff 0.5] [--target-cpus N] [--mem SIZE] [--mem-per-worker SIZE] [--class interactive|gate|background] -- CMD... ({{cpus}})\n       nicely agent print"
     );
     exit(64)
 }
@@ -872,7 +683,7 @@ fn main() {
         Some("run") => {
             let machine_cpus = machine::from_env().ok().flatten().map_or(nproc, |m| m.cpus);
             if let Err((flag, first, second)) =
-                cli::check_duplicate_flags::<cli::RunOptions>(&args[1..], &["--class"])
+                cli::check_duplicate_flags::<cli::RunOptions>(&args[1..], cli::RunOptions::ONCE)
             {
                 eprintln!("nicely run: {flag} given more than once ({first:?} and {second:?})");
                 exit(64);
@@ -882,7 +693,7 @@ fn main() {
             if class(&options.class).is_none() || n == 0 {
                 usage();
             }
-            exit(run(n, &options.class, machine_cpus, &options.command))
+            exit(lease::run(n, &options, machine_cpus))
         }
         // The server's own binary reads its state: it speaks that server's protocol.
         // For `top`, stay in the newer binary when the server speaks the same protocol so UI

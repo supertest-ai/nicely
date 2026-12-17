@@ -211,18 +211,17 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
 
     let running = running_ids.into_iter().map(&view).collect();
     let queue = queue_tasks.iter().copied().map(&view).collect();
-    let used_cpus = ((w.total_root_charge_mc() + 500) / 1000) as usize;
     let (container_budget_mb, container_reserved_mb, container_vm_mem_mb) =
         container_status_fields(w);
     Snapshot {
-        schema: 3,
+        schema: 4,
         t: w.now_wall_ms,
         sched: w.config.sched.as_str().to_string(),
         nominal: w.config.cpus_nominal,
         pool: w.pool_cpus,
         outside: w.machine.outside_ema,
         competing: Some(w.machine.competing_ema),
-        used: used_cpus,
+        used: ((w.total_root_charge_mc() + 500) / 1000) as usize,
         mem_budget: w.host_mem_budget_mb(),
         mem_reserved: w.reserved_mem_mb(),
         mem_avail: w.machine.mem_avail_mb,
@@ -247,5 +246,41 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
         runs,
         running,
         queue,
+        leases: lease_views(w),
+    }
+}
+
+/// Returns the root leases that hold tokens, oldest first. `top` and the `sample` event record show
+/// these leases.
+pub(crate) fn lease_views(w: &WorldState) -> Vec<crate::snapshot::LeaseView> {
+    let mut ls: Vec<_> = w
+        .leases
+        .values()
+        .filter(|l| l.owner.is_none() && l.root_charge_mc > 0)
+        .collect();
+    ls.sort_by_key(|l| l.seq);
+    ls.into_iter()
+        .map(|l| crate::snapshot::LeaseView {
+            id: l.id.0,
+            uid: l.user.map(|u| u.0),
+            task: l.task.clone(),
+            class: l.class.as_str().to_string(),
+            tokens: w.subtree_tokens(l.id),
+            want: l.want,
+            mem_mb: l.reserved_mem_mb(),
+            mem_per_worker_mb: l.mem_per_worker_mb,
+            elapsed_s: w.now_mono_ms.saturating_sub(l.arrival_mono_ms) as f64 / 1000.0,
+            pid: l.peer.map(|p| p.pid),
+        })
+        .collect()
+}
+
+/// Returns the container VM's budget, reservation and size while a probed VM is up.
+pub(super) fn container_status_fields(
+    w: &WorldState,
+) -> (Option<usize>, Option<usize>, Option<usize>) {
+    match (w.container_budget_mb(), w.machine.container_vm_mem_mb) {
+        (Some(budget), Some(vm)) => (Some(budget), Some(w.reserved_container_mem_mb()), Some(vm)),
+        _ => (None, None, None),
     }
 }

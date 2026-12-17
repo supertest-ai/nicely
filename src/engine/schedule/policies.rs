@@ -58,7 +58,7 @@ pub(super) fn plan_fifo_walk(
     targets: &BTreeMap<LeaseId, usize>,
     room: &mut SimRoom,
     plan: &mut SchedulePlan,
-    grow_cap_mc: &mut Option<u64>,
+    grow_cap: &mut Option<(u64, usize)>,
 ) {
     let helpable: Vec<bool> = queue
         .iter()
@@ -89,7 +89,7 @@ pub(super) fn plan_fifo_walk(
                             room,
                             plan,
                         ) {
-                            *grow_cap_mc = Some(0);
+                            *grow_cap = Some((0, 0));
                             return;
                         }
                         plan.blocked
@@ -150,7 +150,7 @@ pub(super) fn plan_fifo_walk(
                     });
                     block_fifo_tail(w, q, &queue[idx + 1..], *room, plan);
                     // Strict FIFO stop (reverses parked #39 L1): Grow takes 0 when head is blocked.
-                    *grow_cap_mc = Some(0);
+                    *grow_cap = Some((0, 0));
                     return;
                 }
             }
@@ -161,11 +161,11 @@ pub(super) fn plan_fifo_walk(
                 } else {
                     0
                 };
-                let avail_tokens = ((room.free_mc + credit_mc).max(0) / 1000) as usize;
+                let avail_tokens = lease_room(l, room.free_mc + credit_mc, room.free_mem);
                 let target = targets.get(&lid).copied().unwrap_or(1).max(1);
                 if avail_tokens >= 1 {
                     let give = l.want.min(target).min(avail_tokens).max(1);
-                    room.free_mc -= (give as i64) * 1000;
+                    room.admit_task(w, (give as u64) * 1000, l.mem_at(give), 0);
                     plan.lease_admits.push(PlannedLeaseAdmit {
                         lease: lid,
                         kind: LeaseAdmitKind::Root { tokens: give },
@@ -178,10 +178,10 @@ pub(super) fn plan_fifo_walk(
                         id: q,
                         reservation_mono_ms: None,
                         need_cpus: 1,
-                        need_mem: 0,
+                        need_mem: l.mem_at(1),
                     });
                     block_fifo_tail(w, q, &queue[idx + 1..], *room, plan);
-                    *grow_cap_mc = Some(0);
+                    *grow_cap = Some((0, 0));
                     return;
                 }
             }
@@ -195,7 +195,7 @@ pub(super) fn plan_easy_walk(
     targets: &BTreeMap<LeaseId, usize>,
     room: &mut SimRoom,
     plan: &mut SchedulePlan,
-    grow_cap_mc: &mut Option<u64>,
+    grow_cap: &mut Option<(u64, usize)>,
 ) {
     let now = w.now_mono_ms;
     let container_budget = w.container_budget_mb();
@@ -242,7 +242,7 @@ pub(super) fn plan_easy_walk(
                 let lb = lowest_booking(w, t, PolicyBounds::EasyOrGroup);
                 if let Some(kind) = lb.oversize {
                     if try_run_alone(w, t, PolicyBounds::EasyOrGroup, lb, tail, room, plan) {
-                        *grow_cap_mc = Some(0);
+                        *grow_cap = Some((0, 0));
                         return;
                     }
                     plan.blocked
@@ -436,11 +436,11 @@ pub(super) fn plan_easy_walk(
                     }
                     QueueId::Lease(lid) => {
                         let l = &w.leases[&lid];
-                        let avail_tokens = (pt.mc.max(0) / 1000) as usize;
+                        let avail_tokens = lease_room(l, pt.mc, pt_mem);
                         if avail_tokens >= 1 {
                             let target = targets.get(&lid).copied().unwrap_or(1).max(1);
                             let give = l.want.min(target).min(avail_tokens).max(1);
-                            Some((k, give, 0, (give as u64) * 1000, 0, None))
+                            Some((k, give, l.mem_at(give), (give as u64) * 1000, 0, None))
                         } else {
                             None
                         }
@@ -513,12 +513,12 @@ pub(super) fn plan_easy_walk(
                         need_mem: min_host_mem,
                     });
                 }
-                QueueId::Lease(_) => {
+                QueueId::Lease(lid) => {
                     plan.head = Some(HeadView {
                         id: head,
                         reservation_mono_ms: None,
                         need_cpus: 1,
-                        need_mem: 0,
+                        need_mem: w.leases[&lid].mem_at(1),
                     });
                 }
             }
@@ -547,7 +547,7 @@ pub(super) fn plan_easy_walk(
                     plan.blocked.insert(ltid, b);
                 }
             }
-            *grow_cap_mc = Some(0);
+            *grow_cap = Some((0, 0));
             return;
         };
 
@@ -596,7 +596,7 @@ pub(super) fn plan_easy_walk(
                 }
                 QueueId::Lease(lid) => {
                     let give = *need_cpus;
-                    room.free_mc -= *need_mc as i64;
+                    room.admit_task(w, *need_mc, *need_host_mem, 0);
                     plan.lease_admits.push(PlannedLeaseAdmit {
                         lease: lid,
                         kind: LeaseAdmitKind::Root { tokens: give },
@@ -623,7 +623,7 @@ pub(super) fn plan_easy_walk(
                 plan.blocked.insert(tid, reason);
                 (min_mc, min_host_mem, min_g.cpus, need_cmem)
             }
-            QueueId::Lease(_) => (1000, 0, 1, 0),
+            QueueId::Lease(lid) => (1000, w.leases[&lid].mem_at(1), 1, 0),
         };
         let shown_pt = shown.0[*k];
         let res_mono = (!shown_pt.overrun).then_some(shown_pt.at).flatten();
@@ -876,17 +876,17 @@ pub(super) fn plan_easy_walk(
                         0
                     };
                     let guard_mc = guards.iter().map(|gd| cap_of(gd).0).min().unwrap_or(0);
+                    let guard_mem = guards.iter().map(|gd| cap_of(gd).1).min().unwrap_or(0);
                     let avail_mc = ((room.free_mc + credit_mc).max(0) as u64).min(guard_mc);
-                    let avail_tokens = (avail_mc / 1000) as usize;
+                    let avail_tokens = lease_room(l, avail_mc as i64, room.free_mem.min(guard_mem));
                     let target = targets.get(&lid).copied().unwrap_or(1).max(1);
                     if avail_tokens >= 1 {
                         let give = l.want.min(target).min(avail_tokens).max(1);
                         let cost_mc = (give as u64) * 1000;
                         for gd in &mut guards {
-                            gd.spare_mc = gd.spare_mc.saturating_sub(cost_mc);
-                            gd.unused_mc = gd.unused_mc.saturating_sub(cost_mc);
+                            gd.debit(cost_mc, l.mem_at(give));
                         }
-                        room.free_mc -= cost_mc as i64;
+                        room.admit_task(w, cost_mc, l.mem_at(give), 0);
                         plan.lease_admits.push(PlannedLeaseAdmit {
                             lease: lid,
                             kind: LeaseAdmitKind::Root { tokens: give },
@@ -896,10 +896,10 @@ pub(super) fn plan_easy_walk(
             }
         }
 
-        // Grow after queue walk is capped by the minimum remaining `unused_mc` across both guards
-        // (so a running lease never grows into CPUs reserved for the head — 39-3 / 39-17 / 39-18!).
-        let rem_unused_mc = guards.iter().map(|gd| gd.unused_mc).min().unwrap_or(0);
-        *grow_cap_mc = Some(rem_unused_mc);
+        // Lease growth after the queue walk is capped by the fewest unused CPUs and the least
+        // unused memory at either guard. A running lease therefore never grows into what the head
+        // has reserved. Scenarios 39-3, 39-17 and 39-18 cover this cap.
+        *grow_cap = Some(grow::unused(&guards));
         return;
     }
 }

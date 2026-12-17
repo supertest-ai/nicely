@@ -249,7 +249,7 @@ impl App {
     /// selection and detail with it, so the next key doesn't open another task's detail.
     pub fn set_snapshot(&mut self, s: Snapshot) {
         let reconnected = self.down.is_some();
-        self.snap = Some(s);
+        self.snap = Some(s.with_lease_rows());
         self.down = None;
         if reconnected && !self.sock.is_empty() {
             self.refresh_identity();
@@ -2237,6 +2237,7 @@ mod tests {
                 ],
                 running: vec![e2e, lint],
                 queue: vec![head, behind],
+                leases: vec![],
             }),
             ..Default::default()
         };
@@ -2255,6 +2256,34 @@ mod tests {
 
     fn snap(app: &mut App) -> &mut Snapshot {
         app.snap.as_mut().unwrap()
+    }
+
+    #[test]
+    fn a_nicely_run_lease_is_one_running_row_whose_tokens_grow_and_shrink() {
+        use crate::snapshot::LeaseView;
+        let mut app = fixture();
+        for tokens in [2, 5, 3] {
+            let mut s = fixture().snap.unwrap();
+            s.leases = vec![LeaseView {
+                id: 1,
+                task: "web:native".into(),
+                class: "gate".into(),
+                tokens,
+                want: 6,
+                mem_mb: 650 + 900 * tokens,
+                mem_per_worker_mb: 900,
+                ..Default::default()
+            }];
+            app.set_snapshot(s);
+            let shown = text(&app);
+            let rows: Vec<&str> = shown.lines().filter(|l| l.contains("web:native")).collect();
+            assert_eq!(rows.len(), 1, "{shown}");
+            let cpus = rows[0]
+                .split_whitespace()
+                .skip_while(|w| *w != "[run]")
+                .nth(1);
+            assert_eq!(cpus, Some(tokens.to_string().as_str()), "{shown}");
+        }
     }
 
     #[test]

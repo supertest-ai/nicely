@@ -23,6 +23,9 @@ mod watchdog;
 /// (`EX_TEMPFAIL`).
 pub(crate) const EXIT_SERVER_TOO_OLD: i32 = 76;
 
+/// First release whose `nicely run` books its lease's memory (`--mem`, `--mem-per-worker`).
+pub(crate) const RUN_MEM_MIN_VERSION: &str = "0.11.1";
+
 /// Original arrival (epoch ms) of this wrapper's queued request once it has asked a server, or 0.
 /// A hand-off passes it on as `NICELY_REQUEUE`, so the binary taking over re-asks with
 /// `arrived_ms=` and keeps the task's place in the queue.
@@ -351,11 +354,32 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
 /// does. A `run` older than [`crate::identity::RUN_MIN_CLIENT_VERSION`] never hands off and leaves
 /// `NICELY_HANDOFF` in its command's environment, where a wrapper would take it for its own: such
 /// a binary gets no marker.
-pub fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
+fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     let min = crate::identity::parse_version(crate::identity::RUN_MIN_CLIENT_VERSION)
         .expect("RUN_MIN_CLIENT_VERSION must be valid semver");
     let strips = crate::identity::parse_version(&id.version).is_some_and(|v| v >= min);
     hand_to(id, strips.then(|| handoff_marker(id)))
+}
+
+/// Hands a top-level `nicely run` to the running server's own binary when that binary differs
+/// from this one. With a memory flag set and a server too old to book memory, returns
+/// [`EXIT_SERVER_TOO_OLD`] instead. `None` means this process serves the request itself.
+pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static str>) -> Option<i32> {
+    if let Some(id) = crate::identity::live(sock)
+        && crate::identity::newer(&crate::identity::current_version(), &id.version)
+        && let Some(req) = incompatible_flag(
+            mem_flag.map(|flag| MinServerVersion {
+                flag,
+                version: RUN_MEM_MIN_VERSION,
+            }),
+            &id.version,
+        )
+    {
+        let skew = skew_message(id.pid, &id.version, req.flag, req.version, true);
+        eprintln!("{skew}");
+        return Some(EXIT_SERVER_TOO_OLD);
+    }
+    server_to_hand_to(sock, handed).map(|id| exec_server_binary_for_run(&id))
 }
 
 /// Runs the current request using the server's binary, with `NICELY_HANDOFF` set to the server's

@@ -197,6 +197,9 @@ fn done_immediately_revokes_owner_eligibility_and_pid1_is_matched_by_prockey() {
             eof: false,
             grant_sent: true,
             taker_armed: None,
+            mem_fixed_mb: 0,
+            mem_per_worker_mb: 0,
+            task: String::new(),
         },
     );
     // PID 1 with matching start_time is found!

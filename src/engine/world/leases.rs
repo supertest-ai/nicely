@@ -1,9 +1,239 @@
-//! Lease closure, ownership transfer, and release of CPU reservations.
+//! Lease state, lease closure, ownership transfer, and the release of CPU and memory reservations.
 use super::*;
 
+/// Implicit (non-FIFO) token slot of an active lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImplicitSlot {
+    SelfHeld,
+    LentTo(LeaseId),
+}
+
+/// Lifecycle phase of a lease connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeasePhase {
+    Waiting,
+    /// `MakeFifo` is in flight. Capacity is already committed.
+    Opening {
+        op: OpId,
+        target_tokens: usize,
+    },
+    /// `MakeFifo` succeeded. The initial `PutTokens` is in flight before `Send(GRANT)`.
+    SetupPut {
+        op: OpId,
+        target_tokens: usize,
+    },
+    /// `GRANT` has been sent. The lease is live.
+    Active,
+    /// The lease is closing. The lease waits on any required terminal ops before releasing its
+    /// charge.
+    Closing(ClosingState),
+}
+
+/// Tracks what a closing lease still awaits before the lease releases its charge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosingState {
+    pub awaiting_make_fifo: Option<OpId>,
+    pub awaiting_puts: BTreeSet<OpId>,
+    pub awaiting_remove_fifo: Option<OpId>,
+    pub awaiting_kill: Option<OpId>,
+    pub awaiting_eof: bool,
+    /// Tokens from late or closing puts that settled into this FIFO's teardown ledger. These tokens
+    /// return once, on `FifoRemoved`.
+    pub teardown_tokens: Vec<(TokenSource, usize)>,
+    /// True while this closing child still holds a slot from its owner. The slot is the owner's
+    /// implicit slot, an implicit slot funded by an explicit token, or a task slot. The child holds
+    /// the slot until teardown settles. Teardown settles once `FifoRemoved` and `KillDone` arrive.
+    pub holds_own_implicit: bool,
+}
+
+impl ClosingState {
+    pub fn is_settled(&self) -> bool {
+        self.awaiting_make_fifo.is_none()
+            && self.awaiting_puts.is_empty()
+            && self.awaiting_remove_fifo.is_none()
+            && self.awaiting_kill.is_none()
+            && !self.awaiting_eof
+    }
+}
+
+/// Backing source for an in-flight `PutTokens` operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TokenSource {
+    /// Backed by a live owner's grant. The source moves to the next owner up if an intermediate
+    /// owner closes. The source becomes `PoolRoot` if the target is promoted to a root lease.
+    BorrowedFrom(OwnerId),
+    /// Backed by a root lease's own pool charge, or by pool capacity directly.
+    PoolRoot(LeaseId),
+}
+
+/// Purpose of an in-flight `TakeTokens` operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TakePurpose {
+    ReclaimToPool,
+    RestoreToOwner,
+    TransferToChild { child: LeaseId },
+    FundChildImplicit { child: LeaseId },
+}
+
+/// Carried state for a lease connection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LeaseState {
+    pub id: LeaseId,
+    pub conn: ConnId,
+    pub seq: u64,
+    pub want: usize,
+    pub class: PriorityClass,
+    pub arrival_mono_ms: u64,
+    pub arrival_wall_ms: u64,
+    pub peer: Option<ProcKey>,
+    /// The connection's kernel-verified uid. A lease nests only under work of the same user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<UserId>,
+    pub pgid: Option<i32>,
+    pub leader_start_time: Option<u64>,
+    pub phase: LeasePhase,
+    /// `None` means a root lease charged directly to the pool. `Some(owner)` means a nested child
+    /// lease.
+    pub owner: Option<OwnerId>,
+    pub implicit: ImplicitSlot,
+    /// Explicit tokens confirmed delivered into this lease's FIFO via `TokensPut` and not yet
+    /// removed via `TokensTaken`.
+    pub issued_explicit: usize,
+    /// Delivered explicit tokens currently held in child leases' FIFOs.
+    pub lent_bytes: BTreeMap<LeaseId, usize>,
+    /// Children whose implicit slot was funded by a real byte taken from this lease's FIFO.
+    pub lent_implicit_from_explicit: BTreeSet<LeaseId>,
+    /// Stable owner-local FIFO queue for nested requests waiting on this lease.
+    pub local_queue: VecDeque<LeaseId>,
+    /// Pool charge (millicores) committed to this lease as a root. The charge is 0 while this lease
+    /// borrows from an owner.
+    pub root_charge_mc: u64,
+    pub done: bool,
+    pub cancelled: bool,
+    pub eof: bool,
+    pub grant_sent: bool,
+    pub taker_armed: Option<OpId>,
+    /// Fixed memory (MB) a root lease books while it holds tokens (`nicely run --mem`).
+    #[serde(default)]
+    pub mem_fixed_mb: usize,
+    /// Memory (MB) a root lease books per token it holds (`nicely run --mem-per-worker`). The
+    /// lease's implicit slot counts as one token here.
+    #[serde(default)]
+    pub mem_per_worker_mb: usize,
+    /// The lease's label (`task=` on `REQ`), shown in `top` and the event record.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task: String,
+}
+
+impl LeaseState {
+    /// A lease that has just asked, waiting for its first token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arrived(
+        id: LeaseId,
+        conn: ConnId,
+        seq: u64,
+        user: Option<UserId>,
+        owner: Option<OwnerId>,
+        obs: &crate::engine::wire::ReqObservation,
+        arrival_mono_ms: u64,
+        arrival_wall_ms: u64,
+    ) -> Self {
+        Self {
+            id,
+            conn,
+            seq,
+            want: obs.want,
+            class: obs.class,
+            arrival_mono_ms,
+            arrival_wall_ms,
+            peer: obs.peer,
+            user,
+            pgid: None,
+            leader_start_time: None,
+            phase: LeasePhase::Waiting,
+            owner,
+            implicit: ImplicitSlot::SelfHeld,
+            issued_explicit: 0,
+            lent_bytes: BTreeMap::new(),
+            lent_implicit_from_explicit: BTreeSet::new(),
+            local_queue: VecDeque::new(),
+            root_charge_mc: 0,
+            done: false,
+            cancelled: false,
+            eof: false,
+            grant_sent: false,
+            taker_armed: None,
+            // The root lease books a nested lease's memory. A nested lease promoted to root later
+            // was never admitted against memory. The promoted lease therefore books none.
+            mem_fixed_mb: if owner.is_none() { obs.mem_fixed_mb } else { 0 },
+            mem_per_worker_mb: if owner.is_none() {
+                obs.mem_per_worker_mb
+            } else {
+                0
+            },
+            task: obs.task.clone(),
+        }
+    }
+
+    /// Host memory (MB) this lease books at `tokens` pool tokens. The booking is
+    /// `mem + mem_per_worker × tokens` while the lease holds tokens. A lease holding no tokens
+    /// books nothing.
+    pub fn mem_at(&self, tokens: usize) -> usize {
+        if tokens == 0 {
+            return 0;
+        }
+        self.mem_fixed_mb
+            .saturating_add(tokens.saturating_mul(self.mem_per_worker_mb))
+    }
+
+    /// Host memory (MB) this lease books now, at the tokens charged to this lease as a root.
+    pub fn reserved_mem_mb(&self) -> usize {
+        self.mem_at((self.root_charge_mc / 1000) as usize)
+    }
+
+    /// How many more tokens this lease can book in `free_mem` MB, on top of the `held` tokens this
+    /// lease has. The answer is `usize::MAX` when memory doesn't limit this lease.
+    pub fn tokens_fitting_mem(&self, held: usize, free_mem: usize) -> usize {
+        // The most this lease could book in all is the free memory plus what this lease books now.
+        let room = free_mem.saturating_add(self.mem_at(held));
+        match self.mem_per_worker_mb {
+            0 if self.mem_fixed_mb <= room => usize::MAX,
+            0 => 0,
+            pw => room
+                .checked_sub(self.mem_fixed_mb)
+                .map_or(0, |r| (r / pw).saturating_sub(held)),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.phase, LeasePhase::Active)
+    }
+
+    pub fn is_closing(&self) -> bool {
+        matches!(self.phase, LeasePhase::Closing(_))
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.phase, LeasePhase::Waiting)
+    }
+
+    pub fn is_eligible_owner(&self) -> bool {
+        self.is_active() && !self.done && !self.cancelled
+    }
+
+    /// Total tokens physically held by this lease itself (1 implicit + delivered explicit bytes).
+    pub fn held_tokens(&self) -> usize {
+        if self.is_waiting() || self.is_closing() {
+            0
+        } else {
+            1 + self.issued_explicit
+        }
+    }
+}
+
 impl WorldState {
-    /// How many wait for the pool, and the longest wait (ms): waiting tasks and root leases (a
-    /// nested lease waits on its owner, not the pool).
+    /// The count of waiting tasks and root leases, and the longest wait among them in ms. These
+    /// are the requests that wait for the pool. A nested lease waits on its owner instead.
     pub fn queued_demand(&self) -> (usize, u64) {
         let tasks = self.tasks.values().filter(|t| t.grant.is_none());
         let leases = self
@@ -15,6 +245,11 @@ impl WorldState {
             .fold((0, 0), |(n, oldest), a| {
                 (n + 1, oldest.max(self.now_mono_ms.saturating_sub(a)))
             })
+    }
+
+    /// Host memory (MB) booked by `nicely run` leases.
+    pub fn lease_mem_mb(&self) -> usize {
+        self.leases.values().map(LeaseState::reserved_mem_mb).sum()
     }
 
     /// Initiates closing a lease following ADR §3's mutually exclusive splicing, root promotion,
@@ -483,6 +718,11 @@ impl WorldState {
             Some(LeasePhase::Closing(cs)) if cs.is_settled()
         );
         if ready {
+            let booked = self
+                .leases
+                .get(&lease)
+                .map_or(0, LeaseState::reserved_mem_mb);
+            self.record_released_mem(booked);
             if let Some(closed) = self.leases.remove(&lease)
                 && let LeasePhase::Closing(cs) = closed.phase
             {

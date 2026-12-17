@@ -325,6 +325,15 @@ grants whole worker counts (`{cpus}`):
 Leaf tasks (`nicely [flags] -- CMD`) and top-level jobserver leases (`nicely run -n N -- CMD`) share
 one unified priority queue and one conserved millicore pool.
 
+A top-level lease declared with `--mem` and `--mem-per-worker` also books host memory. The lease
+books from the same budget as leaf tasks. A lease holding `n` tokens books
+`mem + mem-per-worker × n`. Admission gives a lease only as many tokens as both CPUs and memory
+allow. Growth adds a token only when that token's memory fits the free budget and the OS's
+available memory. Under EASY, the token's memory must also fit what the head's reservation leaves.
+The memory-pressure backstop stops lease growth as the backstop stops any new grant. CPU demand
+still drives reclaim. A reclaimed token releases its memory. The server does not take tokens back
+from a lease to free memory. A task that needs that memory waits until the lease shrinks or ends.
+
 | Mode | Recommended for | Behavior |
 |---|---|---|
 | `--sched group` | **Default** (recommended for multi-agent / multi-run machines) | Priority classes + oldest run first + arrival order within a run + EASY backfilling + learned width caps. |
@@ -369,11 +378,15 @@ In all three scheduling modes (`fifo`, `easy`, and `group`), a head entry blocks
 (stopping FIFO admission, holding an EASY/group reservation, or disabling backfill and lease growth)
 only when waiting for running `nicely` work to end could actually make the head fit:
 
-- For host memory, the server computes the drained ceiling `min(mem_budget, mem_avail + releasable)`,
-  where `releasable` is the conservative upper bound on host memory held by running, cancelling, and
-  recently exited (not yet resampled) `nicely` tasks (`max(grant, sampled RSS, reported peak) + host
-  container memory`). CPU and container VM memory are checked at their drained ceilings (`pool` and
-  `0` reserved container memory) as well.
+- For host memory, the server computes the drained ceiling
+  `min(mem_budget − lease bookings, mem_avail + releasable)`. `releasable` is the conservative
+  upper bound on host memory that running, cancelling, and recently exited `nicely` tasks hold. A
+  recently exited task is one the server has not sampled since the task exited. Each task counts
+  `max(grant, sampled RSS, reported peak) + host container memory`. A `nicely run` lease has no
+  expected end. The memory a lease books therefore stays booked. Work that fits now passes a head
+  that waits on lease-held memory. That head can wait for the lease's whole life.
+- The server also checks CPU and container VM memory at their drained ceilings. The drained CPU
+  ceiling is the whole `pool`. The drained container VM reservation is `0`.
 - If the head still cannot fit even at those drained ceilings—for example, outside processes hold
   enough RAM that `mem_avail + releasable` stays below the head's minimum—it does **not** block the
   queue or reclaim/cap leases. Tasks behind it that fit now are admitted under the normal policy,
@@ -418,7 +431,8 @@ must neither starve forever nor silently block the whole queue from the moment i
     request immediately (`ERR unavailable <message>`) and the wrapper exits `69` (`EX_UNAVAILABLE`)
     with a message naming what was asked and the ceiling.
   - If it exceeds the 75% budget but **fits under the ceiling**, it runs alone as above.
-  - macOS and uncapped Linux hosts always run alone and never refuse.
+  - macOS and uncapped Linux hosts always run an oversize task alone and never refuse that task.
+    A `nicely run` lease whose first token's memory exceeds the budget still exits `69` on any host.
 - **Version skew:** The extra `GRANT` fields (`alone`, `asked_client_mb`, `mem_ceiling_mb`) are
   additive `key=value` tokens that older wrappers ignore. If an older wrapper receives
   `ERR unavailable <message>` from a newer server, it hits its existing refusal path (prints
@@ -526,13 +540,18 @@ test calling `cargo build` via `nicely run`):
   container memory leaves its children's container memory unmetered. Client memory (`--mem`,
   `--mem-per-worker`) is metered against the parent's client grant only.
 - **Nested `nicely run`:** Inside a live governed task, `nicely run -n N` creates a private
-  jobserver FIFO capped at `min(N, NICELY_CPUS)` without contacting the server.
+  jobserver FIFO capped at `min(N, NICELY_CPUS)` without contacting the server. That nested
+  `nicely run` ignores its `--mem` and `--mem-per-worker`. The task's grant already holds that
+  memory.
 - **Server-tracked nested leases:** A `nicely run` inside another `nicely run` lease (or a legacy
   client) is tracked by the server's token-ownership tree using `(pid, start_time)` process keys so
   the child immediately borrows the parent's implicit slot (1 token, zero extra pool charge) and can
   transfer spare explicit tokens from the parent's FIFO without deadlocking even on a 1-core pool.
   A parent must belong to the same user (the connections' `SO_PEERCRED` uid): a `nicely run`
-  under another user's task or lease is a top-level lease of its own.
+  under another user's task or lease is a top-level lease of its own. A nested lease books no memory
+  of its own. The root's `--mem`/`--mem-per-worker` covers the nested lease. A nested lease that
+  outlives its parent is promoted to a root and still books nothing. The budget then under-counts
+  while that lease runs. That case is rare.
 
 ## 6. The pure-step engine and offline replay
 

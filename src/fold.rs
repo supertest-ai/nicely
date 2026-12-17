@@ -887,6 +887,7 @@ mod tests {
             mem_backstop: false,
             running: 1,
             queued,
+            leases: vec![],
         }
     }
 
