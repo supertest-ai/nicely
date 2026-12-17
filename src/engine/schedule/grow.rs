@@ -55,11 +55,13 @@ pub(super) fn plan_grow(
         if grow_tokens == 0 {
             break;
         }
-        if beyond_share
-            && active_roots
-                .iter()
-                .any(|&(_, _, lid)| w.subtree_tokens(lid) < targets.get(&lid).copied().unwrap_or(0))
-        {
+        // A lease whose next token's memory doesn't fit can't use its share of CPUs.
+        let short = |lid: LeaseId| {
+            let cur = w.subtree_tokens(lid);
+            cur < targets.get(&lid).copied().unwrap_or(0)
+                && w.leases[&lid].tokens_fitting_mem(cur, grow_mem) > 0
+        };
+        if beyond_share && active_roots.iter().any(|&(_, _, lid)| short(lid)) {
             break;
         }
         for &(_, _, lid) in &active_roots {

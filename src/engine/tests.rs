@@ -3908,6 +3908,33 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
 }
 
 #[test]
+fn a_lease_held_back_by_memory_leaves_the_idle_cpus_to_other_leases() {
+    let mut cfg = EngineConfig::new(16, 10_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    // Lease 1 asks for 16 tokens, but only 2 tokens' memory fits. Lease 2 books no memory.
+    for (i, mem_pw) in [(1, 4_000), (2, 0)] {
+        let peer = ProcKey {
+            pid: 500 + i,
+            start_time: 1,
+        };
+        let frame = req_frame_mem(16, peer, 0, mem_pw);
+        let e = request(&mut s, &mut seq, ConnId(i as u64), Some(peer), frame);
+        drive_fifo_effects(&mut s, &mut seq, e);
+    }
+    let e = sample_mem(&mut s, &mut seq, 10_000, false, vec![]);
+    drive_fifo_effects(&mut s, &mut seq, e);
+    let tokens = |l| s.world.subtree_tokens(LeaseId(l));
+    assert_eq!(
+        (tokens(1), tokens(2)),
+        (2, 14),
+        "lease 2 takes the CPUs lease 1 can't use"
+    );
+    s.world.check_invariants().unwrap();
+}
+
+#[test]
 fn unhelpable_head_with_small_running_task_still_admits_tasks_behind_it() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         let mut cfg = EngineConfig::new(8, 12_000);

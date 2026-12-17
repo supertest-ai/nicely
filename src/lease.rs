@@ -141,7 +141,9 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
         }
     }
 
-    // The running server's own binary takes every request the server serves.
+    // With a memory flag set, a server too old to book memory refuses this run with exit 76.
+    // Otherwise, when the running server's binary differs from this binary, this process execs the
+    // server's binary with the same request.
     if let Some(rc) = wrapper::route_run(&sock_path(), handed.as_deref(), options.mem_flag()) {
         return rc;
     }

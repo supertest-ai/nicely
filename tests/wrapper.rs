@@ -614,9 +614,10 @@ fn a_task_over_its_memory_grant_is_killed_reported_and_fails() {
             "{row}: {err}"
         );
         if row.starts_with("watchdog") {
-            // The wrapper told the server the peak the wrapper saw. A killed task's peak reached at
-            // least the cap. A cgroup's `memory.max` stops the peak at exactly the cap. The server
-            // logs the report once the server has read the report, maybe after the wrapper exits.
+            // The wrapper reports `peak.max(cap)` to the server. The sampler kills the task before
+            // the sampler records that sample's peak. The reported peak can therefore equal the
+            // cap. The server writes the oom event when the report arrives. That can happen after
+            // the wrapper exits.
             let oom = until("an oom event in the server's log", || {
                 e.read("server.jsonl")
                     .lines()

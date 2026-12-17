@@ -364,16 +364,17 @@ fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
 /// Decides who serves a top-level `nicely run` before this process speaks to the server on
 /// `sock`. A server gets the request refused with [`EXIT_SERVER_TOO_OLD`] when the server is older
 /// than this binary and older than the minimum version for `mem_flag`. The refusal holds even when
-/// that server runs this binary's path. An upgrade in place leaves such a server running. A server
-/// of this binary's own version has this binary's features. This check therefore lets that server
-/// serve the request. Otherwise [`exec_server_binary_for_run`] hands the request to another
+/// that server runs this binary's path. An upgrade in place replaces the binary at that path but
+/// leaves the old server running. That old server would serve the request without booking its
+/// memory. A server of this binary's own version books memory as this binary does. This check
+/// never refuses that server. Otherwise [`exec_server_binary_for_run`] hands the request to another
 /// server's binary when one serves `sock`. `None` means this process serves the request itself.
 /// `nicely run` never retires a server. A `nicely run` therefore never waits for an older server
 /// to exit.
 pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static str>) -> Option<i32> {
     if let Some(id) = crate::identity::live(sock)
         && crate::identity::newer(&crate::identity::current_version(), &id.version)
-        && let Some(req) = run_too_old(&id, mem_flag)
+        && let Some(req) = server_too_old_for_run(&id, mem_flag)
     {
         let skew = skew_message(id.pid, &id.version, req.flag, req.version, true);
         eprintln!("{skew}");
@@ -382,7 +383,7 @@ pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static st
     server_to_hand_to(sock, handed).map(|id| exec_server_binary_for_run(&id))
 }
 
-fn run_too_old(
+fn server_too_old_for_run(
     id: &crate::identity::Identity,
     mem_flag: Option<&'static str>,
 ) -> Option<MinServerVersion> {
