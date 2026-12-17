@@ -402,7 +402,7 @@ Key behavioral details:
 - **Watching it:** A top-level lease holding tokens is one row in `nicely top`'s Running pane. The
   row's task is `<task> [run]`. The row's CPUs are the tokens the lease holds now. The lease
   also appears in `nicely status --json` (`leases`) and in each `sample` event record (`leases`).
-  Successive samples keep how the lease grew and shrank.
+  Comparing successive `sample` records shows how the lease grew and shrank.
 - **Inside a live governed task:** If `NICELY_PARENT` points to a live enclosing task wrapper,
   `nicely run` creates a private jobserver FIFO pre-filled with `min(N, NICELY_CPUS) - 1` explicit
   tokens (the task's implicit slot makes `min(N, NICELY_CPUS)` total) and runs in the task's process

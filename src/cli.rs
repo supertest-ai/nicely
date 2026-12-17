@@ -66,7 +66,8 @@ pub(crate) struct ReplayOptions {
 pub(crate) struct RunOptions {
     #[arg(short = 'n')]
     pub n: Option<usize>,
-    /// Fixed memory the lease books while it runs. The flag works like the task wrapper's `--mem`.
+    /// Fixed memory the server books for this lease while it runs. The flag works like the task
+    /// wrapper's `--mem`.
     #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| crate::wrapper::size_mb(v).ok_or("expected a memory size"))]
     pub mem_fixed: Option<usize>,
     /// Memory each token books. The implicit slot books this memory too. The implicit slot is the
