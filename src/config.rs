@@ -371,8 +371,8 @@ pub const SERVE_ARGS_SOURCE_ENV: &str = "NICELY_SERVE_ARGS_SOURCE";
 pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let keep = |k: &str| {
         // The docker CLI's connection settings by name: never DOCKER_PASSWORD-style secrets.
-        // SSH_AUTH_SOCK is a socket path that `ssh://` docker hosts need. Proxy variables are
-        // left out because they can carry a user and password.
+        // SSH_AUTH_SOCK and proxy variables are left out on purpose: the first gives access to
+        // the user's ssh agent, and the others can carry a user and password.
         [
             "PATH",
             "HOME",
@@ -381,7 +381,6 @@ pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
             "TMPDIR",
             "LANG",
             "TZ",
-            "SSH_AUTH_SOCK",
             "DOCKER_HOST",
             "DOCKER_CONTEXT",
             "DOCKER_CONFIG",
