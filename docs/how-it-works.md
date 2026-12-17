@@ -626,7 +626,9 @@ A supervisor restart or an upgrade replaces the server. What survives so far:
   before.
 - **Not yet preserved:** grants of tasks already running (their bookings and completion records),
   and `nicely run` jobserver leases (`REQ` tokens, [#169](https://github.com/supertest-ai/nicely/issues/169)). A restart while tasks run can still over-admit
-  until they finish; restart at an idle gap.
+  until they finish; restart at an idle gap. To upgrade a supervised server,
+  [`nicely retire --when-idle`](reference.md#nicely-retire---when-idle) waits for that gap: the
+  server leaves on the event that makes it idle.
 
 ## 7. Known limits and tradeoffs
 

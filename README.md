@@ -191,10 +191,13 @@ flag the supervised server predates, the wrapper refuses to run it and exits
 `nicely ensure` ever starts a server: a wrapper that finds none waits up to 30 s for the supervisor
 to bring it back, then runs ungoverned. At start, `serve --supervised` takes over from an idle
 server a wrapper or `nicely ensure` started; if that server is busy it exits 75, and the
-supervisor's restart tries again. Upgrade or restart the unit only at an idle gap (or after
-draining work): grants are not preserved across a restart, so restarting while heavy tasks are
-running leaves the new server with an empty grant table and risks temporary memory over-admission
-until those in-flight tasks finish. In-flight tasks still finish with their own exit code and write
+supervisor's restart tries again. To move the server to a newly installed binary, run
+`nicely retire --when-idle`: it returns at once, and the server keeps governing until it is idle,
+then exits for the supervisor to start the new binary (see
+[`nicely retire`](docs/reference.md#nicely-retire---when-idle)). Restart the unit itself only at an
+idle gap (or after draining work): grants are not preserved across a restart, so restarting while
+heavy tasks are running leaves the new server with an empty grant table and risks temporary memory
+over-admission until those in-flight tasks finish. In-flight tasks still finish with their own exit code and write
 their local history, but lose their completion record in `events-*.jsonl` because their socket to
 the old server closed. A task still queued asks the replacement server (up to 3 times) and keeps
 its place: it sends its original arrival, so the new server queues it ahead of tasks that arrived
