@@ -896,9 +896,9 @@ pub(super) fn plan_easy_walk(
             }
         }
 
-        // Grow after queue walk is capped by the minimum remaining unused CPUs and memory across
-        // both guards (so a running lease never grows into what's reserved for the head — 39-3 /
-        // 39-17 / 39-18!).
+        // Lease growth after the queue walk is capped by the fewest unused CPUs and the least
+        // unused memory at either guard. A running lease therefore never grows into what the head
+        // has reserved. Scenarios 39-3, 39-17 and 39-18 cover this cap.
         *grow_cap = Some(grow::unused(&guards));
         return;
     }

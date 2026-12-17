@@ -3771,8 +3771,8 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
 
-    // The task ends under memory pressure: the backstop grants no more memory. The event record
-    // keeps what the lease holds.
+    // The task ends under memory pressure. The memory-pressure backstop then grants no more
+    // memory. The event record keeps what the lease holds.
     let e = sample_mem(&mut s, &mut seq, 10_000, true, vec![]);
     let recorded = e.iter().find_map(|ef| match ef {
         Effect::Record { record } => match record.as_ref() {
@@ -3795,13 +3795,13 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!(tokens(&s), 2, "no growth under memory pressure");
 
-    // Pressure clears: the memory fits, and the lease grows to its 4 tokens.
+    // Pressure clears. The memory now fits. The lease grows to its 4 tokens.
     let e = sample_mem(&mut s, &mut seq, 10_000, false, vec![]);
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!((tokens(&s), booked(&s)), (4, 9_000));
     assert_eq!(s.world.reserved_mem_mb(), 9_000);
 
-    // A 6-CPU task needs tokens back: the reclaimed ones release their memory.
+    // A 6-CPU task needs tokens back. The reclaimed tokens release their memory.
     let e = request(
         &mut s,
         &mut seq,
@@ -3823,7 +3823,8 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
         WireKind::TokensTaken { op, lease, n: max },
     );
     assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
-    // Until the next sample shows it, the memory released counts as coming back.
+    // Until the next sample shows the released memory, the server counts that memory as coming
+    // back.
     assert_eq!(s.world.releasable_host_mem_mb() - releasable, 4_000);
     assert_eq!(granted_conns(&e), vec![ConnId(3)]);
     s.world.check_invariants().unwrap();
@@ -3874,7 +3875,7 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
             vec![ConnId(3)],
             "{sched:?}: a task that fits now waits behind a head only the lease's end can help"
         );
-        // The head neither runs nor is refused. The head waits until the lease ends, and its
+        // The head neither runs nor is refused. The head waits until the lease ends. The head's
         // blocked reason names the lease's memory.
         let head = |s: &EngineState| {
             let t = s.world.tasks.values().find(|t| t.conn == ConnId(2));

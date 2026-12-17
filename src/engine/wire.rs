@@ -267,8 +267,9 @@ pub struct ReqObservation {
 }
 
 impl ReqObservation {
-    /// A request as the socket edge saw it: `ancestry` is its peer's pgid, ancestors and
-    /// process-group leader's parent. Its memory and label come from the `REQ` line's keys.
+    /// A request as the socket edge saw the request. `ancestry` holds the requesting peer's pgid,
+    /// the peer's ancestors and the parent of the peer's process-group leader. The request's memory
+    /// and label come from the `REQ` line's keys.
     pub fn new(
         want: usize,
         class: PriorityClass,
@@ -289,7 +290,8 @@ impl ReqObservation {
         }
     }
 
-    /// With the additive keys of its `REQ` line: `mem=`, `mem_pw=` and `task=`.
+    /// Adds the request's memory and label from the `REQ` line's additive keys. Those keys are
+    /// `mem=`, `mem_pw=` and `task=`.
     fn with_keys(mut self, fields: &[&str]) -> Self {
         for (k, v) in fields.iter().filter_map(|f| f.split_once('=')) {
             match k {
@@ -947,7 +949,8 @@ mod tests {
             granted,
             "later fields are additive"
         );
-        // A lease's memory and label; an older `nicely run` sends none, and books none.
+        // A new `nicely run` sends the lease's memory and label. An older `nicely run` sends
+        // neither. A lease from an older `nicely run` books no memory.
         let mut booked = dummy_obs(3, PriorityClass::Gate);
         (booked.mem_fixed_mb, booked.mem_per_worker_mb) = (1550, 900);
         booked.task = "web:e2e run".into();

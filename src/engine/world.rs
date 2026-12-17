@@ -881,7 +881,7 @@ impl WorldState {
 
     /// The most free host memory (MB) available for admission if every running and cancelling
     /// nicely task ended and released what the task holds. A `nicely run` lease has no expected
-    /// end, so the memory a lease books stays booked.
+    /// end. The memory a lease books therefore stays booked.
     ///
     /// When all tasks finish, `reserved_mem_mb()` drops to the leases' bookings. OS `mem_avail_mb`
     /// rises by at most `releasable_host_mem_mb()`.

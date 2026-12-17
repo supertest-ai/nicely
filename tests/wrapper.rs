@@ -1707,7 +1707,8 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
             "--",
             "sh",
             "-c",
-            // Inside a task, memory flags are accepted and change nothing: the task booked it.
+            // Inside a task, `nicely run` accepts memory flags. The flags change nothing because
+            // the task already booked its memory.
             r#""$1" run -n 2 -- python3 "$2" && "$1" run -n 8 --mem-per-worker 900M -- python3 "$2""#,
             "sh",
             NICELY,
@@ -3364,8 +3365,8 @@ fn real_server_with_ceiling_refuses_above_ceiling_and_runs_alone_between_budget_
     );
 
     // A task asking 2500 MB exceeds the 2000 MB ceiling. A lease whose first token asks 1800 MB
-    // exceeds the 1500 MB budget, and a lease never runs alone. Each is refused with exit 69, and
-    // the refusal names the memory asked and the limit.
+    // exceeds the 1500 MB budget. A lease never runs alone. Each request is refused with exit 69.
+    // Each refusal names the memory asked and the limit.
     let rows: [(&[&str], &str, &str); 2] = [
         (
             &["--cpus", "1", "--mem", "2500M", "--", "true"],
