@@ -361,30 +361,25 @@ fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     hand_to(id, strips.then(|| handoff_marker(id)))
 }
 
-/// Hands a `nicely run` to the server's binary, as [`exec_server_binary_for_run`] does, unless that
-/// server predates `mem_flag` (the memory flag it was given): then it exits
-/// [`EXIT_SERVER_TOO_OLD`] rather than run the command with its memory unbooked. `nicely run`
-/// never retires a server, so `nicely run` has no older server to wait out.
-pub fn hand_off_run(id: &crate::identity::Identity, mem_flag: Option<&'static str>) -> i32 {
-    if let Some(req) = run_too_old(id, mem_flag) {
-        eprintln!(
-            "{}",
-            skew_message(id.pid, &id.version, req.flag, req.version, true)
-        );
-        return EXIT_SERVER_TOO_OLD;
+/// Hands a top-level `nicely run` to the running server's own binary when that binary differs
+/// from this one. With a memory flag set and a server too old to book memory, returns
+/// [`EXIT_SERVER_TOO_OLD`] instead. `None` means this process serves the request itself.
+pub fn route_run(sock: &Path, handed: Option<&str>, mem_flag: Option<&'static str>) -> Option<i32> {
+    if let Some(id) = crate::identity::live(sock)
+        && crate::identity::newer(&crate::identity::current_version(), &id.version)
+        && let Some(req) = incompatible_flag(
+            mem_flag.map(|flag| MinServerVersion {
+                flag,
+                version: RUN_MEM_MIN_VERSION,
+            }),
+            &id.version,
+        )
+    {
+        let skew = skew_message(id.pid, &id.version, req.flag, req.version, true);
+        eprintln!("{skew}");
+        return Some(EXIT_SERVER_TOO_OLD);
     }
-    exec_server_binary_for_run(id)
-}
-
-fn run_too_old(
-    id: &crate::identity::Identity,
-    mem_flag: Option<&'static str>,
-) -> Option<MinServerVersion> {
-    let required = mem_flag.map(|flag| MinServerVersion {
-        flag,
-        version: RUN_MEM_MIN_VERSION,
-    });
-    incompatible_flag(required, &id.version)
+    server_to_hand_to(sock, handed).map(|id| exec_server_binary_for_run(&id))
 }
 
 /// Runs the current request using the server's binary, with `NICELY_HANDOFF` set to the server's

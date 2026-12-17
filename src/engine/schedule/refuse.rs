@@ -4,10 +4,10 @@ use crate::engine::types::QueueId;
 use crate::engine::world::WorldState;
 use crate::pool::PolicyBounds;
 
-/// The reason `q` can never run on this host, or `None`. A task can never run when its lowest
-/// booking exceeds the host's hard memory ceiling, because the kernel would OOM-kill it even
-/// running alone. A lease can never run when its first token's memory exceeds the memory budget,
-/// because a lease never runs alone.
+/// Returns the reason `q` can never run on this host, or `None`. A task can never run when its
+/// lowest booking exceeds the host's hard memory ceiling. The kernel would OOM-kill that task even
+/// running alone. A lease can never run when its first token's memory exceeds the memory budget.
+/// A lease never runs alone.
 pub(super) fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Option<String> {
     match q {
         QueueId::Task(tid) => {

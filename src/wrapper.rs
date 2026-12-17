@@ -41,7 +41,7 @@
 mod handoff;
 mod slice;
 use handoff::hand_off;
-pub use handoff::{exec_server_binary, hand_off_run, other_server, server_to_hand_to};
+pub use handoff::{exec_server_binary, other_server, route_run, server_to_hand_to};
 pub(crate) use slice::{GATE_ARG, launch as launch_gate, reap_task_slice, sweep_stale_slices};
 
 use crate::pool::{self, Grant, Want};

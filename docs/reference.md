@@ -310,9 +310,10 @@ one-line error (exiting `76`) if the server speaks another protocol.
     [how-it-works](how-it-works.md#4-machine-backstops)). Older servers
     omit `cpus_competing`; read `cpus_outside` as a fallback.
   - `cores_busy_peak`: the host's highest busy-core reading since the server started.
-  - `leases` (new in schema 4): top-level `nicely run` leases holding tokens, oldest first, with the fields of the
-    `sample` event's `leases` ([analysis](analysis.md#event-record-kinds-events-yyyy-mmjsonl));
-    omitted when none and by older servers.
+  - `leases` (new in schema 4) lists the top-level `nicely run` leases holding tokens, oldest
+    first. Each entry has the fields of the `sample` event's `leases`
+    ([analysis](analysis.md#event-record-kinds-events-yyyy-mmjsonl)). `leases` is omitted when no
+    lease holds tokens. Older servers omit `leases` too.
   - `mem_budget_mb`, `mem_reserved_mb`, `mem_avail_mb`, `mem_ours_nonreclaimable_mb`,
     `mem_ceiling_cgroup`, `mem_ceiling_mb`,
     `container_budget_mb`, `container_reserved_mb`, `container_vm_mem_mb`, `daemon_anon_mb`,
@@ -369,15 +370,18 @@ both `--jobserver-fds=R,W` and `--jobserver-auth=fifo:<path>`, `MFLAGS` removed,
 |---|---|---|
 | `-n N` | Available CPUs | Maximum jobserver tokens requested (`>= 1`). |
 | `--mem SIZE` | `0` | Fixed memory the lease books while it holds tokens, in the task wrapper's size syntax (`450M`, `1.5G`, `1024K`, plain MB). |
-| `--mem-per-worker SIZE` | `0` | Memory each token books, the implicit slot included: a lease holding `n` tokens books `mem + mem-per-worker × n`. |
+| `--mem-per-worker SIZE` | `0` | Memory each token books. The implicit slot counts as a token. The implicit slot is the one job a jobserver client may run without holding a token. A lease holding `n` tokens books `mem + mem-per-worker × n`. |
 | `--class C` | `gate` | Priority class (`interactive`, `gate`, or `background`). Note that `nicely run` defaults to `gate`, whereas leaf task wrappers default to `background`. |
 
 Key behavioral details:
 
-- **Off:** `nicely run` honours `NICELY` and `config.toml` as task wrappers do. With governing off
-  it becomes `CMD` (same PID) with no `MAKEFLAGS`, `CARGO_MAKEFLAGS`, `MFLAGS` or `NICELY_GRANTED`
-  set, an outer jobserver's included, so a client falls back to its own fixed width; `-n` and the
-  memory flags are ignored, and no server is reached or started.
+- **Off:** Governing is on when `NICELY=1` is set or `config.toml` turns governing on. A top-level
+  `nicely run` follows that setting as task wrappers do. A `nicely run` inside a live task wrapper
+  still uses that task's jobserver, whatever `NICELY` says. With governing off, a top-level
+  `nicely run` becomes `CMD` with the same PID. `CMD` then sees none of `MAKEFLAGS`,
+  `CARGO_MAKEFLAGS`, `MFLAGS`, `NICELY_GRANTED`, `NICELY_TASK_ID` or `NICELY_CONTAINER_ARGS`. That
+  includes an outer jobserver's variables. A jobserver client then picks its own job count. `-n`
+  and the memory flags are ignored. No server is reached or started.
 - **Top-level:** If another `nicely` binary serves the socket, hands the request off to that
   server's executable, as task wrappers do (exits `70` if that binary fails verification).
   Otherwise connects to `nicely serve` (`REQ N CLASS proto=P`), enters the unified scheduling
@@ -385,31 +389,37 @@ Key behavioral details:
   runtime directory), sends the server its descriptor with `REQ` over `SCM_RIGHTS`, and unlinks it
   when `CMD` exits. The server keeps the token ledger and grows or reclaims idle tokens through
   that descriptor; it refuses, with `ERR`, a `REQ` whose descriptor is missing, isn't a FIFO, or
-  isn't owned by the caller. With no server listening, `nicely run` starts one as a task wrapper
-  does (a supervised server is waited for instead), and exits `70` only if none starts. A server refuses a `nicely run`
-  older than `0.11.0`, which neither hands off nor says its protocol; that client exits `70`.
+  isn't owned by the caller. With no server listening, `nicely run` starts a server as a task
+  wrapper does. A supervised server is waited for instead. `nicely run` exits `70` only if no server
+  starts. A server refuses a `nicely run` older than `0.11.0`, which neither hands off nor says its
+  protocol; that client exits `70`.
 - **Memory:** With `--mem` or `--mem-per-worker`, the lease books host memory the way a leaf task
-  does, against the same budget, OS available memory and memory-pressure backstop. It starts only
-  when `mem + mem-per-worker` fits, and grows by a token only when that token's memory fits too; a
-  token the server reclaims releases its memory. A lease whose `mem + mem-per-worker` exceeds the
-  server's memory budget is refused with exit `69` (a lease never runs alone); one whose first token
-  can't fit even with every task drained, because of memory outside `nicely` or held by other
-  leases, waits without blocking the queue. The lease's command learns how many jobs it may run
-  from the jobserver tokens alone. The memory is the server's bookkeeping. The memory is not a
-  limit on the command. A server older than `0.11.1` predates these flags. `nicely run` refuses
-  that server with exit `76` instead of handing off, because `nicely run` never replaces a running
-  server.
-- **Watching it:** A top-level lease holding tokens is one row in `nicely top`'s Running pane
-  (`<task> [run]`, CPUs = tokens held now), in `nicely status --json` (`leases`), and in each
-  `sample` event record (`leases`), so how it grew and shrank is kept.
+  does. The lease faces the same budget, OS available memory and memory-pressure backstop. The
+  lease starts only when `mem + mem-per-worker` fits. The lease grows by a token only when that
+  token's memory fits too. A token the server reclaims releases that token's memory.
+  - A lease whose `mem + mem-per-worker` exceeds the server's memory budget is refused with exit
+    `69`. A lease never runs alone. A lease's booking can therefore never exceed the memory budget.
+  - A lease whose first token fits the budget, but can't fit even with every task drained, waits
+    without blocking the queue. Memory outside `nicely`, or memory other leases hold, causes that
+    wait.
+  - The lease's command learns how many jobs it may run from the jobserver tokens alone. The
+    memory is the server's bookkeeping. The memory is not a limit on the command.
+  - A server older than `0.11.1` predates these flags. `nicely run` refuses that server with exit
+    `76` instead of handing off. The refusal also covers an older server still running from this
+    binary's own path after an upgrade in place.
+- **Watching it:** A top-level lease holding tokens is one row in `nicely top`'s Running pane. The
+  row's task is `<task> [run]`. The row's CPUs are the tokens the lease holds now. The lease
+  also appears in `nicely status --json` (`leases`) and in each `sample` event record (`leases`).
+  Comparing successive `sample` records shows how the lease grew and shrank.
 - **Inside a live governed task:** If `NICELY_PARENT` points to a live enclosing task wrapper,
   `nicely run` creates a private jobserver FIFO pre-filled with `min(N, NICELY_CPUS) - 1` explicit
   tokens (the task's implicit slot makes `min(N, NICELY_CPUS)` total) and runs in the task's process
-  group without contacting the server. It accepts `--mem` and `--mem-per-worker` and ignores them:
-  the enclosing task booked its memory. A parent is live only when its process start time matches
-  `NICELY_PARENT_START`. If `NICELY_PARENT` is stale or comes without `NICELY_PARENT_START` (a
-  wrapper older than 0.6.0), it logs a notice, clears
-  `NICELY_PARENT`/`NICELY_PARENT_START`, and asks the server instead.
+  group without contacting the server. `nicely run` accepts `--mem` and `--mem-per-worker` there
+  and ignores them. The enclosing task already booked that memory. A parent is live only when the
+  parent's process start time matches `NICELY_PARENT_START`. A wrapper older than 0.6.0 sets
+  `NICELY_PARENT` without `NICELY_PARENT_START`. If `NICELY_PARENT` is stale or comes without
+  `NICELY_PARENT_START`, `nicely run` logs a notice. `nicely run` then clears `NICELY_PARENT` and
+  `NICELY_PARENT_START` and asks the server instead.
 
 ## Sizing tasks: `nicely bench`
 
@@ -665,10 +675,10 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 | `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or read an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
-| `69` | Host has a hard memory ceiling (Linux cgroup `memory.max` above the server) smaller than the task's lowest-width booking (`EX_UNAVAILABLE`); running alone would OOM-kill for certain. Also a `nicely run` whose first token's memory exceeds the server's memory budget. |
+| `69` | One of two cases happened (`EX_UNAVAILABLE`). **(1)** A task's lowest-width booking exceeds the host's hard memory ceiling. On Linux, that ceiling is the `memory.max` of a cgroup that contains the server's cgroup. The kernel would OOM-kill that task even running alone. **(2)** A `nicely run`'s first token needs more memory than the server's memory budget. A lease never runs alone. A lease's booking can therefore never exceed the memory budget. |
 | `70` | Cannot reach server (`nicely status`, or a `nicely run` that couldn't start one), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
-| `76` | Running server is too old for a flag in this request and cannot safely be waited on or replaced (supervised server, pre-`0.2.0` server without `SHUTDOWN_IF_IDLE`, self-deadlocking nested call, or a `nicely run --mem`/`--mem-per-worker` meeting a server older than `0.11.1`), or `nicely top --once` saw a protocol mismatch. |
+| `76` | One of these cases happened. A supervised server is too old for a flag in this request. `nicely` never replaces a supervised server. A server older than `0.2.0` is too old for a flag in this request. A server that old has no `SHUTDOWN_IF_IDLE` to retire with. A nested call met a server too old for a flag in this request. Waiting for that server would deadlock. A `nicely run --mem` or `--mem-per-worker` met a server older than `0.11.1`. That server may still be running from this binary's own path after an upgrade in place. `nicely top --once` saw a protocol mismatch. |
 | `127` | Wrapped command could not be executed or spawned. |
 | `128 + sig` | Command terminated by signal `sig` (memory cap kills exit `137` if the command returned `0`, otherwise preserve its nonzero exit code; stopped-child teardowns exit `128 + stop_sig`: `149` `SIGTTIN`, `150` `SIGTTOU`, `147`/`145` `SIGSTOP`, `148`/`146` `SIGTSTP`). |
 

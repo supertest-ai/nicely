@@ -1,4 +1,5 @@
-//! `nicely run`: a command with a jobserver, from its enclosing task or as a lease on the server.
+//! `nicely run` runs a command with a jobserver. The jobserver comes from the enclosing task, or
+//! from a lease on the server.
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -17,8 +18,9 @@ use crate::{
     wrapper,
 };
 
-/// Validates whether `NICELY_PARENT` names a live enclosing task wrapper (non-blocking, safe
-/// against PID reuse via `NICELY_PARENT_START`; a parent without it is not trusted).
+/// Validates whether `NICELY_PARENT` names a live enclosing task wrapper. The check doesn't block.
+/// `NICELY_PARENT_START` makes the check safe against PID reuse. A parent without
+/// `NICELY_PARENT_START` is not trusted.
 fn parent_is_live(path: &Path, expected_start: Option<u64>) -> bool {
     let Some(parent_pid) = parent_socket_pid(path) else {
         return false;
@@ -52,7 +54,8 @@ fn attach_jobserver(c: &mut Command, path: &Path) -> io::Result<(File, File)> {
     c.env("MAKEFLAGS", &flags)
         .env("CARGO_MAKEFLAGS", &flags)
         .env_remove("MFLAGS");
-    // Clear FD_CLOEXEC only in the forked child before exec (race-free in multi-threaded callers).
+    // Clear FD_CLOEXEC only in the forked child, before exec. Clearing the flag there is race-free
+    // in multi-threaded callers.
     unsafe {
         c.pre_exec(move || {
             libc::fcntl(r_fd, libc::F_SETFD, 0);
@@ -63,10 +66,12 @@ fn attach_jobserver(c: &mut Command, path: &Path) -> io::Result<(File, File)> {
     Ok((r_file, w_file))
 }
 
-/// Runs `nicely run`'s command with a jobserver: the enclosing task's, or a lease from the server.
+/// Runs `nicely run`'s command with a jobserver. The jobserver is the enclosing task's, or a lease
+/// from the server.
 pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
     let (class, cmd) = (&options.class, &options.command);
-    // The hand-off markers are for this process alone, not for the command. (No threads yet.)
+    // The hand-off markers are for this process alone. The command must not see the hand-off
+    // markers. Changing the environment is safe here because this process has no threads yet.
     let handed = std::env::var_os("NICELY_HANDOFF").map(|v| v.to_string_lossy().into_owned());
     unsafe {
         std::env::remove_var("NICELY_HANDOFF");
@@ -106,7 +111,8 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
                     return 70;
                 }
             };
-            // Inside a live task: stay in the task's process group and leave signals to the kernel.
+            // A command inside a live task stays in the task's process group. This process forwards
+            // no signals to that command. The kernel delivers those signals itself.
             let mut child = match c.spawn() {
                 Ok(ch) => ch,
                 Err(e) => {
@@ -130,8 +136,8 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
         Ok(s) => s,
         Err(rc) => return rc,
     };
-    // The lease's FIFO is ours, in our own runtime directory: the server gets only its
-    // descriptor, and we unlink it (ADR 0002 §4).
+    // This process makes the lease's FIFO in this process's own runtime directory. The server gets
+    // only the FIFO's descriptor. This process unlinks the FIFO.
     let made = private_runtime_dir().and_then(|dir| {
         let path = dir.join(format!("r{}.fifo", std::process::id()));
         token_fifo(&path, 0).map(|f| (path, f))
@@ -143,8 +149,9 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
             return 70;
         }
     };
-    // shortcut: a `nicely run` killed while it waits leaves this FIFO behind, in its own
-    // runtime directory (tmpfs, cleared at logout); sweep `r<pid>.fifo` if they pile up.
+    // shortcut: a `nicely run` killed while waiting leaves this FIFO behind in the killed process's
+    // runtime directory. That directory is a tmpfs cleared at logout. Sweep `r<pid>.fifo` files if
+    // they pile up.
     let _unlink = UnlinkOnDrop(fifo_path.clone());
     let granted = match request(&s, n, options, &fifo) {
         Ok(granted) => granted,
@@ -175,22 +182,23 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
             let _ = writeln!(&s, "{line}");
         },
     )
-    // CMD that can't start still unlinks the FIFO, on return.
+    // A CMD that can't start gets exit code 127. This process still unlinks the FIFO afterwards.
     .map_or(127, |outcome| outcome.rc);
     drop(_fds);
     rc
 }
 
-/// Forgets a `NICELY_PARENT` that no live task serves. After this call, neither the command nor
-/// a binary this request is handed to sees the `NICELY_PARENT` variables. (No threads yet.)
+/// Forgets a `NICELY_PARENT` that no live task serves. Afterwards, neither the command nor a server
+/// binary this request is handed to sees NICELY_PARENT or NICELY_PARENT_START. Changing the
+/// environment is safe here because this process has no threads yet.
 fn drop_stale_parent(parent: &Path) {
-    let then = if crate::config::current().0 {
+    let next_step_msg = if crate::config::current().0 {
         "asking the server instead"
     } else {
         "running ungoverned"
     };
     eprintln!(
-        "nicely: no task serves NICELY_PARENT={}: {then}",
+        "nicely: no task serves NICELY_PARENT={}: {next_step_msg}",
         parent.display()
     );
     unsafe {
@@ -199,8 +207,8 @@ fn drop_stale_parent(parent: &Path) {
     }
 }
 
-/// Runs CMD ungoverned, with no jobserver. A jobserver client then falls back to its own fixed
-/// width.
+/// Runs CMD with no jobserver and no Nicely task variables. A jobserver client then picks its own
+/// job count.
 fn run_off(cmd: &[String]) -> i32 {
     let e = Command::new(&cmd[0])
         .args(&cmd[1..])
@@ -208,33 +216,34 @@ fn run_off(cmd: &[String]) -> i32 {
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("MFLAGS")
         .env_remove("NICELY_GRANTED")
+        .env_remove("NICELY_TASK_ID")
+        .env_remove("NICELY_CONTAINER_ARGS")
         .exec();
     eprintln!("nicely: {}: {e}", cmd[0]);
     127
 }
 
-/// Connects a top-level request to the server, as a task wrapper connects. With governing off,
-/// CMD runs ungoverned instead, and `Err` holds CMD's exit code. `Err` also holds the exit code
-/// of a hand-off to the server's own binary (ADR 0002 §12), or of a failure to reach a server.
-/// With no server listening, a supervised server is waited for, and otherwise one is started.
-///
-/// One difference from a wrapper is deliberate. A wrapper waits for an older server to go idle
-/// and replaces it, but `nicely run` never retires a server. So a `nicely run --mem` that loses
-/// the start race to a server older than 0.11.1 exits 76.
+/// Connects a top-level request to the server, as a task wrapper connects. Governing is on when
+/// `NICELY=1` is set or `config.toml` turns governing on. With governing off, CMD runs with no
+/// jobserver. `Err` then holds CMD's exit code. `Err` also holds the exit code of a hand-off to the
+/// server's own binary, of a refusal by a server too old for a memory flag, or of a failure to
+/// reach a server. With no server listening, this process waits for a supervised server, or else
+/// starts a server.
 fn reach_server(handed: Option<&str>, options: &RunOptions) -> Result<UnixStream, i32> {
     if !crate::config::current().0 {
         return Err(run_off(&options.command));
     }
-    // Governing may be on through config.toml alone. Older wrappers in CMD, and an older binary
-    // this request is handed to, read only NICELY. (No threads yet.)
+    // Governing may be on through config.toml alone. Older wrappers in CMD read only NICELY. An
+    // older binary this request is handed to also reads only NICELY. Setting the variable is safe
+    // here because this process has no threads yet.
     unsafe { std::env::set_var("NICELY", "1") };
     let (sock, mem_flag) = (sock_path(), options.mem_flag());
     if let Err(msg) = wrapper::check_socket_path(&sock) {
         eprintln!("nicely: {msg}");
         return Err(70);
     }
-    if let Some(id) = wrapper::server_to_hand_to(&sock, handed) {
-        return Err(wrapper::hand_off_run(&id, mem_flag));
+    if let Some(rc) = wrapper::route_run(&sock, handed, mem_flag) {
+        return Err(rc);
     }
     let s = match UnixStream::connect(&sock) {
         Ok(s) => return Ok(s),
@@ -245,16 +254,16 @@ fn reach_server(handed: Option<&str>, options: &RunOptions) -> Result<UnixStream
         eprintln!("nicely: cannot reach server at {}: {e}", sock.display());
         70
     })?;
-    // A newer default binary this request started may serve the socket now. So may another
-    // binary that won the race to start a server.
-    match wrapper::server_to_hand_to(&sock, handed) {
-        Some(id) => Err(wrapper::hand_off_run(&id, mem_flag)),
+    // The configured server command may start a binary other than this one. Another process may
+    // also have started a server first. `route_run` routes the request to whichever server listens.
+    match wrapper::route_run(&sock, handed, mem_flag) {
+        Some(rc) => Err(rc),
         None => Ok(s),
     }
 }
 
-/// The exit code for a server's refusal. The code is 69 when the server can never serve the
-/// request, as for a task, and 70 for any other refusal.
+/// Returns the exit code for a server's refusal. The code is 69 when the server can never serve
+/// the request. A task wrapper uses the same code. The code is 70 for any other refusal.
 fn refused(refusal: &str) -> i32 {
     if refusal.starts_with("ERR unavailable ") {
         return wrapper::unavailable(refusal);
@@ -263,8 +272,8 @@ fn refused(refusal: &str) -> i32 {
     70
 }
 
-/// Sends `REQ` with the descriptor of `fifo`, which this client made, and blocks until `GRANT`
-/// (ADR 0002 §4). Returns the tokens granted, or the server's refusal.
+/// Sends `REQ` with the descriptor of `fifo`, a FIFO this client made. The call then blocks until
+/// `GRANT`. Returns the tokens granted, or the server's refusal.
 fn request(s: &UnixStream, n: usize, options: &RunOptions, fifo: &File) -> Result<usize, String> {
     let moon_target = std::env::var("MOON_TARGET").ok();
     let task = wrapper::labels::task_label(moon_target.as_deref(), None, &options.command);

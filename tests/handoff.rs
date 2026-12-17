@@ -983,7 +983,8 @@ fn an_older_supervised_server_refuses_a_flag_it_predates() {
 
     let handoff_log = spy_exe(&e);
 
-    // `nicely run` never retires a server, so it refuses any older one its memory flags predate.
+    // `nicely run` never retires a server. A `nicely run` with a memory flag therefore refuses
+    // any server older than that flag.
     for (args, needs) in [
         (
             &["--cpus", "1", "--container-mem=1G", "--", "touch", "ran"][..],
@@ -1016,6 +1017,22 @@ fn an_older_supervised_server_refuses_a_flag_it_predates() {
             )
         );
     }
+}
+
+#[test]
+fn nicely_run_with_memory_refuses_an_older_server_at_its_own_path() {
+    // An upgrade in place leaves the older server running this binary's path. The client claims
+    // version 0.11.1. An upgraded binary would claim that version.
+    let mut e = Env::new("skew-same-path");
+    serve_version(&mut e, Path::new(NICELY), "0.11.0", &[]);
+    let args = ["run", "--mem", "1G", "--", "touch", "ran"];
+    let mut upgraded = e.nicely(Path::new(NICELY), &args);
+    let out = upgraded
+        .env("NICELY_TEST_VERSION", "0.11.1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(76), "{out:?}");
+    assert!(!e.dir.join("ran").exists(), "the command must not run");
 }
 
 #[test]

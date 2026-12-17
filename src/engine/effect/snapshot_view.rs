@@ -250,7 +250,8 @@ pub fn build_snapshot(w: &WorldState, plan: &SchedulePlan) -> Snapshot {
     }
 }
 
-/// Root leases holding tokens, oldest first: for `top` and the `sample` event record.
+/// Returns the root leases that hold tokens, oldest first. `top` and the `sample` event record show
+/// these leases.
 pub(crate) fn lease_views(w: &WorldState) -> Vec<crate::snapshot::LeaseView> {
     let mut ls: Vec<_> = w
         .leases
@@ -274,7 +275,7 @@ pub(crate) fn lease_views(w: &WorldState) -> Vec<crate::snapshot::LeaseView> {
         .collect()
 }
 
-/// The container VM's budget, reservation and size, while a probed VM is up.
+/// Returns the container VM's budget, reservation and size while a probed VM is up.
 pub(super) fn container_status_fields(
     w: &WorldState,
 ) -> (Option<usize>, Option<usize>, Option<usize>) {

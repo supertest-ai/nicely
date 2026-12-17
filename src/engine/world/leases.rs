@@ -1,4 +1,4 @@
-//! Lease state, its closure and ownership transfer, and release of CPU and memory reservations.
+//! Lease state, lease closure, ownership transfer, and the release of CPU and memory reservations.
 use super::*;
 
 /// Implicit (non-FIFO) token slot of an active lease.
@@ -12,23 +12,24 @@ pub enum ImplicitSlot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeasePhase {
     Waiting,
-    /// `MakeFifo` is in flight; capacity is already committed.
+    /// `MakeFifo` is in flight. Capacity is already committed.
     Opening {
         op: OpId,
         target_tokens: usize,
     },
-    /// `MakeFifo` succeeded; initial `PutTokens` is in flight before `Send(GRANT)`.
+    /// `MakeFifo` succeeded. The initial `PutTokens` is in flight before `Send(GRANT)`.
     SetupPut {
         op: OpId,
         target_tokens: usize,
     },
-    /// `GRANT` has been sent; lease is live.
+    /// `GRANT` has been sent. The lease is live.
     Active,
-    /// Closing: waiting on any required terminal ops before releasing charge.
+    /// The lease is closing. The lease waits on any required terminal ops before releasing its
+    /// charge.
     Closing(ClosingState),
 }
 
-/// Exact settlement tracker for the 6 terminal charge-release rules in ADR 0001 §3.
+/// Tracks what a closing lease still awaits before the lease releases its charge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosingState {
     pub awaiting_make_fifo: Option<OpId>,
@@ -36,11 +37,12 @@ pub struct ClosingState {
     pub awaiting_remove_fifo: Option<OpId>,
     pub awaiting_kill: Option<OpId>,
     pub awaiting_eof: bool,
-    /// Tokens from late/closing puts settled into this FIFO's teardown ledger, returned once on
-    /// `FifoRemoved`.
+    /// Tokens from late or closing puts that settled into this FIFO's teardown ledger. These tokens
+    /// return once, on `FifoRemoved`.
     pub teardown_tokens: Vec<(TokenSource, usize)>,
-    /// True while this closing child still holds its owner's implicit slot (or explicit-funded
-    /// implicit slot / task slot) until teardown settles (`FifoRemoved` + `KillDone`).
+    /// True while this closing child still holds a slot from its owner. The slot is the owner's
+    /// implicit slot, an implicit slot funded by an explicit token, or a task slot. The child holds
+    /// the slot until teardown settles. Teardown settles once `FifoRemoved` and `KillDone` arrive.
     pub holds_own_implicit: bool,
 }
 
@@ -57,10 +59,10 @@ impl ClosingState {
 /// Backing source for an in-flight `PutTokens` operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TokenSource {
-    /// Backed by a live owner's grant (reparented if intermediate owner closes; rebased to
-    /// `PoolRoot` if root promotes target).
+    /// Backed by a live owner's grant. The source moves to the next owner up if an intermediate
+    /// owner closes. The source becomes `PoolRoot` if the target is promoted to a root lease.
     BorrowedFrom(OwnerId),
-    /// Backed by a root lease's own pool charge (or pool capacity directly).
+    /// Backed by a root lease's own pool charge, or by pool capacity directly.
     PoolRoot(LeaseId),
 }
 
@@ -84,13 +86,14 @@ pub struct LeaseState {
     pub arrival_mono_ms: u64,
     pub arrival_wall_ms: u64,
     pub peer: Option<ProcKey>,
-    /// The connection's kernel-verified uid: a lease nests only under its own user's work.
+    /// The connection's kernel-verified uid. A lease nests only under work of the same user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<UserId>,
     pub pgid: Option<i32>,
     pub leader_start_time: Option<u64>,
     pub phase: LeasePhase,
-    /// `None` = root lease charged directly to the pool; `Some(owner)` = nested child lease.
+    /// `None` means a root lease charged directly to the pool. `Some(owner)` means a nested child
+    /// lease.
     pub owner: Option<OwnerId>,
     pub implicit: ImplicitSlot,
     /// Explicit tokens confirmed delivered into this lease's FIFO via `TokensPut` and not yet
@@ -102,7 +105,8 @@ pub struct LeaseState {
     pub lent_implicit_from_explicit: BTreeSet<LeaseId>,
     /// Stable owner-local FIFO queue for nested requests waiting on this lease.
     pub local_queue: VecDeque<LeaseId>,
-    /// Pool charge (millicores) committed to this lease as a root (0 while borrowed from an owner).
+    /// Pool charge (millicores) committed to this lease as a root. The charge is 0 while this lease
+    /// borrows from an owner.
     pub root_charge_mc: u64,
     pub done: bool,
     pub cancelled: bool,
@@ -112,8 +116,8 @@ pub struct LeaseState {
     /// Fixed memory (MB) a root lease books while it holds tokens (`nicely run --mem`).
     #[serde(default)]
     pub mem_fixed_mb: usize,
-    /// Memory (MB) a root lease books per token it holds, its implicit slot included
-    /// (`nicely run --mem-per-worker`).
+    /// Memory (MB) a root lease books per token it holds (`nicely run --mem-per-worker`). The
+    /// lease's implicit slot counts as one token here.
     #[serde(default)]
     pub mem_per_worker_mb: usize,
     /// The lease's label (`task=` on `REQ`), shown in `top` and the event record.
@@ -160,7 +164,7 @@ impl LeaseState {
             grant_sent: false,
             taker_armed: None,
             // The root lease books a nested lease's memory. A nested lease promoted to root later
-            // was never admitted against memory, so the nested lease books none.
+            // was never admitted against memory. The promoted lease therefore books none.
             mem_fixed_mb: if owner.is_none() { obs.mem_fixed_mb } else { 0 },
             mem_per_worker_mb: if owner.is_none() {
                 obs.mem_per_worker_mb
@@ -171,28 +175,26 @@ impl LeaseState {
         }
     }
 
-    /// Host memory (MB) booked at `tokens` pool tokens: `mem + mem_per_worker × tokens`, nothing
-    /// while it holds none. A nested lease books nothing: its root's booking covers it.
+    /// Host memory (MB) this lease books at `tokens` pool tokens. The booking is
+    /// `mem + mem_per_worker × tokens` while the lease holds tokens. A lease holding no tokens
+    /// books nothing.
     pub fn mem_at(&self, tokens: usize) -> usize {
-        if self.owner.is_some() || tokens == 0 {
+        if tokens == 0 {
             return 0;
         }
         self.mem_fixed_mb
             .saturating_add(tokens.saturating_mul(self.mem_per_worker_mb))
     }
 
-    /// Host memory (MB) booked now, at the tokens charged to it as a root.
+    /// Host memory (MB) this lease books now, at the tokens charged to this lease as a root.
     pub fn reserved_mem_mb(&self) -> usize {
         self.mem_at((self.root_charge_mc / 1000) as usize)
     }
 
-    /// How many more tokens fit in `free_mem` MB on top of the `held` it has (`usize::MAX`
-    /// when memory doesn't limit it).
+    /// How many more tokens this lease can book in `free_mem` MB, on top of the `held` tokens this
+    /// lease has. The answer is `usize::MAX` when memory doesn't limit this lease.
     pub fn tokens_fitting_mem(&self, held: usize, free_mem: usize) -> usize {
-        if self.owner.is_some() {
-            return usize::MAX;
-        }
-        // What it could book in all: the free memory plus what it books now.
+        // The most this lease could book in all is the free memory plus what this lease books now.
         let room = free_mem.saturating_add(self.mem_at(held));
         match self.mem_per_worker_mb {
             0 if self.mem_fixed_mb <= room => usize::MAX,
@@ -230,8 +232,8 @@ impl LeaseState {
 }
 
 impl WorldState {
-    /// How many wait for the pool, and the longest wait (ms): waiting tasks and root leases (a
-    /// nested lease waits on its owner, not the pool).
+    /// The count of waiting tasks and root leases, and the longest wait among them in ms. These
+    /// are the requests that wait for the pool. A nested lease waits on its owner instead.
     pub fn queued_demand(&self) -> (usize, u64) {
         let tasks = self.tasks.values().filter(|t| t.grant.is_none());
         let leases = self

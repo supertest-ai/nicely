@@ -908,9 +908,9 @@ fn build_grant_ctx(
     }
 }
 
-/// True if `head` could fit once every running nicely task, root lease's CPUs, and pending task
-/// cancellation released what it holds. A lease's memory stays booked, because a lease has no
-/// expected end.
+/// True if `head` could fit once every running nicely task and pending task cancellation released
+/// what each holds, and every root lease released its CPUs. A lease's memory stays booked. A
+/// lease has no expected end.
 ///
 /// Checks CPU (`w.pool_mc()`), host memory (`w.max_free_mem_if_drained_mb()`), and container VM
 /// memory (`reserved_cmem == 0`). While the one-time lazy `ProbeContainerVm` op is in flight,
@@ -1412,7 +1412,8 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     // Sub-pass 2: Unified Queue Walk (run-alone exclusivity, draining oversize head,
     //             then FIFO vs. EASY / group).
     // ------------------------------------------------------------------
-    // None = unlimited (no blocked head); Some((mc, mem)) = what lease growth may take.
+    // `None` means lease growth is unlimited because no head is blocked. `Some((mc, mem))` holds
+    // the CPUs and memory lease growth may take.
     let mut grow_cap: Option<(u64, usize)> = None;
     if w.has_run_alone_active() {
         let alone_end_mono_ms = w.tasks.values().find_map(|t| {

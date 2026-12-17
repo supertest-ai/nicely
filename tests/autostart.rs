@@ -77,8 +77,8 @@ fn alive(pid: i32) -> bool {
 
 #[test]
 fn a_wrapper_or_nicely_run_starts_the_server_when_none_is_running_and_it_outlives_them() {
-    // Governed by the started server, whose pool came from NICELY_SERVE_ARGS; only a server's
-    // grant sets a lease's NICELY_GRANTED.
+    // The server this test starts governs each row. That server's pool comes from
+    // NICELY_SERVE_ARGS. Only a server's grant sets a `nicely run` lease's NICELY_GRANTED.
     let rows: [(&str, &[&str], &str); 2] = [
         (
             "one",

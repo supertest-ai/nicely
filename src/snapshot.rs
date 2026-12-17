@@ -96,23 +96,26 @@ pub struct Snapshot {
     pub leases: Vec<LeaseView>,
 }
 
-/// A top-level `nicely run` lease and what it holds now: its tokens grow and shrink as the server
-/// grants and reclaims them. Also on the `sample` event record, so its scaling is kept.
+/// A top-level `nicely run` lease and what the lease holds now. The lease's tokens grow and shrink
+/// as the server grants and reclaims tokens. The `sample` event record carries this view too.
+/// Successive samples record how the lease scaled.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct LeaseView {
     pub id: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
-    /// Its label: `MOON_TARGET`, else the command's name.
+    /// The lease's label. The label is `MOON_TARGET` when set, else the command's name.
     pub task: String,
     pub class: String,
-    /// Jobserver tokens it holds, its implicit slot included, and the most it asked for (`-n`).
+    /// Jobserver tokens the lease holds. The lease's implicit slot counts as one token. `want` is
+    /// the most tokens the lease asked for (`-n`).
     pub tokens: usize,
     pub want: usize,
-    /// Memory it books at `tokens` (MB), and per token (`--mem-per-worker`).
+    /// Memory (MB) the lease books at `tokens`. `mem_per_worker_mb` is the memory each token books
+    /// (`--mem-per-worker`).
     pub mem_mb: usize,
     pub mem_per_worker_mb: usize,
-    /// Since it asked.
+    /// Seconds since the lease asked.
     pub elapsed_s: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<i32>,

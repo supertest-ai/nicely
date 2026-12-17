@@ -3771,8 +3771,8 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
 
-    // The task ends under memory pressure: the backstop grants no more memory. The event record
-    // keeps what the lease holds.
+    // The task ends under memory pressure. The memory-pressure backstop then grants no more
+    // memory. The event record keeps what the lease holds.
     let e = sample_mem(&mut s, &mut seq, 10_000, true, vec![]);
     let recorded = e.iter().find_map(|ef| match ef {
         Effect::Record { record } => match record.as_ref() {
@@ -3795,13 +3795,13 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!(tokens(&s), 2, "no growth under memory pressure");
 
-    // Pressure clears: the memory fits, and the lease grows to its 4 tokens.
+    // Pressure clears. The memory now fits. The lease grows to its 4 tokens.
     let e = sample_mem(&mut s, &mut seq, 10_000, false, vec![]);
     drive_fifo_effects(&mut s, &mut seq, e);
     assert_eq!((tokens(&s), booked(&s)), (4, 9_000));
     assert_eq!(s.world.reserved_mem_mb(), 9_000);
 
-    // A 6-CPU task needs tokens back: the reclaimed ones release their memory.
+    // A 6-CPU task needs tokens back. The reclaimed tokens release their memory.
     let e = request(
         &mut s,
         &mut seq,
@@ -3823,7 +3823,8 @@ fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_i
         WireKind::TokensTaken { op, lease, n: max },
     );
     assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
-    // Until the next sample shows it, the memory released counts as coming back.
+    // Until the next sample shows the released memory, the server counts that memory as coming
+    // back.
     assert_eq!(s.world.releasable_host_mem_mb() - releasable, 4_000);
     assert_eq!(granted_conns(&e), vec![ConnId(3)]);
     s.world.check_invariants().unwrap();
@@ -3874,7 +3875,7 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
             vec![ConnId(3)],
             "{sched:?}: a task that fits now waits behind a head only the lease's end can help"
         );
-        // The head neither runs nor is refused. The head waits until the lease ends, and its
+        // The head neither runs nor is refused. The head waits until the lease ends. The head's
         // blocked reason names the lease's memory.
         let head = |s: &EngineState| {
             let t = s.world.tasks.values().find(|t| t.conn == ConnId(2));
@@ -3902,6 +3903,79 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
         drive_fifo_effects(&mut s, &mut seq, e);
         send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
         assert_eq!(head(&s).map(|h| h.0), Some(true), "{sched:?}");
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
+fn a_lease_backfills_only_the_memory_the_heads_reservation_leaves() {
+    // Completes every take until no take stays armed. A loop that never settles fails.
+    fn settle(s: &mut EngineState, seq: &mut u64, e: Vec<Effect>) -> Vec<Effect> {
+        let mut all = drive_fifo_effects(s, seq, e);
+        for _ in 0..20 {
+            let takes: Vec<_> = all
+                .iter()
+                .filter_map(|ef| match ef {
+                    Effect::TakeTokens { op, lease, max } => Some((*op, *lease, *max)),
+                    _ => None,
+                })
+                .filter(|(op, _, _)| s.world.pending_ops.contains_key(op))
+                .collect();
+            if takes.is_empty() {
+                return all;
+            }
+            for (op, lease, n) in takes {
+                let e = send(s, seq, WireKind::TokensTaken { op, lease, n });
+                all.extend(drive_fifo_effects(s, seq, e));
+            }
+        }
+        panic!("takes never settled");
+    }
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 10_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // A task holding 3000 MB runs with an expected end. The head needs 8000 MB. The head
+        // therefore reserves at that task's end.
+        let running = want_frame_mem(2, 2, PriorityClass::Gate, 3_000);
+        let e = request(&mut s, &mut seq, ConnId(1), None, running);
+        assert_eq!(granted_conns(&e), vec![ConnId(1)], "{sched:?}");
+        let head = want_frame_mem(2, 2, PriorityClass::Gate, 8_000);
+        let e = request(&mut s, &mut seq, ConnId(2), None, head);
+        assert!(granted_conns(&e).is_empty(), "{sched:?}");
+
+        // A lease asks for 8 tokens at 2000 MB each. 7000 MB is free now. The head's reservation
+        // leaves 2000 MB.
+        let peer = ProcKey {
+            pid: 500,
+            start_time: 1,
+        };
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            Some(peer),
+            req_frame_mem(8, peer, 0, 2_000),
+        );
+        settle(&mut s, &mut seq, e);
+        let e = sample_mem(&mut s, &mut seq, 10_000, false, vec![]);
+        settle(&mut s, &mut seq, e);
+        let booked = s.world.leases[&LeaseId(1)].reserved_mem_mb();
+        assert!(booked > 0, "{sched:?}: the lease runs");
+        assert!(
+            booked + 8_000 <= 10_000,
+            "{sched:?}: the lease booked {booked} MB"
+        );
+
+        // The task ends. The head then fits beside the lease. Every take settles.
+        let (conn, frame) = (ConnId(1), ClientFrame::Done);
+        send(&mut s, &mut seq, WireKind::Frame { conn, frame });
+        let e = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        let e = settle(&mut s, &mut seq, e);
+        assert_eq!(granted_conns(&e), vec![ConnId(2)], "{sched:?}");
         s.world.check_invariants().unwrap();
     }
 }

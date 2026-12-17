@@ -10,27 +10,38 @@ This file collects what the next release changes, so its notes are complete when
 - **`nicely run --mem SIZE --mem-per-worker SIZE` books a lease's memory.** A lease holding `n`
   jobserver tokens books `mem + mem-per-worker × n` against the server's memory budget. The lease
   starts when its first token fits. The lease grows by a token only when that token's memory fits
-  too, under the same budget, available-memory and pressure checks as leaf tasks. A runner can
-  scale its own workers inside one governed lease without pushing the host into swap.
-  - A lease whose `mem + mem-per-worker` exceeds the server's memory budget can never fit, so
-    `nicely run` exits `69`, as a task over the memory ceiling does.
-  - A lease has no expected end, so the memory a lease books stays booked when the scheduler plans
-    ahead. Work that fits now passes a task that waits on lease-held memory. The waiting task's
-    reason names the lease's memory, and that task can wait for the lease's whole life.
-  - A top-level lease is a row in `nicely top`, and appears in `nicely status --json` and in each
-    `sample` event (`leases`).
-  - Against a server older than these flags, `nicely run` exits `76`.
-- **`nicely run` follows `NICELY`/`config.toml` and starts the server, as task wrappers do.** With
-  governing off, `nicely run` runs `CMD` with no jobserver variables, and the client falls back to
-  its fixed width. Before, `nicely run` exited `70`. With governing on and no server listening,
-  `nicely run` starts one, or waits for a supervised one. A task moved from `nicely --cpus …` to
-  `nicely run …` now works as the first task after login, and on machines with Nicely turned off.
-  - **Behaviour change:** a user with a server running, but with no `NICELY=1` and no config file
-    turning governing on, used to get a governed lease from `nicely run`. Now `CMD` runs ungoverned,
-    and nothing says so. Task wrappers already behave this way.
-  - A `nicely run --mem` or `--mem-per-worker` that loses the start race to a server older than
-    0.11.1 exits `76`. A task wrapper would wait for that server to go idle and replace it, but
-    `nicely run` never retires a server.
+  too. Leases face the same budget, available-memory and pressure checks as leaf tasks. A runner
+  can scale its own workers inside one lease without pushing the host into swap.
+  - A lease whose `mem + mem-per-worker` exceeds the server's memory budget can never fit. Such a
+    lease exits `69`. A task over the memory ceiling exits `69` too.
+  - A lease has no expected end. The memory a lease books therefore stays booked when the scheduler
+    plans ahead. Work that fits now passes a task that waits on lease-held memory. The waiting
+    task's reason names the lease's memory. That task can wait for the lease's whole life.
+  - A top-level lease is a row in `nicely top`. The lease also appears in `nicely status --json`
+    and in each `sample` event (`leases`).
+  - A `nicely run --mem` or `--mem-per-worker` exits `76` against a server older than these flags.
+    That includes an older server still running from the same path after an upgrade in place.
+- **`nicely run` follows `NICELY` and `config.toml`, and starts the server, as task wrappers do.**
+  Governing is on when `NICELY=1` is set or `config.toml` turns governing on. With governing off,
+  `nicely run` runs `CMD` with no jobserver variables. A jobserver client then picks its own job
+  count. Before, `nicely run` exited `70`. With governing on and no server listening, `nicely run`
+  starts a server, or waits for a supervised one. A task moved from `nicely --cpus …` to
+  `nicely run …` now works as the first task after login. That task also works on machines with
+  Nicely turned off.
+  - **Behaviour change:** a user with a server running but with governing off used to get a lease
+    from `nicely run`. Now `CMD` runs with no jobserver. Nothing reports that change. Task wrappers
+    already behave this way.
+  - A `nicely run` inside a live task wrapper still uses that task's jobserver, whatever `NICELY`
+    says.
+  - Another process may start a server older than 0.11.1 before `nicely run` starts one. A
+    `nicely run --mem` or `--mem-per-worker` then exits `76`. A task wrapper would wait for that
+    server to go idle and replace that server. `nicely run` never retires a server.
+
+### Known limits
+
+- While a memory-limited lease is below its fair share, other leases stop at their fair share.
+  The pool's spare CPUs can then sit idle until the memory-limited lease reaches its share or ends
+  ([#283](https://github.com/supertest-ai/nicely/issues/283)).
 
 ### Changes
 
