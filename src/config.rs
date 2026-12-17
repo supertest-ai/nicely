@@ -365,9 +365,9 @@ pub fn load() -> &'static Config {
 /// `nicely serve` process so the server records where its arguments came from.
 pub const SERVE_ARGS_SOURCE_ENV: &str = "NICELY_SERVE_ARGS_SOURCE";
 
-/// A command for a server, which outlives the session that starts it, so it never gets the
-/// session's tokens. It passes only the variables and prefixes in the list below. Set anything
-/// else, such as systemd-run's bus, on the command afterwards.
+/// A command for a server. A server outlives the session that starts it, so it must not
+/// inherit that session's secrets. It passes only the variables and prefixes in the list below.
+/// Set anything else, such as systemd-run's bus, on the command afterwards.
 pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let keep = |k: &str| {
         // The docker CLI's connection settings by name: never DOCKER_PASSWORD-style secrets.
