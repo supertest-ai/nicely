@@ -42,7 +42,7 @@
   "src/engine/world.rs::close_task": [138],
   "src/engine/world/leases.rs::begin_close_lease": [352],
   "src/fold.rs::build_report": [103],
-  "src/lease.rs::run": [111],
+  "src/lease.rs::run": [105],
   "src/main.rs::main": [286],
   "src/pool.rs::decide_fifo": [127],
   "src/runtime/mod.rs::serve": [477],

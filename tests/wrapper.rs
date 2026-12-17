@@ -1722,11 +1722,8 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
 #[test]
 fn a_top_level_nicely_run_unlinks_its_fifo_when_its_command_cannot_start() {
     let e = Env::new("run-miss", &["--pool", "4", "--mem-budget", "4000"]);
-    let out = Command::new(NICELY)
-        .args(["run", "-n", "2", "--", "./missing"])
-        .env("NICELY_SOCK", e.dir.join("s"))
-        .env("XDG_RUNTIME_DIR", &e.dir)
-        .env_remove("NICELY_PARENT")
+    let out = e
+        .nicely(&["run", "-n", "2", "--", "./missing"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(127), "{out:?}");
@@ -1918,8 +1915,8 @@ fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
             .unwrap();
         until_listed(&e, "queue", "app:head");
 
-        let lease = Command::new(NICELY)
-            .args([
+        let lease = e
+            .nicely(&[
                 "run",
                 "-n",
                 "1",
@@ -1930,11 +1927,7 @@ fn issue_34_younger_lease_never_overtakes_queued_head_e2e_in_easy_and_group() {
                 "-c",
                 "touch lease_started",
             ])
-            .env("NICELY_SOCK", e.dir.join("s"))
-            .env("XDG_RUNTIME_DIR", &e.dir)
-            .env_remove("NICELY_PARENT")
             .env_remove("NICELY_PARENT_START")
-            .current_dir(&e.dir)
             .spawn()
             .unwrap();
 

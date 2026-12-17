@@ -122,22 +122,11 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
                 _ => 1,
             };
         }
-        eprintln!(
-            "nicely: no task serves NICELY_PARENT={}: asking the server instead",
-            parent_path.display()
-        );
-        // Neither the command nor a binary this request is handed to sees it. (No threads yet.)
-        unsafe {
-            std::env::remove_var("NICELY_PARENT");
-            std::env::remove_var("NICELY_PARENT_START");
-        }
+        drop_stale_parent(&parent_path);
     }
 
-    if !crate::config::current().0 {
-        return run_off(cmd);
-    }
     let t0 = Instant::now();
-    let s = match reach_server(handed.as_deref(), options.mem_flag()) {
+    let s = match reach_server(handed.as_deref(), options) {
         Ok(s) => s,
         Err(rc) => return rc,
     };
@@ -192,7 +181,26 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
     rc
 }
 
-/// Off: becomes CMD with no jobserver, so a client falls back to its own fixed width.
+/// Forgets a `NICELY_PARENT` that no live task serves. After this call, neither the command nor
+/// a binary this request is handed to sees the `NICELY_PARENT` variables. (No threads yet.)
+fn drop_stale_parent(parent: &Path) {
+    let then = if crate::config::current().0 {
+        "asking the server instead"
+    } else {
+        "running ungoverned"
+    };
+    eprintln!(
+        "nicely: no task serves NICELY_PARENT={}: {then}",
+        parent.display()
+    );
+    unsafe {
+        std::env::remove_var("NICELY_PARENT");
+        std::env::remove_var("NICELY_PARENT_START");
+    }
+}
+
+/// Runs CMD ungoverned, with no jobserver. A jobserver client then falls back to its own fixed
+/// width.
 fn run_off(cmd: &[String]) -> i32 {
     let e = Command::new(&cmd[0])
         .args(&cmd[1..])
@@ -205,11 +213,26 @@ fn run_off(cmd: &[String]) -> i32 {
     127
 }
 
-/// The server's socket, reached as a wrapper reaches it: the running server's own binary takes
-/// every request it serves (ADR 0002 §12); with none listening, a supervised one is waited for and
-/// otherwise one is started. `Err` is the exit code once this process can't serve the request.
-fn reach_server(handed: Option<&str>, mem_flag: Option<&'static str>) -> Result<UnixStream, i32> {
-    let sock = sock_path();
+/// Connects a top-level request to the server, as a task wrapper connects. With governing off,
+/// CMD runs ungoverned instead, and `Err` holds CMD's exit code. `Err` also holds the exit code
+/// of a hand-off to the server's own binary (ADR 0002 §12), or of a failure to reach a server.
+/// With no server listening, a supervised server is waited for, and otherwise one is started.
+///
+/// One difference from a wrapper is deliberate. A wrapper waits for an older server to go idle
+/// and replaces it, but `nicely run` never retires a server. So a `nicely run --mem` that loses
+/// the start race to a server older than 0.11.1 exits 76.
+fn reach_server(handed: Option<&str>, options: &RunOptions) -> Result<UnixStream, i32> {
+    if !crate::config::current().0 {
+        return Err(run_off(&options.command));
+    }
+    // Governing may be on through config.toml alone. Older wrappers in CMD, and an older binary
+    // this request is handed to, read only NICELY. (No threads yet.)
+    unsafe { std::env::set_var("NICELY", "1") };
+    let (sock, mem_flag) = (sock_path(), options.mem_flag());
+    if let Err(msg) = wrapper::check_socket_path(&sock) {
+        eprintln!("nicely: {msg}");
+        return Err(70);
+    }
     if let Some(id) = wrapper::server_to_hand_to(&sock, handed) {
         return Err(wrapper::hand_off_run(&id, mem_flag));
     }
@@ -222,7 +245,8 @@ fn reach_server(handed: Option<&str>, mem_flag: Option<&'static str>) -> Result<
         eprintln!("nicely: cannot reach server at {}: {e}", sock.display());
         70
     })?;
-    // A newer default binary we started, or another that won the race to start, serves it now.
+    // A newer default binary this request started may serve the socket now. So may another
+    // binary that won the race to start a server.
     match wrapper::server_to_hand_to(&sock, handed) {
         Some(id) => Err(wrapper::hand_off_run(&id, mem_flag)),
         None => Ok(s),

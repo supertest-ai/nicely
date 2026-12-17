@@ -248,8 +248,9 @@ Fix:
 
 ### `nicely: cannot reach server` (exit 70)
 
-- `nicely status` and `nicely run` do **not** auto-start a server. Start one explicitly with
-  `nicely serve` or trigger any governed task wrapper first.
+- `nicely status` does **not** auto-start a server. Start one explicitly with `nicely serve`, or
+  run any governed task wrapper or `nicely run` first. A governed `nicely run` starts a server as a
+  task wrapper does, and exits `70` only when no server starts.
 - Check whether `NICELY_SOCK` points to a custom socket path that does not match the running server.
 - Inspect `$XDG_STATE_HOME/nicely/serve.log` if an auto-started server failed to come up.
 - If you see `socket path ... is N bytes (limit is ... bytes)`, shorten `XDG_RUNTIME_DIR`, `TMPDIR`,

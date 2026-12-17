@@ -364,7 +364,7 @@ fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
 /// Hands a `nicely run` to the server's binary, as [`exec_server_binary_for_run`] does, unless that
 /// server predates `mem_flag` (the memory flag it was given): then it exits
 /// [`EXIT_SERVER_TOO_OLD`] rather than run the command with its memory unbooked. `nicely run`
-/// never starts or retires a server, so it has no older server to wait out.
+/// never retires a server, so `nicely run` has no older server to wait out.
 pub fn hand_off_run(id: &crate::identity::Identity, mem_flag: Option<&'static str>) -> i32 {
     if let Some(req) = run_too_old(id, mem_flag) {
         eprintln!(

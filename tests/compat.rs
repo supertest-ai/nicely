@@ -364,7 +364,8 @@ fn off_ignores_an_invalid_test_fixture() {
 
 #[test]
 fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
-    // Off by NICELY=0 and by having no config file; an outer jobserver isn't passed on either.
+    // Governing is off by NICELY=0, and by having no config file. An outer jobserver's variables
+    // don't reach the command either. `nicely run` becomes the command, so the PIDs match.
     for nicely in [Some("0"), None] {
         let mut c = Command::new(NICELY);
         c.args([
@@ -374,7 +375,7 @@ fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
             "--",
             "sh",
             "-c",
-            "echo ${MAKEFLAGS-none} ${CARGO_MAKEFLAGS-none} ${MFLAGS-none} ${NICELY_GRANTED-none}",
+            "echo $$ ${MAKEFLAGS-none} ${CARGO_MAKEFLAGS-none} ${MFLAGS-none} ${NICELY_GRANTED-none}",
         ])
         .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
         .env("NICELY_SOCK", "/nonexistent/s")
@@ -387,9 +388,20 @@ fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
             Some(v) => c.env("NICELY", v),
             None => c.env_remove("NICELY"),
         };
-        let out = c.output().unwrap();
+        let child = c
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "NICELY={nicely:?}: {out:?}");
-        assert_eq!(out.stdout, b"none none none none\n", "NICELY={nicely:?}");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            printed,
+            format!("{pid} none none none none\n"),
+            "NICELY={nicely:?}"
+        );
         assert!(out.stderr.is_empty(), "NICELY={nicely:?}: {out:?}");
     }
 }
