@@ -18,4 +18,5 @@ cargo clippy --all-targets -- -D warnings
 python3 tests/lint_ratchet_test.py
 python3 tests/find_tasks_test.py
 tools/lint-ratchet
-cargo test
+# As in CI: no NICELY and no config.toml, so a test that needs governing must turn it on itself.
+env -u NICELY XDG_CONFIG_HOME="$(mktemp -d)" cargo test

@@ -74,8 +74,9 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
 - `tools/lint-ratchet` must pass too. In production code, a function over 100 lines or cognitive
   complexity 25 (`clippy.toml`), or a file over 800 lines, fails it unless
   `tools/lint-baseline.json` lists it at exactly its size. So a listed one may only shrink, and
-  then its entry is lowered with `tools/lint-ratchet --update`. Functions are checked on Linux
-  only (CI, or `mise run verify` on Linux).
+  then its entry is lowered with `tools/lint-ratchet --update`. Functions are measured as built for
+  Linux on every OS: elsewhere clippy checks for `x86_64-unknown-linux-gnu`, which
+  `rust-toolchain` installs, and the ratchet fails if it can't.
 - Tests must not wait a fixed time to get an ordering. Wait for a condition (a file, the server's
   status, a process exiting), and inject the clock for time logic. The suite must pass on a loaded
   machine.
