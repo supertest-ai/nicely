@@ -1671,7 +1671,7 @@ fn autostart(
 
 /// Supervised and no server answers: wait for the supervisor to (re)start it. Waits as long as a
 /// wrapper waits for a server it starts itself (`start_timeout`).
-fn wait_for_server(sock: &Path) -> io::Result<UnixStream> {
+pub(crate) fn wait_for_server(sock: &Path) -> io::Result<UnixStream> {
     let timeout = start_timeout();
     let t = Instant::now();
     loop {
@@ -1727,7 +1727,7 @@ fn ensure_with(sock: &Path, start: impl FnOnce() -> io::Result<UnixStream>) -> i
 /// No server: start the user's newer default `nicely` (with `try_default`, if any) or our own
 /// binary detached, and connect once it listens. Serializes racing starters under `<sock>.start`;
 /// a server that started meanwhile is connected to as it is (43-1..43-15).
-fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStream> {
+pub(crate) fn start_server(sock: &Path, try_default: bool) -> io::Result<UnixStream> {
     use std::os::unix::fs::MetadataExt;
 
     let _ = std::fs::create_dir_all(runtime_dir());

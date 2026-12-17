@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::cli::RunOptions;
 use crate::supervise::supervise;
 use crate::{
-    connect, enc, fdpass, identity, is_served_by_parent, jobserver_flags, open_jobserver_fds,
+    enc, fdpass, identity, is_served_by_parent, jobserver_flags, open_jobserver_fds,
     parent_socket_pid, parse_grant_line, private_runtime_dir, runtime, sock_path, token_fifo,
     wrapper,
 };
@@ -128,27 +128,14 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
                 _ => 1,
             };
         }
-        eprintln!(
-            "nicely: no task serves NICELY_PARENT={}: asking the server instead",
-            parent_path.display()
-        );
-        // Neither the command nor a server binary this request is handed to sees NICELY_PARENT or
-        // NICELY_PARENT_START. Changing the environment is safe here because this process has no
-        // threads yet.
-        unsafe {
-            std::env::remove_var("NICELY_PARENT");
-            std::env::remove_var("NICELY_PARENT_START");
-        }
+        drop_stale_parent(&parent_path);
     }
 
-    // With a memory flag set, a server too old to book memory refuses this run with exit 76.
-    // Otherwise, when the running server's binary differs from this binary, this process execs the
-    // server's binary with the same request.
-    if let Some(rc) = wrapper::route_run(&sock_path(), handed.as_deref(), options.mem_flag()) {
-        return rc;
-    }
-
-    let (t0, s) = (Instant::now(), connect());
+    let t0 = Instant::now();
+    let s = match reach_server(handed.as_deref(), options) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
     // This process makes the lease's FIFO in this process's own runtime directory. The server gets
     // only the FIFO's descriptor. This process unlinks the FIFO.
     let made = private_runtime_dir().and_then(|dir| {
@@ -199,6 +186,78 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
     .map_or(127, |outcome| outcome.rc);
     drop(_fds);
     rc
+}
+
+/// Forgets a `NICELY_PARENT` that no live task serves. Afterwards, neither the command nor a server
+/// binary this request is handed to sees NICELY_PARENT or NICELY_PARENT_START. Changing the
+/// environment is safe here because this process has no threads yet. The notice prints only while
+/// governing is on, because off mode prints nothing.
+fn drop_stale_parent(parent: &Path) {
+    if crate::config::current().0 {
+        eprintln!(
+            "nicely: no task serves NICELY_PARENT={}: asking the server instead",
+            parent.display()
+        );
+    }
+    unsafe {
+        std::env::remove_var("NICELY_PARENT");
+        std::env::remove_var("NICELY_PARENT_START");
+    }
+}
+
+/// Runs CMD with no jobserver and no Nicely task variables. A jobserver client then picks its own
+/// job count.
+fn run_off(cmd: &[String]) -> i32 {
+    let e = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .env_remove("MAKEFLAGS")
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env_remove("NICELY_GRANTED")
+        .env_remove("NICELY_TASK_ID")
+        .env_remove("NICELY_CONTAINER_ARGS")
+        .exec();
+    eprintln!("nicely: {}: {e}", cmd[0]);
+    127
+}
+
+/// Connects a top-level request to the server, as a task wrapper connects. Governing is on when
+/// `NICELY=1` is set or `config.toml` turns governing on. With governing off, CMD runs with no
+/// jobserver. `Err` then holds CMD's exit code. `Err` also holds the exit code of a hand-off to the
+/// server's own binary, of a refusal by a server too old for a memory flag, or of a failure to
+/// reach a server. With no server listening, this process waits for a supervised server, or else
+/// starts a server.
+fn reach_server(handed: Option<&str>, options: &RunOptions) -> Result<UnixStream, i32> {
+    if !crate::config::current().0 {
+        return Err(run_off(&options.command));
+    }
+    // Governing may be on through config.toml alone. Older wrappers in CMD read only NICELY. An
+    // older binary this request is handed to also reads only NICELY. Setting the variable is safe
+    // here because this process has no threads yet.
+    unsafe { std::env::set_var("NICELY", "1") };
+    let (sock, mem_flag) = (sock_path(), options.mem_flag());
+    if let Err(msg) = wrapper::check_socket_path(&sock) {
+        eprintln!("nicely: {msg}");
+        return Err(70);
+    }
+    if let Some(rc) = wrapper::route_run(&sock, handed, mem_flag) {
+        return Err(rc);
+    }
+    let s = match UnixStream::connect(&sock) {
+        Ok(s) => return Ok(s),
+        Err(_) if crate::config::supervised() => wrapper::wait_for_server(&sock),
+        Err(_) => wrapper::start_server(&sock, handed.is_none()),
+    }
+    .map_err(|e| {
+        eprintln!("nicely: cannot reach server at {}: {e}", sock.display());
+        70
+    })?;
+    // The configured server command may start a binary other than this one. Another process may
+    // also have started a server first. `route_run` routes the request to whichever server listens.
+    match wrapper::route_run(&sock, handed, mem_flag) {
+        Some(rc) => Err(rc),
+        None => Ok(s),
+    }
 }
 
 /// Returns the exit code for a server's refusal. The code is 69 when the server can never serve

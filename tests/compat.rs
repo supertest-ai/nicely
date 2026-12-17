@@ -363,6 +363,56 @@ fn off_ignores_an_invalid_test_fixture() {
 }
 
 #[test]
+fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
+    // Governing means the server schedules this work. NICELY=0 turns governing off. With no NICELY
+    // and no config file, governing is off too. An outer jobserver's variables don't reach the
+    // command either. `nicely run` becomes the command. The PIDs therefore match. A stale
+    // NICELY_PARENT is dropped silently while governing is off.
+    for (nicely, stale_parent) in [(Some("0"), false), (None, false), (Some("0"), true)] {
+        let mut c = Command::new(NICELY);
+        c.args([
+            "run",
+            "-n",
+            "4",
+            "--",
+            "sh",
+            "-c",
+            "echo $$ ${MAKEFLAGS-none} ${CARGO_MAKEFLAGS-none} ${MFLAGS-none} ${NICELY_GRANTED-none}",
+        ])
+        .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
+        .env("NICELY_SOCK", "/nonexistent/s")
+        .env("MAKEFLAGS", "-j2 --jobserver-auth=3,4")
+        .env("CARGO_MAKEFLAGS", "-j2 --jobserver-auth=3,4")
+        .env("MFLAGS", "-j2")
+        .env("NICELY_GRANTED", "2")
+        .env_remove("NICELY_PARENT");
+        if stale_parent {
+            c.env("NICELY_PARENT", "/nonexistent/parent")
+                .env("NICELY_PARENT_START", "1");
+        }
+        match nicely {
+            Some(v) => c.env("NICELY", v),
+            None => c.env_remove("NICELY"),
+        };
+        let child = c
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "NICELY={nicely:?}: {out:?}");
+        let printed = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            printed,
+            format!("{pid} none none none none\n"),
+            "NICELY={nicely:?}"
+        );
+        assert!(out.stderr.is_empty(), "NICELY={nicely:?}: {out:?}");
+    }
+}
+
+#[test]
 fn off_the_wrapper_becomes_the_command_same_pid() {
     let child = Command::new(NICELY)
         .args(["--cpus", "2", "--", "sh", "-c", "echo $$"])

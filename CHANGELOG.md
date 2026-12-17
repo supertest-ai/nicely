@@ -21,6 +21,21 @@ This file collects what the next release changes, so its notes are complete when
     and in each `sample` event (`leases`).
   - A `nicely run --mem` or `--mem-per-worker` exits `76` against a server older than these flags.
     That includes an older server still running from the same path after an upgrade in place.
+- **`nicely run` follows `NICELY` and `config.toml`, and starts the server, as task wrappers do.**
+  Governing is on when `NICELY=1` is set or `config.toml` turns governing on. With governing off,
+  `nicely run` runs `CMD` with no jobserver variables. A jobserver client then picks its own job
+  count. Before, `nicely run` exited `70`. With governing on and no server listening, `nicely run`
+  starts a server, or waits for a supervised one. A task moved from `nicely --cpus …` to
+  `nicely run …` now works as the first task after login. That task also works on machines with
+  Nicely turned off.
+  - **Behaviour change:** a user with a server running but with governing off used to get a lease
+    from `nicely run`. Now `CMD` runs with no jobserver. Nothing reports that change. Task wrappers
+    already behave this way.
+  - A `nicely run` inside a live task wrapper still uses that task's jobserver, whatever `NICELY`
+    says.
+  - Another process may start a server older than 0.11.1 before `nicely run` starts one. A
+    `nicely run --mem` or `--mem-per-worker` then exits `76`. A task wrapper would wait for that
+    server to go idle and replace that server. `nicely run` never retires a server.
 
 ### Known limits
 

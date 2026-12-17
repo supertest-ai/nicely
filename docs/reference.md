@@ -375,6 +375,13 @@ both `--jobserver-fds=R,W` and `--jobserver-auth=fifo:<path>`, `MFLAGS` removed,
 
 Key behavioral details:
 
+- **Off:** Governing is on when `NICELY=1` is set or `config.toml` turns governing on. A top-level
+  `nicely run` follows that setting as task wrappers do. A `nicely run` inside a live task wrapper
+  still uses that task's jobserver, whatever `NICELY` says. With governing off, a top-level
+  `nicely run` becomes `CMD` with the same PID. `CMD` then sees none of `MAKEFLAGS`,
+  `CARGO_MAKEFLAGS`, `MFLAGS`, `NICELY_GRANTED`, `NICELY_TASK_ID` or `NICELY_CONTAINER_ARGS`. That
+  includes an outer jobserver's variables. A jobserver client then picks its own job count. `-n`
+  and the memory flags are ignored. No server is reached or started.
 - **Top-level:** If another `nicely` binary serves the socket, hands the request off to that
   server's executable, as task wrappers do (exits `70` if that binary fails verification).
   Otherwise connects to `nicely serve` (`REQ N CLASS proto=P`), enters the unified scheduling
@@ -382,9 +389,10 @@ Key behavioral details:
   runtime directory), sends the server its descriptor with `REQ` over `SCM_RIGHTS`, and unlinks it
   when `CMD` exits. The server keeps the token ledger and grows or reclaims idle tokens through
   that descriptor; it refuses, with `ERR`, a `REQ` whose descriptor is missing, isn't a FIFO, or
-  isn't owned by the caller. `nicely run` does **not** check `NICELY`/`config.toml` and does **not**
-  auto-start the server (exits `70` if no server is listening). A server refuses a `nicely run`
-  older than `0.11.0`, which neither hands off nor says its protocol; that client exits `70`.
+  isn't owned by the caller. With no server listening, `nicely run` starts a server as a task
+  wrapper does. A supervised server is waited for instead. `nicely run` exits `70` only if no server
+  starts. A server refuses a `nicely run` older than `0.11.0`, which neither hands off nor says its
+  protocol; that client exits `70`.
 - **Memory:** With `--mem` or `--mem-per-worker`, the lease books host memory the way a leaf task
   does. The lease faces the same budget, OS available memory and memory-pressure backstop. The
   lease starts only when `mem + mem-per-worker` fits. The lease grows by a token only when that
@@ -668,7 +676,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `69` | One of two cases happened (`EX_UNAVAILABLE`). **(1)** A task's lowest-width booking exceeds the host's hard memory ceiling. On Linux, that ceiling is the `memory.max` of a cgroup that contains the server's cgroup. The kernel would OOM-kill that task even running alone. **(2)** A `nicely run`'s first token needs more memory than the server's memory budget. A lease never runs alone. A lease's booking can therefore never exceed the memory budget. |
-| `70` | Cannot reach server (`nicely status`/`run`), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
+| `70` | Cannot reach server (`nicely status`, or a `nicely run` that couldn't start one), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | One of these cases happened. A supervised server is too old for a flag in this request. `nicely` never replaces a supervised server. A server older than `0.2.0` is too old for a flag in this request. A server that old has no `SHUTDOWN_IF_IDLE` to retire with. A nested call met a server too old for a flag in this request. Waiting for that server would deadlock. A `nicely run --mem` or `--mem-per-worker` met a server older than `0.11.1`. That server may still be running from this binary's own path after an upgrade in place. `nicely top --once` saw a protocol mismatch. |
 | `127` | Wrapped command could not be executed or spawned. |
@@ -678,7 +686,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 
 | Variable | Read by | Meaning |
 |---|---|---|
-| `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
+| `NICELY` | Wrapper, `run`, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
 | `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated fallback arguments for an auto-started `nicely serve` when `serve` is absent from `config.toml`. Ignored (with one stderr warning per server start when different after whitespace splitting) if `config.toml` sets `serve =`. |
 | `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`; an invalid value exits `64`). |
 | `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |
