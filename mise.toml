@@ -1,3 +1,7 @@
+[tasks.review]
+description = "Run a local tree-bound review of the current branch"
+run = "review-workflow local run"
+
 [tasks.verify]
 description = "Run cargo fmt, clippy, lint-ratchet, python tests, and cargo test"
 run = "tools/verify.sh"
