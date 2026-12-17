@@ -253,6 +253,52 @@ pub struct ReqObservation {
     pub ancestors: Vec<ProcKey>,
     /// Parent of the caller's process-group leader (recognises reparented children in a task's pgrp).
     pub pgrp_leader_parent: Option<ProcKey>,
+    /// Fixed memory (MB) the lease books, from the additive `mem=` key (`0` when absent).
+    #[serde(default)]
+    pub mem_fixed_mb: usize,
+    /// Memory (MB) each token books, the implicit slot included, from the additive `mem_pw=` key.
+    #[serde(default)]
+    pub mem_per_worker_mb: usize,
+    /// The lease's label for `top` and the event record, from the additive `task=` key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task: String,
+}
+
+impl ReqObservation {
+    /// A request as the socket edge saw it: `ancestry` is its peer's pgid, ancestors and
+    /// process-group leader's parent. Its memory and label come from the `REQ` line's keys.
+    pub fn new(
+        want: usize,
+        class: PriorityClass,
+        peer: Option<ProcKey>,
+        ancestry: (Option<i32>, Vec<ProcKey>, Option<ProcKey>),
+    ) -> Self {
+        let (peer_pgid, ancestors, pgrp_leader_parent) = ancestry;
+        Self {
+            want,
+            class,
+            peer,
+            peer_pgid,
+            ancestors,
+            pgrp_leader_parent,
+            mem_fixed_mb: 0,
+            mem_per_worker_mb: 0,
+            task: String::new(),
+        }
+    }
+
+    /// With the additive keys of its `REQ` line: `mem=`, `mem_pw=` and `task=`.
+    fn with_keys(mut self, fields: &[&str]) -> Self {
+        for (k, v) in fields.iter().filter_map(|f| f.split_once('=')) {
+            match k {
+                "mem" => self.mem_fixed_mb = v.parse().unwrap_or(0),
+                "mem_pw" => self.mem_per_worker_mb = v.parse().unwrap_or(0),
+                "task" => self.task = dec_wire(v),
+                _ => {}
+            }
+        }
+        self
+    }
 }
 
 /// Raw JSON object sent on a `NESTED <json>` line, parsed at the edge.
@@ -603,6 +649,29 @@ fn parse_nested(json: &str) -> ClientFrame {
     }
 }
 
+/// A `REQ N CLASS proto=P [key=value...]` line's fields after `REQ`.
+fn parse_req(
+    n: &str,
+    c: &str,
+    rest: &[&str],
+    expected_proto: u32,
+    req_obs: impl FnOnce(usize, PriorityClass) -> ReqObservation,
+) -> ClientFrame {
+    match rest.iter().find_map(|f| f.strip_prefix("proto=")) {
+        // Every `nicely run` that says its protocol hands off to the server's binary first.
+        None => ClientFrame::RunClientTooOld,
+        Some(p) if p.parse::<u32>().ok() != Some(expected_proto) => ClientFrame::ProtocolMismatch {
+            client_proto: p.to_string(),
+        },
+        Some(_) => match (n.parse::<usize>(), PriorityClass::parse(c)) {
+            (Ok(want), Some(class)) if want >= 1 => {
+                ClientFrame::Req(req_obs(want, class).with_keys(rest))
+            }
+            _ => ClientFrame::BadRequest,
+        },
+    }
+}
+
 pub fn parse_client_line(
     line: &str,
     expected_proto: u32,
@@ -615,19 +684,7 @@ pub fn parse_client_line(
 
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     match parts.as_slice() {
-        ["REQ", n, c, rest @ ..] => match rest.iter().find_map(|f| f.strip_prefix("proto=")) {
-            // Every `nicely run` that says its protocol hands off to the server's binary first.
-            None => ClientFrame::RunClientTooOld,
-            Some(p) if p.parse::<u32>().ok() != Some(expected_proto) => {
-                ClientFrame::ProtocolMismatch {
-                    client_proto: p.to_string(),
-                }
-            }
-            Some(_) => match (n.parse::<usize>(), PriorityClass::parse(c)) {
-                (Ok(want), Some(class)) if want >= 1 => ClientFrame::Req(req_obs(want, class)),
-                _ => ClientFrame::BadRequest,
-            },
-        },
+        ["REQ", n, c, rest @ ..] => parse_req(n, c, rest, expected_proto, req_obs),
         ["REQ", ..] => ClientFrame::BadRequest,
         ["PGID", p] => match p.parse::<i32>() {
             Ok(pgid) => ClientFrame::Pgid {
@@ -806,6 +863,9 @@ mod tests {
             peer_pgid: None,
             ancestors: Vec::new(),
             pgrp_leader_parent: None,
+            mem_fixed_mb: 0,
+            mem_per_worker_mb: 0,
+            task: String::new(),
         }
     }
 
@@ -884,6 +944,18 @@ mod tests {
             parse_client_line("REQ 3 gate proto=7 from_a_newer_version=1", 7, dummy_obs),
             granted,
             "later fields are additive"
+        );
+        // A lease's memory and label; an older `nicely run` sends none, and books none.
+        let mut booked = dummy_obs(3, PriorityClass::Gate);
+        (booked.mem_fixed_mb, booked.mem_per_worker_mb) = (1550, 900);
+        booked.task = "web:e2e run".into();
+        assert_eq!(
+            parse_client_line(
+                "REQ 3 gate proto=7 mem=1550 mem_pw=900 task=web:e2e%20run",
+                7,
+                dummy_obs
+            ),
+            ClientFrame::Req(booked)
         );
         assert_eq!(
             parse_client_line("REQ 3 gate", 7, dummy_obs),

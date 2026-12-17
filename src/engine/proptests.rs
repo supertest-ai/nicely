@@ -220,6 +220,8 @@ enum Action {
         want: usize,
         class: PriorityClass,
         nest_under_idx: Option<usize>,
+        /// `nicely run --mem-per-worker` in MB (also its `--mem`).
+        mem_pw: usize,
     },
     SendDone {
         conn_idx: usize,
@@ -286,8 +288,8 @@ fn action_strategy() -> impl Strategy<Value = Action> {
                 class,
                 peak_mc,
             }),
-        4 => (1usize..=4, class_strategy(), prop::option::of(0usize..8))
-            .prop_map(|(want, class, nest_under_idx)| Action::OpenLease { want, class, nest_under_idx }),
+        4 => (1usize..=4, class_strategy(), prop::option::of(0usize..8), prop::sample::select(vec![0usize, 0, 700, 2500]))
+            .prop_map(|(want, class, nest_under_idx, mem_pw)| Action::OpenLease { want, class, nest_under_idx, mem_pw }),
         2 => (0usize..12).prop_map(|conn_idx| Action::SendDone { conn_idx }),
         3 => (0usize..12).prop_map(|conn_idx| Action::CloseConn { conn_idx }),
         6 => (0usize..8, any::<bool>(), prop::bool::weighted(0.15), mem_avail_strategy(), vm_mb_strategy())
@@ -417,7 +419,7 @@ proptest! {
                         })),
                     }, 5);
                 }
-                Action::OpenLease { want, class, nest_under_idx } => {
+                Action::OpenLease { want, class, nest_under_idx, mem_pw } => {
                     let conn = ConnId(next_conn);
                     next_conn += 1;
                     let pk = ProcKey { pid: conn.0 as i32 + 100, start_time: conn.0 * 17 };
@@ -442,6 +444,9 @@ proptest! {
                             peer_pgid: Some(pk.pid),
                             ancestors,
                             pgrp_leader_parent: None,
+                            mem_fixed_mb: mem_pw / 2,
+                            mem_per_worker_mb: mem_pw,
+                            task: String::new(),
                         }),
                     }, 5);
                 }
@@ -654,6 +659,9 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
                 peer_pgid: Some(10),
                 ancestors: vec![],
                 pgrp_leader_parent: None,
+                mem_fixed_mb: 0,
+                mem_per_worker_mb: 0,
+                task: String::new(),
             }),
         },
     );
@@ -707,6 +715,9 @@ fn bounded_progress_queue_first_settlement_routes_taken_bytes_to_blocked_gate_he
                 peer_pgid: Some(11),
                 ancestors: vec![p_key],
                 pgrp_leader_parent: None,
+                mem_fixed_mb: 0,
+                mem_per_worker_mb: 0,
+                task: String::new(),
             }),
         },
     );
@@ -885,6 +896,9 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
                 peer_pgid: Some(10),
                 ancestors: vec![],
                 pgrp_leader_parent: None,
+                mem_fixed_mb: 0,
+                mem_per_worker_mb: 0,
+                task: String::new(),
             }),
         },
     );
@@ -938,6 +952,9 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
                 peer_pgid: Some(11),
                 ancestors: vec![p_key],
                 pgrp_leader_parent: None,
+                mem_fixed_mb: 0,
+                mem_per_worker_mb: 0,
+                task: String::new(),
             }),
         },
     );
@@ -1018,6 +1035,9 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
                 peer_pgid: Some(12),
                 ancestors: vec![c_key, p_key],
                 pgrp_leader_parent: None,
+                mem_fixed_mb: 0,
+                mem_per_worker_mb: 0,
+                task: String::new(),
             }),
         },
     );
@@ -1060,6 +1080,9 @@ fn bounded_progress_intermediate_splice_reparents_both_implicit_and_explicit_sib
                 peer_pgid: Some(13),
                 ancestors: vec![c_key, p_key],
                 pgrp_leader_parent: None,
+                mem_fixed_mb: 0,
+                mem_per_worker_mb: 0,
+                task: String::new(),
             }),
         },
     );
@@ -1498,6 +1521,9 @@ impl LeaseHarness {
                 peer_pgid: Some(peer.pid),
                 ancestors: ancestors.to_vec(),
                 pgrp_leader_parent: None,
+                mem_fixed_mb: 0,
+                mem_per_worker_mb: 0,
+                task: String::new(),
             }),
         });
         let mut created_lease = None;

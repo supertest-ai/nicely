@@ -18,6 +18,7 @@ use crate::snapshot::{self, Head, HttpStatus, RunView, Snapshot, TaskView};
 
 mod snapshot_view;
 pub use snapshot_view::build_snapshot;
+use snapshot_view::container_status_fields;
 
 /// Exhaustive set of IO intents executed by the thin runtime handlers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -386,6 +387,9 @@ pub struct SampleRecord {
     pub running: usize,
     #[serde(default)]
     pub queued: usize,
+    /// `nicely run` leases holding tokens at this sample: how each lease scaled over time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leases: Vec<crate::snapshot::LeaseView>,
 }
 
 /// Complete typed task record carrying all v0.5.0 fields plus every `#45` decision-context field
@@ -658,13 +662,6 @@ pub fn normalize_nested_record(t_ms: u64, user: Option<UserId>, raw: RawNested) 
     }
 }
 
-fn container_status_fields(w: &WorldState) -> (Option<usize>, Option<usize>, Option<usize>) {
-    match (w.container_budget_mb(), w.machine.container_vm_mem_mb) {
-        (Some(budget), Some(vm)) => (Some(budget), Some(w.reserved_container_mem_mb()), Some(vm)),
-        _ => (None, None, None),
-    }
-}
-
 fn wait_by(t: &TaskState) -> BTreeMap<String, u64> {
     t.wait
         .by
@@ -821,6 +818,7 @@ pub fn build_sample_record(w: &WorldState) -> SampleRecord {
         mem_backstop: w.machine.mem_pressure,
         running,
         queued,
+        leases: snapshot_view::lease_views(w),
     }
 }
 

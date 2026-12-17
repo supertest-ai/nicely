@@ -67,6 +67,9 @@ fn req_frame(
         peer_pgid: Some(peer.pid),
         ancestors,
         pgrp_leader_parent: None,
+        mem_fixed_mb: 0,
+        mem_per_worker_mb: 0,
+        task: String::new(),
     })
 }
 
@@ -3721,6 +3724,105 @@ fn unhelpable_head_does_not_reclaim_tokens_from_a_running_lease() {
             .any(|ef| matches!(ef, Effect::TakeTokens { .. })),
         "unhelpable head must not reclaim tokens from active lease: {e_head:?}"
     );
+    s.world.check_invariants().unwrap();
+}
+
+fn req_frame_mem(want: usize, peer: ProcKey, mem_fixed_mb: usize, mem_pw_mb: usize) -> ClientFrame {
+    let mut f = req_frame(want, PriorityClass::Gate, peer, vec![]);
+    if let ClientFrame::Req(ref mut obs) = f {
+        obs.mem_fixed_mb = mem_fixed_mb;
+        obs.mem_per_worker_mb = mem_pw_mb;
+    }
+    f
+}
+
+#[test]
+fn a_lease_grows_only_by_tokens_whose_memory_fits_and_reclaimed_tokens_release_it() {
+    let mut cfg = EngineConfig::new(8, 10_000);
+    cfg.reserve = 0;
+    let mut s = EngineState::new(cfg, 1_700_000_000_000);
+    let mut seq = 0u64;
+    let lease = LeaseId(1);
+    let tokens = |s: &EngineState| s.world.subtree_tokens(lease);
+    let booked = |s: &EngineState| s.world.leases[&lease].reserved_mem_mb();
+
+    // A task holds 5000 of the 10000 MB budget.
+    let e = request(
+        &mut s,
+        &mut seq,
+        ConnId(1),
+        None,
+        want_frame_mem(1, 1, PriorityClass::Gate, 5_000),
+    );
+    assert_eq!(granted_conns(&e), vec![ConnId(1)]);
+
+    // `nicely run -n 4 --mem 1000M --mem-per-worker 2000M`: CPUs for 4 tokens, memory for 2.
+    let peer = ProcKey {
+        pid: 500,
+        start_time: 1,
+    };
+    let e = request(
+        &mut s,
+        &mut seq,
+        ConnId(2),
+        Some(peer),
+        req_frame_mem(4, peer, 1_000, 2_000),
+    );
+    drive_fifo_effects(&mut s, &mut seq, e);
+    assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
+
+    // The task ends under memory pressure: the backstop grants no more memory. The event record
+    // keeps what the lease holds.
+    let e = sample_mem(&mut s, &mut seq, 10_000, true, vec![]);
+    let recorded = e.iter().find_map(|ef| match ef {
+        Effect::Record { record } => match record.as_ref() {
+            EventRecord::Sample(r) => Some(r.leases.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    let recorded = recorded.expect("a sample record");
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|l| (l.tokens, l.mem_mb))
+            .collect::<Vec<_>>(),
+        vec![(2, 5_000)]
+    );
+    let (conn, frame) = (ConnId(1), ClientFrame::Done);
+    send(&mut s, &mut seq, WireKind::Frame { conn, frame });
+    let e = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+    drive_fifo_effects(&mut s, &mut seq, e);
+    assert_eq!(tokens(&s), 2, "no growth under memory pressure");
+
+    // Pressure clears: the memory fits, and the lease grows to its 4 tokens.
+    let e = sample_mem(&mut s, &mut seq, 10_000, false, vec![]);
+    drive_fifo_effects(&mut s, &mut seq, e);
+    assert_eq!((tokens(&s), booked(&s)), (4, 9_000));
+    assert_eq!(s.world.reserved_mem_mb(), 9_000);
+
+    // A 6-CPU task needs tokens back: the reclaimed ones release their memory.
+    let e = request(
+        &mut s,
+        &mut seq,
+        ConnId(3),
+        None,
+        want_frame(6, 6, PriorityClass::Gate, None),
+    );
+    let (op, max) = e
+        .iter()
+        .find_map(|ef| match ef {
+            Effect::TakeTokens { op, lease: l, max } if *l == lease => Some((*op, *max)),
+            _ => None,
+        })
+        .expect("the lease's idle tokens are reclaimed");
+    let e = send(
+        &mut s,
+        &mut seq,
+        WireKind::TokensTaken { op, lease, n: max },
+    );
+    assert_eq!((tokens(&s), booked(&s)), (2, 5_000));
+    assert_eq!(granted_conns(&e), vec![ConnId(3)]);
     s.world.check_invariants().unwrap();
 }
 

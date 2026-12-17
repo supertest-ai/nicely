@@ -5,8 +5,10 @@
 //! is ever carried in `WorldState`. Immediately after projection, `commit_plan` applies the
 //! plan's commitments (grants, pending `OpId`s, `past_head`, `GrantContext`, `wait_by`)
 //! synchronously inside `step_batch` before Layer 4 emits effects.
+mod grow;
 mod policies;
 
+use self::grow::{lease_room, plan_grow};
 #[cfg(test)]
 pub(crate) use self::policies::OVERRUN_SHADOW_HORIZON_MS;
 use self::policies::{plan_easy_walk, plan_fifo_walk};
@@ -940,7 +942,7 @@ pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBo
                 0
             };
             let avail_tokens = ((w.pool_mc() + credit_mc).max(0) / 1000) as usize;
-            avail_tokens >= 1
+            avail_tokens >= 1 && l.tokens_fitting_mem(0, w.max_free_mem_if_drained_mb()) >= 1
         }
     }
 }
@@ -1414,7 +1416,8 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
     // Sub-pass 2: Unified Queue Walk (run-alone exclusivity, draining oversize head,
     //             then FIFO vs. EASY / group).
     // ------------------------------------------------------------------
-    let mut grow_cap_mc: Option<u64> = None; // None = unlimited (no blocked head); Some(c) = cap.
+    // None = unlimited (no blocked head); Some((mc, mem)) = what lease growth may take.
+    let mut grow_cap: Option<(u64, usize)> = None;
     if w.has_run_alone_active() {
         let alone_end_mono_ms = w.tasks.values().find_map(|t| {
             let g = t.grant.filter(|_| t.run_alone())?;
@@ -1431,7 +1434,7 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
             room,
             &mut plan,
         );
-        grow_cap_mc = Some(0);
+        grow_cap = Some((0, 0));
     } else if let Some((drain_idx, drain_tid, drain_lb, drain_kind)) =
         queue.iter().enumerate().find_map(|(idx, &q)| {
             let QueueId::Task(tid) = q else {
@@ -1501,71 +1504,20 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
                 }
             }
         }
-        grow_cap_mc = Some(0);
+        grow_cap = Some((0, 0));
     } else {
         match w.config.sched {
             SchedMode::Fifo => {
-                plan_fifo_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
+                plan_fifo_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap);
             }
             SchedMode::Easy | SchedMode::Group => {
-                plan_easy_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap_mc);
+                plan_easy_walk(w, &queue, &targets, &mut room, &mut plan, &mut grow_cap);
             }
         }
     }
 
-    // ------------------------------------------------------------------
     // Sub-pass 3: Grow (already-running root leases only, after queue walk, respecting head cap).
-    // ------------------------------------------------------------------
-    let mut grow_room_mc = room.free_mc.max(0) as u64;
-    if let Some(cap) = grow_cap_mc {
-        grow_room_mc = grow_room_mc.min(cap);
-    }
-    let mut grow_tokens = (grow_room_mc / 1000) as usize;
-    if grow_tokens > 0 {
-        let mut active_roots: Vec<(u8, u64, LeaseId)> = w
-            .leases
-            .values()
-            .filter(|l| l.owner.is_none() && l.is_active())
-            .map(|l| (l.class.rank(), l.seq, l.id))
-            .collect();
-        active_roots.sort_unstable();
-
-        // Pass 1: bring active roots up to their fair target; Pass 2: beyond share up to `want`.
-        for beyond_share in [false, true] {
-            if grow_tokens == 0 {
-                break;
-            }
-            if beyond_share
-                && active_roots.iter().any(|&(_, _, lid)| {
-                    w.subtree_tokens(lid) < targets.get(&lid).copied().unwrap_or(0)
-                })
-            {
-                break;
-            }
-            for &(_, _, lid) in &active_roots {
-                if grow_tokens == 0 {
-                    break;
-                }
-                let l = &w.leases[&lid];
-                let cur = w.subtree_tokens(lid);
-                let goal = if beyond_share {
-                    l.want
-                } else {
-                    targets.get(&lid).copied().unwrap_or(l.want).min(l.want)
-                };
-                if cur < goal {
-                    let add = (goal - cur).min(grow_tokens);
-                    plan.puts.push(PlannedPut {
-                        target: lid,
-                        source: TokenSource::PoolRoot(lid),
-                        n: add,
-                    });
-                    grow_tokens -= add;
-                }
-            }
-        }
-    }
-
+    plan_grow(w, &targets, room, grow_cap, &mut plan);
     plan
 }
 
@@ -1682,9 +1634,6 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
                 other.past_head = None;
             }
         }
-    }
-    if w.host_mem_budget_mb() < prev_host_budget {
-        w.sync_host_mem_debt();
     }
     if admitted_unmeasured {
         let active_unmeasured = w
@@ -1805,6 +1754,11 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
             rl.root_charge_mc = rl.root_charge_mc.saturating_add((put.n as u64) * 1000);
         }
         cdelta.put_tokens.push((op, put.target, put.n));
+    }
+
+    // After every booking of this pass, leases' included: a budget that stepped down books debt.
+    if w.host_mem_budget_mb() < prev_host_budget {
+        w.sync_host_mem_debt();
     }
 
     // 7. Update blocked reasons for waiting tasks.

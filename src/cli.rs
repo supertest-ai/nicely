@@ -66,10 +66,30 @@ pub(crate) struct ReplayOptions {
 pub(crate) struct RunOptions {
     #[arg(short = 'n')]
     pub n: Option<usize>,
+    /// Fixed memory the lease books while it runs, as the task wrapper's `--mem`.
+    #[arg(long = "mem", allow_hyphen_values = true, value_parser = |v: &str| crate::wrapper::size_mb(v).ok_or("expected a memory size"))]
+    pub mem_fixed: Option<usize>,
+    /// Memory each token books, the implicit slot included, as the task wrapper's flag.
+    #[arg(long, allow_hyphen_values = true, value_parser = |v: &str| crate::wrapper::size_mb(v).ok_or("expected a memory size"))]
+    pub mem_per_worker: Option<usize>,
     #[arg(long = "class", allow_hyphen_values = true, default_value = "gate")]
     pub class: String,
     #[arg(last = true, required = true)]
     pub command: Vec<String>,
+}
+
+impl RunOptions {
+    /// The memory flag given, if any: a server older than these refuses it.
+    pub fn mem_flag(&self) -> Option<&'static str> {
+        match (self.mem_fixed, self.mem_per_worker) {
+            (_, Some(_)) => Some("--mem-per-worker"),
+            (Some(_), None) => Some("--mem"),
+            (None, None) => None,
+        }
+    }
+
+    /// Flags given at most once.
+    pub const ONCE: &[&str] = &["--class", "--mem", "--mem-per-worker"];
 }
 
 #[derive(Parser)]

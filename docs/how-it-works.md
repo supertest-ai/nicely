@@ -325,6 +325,14 @@ grants whole worker counts (`{cpus}`):
 Leaf tasks (`nicely [flags] -- CMD`) and top-level jobserver leases (`nicely run -n N -- CMD`) share
 one unified priority queue and one conserved millicore pool.
 
+A top-level lease declared with `--mem` and `--mem-per-worker` also books host memory, from the same
+budget as leaf tasks: `mem + mem-per-worker × n` while it holds `n` tokens. Admission gives it only
+as many tokens as both CPUs and memory allow, and growth adds a token only when its memory fits the
+free budget, the OS's available memory, and (under EASY) what the head's reservation leaves; the
+memory-pressure backstop stops growth like any new grant. Reclaim is still driven by CPU demand: a
+reclaimed token releases its memory, but the server doesn't take tokens back only to free memory for
+a waiting task, which waits for the lease to shrink or end, as it would for a running task.
+
 | Mode | Recommended for | Behavior |
 |---|---|---|
 | `--sched group` | **Default** (recommended for multi-agent / multi-run machines) | Priority classes + oldest run first + arrival order within a run + EASY backfilling + learned width caps. |
@@ -526,13 +534,15 @@ test calling `cargo build` via `nicely run`):
   container memory leaves its children's container memory unmetered. Client memory (`--mem`,
   `--mem-per-worker`) is metered against the parent's client grant only.
 - **Nested `nicely run`:** Inside a live governed task, `nicely run -n N` creates a private
-  jobserver FIFO capped at `min(N, NICELY_CPUS)` without contacting the server.
+  jobserver FIFO capped at `min(N, NICELY_CPUS)` without contacting the server. Its `--mem` and
+  `--mem-per-worker` are ignored there: the task's grant already holds the memory.
 - **Server-tracked nested leases:** A `nicely run` inside another `nicely run` lease (or a legacy
   client) is tracked by the server's token-ownership tree using `(pid, start_time)` process keys so
   the child immediately borrows the parent's implicit slot (1 token, zero extra pool charge) and can
   transfer spare explicit tokens from the parent's FIFO without deadlocking even on a 1-core pool.
   A parent must belong to the same user (the connections' `SO_PEERCRED` uid): a `nicely run`
-  under another user's task or lease is a top-level lease of its own.
+  under another user's task or lease is a top-level lease of its own. Such a nested lease books no memory of
+  its own, even if it outlives its parent: the root's `--mem`/`--mem-per-worker` covers it.
 
 ## 6. The pure-step engine and offline replay
 

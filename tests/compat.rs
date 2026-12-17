@@ -422,6 +422,7 @@ fn invalid_invocations_have_the_legacy_usage_exit_status() {
         (&["--help"], usage),
         (&["run", "-n", "0", "--", "echo"], usage),
         (&["run", "-n", "2", "echo"], usage),
+        (&["run", "--mem-per-worker", "bogus", "--", "echo"], usage),
         (&["serve", "--pool", "bogus"], usage),
         (&["--provisional", "--", "echo"], usage),
         (&["--probe-json", "--", "echo"], usage),

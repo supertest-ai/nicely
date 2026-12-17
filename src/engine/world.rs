@@ -4,6 +4,7 @@
 //! and grant contexts. Never stores derived scheduling decisions (`head`, `reservation`, `spares`).
 mod fifo;
 mod leases;
+pub use leases::{ImplicitSlot, LeasePhase, LeaseState, TakePurpose, TokenSource};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -386,143 +387,6 @@ impl TaskState {
         let floor_mc = CHARGE_DECAY_FLOOR_MC.max(lent_floor_mc);
         let target = ceil50(with_headroom).max(floor_mc).min(max_mc);
         (target < self.charge_mc).then_some(target)
-    }
-}
-
-/// Implicit (non-FIFO) token slot of an active lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ImplicitSlot {
-    SelfHeld,
-    LentTo(LeaseId),
-}
-
-/// Lifecycle phase of a lease connection.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LeasePhase {
-    Waiting,
-    /// `MakeFifo` is in flight; capacity is already committed.
-    Opening {
-        op: OpId,
-        target_tokens: usize,
-    },
-    /// `MakeFifo` succeeded; initial `PutTokens` is in flight before `Send(GRANT)`.
-    SetupPut {
-        op: OpId,
-        target_tokens: usize,
-    },
-    /// `GRANT` has been sent; lease is live.
-    Active,
-    /// Closing: waiting on any required terminal ops before releasing charge.
-    Closing(ClosingState),
-}
-
-/// Exact settlement tracker for the 6 terminal charge-release rules in ADR 0001 §3.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClosingState {
-    pub awaiting_make_fifo: Option<OpId>,
-    pub awaiting_puts: BTreeSet<OpId>,
-    pub awaiting_remove_fifo: Option<OpId>,
-    pub awaiting_kill: Option<OpId>,
-    pub awaiting_eof: bool,
-    /// Tokens from late/closing puts settled into this FIFO's teardown ledger, returned once on
-    /// `FifoRemoved`.
-    pub teardown_tokens: Vec<(TokenSource, usize)>,
-    /// True while this closing child still holds its owner's implicit slot (or explicit-funded
-    /// implicit slot / task slot) until teardown settles (`FifoRemoved` + `KillDone`).
-    pub holds_own_implicit: bool,
-}
-
-impl ClosingState {
-    pub fn is_settled(&self) -> bool {
-        self.awaiting_make_fifo.is_none()
-            && self.awaiting_puts.is_empty()
-            && self.awaiting_remove_fifo.is_none()
-            && self.awaiting_kill.is_none()
-            && !self.awaiting_eof
-    }
-}
-
-/// Backing source for an in-flight `PutTokens` operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TokenSource {
-    /// Backed by a live owner's grant (reparented if intermediate owner closes; rebased to
-    /// `PoolRoot` if root promotes target).
-    BorrowedFrom(OwnerId),
-    /// Backed by a root lease's own pool charge (or pool capacity directly).
-    PoolRoot(LeaseId),
-}
-
-/// Purpose of an in-flight `TakeTokens` operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TakePurpose {
-    ReclaimToPool,
-    RestoreToOwner,
-    TransferToChild { child: LeaseId },
-    FundChildImplicit { child: LeaseId },
-}
-
-/// Carried state for a lease connection.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LeaseState {
-    pub id: LeaseId,
-    pub conn: ConnId,
-    pub seq: u64,
-    pub want: usize,
-    pub class: PriorityClass,
-    pub arrival_mono_ms: u64,
-    pub arrival_wall_ms: u64,
-    pub peer: Option<ProcKey>,
-    /// The connection's kernel-verified uid: a lease nests only under its own user's work.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<UserId>,
-    pub pgid: Option<i32>,
-    pub leader_start_time: Option<u64>,
-    pub phase: LeasePhase,
-    /// `None` = root lease charged directly to the pool; `Some(owner)` = nested child lease.
-    pub owner: Option<OwnerId>,
-    pub implicit: ImplicitSlot,
-    /// Explicit tokens confirmed delivered into this lease's FIFO via `TokensPut` and not yet
-    /// removed via `TokensTaken`.
-    pub issued_explicit: usize,
-    /// Delivered explicit tokens currently held in child leases' FIFOs.
-    pub lent_bytes: BTreeMap<LeaseId, usize>,
-    /// Children whose implicit slot was funded by a real byte taken from this lease's FIFO.
-    pub lent_implicit_from_explicit: BTreeSet<LeaseId>,
-    /// Stable owner-local FIFO queue for nested requests waiting on this lease.
-    pub local_queue: VecDeque<LeaseId>,
-    /// Pool charge (millicores) committed to this lease as a root (0 while borrowed from an owner).
-    pub root_charge_mc: u64,
-    pub done: bool,
-    pub cancelled: bool,
-    pub eof: bool,
-    pub grant_sent: bool,
-    pub taker_armed: Option<OpId>,
-}
-
-impl LeaseState {
-    pub fn is_active(&self) -> bool {
-        matches!(self.phase, LeasePhase::Active)
-    }
-
-    pub fn is_closing(&self) -> bool {
-        matches!(self.phase, LeasePhase::Closing(_))
-    }
-
-    pub fn is_waiting(&self) -> bool {
-        matches!(self.phase, LeasePhase::Waiting)
-    }
-
-    pub fn is_eligible_owner(&self) -> bool {
-        self.is_active() && !self.done && !self.cancelled
-    }
-
-    /// Total tokens physically held by this lease itself (1 implicit + delivered explicit bytes).
-    pub fn held_tokens(&self) -> usize {
-        if self.is_waiting() || self.is_closing() {
-            0
-        } else {
-            1 + self.issued_explicit
-        }
     }
 }
 
@@ -938,6 +802,7 @@ impl WorldState {
             .values()
             .map(TaskState::host_reserved_mem_mb)
             .chain(self.pending_task_cancellations().map(|(_, mem, _, _)| mem))
+            .chain(self.leases.values().map(LeaseState::reserved_mem_mb))
             .sum()
     }
 
@@ -997,6 +862,7 @@ impl WorldState {
                 self.pending_task_cancellations()
                     .map(|(_, _, releasable, _)| releasable),
             )
+            .chain(self.leases.values().map(LeaseState::reserved_mem_mb))
             .sum();
         active
             .saturating_add(self.released_before_sample_mb)
@@ -1528,35 +1394,18 @@ impl WorldState {
                 let seq = self.next_arrival_seq;
                 self.next_arrival_seq += 1;
                 let owner = self.resolve_owner(user, &obs.ancestors, obs.pgrp_leader_parent);
-                self.leases.insert(
+                let (now_mono_ms, now_wall_ms) = (self.now_mono_ms, self.now_wall_ms);
+                let l = LeaseState::arrived(
                     lease,
-                    LeaseState {
-                        id: lease,
-                        conn,
-                        seq,
-                        want: obs.want,
-                        class: obs.class,
-                        arrival_mono_ms: self.now_mono_ms,
-                        arrival_wall_ms: self.now_wall_ms,
-                        peer: obs.peer,
-                        user,
-                        pgid: None,
-                        leader_start_time: None,
-                        phase: LeasePhase::Waiting,
-                        owner,
-                        implicit: ImplicitSlot::SelfHeld,
-                        issued_explicit: 0,
-                        lent_bytes: BTreeMap::new(),
-                        lent_implicit_from_explicit: BTreeSet::new(),
-                        local_queue: VecDeque::new(),
-                        root_charge_mc: 0,
-                        done: false,
-                        cancelled: false,
-                        eof: false,
-                        grant_sent: false,
-                        taker_armed: None,
-                    },
+                    conn,
+                    seq,
+                    user,
+                    owner,
+                    &obs,
+                    now_mono_ms,
+                    now_wall_ms,
                 );
+                self.leases.insert(lease, l);
                 if let Some(owner_id) = owner {
                     match owner_id {
                         OwnerId::Lease(plid) => {

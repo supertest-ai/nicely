@@ -673,15 +673,8 @@ fn client_reader_thread(
     let mut reader = FdLines::new(stream);
     while let Some(line) = reader.next_line() {
         let mut frame = parse_client_line(&line, identity::PROTOCOL, |want, class| {
-            let (peer_pgid, ancestors, pgrp_leader_parent) = sampler::observe_req_ancestry(peer);
-            crate::engine::wire::ReqObservation {
-                want,
-                class,
-                peer,
-                peer_pgid,
-                ancestors,
-                pgrp_leader_parent,
-            }
+            let ancestry = sampler::observe_req_ancestry(peer);
+            crate::engine::wire::ReqObservation::new(want, class, peer, ancestry)
         });
         if let ClientFrame::Pgid {
             pgid,

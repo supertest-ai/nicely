@@ -23,6 +23,9 @@ mod watchdog;
 /// (`EX_TEMPFAIL`).
 pub(crate) const EXIT_SERVER_TOO_OLD: i32 = 76;
 
+/// First release whose `nicely run` books its lease's memory (`--mem`, `--mem-per-worker`).
+pub(crate) const RUN_MEM_MIN_VERSION: &str = "0.11.1";
+
 /// Original arrival (epoch ms) of this wrapper's queued request once it has asked a server, or 0.
 /// A hand-off passes it on as `NICELY_REQUEUE`, so the binary taking over re-asks with
 /// `arrived_ms=` and keeps the task's place in the queue.
@@ -351,11 +354,37 @@ pub fn other_server(sock: &Path) -> Option<crate::identity::Identity> {
 /// does. A `run` older than [`crate::identity::RUN_MIN_CLIENT_VERSION`] never hands off and leaves
 /// `NICELY_HANDOFF` in its command's environment, where a wrapper would take it for its own: such
 /// a binary gets no marker.
-pub fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
+fn exec_server_binary_for_run(id: &crate::identity::Identity) -> i32 {
     let min = crate::identity::parse_version(crate::identity::RUN_MIN_CLIENT_VERSION)
         .expect("RUN_MIN_CLIENT_VERSION must be valid semver");
     let strips = crate::identity::parse_version(&id.version).is_some_and(|v| v >= min);
     hand_to(id, strips.then(|| handoff_marker(id)))
+}
+
+/// Hands a `nicely run` to the server's binary, as [`exec_server_binary_for_run`] does, unless that
+/// server predates `mem_flag` (the memory flag it was given): then it exits
+/// [`EXIT_SERVER_TOO_OLD`] rather than run the command with its memory unbooked. `nicely run`
+/// never starts or retires a server, so it has no older server to wait out.
+pub fn hand_off_run(id: &crate::identity::Identity, mem_flag: Option<&'static str>) -> i32 {
+    if let Some(req) = run_too_old(id, mem_flag) {
+        eprintln!(
+            "{}",
+            skew_message(id.pid, &id.version, req.flag, req.version, true)
+        );
+        return EXIT_SERVER_TOO_OLD;
+    }
+    exec_server_binary_for_run(id)
+}
+
+fn run_too_old(
+    id: &crate::identity::Identity,
+    mem_flag: Option<&'static str>,
+) -> Option<MinServerVersion> {
+    let required = mem_flag.map(|flag| MinServerVersion {
+        flag,
+        version: RUN_MEM_MIN_VERSION,
+    });
+    incompatible_flag(required, &id.version)
 }
 
 /// Runs the current request using the server's binary, with `NICELY_HANDOFF` set to the server's

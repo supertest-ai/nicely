@@ -1707,7 +1707,8 @@ fn nicely_run_in_a_task_holding_the_whole_pool_runs_on_a_private_jobserver() {
             "--",
             "sh",
             "-c",
-            r#""$1" run -n 2 -- python3 "$2" && "$1" run -n 8 -- python3 "$2""#,
+            // Inside a task, memory flags are accepted and change nothing: the task booked it.
+            r#""$1" run -n 2 -- python3 "$2" && "$1" run -n 8 --mem-per-worker 900M -- python3 "$2""#,
             "sh",
             NICELY,
             probe.to_str().unwrap(),
@@ -1777,7 +1778,17 @@ fn nicely_run_with_an_untrusted_parent_leases_from_the_server_and_says_so() {
     let rows: [(&str, &[&str], _, _, _); 2] = [
         (
             "parent gone",
-            &["run", "-n", "4", "--", "sh", "-c", print],
+            &[
+                "run",
+                "-n",
+                "4",
+                "--mem-per-worker",
+                "100M",
+                "--",
+                "sh",
+                "-c",
+                print,
+            ],
             Some(&stale),
             format!(
                 "nicely: no task serves NICELY_PARENT={}: asking the server instead",

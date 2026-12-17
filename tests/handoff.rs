@@ -983,23 +983,39 @@ fn an_older_supervised_server_refuses_a_flag_it_predates() {
 
     let handoff_log = spy_exe(&e);
 
-    let out = e
-        .nicely(
-            Path::new(NICELY),
-            &["--cpus", "1", "--container-mem=1G", "--", "touch", "ran"],
-        )
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(76), "{out:?}");
-    assert!(!e.dir.join("ran").exists(), "command must not run");
-    assert!(!handoff_log.exists(), "old binary must never receive argv");
-    assert!(alive(old_pid), "supervised server must stay running");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim(),
-        format!(
-            "nicely: server {old_pid} is 0.8.13, older than this request needs (--container-mem ≥ 0.8.14); refusing"
-        )
-    );
+    // `nicely run` never retires a server, so it refuses any older one its memory flags predate.
+    for (args, needs) in [
+        (
+            &["--cpus", "1", "--container-mem=1G", "--", "touch", "ran"][..],
+            "--container-mem ≥ 0.8.14",
+        ),
+        (
+            &["run", "--mem-per-worker", "900M", "--", "touch", "ran"][..],
+            "--mem-per-worker ≥ 0.11.1",
+        ),
+        (
+            &["run", "--mem", "1G", "--", "touch", "ran"][..],
+            "--mem ≥ 0.11.1",
+        ),
+    ] {
+        let out = e.nicely(Path::new(NICELY), args).output().unwrap();
+        assert_eq!(out.status.code(), Some(76), "{args:?}: {out:?}");
+        assert!(
+            !e.dir.join("ran").exists(),
+            "{args:?}: command must not run"
+        );
+        assert!(
+            !handoff_log.exists(),
+            "{args:?}: old binary must never receive argv"
+        );
+        assert!(alive(old_pid), "supervised server must stay running");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).trim(),
+            format!(
+                "nicely: server {old_pid} is 0.8.13, older than this request needs ({needs}); refusing"
+            )
+        );
+    }
 }
 
 #[test]

@@ -3,7 +3,19 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
-## Unreleased (0.11.0)
+## Unreleased
+
+### Features
+
+- **`nicely run --mem SIZE --mem-per-worker SIZE` books a lease's memory.** A lease holding `n`
+  jobserver tokens books `mem + mem-per-worker × n` against the server's memory budget: it starts
+  when its first token fits and grows by a token only when that token's memory fits too, under the
+  same budget, available-memory and pressure checks as leaf tasks. A runner can scale its own
+  workers inside one governed lease without pushing the host into swap. A top-level lease is now a
+  row in `nicely top` and carried in `nicely status --json` and each `sample` event (`leases`).
+  Against a server older than these flags, `nicely run` exits `76`.
+
+## 0.11.0
 
 ### Breaking changes
 
