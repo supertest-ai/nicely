@@ -6,7 +6,9 @@
 
 Functions: clippy's too_many_lines and cognitive_complexity, thresholds in clippy.toml.
 `cargo clippy --bins` compiles neither #[cfg(test)] code nor tests/, so tests are exempt.
-clippy sees only the code built for its OS, so functions are checked on Linux only.
+clippy sees only the code built for its target, so functions are always checked as built for
+Linux: off Linux, clippy checks for x86_64-unknown-linux-gnu (rust-toolchain installs it) and the
+ratchet fails if it can't.
 Files: production lines (not blank, not comments, not #[cfg(test)] items) over FILE_LIMIT.
 Every entry must match exactly: a new or grown offender fails, and so does one that shrank
 or went away until its entry is lowered, so the list only ever shrinks.
@@ -114,11 +116,11 @@ def big_files():
 
 def main(update):
     now = {"files": big_files()}
-    if sys.platform == "linux":
-        clippy = ["cargo", "clippy", "--bins", "--message-format=json", "--", "-A", "clippy::all"]
-        out = subprocess.run(clippy + [a for lint in LINTS for a in ("--force-warn", "clippy::" + lint)], cwd=ROOT,
-                             stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout
-        now.update(offenders(out.splitlines()))
+    target = [] if sys.platform == "linux" else ["--target", "x86_64-unknown-linux-gnu"]
+    clippy = ["cargo", "clippy", "--bins"] + target + ["--message-format=json", "--", "-A", "clippy::all"]
+    out = subprocess.run(clippy + [a for lint in LINTS for a in ("--force-warn", "clippy::" + lint)], cwd=ROOT,
+                         stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout
+    now.update(offenders(out.splitlines()))
     with open(BASELINE, encoding="utf-8") as fh:
         base = json.load(fh)
     if update:
