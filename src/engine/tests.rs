@@ -3908,6 +3908,79 @@ fn a_head_waiting_only_on_lease_held_memory_lets_a_task_that_fits_now_run() {
 }
 
 #[test]
+fn a_lease_backfills_only_the_memory_the_heads_reservation_leaves() {
+    // Completes every take until no take stays armed. A loop that never settles fails.
+    fn settle(s: &mut EngineState, seq: &mut u64, e: Vec<Effect>) -> Vec<Effect> {
+        let mut all = drive_fifo_effects(s, seq, e);
+        for _ in 0..20 {
+            let takes: Vec<_> = all
+                .iter()
+                .filter_map(|ef| match ef {
+                    Effect::TakeTokens { op, lease, max } => Some((*op, *lease, *max)),
+                    _ => None,
+                })
+                .filter(|(op, _, _)| s.world.pending_ops.contains_key(op))
+                .collect();
+            if takes.is_empty() {
+                return all;
+            }
+            for (op, lease, n) in takes {
+                let e = send(s, seq, WireKind::TokensTaken { op, lease, n });
+                all.extend(drive_fifo_effects(s, seq, e));
+            }
+        }
+        panic!("takes never settled");
+    }
+    for sched in [SchedMode::Easy, SchedMode::Group] {
+        let mut cfg = EngineConfig::new(8, 10_000);
+        cfg.sched = sched;
+        cfg.reserve = 0;
+        let mut s = EngineState::new(cfg, 1_700_000_000_000);
+        let mut seq = 0u64;
+
+        // A task holding 3000 MB runs with an expected end. The head needs 8000 MB. The head
+        // therefore reserves at that task's end.
+        let running = want_frame_mem(2, 2, PriorityClass::Gate, 3_000);
+        let e = request(&mut s, &mut seq, ConnId(1), None, running);
+        assert_eq!(granted_conns(&e), vec![ConnId(1)], "{sched:?}");
+        let head = want_frame_mem(2, 2, PriorityClass::Gate, 8_000);
+        let e = request(&mut s, &mut seq, ConnId(2), None, head);
+        assert!(granted_conns(&e).is_empty(), "{sched:?}");
+
+        // A lease asks for 8 tokens at 2000 MB each. 7000 MB is free now. The head's reservation
+        // leaves 2000 MB.
+        let peer = ProcKey {
+            pid: 500,
+            start_time: 1,
+        };
+        let e = request(
+            &mut s,
+            &mut seq,
+            ConnId(3),
+            Some(peer),
+            req_frame_mem(8, peer, 0, 2_000),
+        );
+        settle(&mut s, &mut seq, e);
+        let e = sample_mem(&mut s, &mut seq, 10_000, false, vec![]);
+        settle(&mut s, &mut seq, e);
+        let booked = s.world.leases[&LeaseId(1)].reserved_mem_mb();
+        assert!(booked > 0, "{sched:?}: the lease runs");
+        assert!(
+            booked + 8_000 <= 10_000,
+            "{sched:?}: the lease booked {booked} MB"
+        );
+
+        // The task ends. The head then fits beside the lease. Every take settles.
+        let (conn, frame) = (ConnId(1), ClientFrame::Done);
+        send(&mut s, &mut seq, WireKind::Frame { conn, frame });
+        let e = send(&mut s, &mut seq, WireKind::ConnClosed { conn: ConnId(1) });
+        let e = settle(&mut s, &mut seq, e);
+        assert_eq!(granted_conns(&e), vec![ConnId(2)], "{sched:?}");
+        s.world.check_invariants().unwrap();
+    }
+}
+
+#[test]
 fn unhelpable_head_with_small_running_task_still_admits_tasks_behind_it() {
     for sched in [SchedMode::Fifo, SchedMode::Easy, SchedMode::Group] {
         let mut cfg = EngineConfig::new(8, 12_000);

@@ -177,10 +177,9 @@ impl LeaseState {
 
     /// Host memory (MB) this lease books at `tokens` pool tokens. The booking is
     /// `mem + mem_per_worker × tokens` while the lease holds tokens. A lease holding no tokens
-    /// books nothing. A nested lease books nothing because the root lease's booking covers the
-    /// nested lease.
+    /// books nothing.
     pub fn mem_at(&self, tokens: usize) -> usize {
-        if self.owner.is_some() || tokens == 0 {
+        if tokens == 0 {
             return 0;
         }
         self.mem_fixed_mb
@@ -195,9 +194,6 @@ impl LeaseState {
     /// How many more tokens this lease can book in `free_mem` MB, on top of the `held` tokens this
     /// lease has. The answer is `usize::MAX` when memory doesn't limit this lease.
     pub fn tokens_fitting_mem(&self, held: usize, free_mem: usize) -> usize {
-        if self.owner.is_some() {
-            return usize::MAX;
-        }
         // The most this lease could book in all is the free memory plus what this lease books now.
         let room = free_mem.saturating_add(self.mem_at(held));
         match self.mem_per_worker_mb {

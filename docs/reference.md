@@ -390,7 +390,7 @@ Key behavioral details:
   lease starts only when `mem + mem-per-worker` fits. The lease grows by a token only when that
   token's memory fits too. A token the server reclaims releases that token's memory.
   - A lease whose `mem + mem-per-worker` exceeds the server's memory budget is refused with exit
-    `69`. A lease never runs alone. The budget is therefore the limit.
+    `69`. A lease never runs alone. A lease's booking can therefore never exceed the memory budget.
   - A lease whose first token fits the budget, but can't fit even with every task drained, waits
     without blocking the queue. Memory outside `nicely`, or memory other leases hold, causes that
     wait.
@@ -667,7 +667,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 | `1` | `nicely ensure` could not start a server (or, supervised, found none), `nicely top --once` could not reach a server, `nicely report` could not open or read an event log, or `nicely bench` saw a failed run, missing events, or an unfittable ranged memory fit. |
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
-| `69` | One of these cases happened (`EX_UNAVAILABLE`). The host's hard memory ceiling is smaller than the task's lowest-width booking. That ceiling is the Linux cgroup `memory.max` above the server. The kernel would OOM-kill that task even running alone. A `nicely run`'s first token needs more memory than the server's memory budget. |
+| `69` | One of two cases happened (`EX_UNAVAILABLE`). **(1)** A task's lowest-width booking exceeds the host's hard memory ceiling. On Linux, that ceiling is the `memory.max` of a cgroup that contains the server's cgroup. The kernel would OOM-kill that task even running alone. **(2)** A `nicely run`'s first token needs more memory than the server's memory budget. A lease never runs alone. A lease's booking can therefore never exceed the memory budget. |
 | `70` | Cannot reach server (`nicely status`/`run`), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
 | `76` | One of these cases happened. A supervised server is too old for a flag in this request. `nicely` never replaces a supervised server. A server older than `0.2.0` is too old for a flag in this request. A server that old has no `SHUTDOWN_IF_IDLE` to retire with. A nested call met a server too old for a flag in this request. Waiting for that server would deadlock. A `nicely run --mem` or `--mem-per-worker` met a server older than `0.11.1`. That server may still be running from this binary's own path after an upgrade in place. `nicely top --once` saw a protocol mismatch. |
