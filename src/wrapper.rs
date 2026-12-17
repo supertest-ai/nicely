@@ -2418,7 +2418,7 @@ fn reconnect(
 /// cgroup memory ceiling). Matches BSD `EX_UNAVAILABLE` (69).
 pub(crate) const EXIT_UNAVAILABLE: i32 = 69;
 
-fn unavailable(line: &str) -> i32 {
+pub(crate) fn unavailable(line: &str) -> i32 {
     let msg = line
         .trim()
         .strip_prefix("ERR unavailable ")

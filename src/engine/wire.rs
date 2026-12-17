@@ -256,7 +256,8 @@ pub struct ReqObservation {
     /// Fixed memory (MB) the lease books, from the additive `mem=` key (`0` when absent).
     #[serde(default)]
     pub mem_fixed_mb: usize,
-    /// Memory (MB) each token books, the implicit slot included, from the additive `mem_pw=` key.
+    /// Memory (MB) each token books, from the additive `mem_pw=` key. The count includes the
+    /// implicit slot: the one job a jobserver client runs without taking a token from the FIFO.
     #[serde(default)]
     pub mem_per_worker_mb: usize,
     /// The lease's label for `top` and the event record, from the additive `task=` key.

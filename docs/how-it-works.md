@@ -377,10 +377,12 @@ In all three scheduling modes (`fifo`, `easy`, and `group`), a head entry blocks
 (stopping FIFO admission, holding an EASY/group reservation, or disabling backfill and lease growth)
 only when waiting for running `nicely` work to end could actually make the head fit:
 
-- For host memory, the server computes the drained ceiling `min(mem_budget, mem_avail + releasable)`,
-  where `releasable` is the conservative upper bound on host memory held by running, cancelling, and
-  recently exited (not yet resampled) `nicely` tasks (`max(grant, sampled RSS, reported peak) + host
-  container memory`). CPU and container VM memory are checked at their drained ceilings (`pool` and
+- For host memory, the server computes the drained ceiling
+  `min(mem_budget − lease bookings, mem_avail + releasable)`, where `releasable` is the conservative
+  upper bound on host memory held by running, cancelling, and recently exited (not yet resampled)
+  `nicely` tasks (`max(grant, sampled RSS, reported peak) + host container memory`). A `nicely run`
+  lease has no expected end, so the memory a lease books stays booked. Work that fits now passes a
+  head waiting on lease-held memory. That head can wait for the lease's whole life. CPU and container VM memory are checked at their drained ceilings (`pool` and
   `0` reserved container memory) as well.
 - If the head still cannot fit even at those drained ceilings—for example, outside processes hold
   enough RAM that `mem_avail + releasable` stays below the head's minimum—it does **not** block the
@@ -541,8 +543,10 @@ test calling `cargo build` via `nicely run`):
   the child immediately borrows the parent's implicit slot (1 token, zero extra pool charge) and can
   transfer spare explicit tokens from the parent's FIFO without deadlocking even on a 1-core pool.
   A parent must belong to the same user (the connections' `SO_PEERCRED` uid): a `nicely run`
-  under another user's task or lease is a top-level lease of its own. Such a nested lease books no memory of
-  its own, even if it outlives its parent: the root's `--mem`/`--mem-per-worker` covers it.
+  under another user's task or lease is a top-level lease of its own. A nested lease books no memory
+  of its own. The root's `--mem`/`--mem-per-worker` covers the nested lease. A nested lease that
+  outlives its parent is promoted to a root and still books nothing. The budget then under-counts
+  while that lease runs, which is rare.
 
 ## 6. The pure-step engine and offline replay
 

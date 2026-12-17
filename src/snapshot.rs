@@ -119,8 +119,9 @@ pub struct LeaseView {
 }
 
 impl Snapshot {
-    /// The leases as running rows, for `top`: a lease's CPUs are the tokens it holds now, and its
-    /// id has the top bit set, as lease and task ids count separately.
+    /// The leases as running rows, for `top`. A lease row's CPUs are the tokens the lease holds now.
+    /// A lease row's id is the lease id with the top bit set. Lease ids and task ids are numbered
+    /// separately, so lease 3 and task 3 would otherwise share a row id.
     pub fn with_lease_rows(mut self) -> Self {
         let rows = self.leases.drain(..).map(|l| TaskView {
             id: l.id | 1 << 63,

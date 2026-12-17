@@ -136,7 +136,7 @@ pub struct SchedulePlan {
     pub queue_order: Vec<QueueId>,
     pub head: Option<HeadView>,
     pub routed_takes: Vec<RoutedTakeAction>,
-    pub task_refusals: Vec<(TaskId, String)>,
+    pub refusals: Vec<(QueueId, String)>,
     pub task_admits: Vec<PlannedTaskAdmit>,
     pub lease_admits: Vec<PlannedLeaseAdmit>,
     pub takes: Vec<PlannedTake>,
@@ -161,7 +161,9 @@ pub struct GrantedTask {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommitDelta {
     pub granted_tasks: Vec<GrantedTask>,
-    pub refused_tasks: Vec<(ConnId, String, TaskState)>,
+    /// Each refusal's connection, reason and task. A refused lease has no task, so its entry holds
+    /// `None`.
+    pub refused: Vec<(ConnId, String, Option<TaskState>)>,
     pub make_fifos: Vec<(OpId, LeaseId, usize)>,
     pub take_tokens: Vec<(OpId, LeaseId, usize)>,
     pub put_tokens: Vec<(OpId, LeaseId, usize)>,
@@ -905,8 +907,31 @@ fn build_grant_ctx(
     }
 }
 
-/// True if `head` could fit once every running nicely task, root lease, and pending task
-/// cancellation released what it holds.
+/// The reason `q` can never run on this host, or `None`. A task can never run when its lowest
+/// booking exceeds the host's hard memory ceiling, because the kernel would OOM-kill it even
+/// running alone. A lease can never run when its first token's memory exceeds the memory budget,
+/// because a lease never runs alone.
+fn refusal(w: &WorldState, q: QueueId, policy: PolicyBounds) -> Option<String> {
+    match q {
+        QueueId::Task(tid) => {
+            let ceiling = w.machine.mem_ceiling_mb.filter(|&c| c > 0)?;
+            let need = lowest_booking(w, &w.tasks[&tid], policy).asked_host_mb;
+            (need > ceiling).then(|| {
+                format!("needs {need} MB at lowest width, exceeds this host's {ceiling} MB memory ceiling")
+            })
+        }
+        QueueId::Lease(lid) => {
+            let (need, budget) = (w.leases[&lid].mem_at(1), w.config.mem_budget_mb);
+            (need > budget).then(|| {
+                format!("needs {need} MB for its first token, exceeds this server's {budget} MB memory budget")
+            })
+        }
+    }
+}
+
+/// True if `head` could fit once every running nicely task, root lease's CPUs, and pending task
+/// cancellation released what it holds. A lease's memory stays booked, because a lease has no
+/// expected end.
 ///
 /// Checks CPU (`w.pool_mc()`), host memory (`w.max_free_mem_if_drained_mb()`), and container VM
 /// memory (`reserved_cmem == 0`). While the one-time lazy `ProbeContainerVm` op is in flight,
@@ -949,16 +974,23 @@ pub(super) fn can_head_be_helped(w: &WorldState, head: QueueId, policy: PolicyBo
 
 fn unhelpable_mem_why(w: &WorldState, need_host_mem: usize, free_mem_mb: usize) -> String {
     let budget = w.config.mem_budget_mb;
-    let outside_mb = budget.saturating_sub(w.max_free_mem_if_drained_mb());
-    if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
-        format!(
-            "needs {need_host_mem} MB, {free_mem_mb} MB free; {outside_mb} MB of {budget} MB budget used outside nicely; memory pressure"
-        )
+    let leases_mb = w.lease_mem_mb();
+    let outside_mb = budget
+        .saturating_sub(w.max_free_mem_if_drained_mb())
+        .saturating_sub(leases_mb);
+    let leases = if leases_mb > 0 {
+        format!("; {leases_mb} MB held by nicely run leases")
     } else {
-        format!(
-            "needs {need_host_mem} MB, {free_mem_mb} MB free; {outside_mb} MB of {budget} MB budget used outside nicely"
-        )
-    }
+        String::new()
+    };
+    let pressure = if w.machine.mem_pressure && w.reserved_mem_mb() > 0 {
+        "; memory pressure"
+    } else {
+        ""
+    };
+    format!(
+        "needs {need_host_mem} MB, {free_mem_mb} MB free; {outside_mb} MB of {budget} MB budget used outside nicely{leases}{pressure}"
+    )
 }
 
 /// Shortfall explanation for a task that cannot be helped even if every running nicely task ends.
@@ -1086,27 +1118,12 @@ pub fn project_schedule(w: &WorldState, delta: &WorldDelta) -> SchedulePlan {
         SchedMode::Easy | SchedMode::Group => PolicyBounds::EasyOrGroup,
     };
 
-    // Hard-ceiling refusal: if a waiting task's lowest-width host booking exceeds the host's hard
-    // memory ceiling, running alone would be OOM-killed for certain. Refuse immediately.
     let mut queue = Vec::with_capacity(raw_queue.len());
     for q in raw_queue {
-        if let QueueId::Task(tid) = q
-            && let Some(ceiling) = w.machine.mem_ceiling_mb.filter(|&c| c > 0)
-        {
-            let t = &w.tasks[&tid];
-            let lb = lowest_booking(w, t, sched_policy);
-            if lb.asked_host_mb > ceiling {
-                plan.task_refusals.push((
-                    tid,
-                    format!(
-                        "needs {} MB at lowest width, exceeds this host's {ceiling} MB memory ceiling",
-                        lb.asked_host_mb
-                    ),
-                ));
-                continue;
-            }
+        match refusal(w, q, sched_policy) {
+            Some(why) => plan.refusals.push((q, why)),
+            None => queue.push(q),
         }
-        queue.push(q);
     }
 
     plan.queue_order = queue.clone();
@@ -1582,19 +1599,23 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         }
     }
 
-    // 2b. Commit hard-ceiling task refusals (remove immediately so refused tasks don't stay idle/queued).
-    for (tid, message) in &plan.task_refusals {
-        if let Some(mut t) = w.tasks.remove(tid) {
-            for other in w.tasks.values_mut() {
-                if other.past_head == Some(QueueId::Task(*tid)) {
-                    other.past_head = None;
-                }
+    // 2b. Commit refusals. Refused work leaves the world now, so it never stays queued.
+    for (q, message) in &plan.refusals {
+        let refused = match *q {
+            QueueId::Task(tid) => w.tasks.remove(&tid).map(|mut t| {
+                let reason = t.last_blocked.as_ref().map(|b| b.0);
+                t.wait.charge(reason, now);
+                (t.conn, Some(t))
+            }),
+            QueueId::Lease(lid) => w.leases.remove(&lid).map(|l| (l.conn, None)),
+        };
+        let Some((conn, t)) = refused else { continue };
+        for other in w.tasks.values_mut() {
+            if other.past_head == Some(*q) {
+                other.past_head = None;
             }
-            let reason = t.last_blocked.as_ref().map(|b| b.0);
-            t.wait.charge(reason, now);
-            let conn = t.conn;
-            cdelta.refused_tasks.push((conn, message.clone(), t));
         }
+        cdelta.refused.push((conn, message.clone(), t));
     }
 
     // 3. Commit task admissions.

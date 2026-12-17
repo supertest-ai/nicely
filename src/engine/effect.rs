@@ -387,7 +387,8 @@ pub struct SampleRecord {
     pub running: usize,
     #[serde(default)]
     pub queued: usize,
-    /// `nicely run` leases holding tokens at this sample: how each lease scaled over time.
+    /// The `nicely run` leases holding tokens at this sample, each with its token count and booked
+    /// memory. Successive samples record how each lease's tokens and memory changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leases: Vec<crate::snapshot::LeaseView>,
 }
@@ -1144,8 +1145,8 @@ pub fn project_effects(
         effects.push(Effect::Publish { line: watch_line });
     }
 
-    // 2c. Hard-ceiling task refusals committed by Layer 3b.
-    for (conn, message, t) in &commit.refused_tasks {
+    // 2c. Refusals committed by Layer 3b.
+    for (conn, message, t) in &commit.refused {
         effects.push(Effect::Send {
             conn: *conn,
             frame: ServerFrame::RefuseUnavailable {
@@ -1153,9 +1154,11 @@ pub fn project_effects(
             },
         });
         effects.push(Effect::Close { conn: *conn });
-        effects.push(Effect::Record {
-            record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
-        });
+        if let Some(t) = t {
+            effects.push(Effect::Record {
+                record: Box::new(EventRecord::Task(Box::new(build_task_record(w, t)))),
+            });
+        }
     }
 
     // 3. Committed Layer 3 effects (canonical order: task grants -> make fifos -> takes -> puts).

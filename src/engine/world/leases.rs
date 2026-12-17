@@ -116,7 +116,7 @@ pub struct LeaseState {
     /// (`nicely run --mem-per-worker`).
     #[serde(default)]
     pub mem_per_worker_mb: usize,
-    /// Its label (`task=` on `REQ`), shown in `top` and the event record.
+    /// The lease's label (`task=` on `REQ`), shown in `top` and the event record.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task: String,
 }
@@ -159,7 +159,8 @@ impl LeaseState {
             eof: false,
             grant_sent: false,
             taker_armed: None,
-            // A nested lease's root books its memory; promoted later, it was never admitted on it.
+            // The root lease books a nested lease's memory. A nested lease promoted to root later
+            // was never admitted against memory, so the nested lease books none.
             mem_fixed_mb: if owner.is_none() { obs.mem_fixed_mb } else { 0 },
             mem_per_worker_mb: if owner.is_none() {
                 obs.mem_per_worker_mb
@@ -710,6 +711,11 @@ impl WorldState {
             Some(LeasePhase::Closing(cs)) if cs.is_settled()
         );
         if ready {
+            let booked = self
+                .leases
+                .get(&lease)
+                .map_or(0, LeaseState::reserved_mem_mb);
+            self.record_released_mem(booked);
             if let Some(closed) = self.leases.remove(&lease)
                 && let LeasePhase::Closing(cs) = closed.phase
             {

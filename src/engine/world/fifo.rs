@@ -230,7 +230,10 @@ impl WorldState {
             }
         }
         if let Some(root) = self.leases.get_mut(&lease) {
+            let booked = root.reserved_mem_mb();
             root.root_charge_mc = root.root_charge_mc.saturating_sub((n as u64) * 1000);
+            let released = booked - root.reserved_mem_mb();
+            self.record_released_mem(released);
         }
         self.repay_debt();
     }
