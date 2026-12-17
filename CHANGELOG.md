@@ -3,7 +3,7 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
-## Unreleased
+## 0.11.2
 
 ### Features
 
