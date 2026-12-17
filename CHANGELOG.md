@@ -3,7 +3,7 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
-## Unreleased
+## 0.11.1
 
 ### Features
 
@@ -41,12 +41,32 @@ This file collects what the next release changes, so its notes are complete when
 
 - While a memory-limited lease is below its fair share, other leases stop at their fair share.
   The pool's spare CPUs can then sit idle until the memory-limited lease reaches its share or ends
-  ([#283](https://github.com/supertest-ai/nicely/issues/283)).
+  ([#283](https://github.com/supertest-ai/nicely/issues/283)). Don't move build-host tasks to
+  `nicely run --mem` until #283 is fixed. Also open on #283: whether a lease holding memory under
+  pressure can keep the queue behind the head blocked (`src/engine/schedule.rs:930`).
+- Reclaim is still driven by CPU demand. A task waiting on memory a lease holds waits for that
+  lease to shrink or end.
+- A lease whose first token fits the budget but can't fit even with every task drained (memory used
+  outside `nicely`, or held by other leases) waits without blocking the queue. It is not refused.
+- A nested lease that outlives its parent books no memory, so the budget under-counts while it
+  runs.
+- `sample` events are 10 s apart, so a lease shorter than that may not appear in the events log.
 
 ### Changes
 
 - **`nicely status --json` is `schema` 4.** The new `leases` field is the only change. A reader
   that pins `schema` to 3 must accept 4.
+- **`mem_reserved_mb` now includes lease bookings,** in `nicely status --json`, `/v1/status` and
+  the events log. On a host running `nicely run --mem` leases it is higher than under 0.11.0 for
+  the same tasks.
+- **An autostarted server gets an allowlisted environment (#275).** It keeps only `PATH`, `HOME`,
+  `USER`, `LOGNAME`, `TMPDIR`, `LANG`, `TZ`, every `LC_*`, `XDG_*` and `NICELY_*` variable, and the
+  docker CLI's connection settings by name (`DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`,
+  `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY`, `DOCKER_API_VERSION`). The starting session's tokens and
+  `SSH_AUTH_SOCK` no longer reach a server that outlives that session. Proxy variables are dropped
+  too, because they can carry a user and password. A server that reaches docker through `ssh://`
+  or a proxy can't read docker's memory, so its container budget falls back as it does with no
+  docker. A server run by systemd is unchanged.
 
 ## 0.11.0
 
