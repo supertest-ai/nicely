@@ -99,9 +99,8 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
 - Anyone may open a pull request, but one release owner cuts releases: the version bump, the tag
   and the release notes. Two people releasing at once produce overlapping versions that hosts
   then have to choose between. If you need a release, ask the owner rather than tagging.
-- Before it merges, every pull request, release bumps included, passes
-  `mise run gate-evidence -- <PR>`. It requires an approving local review of the head's exact
-  tree, a `mise run verify` pass on that head and a filled risk profile, and it reports CI without
-  enforcing it (see [Reviewing a change](README.md#reviewing-a-change)). The author converges with
-  `mise run review` as usual, but the approval that merges must come from an evaluator who is not
-  the author. gate-evidence does not check who reviewed, so whoever merges confirms it.
+- Before it merges, every pull request, release bumps included, must pass `coord gate <PR>` (see
+  [AGENTS.md](AGENTS.md) and [Reviewing a change](README.md#reviewing-a-change)). Verification
+  (`coord attest verify`), author attestation (`coord attest author --pr <PR>`), independent review
+  (`mise run review` and `coord attest review --pr <PR>`), and the filled risk profile are checked
+  by `coord` before a verdict is recorded and the PR merges.

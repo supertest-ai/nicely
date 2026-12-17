@@ -399,20 +399,20 @@ flowchart LR
 
 ## Reviewing a change
 
-Before a pull request merges, converge locally in branch mode, run the clean-checkout test suite,
-and fill in the risk profile ([.github/pull_request_template.md](.github/pull_request_template.md)).
-With [mise](https://mise.jdx.dev), `uv`, and `gh` installed:
+Before a pull request merges, run verification, fill in the risk profile
+([.github/pull_request_template.md](.github/pull_request_template.md)), and pass the `coord` change
+pipeline (see [AGENTS.md](AGENTS.md)):
 
 ```sh
-mise run review                       # converge locally against origin/main (fix, stage/commit, rerun until approve)
-mise run verify                       # CI's test job (fmt, clippy, cargo test) in a clean checkout
-mise run review-post -- --pr <n>      # push once, open PR <n>, then publish the approved packet without re-reviewing
-mise run gate-evidence -- <n>         # check review approval, verify pass, CI status, and risk profile
+coord attest verify                   # run `mise run verify` on a clean tree and record the result
+coord attest author --pr <n>          # record author attestation after opening or pushing to PR <n>
+mise run review                       # independent review in a separate thread
+coord attest review --pr <n>          # record reviewer attestation for PR <n>
+coord gate <n>                        # check that all gate evidence is READY before recording a verdict
 ```
 
 Routing and review rules live in [.review-workflow.toml](.review-workflow.toml) (read from the base
-branch `origin/main`). Coding agents running the standalone loop can follow
-[review-workflow's `skills/local-review-loop/SKILL.md`](https://github.com/supertest-ai/review-workflow/blob/3d52b0359dba0dcb25173a6432decaece43f9771/skills/local-review-loop/SKILL.md).
+branch `origin/main`).
 
 ## License
 

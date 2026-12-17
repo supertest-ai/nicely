@@ -1,19 +1,10 @@
-[env]
-# supertest-ai/review-workflow revision run by the review and gate-evidence tasks (via uvx).
-REVIEW_WORKFLOW_REF = "3d52b0359dba0dcb25173a6432decaece43f9771"
+[tools]
+"pypi:git+https://github.com/supertest-ai/review-workflow.git" = { version = "c3484bf760b8126d808cccd2a03b81fca2f21356", python = "3.13" }
 
 [tasks.review]
-description = "Branch-mode local code review of staged or committed changes vs origin/main (omit --pr while iterating)"
-run = 'uvx --from "git+https://github.com/supertest-ai/review-workflow.git@${REVIEW_WORKFLOW_REF}" review-workflow local run --driver antigravity'
-
-[tasks.review-post]
-description = "Publish the converged .review/run summary and batched inline review to a PR: mise run review-post -- --pr <pr>"
-run = 'uvx --from "git+https://github.com/supertest-ai/review-workflow.git@${REVIEW_WORKFLOW_REF}" review-workflow local post'
+description = "Run a local tree-bound review of the current branch"
+run = "review-workflow local run"
 
 [tasks.verify]
-description = "Run cargo fmt, clippy, and test in a clean checkout, once per tree (default HEAD)"
+description = "Run cargo fmt, clippy, lint-ratchet, python tests, and cargo test"
 run = "tools/verify.sh"
-
-[tasks.gate-evidence]
-description = "Check local review approval, verify pass, CI status, and risk profile for a PR's current head"
-run = "tools/gate-evidence.sh"
