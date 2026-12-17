@@ -1740,7 +1740,9 @@ pub fn commit_plan(w: &mut WorldState, plan: &SchedulePlan) -> CommitDelta {
         cdelta.put_tokens.push((op, put.target, put.n));
     }
 
-    // After every booking of this pass, leases' included: a budget that stepped down books debt.
+    // The host memory debt syncs after every booking this pass made. Lease admissions and lease
+    // growth are among those bookings. A budget that stepped down this pass must count them all,
+    // or a lease booked after the sync could push reservations past the budget.
     if w.host_mem_budget_mb() < prev_host_budget {
         w.sync_host_mem_debt();
     }

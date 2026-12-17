@@ -394,10 +394,11 @@ Key behavioral details:
   token the server reclaims releases its memory. A lease whose `mem + mem-per-worker` exceeds the
   server's memory budget is refused with exit `69` (a lease never runs alone); one whose first token
   can't fit even with every task drained, because of memory outside `nicely` or held by other
-  leases, waits without blocking the queue. Its command can read the tokens it may
-  use from the jobserver alone: the memory is the server's bookkeeping, not a limit on the
-  command. A server older than `0.11.1` predates these flags: `nicely run` refuses it with exit
-  `76` instead of handing off, since it never replaces a running server.
+  leases, waits without blocking the queue. The lease's command learns how many jobs it may run
+  from the jobserver tokens alone. The memory is the server's bookkeeping. The memory is not a
+  limit on the command. A server older than `0.11.1` predates these flags. `nicely run` refuses
+  that server with exit `76` instead of handing off, because `nicely run` never replaces a running
+  server.
 - **Watching it:** A top-level lease holding tokens is one row in `nicely top`'s Running pane
   (`<task> [run]`, CPUs = tokens held now), in `nicely status --json` (`leases`), and in each
   `sample` event record (`leases`), so how it grew and shrank is kept.

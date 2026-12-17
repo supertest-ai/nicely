@@ -1,1 +1,4 @@
-1.99.0
+[toolchain]
+channel = "1.99.0"
+# tools/lint-ratchet measures function sizes as built for Linux, on every OS.
+targets = ["x86_64-unknown-linux-gnu"]

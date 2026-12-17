@@ -329,9 +329,9 @@ A top-level lease declared with `--mem` and `--mem-per-worker` also books host m
 budget as leaf tasks: `mem + mem-per-worker × n` while it holds `n` tokens. Admission gives it only
 as many tokens as both CPUs and memory allow, and growth adds a token only when its memory fits the
 free budget, the OS's available memory, and (under EASY) what the head's reservation leaves; the
-memory-pressure backstop stops growth like any new grant. Reclaim is still driven by CPU demand: a
-reclaimed token releases its memory, but the server doesn't take tokens back only to free memory for
-a waiting task, which waits for the lease to shrink or end, as it would for a running task.
+memory-pressure backstop stops growth like any new grant. CPU demand still drives reclaim. A
+reclaimed token releases its memory. The server does not take tokens back from a lease to free
+memory. A task that needs that memory waits until the lease shrinks or ends.
 
 | Mode | Recommended for | Behavior |
 |---|---|---|
