@@ -12,7 +12,7 @@ use std::time::Instant;
 use crate::cli::RunOptions;
 use crate::supervise::supervise;
 use crate::{
-    connect, enc, fdpass, identity, is_served_by_parent, jobserver_flags, open_jobserver_fds,
+    enc, fdpass, identity, is_served_by_parent, jobserver_flags, open_jobserver_fds,
     parent_socket_pid, parse_grant_line, private_runtime_dir, runtime, sock_path, token_fifo,
     wrapper,
 };
@@ -133,12 +133,14 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
         }
     }
 
-    // The running server's own binary takes every request it serves (ADR 0002 §12).
-    if let Some(id) = wrapper::server_to_hand_to(&sock_path(), handed.as_deref()) {
-        return wrapper::hand_off_run(&id, options.mem_flag());
+    if !crate::config::current().0 {
+        return run_off(cmd);
     }
-
-    let (t0, s) = (Instant::now(), connect());
+    let t0 = Instant::now();
+    let s = match reach_server(handed.as_deref(), options.mem_flag()) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
     // The lease's FIFO is ours, in our own runtime directory: the server gets only its
     // descriptor, and we unlink it (ADR 0002 §4).
     let made = private_runtime_dir().and_then(|dir| {
@@ -191,6 +193,43 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
     .map_or(127, |outcome| outcome.rc);
     drop(_fds);
     rc
+}
+
+/// Off: becomes CMD with no jobserver, so a client falls back to its own fixed width.
+fn run_off(cmd: &[String]) -> i32 {
+    let e = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .env_remove("MAKEFLAGS")
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env_remove("NICELY_GRANTED")
+        .exec();
+    eprintln!("nicely: {}: {e}", cmd[0]);
+    127
+}
+
+/// The server's socket, reached as a wrapper reaches it: the running server's own binary takes
+/// every request it serves (ADR 0002 §12); with none listening, a supervised one is waited for and
+/// otherwise one is started. `Err` is the exit code once this process can't serve the request.
+fn reach_server(handed: Option<&str>, mem_flag: Option<&'static str>) -> Result<UnixStream, i32> {
+    let sock = sock_path();
+    if let Some(id) = wrapper::server_to_hand_to(&sock, handed) {
+        return Err(wrapper::hand_off_run(&id, mem_flag));
+    }
+    let s = match UnixStream::connect(&sock) {
+        Ok(s) => return Ok(s),
+        Err(_) if crate::config::supervised() => wrapper::wait_for_server(&sock),
+        Err(_) => wrapper::start_server(&sock, handed.is_none()),
+    }
+    .map_err(|e| {
+        eprintln!("nicely: cannot reach server at {}: {e}", sock.display());
+        70
+    })?;
+    // A newer default binary we started, or another that won the race to start, serves it now.
+    match wrapper::server_to_hand_to(&sock, handed) {
+        Some(id) => Err(wrapper::hand_off_run(&id, mem_flag)),
+        None => Ok(s),
+    }
 }
 
 /// Sends `REQ` with the descriptor of `fifo`, which this client made, and blocks until `GRANT`

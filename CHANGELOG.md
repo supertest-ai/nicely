@@ -14,6 +14,11 @@ This file collects what the next release changes, so its notes are complete when
   workers inside one governed lease without pushing the host into swap. A top-level lease is now a
   row in `nicely top` and carried in `nicely status --json` and each `sample` event (`leases`).
   Against a server older than these flags, `nicely run` exits `76`.
+- **`nicely run` follows `NICELY`/`config.toml` and starts the server, as task wrappers do.** With
+  governing off it runs `CMD` with no jobserver variables, so the client falls back to its fixed
+  width, instead of exiting `70`; with governing on and no server listening, it starts one (or
+  waits for a supervised one). A task moved from `nicely --cpus …` to `nicely run …` now works as
+  the first task after login and on machines with Nicely turned off.
 
 ## 0.11.0
 

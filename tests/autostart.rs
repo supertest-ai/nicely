@@ -76,25 +76,37 @@ fn alive(pid: i32) -> bool {
 }
 
 #[test]
-fn a_wrapper_starts_the_server_when_none_is_running_and_it_outlives_the_wrapper() {
-    let d = Dir::new("one");
-    let out = d
-        .cmd(&["--cpus", "1..8", "--", "sh", "-c", "echo {cpus}"])
-        .output()
-        .unwrap();
-    ok(&out);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!err.contains("ungoverned"), "{err}");
-    // Governed by the started server, whose pool came from NICELY_SERVE_ARGS.
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3");
-    let pid = d
-        .server_pid()
-        .expect("the server records its pid in its lock");
-    assert!(alive(pid), "the server exited with the wrapper");
-    let st = d.cmd(&["status", "--json"]).output().unwrap();
-    ok(&st);
-    let snap: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
-    assert_eq!(snap["cpus_pool"], 3);
+fn a_wrapper_or_nicely_run_starts_the_server_when_none_is_running_and_it_outlives_them() {
+    // Governed by the started server, whose pool came from NICELY_SERVE_ARGS; only a server's
+    // grant sets a lease's NICELY_GRANTED.
+    let rows: [(&str, &[&str], &str); 2] = [
+        (
+            "one",
+            &["--cpus", "1..8", "--", "sh", "-c", "echo {cpus}"],
+            "3",
+        ),
+        (
+            "run",
+            &["run", "-n", "1", "--", "sh", "-c", "echo $NICELY_GRANTED"],
+            "1",
+        ),
+    ];
+    for (tag, args, want) in rows {
+        let d = Dir::new(tag);
+        let out = d.cmd(args).output().unwrap();
+        ok(&out);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("ungoverned"), "{tag}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want, "{tag}");
+        let pid = d
+            .server_pid()
+            .expect("the server records its pid in its lock");
+        assert!(alive(pid), "{tag}: the server exited with its client");
+        let st = d.cmd(&["status", "--json"]).output().unwrap();
+        ok(&st);
+        let snap: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        assert_eq!(snap["cpus_pool"], 3, "{tag}");
+    }
 }
 
 #[test]

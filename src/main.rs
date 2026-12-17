@@ -316,7 +316,7 @@ pub(crate) fn now_ms() -> u128 {
 
 // ---------------------------------------------------------------- client
 
-pub(crate) fn connect() -> UnixStream {
+fn connect() -> UnixStream {
     UnixStream::connect(sock_path()).unwrap_or_else(|e| {
         eprintln!(
             "nicely: cannot reach server at {}: {e}",
