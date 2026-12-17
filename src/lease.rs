@@ -190,17 +190,15 @@ pub(crate) fn run(n: usize, options: &RunOptions, machine_cpus: usize) -> i32 {
 
 /// Forgets a `NICELY_PARENT` that no live task serves. Afterwards, neither the command nor a server
 /// binary this request is handed to sees NICELY_PARENT or NICELY_PARENT_START. Changing the
-/// environment is safe here because this process has no threads yet.
+/// environment is safe here because this process has no threads yet. The notice prints only while
+/// governing is on, because off mode prints nothing.
 fn drop_stale_parent(parent: &Path) {
-    let next_step_msg = if crate::config::current().0 {
-        "asking the server instead"
-    } else {
-        "running ungoverned"
-    };
-    eprintln!(
-        "nicely: no task serves NICELY_PARENT={}: {next_step_msg}",
-        parent.display()
-    );
+    if crate::config::current().0 {
+        eprintln!(
+            "nicely: no task serves NICELY_PARENT={}: asking the server instead",
+            parent.display()
+        );
+    }
     unsafe {
         std::env::remove_var("NICELY_PARENT");
         std::env::remove_var("NICELY_PARENT_START");

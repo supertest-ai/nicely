@@ -686,7 +686,7 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 
 | Variable | Read by | Meaning |
 |---|---|---|
-| `NICELY` | Wrapper, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
+| `NICELY` | Wrapper, `run`, `status` | `1` turns governing on; any other value turns it off; unset defers to `config.toml`. |
 | `NICELY_SERVE_ARGS` | Wrapper (autostart), `ensure` | Whitespace-separated fallback arguments for an auto-started `nicely serve` when `serve` is absent from `config.toml`. Ignored (with one stderr warning per server start when different after whitespace splitting) if `config.toml` sets `serve =`. |
 | `NICELY_ALONE_GRACE_S` | Server | Seconds an oversize job waits non-blocking before draining the machine to run alone (default `600`; overridden by `--alone-grace`, overrides `alone_grace_s` in `config.toml`; an invalid value exits `64`). |
 | `NICELY_SUPERVISED` | Wrapper, `ensure` | `1`: a supervisor runs the server, so never start or retire one; any other value: not supervised; unset defers to `supervised` in `config.toml`. |

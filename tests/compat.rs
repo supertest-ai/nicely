@@ -366,8 +366,9 @@ fn off_ignores_an_invalid_test_fixture() {
 fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
     // Governing means the server schedules this work. NICELY=0 turns governing off. With no NICELY
     // and no config file, governing is off too. An outer jobserver's variables don't reach the
-    // command either. `nicely run` becomes the command. The PIDs therefore match.
-    for nicely in [Some("0"), None] {
+    // command either. `nicely run` becomes the command. The PIDs therefore match. A stale
+    // NICELY_PARENT is dropped silently while governing is off.
+    for (nicely, stale_parent) in [(Some("0"), false), (None, false), (Some("0"), true)] {
         let mut c = Command::new(NICELY);
         c.args([
             "run",
@@ -385,6 +386,10 @@ fn off_nicely_run_runs_the_command_with_no_jobserver_and_reaches_no_server() {
         .env("MFLAGS", "-j2")
         .env("NICELY_GRANTED", "2")
         .env_remove("NICELY_PARENT");
+        if stale_parent {
+            c.env("NICELY_PARENT", "/nonexistent/parent")
+                .env("NICELY_PARENT_START", "1");
+        }
         match nicely {
             Some(v) => c.env("NICELY", v),
             None => c.env_remove("NICELY"),
