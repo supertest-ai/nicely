@@ -868,6 +868,7 @@ mod tests {
             cores_yielding: 0.0,
             cores_competing_ema: 0.0,
             unmeasured_credit: None,
+            retire_requested_ms: None,
             mem_budget_mb: 18_432,
             mem_budget_base_mb: None,
             mem_budget_explicit: None,

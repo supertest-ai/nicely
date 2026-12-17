@@ -80,6 +80,10 @@ pub struct Snapshot {
     /// A supervisor owns the server (`nicely serve --supervised`). Absent from an older server.
     #[serde(default)]
     pub supervised: bool,
+    /// When `nicely retire --when-idle` asked this server to leave at its first idle moment
+    /// (Unix ms). Absent when no retire is pending, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_requested_ms: Option<u64>,
     /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
     /// Absent from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +370,10 @@ pub struct HttpStatus {
     /// A supervisor owns the server (`nicely serve --supervised`).
     #[serde(default)]
     pub supervised: bool,
+    /// When `nicely retire --when-idle` asked this server to leave at its first idle moment
+    /// (Unix ms). Absent when no retire is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retire_requested_ms: Option<u64>,
     /// Where `nicely serve` got its arguments (`config`, `env_fallback`, `built_in`, `explicit_argv`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args_source: Option<String>,

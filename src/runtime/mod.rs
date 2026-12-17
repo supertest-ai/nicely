@@ -741,7 +741,7 @@ fn client_reader_thread(
                 refused,
             };
         }
-        if matches!(frame, ClientFrame::Watch | ClientFrame::ShutdownIfIdle) {
+        if frame.spares_idle() {
             // Watchers and SHUTDOWN_IF_IDLE callers do not keep an idle server alive.
             live.take();
         }

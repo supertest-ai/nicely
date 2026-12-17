@@ -12,8 +12,8 @@ use crate::engine::effect::{Effect, EventRecord, build_snapshot};
 use crate::engine::schedule::{expected_ms, project_schedule};
 use crate::engine::types::{ConnId, LeaseId, PriorityClass, RunId, TaskId};
 use crate::engine::wire::{
-    ClientFrame, MachineSample, ReqObservation, ServerFrame, WantFrame, WireKind, WirePacket,
-    parse_model,
+    ClientFrame, LeaveOutcome, MachineSample, ReqObservation, ServerFrame, WantFrame, WireKind,
+    WirePacket, parse_model,
 };
 use crate::engine::world::{Ctl, PendingOp, WorldDelta};
 use crate::pool::Want;
@@ -1110,6 +1110,110 @@ fn a_supervised_server_says_so_in_its_status() {
         let text = crate::engine::effect::format_status_text(&h.state.world);
         assert_eq!(text.contains("supervised"), supervised, "{text}");
     }
+}
+
+/// Asks the server to retire when idle on its own connection: its replies, and whether it leaves.
+fn ask_to_retire(h: &mut Harness) -> (Vec<ServerFrame>, bool) {
+    let conn = ConnId(78);
+    h.step(WireKind::ConnOpened {
+        conn,
+        peer: None,
+        user: None,
+    });
+    let effs = h.step(WireKind::Frame {
+        conn,
+        frame: ClientFrame::RetireWhenIdle,
+    });
+    let replies = effs
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Send { conn: c, frame } if *c == conn => Some(frame.clone()),
+            _ => None,
+        })
+        .collect();
+    (replies, leaves(&effs))
+}
+
+fn leaves(effs: &[Effect]) -> bool {
+    effs.iter().any(|e| matches!(e, Effect::Leave { .. }))
+}
+
+#[test]
+fn a_supervised_server_asked_to_retire_leaves_exactly_when_its_work_drains() {
+    let mut h = Harness::new(SchedMode::Easy, 4, 0, 1000);
+    h.state.world.config.supervised = true;
+    h.add_task(1, PriorityClass::Background, rigid(4, 0), 60, "a");
+    h.add_task(2, PriorityClass::Background, rigid(4, 0), 60, "b");
+    assert!(h.running(1) && !h.running(2), "task 2 waits behind task 1");
+
+    let (replies, left) = ask_to_retire(&mut h);
+    assert_eq!(replies, vec![ServerFrame::Retiring], "answered at once");
+    assert!(!left, "left with work granted and waiting");
+    assert!(h.snapshot().retire_requested_ms.is_some());
+    assert!(
+        crate::engine::effect::format_status_text(&h.state.world).contains("retire_requested_ms="),
+        "status says a retire is pending"
+    );
+
+    // The server keeps governing: the waiter runs, and work arriving meanwhile is admitted.
+    for _ in 0..3 {
+        h.advance_ms(10_000);
+        assert!(!leaves(&h.step(WireKind::Tick)), "left on a timer");
+    }
+    assert!(!leaves(&h.end_task(1, true)), "left with task 2 waiting");
+    assert!(h.running(2), "the waiter was granted, not dropped");
+    assert!(!leaves(&h.add_task(
+        3,
+        PriorityClass::Background,
+        rigid(1, 0),
+        60,
+        "c"
+    )));
+    assert!(!leaves(&h.end_task(2, true)), "left with task 3 granted");
+    assert!(
+        h.running(3),
+        "work arriving while a retire is pending still runs"
+    );
+
+    // A client that connected but hasn't asked yet would be dropped: wait for it too.
+    let arriving = ConnId(90);
+    h.step(WireKind::ConnOpened {
+        conn: arriving,
+        peer: None,
+        user: None,
+    });
+    assert!(!leaves(&h.end_task(3, true)), "left with a client arriving");
+
+    // The last client gone: the server leaves in that very step.
+    assert!(
+        leaves(&h.step(WireKind::ConnClosed { conn: arriving })),
+        "stayed once idle"
+    );
+}
+
+#[test]
+fn an_idle_server_asked_to_retire_answers_then_leaves_at_once() {
+    let mut h = Harness::new(SchedMode::Easy, 4, 0, 1000);
+    h.state.world.config.supervised = true;
+    let (replies, left) = ask_to_retire(&mut h);
+    assert_eq!(replies, vec![ServerFrame::Retiring]);
+    assert!(left, "an idle server stayed");
+}
+
+#[test]
+fn a_retire_that_finds_a_client_arriving_tries_again_on_the_next_fact_not_in_a_loop() {
+    let mut h = Harness::new(SchedMode::Easy, 4, 0, 1000);
+    h.state.world.config.supervised = true;
+    let effs = ask_to_retire(&mut h);
+    assert!(effs.1);
+    let op = h.state.world.leave_in_flight.expect("a leave in flight");
+    let effs = h.step(WireKind::LeaveResult {
+        op,
+        outcome: LeaveOutcome::Busy,
+    });
+    assert!(!leaves(&effs), "retried on its own busy answer");
+    h.advance_ms(1000);
+    assert!(leaves(&h.step(WireKind::Tick)), "never tried again");
 }
 
 // ---------------- Signal & Wire Model tests ----------------

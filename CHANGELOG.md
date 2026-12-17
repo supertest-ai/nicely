@@ -3,6 +3,23 @@
 Release notes for each version are on the [GitHub releases page](https://github.com/supertest-ai/nicely/releases).
 This file collects what the next release changes, so its notes are complete when it is tagged.
 
+## Unreleased
+
+### Features
+
+- **`nicely retire --when-idle` moves a supervised server to a new binary without losing a grant.**
+  The server answers at once and keeps governing. It leaves at the first moment it is idle, as
+  `SHUTDOWN_IF_IDLE` means idle: nothing granted or waiting, and no client connected but watchers.
+  It leaves on the event that makes it idle (the last grant returned, the last client gone), not on
+  a timer. A supervisor (`Restart=always`, `KeepAlive`) then starts the binary installed since.
+  Before, an upgrade meant restarting the unit, which dropped the grants of running tasks.
+  - Work keeps arriving while a retire is pending, and it is admitted. A server that is never idle
+    therefore never leaves. It keeps governing correctly on the old binary meanwhile.
+  - `nicely status` shows `retire_requested_ms=` while a retire is pending. `nicely status --json`,
+    `/v1/status` and each `sample` event carry `retire_requested_ms` then too.
+  - Against a server older than this release, `nicely retire --when-idle` exits `76` and changes
+    nothing. With no server running, it exits `0`.
+
 ## 0.11.1
 
 ### Features

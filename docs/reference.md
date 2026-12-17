@@ -220,7 +220,7 @@ nicely serve [--pool N] [--reserve R] [--feedback|--no-feedback] [--queue-aware-
 | `--sched MODE` | `group` | Queue policy: `group` (default, recommended for multi-agent / multi-run machines), `easy`, or `fifo`. |
 | `--charge-rule RULE` | `peak` | CPU pool accounting rule: `peak` (serializes as `v1_peak` in JSON; charges learned 1 s peak in 50 mc quanta, ratcheted upward on live bursts and, for measured tasks, decayed after a warm-up; see [how-it-works](how-it-works.md#fractional-peak-cpu-charging-v1_peak)) or `whole` (`v0_whole`; charges `width * 1000 mc`). |
 | `--idle-exit SECS` | `600` (10 min) | Exit cleanly after being idle for this many seconds (`0` disables idle exit). A server whose socket is deleted still exits once idle even with `--idle-exit 0`. |
-| `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. |
+| `--supervised` | Off | For a supervisor that owns the server (systemd `Restart=always`, pitchfork, launchd). Never idle-exits, whatever `--idle-exit` says, and answers `SHUTDOWN_IF_IDLE` with `SUPERVISED` instead of exiting. At start, it retires an idle unsupervised server holding the socket and serves in its place; a busy or supervised one is left alone and `serve` exits `75` for the supervisor to retry. Shown as `supervised` in `nicely status` (text and `--json`), `/v1/status` and the server's identity. A server whose socket is deleted still exits once idle, for the supervisor to restart it. To move it to a new binary, run [`nicely retire --when-idle`](#nicely-retire---when-idle): it leaves at its first idle moment. |
 | `--status-http ADDR` | Off | Opt-in read-only HTTP status listener bound to a loopback address (for example `127.0.0.1:9448` or `[::1]:9448`). Serves `GET /v1/status` (`"schema_version": 2`; `HEAD` also supported; other methods return `405`, other paths return `404`) from pre-serialized in-memory daemon state (`Cache-Control: no-store`). Its `queued` and `queue_oldest_age_s` count both tasks and `nicely run` leases that wait for the pool. Non-loopback addresses are rejected; front with `tailscale serve` for tailnet-only HTTPS access. If the address can't be bound (for example it's in use), a `--supervised` server exits with an error naming it; any other server warns once, records `status_http_error` in its `server_start` event, and keeps governing without HTTP status. |
 
 > [!TIP]
@@ -242,6 +242,23 @@ socket, and never owns it.
   if a server answers, else prints why and exits `1`.
 - Governing doesn't matter: it starts a server even when `NICELY`/`govern` leave governing off,
   as `nicely status` and `nicely top` reach the server whatever it says.
+
+### `nicely retire --when-idle`
+
+For upgrading a supervised server: asks the server to leave at its first idle moment, so its
+supervisor (systemd `Restart=always`, launchd `KeepAlive`) starts the binary installed since. It
+returns at once and never waits for the server.
+
+- The server answers at once and keeps governing, admitting new work as usual. It leaves on the
+  event that makes it idle: the last grant returned, or the last client gone. Idle means what it
+  means for `SHUTDOWN_IF_IDLE`: nothing granted or waiting, and no client connected except watchers.
+  An idle server leaves at once. A server that is never idle never leaves.
+- While the retire is pending, `nicely status` shows `retire_requested_ms=<Unix ms>`, and
+  `nicely status --json`, `/v1/status` and each `sample` event carry `retire_requested_ms`.
+- It works on an unsupervised server too: that server leaves when idle, and the next wrapper starts
+  a new one.
+- Exits `0` once the server has agreed, or when no server is running. Exits `76` against a server
+  that predates the request; that server changes nothing. Exits `70` if the server can't be asked.
 
 ## Watching and status
 
@@ -310,6 +327,8 @@ one-line error (exiting `76`) if the server speaks another protocol.
     [how-it-works](how-it-works.md#4-machine-backstops)). Older servers
     omit `cpus_competing`; read `cpus_outside` as a fallback.
   - `cores_busy_peak`: the host's highest busy-core reading since the server started.
+  - `retire_requested_ms`: when [`nicely retire --when-idle`](#nicely-retire---when-idle) asked
+    the server to leave at its first idle moment (Unix ms). Present only while that is pending.
   - `leases` (new in schema 4) lists the top-level `nicely run` leases holding tokens, oldest
     first. Each entry has the fields of the `sample` event's `leases`
     ([analysis](analysis.md#event-record-kinds-events-yyyy-mmjsonl)). `leases` is omitted when no
@@ -676,9 +695,9 @@ omitted, `nicely report` folds all `events-*.jsonl` files in the running server'
 | `2` | `nicely top` was run without a terminal (without `--once`), or received an unknown argument or invalid `--once` size. |
 | `64` | Invalid CLI usage or bad flag values (no command was run). |
 | `69` | One of two cases happened (`EX_UNAVAILABLE`). **(1)** A task's lowest-width booking exceeds the host's hard memory ceiling. On Linux, that ceiling is the `memory.max` of a cgroup that contains the server's cgroup. The kernel would OOM-kill that task even running alone. **(2)** A `nicely run`'s first token needs more memory than the server's memory budget. A lease never runs alone. A lease's booking can therefore never exceed the memory budget. |
-| `70` | Cannot reach server (`nicely status`, or a `nicely run` that couldn't start one), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
+| `70` | Cannot reach server (`nicely status`, `nicely retire`, or a `nicely run` that couldn't start one), server refused the request (including a `nicely run` older than `0.11.0`), socket path exceeded OS `sun_path`/`NAME_MAX` limit, or verified binary handoff failed. |
 | `75` | `nicely serve` found another server already holding `<sock>.lock` (with `--supervised`: one it could not take over). |
-| `76` | One of these cases happened. A supervised server is too old for a flag in this request. `nicely` never replaces a supervised server. A server older than `0.2.0` is too old for a flag in this request. A server that old has no `SHUTDOWN_IF_IDLE` to retire with. A nested call met a server too old for a flag in this request. Waiting for that server would deadlock. A `nicely run --mem` or `--mem-per-worker` met a server older than `0.11.1`. That server may still be running from this binary's own path after an upgrade in place. `nicely top --once` saw a protocol mismatch. |
+| `76` | One of these cases happened. A supervised server is too old for a flag in this request. `nicely` never replaces a supervised server. A server older than `0.2.0` is too old for a flag in this request. A server that old has no `SHUTDOWN_IF_IDLE` to retire with. A nested call met a server too old for a flag in this request. Waiting for that server would deadlock. A `nicely run --mem` or `--mem-per-worker` met a server older than `0.11.1`. That server may still be running from this binary's own path after an upgrade in place. `nicely top --once` saw a protocol mismatch. `nicely retire --when-idle` met a server that predates it. |
 | `127` | Wrapped command could not be executed or spawned. |
 | `128 + sig` | Command terminated by signal `sig` (memory cap kills exit `137` if the command returned `0`, otherwise preserve its nonzero exit code; stopped-child teardowns exit `128 + stop_sig`: `149` `SIGTTIN`, `150` `SIGTTOU`, `147`/`145` `SIGSTOP`, `148`/`146` `SIGTSTP`). |
 

@@ -4,6 +4,7 @@
 //! and grant contexts. Never stores derived scheduling decisions (`head`, `reservation`, `spares`).
 mod fifo;
 mod leases;
+mod leave;
 pub use leases::{ImplicitSlot, LeasePhase, LeaseState, TakePurpose, TokenSource};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -543,7 +544,10 @@ pub struct WorldDelta {
     pub accepted_sample: bool,
     pub tick_received: bool,
     pub socket_missing: bool,
-    pub leave_requests: Vec<Option<ConnId>>,
+    /// `(conn, when_idle)`: `SHUTDOWN_IF_IDLE`, or `RETIRE_WHEN_IDLE` when `when_idle`.
+    pub leave_requests: Vec<(ConnId, bool)>,
+    /// A leave found a client arriving: don't try again until another fact.
+    pub leave_busy: bool,
     pub immediate_kills: Vec<(OpId, OwnerId, i32, Option<ProcKey>)>,
     pub immediate_slice_stops: Vec<ProcKey>,
     /// `(op, target, conn)`: kill a closed task's slice through the handle kept under `conn`.
@@ -619,6 +623,9 @@ pub struct WorldState {
     pub released_during_sample_mb: usize,
     pub idle_since_mono_ms: Option<u64>,
     pub leave_in_flight: Option<OpId>,
+    /// When `RETIRE_WHEN_IDLE` first asked this server to leave at its first idle moment.
+    #[serde(default)]
+    pub retire_requested_ms: Option<u64>,
     pub dropped_results: u64,
     pub emitted_server_start: bool,
     /// True once the one-time warning has been logged when an explicit `--mem-budget` is no larger
@@ -668,6 +675,7 @@ impl WorldState {
             released_during_sample_mb: 0,
             idle_since_mono_ms: None,
             leave_in_flight: None,
+            retire_requested_ms: None,
             dropped_results: 0,
             emitted_server_start: false,
             explicit_budget_vm_warned: false,
@@ -1133,8 +1141,8 @@ impl WorldState {
             DomainFact::NestedReported { user, record } => {
                 delta.nested_records.push((self.now_wall_ms, user, record));
             }
-            DomainFact::ShutdownIfIdleRequested { conn } => {
-                delta.leave_requests.push(Some(conn));
+            DomainFact::ShutdownIfIdleRequested { conn, when_idle } => {
+                delta.leave_requests.push((conn, when_idle));
             }
             DomainFact::Signal => {
                 self.lifecycle = ServerLifecycle::Exited;
@@ -1553,26 +1561,7 @@ impl WorldState {
                 }
                 self.repay_debt();
             }
-            DomainFact::LeaveResult { op, outcome } => {
-                if self.pending_ops.remove(&op).is_none() {
-                    self.dropped_results += 1;
-                    return;
-                }
-                if self.leave_in_flight == Some(op) {
-                    self.leave_in_flight = None;
-                }
-                match outcome {
-                    LeaveOutcome::Left => {
-                        self.lifecycle = ServerLifecycle::Exited;
-                    }
-                    LeaveOutcome::Busy => {
-                        self.idle_since_mono_ms = None;
-                    }
-                    LeaveOutcome::RestoreFailed { .. } => {
-                        self.lifecycle = ServerLifecycle::Draining;
-                    }
-                }
-            }
+            DomainFact::LeaveResult { op, outcome } => self.apply_leave_result(op, outcome, delta),
             DomainFact::OpFailed { op, error } => {
                 self.apply_op_failed(op, &error, delta);
             }
