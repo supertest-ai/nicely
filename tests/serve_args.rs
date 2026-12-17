@@ -468,7 +468,8 @@ fn run_matrix_cell(path: StartPath, case: SourceCase) {
     assert_eq!(s["feedback"], exp_feedback, "{path:?}/{case:?}: {s}");
     assert_eq!(s["idle_exit_s"], exp_idle, "{path:?}/{case:?}: {s}");
     assert_eq!(s["args_source"], exp_src, "{path:?}/{case:?}: {s}");
-    // It outlives its starter, so it keeps none of the starter's secrets, but still its HOME.
+    // The autostarted server outlives its starter, the client process that started it. So the
+    // server must not inherit the starter's secrets, but it must still inherit the starter's HOME.
     let env = server_env(h.server_pid().unwrap());
     let names: Vec<_> = env
         .split([' ', '\0'])

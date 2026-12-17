@@ -365,12 +365,15 @@ pub fn load() -> &'static Config {
 /// `nicely serve` process so the server records where its arguments came from.
 pub const SERVE_ARGS_SOURCE_ENV: &str = "NICELY_SERVE_ARGS_SOURCE";
 
-/// A command for a server, which outlives the session that starts it: it gets only what the server
-/// reads (paths, `NICELY_*`) and what its `docker`, `gzip` and `nice` need, never the session's
-/// tokens. Set anything else, such as systemd-run's bus, on the command afterwards.
+/// A command for a server, which outlives the session that starts it, so it never gets the
+/// session's tokens. It passes only `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, `TZ`,
+/// `SSH_AUTH_SOCK`, six `DOCKER_*` connection settings by name, and every `LC_*`, `XDG_*` and
+/// `NICELY_*` variable. Set anything else, such as systemd-run's bus, on the command afterwards.
 pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let keep = |k: &str| {
         // The docker CLI's connection settings by name: never DOCKER_PASSWORD-style secrets.
+        // SSH_AUTH_SOCK is a socket path that `ssh://` docker hosts need. Proxy variables are
+        // left out because they can carry a user and password.
         [
             "PATH",
             "HOME",
@@ -379,6 +382,7 @@ pub fn server_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Com
             "TMPDIR",
             "LANG",
             "TZ",
+            "SSH_AUTH_SOCK",
             "DOCKER_HOST",
             "DOCKER_CONTEXT",
             "DOCKER_CONFIG",
