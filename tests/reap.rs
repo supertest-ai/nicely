@@ -7,16 +7,18 @@ use std::time::{Duration, Instant};
 #[path = "support/reap.rs"]
 mod reap;
 
-/// Where the fixture test writes its pids; set only when the test below runs it.
-const DIR: &str = "REAP_TEST_DIR";
+/// The environment variable naming the directory the fixture test writes its pids to. Only the
+/// test below sets it.
+const DIR_VAR: &str = "REAP_TEST_DIR";
 const GUARD: Duration = Duration::from_secs(30);
 
-/// Starts a fixture shaped like the suite's: a sentinel wait under a parent, in a process group of
-/// its own as nicely puts CMD in, then waits to be killed (giving up after GUARD).
+/// Starts a fixture shaped like the suite's: a shell that loops until a file appears that no one
+/// ever writes. It runs in a process group of its own, as nicely runs a wrapped command, under a
+/// parent shell. The test then waits to be killed, giving up after GUARD.
 #[test]
 #[ignore = "run by a_killed_test_leaves_no_fixture_running"]
 fn a_test_holding_a_fixture() {
-    let Some(dir) = std::env::var_os(DIR) else {
+    let Some(dir) = std::env::var_os(DIR_VAR) else {
         return;
     };
     let reaper = reap::Reaper::new();
@@ -41,7 +43,7 @@ fn a_killed_test_leaves_no_fixture_running() {
     fs::create_dir_all(&dir).unwrap();
     let mut test = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "a_test_holding_a_fixture", "--ignored"])
-        .env(DIR, &dir)
+        .env(DIR_VAR, &dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

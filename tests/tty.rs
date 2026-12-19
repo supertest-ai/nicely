@@ -272,7 +272,7 @@ fn attach_as_pty_session_leader(c: &mut Command, slave: &File) {
         .stderr(Stdio::from(slave.try_clone().unwrap()));
     unsafe {
         c.pre_exec(|| {
-            // The reaper's adoption may already have made it one.
+            // A command the test reaper adopted already leads a session, and setsid() would fail.
             if libc::getsid(0) != libc::getpid() && libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1794,6 +1794,7 @@ fn case4_stopped_teardown_kills_descendants_that_outlive_the_leader() {
         script.display()
     );
     let mut c = Command::new("sh");
+    e.reaper.adopt(&mut c);
     c.args(["-c", &cmd])
         .env("NICELY", "1")
         .env("XDG_CONFIG_HOME", "/nonexistent")
@@ -2161,6 +2162,7 @@ fn handoff_case4_redirected_stderr_stty_does_not_sigttou() {
         parent_path.display()
     );
     let mut c = Command::new(&other);
+    e.reaper.adopt(&mut c);
     c.args([
         "--cpus",
         "1",
@@ -2229,6 +2231,7 @@ fn handoff_session_leader_pty_stopped_child_tears_down_without_deadlock() {
         marker_path.display()
     );
     let mut c = Command::new(&other);
+    e.reaper.adopt(&mut c);
     c.args([
         "--cpus",
         "1",

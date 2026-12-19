@@ -127,7 +127,8 @@ fn other_copy() -> &'static Path {
         .get_or_init(|| {
             let dir = PathBuf::from("/tmp").join(format!("nh-other-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            // Never dropped: it fires when the process is gone.
+            // Kept in the static and never dropped, so the reaper removes the copy only once
+            // the test process is gone.
             let reaper = reap::Reaper::new();
             reaper.remove(&dir);
             let other = dir.join("nicely");

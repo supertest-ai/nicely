@@ -1,41 +1,65 @@
 //! Kills every process a test started once the test is gone, however it ends: pass, panic,
-//! Ctrl-C or SIGKILL of the test binary. `Drop` alone misses the last two, and fixtures blocked on
-//! a sentinel file then run forever.
+//! Ctrl-C or SIGKILL of the test binary. `Drop` alone misses the last two, and a fixture that
+//! waits for a sentinel file the test never writes then runs forever.
 //!
-//! Each adopted command leads a session of its own, so its descendants (the wrapped CMD, which
-//! nicely puts in a process group of its own) stay findable after reparenting. The reaper reads
-//! those session ids on a pipe only this test's commands write to and, at EOF, when the last
-//! [`Reaper`] handle and adopted `Command` are dropped or the test process dies, SIGKILLs every
-//! process still in one. Per test, not per binary, so a session id stays unambiguous: a pid would
-//! have to wrap around within one test to name someone else's session.
+//! Each adopted command leads a session of its own. nicely runs the command it wraps in a process
+//! group of its own, but in the same session, so the whole tree stays findable by session id after
+//! the test dies and the tree is reparented. Adopted commands write their session ids to a pipe
+//! that only this reaper reads. The pipe closes when the last [`Reaper`] handle and adopted
+//! `Command` are dropped, or when the test process dies. The reaper then SIGKILLs every process
+//! still in one of those sessions, and removes the paths given to [`Reaper::remove`].
 //!
-//! It also removes the paths given to [`Reaper::remove`], after the sweep.
+//! Not covered: a server that a client starts on its own (autostart) leads a session of its own.
+//! It exits once idle, by default 10 minutes after its last client is gone.
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::Arc;
 
-/// The sweep, run once every writer is gone. Repeats until it finds nothing, so a fork that races
-/// a kill is caught by the next pass.
+/// Reads session ids and paths until EOF, then sweeps. While it waits, it forgets each session that
+/// has emptied: no process can join a session, so an empty one stays empty. A process that later
+/// gets the dead leader's pid and starts a session of its own is then never mistaken for it.
 const SWEEP: &str = r#"
-import os, shutil, signal, subprocess, sys
-lines = sys.stdin.read().splitlines()
-sids = {int(l) for l in lines if l.isdigit()}
-for _ in range(20 if sids else 0):
-    hit = False
+import os, select, shutil, signal, subprocess, sys
+
+def members(sids):
+    found = []
     for p in subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split():
         try:
-            if os.getsid(int(p)) in sids:
-                os.kill(int(p), signal.SIGKILL)
-                hit = True
+            sid = os.getsid(int(p))
+        except OSError:
+            continue
+        if sid in sids:
+            found.append((sid, int(p)))
+    return found
+
+sids, paths, buf, fd = set(), [], b"", sys.stdin.fileno()
+while True:
+    if select.select([fd], [], [], 1.0)[0]:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        *lines, buf = (buf + chunk).split(b"\n")
+        for line in lines:
+            if line.isdigit():
+                sids.add(int(line))
+            elif line:
+                paths.append(line.decode())
+    elif sids:
+        sids = {s for s, _ in members(sids)}
+# Repeats until it finds nothing, so a fork that races a kill is caught by the next pass.
+for _ in range(20 if sids else 0):
+    found = members(sids)
+    if not found:
+        break
+    for _, p in found:
+        try:
+            os.kill(p, signal.SIGKILL)
         except OSError:
             pass
-    if not hit:
-        break
-for path in lines:
-    if path.startswith("/"):
-        shutil.rmtree(path, ignore_errors=True)
+for path in paths:
+    shutil.rmtree(path, ignore_errors=True)
 "#;
 
 pub struct Reaper(Arc<ChildStdin>);
