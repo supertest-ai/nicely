@@ -80,9 +80,10 @@ these working, which `tests/handoff.rs` and `tests/lifecycle.rs` check:
 - Tests must not wait a fixed time to get an ordering. Wait for a condition (a file, the server's
   status, a process exiting), and inject the clock for time logic. The suite must pass on a loaded
   machine.
-- An e2e test leaves no process behind, even when the test binary is killed. Spawn every server,
-  client and fixture through `Reaper::adopt` (`tests/support/reap.rs`), which also detaches it from
-  the terminal: don't add a `setsid` of your own. A `pre_exec` that must lead a session checks
+- An e2e test leaves no process behind, even when the test binary is killed (a server a client
+  autostarts is the exception: it exits once idle). Spawn every server, client and fixture
+  through `Reaper::adopt` (`tests/support/reap.rs`), which also detaches it from the terminal:
+  don't add a `setsid` of your own. A `pre_exec` that must lead a session checks
   `getsid(0) != getpid()` first, since an adopted command already leads one.
 - A test's verdict depends only on the code, never on the machine it runs on. Unit tests fix the
   machine on `Server` (`os_avail_mb`, the budget, the pool). Every e2e server, including one a
