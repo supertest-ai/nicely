@@ -6,6 +6,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+#[path = "support/reap.rs"]
+mod reap;
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
@@ -15,6 +18,7 @@ struct Env {
     /// Another copy of nicely: a different executable, as another version would be.
     other: PathBuf,
     server: Option<Child>,
+    reaper: reap::Reaper,
 }
 
 impl Env {
@@ -26,6 +30,7 @@ impl Env {
             dir,
             other: other_copy().to_path_buf(),
             server: None,
+            reaper: reap::Reaper::new(),
         }
     }
 
@@ -54,6 +59,7 @@ impl Env {
             .env_remove("NICELY_SERVE_ARGS")
             .env("NICELY_TEST_MACHINE", MACHINE)
             .current_dir(&self.dir);
+        self.reaper.adopt(c);
     }
 
     fn nicely(&self, exe: &Path, args: &[&str]) -> Command {
@@ -114,33 +120,32 @@ impl Drop for Env {
 /// a test gives nicely.
 /// One copy of nicely shared by every test: only read, never replaced. A copy per test made macOS
 /// verify each new executable on first exec, one at a time, which dominated this suite's time.
-/// Removed when the test binary exits, after every test that runs it.
+/// Removed when the test binary exits, after every test that runs it, even if it is killed.
 fn other_copy() -> &'static Path {
-    static OTHER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    extern "C" fn remove() {
-        let _ = fs::remove_dir_all(other_dir());
-    }
-    fn other_dir() -> PathBuf {
-        PathBuf::from("/tmp").join(format!("nh-other-{}", std::process::id()))
-    }
-    OTHER.get_or_init(|| {
-        let dir = other_dir();
-        fs::create_dir_all(&dir).unwrap();
-        assert_eq!(unsafe { libc::atexit(remove) }, 0);
-        let other = dir.join("nicely");
-        // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other tests'
-        // children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux) until they exec.
-        assert!(
-            Command::new("cp")
-                .arg(NICELY)
-                .arg(&other)
-                .status()
-                .unwrap()
-                .success()
-        );
-        warm(Command::new(&other).arg("--version"));
-        other
-    })
+    static OTHER: std::sync::OnceLock<(PathBuf, reap::Reaper)> = std::sync::OnceLock::new();
+    &OTHER
+        .get_or_init(|| {
+            let dir = PathBuf::from("/tmp").join(format!("nh-other-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            // Never dropped: it fires when the process is gone.
+            let reaper = reap::Reaper::new();
+            reaper.remove(&dir);
+            let other = dir.join("nicely");
+            // Copied by `cp`, not fs::copy: our write descriptor would be inherited by other
+            // tests' children forked meanwhile, and exec of the copy fails with ETXTBSY (Linux)
+            // until they exec.
+            assert!(
+                Command::new("cp")
+                    .arg(NICELY)
+                    .arg(&other)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            warm(Command::new(&other).arg("--version"));
+            (other, reaper)
+        })
+        .0
 }
 
 fn warm(c: &mut Command) {
