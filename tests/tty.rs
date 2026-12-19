@@ -11,6 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+#[path = "support/reap.rs"]
+mod reap;
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const TEST_MACHINE_CAPACITY: &str = "cpus=8,mem_avail=16000";
 /// Strict timeout so a SIGTTIN/SIGTTOU or SIGSTOP hang fails fast rather than stalling CI.
@@ -21,6 +24,7 @@ static PTY_OPEN_LOCK: Mutex<()> = Mutex::new(());
 struct Env {
     dir: PathBuf,
     server: Child,
+    reaper: reap::Reaper,
 }
 
 impl Env {
@@ -28,7 +32,9 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("ntty-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(NICELY)
+        let reaper = reap::Reaper::new();
+        let server = reaper
+            .adopt(&mut Command::new(NICELY))
             .args(["serve", "--no-feedback", "--pool", "4"])
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
@@ -38,7 +44,11 @@ impl Env {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let e = Env { dir, server };
+        let e = Env {
+            dir,
+            server,
+            reaper,
+        };
         wait_for(&e.dir.join("s"));
         // Helper script, run as `sh hold [GATE]`, that keeps a wrapped command (CMD) alive until
         // the test releases gate `GATE` (default `go`) by opening it for writing (`open(gate, "w")`
@@ -82,6 +92,7 @@ impl Env {
             .env_remove("NICELY_GROUP")
             .env("NICELY_TEST_MACHINE", TEST_MACHINE_CAPACITY)
             .current_dir(&self.dir);
+        self.reaper.adopt(&mut c);
         c
     }
 
@@ -261,7 +272,8 @@ fn attach_as_pty_session_leader(c: &mut Command, slave: &File) {
         .stderr(Stdio::from(slave.try_clone().unwrap()));
     unsafe {
         c.pre_exec(|| {
-            if libc::setsid() < 0 {
+            // A command the test reaper adopted already leads a session, and setsid() would fail.
+            if libc::getsid(0) != libc::getpid() && libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
             if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
@@ -818,15 +830,6 @@ fn non_tty_wrapper_does_not_mirror_child_sigstop_and_returns_cmd_exit_code() {
     c.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    unsafe {
-        c.pre_exec(|| {
-            // Detach from any controlling terminal so no foreground transfer occurs.
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
     let mut wrapper = c.spawn().unwrap();
     let stderr = Lines::start(wrapper.stderr.take().unwrap());
     wait_for(&ready);
@@ -1319,14 +1322,6 @@ fn sigterm_to_wrapper_wakes_and_kills_stopped_child() {
     sc.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    unsafe {
-        sc.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
     let mut sw = sc.spawn().unwrap();
     let stderr = Lines::start(sw.stderr.take().unwrap());
     wait_for(&ready);
@@ -1669,14 +1664,6 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        unsafe {
-            c.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         let mut wrapper = c.spawn().unwrap();
         let stderr = Lines::start(wrapper.stderr.take().unwrap());
         wait_for(&ready);
@@ -1733,14 +1720,6 @@ fn external_sigstop_resumes_within_grace_and_tears_down_past_grace() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(err_file));
-        unsafe {
-            c.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         let mut wrapper = c.spawn().unwrap();
         wait_for(&ready);
         let cmd_pid: i32 = fs::read_to_string(&cmd_pid_path)
@@ -1815,6 +1794,7 @@ fn case4_stopped_teardown_kills_descendants_that_outlive_the_leader() {
         script.display()
     );
     let mut c = Command::new("sh");
+    e.reaper.adopt(&mut c);
     c.args(["-c", &cmd])
         .env("NICELY", "1")
         .env("XDG_CONFIG_HOME", "/nonexistent")
@@ -2182,6 +2162,7 @@ fn handoff_case4_redirected_stderr_stty_does_not_sigttou() {
         parent_path.display()
     );
     let mut c = Command::new(&other);
+    e.reaper.adopt(&mut c);
     c.args([
         "--cpus",
         "1",
@@ -2250,6 +2231,7 @@ fn handoff_session_leader_pty_stopped_child_tears_down_without_deadlock() {
         marker_path.display()
     );
     let mut c = Command::new(&other);
+    e.reaper.adopt(&mut c);
     c.args([
         "--cpus",
         "1",

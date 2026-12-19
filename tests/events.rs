@@ -2,11 +2,13 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+#[path = "support/reap.rs"]
+mod reap;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
@@ -15,6 +17,7 @@ const MACHINE: &str = "cpus=8,mem_avail=16000";
 struct Env {
     dir: PathBuf,
     server: Child,
+    reaper: reap::Reaper,
 }
 
 impl Env {
@@ -37,8 +40,13 @@ impl Env {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        let server = cmd.spawn().unwrap();
-        let e = Env { dir, server };
+        let reaper = reap::Reaper::new();
+        let server = reaper.adopt(&mut cmd).spawn().unwrap();
+        let e = Env {
+            dir,
+            server,
+            reaper,
+        };
         // The socket file exists before the server listens; its serving line comes after.
         until(10, "the server listens", || e.serving_line().is_some());
         e
@@ -81,14 +89,7 @@ impl Env {
             .env_remove("MOON_TARGET")
             .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
-        unsafe {
-            // Detach from any controlling terminal the test runner inherits so non-TTY wire and
-            // process-group tests behave the same interactively as in CI.
-            c.pre_exec(|| {
-                let _ = libc::setsid();
-                Ok(())
-            });
-        }
+        self.reaper.adopt(&mut c);
         c
     }
 

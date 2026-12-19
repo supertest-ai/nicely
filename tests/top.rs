@@ -7,6 +7,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+#[path = "support/reap.rs"]
+mod reap;
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine the server runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
@@ -17,6 +20,7 @@ struct Env {
     dir: PathBuf,
     server: Child,
     tasks: Vec<Child>,
+    reaper: reap::Reaper,
 }
 
 impl Env {
@@ -25,7 +29,9 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("lt-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(NICELY)
+        let reaper = reap::Reaper::new();
+        let server = reaper
+            .adopt(&mut Command::new(NICELY))
             .args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
@@ -40,6 +46,7 @@ impl Env {
             dir,
             server,
             tasks: vec![],
+            reaper,
         };
         until("the server's socket", || e.dir.join("s").exists());
         // Runs until the test's dir is gone (the test ended).
@@ -70,6 +77,7 @@ impl Env {
             .env_remove("NICELY_GROUP")
             .env("NICELY_TEST_MACHINE", MACHINE)
             .current_dir(&self.dir);
+        self.reaper.adopt(&mut c);
         c
     }
 

@@ -14,6 +14,9 @@ fn proto(sock: &Path) -> u64 {
         .unwrap()
 }
 
+#[path = "support/reap.rs"]
+mod reap;
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 /// The fixed machine every server here runs on (test-only), so no verdict depends on the host.
 const MACHINE: &str = "cpus=8,mem_avail=16000";
@@ -25,6 +28,7 @@ struct Env {
     dir: PathBuf,
     server: Child,
     machine: &'static str,
+    reaper: reap::Reaper,
 }
 
 impl Env {
@@ -42,7 +46,9 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("lw-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = Command::new(exe)
+        let reaper = reap::Reaper::new();
+        let server = reaper
+            .adopt(&mut Command::new(exe))
             .args(["serve", "--no-feedback"])
             .args(serve_args)
             .env("NICELY_SOCK", dir.join("s"))
@@ -57,6 +63,7 @@ impl Env {
             dir,
             server,
             machine,
+            reaper,
         };
         wait_for(&e.dir.join("s"));
         fs::write(
@@ -103,14 +110,7 @@ impl Env {
             .env_remove("NICELY_TAGS")
             .env("NICELY_TEST_MACHINE", self.machine) // a server it starts, if any
             .current_dir(&self.dir);
-        unsafe {
-            // Detach from any controlling terminal the test runner inherits so non-TTY process-
-            // group and crash-reclaim tests behave the same interactively as in CI.
-            c.pre_exec(|| {
-                let _ = libc::setsid();
-                Ok(())
-            });
-        }
+        self.reaper.adopt(&mut c);
         c
     }
 
@@ -856,7 +856,9 @@ fn a_class_orders_admission_but_never_changes_process_priority() {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let mut plain = Command::new("sh")
+    let mut plain = e
+        .reaper
+        .adopt(&mut Command::new("sh"))
         .args(["-c", &hold("plain")])
         .current_dir(&e.dir)
         .spawn()

@@ -8,6 +8,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+#[path = "support/reap.rs"]
+mod reap;
+
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 const MACHINE: &str = "cpus=8,mem_avail=16000";
 const GUARD: Duration = Duration::from_secs(30);
@@ -69,6 +72,7 @@ struct Env {
     addr: SocketAddr,
     server: Child,
     tasks: Vec<Child>,
+    reaper: reap::Reaper,
 }
 
 impl Env {
@@ -87,7 +91,9 @@ impl Env {
             "127.0.0.1:0",
         ];
         args.extend_from_slice(extra_args);
-        let server = Command::new(NICELY)
+        let reaper = reap::Reaper::new();
+        let server = reaper
+            .adopt(&mut Command::new(NICELY))
             .args(&args)
             .env("NICELY_SOCK", dir.join("s"))
             .env("XDG_RUNTIME_DIR", &dir)
@@ -103,6 +109,7 @@ impl Env {
             addr,
             server,
             tasks: vec![],
+            reaper,
         };
         fs::write(
             env.dir.join("hold"),
@@ -125,7 +132,9 @@ impl Env {
 
     /// `nicely ARGS` against this server, from `group` and `thread_id`.
     fn spawn(&mut self, args: &[&str], group: &str, thread_id: &str) {
-        let child = Command::new(NICELY)
+        let child = self
+            .reaper
+            .adopt(&mut Command::new(NICELY))
             .args(args)
             .env("NICELY", "1")
             .env("XDG_CONFIG_HOME", "/nonexistent")
@@ -417,7 +426,9 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
     let dir = PathBuf::from("/tmp").join(format!("nh-cbudget-on-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let mut server = Command::new(NICELY)
+    let reaper = reap::Reaper::new();
+    let mut server = reaper
+        .adopt(&mut Command::new(NICELY))
         .args(["serve", "--pool", "8", "--status-http", "127.0.0.1:0"])
         .env("NICELY_SOCK", dir.join("s"))
         .env("XDG_RUNTIME_DIR", &dir)
@@ -443,7 +454,8 @@ fn http_status_reports_container_budget_only_after_first_container_mem_task() {
 
     // First --container-mem task triggers the probe; while running, default host budget switches
     // to floor(0.75 * (16000 - 8192)) = 5856 MB, then returns to 12000 MB after completion.
-    let mut task = Command::new(NICELY)
+    let mut task = reaper
+        .adopt(&mut Command::new(NICELY))
         .args([
             "--cpus",
             "1",
@@ -507,7 +519,9 @@ fn an_unsupervised_server_on_a_taken_status_port_warns_and_still_governs() {
     fs::create_dir_all(&dir).unwrap();
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap().to_string();
-    let mut server = serve_on_taken_port(&dir, &addr, &[])
+    let reaper = reap::Reaper::new();
+    let mut server = reaper
+        .adopt(&mut serve_on_taken_port(&dir, &addr, &[]))
         .stderr(fs::File::create(dir.join("server.stderr")).unwrap())
         .spawn()
         .unwrap();

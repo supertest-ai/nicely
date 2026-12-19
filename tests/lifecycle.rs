@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 #[path = "support/lease.rs"]
 mod lease;
+#[path = "support/reap.rs"]
+mod reap;
 
 const NICELY: &str = env!("CARGO_BIN_EXE_nicely");
 
@@ -21,6 +23,7 @@ const MACHINE: &str = "cpus=8,mem_avail=16000";
 struct Env {
     dir: PathBuf,
     server: Child,
+    reaper: reap::Reaper,
 }
 
 impl Env {
@@ -33,8 +36,13 @@ impl Env {
         let dir = PathBuf::from("/tmp").join(format!("nl-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let server = spawn_server(&dir, serve_args, machine);
-        let e = Env { dir, server };
+        let reaper = reap::Reaper::new();
+        let server = spawn_server(&dir, serve_args, machine, &reaper);
+        let e = Env {
+            dir,
+            server,
+            reaper,
+        };
         e.listening(0);
         e
     }
@@ -42,7 +50,7 @@ impl Env {
     /// Starts a replacement server on the same socket, as a waiting wrapper would.
     fn respawn(&mut self, serve_args: &[&str]) {
         let before = self.serving_lines().len();
-        self.server = spawn_server(&self.dir, serve_args, MACHINE);
+        self.server = spawn_server(&self.dir, serve_args, MACHINE, &self.reaper);
         self.listening(before);
     }
 
@@ -102,6 +110,7 @@ impl Env {
             .env_remove("NICELY_GROUP")
             .env("NICELY_TEST_MACHINE", MACHINE) // a server it starts, if any
             .current_dir(&self.dir);
+        self.reaper.adopt(&mut c);
         c
     }
 
@@ -160,7 +169,7 @@ impl Drop for Env {
     }
 }
 
-fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str) -> Child {
+fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str, reaper: &reap::Reaper) -> Child {
     let mut command = Command::new(NICELY);
     let stderr = fs::OpenOptions::new()
         .create(true)
@@ -177,9 +186,8 @@ fn spawn_server(dir: &Path, serve_args: &[&str], machine: &str) -> Child {
         .env("NICELY_TEST_MACHINE", machine)
         .env("XDG_CONFIG_HOME", "/nonexistent") // not the user's config file
         .env_remove("NICELY_SERVE_ARGS")
-        .stderr(stderr)
-        .spawn()
-        .unwrap()
+        .stderr(stderr);
+    reaper.adopt(&mut command).spawn().unwrap()
 }
 
 fn until(secs: u64, what: &str, mut f: impl FnMut() -> bool) {
@@ -1030,9 +1038,11 @@ fn a_per_user_server_keeps_its_runtime_directory_private() {
     let rt = dir.join(format!("nicely-{}", unsafe { libc::getuid() }));
     fs::create_dir_all(&rt).unwrap();
     fs::set_permissions(&rt, fs::Permissions::from_mode(0o755)).unwrap();
+    let reaper = reap::Reaper::new();
     let e = Env {
-        server: spawn_server(&dir, &[], MACHINE),
+        server: spawn_server(&dir, &[], MACHINE, &reaper),
         dir,
+        reaper,
     };
     e.listening(0);
     assert_eq!(
@@ -1077,7 +1087,8 @@ fn a_pgid_that_is_not_the_clients_own_child_is_never_signalled() {
     let e = Env::new("pgid-foreign", &["--pool", "2"]);
     // The bystander is not the test's child.
     let ready = e.dir.join("bystander");
-    Command::new("sh")
+    e.reaper
+        .adopt(&mut Command::new("sh"))
         .args([
             "-c",
             r#"python3 -c "$0" "$1" "$2" </dev/null >/dev/null 2>&1 &"#,
@@ -1159,7 +1170,9 @@ if os.fork() == 0:
 os._exit(0)
 "#;
     let ready = e.dir.join("command");
-    let mut client = Command::new("python3")
+    let mut client = e
+        .reaper
+        .adopt(&mut Command::new("python3"))
         .args(["-c", client_py])
         .env("WIRE_PROTO", e.proto().to_string())
         .arg(e.dir.join("s"))
